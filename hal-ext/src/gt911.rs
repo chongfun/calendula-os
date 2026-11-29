@@ -90,6 +90,15 @@ impl HomeKeyTracker {
             )
     }
 
+    /// Whether the capacitive Home key is currently held down (`FirstDown` or
+    /// `SecondDown`) and has not yet resolved.
+    pub const fn is_pressed(&self) -> bool {
+        matches!(
+            self.phase,
+            HomeKeyPhase::FirstDown | HomeKeyPhase::SecondDown
+        )
+    }
+
     /// Updates state from a sampled `pressed` reading at `now_ms`.
     pub const fn update(&mut self, pressed: bool, now_ms: u32) -> HomeKeyEvent {
         match self.phase {
@@ -714,27 +723,39 @@ mod tests {
     #[test]
     fn home_key_press_is_observable_before_tap_classification() {
         let mut key = HomeKeyTracker::with_window_ms(350);
+        assert!(!key.is_pressed());
         assert!(!key.begins_press(false));
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 100), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert!(!key.begins_press(true));
         assert_eq!(key.update(false, 140), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
 
         // While a single tap is pending (and no Back action has emitted),
         // the original press was already observable; a second is distinct.
         assert!(!key.begins_press(false));
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 220), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert!(!key.begins_press(true));
         assert_eq!(key.update(false, 250), HomeKeyEvent::DoubleTap);
+        assert!(!key.is_pressed());
 
         // The same rule applies even if the second press is too late to
         // classify as a double tap.
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 1000), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert_eq!(key.update(false, 1020), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 1400), HomeKeyEvent::SingleTap);
+        assert!(key.is_pressed());
+        assert_eq!(key.update(false, 1440), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
+        assert_eq!(key.tick(1800), HomeKeyEvent::SingleTap);
+        assert!(!key.is_pressed());
     }
 
     #[test]

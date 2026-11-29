@@ -512,7 +512,8 @@ pub async fn run(mut hw: InputHardware) {
                     }
                     let home_event = home_key.update(sample.home_key, now_ms);
                     let home_resolved = !matches!(home_event, HomeKeyEvent::None);
-                    if home_resolved {
+                    let home_active = home_resolved || home_key.is_pressed();
+                    if home_active {
                         touch_ctrl.cancel_for_physical_input(false, now_ms);
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     }
@@ -538,10 +539,10 @@ pub async fn run(mut hw: InputHardware) {
                             app_core::touch::TouchPoint::new(mapped.x, mapped.y)
                         },
                     );
-                    // A contact first reported in the same packet as a Home
-                    // action is conflicting too. Keep its physical veto but
-                    // suppress its gesture until a clean lift.
-                    if home_resolved {
+                    // A contact started or continued while Home is held (or
+                    // resolved) is conflicting too. Keep its physical veto
+                    // but suppress its gesture until a clean lift.
+                    if home_active {
                         touch_ctrl.cancel_for_physical_input(false, now_ms);
                     }
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
@@ -550,7 +551,7 @@ pub async fn run(mut hw: InputHardware) {
                         fw_common::note_physical_input_activity(touch_view);
                     }
                     if let Some((action, frame_epoch)) = outcome.action {
-                        if !home_resolved {
+                        if !home_active {
                             if home_key.flush_pending() {
                                 touch_ctrl.cancel_for_physical_input(false, now_ms);
                                 fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
@@ -563,21 +564,31 @@ pub async fn run(mut hw: InputHardware) {
                     }
                 }
                 Ok(None) => {
-                    if home_key.tick(now_ms) == HomeKeyEvent::SingleTap {
+                    let home_resolved = home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
+                    let home_active = home_resolved || home_key.is_pressed();
+                    if home_active {
                         touch_ctrl.cancel_for_physical_input(false, now_ms);
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                    }
+                    if home_resolved {
                         emit_home_single_tap(post_phys_ctx, last_battery);
                     }
                     let action = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if let Some((action, frame_epoch)) = action {
-                        if home_key.flush_pending() {
-                            touch_ctrl.cancel_for_physical_input(false, now_ms);
-                            fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
-                            emit_home_single_tap(post_phys_ctx, last_battery);
-                        } else {
-                            bench_log!("s3-touch: hold action={:?} epoch={}", action, frame_epoch,);
-                            emit_touch_action(touch_ctrl.active_view(), action, frame_epoch);
+                        if !home_active {
+                            if home_key.flush_pending() {
+                                touch_ctrl.cancel_for_physical_input(false, now_ms);
+                                fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                                emit_home_single_tap(post_phys_ctx, last_battery);
+                            } else {
+                                bench_log!(
+                                    "s3-touch: hold action={:?} epoch={}",
+                                    action,
+                                    frame_epoch,
+                                );
+                                emit_touch_action(touch_ctrl.active_view(), action, frame_epoch);
+                            }
                         }
                     }
                 }
