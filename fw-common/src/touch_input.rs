@@ -357,17 +357,15 @@ impl TouchPollController {
     pub fn cancel_for_physical_input(&mut self, clear_veto: bool, now_ms: u32) {
         self.expire_contact_veto(now_ms);
         let was_active = self.active_epoch.take().is_some() || self.recognizer.is_active();
+        let had_pending_retry = self.retry_origin.take().is_some();
         let _ = self.recognizer.cancel();
-        if self.retry_origin.is_some() {
-            self.retry_origin = Some(RetryOrigin::Suppressed);
-        }
         if clear_veto {
-            if self.contact_veto || was_active {
+            if self.contact_veto || was_active || had_pending_retry {
                 self.stale_until_lift = true;
             }
             self.contact_veto = false;
             self.last_contact_report_ms = None;
-        } else if self.contact_veto || was_active {
+        } else if self.contact_veto || was_active || had_pending_retry {
             self.stale_until_lift = true;
         }
     }
@@ -1447,7 +1445,6 @@ mod tests {
             AppView::Reading,
             TouchModal::None,
         );
-        crate::touch_frame::set_touch_contact_veto(false);
         map.push(HitTarget::tap_only(
             app_core::touch::Rect::new(0, 0, 800, 480),
             UiAction::LegacyButton(Button::Next),
@@ -1626,6 +1623,85 @@ mod tests {
                 identity_map,
             ),
             TouchPollOutcome::NONE
+        );
+    }
+
+    #[test]
+    fn power_cancels_pending_retry_without_rearming_veto_or_activity() {
+        let mut store = TouchFrameStore::new();
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::LandscapeButtonsTop,
+            AppView::Reading,
+            TouchModal::None,
+        );
+        map.push(HitTarget::tap_only(
+            app_core::touch::Rect::new(0, 0, 120, 120),
+            UiAction::LegacyButton(Button::Previous),
+        ));
+        store.publish(&map);
+        let epoch1 = store.meta();
+        let mut ctrl = TouchPollController::new();
+
+        // 1. Confirmed PointRead/StatusClear fails while idle -> retry_origin armed.
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        assert!(!ctrl.contact_veto());
+        assert!(!ctrl.is_stale());
+
+        // 2. Explicit Power press clears veto and keeps pending retry stale until lift.
+        ctrl.cancel_for_physical_input(true, 100);
+        assert!(!ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+
+        // 3. Retained point delivery stays completely ignored (no veto, no physical activity).
+        let retained = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            120,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(retained, TouchPollOutcome::NONE);
+        assert!(!ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+
+        // 4. Lift clears stale_until_lift, and a subsequent tap on the same frame works.
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                140,
+                epoch1,
+                epoch1,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+        assert!(!ctrl.is_stale());
+        let next_down = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            200,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(next_down.activity_view, Some(AppView::Reading));
+        let next_up = ctrl.on_sample(
+            None,
+            230,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            next_up.action,
+            Some((
+                UiAction::LegacyButton(Button::Previous),
+                epoch1.action_epoch
+            ))
         );
     }
 }

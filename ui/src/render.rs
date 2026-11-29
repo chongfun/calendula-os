@@ -5257,12 +5257,29 @@ mod tests {
                     );
                     assert_eq!(swipe(&map, app_core::touch::SwipeDirection::Left), None);
 
-                    // Landscape visual check: stale sheet does not draw Select/Previous/Next labels.
-                    if !layout.portrait {
-                        let mut live_empty_fb = Framebuffer::new();
-                        live_empty_fb.set_frame(frame_for(orientation));
-                        render_shell(&mut live_empty_fb, &shell);
-                        assert_ne!(fb.bytes(), live_empty_fb.bytes());
+                    // Verify rail slots 1..=3 remain visually blank (no Select/Previous/Next
+                    // artwork or labels) when the stale sheet hides controls.
+                    for slot in 1..=3 {
+                        let mut slot_map = HitMap::EMPTY;
+                        if layout.portrait {
+                            push_portrait_rail_key(
+                                &mut slot_map,
+                                fb.frame_width() as u16,
+                                layout.frame_height,
+                                layout.pages_left,
+                                slot,
+                            );
+                        } else {
+                            push_landscape_rail_key(&mut slot_map, layout, slot);
+                        }
+                        let rect = slot_map.targets()[0].bounds;
+                        let has_ink = (rect.y..rect.y + rect.h).any(|y| {
+                            (rect.x..rect.x + rect.w).any(|x| !fb.pixel(x as usize, y as usize))
+                        });
+                        assert!(
+                            !has_ink,
+                            "stale sheet must leave inactive rail slot {slot} blank ({orientation:?} pages_left={pages_left})"
+                        );
                     }
                 }
 
@@ -5461,6 +5478,28 @@ mod tests {
                 };
                 render_shell_with_hit_map(&mut fb, &visible_sheet, &mut map);
                 assert_eq!(map.modal, TouchModal::LibrarySheet);
+                for slot in 1..=3 {
+                    let mut slot_map = HitMap::EMPTY;
+                    if layout.portrait {
+                        push_portrait_rail_key(
+                            &mut slot_map,
+                            fb.frame_width() as u16,
+                            layout.frame_height,
+                            layout.pages_left,
+                            slot,
+                        );
+                    } else {
+                        push_landscape_rail_key(&mut slot_map, layout, slot);
+                    }
+                    let rect = slot_map.targets()[0].bounds;
+                    let has_ink = (rect.y..rect.y + rect.h).any(|y| {
+                        (rect.x..rect.x + rect.w).any(|x| !fb.pixel(x as usize, y as usize))
+                    });
+                    assert!(
+                        has_ink,
+                        "visible sheet must draw rail slot {slot} ({orientation:?} pages_left={pages_left})"
+                    );
+                }
                 assert_eq!(
                     tap(&map, p1.0, p1.1),
                     Some(UiAction::LegacyButton(app_core::Button::Confirm))
