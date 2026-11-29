@@ -1902,10 +1902,18 @@ mod frontlight_progress_tests {
         };
         let back = UiAction::LegacyButton(Button::Back);
 
-        assert!(!touch_event_matches_settled_frame(true, false, false, 5, meta));
-        assert!(rescan_back_matches_current_frame(&state, false, back, 5, meta));
-        assert!(!rescan_back_matches_current_frame(&state, false, back, 4, meta));
-        assert!(!rescan_back_matches_current_frame(&state, true, back, 5, meta));
+        assert!(!touch_event_matches_settled_frame(
+            true, false, false, 5, meta
+        ));
+        assert!(rescan_back_matches_current_frame(
+            &state, false, back, 5, meta
+        ));
+        assert!(!rescan_back_matches_current_frame(
+            &state, false, back, 4, meta
+        ));
+        assert!(!rescan_back_matches_current_frame(
+            &state, true, back, 5, meta
+        ));
         assert!(!rescan_back_matches_current_frame(
             &state,
             false,
@@ -1927,7 +1935,9 @@ mod frontlight_progress_tests {
                 ..meta
             },
         ] {
-            assert!(!rescan_back_matches_current_frame(&state, false, back, 5, invalid));
+            assert!(!rescan_back_matches_current_frame(
+                &state, false, back, 5, invalid
+            ));
         }
         let canceled = state.apply_input(
             ReducerContext::new(1, 3),
@@ -1937,9 +1947,13 @@ mod frontlight_progress_tests {
             },
         );
         assert_eq!(canceled.view, AppView::Home);
-        assert!(!rescan_back_matches_current_frame(&canceled, false, back, 5, meta));
+        assert!(!rescan_back_matches_current_frame(
+            &canceled, false, back, 5, meta
+        ));
         state.library_browse = LibraryBrowse::Idle;
-        assert!(!rescan_back_matches_current_frame(&state, false, back, 5, meta));
+        assert!(!rescan_back_matches_current_frame(
+            &state, false, back, 5, meta
+        ));
     }
 
     #[cfg(feature = "touch-ui")]
