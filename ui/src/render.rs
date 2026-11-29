@@ -639,11 +639,14 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     let total = shell.library_total as usize;
     let selected_index = (shell.selection as usize).min(total.saturating_sub(1));
     let window_start = shell.library_window_start as usize;
-    let selected_in_window = has_entries
-        && selected_index
+    let selected_entry = if has_entries && (shell.selection as usize) < total {
+        (shell.selection as usize)
             .checked_sub(window_start)
             .and_then(|offset| shell.library_entries.get(offset))
-            .is_some();
+    } else {
+        None
+    };
+    let selected_in_window = selected_entry.is_some();
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
@@ -895,16 +898,14 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     // action's progress and its settled notes. The selection arrow above
     // still names the book being acted on.
     if let app_core::LibraryMenu::Sheet { row } = shell.library_menu {
-        let selected_entry = (shell.selection as usize)
-            .checked_sub(window_start)
-            .and_then(|offset| shell.library_entries.get(offset))
+        let selected_name = selected_entry
             .map(|entry| entry.name)
             .unwrap_or("this book");
         let mut no_hit_map = None;
         render_library_sheet(
             fb,
             layout,
-            selected_entry,
+            selected_name,
             row,
             if matches!(rail, LibraryRail::Sheet) {
                 hit_map
@@ -952,6 +953,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     if let Some(sink) = hit_map.as_mut() {
         if matches!(rail, LibraryRail::Live { .. })
             && matches!(footer_line, LibraryFooterLine::Hint)
+            && selected_entry.is_some_and(|entry| !entry.is_folder)
         {
             let (content_x0, content_x1) = content_x_span(layout);
             let hint_top = if layout.portrait {
@@ -1991,10 +1993,15 @@ fn render_chapters(
 ) {
     fb.clear(true);
     let layout = shell_layout(shell);
+    let mut no_hit_map: Option<HitMapSink<'_>> = None;
     dash_key(fb, layout, 0, "close", false, hit_map);
-    dash_key(fb, layout, 1, "open", true, hit_map);
-    dash_key(fb, layout, 2, "previous", false, hit_map);
-    dash_key(fb, layout, 3, "next", false, hit_map);
+    dash_key(fb, layout, 1, "open", true, &mut no_hit_map);
+    dash_key(fb, layout, 2, "previous", false, &mut no_hit_map);
+    dash_key(fb, layout, 3, "next", false, &mut no_hit_map);
+    #[cfg(feature = "touch-ui")]
+    if let Some(sink) = hit_map.as_mut() {
+        sink.map.set_swipe(SwipePolicy::BACK_ONLY);
+    }
     heading(fb, layout, "Contents");
 
     let total = (shell.chapters_total as usize).max(shell.chapters.len());
@@ -2067,6 +2074,7 @@ fn render_chapters(
     let mut current_parent = None;
     let mut y = FIRST_ROW_Y;
     let mut rows_drawn = 0;
+    let mut selected_chapter_drawn = false;
 
     for c in 0..total {
         if !is_chapter_visible(c, &mut current_parent) {
@@ -2095,6 +2103,7 @@ fn render_chapters(
             };
             if c == shell.selection as usize {
                 selection_arrow(fb, layout, y);
+                selected_chapter_drawn = true;
             }
             draw_toc_row(fb, layout, item, c, y);
             #[cfg(feature = "touch-ui")]
@@ -2158,12 +2167,22 @@ fn render_chapters(
         }
     }
 
+    let _ = &mut no_hit_map;
     #[cfg(feature = "touch-ui")]
-    if let Some(sink) = hit_map.as_mut() {
+    {
+        if selected_chapter_drawn {
+            push_rail_key(fb, layout, 1, hit_map);
+        }
         if rows_drawn > 0 {
-            sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
+            push_rail_key(fb, layout, 2, hit_map);
+            push_rail_key(fb, layout, 3, hit_map);
+            if let Some(sink) = hit_map.as_mut() {
+                sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
+            }
         }
     }
+    #[cfg(not(feature = "touch-ui"))]
+    let _ = selected_chapter_drawn;
 
     position_footer(fb, layout, selected + 1, visible_total);
     finish_working_screen(fb, shell, layout);
@@ -2474,19 +2493,13 @@ fn text_in(buf: &[u8], len: usize) -> &str {
 // Imprint furniture
 // ------------------------------------------------------------------
 
-/// An em-dash faces the physical button; the label is letterspaced
-/// small caps, bold for the screen's one primary action.
-fn dash_key(
-    fb: &mut Framebuffer,
+#[cfg(feature = "touch-ui")]
+fn push_rail_key(
+    fb: &Framebuffer,
     layout: ShellLayout,
     slot: usize,
-    label: &str,
-    primary: bool,
     hit_map: &mut Option<HitMapSink<'_>>,
 ) {
-    #[cfg(not(feature = "touch-ui"))]
-    let _ = hit_map;
-    #[cfg(feature = "touch-ui")]
     if let Some(sink) = hit_map.as_mut() {
         if layout.portrait {
             push_portrait_rail_key(
@@ -2500,6 +2513,22 @@ fn dash_key(
             push_landscape_rail_key(sink.map, layout, slot);
         }
     }
+}
+
+/// An em-dash faces the physical button; the label is letterspaced
+/// small caps, bold for the screen's one primary action.
+fn dash_key(
+    fb: &mut Framebuffer,
+    layout: ShellLayout,
+    slot: usize,
+    label: &str,
+    primary: bool,
+    hit_map: &mut Option<HitMapSink<'_>>,
+) {
+    #[cfg(not(feature = "touch-ui"))]
+    let _ = hit_map;
+    #[cfg(feature = "touch-ui")]
+    push_rail_key(fb, layout, slot, hit_map);
     if layout.portrait {
         // Portrait keys are named by a 1bpp icon centered over the button,
         // not by a letterspaced label; `primary` carries no weight here.
@@ -5232,7 +5261,33 @@ mod tests {
                     }
                 }
 
-                // 2. Ready list with missing selected entry in nonempty window keeps Nav but disables Open.
+                let book_and_folder = [
+                    entries[0],
+                    crate::UiLibraryRow {
+                        name: "Folder A",
+                        is_folder: true,
+                        series: "",
+                        title_suffix: "",
+                        title_len: 0,
+                        volume: "",
+                        file_name: "",
+                    },
+                ];
+                let hint_pt = (
+                    (layout.content_x + 20) as u16,
+                    (layout.footer_y() - 20) as u16,
+                );
+                let gutter_pt = (
+                    if !layout.portrait && layout.mirrored {
+                        (layout.content_right + 15) as u16
+                    } else {
+                        (layout.content_x - 15) as u16
+                    },
+                    FIRST_ROW_Y as u16,
+                );
+
+                // 2. Ready list with missing selected entry in nonempty window keeps Nav + row gutters,
+                // but disables Open and the footer sheet hint.
                 let missing_selected = UiShell {
                     library_status: UiLibraryStatus::Ready,
                     library_entries: &entries,
@@ -5255,17 +5310,26 @@ mod tests {
                     tap(&map, p3.0, p3.1),
                     Some(UiAction::LegacyButton(app_core::Button::Next))
                 );
+                assert_eq!(tap(&map, hint_pt.0, hint_pt.1), None);
+                assert_eq!(
+                    tap(&map, gutter_pt.0, (FIRST_ROW_Y + ROW_STEP) as u16),
+                    Some(UiAction::ListRow {
+                        view: app_core::AppView::Library,
+                        row: 1,
+                        toggle_expand: true,
+                    })
+                );
                 assert_eq!(
                     swipe(&map, app_core::touch::SwipeDirection::Left),
                     Some(UiAction::LegacyButton(app_core::Button::Next))
                 );
 
-                // 3. Ready + valid selected entry restores full rail, nav swipes, and visible sheet.
+                // 3. Ready + valid selected book restores full rail, footer hint, nav swipes, and sheet.
                 let valid = UiShell {
                     library_status: UiLibraryStatus::Ready,
-                    library_entries: &entries,
+                    library_entries: &book_and_folder,
                     library_window_start: 0,
-                    library_total: 1,
+                    library_total: 2,
                     selection: 0,
                     ..base
                 };
@@ -5274,6 +5338,35 @@ mod tests {
                     tap(&map, p1.0, p1.1),
                     Some(UiAction::LegacyButton(app_core::Button::Confirm))
                 );
+                assert_eq!(
+                    tap(&map, hint_pt.0, hint_pt.1),
+                    Some(UiAction::OpenLibraryActionsSheet)
+                );
+
+                // Selecting a folder keeps Back, Open, and book-row gutters, but omits the footer hint.
+                let folder_selected = UiShell {
+                    selection: 1,
+                    ..valid
+                };
+                render_shell_with_hit_map(&mut fb, &folder_selected, &mut map);
+                assert_eq!(
+                    tap(&map, p0.0, p0.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Back))
+                );
+                assert_eq!(
+                    tap(&map, p1.0, p1.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Confirm))
+                );
+                assert_eq!(
+                    tap(&map, gutter_pt.0, gutter_pt.1),
+                    Some(UiAction::ListRow {
+                        view: app_core::AppView::Library,
+                        row: 0,
+                        toggle_expand: true,
+                    })
+                );
+                assert_eq!(tap(&map, hint_pt.0, hint_pt.1), None);
+
                 let visible_sheet = UiShell {
                     library_menu: app_core::LibraryMenu::Sheet { row: 0 },
                     ..valid
@@ -5435,5 +5528,199 @@ mod tests {
             tap(&map, fb.frame_width() as u16 / 2, 100),
             Some(UiAction::LegacyButton(app_core::Button::Confirm))
         );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn chapters_hit_map_gates_open_on_selectable_chapter() {
+        let tap = |map: &HitMap, x, y| {
+            map.route_gesture(app_core::touch::GestureEvent::Tap {
+                contact: app_core::touch::ContactIdentity {
+                    id: 1,
+                    frame_epoch: 1,
+                },
+                start: app_core::touch::TouchPoint::new(x, y),
+                end: app_core::touch::TouchPoint::new(x, y),
+            })
+        };
+        let swipe = |map: &HitMap, direction| {
+            map.route_gesture(app_core::touch::GestureEvent::Swipe {
+                contact: app_core::touch::ContactIdentity {
+                    id: 1,
+                    frame_epoch: 1,
+                },
+                direction,
+                start: app_core::touch::TouchPoint::new(300, 300),
+                end: app_core::touch::TouchPoint::new(300, 200),
+            })
+        };
+        let rail_point = |layout: ShellLayout, fb: &Framebuffer, slot: usize| -> (u16, u16) {
+            if layout.portrait {
+                let pos = if layout.pages_left {
+                    match slot {
+                        0 => 2,
+                        1 => 3,
+                        2 => 0,
+                        _ => 1,
+                    }
+                } else {
+                    slot
+                };
+                let fw = fb.frame_width() as u16;
+                let x = match pos {
+                    0 => rail_midpoint(160) / 2,
+                    1 => (rail_midpoint(160) + rail_midpoint(240)) / 2,
+                    2 => (rail_midpoint(240) + rail_midpoint(320)) / 2,
+                    _ => (rail_midpoint(320) + fw) / 2,
+                };
+                (x, (layout.frame_height - 24) as u16)
+            } else {
+                let x = if layout.mirrored {
+                    MIRRORED_RAIL_X + 20
+                } else {
+                    40
+                };
+                (x, layout.key_pos(slot) as u16)
+            }
+        };
+
+        let sample_chapters = [
+            UiTocItem {
+                title: "Chapter 1",
+                level: 1,
+                page: 1,
+                has_subsections: true,
+                expanded: false,
+                is_subsection: false,
+                chapter: 0,
+            },
+            UiTocItem {
+                title: "Section 1.1",
+                level: 2,
+                page: 3,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: true,
+                chapter: 1,
+            },
+        ];
+        let hidden_only = [sample_chapters[1]];
+
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::PortraitButtonsRight,
+        ] {
+            for pages_left in [false, true] {
+                let mut fb = Framebuffer::new();
+                fb.set_frame(frame_for(orientation));
+                let mut fb_plain = Framebuffer::new();
+                fb_plain.set_frame(frame_for(orientation));
+                let mut map = HitMap::EMPTY;
+
+                let mut base = rescan_shell(orientation, None);
+                base.view = UiView::Chapters;
+                base.front_pages_left = pages_left;
+                base.library_move_pending = false;
+                base.library_rescanning = false;
+                let mut layout = ShellLayout::for_orientation(orientation);
+                layout.pages_left = pages_left;
+
+                let p0 = rail_point(layout, &fb, 0);
+                let p1 = rail_point(layout, &fb, 1);
+                let p2 = rail_point(layout, &fb, 2);
+                let p3 = rail_point(layout, &fb, 3);
+
+                // 1. Empty TOC, selection past total, and zero visible chapters keep only Close + Back swipe.
+                for (chapters, total, selection) in [
+                    (&[][..], 0u16, 0u16),
+                    (&sample_chapters[..], 2u16, 5u16),
+                    (&hidden_only[..], 1u16, 0u16),
+                ] {
+                    let shell = UiShell {
+                        chapters,
+                        chapters_total: total,
+                        selection,
+                        ..base
+                    };
+                    render_shell(&mut fb_plain, &shell);
+                    render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                    assert_eq!(fb.bytes(), fb_plain.bytes());
+                    assert_eq!(
+                        tap(&map, p0.0, p0.1),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(tap(&map, p1.0, p1.1), None);
+                    assert_eq!(tap(&map, p2.0, p2.1), None);
+                    assert_eq!(tap(&map, p3.0, p3.1), None);
+                    assert_eq!(
+                        swipe(&map, app_core::touch::SwipeDirection::Up),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(swipe(&map, app_core::touch::SwipeDirection::Left), None);
+                }
+
+                // 2. Selection pointing at a hidden collapsed subsection keeps Nav/Close, disables Open.
+                let hidden_selection = UiShell {
+                    chapters: &sample_chapters,
+                    chapters_total: 2,
+                    selection: 1,
+                    chapters_expanded: None,
+                    ..base
+                };
+                render_shell(&mut fb_plain, &hidden_selection);
+                render_shell_with_hit_map(&mut fb, &hidden_selection, &mut map);
+                assert_eq!(fb.bytes(), fb_plain.bytes());
+                assert_eq!(
+                    tap(&map, p0.0, p0.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Back))
+                );
+                assert_eq!(tap(&map, p1.0, p1.1), None);
+                assert_eq!(
+                    tap(&map, p2.0, p2.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Previous))
+                );
+                assert_eq!(
+                    tap(&map, p3.0, p3.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+                assert_eq!(
+                    swipe(&map, app_core::touch::SwipeDirection::Left),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+
+                // 3. Visible selectable chapter registers all four rail keys including Open.
+                let valid = UiShell {
+                    chapters: &sample_chapters,
+                    chapters_total: 2,
+                    selection: 0,
+                    ..base
+                };
+                render_shell(&mut fb_plain, &valid);
+                render_shell_with_hit_map(&mut fb, &valid, &mut map);
+                assert_eq!(fb.bytes(), fb_plain.bytes());
+                assert_eq!(
+                    tap(&map, p0.0, p0.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Back))
+                );
+                assert_eq!(
+                    tap(&map, p1.0, p1.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Confirm))
+                );
+                assert_eq!(
+                    tap(&map, p2.0, p2.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Previous))
+                );
+                assert_eq!(
+                    tap(&map, p3.0, p3.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+                assert_eq!(
+                    swipe(&map, app_core::touch::SwipeDirection::Left),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+            }
+        }
     }
 }
