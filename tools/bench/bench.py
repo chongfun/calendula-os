@@ -1954,7 +1954,10 @@ def print_duration(label: str, data: list[int]) -> None:
         return
     median = statistics.median(data)
     p95 = percentile(data, 95)
-    print(f"{label:14} median={median:.0f}ms p95={p95:.0f}ms min={min(data)}ms max={max(data)}ms")
+    print(
+        f"{label:14} median={median:.0f}ms p95={p95:.0f}ms "
+        f"min={min(data)}ms max={max(data)}ms (n={len(data)})"
+    )
 
 
 def prestage_values(events: list[dict[str, Any]]) -> list[int]:
