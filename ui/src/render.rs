@@ -633,9 +633,8 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     }
     let in_folder = !shell.library_folder.is_empty();
     let rail = library_rail(in_folder, shell.library_menu, shell.library_move_pending);
-    let has_entries = shell.library_status == UiLibraryStatus::Ready
-        && shell.library_total > 0
-        && !shell.library_entries.is_empty();
+    let has_listing = shell.library_status == UiLibraryStatus::Ready && shell.library_total > 0;
+    let has_entries = has_listing && !shell.library_entries.is_empty();
     let total = shell.library_total as usize;
     let selected_index = (shell.selection as usize).min(total.saturating_sub(1));
     let window_start = shell.library_window_start as usize;
@@ -705,7 +704,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
                 2,
                 "previous",
                 false,
-                if has_entries {
+                if has_listing {
                     hit_map
                 } else {
                     &mut no_hit_map
@@ -717,7 +716,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
                 3,
                 "next",
                 false,
-                if has_entries {
+                if has_listing {
                     hit_map
                 } else {
                     &mut no_hit_map
@@ -725,7 +724,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             );
             #[cfg(feature = "touch-ui")]
             if let Some(sink) = hit_map.as_mut() {
-                sink.map.set_swipe(if has_entries {
+                sink.map.set_swipe(if has_listing {
                     SwipePolicy::LEGACY_NAV
                 } else {
                     SwipePolicy::BACK_ONLY
@@ -919,6 +918,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         shell.library_move_pending,
         shell.library_rescanning,
     );
+    let selected_is_book = selected_entry.is_some_and(|entry| !entry.is_folder);
     match footer_line {
         LibraryFooterLine::Note => match shell.library_menu {
             app_core::LibraryMenu::Busy {
@@ -941,19 +941,25 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         },
         LibraryFooterLine::Rescanning => rescan_footer(fb, layout, shell.library_rescan_percent),
         LibraryFooterLine::Position => position_footer(fb, layout, selected_index + 1, total),
-        LibraryFooterLine::Hint => library_footer(
-            fb,
-            layout,
-            selected_index + 1,
-            total,
-            shell.frontlight_available,
-        ),
+        LibraryFooterLine::Hint => {
+            if selected_is_book {
+                library_footer(
+                    fb,
+                    layout,
+                    selected_index + 1,
+                    total,
+                    shell.frontlight_available,
+                );
+            } else {
+                position_footer(fb, layout, selected_index + 1, total);
+            }
+        }
     }
     #[cfg(feature = "touch-ui")]
     if let Some(sink) = hit_map.as_mut() {
         if matches!(rail, LibraryRail::Live { .. })
             && matches!(footer_line, LibraryFooterLine::Hint)
-            && selected_entry.is_some_and(|entry| !entry.is_folder)
+            && selected_is_book
         {
             let (content_x0, content_x1) = content_x_span(layout);
             let hint_top = if layout.portrait {
@@ -5196,14 +5202,13 @@ mod tests {
                 let p2 = rail_point(layout, &fb, 2);
                 let p3 = rail_point(layout, &fb, 3);
 
-                // 1. Unavailable statuses & zero-entry Ready lists preserve Back + Back swipe only.
+                // 1. Unavailable statuses & logically empty lists preserve Back + Back swipe only.
                 for (status, total, list) in [
                     (UiLibraryStatus::NotScanned, 0, &[][..]),
                     (UiLibraryStatus::Scanning, 0, &[][..]),
                     (UiLibraryStatus::Error, 0, &[][..]),
                     (UiLibraryStatus::Empty, 0, &[][..]),
                     (UiLibraryStatus::Ready, 0, &[][..]),
-                    (UiLibraryStatus::Ready, 1, &[][..]),
                 ] {
                     let shell = UiShell {
                         library_status: status,
@@ -5261,6 +5266,47 @@ mod tests {
                     }
                 }
 
+                // 1b. Ready non-empty folder whose page read failed (`library_entries` empty) keeps
+                // Previous/Next + LEGACY_NAV active for touch retry while disabling Open and stale Sheet.
+                let failed_page_shell = UiShell {
+                    library_status: UiLibraryStatus::Ready,
+                    library_total: 1,
+                    library_entries: &[][..],
+                    library_menu: app_core::LibraryMenu::None,
+                    ..base
+                };
+                render_shell_with_hit_map(&mut fb, &failed_page_shell, &mut map);
+                assert_eq!(
+                    tap(&map, p0.0, p0.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Back))
+                );
+                assert_eq!(tap(&map, p1.0, p1.1), None);
+                assert_eq!(
+                    tap(&map, p2.0, p2.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Previous))
+                );
+                assert_eq!(
+                    tap(&map, p3.0, p3.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+                assert_eq!(
+                    swipe(&map, app_core::touch::SwipeDirection::Left),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+                let failed_page_sheet = UiShell {
+                    library_menu: app_core::LibraryMenu::Sheet { row: 0 },
+                    ..failed_page_shell
+                };
+                render_shell_with_hit_map(&mut fb, &failed_page_sheet, &mut map);
+                assert_eq!(map.modal, TouchModal::None);
+                assert_eq!(tap(&map, p1.0, p1.1), None);
+                assert_eq!(tap(&map, p2.0, p2.1), None);
+                assert_eq!(tap(&map, p3.0, p3.1), None);
+                assert!(!map.targets().iter().any(|t| matches!(
+                    t.tap,
+                    Some(UiAction::LibrarySheetAction { .. } | UiAction::DismissLibraryModal)
+                )));
+
                 let book_and_folder = [
                     entries[0],
                     crate::UiLibraryRow {
@@ -5287,16 +5333,31 @@ mod tests {
                 );
 
                 // 2. Ready list with missing selected entry in nonempty window keeps Nav + row gutters,
-                // but disables Open and the footer sheet hint.
+                // but disables Open and omits the book-actions footer hint and target.
                 let missing_selected = UiShell {
                     library_status: UiLibraryStatus::Ready,
                     library_entries: &entries,
                     library_window_start: 1,
                     library_total: 2,
                     selection: 0,
+                    frontlight_available: true,
                     ..base
                 };
                 render_shell_with_hit_map(&mut fb, &missing_selected, &mut map);
+                let mut fb_no_fl = Framebuffer::new();
+                fb_no_fl.set_frame(frame_for(orientation));
+                render_shell(
+                    &mut fb_no_fl,
+                    &UiShell {
+                        frontlight_available: false,
+                        ..missing_selected
+                    },
+                );
+                assert_eq!(
+                    fb.bytes(),
+                    fb_no_fl.bytes(),
+                    "off-window selection uses plain position footer without book-actions hint"
+                );
                 assert_eq!(
                     tap(&map, p0.0, p0.1),
                     Some(UiAction::LegacyButton(app_core::Button::Back))
@@ -5324,16 +5385,29 @@ mod tests {
                     Some(UiAction::LegacyButton(app_core::Button::Next))
                 );
 
-                // 3. Ready + valid selected book restores full rail, footer hint, nav swipes, and sheet.
+                // 3. Ready + valid selected book restores full rail, footer hint + target, nav swipes, and sheet.
                 let valid = UiShell {
                     library_status: UiLibraryStatus::Ready,
                     library_entries: &book_and_folder,
                     library_window_start: 0,
                     library_total: 2,
                     selection: 0,
+                    frontlight_available: true,
                     ..base
                 };
                 render_shell_with_hit_map(&mut fb, &valid, &mut map);
+                render_shell(
+                    &mut fb_no_fl,
+                    &UiShell {
+                        frontlight_available: false,
+                        ..valid
+                    },
+                );
+                assert_ne!(
+                    fb.bytes(),
+                    fb_no_fl.bytes(),
+                    "selected resident book draws touch-specific footer hint when frontlight_available"
+                );
                 assert_eq!(
                     tap(&map, p1.0, p1.1),
                     Some(UiAction::LegacyButton(app_core::Button::Confirm))
@@ -5343,12 +5417,26 @@ mod tests {
                     Some(UiAction::OpenLibraryActionsSheet)
                 );
 
-                // Selecting a folder keeps Back, Open, and book-row gutters, but omits the footer hint.
+                // Selecting a folder keeps Back, Open, and book-row gutters, but omits both the
+                // book-actions footer hint and OpenLibraryActionsSheet target.
                 let folder_selected = UiShell {
                     selection: 1,
+                    frontlight_available: true,
                     ..valid
                 };
                 render_shell_with_hit_map(&mut fb, &folder_selected, &mut map);
+                render_shell(
+                    &mut fb_no_fl,
+                    &UiShell {
+                        frontlight_available: false,
+                        ..folder_selected
+                    },
+                );
+                assert_eq!(
+                    fb.bytes(),
+                    fb_no_fl.bytes(),
+                    "folder selection uses plain position footer without book-actions hint"
+                );
                 assert_eq!(
                     tap(&map, p0.0, p0.1),
                     Some(UiAction::LegacyButton(app_core::Button::Back))
