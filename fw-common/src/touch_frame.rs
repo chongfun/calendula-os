@@ -10,6 +10,7 @@ use embassy_sync::blocking_mutex::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublishedFrameMeta {
     pub epoch: u32,
+    pub action_epoch: u32,
     pub active: bool,
     pub overflowed: bool,
 }
@@ -17,6 +18,7 @@ pub struct PublishedFrameMeta {
 impl PublishedFrameMeta {
     pub const INACTIVE: Self = Self {
         epoch: 0,
+        action_epoch: 0,
         active: false,
         overflowed: false,
     };
@@ -25,6 +27,8 @@ impl PublishedFrameMeta {
 /// Single critical-section store pairing frame generation, active visibility, and hit metadata.
 pub struct TouchFrameStore {
     epoch: u32,
+    action_epoch: u32,
+    rescan_progress_group: bool,
     active: bool,
     map: HitMap,
 }
@@ -33,6 +37,8 @@ impl TouchFrameStore {
     pub const fn new() -> Self {
         Self {
             epoch: 0,
+            action_epoch: 0,
+            rescan_progress_group: false,
             active: false,
             map: HitMap::EMPTY,
         }
@@ -41,11 +47,37 @@ impl TouchFrameStore {
     pub fn invalidate(&mut self) {
         self.active = false;
         self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_progress_group = false;
+        self.map = HitMap::EMPTY;
+    }
+
+    /// Invalidates active touch polling during a rescan progress repaint while
+    /// preserving the completed-action identity of the active rescan plate.
+    pub fn invalidate_preserving_rescan_action(&mut self) {
+        self.active = false;
+        self.epoch = self.epoch.wrapping_add(1);
         self.map = HitMap::EMPTY;
     }
 
     pub fn publish(&mut self, map: &HitMap) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_progress_group = false;
+        self.map = *map;
+        self.active = !map.overflowed();
+    }
+
+    /// Publishes a Library rescan plate. When `progress_only` is true inside an
+    /// active rescan group, `action_epoch` stays pinned to the initial rescan
+    /// plate so already-queued `Back` actions survive percentage redraws while
+    /// `epoch` still advances across every panel flush.
+    pub fn publish_rescan_plate(&mut self, map: &HitMap, progress_only: bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if !progress_only || !self.rescan_progress_group {
+            self.action_epoch = self.epoch;
+        }
+        self.rescan_progress_group = !map.overflowed();
         self.map = *map;
         self.active = !map.overflowed();
     }
@@ -53,6 +85,7 @@ impl TouchFrameStore {
     pub const fn meta(&self) -> PublishedFrameMeta {
         PublishedFrameMeta {
             epoch: self.epoch,
+            action_epoch: self.action_epoch,
             active: self.active,
             overflowed: self.map.overflowed(),
         }
@@ -85,9 +118,21 @@ pub fn invalidate_touch_frame() {
     });
 }
 
+pub fn invalidate_touch_frame_for_rescan_progress() {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().invalidate_preserving_rescan_action();
+    });
+}
+
 pub fn publish_touch_frame(map: &HitMap) {
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
         cell.borrow_mut().publish(map);
+    });
+}
+
+pub fn publish_touch_frame_for_rescan_plate(map: &HitMap, progress_only: bool) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().publish_rescan_plate(map, progress_only);
     });
 }
 
@@ -139,6 +184,7 @@ mod tests {
         assert!(meta.active);
         assert!(!meta.overflowed);
         assert_eq!(meta.epoch, 1);
+        assert_eq!(meta.action_epoch, 1);
         assert_eq!(store.snapshot(&mut out), Some(meta));
         assert!(matches!(
             out.hit_test(TouchPoint::new(50, 770)),
@@ -146,7 +192,7 @@ mod tests {
         ));
         assert!(matches!(
             store.snapshot(&mut out),
-            Some(m) if m.epoch == 1
+            Some(m) if m.epoch == 1 && m.action_epoch == 1
         ));
 
         store.invalidate();
@@ -154,6 +200,7 @@ mod tests {
             store.meta(),
             PublishedFrameMeta {
                 epoch: 2,
+                action_epoch: 2,
                 active: false,
                 overflowed: false,
             }
@@ -180,11 +227,59 @@ mod tests {
             store.meta(),
             PublishedFrameMeta {
                 epoch: 3,
+                action_epoch: 3,
                 active: false,
                 overflowed: true,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
+    }
+
+    #[test]
+    fn rescan_progress_preserves_action_epoch_while_fencing_flushes() {
+        let mut store = TouchFrameStore::new();
+        let mut plate = HitMap::EMPTY;
+        plate.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Library,
+            TouchModal::LibraryHeld,
+        );
+        plate.push(HitTarget::tap_only(
+            Rect::new(0, 750, 120, 48),
+            UiAction::LegacyButton(Button::Back),
+        ));
+        plate.set_swipe(SwipePolicy::BACK_ONLY);
+
+        store.publish_rescan_plate(&plate, false);
+        let initial = store.meta();
+        assert!(initial.active);
+        assert_eq!(initial.epoch, 1);
+        assert_eq!(initial.action_epoch, 1);
+
+        // Progress flush invalidates polling mid-flush without resetting action_epoch.
+        store.invalidate_preserving_rescan_action();
+        let mid_flush = store.meta();
+        assert!(!mid_flush.active);
+        assert_eq!(mid_flush.epoch, 2);
+        assert_eq!(mid_flush.action_epoch, 1);
+
+        // Progress completion advances poll epoch while keeping initial action_epoch.
+        store.publish_rescan_plate(&plate, true);
+        let progress = store.meta();
+        assert!(progress.active);
+        assert_eq!(progress.epoch, 3);
+        assert_eq!(progress.action_epoch, 1);
+
+        // Replacement screen invalidation + publish assigns a new action_epoch.
+        store.invalidate();
+        let replaced_flush = store.meta();
+        assert!(!replaced_flush.active);
+        assert_eq!(replaced_flush.action_epoch, 4);
+        store.publish(&plate);
+        let replaced = store.meta();
+        assert!(replaced.active);
+        assert_eq!(replaced.epoch, 5);
+        assert_eq!(replaced.action_epoch, 5);
     }
 
     #[test]

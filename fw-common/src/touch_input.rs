@@ -125,7 +125,7 @@ impl TouchPollController {
             let action = self
                 .active_map
                 .route_gesture(ev)
-                .map(|act| (act, post_meta.epoch));
+                .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
                 record_physical_activity: false,
@@ -173,7 +173,7 @@ impl TouchPollController {
             let action = ev
                 .filter(|e| e.contact().frame_epoch == expected_epoch)
                 .and_then(|e| self.active_map.route_gesture(e))
-                .map(|act| (act, expected_epoch));
+                .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
                 record_physical_activity: false,
@@ -243,7 +243,7 @@ impl TouchPollController {
         let action = ev
             .filter(|e| e.contact().frame_epoch == snap_meta.epoch)
             .and_then(|e| self.active_map.route_gesture(e))
-            .map(|act| (act, snap_meta.epoch));
+            .map(|act| (act, snap_meta.action_epoch));
         TouchPollOutcome {
             action,
             record_physical_activity: true,
@@ -289,7 +289,7 @@ impl TouchPollController {
                         return self
                             .active_map
                             .route_gesture(ev)
-                            .map(|act| (act, expected_epoch));
+                            .map(|act| (act, post_meta.action_epoch));
                     }
                     GestureEvent::LongPress { .. } => {
                         self.active_epoch = None;
@@ -297,7 +297,7 @@ impl TouchPollController {
                         return self
                             .active_map
                             .route_gesture(ev)
-                            .map(|act| (act, expected_epoch));
+                            .map(|act| (act, post_meta.action_epoch));
                     }
                     _ => return None,
                 }
@@ -1363,5 +1363,58 @@ mod tests {
             next_up.action,
             Some((UiAction::LegacyButton(Button::Previous), epoch1.epoch))
         );
+    }
+
+    #[test]
+    fn rescan_progress_preserves_back_action_epoch_across_progress_repaints() {
+        let mut store = TouchFrameStore::new();
+        let mut plate = HitMap::EMPTY;
+        plate.reset(
+            DisplayOrientation::LandscapeButtonsTop,
+            AppView::Library,
+            app_core::touch::TouchModal::LibraryHeld,
+        );
+        plate.push(HitTarget::tap_only(
+            app_core::touch::Rect::new(0, 0, 120, 120),
+            UiAction::LegacyButton(Button::Back),
+        ));
+        store.publish_rescan_plate(&plate, false);
+        let start_meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+
+        // Tap Back against the initial rescan plate -> carries initial action_epoch.
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            100,
+            start_meta,
+            start_meta,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let released = ctrl.on_sample(
+            None,
+            130,
+            start_meta,
+            start_meta,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            released.action,
+            Some((
+                UiAction::LegacyButton(Button::Back),
+                start_meta.action_epoch
+            ))
+        );
+
+        // Progress repaint advances `epoch` while preserving `action_epoch`, so the
+        // queued Back action still validates against `store.meta().action_epoch`.
+        store.invalidate_preserving_rescan_action();
+        let mid_flush = store.meta();
+        assert!(!mid_flush.active);
+        store.publish_rescan_plate(&plate, true);
+        let progress_meta = store.meta();
+        assert_ne!(progress_meta.epoch, start_meta.epoch);
+        assert_eq!(progress_meta.action_epoch, start_meta.action_epoch);
     }
 }

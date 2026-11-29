@@ -766,6 +766,7 @@ pub async fn run(
                                 &mut refresh_planner,
                                 loading_request,
                                 hit_map,
+                                PlateMode::Standard,
                             )
                             .await;
                         }
@@ -793,8 +794,16 @@ pub async fn run(
                                 portrait,
                             );
                             crate::views::render_with_hit_map(fb, note, sd_library, hit_map);
-                            flush_plate(&mut epd, fb, prev_fb, &mut refresh_planner, note, hit_map)
-                                .await;
+                            flush_plate(
+                                &mut epd,
+                                fb,
+                                prev_fb,
+                                &mut refresh_planner,
+                                note,
+                                hit_map,
+                                PlateMode::RescanStart,
+                            )
+                            .await;
                         }
                         owed_rescan = Some(owed);
                     }
@@ -804,6 +813,13 @@ pub async fn run(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlateMode {
+    Standard,
+    RescanStart,
+    RescanProgress,
+}
+
 async fn flush_plate(
     epd: &mut Epd,
     fb: &Framebuffer,
@@ -811,25 +827,36 @@ async fn flush_plate(
     refresh_planner: &mut RefreshPlanner,
     request: RenderRequest,
     hit_map: &ui::hit_map::HitMap,
+    plate_mode: PlateMode,
 ) {
+    let publish_plate = |map: &ui::hit_map::HitMap| match plate_mode {
+        PlateMode::Standard => fw_common::publish_touch_frame(map),
+        PlateMode::RescanStart => fw_common::publish_touch_frame_for_rescan_plate(map, false),
+        PlateMode::RescanProgress => fw_common::publish_touch_frame_for_rescan_plate(map, true),
+    };
     let mode = refresh_planner.mode_for_frame(request, false);
     if refresh_planner.screen_on()
         && refresh_planner.last_request().is_some()
         && mode == RefreshMode::Fast
         && fb.bytes() == prev_fb.bytes()
     {
-        fw_common::publish_touch_frame(hit_map);
+        publish_plate(hit_map);
         return;
     }
     // A storage-driven loading or rescan plate replaces the interactive view;
     // invalidate touch targets before touching the panel so in-flight touches
-    // cannot select a row from the obscured list.
-    fw_common::invalidate_touch_frame();
+    // cannot select a row from the obscured list. Progress updates within the
+    // same rescan preserve the completed-Back action identity while advancing `epoch`.
+    if plate_mode == PlateMode::RescanProgress {
+        fw_common::invalidate_touch_frame_for_rescan_progress();
+    } else {
+        fw_common::invalidate_touch_frame();
+    }
     if display_flush::flush(epd, fb, prev_fb, mode, false, false)
         .await
         .is_ok()
     {
-        fw_common::publish_touch_frame(hit_map);
+        publish_plate(hit_map);
         if request.view == AppView::Reading {
             refresh_planner.record_loading_plate(request, mode);
         } else {
@@ -867,6 +894,7 @@ impl crate::sd_session::SessionPainter for RescanPainter<'_> {
                 self.refresh_planner,
                 request,
                 self.hit_map,
+                PlateMode::RescanProgress,
             ),
             &self.waker,
         );

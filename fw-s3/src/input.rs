@@ -336,7 +336,7 @@ fn emit_toggle_frontlight(last_battery: Option<(u16, u8)>) {
 
 fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
     let meta = fw_common::published_touch_frame_meta();
-    if !meta.active || meta.overflowed || meta.epoch != frame_epoch {
+    if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
         return;
     }
     fw_common::note_button_press();

@@ -2088,6 +2088,24 @@ pub fn apply_build_outcome(
     }
 }
 
+fn emit_chapters_loaded(
+    host: &mut impl Host,
+    sd_library: &ReaderStore,
+    request_id: u32,
+    book_id: u32,
+) {
+    host.send_loaded(&LibraryEvent::ChaptersLoaded {
+        request_id,
+        book_id,
+        pages: sd_library.advertised_page_count(),
+        complete: !sd_library.book_index_is_partial(),
+        chapters: sd_library.chapter_count_for_ui(),
+        current_chapter: sd_library.current_chapter(),
+        chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
+        chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
+    });
+}
+
 /// Apply one admitted storage command, updating the store and reporting
 /// outcomes through `host`. `portrait` selects the folder listing's layout.
 /// A stale pick whose progress flush succeeds is announced and retained in
@@ -2144,6 +2162,13 @@ pub fn handle_storage_command(
                     request_id,
                     ok: false,
                 });
+            }
+            StorageCommand::LoadChapters {
+                request_id,
+                book_id,
+                ..
+            } if request_id == host.latest_reader_request_id() => {
+                emit_chapters_loaded(host, sd_library, request_id, book_id);
             }
             _ => {}
         }
@@ -2787,16 +2812,7 @@ pub fn handle_storage_command(
             // Re-render the overview with the full list resident, syncing the
             // selection range to the full chapter count. The reader has not
             // moved, so the app's own page stands.
-            host.send_loaded(&LibraryEvent::ChaptersLoaded {
-                request_id,
-                book_id,
-                pages: sd_library.advertised_page_count(),
-                complete: !sd_library.book_index_is_partial(),
-                chapters: sd_library.chapter_count_for_ui(),
-                current_chapter: sd_library.current_chapter(),
-                chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
-                chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
-            });
+            emit_chapters_loaded(host, sd_library, request_id, book_id);
         }
         StorageCommand::JumpChapter {
             request_id,
@@ -3937,6 +3953,68 @@ mod tests {
             host.last_loaded,
             Some(LibraryEvent::ChaptersLoaded {
                 request_id: 77,
+                book_id: ev_book,
+                ..
+            }) if ev_book == book_id
+        ));
+
+        // Sync-session refusal of the active LoadChapters still emits matching ChaptersLoaded,
+        // whereas superseded requests emit nothing.
+        host.last_loaded = None;
+        host.latest_request = 88;
+        sync_session = SyncSession::Loaned;
+        handle_storage_command(
+            StorageCommand::LoadChapters {
+                request_id: 77,
+                book_id,
+                index: 0,
+            },
+            &mut card,
+            &mut host,
+            &mut sd_library,
+            &mut font_metrics,
+            &mut scratch,
+            &mut sync_session,
+            &mut pending_progress,
+            &mut last_progress_write,
+            &mut state_restored,
+            &mut background_build,
+            &mut pending_place,
+            &mut catalog_refresh,
+            true,
+            &mut pending_rescan,
+            &mut frontlight,
+        );
+        assert_eq!(host.loaded_count, 1);
+        assert!(host.last_loaded.is_none());
+
+        handle_storage_command(
+            StorageCommand::LoadChapters {
+                request_id: 88,
+                book_id,
+                index: 0,
+            },
+            &mut card,
+            &mut host,
+            &mut sd_library,
+            &mut font_metrics,
+            &mut scratch,
+            &mut sync_session,
+            &mut pending_progress,
+            &mut last_progress_write,
+            &mut state_restored,
+            &mut background_build,
+            &mut pending_place,
+            &mut catalog_refresh,
+            true,
+            &mut pending_rescan,
+            &mut frontlight,
+        );
+        assert_eq!(host.loaded_count, 2);
+        assert!(matches!(
+            host.last_loaded,
+            Some(LibraryEvent::ChaptersLoaded {
+                request_id: 88,
                 book_id: ev_book,
                 ..
             }) if ev_book == book_id

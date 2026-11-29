@@ -783,7 +783,7 @@ fn touch_event_matches_settled_frame(
         && !rendering
         && !render_pending
         && !awaiting_chapter_list
-        && touch_epoch == meta.epoch
+        && touch_epoch == meta.action_epoch
 }
 
 /// Whether an input changed the light, regardless of whether it came from
@@ -1799,6 +1799,7 @@ mod frontlight_progress_tests {
 
         let ok = PublishedFrameMeta {
             epoch: 5,
+            action_epoch: 5,
             active: true,
             overflowed: false,
         };
@@ -1806,6 +1807,19 @@ mod frontlight_progress_tests {
         assert!(!allowed(true, false, false, 5, ok));
         assert!(!allowed(false, true, false, 5, ok));
         assert!(!allowed(false, false, false, 4, ok));
+        // Rescan progress updates advance `epoch` while keeping `action_epoch` stable.
+        assert!(allowed(
+            false,
+            false,
+            false,
+            5,
+            PublishedFrameMeta {
+                epoch: 9,
+                action_epoch: 5,
+                active: true,
+                overflowed: false,
+            }
+        ));
         // A prior Reading render may publish and settle after Chapters starts
         // waiting for storage. Its newly published epoch is still ineligible.
         assert!(!allowed(false, false, true, 5, ok));
@@ -1867,6 +1881,7 @@ mod frontlight_progress_tests {
         let book_id = ReaderSource::sd(0).book_id();
         let meta = PublishedFrameMeta {
             epoch: 5,
+            action_epoch: 5,
             active: true,
             overflowed: false,
         };
