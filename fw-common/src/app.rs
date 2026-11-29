@@ -226,13 +226,24 @@ pub async fn run_with_options(
                     continue;
                 }
                 #[cfg(feature = "touch-ui")]
-                if let InputEvent::Touch { frame_epoch, .. } = event {
+                if let InputEvent::Touch {
+                    action,
+                    frame_epoch,
+                } = event
+                {
+                    let meta = crate::published_touch_frame_meta();
                     if !touch_event_matches_settled_frame(
                         rendering,
                         render_pending,
                         chapter_touch_fence.is_active(),
                         frame_epoch,
-                        crate::published_touch_frame_meta(),
+                        meta,
+                    ) && !rescan_back_matches_current_frame(
+                        &state,
+                        chapter_touch_fence.is_active(),
+                        action,
+                        frame_epoch,
+                        meta,
                     ) {
                         // Touch gesture occurred against an unsettled, sleeping,
                         // overflowed, or superseded frame.
@@ -783,6 +794,27 @@ fn touch_event_matches_settled_frame(
         && !rendering
         && !render_pending
         && !awaiting_chapter_list
+        && touch_epoch == meta.action_epoch
+}
+
+/// A completed Back on the current rescan plate can cancel the same pick
+/// even while a battery-only repaint is queued behind the card scan. Unlike
+/// row actions, Back needs no resident row or selection to remain stable.
+#[cfg(feature = "touch-ui")]
+fn rescan_back_matches_current_frame(
+    state: &ReaderState,
+    awaiting_chapter_list: bool,
+    action: app_core::touch::UiAction,
+    touch_epoch: u32,
+    meta: crate::PublishedFrameMeta,
+) -> bool {
+    meta.active
+        && !meta.overflowed
+        && meta.rescan_progress_group
+        && !awaiting_chapter_list
+        && state.view == AppView::Library
+        && state.library_browse.rescanning()
+        && action == app_core::touch::UiAction::LegacyButton(Button::Back)
         && touch_epoch == meta.action_epoch
 }
 
@@ -1802,6 +1834,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
+            rescan_progress_group: false,
         };
         assert!(allowed(false, false, false, 5, ok));
         assert!(!allowed(true, false, false, 5, ok));
@@ -1818,6 +1851,7 @@ mod frontlight_progress_tests {
                 action_epoch: 5,
                 active: true,
                 overflowed: false,
+                rescan_progress_group: true,
             }
         ));
         // A prior Reading render may publish and settle after Chapters starts
@@ -1843,6 +1877,69 @@ mod frontlight_progress_tests {
                 ..ok
             }
         ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn completed_rescan_back_survives_queued_battery_repaint() {
+        use super::{rescan_back_matches_current_frame, touch_event_matches_settled_frame};
+        use app_core::{touch::UiAction, LibraryBrowse};
+
+        let mut state = ReaderState::boot();
+        state.view = AppView::Library;
+        state.library_browse = LibraryBrowse::Choosing {
+            index: 0,
+            request_id: 1,
+            browse_epoch: 0,
+            rescanning: true,
+        };
+        let meta = crate::PublishedFrameMeta {
+            epoch: 9,
+            action_epoch: 5,
+            active: true,
+            overflowed: false,
+            rescan_progress_group: true,
+        };
+        let back = UiAction::LegacyButton(Button::Back);
+
+        assert!(!touch_event_matches_settled_frame(true, false, false, 5, meta));
+        assert!(rescan_back_matches_current_frame(&state, false, back, 5, meta));
+        assert!(!rescan_back_matches_current_frame(&state, false, back, 4, meta));
+        assert!(!rescan_back_matches_current_frame(&state, true, back, 5, meta));
+        assert!(!rescan_back_matches_current_frame(
+            &state,
+            false,
+            UiAction::LegacyButton(Button::Confirm),
+            5,
+            meta
+        ));
+        for invalid in [
+            crate::PublishedFrameMeta {
+                active: false,
+                ..meta
+            },
+            crate::PublishedFrameMeta {
+                overflowed: true,
+                ..meta
+            },
+            crate::PublishedFrameMeta {
+                rescan_progress_group: false,
+                ..meta
+            },
+        ] {
+            assert!(!rescan_back_matches_current_frame(&state, false, back, 5, invalid));
+        }
+        let canceled = state.apply_input(
+            ReducerContext::new(1, 3),
+            InputEvent::Touch {
+                action: back,
+                frame_epoch: 5,
+            },
+        );
+        assert_eq!(canceled.view, AppView::Home);
+        assert!(!rescan_back_matches_current_frame(&canceled, false, back, 5, meta));
+        state.library_browse = LibraryBrowse::Idle;
+        assert!(!rescan_back_matches_current_frame(&state, false, back, 5, meta));
     }
 
     #[cfg(feature = "touch-ui")]
@@ -1884,6 +1981,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
+            rescan_progress_group: false,
         };
         let load_cmd = StorageCommand::LoadChapters {
             request_id: 10,
