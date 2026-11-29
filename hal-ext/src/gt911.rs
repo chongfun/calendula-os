@@ -302,20 +302,6 @@ impl<E> PollError<E> {
     pub const fn new(phase: PollErrorPhase, error: E) -> Self {
         Self { phase, error }
     }
-
-    /// Whether the failure leaves a packet confirmed ready or unacknowledged on
-    /// the GT911 for the next poll.
-    ///
-    /// `PointRead` (`STATUS_BUFFER_READY` observed, `REG_STATUS` intentionally left
-    /// set) and `StatusClear` (unacked ready sample) confirm a retained packet.
-    /// `StatusRead` never read `REG_STATUS`, so an unrelated fresh tap after
-    /// panel settlement must not be suppressed as a retained stale packet.
-    pub const fn may_retain_packet(&self) -> bool {
-        match self.phase {
-            PollErrorPhase::StatusRead => false,
-            PollErrorPhase::PointRead | PollErrorPhase::StatusClear => true,
-        }
-    }
 }
 
 /// Async driver for the GT911 capacitive touch controller.
@@ -703,18 +689,15 @@ mod tests {
 
         let err1 = block_on(gt.poll()).unwrap_err();
         assert_eq!(err1, PollError::new(PollErrorPhase::StatusRead, bus_err));
-        assert!(!err1.may_retain_packet());
 
         let err2 = block_on(gt.poll()).unwrap_err();
         assert_eq!(err2, PollError::new(PollErrorPhase::PointRead, nak_err));
-        assert!(err2.may_retain_packet());
 
         let sample = block_on(gt.poll()).unwrap().unwrap();
         assert_eq!(sample.raw_point, Some(TouchPoint { x: 120, y: 350 }));
 
         let err3 = block_on(gt.poll()).unwrap_err();
         assert_eq!(err3, PollError::new(PollErrorPhase::StatusClear, bus_err));
-        assert!(err3.may_retain_packet());
 
         gt.i2c.assert_exhausted();
     }
