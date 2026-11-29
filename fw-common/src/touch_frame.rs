@@ -13,6 +13,7 @@ pub struct PublishedFrameMeta {
     pub action_epoch: u32,
     pub active: bool,
     pub overflowed: bool,
+    pub rescan_progress_group: bool,
 }
 
 impl PublishedFrameMeta {
@@ -21,6 +22,7 @@ impl PublishedFrameMeta {
         action_epoch: 0,
         active: false,
         overflowed: false,
+        rescan_progress_group: false,
     };
 }
 
@@ -88,6 +90,7 @@ impl TouchFrameStore {
             action_epoch: self.action_epoch,
             active: self.active,
             overflowed: self.map.overflowed(),
+            rescan_progress_group: self.rescan_progress_group,
         }
     }
 
@@ -203,6 +206,7 @@ mod tests {
                 action_epoch: 2,
                 active: false,
                 overflowed: false,
+                rescan_progress_group: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -230,6 +234,7 @@ mod tests {
                 action_epoch: 3,
                 active: false,
                 overflowed: true,
+                rescan_progress_group: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -255,6 +260,7 @@ mod tests {
         assert!(initial.active);
         assert_eq!(initial.epoch, 1);
         assert_eq!(initial.action_epoch, 1);
+        assert!(initial.rescan_progress_group);
 
         // Progress flush invalidates polling mid-flush without resetting action_epoch.
         store.invalidate_preserving_rescan_action();
@@ -269,6 +275,7 @@ mod tests {
         assert!(progress.active);
         assert_eq!(progress.epoch, 3);
         assert_eq!(progress.action_epoch, 1);
+        assert!(progress.rescan_progress_group);
 
         // Replacement screen invalidation + publish assigns a new action_epoch.
         store.invalidate();
@@ -280,6 +287,7 @@ mod tests {
         assert!(replaced.active);
         assert_eq!(replaced.epoch, 5);
         assert_eq!(replaced.action_epoch, 5);
+        assert!(!replaced.rescan_progress_group);
     }
 
     #[test]
