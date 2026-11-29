@@ -274,6 +274,42 @@ impl TouchTransform {
     }
 }
 
+/// Phase within [`Gt911::poll`] where an I2C transport error occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollErrorPhase {
+    StatusRead,
+    PointRead,
+    StatusClear,
+}
+
+/// Transport error returned by [`Gt911::poll`], tagged with the failing phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollError<E> {
+    pub phase: PollErrorPhase,
+    pub error: E,
+}
+
+impl<E> PollError<E> {
+    pub const fn new(phase: PollErrorPhase, error: E) -> Self {
+        Self { phase, error }
+    }
+
+    /// Whether the failure may leave an unread or unacknowledged GT911 sample
+    /// pending for the next poll.
+    ///
+    /// All three poll phases treat packet ownership conservatively: `PointRead`
+    /// intentionally leaves `REG_STATUS` set, `StatusClear` leaves an unacked
+    /// report pending if the write missed the controller, and `StatusRead` may
+    /// fail after a contact already landed during the poll window.
+    pub const fn may_retain_packet(&self) -> bool {
+        match self.phase {
+            PollErrorPhase::StatusRead
+            | PollErrorPhase::PointRead
+            | PollErrorPhase::StatusClear => true,
+        }
+    }
+}
+
 /// Async driver for the GT911 capacitive touch controller.
 pub struct Gt911<I> {
     i2c: I,
@@ -323,14 +359,15 @@ impl<I: I2c> Gt911<I> {
     /// primary point from [`REG_FIRST_POINT`] if `count > 0`, clears
     /// [`REG_STATUS`] to `0`, and returns the decoded [`TouchSample`].
     ///
-    /// If reading [`REG_FIRST_POINT`] fails, returns the I2C error without
+    /// If reading [`REG_FIRST_POINT`] fails, returns the [`PollError`] without
     /// clearing [`REG_STATUS`] so the pending frame is not lost.
-    pub async fn poll(&mut self) -> Result<Option<TouchSample>, I::Error> {
+    pub async fn poll(&mut self) -> Result<Option<TouchSample>, PollError<I::Error>> {
         let status_reg = REG_STATUS.to_be_bytes();
         let mut status_buf = [0u8; 1];
         self.i2c
             .write_read(self.addr, &status_reg, &mut status_buf)
-            .await?;
+            .await
+            .map_err(|error| PollError::new(PollErrorPhase::StatusRead, error))?;
         let status = status_buf[0];
 
         if (status & STATUS_BUFFER_READY) == 0 {
@@ -344,7 +381,8 @@ impl<I: I2c> Gt911<I> {
             let point_reg = self.transform.first_point_reg().to_be_bytes();
             self.i2c
                 .write_read(self.addr, &point_reg, &mut record)
-                .await?;
+                .await
+                .map_err(|error| PollError::new(PollErrorPhase::PointRead, error))?;
             let raw = self.transform.raw_point(&record);
             (Some(self.transform.map_raw(raw)), Some(raw))
         } else {
@@ -353,7 +391,8 @@ impl<I: I2c> Gt911<I> {
 
         self.i2c
             .write(self.addr, &[status_reg[0], status_reg[1], 0x00])
-            .await?;
+            .await
+            .map_err(|error| PollError::new(PollErrorPhase::StatusClear, error))?;
 
         Ok(Some(TouchSample {
             count,
@@ -592,7 +631,83 @@ mod tests {
             ]),
             TouchTransform::X4_PRO_LANDSCAPE,
         );
-        assert_eq!(block_on(gt.poll()), Err(bus_err));
+        assert_eq!(
+            block_on(gt.poll()),
+            Err(PollError::new(PollErrorPhase::PointRead, bus_err))
+        );
+        gt.i2c.assert_exhausted();
+    }
+
+    #[test]
+    fn poll_tags_status_read_point_retry_and_status_clear_errors() {
+        let bus_err = MockI2cError(ErrorKind::Bus);
+        let nak_err = MockI2cError(ErrorKind::NoAcknowledge(NoAcknowledgeSource::Data));
+        let point_record = make_record(true, 120, 350);
+        let mut gt = Gt911::new(
+            ScriptedI2c::new([
+                // 1. StatusRead fails before checking buffer ready.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Err(bus_err),
+                },
+                // 2. Retry finds ready status, fails on PointRead without clearing 0x814E.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY | 0x01]),
+                },
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x50],
+                    read: Err(nak_err),
+                },
+                // 3. Successful retry reads same retained point and clears status.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY | 0x01]),
+                },
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x50],
+                    read: Ok(point_record.to_vec()),
+                },
+                I2cExpectation::Write {
+                    addr: PRIMARY_ADDR,
+                    data: vec![0x81, 0x4E, 0x00],
+                    result: Ok(()),
+                },
+                // 4. Subsequent poll sees StatusClear error after point read.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY]),
+                },
+                I2cExpectation::Write {
+                    addr: PRIMARY_ADDR,
+                    data: vec![0x81, 0x4E, 0x00],
+                    result: Err(bus_err),
+                },
+            ]),
+            TouchTransform::X4_PRO_LANDSCAPE,
+        );
+
+        let err1 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err1, PollError::new(PollErrorPhase::StatusRead, bus_err));
+        assert!(err1.may_retain_packet());
+
+        let err2 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err2, PollError::new(PollErrorPhase::PointRead, nak_err));
+        assert!(err2.may_retain_packet());
+
+        let sample = block_on(gt.poll()).unwrap().unwrap();
+        assert_eq!(sample.raw_point, Some(TouchPoint { x: 120, y: 350 }));
+
+        let err3 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err3, PollError::new(PollErrorPhase::StatusClear, bus_err));
+        assert!(err3.may_retain_packet());
+
         gt.i2c.assert_exhausted();
     }
 

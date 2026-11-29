@@ -23,11 +23,18 @@ impl TouchPollOutcome {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryOrigin {
+    Frame(PublishedFrameMeta),
+    Suppressed,
+}
+
 /// Stateful per-contact touch controller driven by S3 I2C polls and frame fences.
 pub struct TouchPollController {
     recognizer: TouchRecognizer,
     active_map: HitMap,
     active_epoch: Option<u32>,
+    retry_origin: Option<RetryOrigin>,
     stale_until_lift: bool,
     contact_veto: bool,
     last_contact_report_ms: Option<u32>,
@@ -39,6 +46,7 @@ impl TouchPollController {
             recognizer: TouchRecognizer::new(),
             active_map: HitMap::EMPTY,
             active_epoch: None,
+            retry_origin: None,
             stale_until_lift: false,
             contact_veto: false,
             last_contact_report_ms: None,
@@ -93,6 +101,7 @@ impl TouchPollController {
         let Some(raw) = raw_point else {
             self.contact_veto = false;
             self.last_contact_report_ms = None;
+            self.retry_origin = None;
             if self.stale_until_lift {
                 self.stale_until_lift = false;
                 let _ = self.recognizer.up(None, now_ms);
@@ -173,9 +182,21 @@ impl TouchPollController {
         }
 
         // Fresh touch-down on glass.
+        let retry_origin = self.retry_origin.take();
+        let retry_ok = match retry_origin {
+            None => true,
+            Some(RetryOrigin::Suppressed) => false,
+            Some(RetryOrigin::Frame(origin)) => {
+                origin.active
+                    && !origin.overflowed
+                    && origin.epoch == pre_meta.epoch
+                    && origin.epoch == post_meta.epoch
+            }
+        };
         self.contact_veto = true;
         self.last_contact_report_ms = Some(now_ms);
-        if !pre_meta.active
+        if !retry_ok
+            || !pre_meta.active
             || !post_meta.active
             || pre_meta.epoch != post_meta.epoch
             || post_meta.overflowed
@@ -240,6 +261,7 @@ impl TouchPollController {
         post_meta: PublishedFrameMeta,
     ) -> Option<(UiAction, u32)> {
         self.expire_contact_veto(now_ms);
+        self.retry_origin = None;
         if let Some(expected_epoch) = self.active_epoch {
             if !pre_meta.active
                 || !post_meta.active
@@ -286,7 +308,12 @@ impl TouchPollController {
         None
     }
 
-    pub fn on_transport_error(&mut self) {
+    pub fn on_transport_error(
+        &mut self,
+        pre_meta: PublishedFrameMeta,
+        post_meta: PublishedFrameMeta,
+        may_retain_packet: bool,
+    ) {
         let had_contact = self.active_epoch.take().is_some()
             || self.stale_until_lift
             || self.recognizer.is_active()
@@ -294,6 +321,30 @@ impl TouchPollController {
         if had_contact {
             let _ = self.recognizer.on_error();
             self.stale_until_lift = true;
+            self.retry_origin = None;
+        } else if may_retain_packet {
+            let poll_valid = pre_meta.active
+                && post_meta.active
+                && !pre_meta.overflowed
+                && !post_meta.overflowed
+                && pre_meta.epoch == post_meta.epoch;
+            self.retry_origin = Some(match self.retry_origin {
+                None => {
+                    if poll_valid {
+                        RetryOrigin::Frame(pre_meta)
+                    } else {
+                        RetryOrigin::Suppressed
+                    }
+                }
+                Some(RetryOrigin::Frame(origin))
+                    if poll_valid && origin.epoch == pre_meta.epoch =>
+                {
+                    RetryOrigin::Frame(origin)
+                }
+                Some(RetryOrigin::Frame(_)) | Some(RetryOrigin::Suppressed) => {
+                    RetryOrigin::Suppressed
+                }
+            });
         }
         self.contact_veto = false;
         self.last_contact_report_ms = None;
@@ -307,6 +358,9 @@ impl TouchPollController {
         self.expire_contact_veto(now_ms);
         let was_active = self.active_epoch.take().is_some() || self.recognizer.is_active();
         let _ = self.recognizer.cancel();
+        if self.retry_origin.is_some() {
+            self.retry_origin = Some(RetryOrigin::Suppressed);
+        }
         if clear_veto {
             if self.contact_veto || was_active {
                 self.stale_until_lift = true;
@@ -711,7 +765,7 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        ctrl.on_transport_error();
+        ctrl.on_transport_error(meta, meta, true);
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
     }
@@ -925,7 +979,7 @@ mod tests {
         let mut ctrl = TouchPollController::new();
 
         // Idle GT911 error must not poison a pending retry packet for a fresh touch-down.
-        ctrl.on_transport_error();
+        ctrl.on_transport_error(meta, meta, true);
         assert!(!ctrl.is_stale());
         assert!(!ctrl.contact_veto());
 
@@ -960,7 +1014,7 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        ctrl.on_transport_error();
+        ctrl.on_transport_error(meta, meta, true);
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
         assert_eq!(
@@ -980,6 +1034,248 @@ mod tests {
                 250,
                 meta,
                 meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+        assert!(!ctrl.is_stale());
+    }
+
+    #[test]
+    fn retained_gt911_retry_is_fenced_to_origin_frame_across_epoch_changes() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let epoch1 = store.meta();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let epoch2 = store.meta();
+        let mut ctrl = TouchPollController::new();
+
+        // 1. Cross-frame retry (failed on epoch1, retried on epoch2) is suppressed until clean lift.
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        let down_stale = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            100,
+            epoch2,
+            epoch2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            down_stale,
+            TouchPollOutcome {
+                action: None,
+                record_physical_activity: true,
+                activity_view: None,
+            }
+        );
+        assert!(ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                140,
+                epoch2,
+                epoch2,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+        assert!(!ctrl.is_stale());
+        assert!(!ctrl.contact_veto());
+
+        // Clean tap on epoch2 recovers normally.
+        assert_eq!(
+            ctrl.on_sample(
+                Some(TouchPoint::new(50, 50)),
+                200,
+                epoch2,
+                epoch2,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .activity_view,
+            Some(AppView::Reading)
+        );
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                230,
+                epoch2,
+                epoch2,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .action,
+            Some((UiAction::LegacyButton(Button::Previous), epoch2.epoch))
+        );
+
+        // 2. Repeated failures spanning multiple epochs preserve earliest origin / suppress retry.
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let epoch3 = store.meta();
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        ctrl.on_transport_error(epoch2, epoch2, true);
+        let multi_retry = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            300,
+            epoch3,
+            epoch3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(multi_retry.action, None);
+        assert_eq!(multi_retry.activity_view, None);
+        assert!(ctrl.is_stale());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                320,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+
+        // 3. Frame change during failed poll (pre=epoch2, post=epoch3) suppresses retry on epoch3.
+        ctrl.on_transport_error(epoch2, epoch3, true);
+        let mid_poll_skew = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            400,
+            epoch3,
+            epoch3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(mid_poll_skew.activity_view, None);
+        assert!(ctrl.is_stale());
+        let _ = ctrl.on_sample(
+            None,
+            420,
+            epoch3,
+            epoch3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+
+        // 4. Inactive or overflowed origin frame suppresses retry even once active frame settles.
+        let inactive = PublishedFrameMeta {
+            active: false,
+            ..epoch1
+        };
+        let overflowed = PublishedFrameMeta {
+            overflowed: true,
+            ..epoch1
+        };
+        for bad_origin in [inactive, overflowed] {
+            ctrl.on_transport_error(bad_origin, bad_origin, true);
+            let bad_retry = ctrl.on_sample(
+                Some(TouchPoint::new(50, 50)),
+                500,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
+            assert_eq!(bad_retry.activity_view, None);
+            assert!(ctrl.is_stale());
+            let _ = ctrl.on_sample(
+                None,
+                520,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
+        }
+
+        // 5. Ok(None) clears retained-packet retry state so a subsequent tap works.
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        assert_eq!(ctrl.on_no_report(600, epoch3, epoch3), None);
+        assert_eq!(
+            ctrl.on_sample(
+                Some(TouchPoint::new(50, 50)),
+                620,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .activity_view,
+            Some(AppView::Reading)
+        );
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                650,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .action,
+            Some((UiAction::LegacyButton(Button::Previous), epoch3.epoch))
+        );
+
+        // 6. Release packet while retry is pending clears retry state cleanly.
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                700,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+        assert_eq!(
+            ctrl.on_sample(
+                Some(TouchPoint::new(50, 50)),
+                720,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .activity_view,
+            Some(AppView::Reading)
+        );
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                740,
+                epoch3,
+                epoch3,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .action,
+            Some((UiAction::LegacyButton(Button::Previous), epoch3.epoch))
+        );
+
+        // 7. Physical input during pending retry suppresses any pending contact on that frame.
+        ctrl.on_transport_error(epoch3, epoch3, true);
+        ctrl.cancel_for_physical_input(false, 800);
+        let post_phys = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            810,
+            epoch3,
+            epoch3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(post_phys.activity_view, None);
+        assert!(ctrl.is_stale());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                840,
+                epoch3,
+                epoch3,
                 |dst| store.snapshot(dst),
                 identity_map,
             ),

@@ -581,8 +581,8 @@ pub async fn run(mut hw: InputHardware) {
                         }
                     }
                 }
-                Err(_) => {
-                    touch_ctrl.on_transport_error();
+                Err(err) => {
+                    touch_ctrl.on_transport_error(pre_meta, post_meta, err.may_retain_packet());
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if home_key.tick(now_ms) == HomeKeyEvent::SingleTap {
                         emit_home_single_tap(post_phys_ctx, last_battery);
