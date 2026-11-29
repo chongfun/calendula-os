@@ -81,8 +81,9 @@ to "rule 4" or "rule 12" still resolve.
     the appropriate board). The report selects the latest `run_start` by
     default; use `--all` only to pool intentionally comparable captures.
     Quote per-mode `render flush` and `refresh busy` medians with their
-    counts, not a pooled median. Render counts include skipped renders,
-    which are counted separately and excluded from physical flush timings.
+    sample counts (`n` on each duration line), not a pooled median. Render
+    counts include skipped renders, which are counted separately and excluded
+    from physical flush timings.
     Physical refresh counts are BUSY events, including sleep or other
     refreshes without renders; X4 legacy echoes are excluded and legacy-only
     captures are reported separately as mode unknown. On X3, Full and

@@ -5237,7 +5237,9 @@ class RefreshModeReportTests(unittest.TestCase):
         )
         self.assertIn("render modes: Fast=2, FastClean=1", report)
         self.assertIn("skipped renders: Fast=1, FastClean=0", report)
-        self.assertIn("render flush (Fast) median=320ms", report)
+        self.assertIn(
+            "render flush (Fast) median=320ms p95=320ms min=320ms max=320ms (n=1)", report
+        )
         self.assertIn("render flush (FastClean) median=470ms", report)
         self.assertIn("physical refreshes (BUSY events): Fast=1, FastClean=1, PowerDown=2", report)
         self.assertIn("refresh busy (PowerDown (bank=FastClean)) median=310ms", report)
@@ -5254,8 +5256,16 @@ class RefreshModeReportTests(unittest.TestCase):
                 "bench: refresh mode=Full bank=FastClean flush_id=4 busy_ms=340",
             ]
         )
-        self.assertIn("refresh busy (Full (bank=FastClean)) median=320ms", report)
-        self.assertIn("refresh busy (Full (bank=Full)) median=910ms", report)
+        self.assertIn(
+            "refresh busy (Full (bank=FastClean)) median=320ms "
+            "p95=338ms min=300ms max=340ms (n=3)",
+            report,
+        )
+        self.assertIn(
+            "refresh busy (Full (bank=Full)) median=910ms "
+            "p95=919ms min=900ms max=920ms (n=2)",
+            report,
+        )
         self.assertIn("whole Full refreshes: complete=1 unmatched=3 unsplit=0", report)
         self.assertIn("WARNING: incomplete Full capture", report)
 
@@ -5311,6 +5321,11 @@ class RefreshModeReportTests(unittest.TestCase):
         ]
         latest = self.report(lines, board="x4")
         self.assertIn("physical refreshes (legacy, mode unknown): 1", latest)
+        self.assertIn(
+            "refresh busy (legacy, mode unknown) median=600ms "
+            "p95=600ms min=600ms max=600ms (n=1)",
+            latest,
+        )
         self.assertNotIn("physical refreshes (BUSY events)", latest)
         pooled = self.report(lines, board="x4", all_runs=True)
         self.assertIn("physical refreshes (BUSY events): Fast=1, Full=1", pooled)
