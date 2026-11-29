@@ -633,13 +633,32 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     }
     let in_folder = !shell.library_folder.is_empty();
     let rail = library_rail(in_folder, shell.library_menu, shell.library_move_pending);
+    let has_entries = shell.library_status == UiLibraryStatus::Ready
+        && shell.library_total > 0
+        && !shell.library_entries.is_empty();
+    let total = shell.library_total as usize;
+    let selected_index = (shell.selection as usize).min(total.saturating_sub(1));
+    let window_start = shell.library_window_start as usize;
+    let selected_in_window = has_entries
+        && selected_index
+            .checked_sub(window_start)
+            .and_then(|offset| shell.library_entries.get(offset))
+            .is_some();
+    let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
         LibraryRail::Sheet => {
             dash_key(fb, layout, 0, "cancel", false, hit_map);
-            dash_key(fb, layout, 1, "select", true, hit_map);
-            dash_key(fb, layout, 2, "previous", false, hit_map);
-            dash_key(fb, layout, 3, "next", false, hit_map);
+            if has_entries {
+                dash_key(fb, layout, 1, "select", true, hit_map);
+                dash_key(fb, layout, 2, "previous", false, hit_map);
+                dash_key(fb, layout, 3, "next", false, hit_map);
+            } else {
+                #[cfg(feature = "touch-ui")]
+                if let Some(sink) = hit_map.as_mut() {
+                    sink.map.set_swipe(SwipePolicy::BACK_ONLY);
+                }
+            }
         }
         // Only the key that works is drawn; the rest of the rail stays bare
         // for the moment the wait takes.
@@ -665,9 +684,50 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         // acts, so the ordinary rail is honest again.
         LibraryRail::Live { back } => {
             dash_key(fb, layout, 0, back, false, hit_map);
-            dash_key(fb, layout, 1, "open", true, hit_map);
-            dash_key(fb, layout, 2, "previous", false, hit_map);
-            dash_key(fb, layout, 3, "next", false, hit_map);
+            dash_key(
+                fb,
+                layout,
+                1,
+                "open",
+                true,
+                if selected_in_window {
+                    hit_map
+                } else {
+                    &mut no_hit_map
+                },
+            );
+            dash_key(
+                fb,
+                layout,
+                2,
+                "previous",
+                false,
+                if has_entries {
+                    hit_map
+                } else {
+                    &mut no_hit_map
+                },
+            );
+            dash_key(
+                fb,
+                layout,
+                3,
+                "next",
+                false,
+                if has_entries {
+                    hit_map
+                } else {
+                    &mut no_hit_map
+                },
+            );
+            #[cfg(feature = "touch-ui")]
+            if let Some(sink) = hit_map.as_mut() {
+                sink.map.set_swipe(if has_entries {
+                    SwipePolicy::LEGACY_NAV
+                } else {
+                    SwipePolicy::BACK_ONLY
+                });
+            }
         }
     }
     // Inside a folder the screen is that folder, and Back is a level rather
@@ -700,21 +760,15 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         }
         UiLibraryStatus::Ready => {}
     }
-    let total = shell.library_total as usize;
-    if total == 0 || shell.library_entries.is_empty() {
+    if !has_entries {
         centered_note(fb, layout, "no books \u{2014} add EPUB files to /books");
         finish_working_screen(fb, shell, layout);
         return;
     }
 
-    // `selection` and `start` are absolute catalog indices; rows are read out
-    // of the resident window, which the firmware guarantees covers the visible
-    // range. A miss (stale window mid-refill) leaves that row blank rather than
-    // drawing the wrong book.
-    let selected_index = (shell.selection as usize).min(total.saturating_sub(1));
     let start = library_scroll_start(selected_index, total, layout.portrait);
-    let window_start = shell.library_window_start as usize;
     let body = literata(FontStyle::Regular);
+    let _ = &mut no_hit_map;
     let mut y = FIRST_ROW_Y;
     for row in 0..library_visible_rows(layout.portrait) {
         let abs = start + row;
@@ -896,26 +950,25 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     }
     #[cfg(feature = "touch-ui")]
     if let Some(sink) = hit_map.as_mut() {
-        if matches!(rail, LibraryRail::Live { .. }) {
-            sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
-            if matches!(footer_line, LibraryFooterLine::Hint) {
-                let (content_x0, content_x1) = content_x_span(layout);
-                let hint_top = if layout.portrait {
-                    layout.footer_y() - 28
-                } else {
-                    layout.footer_y() - 34
-                };
-                let hint_h = (layout.footer_y() + 17 - hint_top).max(0) as u16;
-                sink.map.push(HitTarget::tap_only(
-                    Rect::new(
-                        content_x0,
-                        hint_top as u16,
-                        content_x1.saturating_sub(content_x0),
-                        hint_h,
-                    ),
-                    UiAction::OpenLibraryActionsSheet,
-                ));
-            }
+        if matches!(rail, LibraryRail::Live { .. })
+            && matches!(footer_line, LibraryFooterLine::Hint)
+        {
+            let (content_x0, content_x1) = content_x_span(layout);
+            let hint_top = if layout.portrait {
+                layout.footer_y() - 28
+            } else {
+                layout.footer_y() - 34
+            };
+            let hint_h = (layout.footer_y() + 17 - hint_top).max(0) as u16;
+            sink.map.push(HitTarget::tap_only(
+                Rect::new(
+                    content_x0,
+                    hint_top as u16,
+                    content_x1.saturating_sub(content_x0),
+                    hint_h,
+                ),
+                UiAction::OpenLibraryActionsSheet,
+            ));
         }
     }
     finish_working_screen(fb, shell, layout);
@@ -5014,7 +5067,7 @@ mod tests {
             swipe(&map, app_core::touch::SwipeDirection::Up),
             Some(UiAction::DismissLibraryModal)
         );
-        // Empty/NotScanned Library exposes only the rail and zero rows.
+        // Empty/NotScanned Library exposes only Back and Back swipe; slots 1..=3 stay inactive.
         sheet_shell.library_menu = app_core::LibraryMenu::None;
         sheet_shell.library_status = UiLibraryStatus::Empty;
         sheet_shell.library_entries = &[];
@@ -5022,6 +5075,221 @@ mod tests {
         render_shell_with_hit_map(&mut fb, &sheet_shell, &mut map);
         assert_eq!(tap(&map, 150, 118), None);
         assert_eq!(swipe(&map, app_core::touch::SwipeDirection::Left), None);
+        assert_eq!(
+            swipe(&map, app_core::touch::SwipeDirection::Up),
+            Some(UiAction::LegacyButton(app_core::Button::Back))
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn library_rail_and_swipe_match_content_availability_matrix() {
+        let tap = |map: &HitMap, x, y| {
+            map.route_gesture(app_core::touch::GestureEvent::Tap {
+                contact: app_core::touch::ContactIdentity {
+                    id: 1,
+                    frame_epoch: 1,
+                },
+                start: app_core::touch::TouchPoint::new(x, y),
+                end: app_core::touch::TouchPoint::new(x, y),
+            })
+        };
+        let swipe = |map: &HitMap, direction| {
+            map.route_gesture(app_core::touch::GestureEvent::Swipe {
+                contact: app_core::touch::ContactIdentity {
+                    id: 1,
+                    frame_epoch: 1,
+                },
+                direction,
+                start: app_core::touch::TouchPoint::new(300, 300),
+                end: app_core::touch::TouchPoint::new(300, 200),
+            })
+        };
+        let entries = [crate::UiLibraryRow {
+            name: "First Book",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "a.epub",
+        }];
+        let rail_point = |layout: ShellLayout, fb: &Framebuffer, slot: usize| -> (u16, u16) {
+            if layout.portrait {
+                let pos = if layout.pages_left {
+                    match slot {
+                        0 => 2,
+                        1 => 3,
+                        2 => 0,
+                        _ => 1,
+                    }
+                } else {
+                    slot
+                };
+                let fw = fb.frame_width() as u16;
+                let x = match pos {
+                    0 => rail_midpoint(160) / 2,
+                    1 => (rail_midpoint(160) + rail_midpoint(240)) / 2,
+                    2 => (rail_midpoint(240) + rail_midpoint(320)) / 2,
+                    _ => (rail_midpoint(320) + fw) / 2,
+                };
+                (x, (layout.frame_height - 24) as u16)
+            } else {
+                let x = if layout.mirrored {
+                    MIRRORED_RAIL_X + 20
+                } else {
+                    40
+                };
+                (x, layout.key_pos(slot) as u16)
+            }
+        };
+
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::PortraitButtonsRight,
+        ] {
+            for pages_left in [false, true] {
+                let mut fb = Framebuffer::new();
+                fb.set_frame(frame_for(orientation));
+                let mut map = HitMap::EMPTY;
+                let mut base = rescan_shell(orientation, None);
+                base.view = UiView::Library;
+                base.front_pages_left = pages_left;
+                base.library_move_pending = false;
+                base.library_rescanning = false;
+                let mut layout = ShellLayout::for_orientation(orientation);
+                layout.pages_left = pages_left;
+
+                let p0 = rail_point(layout, &fb, 0);
+                let p1 = rail_point(layout, &fb, 1);
+                let p2 = rail_point(layout, &fb, 2);
+                let p3 = rail_point(layout, &fb, 3);
+
+                // 1. Unavailable statuses & zero-entry Ready lists preserve Back + Back swipe only.
+                for (status, total, list) in [
+                    (UiLibraryStatus::NotScanned, 0, &[][..]),
+                    (UiLibraryStatus::Scanning, 0, &[][..]),
+                    (UiLibraryStatus::Error, 0, &[][..]),
+                    (UiLibraryStatus::Empty, 0, &[][..]),
+                    (UiLibraryStatus::Ready, 0, &[][..]),
+                    (UiLibraryStatus::Ready, 1, &[][..]),
+                ] {
+                    let shell = UiShell {
+                        library_status: status,
+                        library_total: total,
+                        library_entries: list,
+                        library_menu: app_core::LibraryMenu::None,
+                        ..base
+                    };
+                    render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                    assert_eq!(
+                        tap(&map, p0.0, p0.1),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(tap(&map, p1.0, p1.1), None);
+                    assert_eq!(tap(&map, p2.0, p2.1), None);
+                    assert_eq!(tap(&map, p3.0, p3.1), None);
+                    assert_eq!(
+                        swipe(&map, app_core::touch::SwipeDirection::Up),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(swipe(&map, app_core::touch::SwipeDirection::Left), None);
+
+                    // Stale Sheet on unavailable/empty listing never draws/registers Select, Prev/Next,
+                    // LibrarySheetAction targets, or outside-tap dismissal.
+                    let stale_sheet = UiShell {
+                        library_menu: app_core::LibraryMenu::Sheet { row: 0 },
+                        ..shell
+                    };
+                    render_shell_with_hit_map(&mut fb, &stale_sheet, &mut map);
+                    assert_eq!(map.modal, TouchModal::None);
+                    assert_eq!(
+                        tap(&map, p0.0, p0.1),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(tap(&map, p1.0, p1.1), None);
+                    assert_eq!(tap(&map, p2.0, p2.1), None);
+                    assert_eq!(tap(&map, p3.0, p3.1), None);
+                    assert_eq!(tap(&map, 200, 200), None);
+                    assert!(!map.targets().iter().any(|t| matches!(
+                        t.tap,
+                        Some(UiAction::LibrarySheetAction { .. } | UiAction::DismissLibraryModal)
+                    )));
+                    assert_eq!(
+                        swipe(&map, app_core::touch::SwipeDirection::Up),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                    assert_eq!(swipe(&map, app_core::touch::SwipeDirection::Left), None);
+
+                    // Landscape visual check: stale sheet does not draw Select/Previous/Next labels.
+                    if !layout.portrait {
+                        let mut live_empty_fb = Framebuffer::new();
+                        live_empty_fb.set_frame(frame_for(orientation));
+                        render_shell(&mut live_empty_fb, &shell);
+                        assert_ne!(fb.bytes(), live_empty_fb.bytes());
+                    }
+                }
+
+                // 2. Ready list with missing selected entry in nonempty window keeps Nav but disables Open.
+                let missing_selected = UiShell {
+                    library_status: UiLibraryStatus::Ready,
+                    library_entries: &entries,
+                    library_window_start: 1,
+                    library_total: 2,
+                    selection: 0,
+                    ..base
+                };
+                render_shell_with_hit_map(&mut fb, &missing_selected, &mut map);
+                assert_eq!(
+                    tap(&map, p0.0, p0.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Back))
+                );
+                assert_eq!(tap(&map, p1.0, p1.1), None);
+                assert_eq!(
+                    tap(&map, p2.0, p2.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Previous))
+                );
+                assert_eq!(
+                    tap(&map, p3.0, p3.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+                assert_eq!(
+                    swipe(&map, app_core::touch::SwipeDirection::Left),
+                    Some(UiAction::LegacyButton(app_core::Button::Next))
+                );
+
+                // 3. Ready + valid selected entry restores full rail, nav swipes, and visible sheet.
+                let valid = UiShell {
+                    library_status: UiLibraryStatus::Ready,
+                    library_entries: &entries,
+                    library_window_start: 0,
+                    library_total: 1,
+                    selection: 0,
+                    ..base
+                };
+                render_shell_with_hit_map(&mut fb, &valid, &mut map);
+                assert_eq!(
+                    tap(&map, p1.0, p1.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Confirm))
+                );
+                let visible_sheet = UiShell {
+                    library_menu: app_core::LibraryMenu::Sheet { row: 0 },
+                    ..valid
+                };
+                render_shell_with_hit_map(&mut fb, &visible_sheet, &mut map);
+                assert_eq!(map.modal, TouchModal::LibrarySheet);
+                assert_eq!(
+                    tap(&map, p1.0, p1.1),
+                    Some(UiAction::LegacyButton(app_core::Button::Confirm))
+                );
+                assert_eq!(
+                    swipe(&map, app_core::touch::SwipeDirection::Up),
+                    Some(UiAction::DismissLibraryModal)
+                );
+            }
+        }
     }
 
     #[cfg(feature = "touch-ui")]
