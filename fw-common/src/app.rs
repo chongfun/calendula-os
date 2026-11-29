@@ -64,7 +64,6 @@ pub async fn run_with_options(
     }
     let mut rendering = false;
     let mut render_pending = false;
-    #[cfg(feature = "touch-ui")]
     let mut chapter_touch_fence = ChapterTouchFence::default();
     let mut catalog_refresh_requested = true;
     let mut pending_storage = ParkedStorage::new();
@@ -420,16 +419,13 @@ pub async fn run_with_options(
                 // loaded_index doesn't match the requested book. The chapter
                 // overview is the exception: its list arrives in a beat, so it
                 // waits for that Loaded rather than painting a partial frame.
+                chapter_touch_fence.on_transition(state.view, dispatched.pending_chapters_request);
                 #[cfg(feature = "touch-ui")]
-                {
-                    chapter_touch_fence
-                        .on_transition(state.view, dispatched.pending_chapters_request);
-                    if dispatched.pending_chapters_request.is_some() {
-                        // The panel keeps the previous view (or an interim
-                        // loading/settling frame for a parked request) until
-                        // the matching ChaptersLoaded lands.
-                        crate::invalidate_touch_frame();
-                    }
+                if dispatched.pending_chapters_request.is_some() {
+                    // The panel keeps the previous view (or an interim
+                    // loading/settling frame for a parked request) until
+                    // the matching ChaptersLoaded lands.
+                    crate::invalidate_touch_frame();
                 }
                 if awaiting_chapter_list {
                     render_pending = false;
@@ -607,7 +603,15 @@ pub async fn run_with_options(
             Either4::Third(event) => {
                 // A restore sampled before a later Home toggle or Settings
                 // edit must not reverse that user's frontlight choice.
-                if ignore_stale_frontlight_restore(frontlight_changed_since_boot, &event) {
+                // A stale or abandoned ChaptersLoaded must not overwrite reader
+                // state or draw an outdated chapter list over a newer request.
+                if ignore_stale_frontlight_restore(frontlight_changed_since_boot, &event)
+                    || chapter_touch_fence.ignore_stale_chapters_loaded(
+                        state.view,
+                        state.book_id,
+                        &event,
+                    )
+                {
                     continue;
                 }
                 let rendered = handle_library_event(
@@ -630,7 +634,6 @@ pub async fn run_with_options(
                     &event,
                 )
                 .await;
-                #[cfg(feature = "touch-ui")]
                 chapter_touch_fence.on_library_event(state.view, state.book_id, &event, rendered);
                 if !state.read_request_pending {
                     wake_input_hold_until = None;
@@ -704,16 +707,16 @@ async fn wait_boot_render_deadline(deadline: Option<Instant>) {
 }
 
 /// Tracks the active `LoadChapters` request whose chapter list has not yet
-/// scheduled a replacement `Chapters` render, keeping pre-Chapters hit maps
-/// from acting against `state.view == AppView::Chapters`.
-#[cfg(feature = "touch-ui")]
+/// been folded and scheduled for rendering, ignoring stale/abandoned replies
+/// and keeping pre-Chapters hit maps from acting against
+/// `state.view == AppView::Chapters`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ChapterTouchFence {
     pending_request: Option<u32>,
 }
 
-#[cfg(feature = "touch-ui")]
 impl ChapterTouchFence {
+    #[cfg(feature = "touch-ui")]
     const fn is_active(&self) -> bool {
         self.pending_request.is_some()
     }
@@ -724,6 +727,24 @@ impl ChapterTouchFence {
         } else if let Some(request_id) = pending_chapters_request {
             self.pending_request = Some(request_id);
         }
+    }
+
+    fn ignore_stale_chapters_loaded(
+        &self,
+        view: AppView,
+        book_id: u32,
+        event: &crate::LibraryEvent,
+    ) -> bool {
+        matches!(
+            *event,
+            crate::LibraryEvent::ChaptersLoaded {
+                request_id,
+                book_id: event_book_id,
+                ..
+            } if view != AppView::Chapters
+                || event_book_id != book_id
+                || self.pending_request != Some(request_id)
+        )
     }
 
     fn on_library_event(
@@ -1453,9 +1474,8 @@ struct OpenDispatch {
     /// holds until its `ChaptersLoaded` event schedules the Chapters render.
     awaiting_chapter_list: bool,
     /// Request ID of a `LoadChapters` command accepted (`Sent` or `Parked`) by
-    /// storage so touch stays fenced across interim renders until that request
-    /// settles.
-    #[cfg(feature = "touch-ui")]
+    /// storage so stale/abandoned replies are ignored and touch stays fenced
+    /// across interim renders until that request settles.
     pending_chapters_request: Option<u32>,
 }
 
@@ -1464,12 +1484,9 @@ fn open_dispatch_for_chapters(
     request_id: u32,
     outcome: StorageDispatch,
 ) -> OpenDispatch {
-    #[cfg(not(feature = "touch-ui"))]
-    let _ = request_id;
     let is_chapters = matches!(command, StorageCommand::LoadChapters { .. });
     OpenDispatch {
         awaiting_chapter_list: outcome == StorageDispatch::Sent && is_chapters,
-        #[cfg(feature = "touch-ui")]
         pending_chapters_request: (outcome != StorageDispatch::Rejected && is_chapters)
             .then_some(request_id),
     }
@@ -1535,7 +1552,6 @@ fn dispatch_transition_storage(
     };
     let mut dispatch = OpenDispatch {
         awaiting_chapter_list: false,
-        #[cfg(feature = "touch-ui")]
         pending_chapters_request: None,
     };
     if let Some(command) = storage_command {
@@ -1981,6 +1997,146 @@ mod frontlight_progress_tests {
         assert_eq!(rejected.pending_chapters_request, None);
         rejected_fence.on_transition(AppView::Chapters, rejected.pending_chapters_request);
         assert!(!rejected_fence.is_active());
+    }
+
+    #[test]
+    fn stale_chapters_loaded_is_ignored_before_fold_and_repaint() {
+        use super::{fold_library_event, open_dispatch_for_chapters, ChapterTouchFence};
+        use app_core::{
+            ReaderSource, StorageDispatch, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = ReaderSource::sd(0).book_id();
+        let other_book_id = ReaderSource::sd(1).book_id();
+        let load_cmd = StorageCommand::LoadChapters {
+            request_id: 20,
+            book_id,
+            index: 0,
+        };
+
+        let mut chapters_state = ReaderState::boot();
+        chapters_state.book_id = book_id;
+        chapters_state.view = AppView::Chapters;
+        chapters_state.sd_chapter_count = 7;
+
+        let mut fence = ChapterTouchFence::default();
+        let dispatch = open_dispatch_for_chapters(&load_cmd, 20, StorageDispatch::Sent);
+        fence.on_transition(AppView::Chapters, dispatch.pending_chapters_request);
+
+        // 1. Stale ChaptersLoaded (older request_id) is ignored before folding or repainting.
+        let stale_req = LibraryEvent::ChaptersLoaded {
+            request_id: 10,
+            book_id,
+            pages: 10,
+            complete: true,
+            chapters: 2,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(fence.ignore_stale_chapters_loaded(
+            chapters_state.view,
+            chapters_state.book_id,
+            &stale_req
+        ));
+        assert_eq!(
+            fence,
+            ChapterTouchFence {
+                pending_request: Some(20)
+            }
+        );
+
+        // 2. Wrong book_id ChaptersLoaded is ignored even if request_id matches.
+        let wrong_book = LibraryEvent::ChaptersLoaded {
+            request_id: 20,
+            book_id: other_book_id,
+            pages: 10,
+            complete: true,
+            chapters: 2,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(fence.ignore_stale_chapters_loaded(
+            chapters_state.view,
+            chapters_state.book_id,
+            &wrong_book
+        ));
+
+        // 3. Ordinary Loaded is NOT blocked by the stale-chapters filter.
+        let regular_loaded = LibraryEvent::Loaded {
+            book_id,
+            pages: 20,
+            complete: true,
+            chapters: 7,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: false,
+        };
+        assert!(!fence.ignore_stale_chapters_loaded(
+            chapters_state.view,
+            chapters_state.book_id,
+            &regular_loaded
+        ));
+
+        // 4. Matching ChaptersLoaded passes filter, folds chapter metadata, repaints, and clears fence.
+        let matching = LibraryEvent::ChaptersLoaded {
+            request_id: 20,
+            book_id,
+            pages: 30,
+            complete: true,
+            chapters: 12,
+            current_chapter: 3,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(!fence.ignore_stale_chapters_loaded(
+            chapters_state.view,
+            chapters_state.book_id,
+            &matching
+        ));
+        let mut opening_book = None;
+        let mut open_rollback = None;
+        let should_render = fold_library_event(
+            ctx,
+            &mut chapters_state,
+            &mut opening_book,
+            &mut open_rollback,
+            false,
+            &matching,
+        );
+        assert!(should_render);
+        assert_eq!(chapters_state.sd_chapter_count, 12);
+        fence.on_library_event(
+            chapters_state.view,
+            chapters_state.book_id,
+            &matching,
+            should_render,
+        );
+        assert_eq!(
+            fence,
+            ChapterTouchFence {
+                pending_request: None
+            }
+        );
+
+        // 5. After leaving Chapters, even the previously issued request_id is ignored.
+        fence.on_transition(AppView::Chapters, Some(30));
+        fence.on_transition(AppView::Reading, None);
+        let abandoned = LibraryEvent::ChaptersLoaded {
+            request_id: 30,
+            book_id,
+            pages: 30,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(fence.ignore_stale_chapters_loaded(AppView::Reading, book_id, &abandoned));
     }
 
     #[test]
