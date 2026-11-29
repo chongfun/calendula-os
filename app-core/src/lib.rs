@@ -2180,6 +2180,22 @@ pub enum LibraryEvent {
         /// chapter. See [`loaded_repaints`].
         text_replaced: bool,
     },
+    /// The full chapter list requested by [`StorageCommand::LoadChapters`] landed.
+    ///
+    /// Carries the command's `request_id` so touch fencing correlates the
+    /// reply with the active Chapters entry rather than an earlier page load or
+    /// abandoned chapter visit, while folding the same navigation bounds as
+    /// [`Loaded`](Self::Loaded).
+    ChaptersLoaded {
+        request_id: u32,
+        book_id: u32,
+        pages: u32,
+        complete: bool,
+        chapters: u16,
+        current_chapter: u16,
+        chapter_pages: [u16; MAX_SD_CHAPTERS],
+        chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+    },
     /// A book-open transaction refused to complete, so the book was never
     /// opened and the reader must go back to the one it was reading.
     ///
@@ -2628,6 +2644,7 @@ impl LibraryEvent {
         matches!(
             self,
             Self::Loaded { .. }
+                | Self::ChaptersLoaded { .. }
                 | Self::BookOpenFailed { .. }
                 | Self::BookOpenUnreadable { .. }
                 | Self::CacheCleared { .. }
@@ -3772,31 +3789,37 @@ impl ReaderState {
                 // these is folded either way.
                 text_replaced: _,
             } => {
-                if self.book_id == book_id {
-                    // Whatever this book could not do before, it has a page
-                    // now, so it may hold the durable record again.
-                    self.unreadable_book = None;
-                    self.sd_page_count = pages.max(1);
-                    self.sd_total_pages = if complete { pages.max(1) } else { 0 };
-                    self.sd_chapter_count = chapters.max(1);
-                    self.sd_chapter_pages = chapter_pages;
-                    self.sd_chapter_subsections = chapter_subsections;
-                    // A landing page the storage task chose (resume, chapter
-                    // jump) replaces the page that was asked for; otherwise
-                    // the app's own page stands and is only clamped to the
-                    // book it now knows the length of.
-                    self.page = position
-                        .unwrap_or(self.page)
-                        .min(self.sd_page_count.saturating_sub(1));
-                    // Counted under the settings this open ran with, which is
-                    // what makes the number comparable later.
-                    self.stamp_page_layout();
-                    // The firmware owns the true current chapter over the whole
-                    // book; adopt it so the cursor tracks past the cap that the
-                    // page-turn recompute (sd_chapter_for_page) saturates at.
-                    self.chapter = current_chapter;
-                    self.dirty = Rect::FULL;
-                }
+                self.apply_loaded_metadata(
+                    book_id,
+                    pages,
+                    complete,
+                    chapters,
+                    current_chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                    position,
+                );
+            }
+            LibraryEvent::ChaptersLoaded {
+                request_id: _,
+                book_id,
+                pages,
+                complete,
+                chapters,
+                current_chapter,
+                chapter_pages,
+                chapter_subsections,
+            } => {
+                self.apply_loaded_metadata(
+                    book_id,
+                    pages,
+                    complete,
+                    chapters,
+                    current_chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                    None,
+                );
             }
             LibraryEvent::BookOpenFailed { .. } => {
                 // The app task owns the rollback: it is the only place that
@@ -4141,6 +4164,46 @@ impl ReaderState {
             self.dirty = Rect::FULL;
         }
         self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_loaded_metadata(
+        &mut self,
+        book_id: u32,
+        pages: u32,
+        complete: bool,
+        chapters: u16,
+        current_chapter: u16,
+        chapter_pages: [u16; MAX_SD_CHAPTERS],
+        chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        position: Option<u32>,
+    ) {
+        if self.book_id != book_id {
+            return;
+        }
+        // Whatever this book could not do before, it has a page
+        // now, so it may hold the durable record again.
+        self.unreadable_book = None;
+        self.sd_page_count = pages.max(1);
+        self.sd_total_pages = if complete { pages.max(1) } else { 0 };
+        self.sd_chapter_count = chapters.max(1);
+        self.sd_chapter_pages = chapter_pages;
+        self.sd_chapter_subsections = chapter_subsections;
+        // A landing page the storage task chose (resume, chapter
+        // jump) replaces the page that was asked for; otherwise
+        // the app's own page stands and is only clamped to the
+        // book it now knows the length of.
+        self.page = position
+            .unwrap_or(self.page)
+            .min(self.sd_page_count.saturating_sub(1));
+        // Counted under the settings this open ran with, which is
+        // what makes the number comparable later.
+        self.stamp_page_layout();
+        // The firmware owns the true current chapter over the whole
+        // book; adopt it so the cursor tracks past the cap that the
+        // page-turn recompute (sd_chapter_for_page) saturates at.
+        self.chapter = current_chapter;
+        self.dirty = Rect::FULL;
     }
 
     pub fn apply_sync_event(mut self, event: SyncEvent) -> Self {
@@ -12064,5 +12127,44 @@ mod tests {
         );
         assert_eq!(next.view, AppView::Home);
         assert_eq!(next.selection, 0);
+    }
+
+    #[test]
+    fn chapters_loaded_metadata_and_size_contract() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut chapter_pages = [0u16; MAX_SD_CHAPTERS];
+        chapter_pages[1] = 12;
+        let mut chapter_subsections = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        chapter_subsections[0] = 0b0100;
+        let event = LibraryEvent::ChaptersLoaded {
+            request_id: 42,
+            book_id,
+            pages: 50,
+            complete: true,
+            chapters: 4,
+            current_chapter: 2,
+            chapter_pages,
+            chapter_subsections,
+        };
+        assert!(event.must_be_delivered());
+        assert_eq!(open_answered_for(&event), None);
+        assert_eq!(
+            core::mem::size_of::<LibraryEvent>(),
+            408,
+            "ChaptersLoaded must not grow LibraryEvent beyond Loaded baseline"
+        );
+
+        let mut reading = ReaderState::boot();
+        reading.book_id = book_id;
+        reading.view = AppView::Chapters;
+        reading.page = 17;
+        let folded = reading.apply_library_event(CTX, event);
+        assert_eq!(folded.sd_page_count, 50);
+        assert_eq!(folded.sd_total_pages, 50);
+        assert_eq!(folded.sd_chapter_count, 4);
+        assert_eq!(folded.chapter, 2);
+        assert_eq!(folded.page, 17);
+        assert_eq!(folded.sd_chapter_pages[1], 12);
+        assert_eq!(folded.sd_chapter_subsections[0], 0b0100);
     }
 }

@@ -2787,7 +2787,8 @@ pub fn handle_storage_command(
             // Re-render the overview with the full list resident, syncing the
             // selection range to the full chapter count. The reader has not
             // moved, so the app's own page stands.
-            host.send_loaded(&LibraryEvent::Loaded {
+            host.send_loaded(&LibraryEvent::ChaptersLoaded {
+                request_id,
                 book_id,
                 pages: sd_library.advertised_page_count(),
                 complete: !sd_library.book_index_is_partial(),
@@ -2795,10 +2796,6 @@ pub fn handle_storage_command(
                 current_chapter: sd_library.current_chapter(),
                 chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
                 chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
-                position: None,
-                // The full list replaced the reading section in the buffer,
-                // and the overview is holding its frame for this event.
-                text_replaced: true,
             });
         }
         StorageCommand::JumpChapter {
@@ -3849,5 +3846,100 @@ mod tests {
         restore_or_flush_frontlight(&mut card, &mut host, &mut persist);
         assert_eq!(card.sessions, 3);
         assert_eq!(host.restored, 0);
+    }
+
+    #[test]
+    fn load_chapters_emits_chapters_loaded_with_request_id_even_on_card_error() {
+        struct CaptureHost {
+            last_loaded: Option<LibraryEvent>,
+            loaded_count: usize,
+            latest_request: u32,
+        }
+        impl Host for CaptureHost {
+            fn send(&mut self, _event: &LibraryEvent) {}
+            fn send_required(&mut self, _event: &LibraryEvent) {}
+            fn send_loaded(&mut self, event: &LibraryEvent) {
+                self.last_loaded = Some(*event);
+                self.loaded_count += 1;
+            }
+            fn latest_reader_request_id(&self) -> u32 {
+                self.latest_request
+            }
+            fn requeue(&mut self, _command: StorageCommand) {}
+            fn button_presses(&self) -> u32 {
+                0
+            }
+            fn waiting_on_pick(&self, _request_id: u32) -> bool {
+                false
+            }
+            fn ensure_scratch<'s>(
+                &mut self,
+                _slot: &'s mut Option<&'static mut ReaderCacheScratch<'static>>,
+            ) -> &'s mut ReaderCacheScratch<'static> {
+                unreachable!()
+            }
+            fn network_saved(&mut self, _ssid: WifiSsid) {}
+            fn wifi_storage_result(&mut self, _confirmed: bool) {}
+            fn grant_sync_loan(
+                &mut self,
+                _card: &mut impl Card,
+                _scratch: &'static mut ReaderCacheScratch<'static>,
+            ) {
+            }
+            fn refuse_sync_loan(&mut self) {}
+        }
+
+        let mut card = FailingCard { sessions: 0 };
+        let mut host = CaptureHost {
+            last_loaded: None,
+            loaded_count: 0,
+            latest_request: 77,
+        };
+        let mut sd_library = ReaderStore::new();
+        let mut font_metrics = crate::custom_font::MetricCache::new();
+        let mut scratch = None;
+        let mut sync_session = SyncSession::Idle;
+        let mut pending_progress = None;
+        let mut last_progress_write = None;
+        let mut state_restored = StateRestore::Pending;
+        let mut background_build = None;
+        let mut pending_place = None;
+        let mut catalog_refresh = CatalogRefresh::default();
+        let mut pending_rescan = None;
+        let mut frontlight = FrontlightPersist::default();
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+
+        handle_storage_command(
+            StorageCommand::LoadChapters {
+                request_id: 77,
+                book_id,
+                index: 0,
+            },
+            &mut card,
+            &mut host,
+            &mut sd_library,
+            &mut font_metrics,
+            &mut scratch,
+            &mut sync_session,
+            &mut pending_progress,
+            &mut last_progress_write,
+            &mut state_restored,
+            &mut background_build,
+            &mut pending_place,
+            &mut catalog_refresh,
+            true,
+            &mut pending_rescan,
+            &mut frontlight,
+        );
+
+        assert_eq!(host.loaded_count, 1);
+        assert!(matches!(
+            host.last_loaded,
+            Some(LibraryEvent::ChaptersLoaded {
+                request_id: 77,
+                book_id: ev_book,
+                ..
+            }) if ev_book == book_id
+        ));
     }
 }
