@@ -12184,7 +12184,7 @@ mod tests {
         let unreadable = ReaderSource::sd(2).book_id();
         let next_book = ReaderSource::sd(3).book_id();
 
-        let state = reading(2, 1, 42).apply_library_event(
+        let mut state = reading(2, 1, 42).apply_library_event(
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: unreadable,
@@ -12192,6 +12192,7 @@ mod tests {
         );
         assert!(state.book_unreadable());
         assert_eq!(state.page, 42);
+        state.dirty = Rect::default();
 
         let after_chapters = state.apply_library_event(
             CTX,
