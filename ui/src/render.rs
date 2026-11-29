@@ -2029,14 +2029,14 @@ fn render_chapters(
     }
 
     let window_start = shell.chapters_window_start as usize;
+    let is_sub_bit = |idx: usize| {
+        idx < shell.chapter_subsections.len() * 8
+            && (shell.chapter_subsections[idx / 8] & (1 << (idx % 8))) != 0
+    };
 
     let is_chapter_visible = |c: usize, current_parent: &mut Option<u16>| -> bool {
         if !shell.chapter_subsections.is_empty() {
-            let is_sub = if c < shell.chapter_subsections.len() * 8 {
-                (shell.chapter_subsections[c / 8] & (1 << (c % 8))) != 0
-            } else {
-                false
-            };
+            let is_sub = is_sub_bit(c);
             if !is_sub {
                 *current_parent = Some(c as u16);
             }
@@ -2096,13 +2096,18 @@ fn render_chapters(
             {
                 item
             } else {
+                let is_sub = !shell.chapter_subsections.is_empty() && is_sub_bit(c);
+                let has_subsections = !shell.chapter_subsections.is_empty()
+                    && !is_sub
+                    && c + 1 < total
+                    && is_sub_bit(c + 1);
                 fallback_item = UiTocItem {
                     title: "",
-                    level: 1,
+                    level: if is_sub { 2 } else { 1 },
                     page: 0,
-                    has_subsections: false,
-                    expanded: false,
-                    is_subsection: false,
+                    has_subsections,
+                    expanded: has_subsections && shell.chapters_expanded == Some(c as u16),
+                    is_subsection: is_sub,
                     chapter: c as u16,
                 };
                 &fallback_item
@@ -5849,5 +5854,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn fallback_chapter_row_derives_subsection_chevron_target_from_bitset() {
+        let orientation = UiOrientation::PortraitButtonsLeft;
+        let layout = ShellLayout::for_orientation(orientation);
+        let mut chapter_subsections = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        for c in 1..240 {
+            chapter_subsections[c / 8] |= 1 << (c % 8);
+        }
+        let mut chapters = [UiTocItem {
+            title: "Parent Chapter",
+            level: 1,
+            page: 100,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter: 0,
+        }; 82];
+        for (i, item) in chapters.iter_mut().enumerate() {
+            item.chapter = (240 + i) as u16;
+            item.page = (240 + i) as u32;
+        }
+        let shell = UiShell {
+            view: UiView::Chapters,
+            selection: 240,
+            chapters: &chapters,
+            chapters_window_start: 240,
+            chapters_total: 322,
+            chapters_expanded: None,
+            chapter_subsections: &chapter_subsections,
+            ..rescan_shell(orientation, None)
+        };
+
+        let mut fb = Framebuffer::new();
+        fb.set_frame(frame_for(orientation));
+        let mut map = HitMap::EMPTY;
+        render_shell_with_hit_map(&mut fb, &shell, &mut map);
+
+        let tap = |x, y| {
+            map.route_gesture(app_core::touch::GestureEvent::Tap {
+                contact: app_core::touch::ContactIdentity {
+                    id: 1,
+                    frame_epoch: 1,
+                },
+                start: app_core::touch::TouchPoint::new(x, y),
+                end: app_core::touch::TouchPoint::new(x, y),
+            })
+        };
+        assert_eq!(
+            tap(layout.content_x as u16, FIRST_ROW_Y as u16),
+            Some(UiAction::ListRow {
+                view: app_core::AppView::Chapters,
+                row: 0,
+                toggle_expand: true,
+            })
+        );
+        assert_eq!(
+            tap(layout.content_right as u16 - 20, FIRST_ROW_Y as u16),
+            Some(UiAction::ListRow {
+                view: app_core::AppView::Chapters,
+                row: 0,
+                toggle_expand: false,
+            })
+        );
+        assert_eq!(
+            tap(layout.content_x as u16, (FIRST_ROW_Y + TOC_ROW_STEP) as u16),
+            Some(UiAction::ListRow {
+                view: app_core::AppView::Chapters,
+                row: 1,
+                toggle_expand: false,
+            })
+        );
     }
 }

@@ -3798,6 +3798,7 @@ impl ReaderState {
                     chapter_pages,
                     chapter_subsections,
                     position,
+                    true,
                 );
             }
             LibraryEvent::ChaptersLoaded {
@@ -3819,6 +3820,7 @@ impl ReaderState {
                     chapter_pages,
                     chapter_subsections,
                     None,
+                    false,
                 );
             }
             LibraryEvent::BookOpenFailed { .. } => {
@@ -4177,13 +4179,22 @@ impl ReaderState {
         chapter_pages: [u16; MAX_SD_CHAPTERS],
         chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
         position: Option<u32>,
+        clear_unreadable: bool,
     ) {
         if self.book_id != book_id {
             return;
         }
-        // Whatever this book could not do before, it has a page
-        // now, so it may hold the durable record again.
-        self.unreadable_book = None;
+        if clear_unreadable {
+            // Whatever this book could not do before, it has a page
+            // now, so it may hold the durable record again.
+            self.unreadable_book = None;
+        } else if self.book_unreadable() {
+            // A chapter-list completion (including a failed or sync-refused
+            // TOC load) did not open a readable page; keep the unreadable
+            // fence and preserved page intact while still repainting.
+            self.dirty = Rect::FULL;
+            return;
+        }
         self.sd_page_count = pages.max(1);
         self.sd_total_pages = if complete { pages.max(1) } else { 0 };
         self.sd_chapter_count = chapters.max(1);
@@ -12166,5 +12177,49 @@ mod tests {
         assert_eq!(folded.page, 17);
         assert_eq!(folded.sd_chapter_pages[1], 12);
         assert_eq!(folded.sd_chapter_subsections[0], 0b0100);
+    }
+
+    #[test]
+    fn chapters_loaded_does_not_clear_unreadable_book_or_clamp_page() {
+        let unreadable = ReaderSource::sd(2).book_id();
+        let next_book = ReaderSource::sd(3).book_id();
+
+        let state = reading(2, 1, 42).apply_library_event(
+            CTX,
+            LibraryEvent::BookOpenUnreadable {
+                book_id: unreadable,
+            },
+        );
+        assert!(state.book_unreadable());
+        assert_eq!(state.page, 42);
+
+        let after_chapters = state.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 9,
+                book_id: unreadable,
+                pages: 1,
+                complete: false,
+                chapters: 1,
+                current_chapter: 0,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            },
+        );
+        assert!(after_chapters.book_unreadable());
+        assert_eq!(after_chapters.page, 42);
+        assert_eq!(after_chapters.dirty, Rect::FULL);
+
+        let mut moving_on = after_chapters;
+        moving_on.book_id = next_book;
+        moving_on.page = 0;
+        moving_on.chapter = 0;
+        match storage_command_for_transition(&after_chapters, &moving_on, 1) {
+            Some(StorageCommand::OpenBook { previous, .. }) => assert!(
+                previous.is_none(),
+                "leaving a still-unreadable book after ChaptersLoaded must not emit close-out position"
+            ),
+            other => panic!("expected an open, got {other:?}"),
+        }
     }
 }
