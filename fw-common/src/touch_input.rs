@@ -308,11 +308,12 @@ impl TouchPollController {
         None
     }
 
+    /// Any failed poll can leave an unacknowledged packet, even if the
+    /// status read failed before we could observe its ready bit.
     pub fn on_transport_error(
         &mut self,
         pre_meta: PublishedFrameMeta,
         post_meta: PublishedFrameMeta,
-        may_retain_packet: bool,
     ) {
         let had_contact = self.active_epoch.take().is_some()
             || self.stale_until_lift
@@ -322,7 +323,7 @@ impl TouchPollController {
             let _ = self.recognizer.on_error();
             self.stale_until_lift = true;
             self.retry_origin = None;
-        } else if may_retain_packet {
+        } else {
             let poll_valid = pre_meta.active
                 && post_meta.active
                 && !pre_meta.overflowed
@@ -783,7 +784,7 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        ctrl.on_transport_error(meta, meta, true);
+        ctrl.on_transport_error(meta, meta);
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
     }
@@ -997,7 +998,7 @@ mod tests {
         let mut ctrl = TouchPollController::new();
 
         // Idle GT911 error must not poison a pending retry packet for a fresh touch-down.
-        ctrl.on_transport_error(meta, meta, true);
+        ctrl.on_transport_error(meta, meta);
         assert!(!ctrl.is_stale());
         assert!(!ctrl.contact_veto());
 
@@ -1032,7 +1033,7 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        ctrl.on_transport_error(meta, meta, true);
+        ctrl.on_transport_error(meta, meta);
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
         assert_eq!(
@@ -1070,7 +1071,7 @@ mod tests {
         let mut ctrl = TouchPollController::new();
 
         // 1. Cross-frame retry (failed on epoch1, retried on epoch2) is suppressed until clean lift.
-        ctrl.on_transport_error(epoch1, epoch1, true);
+        ctrl.on_transport_error(epoch1, epoch1);
         let down_stale = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
             100,
@@ -1132,8 +1133,8 @@ mod tests {
         // 2. Repeated failures spanning multiple epochs preserve earliest origin / suppress retry.
         store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
         let epoch3 = store.meta();
-        ctrl.on_transport_error(epoch1, epoch1, true);
-        ctrl.on_transport_error(epoch2, epoch2, true);
+        ctrl.on_transport_error(epoch1, epoch1);
+        ctrl.on_transport_error(epoch2, epoch2);
         let multi_retry = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
             300,
@@ -1158,7 +1159,7 @@ mod tests {
         );
 
         // 3. Frame change during failed poll (pre=epoch2, post=epoch3) suppresses retry on epoch3.
-        ctrl.on_transport_error(epoch2, epoch3, true);
+        ctrl.on_transport_error(epoch2, epoch3);
         let mid_poll_skew = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
             400,
@@ -1188,7 +1189,7 @@ mod tests {
             ..epoch1
         };
         for bad_origin in [inactive, overflowed] {
-            ctrl.on_transport_error(bad_origin, bad_origin, true);
+            ctrl.on_transport_error(bad_origin, bad_origin);
             let bad_retry = ctrl.on_sample(
                 Some(TouchPoint::new(50, 50)),
                 500,
@@ -1210,7 +1211,7 @@ mod tests {
         }
 
         // 5. Ok(None) clears retained-packet retry state so a subsequent tap works.
-        ctrl.on_transport_error(epoch1, epoch1, true);
+        ctrl.on_transport_error(epoch1, epoch1);
         assert_eq!(ctrl.on_no_report(600, epoch3, epoch3), None);
         assert_eq!(
             ctrl.on_sample(
@@ -1238,7 +1239,7 @@ mod tests {
         );
 
         // 6. Release packet while retry is pending clears retry state cleanly.
-        ctrl.on_transport_error(epoch1, epoch1, true);
+        ctrl.on_transport_error(epoch1, epoch1);
         assert_eq!(
             ctrl.on_sample(
                 None,
@@ -1276,7 +1277,7 @@ mod tests {
         );
 
         // 7. Physical input during pending retry suppresses any pending contact on that frame.
-        ctrl.on_transport_error(epoch3, epoch3, true);
+        ctrl.on_transport_error(epoch3, epoch3);
         ctrl.cancel_for_physical_input(false, 800);
         let post_phys = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
@@ -1551,78 +1552,67 @@ mod tests {
     }
 
     #[test]
-    fn status_read_error_allows_fresh_tap_after_settle_while_point_retry_remains_fenced() {
+    fn status_read_error_during_repaint_fences_unacknowledged_contact() {
         let mut store = TouchFrameStore::new();
-        let mut map = HitMap::EMPTY;
-        map.reset(
-            DisplayOrientation::LandscapeButtonsTop,
-            AppView::Reading,
-            TouchModal::None,
-        );
-        map.push(HitTarget::tap_only(
-            app_core::touch::Rect::new(0, 0, 120, 120),
-            UiAction::LegacyButton(Button::Previous),
-        ));
-        store.publish(&map);
-        let epoch1 = store.meta();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
         store.invalidate();
         let painting = store.meta();
         let mut ctrl = TouchPollController::new();
 
-        // 1. Idle StatusRead failure during repaint (`may_retain_packet = false`) settles cleanly
-        // into an immediate fresh tap once the new frame publishes (even with no Ok(None) in between).
-        ctrl.on_transport_error(painting, painting, false);
-        store.publish(&map);
-        let epoch2 = store.meta();
+        // Even a failed status read can leave a ready packet unread. It is
+        // not safe to assign its eventual point to the newly settled frame.
+        ctrl.on_transport_error(painting, painting);
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let settled = store.meta();
         let down = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
             100,
-            epoch2,
-            epoch2,
+            settled,
+            settled,
             |dst| store.snapshot(dst),
             identity_map,
         );
-        assert_eq!(down.activity_view, Some(AppView::Reading));
-        assert!(!ctrl.is_stale());
-        let tap = ctrl.on_sample(
-            None,
-            130,
-            epoch2,
-            epoch2,
-            |dst| store.snapshot(dst),
-            identity_map,
-        );
-        assert_eq!(
-            tap.action,
-            Some((
-                UiAction::LegacyButton(Button::Previous),
-                epoch2.action_epoch
-            ))
-        );
-
-        // 2. Confirmed PointRead/StatusClear failure (`may_retain_packet = true`) across epoch
-        // change still fences the retained packet.
-        ctrl.on_transport_error(epoch1, epoch1, true);
-        let stale_retry = ctrl.on_sample(
-            Some(TouchPoint::new(50, 50)),
-            200,
-            epoch2,
-            epoch2,
-            |dst| store.snapshot(dst),
-            identity_map,
-        );
-        assert_eq!(stale_retry.activity_view, None);
+        assert_eq!(down.activity_view, None);
         assert!(ctrl.is_stale());
         assert_eq!(
             ctrl.on_sample(
                 None,
-                220,
-                epoch2,
-                epoch2,
+                130,
+                settled,
+                settled,
                 |dst| store.snapshot(dst),
                 identity_map,
             ),
             TouchPollOutcome::NONE
+        );
+
+        // A successful no-packet poll establishes that the retry is no
+        // longer pending, so an unrelated later tap can proceed normally.
+        ctrl.on_transport_error(painting, painting);
+        assert_eq!(ctrl.on_no_report(160, settled, settled), None);
+        let down = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            200,
+            settled,
+            settled,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(down.activity_view, Some(AppView::Reading));
+        let up = ctrl.on_sample(
+            None,
+            230,
+            settled,
+            settled,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            up.action,
+            Some((
+                UiAction::LegacyButton(Button::Previous),
+                settled.action_epoch
+            ))
         );
     }
 
@@ -1644,7 +1634,7 @@ mod tests {
         let mut ctrl = TouchPollController::new();
 
         // 1. Confirmed PointRead/StatusClear fails while idle -> retry_origin armed.
-        ctrl.on_transport_error(epoch1, epoch1, true);
+        ctrl.on_transport_error(epoch1, epoch1);
         assert!(!ctrl.contact_veto());
         assert!(!ctrl.is_stale());
 
