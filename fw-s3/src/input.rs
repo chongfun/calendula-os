@@ -596,10 +596,16 @@ pub async fn run(mut hw: InputHardware) {
                         }
                     }
                 }
-                Err(err) => {
-                    touch_ctrl.on_transport_error(pre_meta, post_meta, err.may_retain_packet());
+                Err(_) => {
+                    touch_ctrl.on_transport_error(pre_meta, post_meta);
+                    let home_resolved = home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
+                    if home_resolved || home_key.is_pressed() {
+                        // A retained packet must not survive a conflicting
+                        // Home action merely because this poll failed.
+                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                    }
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
-                    if home_key.tick(now_ms) == HomeKeyEvent::SingleTap {
+                    if home_resolved {
                         emit_home_single_tap(post_phys_ctx, last_battery);
                     }
                 }
