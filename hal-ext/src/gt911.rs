@@ -303,18 +303,17 @@ impl<E> PollError<E> {
         Self { phase, error }
     }
 
-    /// Whether the failure may leave an unread or unacknowledged GT911 sample
-    /// pending for the next poll.
+    /// Whether the failure leaves a packet confirmed ready or unacknowledged on
+    /// the GT911 for the next poll.
     ///
-    /// All three poll phases treat packet ownership conservatively: `PointRead`
-    /// intentionally leaves `REG_STATUS` set, `StatusClear` leaves an unacked
-    /// report pending if the write missed the controller, and `StatusRead` may
-    /// fail after a contact already landed during the poll window.
+    /// `PointRead` (`STATUS_BUFFER_READY` observed, `REG_STATUS` intentionally left
+    /// set) and `StatusClear` (unacked ready sample) confirm a retained packet.
+    /// `StatusRead` never read `REG_STATUS`, so an unrelated fresh tap after
+    /// panel settlement must not be suppressed as a retained stale packet.
     pub const fn may_retain_packet(&self) -> bool {
         match self.phase {
-            PollErrorPhase::StatusRead
-            | PollErrorPhase::PointRead
-            | PollErrorPhase::StatusClear => true,
+            PollErrorPhase::StatusRead => false,
+            PollErrorPhase::PointRead | PollErrorPhase::StatusClear => true,
         }
     }
 }
@@ -704,7 +703,7 @@ mod tests {
 
         let err1 = block_on(gt.poll()).unwrap_err();
         assert_eq!(err1, PollError::new(PollErrorPhase::StatusRead, bus_err));
-        assert!(err1.may_retain_packet());
+        assert!(!err1.may_retain_packet());
 
         let err2 = block_on(gt.poll()).unwrap_err();
         assert_eq!(err2, PollError::new(PollErrorPhase::PointRead, nak_err));

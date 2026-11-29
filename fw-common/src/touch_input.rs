@@ -371,6 +371,26 @@ impl TouchPollController {
             self.stale_until_lift = true;
         }
     }
+
+    /// Cancels any active or pending gesture when GT911 reports multiple
+    /// simultaneous contacts, keeping physical-contact veto until lift without
+    /// synthesizing a release.
+    pub fn on_multi_contact(&mut self, now_ms: u32) -> TouchPollOutcome {
+        self.expire_contact_veto(now_ms);
+        let was_idle =
+            !self.stale_until_lift && self.active_epoch.is_none() && !self.recognizer.is_active();
+        if !self.stale_until_lift || self.contact_veto {
+            self.contact_veto = true;
+            self.last_contact_report_ms = Some(now_ms);
+        }
+        self.retry_origin = None;
+        self.enter_inactive_hold();
+        TouchPollOutcome {
+            action: None,
+            record_physical_activity: was_idle,
+            activity_view: None,
+        }
+    }
 }
 
 impl Default for TouchPollController {
@@ -1416,5 +1436,196 @@ mod tests {
         let progress_meta = store.meta();
         assert_ne!(progress_meta.epoch, start_meta.epoch);
         assert_eq!(progress_meta.action_epoch, start_meta.action_epoch);
+    }
+
+    #[test]
+    fn multi_contact_cancels_active_gesture_without_synthetic_release_until_lift() {
+        let mut store = TouchFrameStore::new();
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::LandscapeButtonsTop,
+            AppView::Reading,
+            TouchModal::None,
+        );
+        crate::touch_frame::set_touch_contact_veto(false);
+        map.push(HitTarget::tap_only(
+            app_core::touch::Rect::new(0, 0, 800, 480),
+            UiAction::LegacyButton(Button::Next),
+        ));
+        map.set_swipe(app_core::touch::SwipePolicy::LEGACY_NAV);
+        store.publish(&map);
+        let epoch1 = store.meta();
+        let mut ctrl = TouchPollController::new();
+
+        // 1. Finger 1 lands at (100, 300).
+        let down = ctrl.on_sample(
+            Some(TouchPoint::new(100, 300)),
+            100,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(down.activity_view, Some(AppView::Reading));
+        assert!(ctrl.contact_veto());
+
+        // 2. Second finger lands at (300, 300): cancel gesture, retain veto, no release event.
+        let multi = ctrl.on_multi_contact(115);
+        assert_eq!(multi, TouchPollOutcome::NONE);
+        assert!(ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+
+        // 3. Finger 1 lifts so GT911 slot 0 jumps to (300, 300): suppressed, no swipe/tap.
+        let moved_to_second = ctrl.on_sample(
+            Some(TouchPoint::new(300, 300)),
+            130,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(moved_to_second, TouchPollOutcome::NONE);
+        assert!(ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+
+        // 4. Finger 2 lifts -> clears stale & veto with zero action.
+        let all_up = ctrl.on_sample(
+            None,
+            150,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(all_up, TouchPollOutcome::NONE);
+        assert!(!ctrl.contact_veto());
+        assert!(!ctrl.is_stale());
+
+        // 5. Simultaneous two-finger down from idle records activity & stays suppressed until lift.
+        let sim_down = ctrl.on_multi_contact(200);
+        assert_eq!(
+            sim_down,
+            TouchPollOutcome {
+                action: None,
+                record_physical_activity: true,
+                activity_view: None,
+            }
+        );
+        assert!(ctrl.contact_veto());
+        assert!(ctrl.is_stale());
+
+        // Stationary timeout followed by another multi-contact does not re-arm timed-out veto.
+        let timeout_ms = 200 + GestureConfig::DEFAULT.max_stationary_hold_ms;
+        assert_eq!(ctrl.on_multi_contact(timeout_ms), TouchPollOutcome::NONE);
+        assert!(!ctrl.contact_veto());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                timeout_ms + 20,
+                epoch1,
+                epoch1,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
+
+        // 6. Clean single tap afterwards works normally.
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(100, 300)),
+            timeout_ms + 40,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let next_up = ctrl.on_sample(
+            None,
+            timeout_ms + 60,
+            epoch1,
+            epoch1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            next_up.action,
+            Some((UiAction::LegacyButton(Button::Next), epoch1.action_epoch))
+        );
+    }
+
+    #[test]
+    fn status_read_error_allows_fresh_tap_after_settle_while_point_retry_remains_fenced() {
+        let mut store = TouchFrameStore::new();
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::LandscapeButtonsTop,
+            AppView::Reading,
+            TouchModal::None,
+        );
+        map.push(HitTarget::tap_only(
+            app_core::touch::Rect::new(0, 0, 120, 120),
+            UiAction::LegacyButton(Button::Previous),
+        ));
+        store.publish(&map);
+        let epoch1 = store.meta();
+        store.invalidate();
+        let painting = store.meta();
+        let mut ctrl = TouchPollController::new();
+
+        // 1. Idle StatusRead failure during repaint (`may_retain_packet = false`) settles cleanly
+        // into an immediate fresh tap once the new frame publishes (even with no Ok(None) in between).
+        ctrl.on_transport_error(painting, painting, false);
+        store.publish(&map);
+        let epoch2 = store.meta();
+        let down = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            100,
+            epoch2,
+            epoch2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(down.activity_view, Some(AppView::Reading));
+        assert!(!ctrl.is_stale());
+        let tap = ctrl.on_sample(
+            None,
+            130,
+            epoch2,
+            epoch2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            tap.action,
+            Some((
+                UiAction::LegacyButton(Button::Previous),
+                epoch2.action_epoch
+            ))
+        );
+
+        // 2. Confirmed PointRead/StatusClear failure (`may_retain_packet = true`) across epoch
+        // change still fences the retained packet.
+        ctrl.on_transport_error(epoch1, epoch1, true);
+        let stale_retry = ctrl.on_sample(
+            Some(TouchPoint::new(50, 50)),
+            200,
+            epoch2,
+            epoch2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(stale_retry.activity_view, None);
+        assert!(ctrl.is_stale());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                220,
+                epoch2,
+                epoch2,
+                |dst| store.snapshot(dst),
+                identity_map,
+            ),
+            TouchPollOutcome::NONE
+        );
     }
 }

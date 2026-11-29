@@ -525,20 +525,24 @@ pub async fn run(mut hw: InputHardware) {
                         HomeKeyEvent::None => {}
                     }
 
-                    let outcome = touch_ctrl.on_sample(
-                        sample
-                            .raw_point
-                            .map(|pt| app_core::touch::TouchPoint::new(pt.x, pt.y)),
-                        now_ms,
-                        pre_meta,
-                        post_meta,
-                        fw_common::snapshot_touch_frame,
-                        |ori, raw| {
-                            let mapped = transform_for_orientation(ori)
-                                .map_raw(hal_ext::gt911::TouchPoint { x: raw.x, y: raw.y });
-                            app_core::touch::TouchPoint::new(mapped.x, mapped.y)
-                        },
-                    );
+                    let outcome = if sample.count > 1 {
+                        touch_ctrl.on_multi_contact(now_ms)
+                    } else {
+                        touch_ctrl.on_sample(
+                            sample
+                                .raw_point
+                                .map(|pt| app_core::touch::TouchPoint::new(pt.x, pt.y)),
+                            now_ms,
+                            pre_meta,
+                            post_meta,
+                            fw_common::snapshot_touch_frame,
+                            |ori, raw| {
+                                let mapped = transform_for_orientation(ori)
+                                    .map_raw(hal_ext::gt911::TouchPoint { x: raw.x, y: raw.y });
+                                app_core::touch::TouchPoint::new(mapped.x, mapped.y)
+                            },
+                        )
+                    };
                     // A contact started or continued while Home is held (or
                     // resolved) is conflicting too. Keep its physical veto
                     // but suppress its gesture until a clean lift.
