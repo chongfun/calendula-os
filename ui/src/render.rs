@@ -2293,6 +2293,10 @@ fn render_wireless(
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 0, "cancel", false, hit_map),
         _ => dash_key(fb, layout, 0, "home", false, hit_map),
     }
+    #[cfg(feature = "touch-ui")]
+    if let Some(sink) = hit_map.as_mut() {
+        sink.map.set_swipe(SwipePolicy::BACK_ONLY);
+    }
     match shell.sync_status {
         UiSyncStatus::Idle => dash_key(fb, layout, 1, "connect", true, hit_map),
         UiSyncStatus::NotConfigured => dash_key(fb, layout, 1, "set up", true, hit_map),
@@ -4883,7 +4887,7 @@ mod tests {
             }
         }
 
-        // Home preserves content thirds; Wireless omits inactive slots and swipes.
+        // Home preserves content thirds; Wireless omits inactive slots and horizontal swipes.
         let mut home_map = HitMap::EMPTY;
         let mut fb = Framebuffer::new();
         let mut home_shell = rescan_shell(UiOrientation::PortraitButtonsLeft, None);
@@ -4944,6 +4948,30 @@ mod tests {
             swipe(&wifi_map, app_core::touch::SwipeDirection::Left),
             None
         );
+
+        use app_core::touch::SwipeDirection;
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::PortraitButtonsRight,
+        ] {
+            fb.set_frame(frame_for(orientation));
+            wifi_connecting.orientation = orientation;
+            for status in [UiSyncStatus::Idle, UiSyncStatus::ForgetPending] {
+                wifi_connecting.sync_status = status;
+                render_shell_with_hit_map(&mut fb, &wifi_connecting, &mut wifi_map);
+                for direction in [SwipeDirection::Up, SwipeDirection::Down] {
+                    assert_eq!(
+                        swipe(&wifi_map, direction),
+                        Some(UiAction::LegacyButton(app_core::Button::Back))
+                    );
+                }
+                for direction in [SwipeDirection::Left, SwipeDirection::Right] {
+                    assert_eq!(swipe(&wifi_map, direction), None);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "touch-ui")]
