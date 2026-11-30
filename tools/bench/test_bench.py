@@ -5353,8 +5353,38 @@ class RefreshModeReportTests(unittest.TestCase):
         pooled = self.report(lines, board="x4", all_runs=True)
         self.assertIn("physical refreshes (BUSY events): Fast=1, Full=1", pooled)
         self.assertIn("refresh busy (Full) median=800ms", pooled)
-        self.assertIn("physical refreshes (legacy, mode unknown): 1", pooled)
+        self.assertIn("physical refreshes (legacy, mode unknown): 2", pooled)
+        self.assertIn(
+            "refresh busy (legacy, mode unknown) median=362ms p95=576ms min=123ms max=600ms (n=2)",
+            pooled,
+        )
         self.assertNotIn("whole Full refreshes", pooled)
+
+    def test_x4_legacy_echo_matching_respects_boundaries(self) -> None:
+        for boundary in ["run_start", "bench: boot", "bench: render mode=Fast"]:
+            with self.subTest(boundary=boundary):
+                report = self.report(
+                    [
+                        "display: refresh busy 421 ms",
+                        boundary,
+                        "bench: refresh mode=Fast busy_ms=421",
+                    ],
+                    board="x4",
+                    all_runs=True,
+                )
+                self.assertIn("physical refreshes (legacy, mode unknown): 1", report)
+                self.assertIn("physical refreshes (BUSY events): Fast=1", report)
+
+    def test_unmatched_legacy_event_interrupts_x3_pair(self) -> None:
+        report = self.report(
+            [
+                "bench: refresh mode=Full bank=FastClean busy_ms=300",
+                "display: refresh busy 421 ms",
+                "bench: refresh mode=Full bank=Full busy_ms=900",
+            ]
+        )
+        self.assertIn("physical refreshes (legacy, mode unknown): 1", report)
+        self.assertIn("whole Full refreshes: complete=0 unmatched=2 unsplit=0", report)
 
     def test_old_x3_logs_are_unsplit(self) -> None:
         report = self.report(

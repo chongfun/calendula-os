@@ -88,9 +88,10 @@ to "rule 4" or "rule 12" still resolve.
     Older X4 Pro captures lack this field and may attribute promoted flushes
     to the requested mode instead.
     Physical refresh counts are BUSY events, including sleep or other
-    refreshes without renders; X4 legacy echoes are excluded and legacy-only
-    captures are reported separately as mode unknown. On X3, Full and
-    PowerDown BUSY medians are split by bank (FastClean scrub, Full target).
+    refreshes without renders; matching X4 legacy echoes are excluded.
+    Unmatched legacy refreshes (including legacy-only captures and dropped
+    structured lines) are reported separately as mode unknown. On X3, Full
+    and PowerDown BUSY medians are split by bank (FastClean scrub, Full target).
     The whole-refresh count includes only complete pairs in the same boot
     and run; unmatched phases are flagged. Older captures without bank
     telemetry are reported unsplit and cannot establish complete pairs.
