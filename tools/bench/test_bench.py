@@ -5246,6 +5246,32 @@ class RefreshModeReportTests(unittest.TestCase):
         self.assertIn("refresh busy (PowerDown (bank=Full)) median=900ms", report)
         self.assertIn("whole PowerDown refreshes: complete=1 unmatched=0 unsplit=0", report)
 
+    def test_promoted_x4_pro_render_flush_uses_effective_mode(self) -> None:
+        report = self.report(
+            [
+                "bench: refresh mode=Full busy_ms=900",
+                "bench: render mode=Fast effective_mode=Full flush_ms=1000 skipped=false",
+                "bench: refresh mode=Full busy_ms=1100",
+                "bench: render mode=FastClean effective_mode=Full flush_ms=1200 skipped=false",
+                "bench: render mode=Fast effective_mode=Fast flush_ms=0 skipped=true",
+                "bench: refresh mode=Fast busy_ms=300",
+                "bench: render mode=Fast flush_ms=320 skipped=false",
+            ],
+            board="x4-pro",
+        )
+        self.assertIn("render modes: Fast=2, Full=2", report)
+        self.assertIn("skipped renders: Fast=1, Full=0", report)
+        self.assertIn(
+            "render flush (Fast) median=320ms p95=320ms min=320ms max=320ms (n=1)", report
+        )
+        self.assertIn(
+            "render flush (Full) median=1100ms p95=1190ms min=1000ms max=1200ms (n=2)",
+            report,
+        )
+        self.assertNotIn("render flush (FastClean)", report)
+        self.assertIn("refresh busy (Full) median=1000ms", report)
+        self.assertNotIn("whole Full refreshes", report)
+
     def test_mid_refresh_and_dropped_events_do_not_shift_phases(self) -> None:
         report = self.report(
             [
@@ -5257,13 +5283,11 @@ class RefreshModeReportTests(unittest.TestCase):
             ]
         )
         self.assertIn(
-            "refresh busy (Full (bank=FastClean)) median=320ms "
-            "p95=338ms min=300ms max=340ms (n=3)",
+            "refresh busy (Full (bank=FastClean)) median=320ms p95=338ms min=300ms max=340ms (n=3)",
             report,
         )
         self.assertIn(
-            "refresh busy (Full (bank=Full)) median=910ms "
-            "p95=919ms min=900ms max=920ms (n=2)",
+            "refresh busy (Full (bank=Full)) median=910ms p95=919ms min=900ms max=920ms (n=2)",
             report,
         )
         self.assertIn("whole Full refreshes: complete=1 unmatched=3 unsplit=0", report)
@@ -5322,8 +5346,7 @@ class RefreshModeReportTests(unittest.TestCase):
         latest = self.report(lines, board="x4")
         self.assertIn("physical refreshes (legacy, mode unknown): 1", latest)
         self.assertIn(
-            "refresh busy (legacy, mode unknown) median=600ms "
-            "p95=600ms min=600ms max=600ms (n=1)",
+            "refresh busy (legacy, mode unknown) median=600ms p95=600ms min=600ms max=600ms (n=1)",
             latest,
         )
         self.assertNotIn("physical refreshes (BUSY events)", latest)

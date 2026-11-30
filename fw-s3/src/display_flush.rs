@@ -144,6 +144,7 @@ async fn init_uc8279(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
+/// Returns the effective refresh mode used by the controller on success.
 pub async fn flush(
     epd: &mut Epd,
     fb: &Framebuffer,
@@ -151,7 +152,7 @@ pub async fn flush(
     mode: RefreshMode,
     dark_background: bool,
     turn_off: bool,
-) -> Result<(), PanelError> {
+) -> Result<RefreshMode, PanelError> {
     match epd.variant() {
         X4ControllerVariant::Ssd1677 => flush_ssd1677(epd, fb, prev_fb, mode, turn_off).await,
         X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => {
@@ -166,7 +167,7 @@ async fn flush_ssd1677(
     prev_fb: &Framebuffer,
     mode: RefreshMode,
     turn_off: bool,
-) -> Result<(), PanelError> {
+) -> Result<RefreshMode, PanelError> {
     if mode == RefreshMode::PowerDown {
         epd.old_plane_valid = false;
         epd.quick_fast_streak = 0;
@@ -185,7 +186,7 @@ async fn flush_ssd1677(
             epd.bus.wait_ready().await?;
             epd.screen_powered = false;
         }
-        return Ok(());
+        return Ok(RefreshMode::PowerDown);
     }
 
     let effective_mode =
@@ -272,7 +273,7 @@ async fn flush_ssd1677(
         epd.screen_powered,
         Instant::now().as_millis(),
     );
-    Ok(())
+    Ok(effective_mode)
 }
 
 async fn flush_uc8279(
@@ -281,7 +282,7 @@ async fn flush_uc8279(
     mode: RefreshMode,
     dark_background: bool,
     turn_off: bool,
-) -> Result<(), PanelError> {
+) -> Result<RefreshMode, PanelError> {
     if mode == RefreshMode::PowerDown {
         epd.old_plane_valid = false;
         epd.quick_fast_streak = 0;
@@ -290,7 +291,7 @@ async fn flush_uc8279(
             let _ = epd.bus.wait_uc_idle_high().await?;
             epd.screen_powered = false;
         }
-        return Ok(());
+        return Ok(RefreshMode::PowerDown);
     }
     let plan = uc8279_x4::flush_plan(
         mode,
@@ -364,7 +365,7 @@ async fn flush_uc8279(
     }
 
     epd.old_plane_valid = true;
-    Ok(())
+    Ok(plan.effective_mode)
 }
 
 /// Stage the settled frame into the controller's previous-frame RAM plane off

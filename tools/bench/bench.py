@@ -1491,9 +1491,14 @@ def print_refresh_report(
     legacy_samples: list[int] = []
 
     for event in renders:
+        skipped = event.get("skipped") is True
         mode = str(event.get("mode", "unknown"))
+        if not skipped:
+            # The controller can promote the requested mode (X4 Pro).
+            # Older captures only recorded the requested mode.
+            mode = str(event.get("effective_mode", mode))
         render_counts[mode] += 1
-        if event.get("skipped") is True:
+        if skipped:
             skipped_counts[mode] += 1
         else:
             flush_samples.setdefault(mode, []).extend(values([event], "flush_ms"))
