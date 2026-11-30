@@ -218,6 +218,7 @@ pub async fn run(
                             prev_fb,
                             refresh_planner: &mut refresh_planner,
                             hit_map,
+                            request_id: owed.request_id(),
                             waker: own_waker().await,
                         };
                         storage_task.rescan(
@@ -801,7 +802,7 @@ pub async fn run(
                                 &mut refresh_planner,
                                 note,
                                 hit_map,
-                                PlateMode::RescanStart,
+                                PlateMode::RescanStart(owed.request_id()),
                             )
                             .await;
                         }
@@ -816,8 +817,8 @@ pub async fn run(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlateMode {
     Standard,
-    RescanStart,
-    RescanProgress,
+    RescanStart(u32),
+    RescanProgress(u32),
 }
 
 async fn flush_plate(
@@ -831,8 +832,12 @@ async fn flush_plate(
 ) {
     let publish_plate = |map: &ui::hit_map::HitMap| match plate_mode {
         PlateMode::Standard => fw_common::publish_touch_frame(map),
-        PlateMode::RescanStart => fw_common::publish_touch_frame_for_rescan_plate(map, false),
-        PlateMode::RescanProgress => fw_common::publish_touch_frame_for_rescan_plate(map, true),
+        PlateMode::RescanStart(request_id) => {
+            fw_common::publish_touch_frame_for_rescan_plate(map, request_id, false)
+        }
+        PlateMode::RescanProgress(request_id) => {
+            fw_common::publish_touch_frame_for_rescan_plate(map, request_id, true)
+        }
     };
     let mode = refresh_planner.mode_for_frame(request, false);
     if refresh_planner.screen_on()
@@ -847,7 +852,7 @@ async fn flush_plate(
     // invalidate touch targets before touching the panel so in-flight touches
     // cannot select a row from the obscured list. Progress updates within the
     // same rescan preserve the completed-Back action identity while advancing `epoch`.
-    if plate_mode == PlateMode::RescanProgress {
+    if matches!(plate_mode, PlateMode::RescanProgress(_)) {
         fw_common::invalidate_touch_frame_for_rescan_progress();
     } else {
         fw_common::invalidate_touch_frame();
@@ -875,6 +880,7 @@ struct RescanPainter<'a> {
     prev_fb: &'a mut Framebuffer,
     refresh_planner: &'a mut RefreshPlanner,
     hit_map: &'a mut ui::hit_map::HitMap,
+    request_id: u32,
     waker: Waker,
 }
 
@@ -894,7 +900,7 @@ impl crate::sd_session::SessionPainter for RescanPainter<'_> {
                 self.refresh_planner,
                 request,
                 self.hit_map,
-                PlateMode::RescanProgress,
+                PlateMode::RescanProgress(self.request_id),
             ),
             &self.waker,
         );
