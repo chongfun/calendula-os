@@ -1505,11 +1505,6 @@ def print_refresh_report(
 
     for run in runs:
         refreshes = [event for event in run if event.get("event") == "refresh"]
-        if not any(event.get("legacy") is not True for event in refreshes):
-            legacy_count += len(refreshes)
-            legacy_samples.extend(values(refreshes, "busy_ms"))
-            continue
-
         run_board = next(
             (event["board"] for event in run if event.get("board") in BOARD_BUDGETS),
             board,
@@ -1521,7 +1516,7 @@ def print_refresh_report(
         segments, _ = boot_segments(run)
         for segment, _ in segments:
             pending: dict[str, Any] | None = None
-            for event in segment:
+            for index, event in enumerate(segment):
                 kind = event.get("event")
                 if kind != "refresh":
                     if pending is not None and kind in {"render", "sleep", "run_end"}:
@@ -1529,6 +1524,14 @@ def print_refresh_report(
                         pending = None
                     continue
                 if event.get("legacy") is True:
+                    following = segment[index + 1] if index + 1 < len(segment) else None
+                    if is_legacy_refresh_echo(event, following):
+                        continue
+                    legacy_count += 1
+                    legacy_samples.extend(values([event], "busy_ms"))
+                    if pending is not None:
+                        unmatched[str(pending["mode"])] += 1
+                        pending = None
                     continue
                 mode = str(event.get("mode", "unknown"))
                 physical_counts[mode] += 1
@@ -1859,6 +1862,18 @@ def catalog_samples(events: list[dict[str, Any]], action: str) -> list[dict[str,
     ]
 
 
+def is_legacy_refresh_echo(event: dict[str, Any], following: dict[str, Any] | None) -> bool:
+    """Only adjacent legacy/structured refresh lines with equal BUSY times match."""
+    return (
+        event.get("legacy") is True
+        and following is not None
+        and following.get("event") == "refresh"
+        and following.get("legacy") is not True
+        and "mode" in following
+        and following.get("busy_ms") == event.get("busy_ms")
+    )
+
+
 def refresh_busy_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One `refresh` event per panel refresh.
 
@@ -1866,8 +1881,8 @@ def refresh_busy_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     `bench: refresh mode=.. busy_ms=N` for the same refresh, and both parse
     to a `refresh`. A legacy line followed directly by a structured one with
     the same busy time is that pair, and only the structured one is kept. A
-    legacy line on its own, from firmware older than the structured line, is
-    still the only record of its refresh and stays.
+    legacy line on its own, from older firmware or a dropped structured line,
+    is still the only record of its refresh and stays.
     """
     kept = []
     for index, event in enumerate(events):
@@ -1876,13 +1891,7 @@ def refresh_busy_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Pair only adjacent events in the original stream. Filtering first
         # would erase run/boot/render boundaries between unrelated refreshes.
         following = events[index + 1] if index + 1 < len(events) else None
-        if (
-            event.get("legacy")
-            and following is not None
-            and following.get("event") == "refresh"
-            and "mode" in following
-            and following.get("busy_ms") == event.get("busy_ms")
-        ):
+        if is_legacy_refresh_echo(event, following):
             continue
         kept.append(event)
     return kept
