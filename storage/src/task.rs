@@ -70,10 +70,20 @@ pub trait Host {
 /// asked for meanwhile. A sleep refuses the pick instead, through
 /// [`StorageTask::abandon_rescan`].
 ///
-/// Empty: the pick itself waits in [`StorageTask`], out of the caller's poll
-/// frame. It exists so that dropping it is a compile warning.
+/// The pick itself waits in [`StorageTask`], out of the caller's poll
+/// frame. Touch builds carry its identity for rescan-plate publication.
 #[must_use = "a pick waits on this rescan; run it with StorageTask::rescan or refuse it with abandon_rescan"]
-pub struct OwedRescan(());
+pub struct OwedRescan {
+    #[cfg(feature = "touch-ui")]
+    request_id: u32,
+}
+
+#[cfg(feature = "touch-ui")]
+impl OwedRescan {
+    pub const fn request_id(&self) -> u32 {
+        self.request_id
+    }
+}
 
 /// The pick an [`OwedRescan`] stands for.
 pub struct PendingRescan {
@@ -410,7 +420,14 @@ impl StorageTask {
         );
         self.scratch_loaned = sync_session.active();
         self.announce_title_index(host, sd_library);
-        self.pending_rescan.as_ref().map(|_| OwedRescan(()))
+        self.pending_rescan.as_ref().map(|pending| {
+            #[cfg(not(feature = "touch-ui"))]
+            let _ = pending;
+            OwedRescan {
+                #[cfg(feature = "touch-ui")]
+                request_id: pending.request_id,
+            }
+        })
     }
 
     /// Finish a pick that [`Self::handle`] left owing a rescan: attempt the
