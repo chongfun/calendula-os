@@ -1397,7 +1397,7 @@ mod tests {
             app_core::touch::Rect::new(0, 0, 120, 120),
             UiAction::LegacyButton(Button::Back),
         ));
-        store.publish_rescan_plate(&plate, false);
+        store.publish_rescan_plate(&plate, 17, false);
         let start_meta = store.meta();
         let mut ctrl = TouchPollController::new();
 
@@ -1431,7 +1431,7 @@ mod tests {
         store.invalidate_preserving_rescan_action();
         let mid_flush = store.meta();
         assert!(!mid_flush.active);
-        store.publish_rescan_plate(&plate, true);
+        store.publish_rescan_plate(&plate, 17, true);
         let progress_meta = store.meta();
         assert_ne!(progress_meta.epoch, start_meta.epoch);
         assert_eq!(progress_meta.action_epoch, start_meta.action_epoch);
