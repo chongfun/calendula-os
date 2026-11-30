@@ -232,19 +232,24 @@ pub async fn run_with_options(
                 } = event
                 {
                     let meta = crate::published_touch_frame_meta();
-                    if !touch_event_matches_settled_frame(
-                        rendering,
-                        render_pending,
-                        chapter_touch_fence.is_active(),
-                        frame_epoch,
-                        meta,
-                    ) && !rescan_back_matches_current_frame(
-                        &state,
-                        chapter_touch_fence.is_active(),
-                        action,
-                        frame_epoch,
-                        meta,
-                    ) {
+                    let eligible = if meta.rescan_request_id.is_some() {
+                        rescan_back_matches_current_frame(
+                            &state,
+                            chapter_touch_fence.is_active(),
+                            action,
+                            frame_epoch,
+                            meta,
+                        )
+                    } else {
+                        touch_event_matches_settled_frame(
+                            rendering,
+                            render_pending,
+                            chapter_touch_fence.is_active(),
+                            frame_epoch,
+                            meta,
+                        )
+                    };
+                    if !eligible {
                         // Touch gesture occurred against an unsettled, sleeping,
                         // overflowed, or superseded frame.
                         continue;
@@ -810,10 +815,13 @@ fn rescan_back_matches_current_frame(
 ) -> bool {
     meta.active
         && !meta.overflowed
-        && meta.rescan_progress_group
         && !awaiting_chapter_list
         && state.view == AppView::Library
-        && state.library_browse.rescanning()
+        && matches!(
+            state.library_browse,
+            app_core::LibraryBrowse::Choosing { request_id, .. }
+                if meta.rescan_request_id == Some(request_id)
+        )
         && action == app_core::touch::UiAction::LegacyButton(Button::Back)
         && touch_epoch == meta.action_epoch
 }
@@ -1834,7 +1842,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
-            rescan_progress_group: false,
+            rescan_request_id: None,
         };
         assert!(allowed(false, false, false, 5, ok));
         assert!(!allowed(true, false, false, 5, ok));
@@ -1851,7 +1859,7 @@ mod frontlight_progress_tests {
                 action_epoch: 5,
                 active: true,
                 overflowed: false,
-                rescan_progress_group: true,
+                rescan_request_id: Some(1),
             }
         ));
         // A prior Reading render may publish and settle after Chapters starts
@@ -1898,7 +1906,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
-            rescan_progress_group: true,
+            rescan_request_id: Some(1),
         };
         let back = UiAction::LegacyButton(Button::Back);
 
@@ -1913,6 +1921,26 @@ mod frontlight_progress_tests {
         ));
         assert!(!rescan_back_matches_current_frame(
             &state, true, back, 5, meta
+        ));
+
+        // The rescan notification may be delayed behind input or dropped.
+        // The published request identity, not the advisory flag, proves Back
+        // still targets the outstanding pick.
+        state.library_browse = LibraryBrowse::Choosing {
+            index: 0,
+            request_id: 1,
+            browse_epoch: 0,
+            rescanning: false,
+        };
+        assert!(rescan_back_matches_current_frame(
+            &state, false, back, 5, meta
+        ));
+        let stale_pick = crate::PublishedFrameMeta {
+            rescan_request_id: Some(2),
+            ..meta
+        };
+        assert!(!rescan_back_matches_current_frame(
+            &state, false, back, 5, stale_pick
         ));
         assert!(!rescan_back_matches_current_frame(
             &state,
@@ -1931,7 +1959,7 @@ mod frontlight_progress_tests {
                 ..meta
             },
             crate::PublishedFrameMeta {
-                rescan_progress_group: false,
+                rescan_request_id: None,
                 ..meta
             },
         ] {
@@ -1995,7 +2023,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
-            rescan_progress_group: false,
+            rescan_request_id: None,
         };
         let load_cmd = StorageCommand::LoadChapters {
             request_id: 10,
