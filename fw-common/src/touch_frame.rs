@@ -13,7 +13,7 @@ pub struct PublishedFrameMeta {
     pub action_epoch: u32,
     pub active: bool,
     pub overflowed: bool,
-    pub rescan_progress_group: bool,
+    pub rescan_request_id: Option<u32>,
 }
 
 impl PublishedFrameMeta {
@@ -22,7 +22,7 @@ impl PublishedFrameMeta {
         action_epoch: 0,
         active: false,
         overflowed: false,
-        rescan_progress_group: false,
+        rescan_request_id: None,
     };
 }
 
@@ -30,7 +30,7 @@ impl PublishedFrameMeta {
 pub struct TouchFrameStore {
     epoch: u32,
     action_epoch: u32,
-    rescan_progress_group: bool,
+    rescan_request_id: Option<u32>,
     active: bool,
     map: HitMap,
 }
@@ -40,7 +40,7 @@ impl TouchFrameStore {
         Self {
             epoch: 0,
             action_epoch: 0,
-            rescan_progress_group: false,
+            rescan_request_id: None,
             active: false,
             map: HitMap::EMPTY,
         }
@@ -50,7 +50,7 @@ impl TouchFrameStore {
         self.active = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
-        self.rescan_progress_group = false;
+        self.rescan_request_id = None;
         self.map = HitMap::EMPTY;
     }
 
@@ -65,7 +65,7 @@ impl TouchFrameStore {
     pub fn publish(&mut self, map: &HitMap) {
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
-        self.rescan_progress_group = false;
+        self.rescan_request_id = None;
         self.map = *map;
         self.active = !map.overflowed();
     }
@@ -74,12 +74,12 @@ impl TouchFrameStore {
     /// active rescan group, `action_epoch` stays pinned to the initial rescan
     /// plate so already-queued `Back` actions survive percentage redraws while
     /// `epoch` still advances across every panel flush.
-    pub fn publish_rescan_plate(&mut self, map: &HitMap, progress_only: bool) {
+    pub fn publish_rescan_plate(&mut self, map: &HitMap, request_id: u32, progress_only: bool) {
         self.epoch = self.epoch.wrapping_add(1);
-        if !progress_only || !self.rescan_progress_group {
+        if !progress_only || self.rescan_request_id != Some(request_id) {
             self.action_epoch = self.epoch;
         }
-        self.rescan_progress_group = !map.overflowed();
+        self.rescan_request_id = (!map.overflowed()).then_some(request_id);
         self.map = *map;
         self.active = !map.overflowed();
     }
@@ -90,7 +90,7 @@ impl TouchFrameStore {
             action_epoch: self.action_epoch,
             active: self.active,
             overflowed: self.map.overflowed(),
-            rescan_progress_group: self.rescan_progress_group,
+            rescan_request_id: self.rescan_request_id,
         }
     }
 
@@ -133,9 +133,10 @@ pub fn publish_touch_frame(map: &HitMap) {
     });
 }
 
-pub fn publish_touch_frame_for_rescan_plate(map: &HitMap, progress_only: bool) {
+pub fn publish_touch_frame_for_rescan_plate(map: &HitMap, request_id: u32, progress_only: bool) {
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
-        cell.borrow_mut().publish_rescan_plate(map, progress_only);
+        cell.borrow_mut()
+            .publish_rescan_plate(map, request_id, progress_only);
     });
 }
 
@@ -206,7 +207,7 @@ mod tests {
                 action_epoch: 2,
                 active: false,
                 overflowed: false,
-                rescan_progress_group: false,
+                rescan_request_id: None,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -234,7 +235,7 @@ mod tests {
                 action_epoch: 3,
                 active: false,
                 overflowed: true,
-                rescan_progress_group: false,
+                rescan_request_id: None,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -255,12 +256,12 @@ mod tests {
         ));
         plate.set_swipe(SwipePolicy::BACK_ONLY);
 
-        store.publish_rescan_plate(&plate, false);
+        store.publish_rescan_plate(&plate, 17, false);
         let initial = store.meta();
         assert!(initial.active);
         assert_eq!(initial.epoch, 1);
         assert_eq!(initial.action_epoch, 1);
-        assert!(initial.rescan_progress_group);
+        assert_eq!(initial.rescan_request_id, Some(17));
 
         // Progress flush invalidates polling mid-flush without resetting action_epoch.
         store.invalidate_preserving_rescan_action();
@@ -270,12 +271,12 @@ mod tests {
         assert_eq!(mid_flush.action_epoch, 1);
 
         // Progress completion advances poll epoch while keeping initial action_epoch.
-        store.publish_rescan_plate(&plate, true);
+        store.publish_rescan_plate(&plate, 17, true);
         let progress = store.meta();
         assert!(progress.active);
         assert_eq!(progress.epoch, 3);
         assert_eq!(progress.action_epoch, 1);
-        assert!(progress.rescan_progress_group);
+        assert_eq!(progress.rescan_request_id, Some(17));
 
         // Replacement screen invalidation + publish assigns a new action_epoch.
         store.invalidate();
@@ -287,7 +288,16 @@ mod tests {
         assert!(replaced.active);
         assert_eq!(replaced.epoch, 5);
         assert_eq!(replaced.action_epoch, 5);
-        assert!(!replaced.rescan_progress_group);
+        assert_eq!(replaced.rescan_request_id, None);
+
+        // Progress for a different pick must not preserve an earlier action epoch.
+        store.publish_rescan_plate(&plate, 17, false);
+        let first_pick = store.meta();
+        store.invalidate_preserving_rescan_action();
+        store.publish_rescan_plate(&plate, 18, true);
+        let second_pick = store.meta();
+        assert_eq!(second_pick.rescan_request_id, Some(18));
+        assert_ne!(first_pick.action_epoch, second_pick.action_epoch);
     }
 
     #[test]
