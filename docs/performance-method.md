@@ -83,7 +83,10 @@ to "rule 4" or "rule 12" still resolve.
     Quote per-mode `render flush` and `refresh busy` medians with their
     sample counts (`n` on each duration line), not a pooled median. Render
     counts include skipped renders, which are counted separately and excluded
-    from physical flush timings.
+    from physical flush timings. Completed X4 Pro renders use the controller's
+    effective mode when recorded; skipped renders use the requested mode.
+    Older X4 Pro captures lack this field and may attribute promoted flushes
+    to the requested mode instead.
     Physical refresh counts are BUSY events, including sleep or other
     refreshes without renders; X4 legacy echoes are excluded and legacy-only
     captures are reported separately as mode unknown. On X3, Full and
