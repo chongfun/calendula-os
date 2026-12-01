@@ -1710,6 +1710,8 @@ pub struct BookOpenRollback {
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
     #[cfg(feature = "touch-ui")]
+    pub library_browse_epoch: u32,
+    #[cfg(feature = "touch-ui")]
     pub catalog_epoch: u32,
     #[cfg(feature = "touch-ui")]
     pub active_book_epoch: Option<u32>,
@@ -1935,7 +1937,17 @@ pub fn storage_command_for_transition(
         // refused close-out while `OpenSequence::pointer_record` applies
         // `next.type_settings()` to the global state pointer on success.
         let departing = (!previous.book_unreadable()).then(|| previous.persisted());
-        return Some(open_book_command(next, index, request_id, departing, None));
+        #[cfg(feature = "touch-ui")]
+        let relayout_fence = previous.active_book_epoch;
+        #[cfg(not(feature = "touch-ui"))]
+        let relayout_fence = None;
+        return Some(open_book_command(
+            next,
+            index,
+            request_id,
+            departing,
+            relayout_fence,
+        ));
     }
 
     if previous.page != next.page || previous.chapter != next.chapter {
@@ -2559,6 +2571,7 @@ pub enum LibraryEvent {
     },
     Restored {
         book_id: u32,
+        catalog_epoch: u32,
         chapter: u16,
         page: u32,
         /// The book's total page count, read from the cache index header at
@@ -4277,13 +4290,6 @@ impl ReaderState {
                     {
                         self.active_book_epoch = Some(catalog_epoch);
                     }
-                } else {
-                    #[cfg(feature = "touch-ui")]
-                    if ReaderSource::from_book_id(self.book_id).is_sd()
-                        && self.active_book_epoch.is_none()
-                    {
-                        self.active_book_epoch = Some(catalog_epoch);
-                    }
                 }
                 if count == 0 {
                     self.read_request_pending = false;
@@ -4362,6 +4368,8 @@ impl ReaderState {
                 );
                 #[cfg(feature = "touch-ui")]
                 if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Chapters {
+                    let old_selection = self.selection;
+                    let old_expanded = self.chapters_expanded;
                     if ReaderSource::from_book_id(self.book_id).is_sd() {
                         if self.selection >= self.sd_chapter_count {
                             self.selection =
@@ -4371,7 +4379,16 @@ impl ReaderState {
                             self.chapters_expanded = self.find_parent_chapter(self.selection);
                         }
                     }
-                    self.reanchor_touch_viewport(ctx);
+                    if self.selection != old_selection || self.chapters_expanded != old_expanded {
+                        self.reanchor_touch_viewport(ctx);
+                    } else {
+                        let (visible_total, _) = self.visible_chapters_info(ctx, self.selection);
+                        self.touch_viewport_start = clamp_page_start(
+                            usize::from(self.touch_viewport_start),
+                            visible_total,
+                            touch_toc_visible_rows(is_portrait(self.orientation)),
+                        ) as u16;
+                    }
                 }
             }
             LibraryEvent::BookOpenFailed { .. } => {
@@ -4474,17 +4491,25 @@ impl ReaderState {
                     self.library_depth = depth;
                     self.library_count = count;
                     self.library_books = books.min(count);
-                    #[cfg(feature = "touch-ui")]
-                    if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library
-                    {
-                        let landed = selection.min(count.saturating_sub(1));
-                        if self.library_browse.is_idle() {
+                    if self.view != AppView::Library {
+                        self.library_return_selection =
+                            Some(selection.min(count.saturating_sub(1)));
+                        #[cfg(feature = "touch-ui")]
+                        {
                             self.abandoned_folder_selection = None;
-                            self.selection = landed;
-                            self.library_return_selection = None;
-                            self.reanchor_touch_viewport(ctx);
-                        } else {
-                            self.abandoned_folder_selection = Some(landed);
+                        }
+                    } else {
+                        #[cfg(feature = "touch-ui")]
+                        if self.input_model == UiInputModel::TouchFirst {
+                            let landed = selection.min(count.saturating_sub(1));
+                            if self.library_browse.is_idle() {
+                                self.abandoned_folder_selection = None;
+                                self.selection = landed;
+                                self.library_return_selection = None;
+                                self.reanchor_touch_viewport(ctx);
+                            } else {
+                                self.abandoned_folder_selection = Some(landed);
+                            }
                         }
                     }
                 }
@@ -4648,6 +4673,7 @@ impl ReaderState {
             }
             LibraryEvent::Restored {
                 book_id,
+                catalog_epoch,
                 chapter,
                 page,
                 page_count,
@@ -4664,8 +4690,12 @@ impl ReaderState {
                 self.book_id = book_id;
                 #[cfg(feature = "touch-ui")]
                 {
-                    self.active_book_epoch = None;
+                    self.active_book_epoch = ReaderSource::from_book_id(book_id)
+                        .is_sd()
+                        .then_some(catalog_epoch);
                 }
+                #[cfg(not(feature = "touch-ui"))]
+                let _ = catalog_epoch;
                 self.chapter = chapter;
                 self.page = page;
                 // The restored page was counted on a previous boot; clear any
@@ -4952,6 +4982,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
             #[cfg(feature = "touch-ui")]
+            library_browse_epoch: self.library_browse_epoch,
+            #[cfg(feature = "touch-ui")]
             catalog_epoch: self.catalog_epoch,
             #[cfg(feature = "touch-ui")]
             active_book_epoch: self.active_book_epoch,
@@ -4999,7 +5031,27 @@ impl ReaderState {
         self.chapters_expanded = rollback.chapters_expanded;
         #[cfg(feature = "touch-ui")]
         {
-            self.touch_viewport_start = rollback.touch_viewport_start;
+            if self.view == AppView::Library
+                && rollback.library_browse_epoch != self.library_browse_epoch
+            {
+                let landed = self
+                    .library_return_selection
+                    .take()
+                    .unwrap_or(0)
+                    .min(self.library_count.saturating_sub(1));
+                self.selection = landed;
+                self.touch_viewport_start = if self.input_model == UiInputModel::TouchFirst {
+                    aligned_page_start(
+                        usize::from(self.selection),
+                        usize::from(self.library_count),
+                        touch_library_visible_rows(is_portrait(self.orientation)),
+                    ) as u16
+                } else {
+                    0
+                };
+            } else {
+                self.touch_viewport_start = rollback.touch_viewport_start;
+            }
             self.active_book_epoch = rollback.active_book_epoch;
             let same_epoch = rollback.catalog_epoch == self.catalog_epoch;
             self.library_return_origin = if same_epoch {
@@ -5450,7 +5502,6 @@ impl ReaderState {
             AppView::Library => {
                 let can_return_reading = from_reading
                     && (!ReaderSource::from_book_id(next.book_id).is_sd()
-                        || next.active_book_epoch.is_none()
                         || next.active_book_epoch == Some(next.catalog_epoch));
                 next.library_return_origin = if can_return_reading {
                     ReturnOrigin::Reading
@@ -5466,7 +5517,6 @@ impl ReaderState {
             AppView::Settings => {
                 let can_return_reading = from_reading
                     && (!ReaderSource::from_book_id(next.book_id).is_sd()
-                        || next.active_book_epoch.is_none()
                         || next.active_book_epoch == Some(next.catalog_epoch));
                 next.settings_return_origin = if can_return_reading {
                     ReturnOrigin::Reading
@@ -6323,6 +6373,10 @@ mod tests {
         state.sd_page_count = 500;
         state.sd_total_pages = 500;
         state.sd_chapter_count = 20;
+        #[cfg(feature = "touch-ui")]
+        {
+            state.active_book_epoch = Some(state.catalog_epoch);
+        }
         state
     }
 
@@ -7042,6 +7096,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: ReaderSource::sd(2).book_id(),
+                catalog_epoch: 0,
                 chapter: 13,
                 page: 302,
                 page_count: 400,
@@ -7999,6 +8054,7 @@ mod tests {
             },
             LibraryEvent::Restored {
                 book_id: 2,
+                catalog_epoch: 0,
                 chapter: 0,
                 page: 0,
                 page_count: 0,
@@ -10254,6 +10310,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: ReaderSource::sd(1).book_id(),
+                catalog_epoch: 0,
                 chapter: 2,
                 page: 30,
                 page_count: 0,
@@ -10806,6 +10863,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: ReaderSource::sd(2).book_id(),
+                catalog_epoch: 0,
                 chapter: 4,
                 page: 12,
                 page_count: 0,
@@ -10855,6 +10913,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: ReaderSource::sd(1).book_id(),
+                catalog_epoch: 0,
                 chapter: 9,
                 page: 70,
                 page_count: 0,
@@ -11208,6 +11267,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: 2,
+                catalog_epoch: 0,
                 chapter: 4,
                 page: 12,
                 page_count: 0,
@@ -11262,6 +11322,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: book_b,
+                catalog_epoch: 0,
                 chapter: 3,
                 page: 50,
                 page_count: 0,
@@ -11401,6 +11462,7 @@ mod tests {
     fn a_wake_into_reading_opens_the_restored_book_as_continue_would() {
         let restored = LibraryEvent::Restored {
             book_id: ReaderSource::sd(1).book_id(),
+            catalog_epoch: 0,
             chapter: 9,
             page: 70,
             page_count: 300,
@@ -11432,6 +11494,7 @@ mod tests {
             CTX,
             LibraryEvent::Restored {
                 book_id: 1,
+                catalog_epoch: 0,
                 chapter: 0,
                 page: 0,
                 page_count: 0,
@@ -13974,7 +14037,7 @@ mod tests {
         match cmd {
             Some(StorageCommand::OpenBook {
                 previous: Some(departing),
-                catalog_epoch: None,
+                catalog_epoch: Some(0),
                 resolve_place,
                 type_settings,
                 ..
@@ -14047,6 +14110,7 @@ mod tests {
         let mut state = reading(1, 2, 15);
         state.input_model = UiInputModel::TouchFirst;
         state.catalog_epoch = 4;
+        state.active_book_epoch = Some(4);
 
         let in_library = state.apply_input(
             CTX,
@@ -14093,6 +14157,7 @@ mod tests {
         let mut state = reading(1, 2, 15);
         state.input_model = UiInputModel::TouchFirst;
         state.catalog_epoch = 4;
+        state.active_book_epoch = Some(4);
 
         let in_library = state.apply_input(
             CTX,
@@ -14458,5 +14523,203 @@ mod tests {
             hold.opening_book,
             hold.opening_request_tag
         ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn restored_sd_book_epoch_mismatch_withholds_shortcut_and_fences_relayout() {
+        let mut state = ReaderState::boot_into_reading().apply_library_event(
+            CTX,
+            LibraryEvent::Restored {
+                book_id: ReaderSource::sd(1).book_id(),
+                catalog_epoch: 4,
+                chapter: 2,
+                page: 30,
+                page_count: 100,
+                reading_orientation: DisplayOrientation::PortraitButtonsLeft as u8,
+                refresh_policy: RefreshPolicy::FastOnly as u8,
+                font_size: FontSize::Medium as u8,
+                line_spacing: LineSpacing::Normal as u8,
+                font_weight: FontWeight::Normal as u8,
+                font_family: FontFamily::Literata as u8,
+                front_buttons: FrontButtons::PagesRight as u8,
+                alignment: 0,
+                image_mode: 0,
+            },
+        );
+        state.input_model = UiInputModel::TouchFirst;
+        state.stamp_page_layout();
+        assert_eq!(state.active_book_epoch, Some(4));
+
+        // A later catalog scan advances `catalog_epoch` to 5 while still on the
+        // restored epoch-4 book.
+        let scanned = state.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(scanned.active_book_epoch, Some(4));
+        assert_eq!(scanned.catalog_epoch, 5);
+
+        // Entering Library or Settings must NOT grant a Reading return shortcut.
+        let lib = scanned.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(lib.library_return_origin, ReturnOrigin::Home);
+
+        let settings = scanned.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(settings.settings_return_origin, ReturnOrigin::Home);
+
+        // In-place TouchTypeSheet relayout must fence OpenBook to active_book_epoch (4).
+        let mut sheet_state = scanned;
+        sheet_state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        let resized = sheet_state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&sheet_state, &resized, 77),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(4),
+                resolve_place: true,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn chapters_loaded_touch_first_preserves_paged_viewport_when_anchor_unchanged() {
+        let mut state = reading(0, 1, 20);
+        state.input_model = UiInputModel::TouchFirst;
+        state.sd_chapter_count = 30;
+        state.view = AppView::Chapters;
+        state.selection = 1;
+        state.touch_viewport_start = 10;
+
+        // ChaptersLoaded arrives with the same selection/expansion but total rows expanded:
+        // paged viewport at 10 must stay at 10 rather than snapping back to selection 1.
+        let updated = state.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 0,
+                book_id: state.book_id,
+                pages: 600,
+                complete: true,
+                chapters: 35,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            },
+        );
+        assert_eq!(updated.touch_viewport_start, 10);
+
+        // If the visible chapter list shrinks so viewport start 10 is past the end,
+        // clamp_page_start clamps it to the last valid aligned start (0 for 8 chapters).
+        let shrunk = updated.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 0,
+                book_id: state.book_id,
+                pages: 100,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            },
+        );
+        assert_eq!(shrunk.touch_viewport_start, 0);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn abandoned_folder_listed_outside_library_updates_library_return_selection() {
+        let mut state = ReaderState::boot();
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Home;
+        state.library_browse = LibraryBrowse::Idle;
+
+        let after = state.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(9),
+                browse_epoch: 12,
+                depth: 1,
+                count: 25,
+                books: 20,
+                selection: 17,
+            },
+        );
+        assert_eq!(after.library_browse_epoch, 12);
+        assert_eq!(after.library_return_selection, Some(17));
+        assert_eq!(after.abandoned_folder_selection, None);
+
+        // Returning to Library consumes library_return_selection and aligns viewport to 10..20.
+        let lib = after.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(lib.view, AppView::Library);
+        assert_eq!(lib.selection, 17);
+        assert_eq!(lib.touch_viewport_start, 10);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn restore_after_failed_open_reconciles_stale_library_browse_epoch() {
+        let mut origin = ReaderState::boot();
+        origin.input_model = UiInputModel::TouchFirst;
+        origin.view = AppView::Library;
+        origin.library_browse_epoch = 3;
+        origin.library_count = 30;
+        origin.selection = 24;
+        origin.touch_viewport_start = 20;
+        let rollback = origin.open_rollback();
+
+        // While opening a book, an abandoned FolderListed arrives from outside Library
+        // moving the folder to epoch 4 with 18 rows and landing selection 14.
+        let mut opening = origin;
+        opening.view = AppView::Reading;
+        let updated = opening.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(5),
+                browse_epoch: 4,
+                depth: 0,
+                count: 18,
+                books: 18,
+                selection: 14,
+            },
+        );
+        assert_eq!(updated.library_browse_epoch, 4);
+        assert_eq!(updated.library_return_selection, Some(14));
+
+        let restored = updated.restore_after_failed_open(rollback);
+        assert_eq!(restored.view, AppView::Library);
+        assert_eq!(restored.selection, 14);
+        assert_eq!(restored.touch_viewport_start, 10);
+        assert_eq!(restored.library_return_selection, None);
     }
 }

@@ -119,6 +119,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 1,
                 chapter: 3,
                 page: 42,
                 page_count: 100,
@@ -220,6 +221,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 1,
                 chapter: 3,
                 page: 42,
                 page_count: 100,
@@ -283,6 +285,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 1,
                 chapter: 3,
                 page: 42,
                 page_count: 100,
@@ -385,6 +388,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id: 1,
+                catalog_epoch: 1,
                 chapter: 0,
                 page: 0,
                 page_count: 0,
@@ -468,6 +472,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 1,
                 chapter: 3,
                 page: 42,
                 page_count: 100,
@@ -643,6 +648,7 @@ mod tests {
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 1,
                 chapter: 3,
                 page: 42,
                 page_count: 100,

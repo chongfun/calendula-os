@@ -3228,6 +3228,7 @@ mod tests {
             ctx,
             app_core::LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 0,
                 chapter: 3,
                 page: 0,
                 page_count: 0,
@@ -3312,6 +3313,7 @@ mod tests {
             ctx,
             app_core::LibraryEvent::Restored {
                 book_id: book_b,
+                catalog_epoch: 0,
                 chapter: 1,
                 page: 10,
                 page_count: 0,

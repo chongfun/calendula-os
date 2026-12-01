@@ -3642,6 +3642,7 @@ pub fn restore_saved_state(
     library.set_image_mode(image_mode);
     host.send_required(&LibraryEvent::Restored {
         book_id: ReaderSource::sd(index).book_id(),
+        catalog_epoch: library.catalog_epoch(),
         chapter,
         page: screen,
         page_count,

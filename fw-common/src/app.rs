@@ -981,14 +981,15 @@ fn fold_library_event(
         catalog_mismatch,
     } = *event
     {
+        if *opening_book != Some(book_id) {
+            return false;
+        }
         // The book was never opened, so the reader has to land back on the
         // one it was reading rather than sit on a title the storage task
         // refused. Always repaints: the screen is currently showing the open
         // that is not going to happen.
-        if *opening_book == Some(book_id) {
-            *opening_book = None;
-            *opening_request_tag = None;
-        }
+        *opening_book = None;
+        *opening_request_tag = None;
         if let Some(rollback) = open_rollback.take() {
             crate::runtime_log!(
                 "app: book open failed book_id={book_id}; back to book_id={}",
@@ -2643,5 +2644,66 @@ mod frontlight_progress_tests {
             },
             &mut block
         ));
+    }
+
+    #[test]
+    fn fold_library_event_ignores_mismatched_book_open_failed() {
+        let ctx = ReducerContext::new(1, 3);
+        let original_id = app_core::ReaderSource::sd(0).book_id();
+        let active_id = app_core::ReaderSource::sd(1).book_id();
+        let stale_id = app_core::ReaderSource::sd(2).book_id();
+
+        let mut origin = ReaderState::boot();
+        origin.view = AppView::Reading;
+        origin.book_id = original_id;
+        origin.page = 40;
+        let rollback = origin.open_rollback();
+
+        let mut state = origin;
+        state.book_id = active_id;
+        state.page = 0;
+        let mut opening_book = Some(active_id);
+        let mut opening_request_tag = Some(7);
+        let mut open_rollback = Some(rollback);
+
+        // A stale BookOpenFailed for another book_id must not consume
+        // active_id's hold, rollback, or schedule a repaint.
+        let stale = crate::LibraryEvent::BookOpenFailed {
+            book_id: stale_id,
+            catalog_mismatch: true,
+        };
+        assert!(!super::fold_library_event(
+            ctx,
+            &mut state,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &stale,
+        ));
+        assert_eq!(opening_book, Some(active_id));
+        assert_eq!(opening_request_tag, Some(7));
+        assert!(open_rollback.is_some());
+        assert_eq!(state.book_id, active_id);
+
+        // Matching BookOpenFailed clears the hold and restores the rollback.
+        let matched = crate::LibraryEvent::BookOpenFailed {
+            book_id: active_id,
+            catalog_mismatch: false,
+        };
+        assert!(super::fold_library_event(
+            ctx,
+            &mut state,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &matched,
+        ));
+        assert_eq!(opening_book, None);
+        assert_eq!(opening_request_tag, None);
+        assert!(open_rollback.is_none());
+        assert_eq!(state.book_id, original_id);
+        assert_eq!(state.page, 40);
     }
 }

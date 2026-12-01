@@ -8512,4 +8512,24 @@ fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
     ));
     assert_eq!(disk.reads.get(), 0, "oversized viewport must not read card");
     assert!(store.folder_covers(10, 10));
+
+    // Partial tail page in a 23-row folder: start = 20, visible_rows = 10,
+    // selection = 22 must load only the remaining 3 rows (20..23).
+    let disk23 = new_card();
+    let mgr23 = open_mgr(&disk23);
+    let root23 = open_root(&mgr23);
+    seed_shuffled_books(&root23, 23);
+    let mut store23 = in_last_folder(&root23);
+    disk23.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store23,
+        &root23,
+        20,
+        10,
+        22
+    ));
+    assert!(disk23.reads.get() > 0);
+    assert!(store23.folder_covers(20, 3));
+    assert!(store23.folder_row(20).is_some());
+    assert!(store23.folder_row(22).is_some());
 }

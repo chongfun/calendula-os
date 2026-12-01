@@ -601,6 +601,7 @@ impl WebEmulator {
             self.ctx,
             LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 0,
                 chapter: chapter.min(u16::MAX as u32) as u16,
                 page,
                 page_count: 0,
@@ -624,6 +625,7 @@ impl WebEmulator {
             self.ctx,
             LibraryEvent::Restored {
                 book_id: snapshot[0],
+                catalog_epoch: 0,
                 chapter: snapshot[1].min(u16::MAX as u32) as u16,
                 page: snapshot[2],
                 page_count: 0,

@@ -218,7 +218,7 @@ fn section_crossing_in_same_book_does_not_reload_chapter_map() {
 #[test]
 fn ensure_toc_viewport_loads_aligned_page_window() {
     let card = Card::blank();
-    card.put(HOME, &epub("TOC Window Book", 16, 4));
+    card.put(HOME, &epub("TOC Window Book", 300, 4));
     let mut device = Device::wake(&card);
     device.open_library();
     device.choose("86");
@@ -230,8 +230,23 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
     device.press(Button::Confirm);
     assert_eq!(device.app.view, AppView::Chapters);
 
+    // Prime the sliding TOC window near the end (rows 280..290 in a 300-chapter
+    // book where TOC_WINDOW_CAPACITY = 256) so rows 10..20 are initially
+    // non-resident, proving ensure_toc_viewport actually loads them on demand.
+    assert!(storage::book_build::ensure_toc_viewport(
+        &mut device.card,
+        &mut device.store,
+        0,
+        280,
+        10,
+        None,
+        true,
+    ));
+    assert!(!device.store.toc_record_loaded(10));
+    assert!(!device.store.toc_window_covers(10, 10));
+
     // Ask for misaligned visible start 11 under aligned TouchFirst mode with 10 visible rows:
-    // ensure_toc_viewport clamps to aligned page start 10 and covers rows 10..16.
+    // ensure_toc_viewport clamps to aligned page start 10 and covers rows 10..20.
     let ok = storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
@@ -242,11 +257,12 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
         true,
     );
     assert!(ok);
-    assert!(device.store.toc_window_covers(10, 6));
-    assert!(device.store.toc_item(10).is_some());
+    assert!(device.store.toc_window_covers(10, 10));
+    assert!(device.store.toc_record_loaded(10));
+    assert!(device.store.toc_record_loaded(19));
 
     // Oversized visible_rows exceeds TOC_SPARSE_CAPACITY and is refused without
-    // disturbing the cached 10..16 window.
+    // disturbing the cached 10..20 window.
     assert!(!storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
@@ -256,7 +272,7 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
         None,
         true,
     ));
-    assert!(device.store.toc_window_covers(10, 6));
+    assert!(device.store.toc_window_covers(10, 10));
 }
 
 #[test]

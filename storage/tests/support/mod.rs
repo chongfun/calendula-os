@@ -1300,10 +1300,11 @@ impl Device {
                 catalog_mismatch,
             } = event
             {
-                if self.opening_book == Some(book_id) {
-                    self.opening_book = None;
-                    self.opening_request_tag = None;
+                if self.opening_book != Some(book_id) {
+                    continue;
                 }
+                self.opening_book = None;
+                self.opening_request_tag = None;
                 if let Some(rollback) = self.open_rollback.take() {
                     self.app = self.app.restore_after_failed_open(rollback);
                     #[cfg(feature = "touch-ui")]
