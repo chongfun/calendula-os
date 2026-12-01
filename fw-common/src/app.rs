@@ -452,10 +452,14 @@ pub async fn run_with_options(
                 }
                 if awaiting_chapter_list {
                     render_pending = false;
-                } else if !touch_first_input_owes_render(&previous, &state, dispatched_any_command)
-                {
-                    // No-op touch action or shortcut in `TouchFirst` mode: skip
-                    // scheduling a redundant EPD refresh.
+                } else if !touch_first_input_owes_render(
+                    &previous,
+                    &state,
+                    dispatched_any_command,
+                    current_touch_frame_usable(),
+                ) {
+                    // No-op touch action or shortcut in `TouchFirst` mode while a
+                    // valid frame is already on the panel: skip redundant EPD refresh.
                 } else if rendering {
                     render_pending = true;
                 } else {
@@ -841,11 +845,26 @@ fn rescan_back_matches_current_frame(
 }
 
 #[cfg(feature = "touch-ui")]
+fn current_touch_frame_usable() -> bool {
+    let meta = crate::published_touch_frame_meta();
+    meta.active && !meta.overflowed
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn current_touch_frame_usable() -> bool {
+    true
+}
+
+#[cfg(feature = "touch-ui")]
 fn touch_first_input_owes_render(
     previous: &ReaderState,
     next: &ReaderState,
     dispatched_any_command: bool,
+    frame_usable: bool,
 ) -> bool {
+    if !frame_usable {
+        return true;
+    }
     if previous.input_model != app_core::UiInputModel::TouchFirst
         || next.input_model != app_core::UiInputModel::TouchFirst
     {
@@ -866,6 +885,7 @@ const fn touch_first_input_owes_render(
     _previous: &ReaderState,
     _next: &ReaderState,
     _dispatched_any_command: bool,
+    _frame_usable: bool,
 ) -> bool {
     true
 }
@@ -2474,11 +2494,14 @@ mod frontlight_progress_tests {
             meta,
         ));
 
-        // No-op HomeTap on Home suppresses redundant EPD render in TouchFirst mode.
+        // No-op HomeTap on Home suppresses redundant EPD render in TouchFirst mode
+        // while a valid settled frame is on the glass.
         let mut home = ReaderState::boot();
         home.input_model = UiInputModel::TouchFirst;
         let same = home.apply_input(ctx, InputEvent::home_tap(home.battery_percent));
-        assert!(!touch_first_input_owes_render(&home, &same, false));
+        assert!(!touch_first_input_owes_render(&home, &same, false, true));
+        // If the published touch frame is missing/overflowed, even a no-op must repaint.
+        assert!(touch_first_input_owes_render(&home, &same, false, false));
         // Real navigation owes render, and BezelKeys always renders.
         let lib = home.apply_input(
             ctx,
@@ -2487,7 +2510,7 @@ mod frontlight_progress_tests {
                 frame_epoch: 1,
             },
         );
-        assert!(touch_first_input_owes_render(&home, &lib, false));
+        assert!(touch_first_input_owes_render(&home, &lib, false, true));
 
         // Post-open confirm block ignores HomeTap and UiAction::Back.
         let mut block = Some(Instant::now() + embassy_time::Duration::from_millis(500));

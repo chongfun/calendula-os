@@ -8485,4 +8485,17 @@ fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
         &mut store, &root, 10, 5, 10
     ));
     assert_eq!(disk.reads.get(), 0, "covered viewport must not read card");
+
+    // Requests exceeding LIBRARY_WINDOW are refused before touching the card
+    // and preserve the existing cached window.
+    disk.reads.set(0);
+    assert!(!reader_cache::browse::ensure_viewport_page(
+        &mut store,
+        &root,
+        0,
+        reader_cache::store::LIBRARY_WINDOW + 1,
+        0,
+    ));
+    assert_eq!(disk.reads.get(), 0, "oversized viewport must not read card");
+    assert!(store.folder_covers(10, 5));
 }

@@ -277,8 +277,13 @@ where
 }
 
 /// Load the page covering `start..start + visible_rows` into `store` if not
-/// already resident. Returns `true` when the SD card was touched (or an open
-/// failed and the previous cached rows were cleared).
+/// already resident.
+///
+/// Supports only a single resident window (`1 <= visible_rows <= LIBRARY_WINDOW`).
+/// Requests with `visible_rows == 0` or `visible_rows > LIBRARY_WINDOW` are
+/// refused before any card read (`false`) so callers cannot populate a partial
+/// window that repeatedly misses the cache. Returns `true` when the SD card was
+/// touched (or an open failed and the previous cached rows were cleared).
 pub fn ensure_viewport_page<D, T, const MD: usize, const MF: usize, const MV: usize>(
     store: &mut ReaderStore,
     card_root: &Directory<'_, D, T, MD, MF, MV>,
@@ -291,8 +296,11 @@ where
     T: TimeSource,
 {
     let total = usize::from(store.browse().count());
-    if total == 0 || visible_rows == 0 {
+    if total == 0 {
         store.begin_folder_page(0);
+        return false;
+    }
+    if visible_rows == 0 || visible_rows > LIBRARY_WINDOW {
         return false;
     }
     let start = start.min(total - 1);

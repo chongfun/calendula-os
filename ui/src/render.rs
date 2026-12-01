@@ -2155,8 +2155,10 @@ fn render_chapters(
                 };
                 &fallback_item
             };
-            if !touch_first && c == shell.selection as usize {
-                selection_arrow(fb, layout, y);
+            if c == shell.selection as usize {
+                if !touch_first {
+                    selection_arrow(fb, layout, y);
+                }
                 selected_chapter_drawn = true;
             }
             draw_toc_row(fb, layout, item, c, y);
@@ -6071,6 +6073,39 @@ mod tests {
             .collect();
         assert_eq!(lib_rows, vec![0, 1, 2, 3, 4]);
 
+        // Deliver the rendered first-row tap action to ReaderState with inherited
+        // selection = 2 and verify TouchFirst resolves against touch_viewport_start = 10.
+        let first_action = map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(
+                    action @ UiAction::ListRow {
+                        view: app_core::AppView::Library,
+                        row: 0,
+                        toggle_expand: false,
+                    },
+                ) => Some(action),
+                _ => None,
+            })
+            .expect("first Library row target");
+        let mut lib_state = app_core::ReaderState::boot();
+        lib_state.input_model = app_core::UiInputModel::TouchFirst;
+        lib_state.orientation = app_core::DisplayOrientation::LandscapeButtonsBottom;
+        lib_state.view = app_core::AppView::Library;
+        lib_state.library_count = 15;
+        lib_state.library_books = 15;
+        lib_state.selection = 2;
+        lib_state.touch_viewport_start = 10;
+        let chosen = lib_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: first_action,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(chosen.selection, 10);
+
         // Landscape Chapters shows 6 rows/page starting at viewport start 6.
         let toc_shell = UiShell {
             view: UiView::Chapters,
@@ -6099,6 +6134,84 @@ mod tests {
             })
             .collect();
         assert_eq!(toc_rows, vec![0, 1, 2, 3, 4, 5]);
+
+        // Deep portrait Chapters with collapsed earlier subsection (5) + expanded chapter 128
+        // at touch_viewport_start = 130 aligns rendered row 1 with physical chapter 132.
+        let mut deep_subs = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        deep_subs[0] |= 1 << 5;
+        deep_subs[129 / 8] |= 1 << (129 % 8);
+        deep_subs[130 / 8] |= 1 << (130 % 8);
+        deep_subs[131 / 8] |= 1 << (131 % 8);
+        let mut deep_items = [UiTocItem {
+            title: "",
+            level: 1,
+            page: 1,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter: 0,
+        }; 10];
+        for (idx, item) in deep_items.iter_mut().enumerate() {
+            let phys = 127 + idx;
+            item.chapter = phys as u16;
+            item.level = if (129..=131).contains(&phys) { 2 } else { 1 };
+            item.is_subsection = (129..=131).contains(&phys);
+            item.has_subsections = phys == 128;
+            item.expanded = phys == 128;
+            item.page = phys as u32;
+        }
+        let deep_toc_shell = UiShell {
+            view: UiView::Chapters,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 130,
+            selection: 132,
+            chapters: &deep_items,
+            chapters_window_start: 127,
+            chapters_total: 150,
+            chapters_expanded: Some(128),
+            chapter_subsections: &deep_subs,
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+        };
+        render_shell_with_hit_map(&mut fb, &deep_toc_shell, &mut map);
+        assert!(
+            map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open target must stay active when selected chapter is visible in TouchFirst"
+        );
+        let row1_action = map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(
+                    action @ UiAction::ListRow {
+                        view: app_core::AppView::Chapters,
+                        row: 1,
+                        toggle_expand: false,
+                    },
+                ) => Some(action),
+                _ => None,
+            })
+            .expect("deep chapter row 1 target");
+        let mut toc_state = app_core::ReaderState::boot();
+        toc_state.input_model = app_core::UiInputModel::TouchFirst;
+        toc_state.view = app_core::AppView::Chapters;
+        toc_state.book_id = app_core::FIRST_SD_BOOK_ID;
+        toc_state.sd_chapter_count = 150;
+        toc_state.sd_chapter_subsections = deep_subs;
+        toc_state.chapters_expanded = Some(128);
+        toc_state.selection = 132;
+        toc_state.touch_viewport_start = 130;
+        let jumped = toc_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: row1_action,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(jumped.chapter, 132);
 
         // Settings page 2 (start = 5) shows 5 rows (indices 5..10) when frontlight is enabled.
         let settings_shell = UiShell {

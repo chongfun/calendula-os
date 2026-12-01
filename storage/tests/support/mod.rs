@@ -1028,11 +1028,25 @@ impl Device {
         self.settle();
     }
 
+    /// Dispatch a touch UI action and let storage settle.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch(&mut self, action: app_core::touch::UiAction) {
+        self.apply_event_only(InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        });
+        self.settle();
+    }
+
     /// Press a button and queue what it owes, running nothing.
     pub fn press_only(&mut self, button: Button) {
+        self.apply_event_only(InputEvent::button(button));
+    }
+
+    fn apply_event_only(&mut self, event: InputEvent) {
         self.host.presses += 1;
         let previous = self.app;
-        self.app = self.app.apply_input(CTX, InputEvent::button(button));
+        self.app = self.app.apply_input(CTX, event);
         self.host.library_browse_request = self.app.library_browse.request_id();
         let request_id = self.next_request_id;
         let command = storage_command_for_transition(&previous, &self.app, request_id);

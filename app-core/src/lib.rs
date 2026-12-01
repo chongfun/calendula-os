@@ -1639,6 +1639,28 @@ pub struct BookOpenRollback {
     pub sd_chapter_pages: [u16; MAX_SD_CHAPTERS],
     pub sd_chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
     pub chapters_expanded: Option<u16>,
+    #[cfg(feature = "touch-ui")]
+    pub touch_viewport_start: u16,
+    #[cfg(feature = "touch-ui")]
+    pub library_return_origin: ReturnOrigin,
+    #[cfg(feature = "touch-ui")]
+    pub settings_return_origin: ReturnOrigin,
+    #[cfg(feature = "touch-ui")]
+    pub reading_overlay: ReadingOverlay,
+    #[cfg(feature = "touch-ui")]
+    pub orientation: DisplayOrientation,
+    #[cfg(feature = "touch-ui")]
+    pub font_size: FontSize,
+    #[cfg(feature = "touch-ui")]
+    pub line_spacing: LineSpacing,
+    #[cfg(feature = "touch-ui")]
+    pub font_weight: FontWeight,
+    #[cfg(feature = "touch-ui")]
+    pub font_family: FontFamily,
+    #[cfg(feature = "touch-ui")]
+    pub alignment: Alignment,
+    #[cfg(feature = "touch-ui")]
+    pub image_mode: ImageMode,
 }
 
 /// How a book-open transaction ended.
@@ -1796,6 +1818,14 @@ pub fn storage_command_for_transition(
         // the section; an already-loaded book answers from RAM without
         // an SD session.
         return Some(open_book_command(next, index, request_id, None, fence));
+    }
+
+    if previous.layout_stamp() != next.layout_stamp() {
+        // In-place layout changes while Reading (such as the TouchTypeSheet)
+        // must save the departing content anchor under the OLD layout first
+        // and then reopen with `resolve_place: true` under the new layout.
+        let departing = (!previous.book_unreadable()).then(|| previous.persisted());
+        return Some(open_book_command(next, index, request_id, departing, None));
     }
 
     if previous.page != next.page || previous.chapter != next.chapter {
@@ -4735,6 +4765,28 @@ impl ReaderState {
             sd_chapter_pages: self.sd_chapter_pages,
             sd_chapter_subsections: self.sd_chapter_subsections,
             chapters_expanded: self.chapters_expanded,
+            #[cfg(feature = "touch-ui")]
+            touch_viewport_start: self.touch_viewport_start,
+            #[cfg(feature = "touch-ui")]
+            library_return_origin: self.library_return_origin,
+            #[cfg(feature = "touch-ui")]
+            settings_return_origin: self.settings_return_origin,
+            #[cfg(feature = "touch-ui")]
+            reading_overlay: self.reading_overlay,
+            #[cfg(feature = "touch-ui")]
+            orientation: self.orientation,
+            #[cfg(feature = "touch-ui")]
+            font_size: self.font_size,
+            #[cfg(feature = "touch-ui")]
+            line_spacing: self.line_spacing,
+            #[cfg(feature = "touch-ui")]
+            font_weight: self.font_weight,
+            #[cfg(feature = "touch-ui")]
+            font_family: self.font_family,
+            #[cfg(feature = "touch-ui")]
+            alignment: self.alignment,
+            #[cfg(feature = "touch-ui")]
+            image_mode: self.image_mode,
         }
     }
 
@@ -4757,6 +4809,20 @@ impl ReaderState {
         self.sd_chapter_pages = rollback.sd_chapter_pages;
         self.sd_chapter_subsections = rollback.sd_chapter_subsections;
         self.chapters_expanded = rollback.chapters_expanded;
+        #[cfg(feature = "touch-ui")]
+        {
+            self.touch_viewport_start = rollback.touch_viewport_start;
+            self.library_return_origin = rollback.library_return_origin;
+            self.settings_return_origin = rollback.settings_return_origin;
+            self.reading_overlay = rollback.reading_overlay;
+            self.orientation = rollback.orientation;
+            self.font_size = rollback.font_size;
+            self.line_spacing = rollback.line_spacing;
+            self.font_weight = rollback.font_weight;
+            self.font_family = rollback.font_family;
+            self.alignment = rollback.alignment;
+            self.image_mode = rollback.image_mode;
+        }
         self
     }
 
@@ -13544,5 +13610,137 @@ mod tests {
             },
         );
         assert_eq!(started.sync_status, SyncStatus::Starting);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_open_rollback_restores_viewport_origin_and_type_sheet() {
+        let mut reading_state = reading(2, 3, 44);
+        reading_state.input_model = UiInputModel::TouchFirst;
+        reading_state.stamp_page_layout();
+
+        // Reading -> Library -> page 2 -> Back -> failed open restores viewport & ReturnOrigin::Reading.
+        let in_lib = reading_state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        let mut paged = in_lib;
+        paged.library_count = 20;
+        paged.library_books = 20;
+        let paged = paged.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ListPageNext,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 10);
+        assert_eq!(paged.library_return_origin, ReturnOrigin::Reading);
+
+        let rollback = paged.open_rollback();
+        let returning = paged.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(returning.view, AppView::Reading);
+        assert_eq!(returning.touch_viewport_start, 0);
+        assert_eq!(returning.library_return_origin, ReturnOrigin::Home);
+
+        let restored = returning.restore_after_failed_open(rollback);
+        assert_eq!(restored.view, AppView::Library);
+        assert_eq!(restored.touch_viewport_start, 10);
+        assert_eq!(restored.library_return_origin, ReturnOrigin::Reading);
+
+        // Retrying Back after rollback still returns to Reading.
+        let retried = restored.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(retried.view, AppView::Reading);
+
+        // Reading -> Settings -> refused reopen restores SettingsReturnOrigin::Reading.
+        let in_settings = reading_state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 0,
+            },
+        );
+        let mut settings_page2 = in_settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ListPageNext,
+                frame_epoch: 0,
+            },
+        );
+        settings_page2.font_size = FontSize::Large;
+        let settings_rb = settings_page2.open_rollback();
+        let leaving_settings = settings_page2.apply_input(CTX, InputEvent::home_tap(80));
+        let restored_settings = leaving_settings.restore_after_failed_open(settings_rb);
+        assert_eq!(restored_settings.view, AppView::Settings);
+        assert_eq!(restored_settings.touch_viewport_start, 5);
+        assert_eq!(
+            restored_settings.settings_return_origin,
+            ReturnOrigin::Reading
+        );
+        assert_eq!(restored_settings.font_size, FontSize::Large);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_in_place_type_sheet_relayout_emits_resolve_place_open() {
+        let mut state = reading(0, 3, 120);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.stamp_page_layout();
+
+        let resized = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(resized.view, AppView::Reading);
+        assert_eq!(resized.font_size, FontSize::Large);
+        assert_eq!(resized.page, 120);
+
+        let cmd = storage_command_for_transition(&state, &resized, 17);
+        match cmd {
+            Some(StorageCommand::OpenBook {
+                previous: Some(departing),
+                catalog_epoch: None,
+                resolve_place,
+                type_settings,
+                ..
+            }) => {
+                assert_eq!(departing.font_size, FontSize::Medium as u8);
+                assert_eq!(departing.screen, 120);
+                assert!(resolve_place);
+                assert_eq!(type_settings.size, FontSize::Large);
+            }
+            other => panic!("expected resolve_place OpenBook, got {other:?}"),
+        }
+        assert!(
+            !progress_owed(&state, &resized, cmd.as_ref()),
+            "must not write stale page 120 under new layout"
+        );
+
+        // Failed reopen restores previous font_size and TouchTypeSheet overlay.
+        let rolled_back = resized.restore_after_failed_open(state.open_rollback());
+        assert_eq!(rolled_back.font_size, FontSize::Medium);
+        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::TouchTypeSheet);
     }
 }

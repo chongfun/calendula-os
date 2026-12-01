@@ -727,15 +727,14 @@ const fn clamp_i16(value: i32) -> i16 {
 }
 
 /// Maximum number of non-overlapping targets registered in a single [`HitMap`].
-///
-/// Sized from the densest current bezel layout: Portrait Contents with 15 visible
-/// chapter rows that all carry deeply-indented disclosure chevrons (`4` rail buttons
 /// Maximum number of interactive targets in a single [`HitMap`].
 ///
 /// 56 remains comfortable for worst-case `TouchFirst` layouts: Library/Contents/Settings
 /// paginated lists hold at most 10 rows plus nav/page controls (~24 targets), expanded Contents
 /// adds subsections within a 10-row page (well below 40), and the Reading Type sheet holds
-/// segmented pills + toggles within ~36 targets.
+/// segmented pills + toggles within ~36 targets. `#404` and `#407` must assert their rendered
+/// worst-case configurations (including Type sheet with frontlight and dismissal targets)
+/// remain `<= 56` without overflowing.
 #[cfg(feature = "touch-ui")]
 pub const MAX_HIT_TARGETS: usize = 56;
 

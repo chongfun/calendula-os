@@ -273,3 +273,47 @@ fn page_can_be_staged_requires_no_reading_overlay() {
         );
     }
 }
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_type_sheet_font_change_preserves_reading_position() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Type Sheet Reflow", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(6);
+    device.settle();
+    let page_at_medium = device.app.page;
+    assert!(page_at_medium > 0);
+    let anchor_before = device
+        .store
+        .page_anchor(device.store.local_page_for_global(page_at_medium))
+        .expect("current page anchor");
+
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+
+    assert_eq!(device.app.font_size, display::font::FontSize::Large);
+    assert_ne!(
+        device.app.page, page_at_medium,
+        "larger typeface must resolve anchor onto a later repaginated page"
+    );
+    let anchor_after = device
+        .store
+        .page_anchor(device.store.local_page_for_global(device.app.page))
+        .expect("resolved large page anchor");
+    assert!(
+        (anchor_after.spine, anchor_after.offset) <= (anchor_before.spine, anchor_before.offset)
+    );
+}
