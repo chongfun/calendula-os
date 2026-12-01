@@ -323,12 +323,24 @@ fn touch_type_sheet_font_change_preserves_reading_position() {
         "larger typeface must resolve anchor onto a later repaginated page"
     );
     let large_page = device.app.page;
+    assert!(
+        large_page > 0,
+        "resolved Large page must advance past page 0"
+    );
     let anchor_after = device
         .store
         .page_anchor(device.store.local_page_for_global(large_page))
         .expect("resolved large page anchor");
     assert!(
         (anchor_after.spine, anchor_after.offset) <= (anchor_before.spine, anchor_before.offset)
+    );
+    let next_anchor = device
+        .store
+        .page_anchor(device.store.local_page_for_global(large_page + 1))
+        .expect("next large page anchor within section");
+    assert!(
+        (anchor_before.spine, anchor_before.offset) < (next_anchor.spine, next_anchor.offset),
+        "anchor_before {anchor_before:?} must fall within page {large_page} [{anchor_after:?}..{next_anchor:?})"
     );
 
     // The new font size and resolved page persist across sleep and wake.

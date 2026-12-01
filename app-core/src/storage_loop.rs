@@ -819,12 +819,7 @@ impl OpenSequence {
         PersistedAppState {
             book_id: self.book_id,
             chapter: self.chapter,
-            screen: match self.position() {
-                Some(page) => page,
-                // A book opened at its start is still the active book. The
-                // pointer moves at page zero exactly as it does anywhere else.
-                None => 0,
-            },
+            screen: self.page as u32,
             font_size: self.type_settings.size as u8,
             line_spacing: self.type_settings.spacing as u8,
             font_weight: self.type_settings.weight as u8,
@@ -1748,6 +1743,58 @@ mod tests {
                 assert_eq!(pointer.screen, 145);
             }
             other => panic!("expected StorePointer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_place_relayout_without_saved_position_writes_loaded_page_to_pointer() {
+        let mut previous = persisted(ReaderSource::sd(1).book_id(), 3, 120);
+        previous.font_size = FontSize::Medium as u8;
+        let command = StorageCommand::OpenBook {
+            request_id: 7,
+            book_id: previous.book_id,
+            index: 1,
+            chapter: 3,
+            catalog_epoch: None,
+            target_pages: 120,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: false,
+            previous: Some(previous),
+            resolve_place: true,
+        };
+        let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
+
+        assert!(matches!(open.next(), OpenAction::CloseOutDeparting(_)));
+        open.departing_stored(true);
+        assert!(matches!(open.next(), OpenAction::StageBook { .. }));
+        open.staged();
+        assert!(matches!(open.next(), OpenAction::LoadSavedPosition { .. }));
+        open.saved_position(None);
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSection {
+                chapter: 3,
+                page: 120,
+                ..
+            }
+        ));
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(pointer) => {
+                assert_eq!(pointer.book_id, previous.book_id);
+                assert_eq!(pointer.font_size, FontSize::Large as u8);
+                assert_eq!(pointer.screen, 120);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
+        open.pointer_stored(true);
+        match open.next() {
+            OpenAction::Announce { position, .. } => assert_eq!(position, None),
+            other => panic!("expected Announce, got {other:?}"),
         }
     }
 
