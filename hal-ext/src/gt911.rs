@@ -26,10 +26,6 @@ pub const STATUS_BUFFER_READY: u8 = 0x80;
 /// Status bit indicating the capacitive Home key is pressed.
 pub const STATUS_HAVE_KEY: u8 = 0x10;
 
-/// Minimum pointer displacement (logical pixels) to classify a gesture as a
-/// swipe instead of a tap (matches FreeInk `TOUCH_SWIPE_MIN_PX = 60`).
-pub const SWIPE_MIN_PX: u16 = 60;
-
 /// Maximum gap (ms) between releasing the capacitive Home key and pressing it
 /// again to classify the pair as a double-tap instead of a single tap.
 pub const HOME_DOUBLE_TAP_WINDOW_MS: u32 = 350;
@@ -92,6 +88,15 @@ impl HomeKeyTracker {
                 self.phase,
                 HomeKeyPhase::Idle | HomeKeyPhase::WaitingSecond { .. }
             )
+    }
+
+    /// Whether the capacitive Home key is currently held down (`FirstDown` or
+    /// `SecondDown`) and has not yet resolved.
+    pub const fn is_pressed(&self) -> bool {
+        matches!(
+            self.phase,
+            HomeKeyPhase::FirstDown | HomeKeyPhase::SecondDown
+        )
     }
 
     /// Updates state from a sampled `pressed` reading at `now_ms`.
@@ -278,181 +283,24 @@ impl TouchTransform {
     }
 }
 
-/// High-level navigation action classified from a touch gesture.
+/// Phase within [`Gt911::poll`] where an I2C transport error occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchAction {
-    Home,
-    Prev,
-    Next,
-    Confirm,
-    Back,
+pub enum PollErrorPhase {
+    StatusRead,
+    PointRead,
+    StatusClear,
 }
 
-/// Active display geometry and dash-rail placement for screen-aware touch
-/// classification.
+/// Transport error returned by [`Gt911::poll`], tagged with the failing phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchLayout {
-    /// Upright portrait (`480x800`) shell screen with four bottom dash icons
-    /// centered at `x = 120, 200, 280, 360`, `y >= 724` (leaving `y < 724` clear
-    /// for the Library footer tap target at baseline `700`).
-    PortraitShell,
-    /// Upright portrait (`480x800`) reading page. When `reading_sheet` is true,
-    /// the bottom dash bar (`y >= 724`) is active over the footer.
-    PortraitReading { reading_sheet: bool },
-    /// Landscape (`800x480`) shell screen with the dash rail on the left
-    /// (`x < 180`, rows centered at `y = 120, 200, 280, 360`).
-    LandscapeLeftRail,
-    /// Landscape (`800x480`) shell screen with the dash rail on the right
-    /// (`x >= 620`, rows centered at `y = 120, 200, 280, 360`).
-    LandscapeRightRail,
-    /// Landscape (`800x480`) reading page.
-    LandscapeReading,
+pub struct PollError<E> {
+    pub phase: PollErrorPhase,
+    pub error: E,
 }
 
-/// Outcome of classifying a touch gesture against a [`TouchLayout`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScreenTouch {
-    /// Tap on one of the four physical dash-key slots (`0..=3` in visual
-    /// left-to-right or top-to-bottom order).
-    DashSlot(u8),
-    /// Gesture or content-region tap mapped to a visual navigation action.
-    Action(TouchAction),
-}
-
-const fn classify_swipe(dx: i32, dy: i32) -> TouchAction {
-    let adx = dx.unsigned_abs();
-    let ady = dy.unsigned_abs();
-    if adx >= ady {
-        if dx < 0 {
-            TouchAction::Next
-        } else {
-            TouchAction::Prev
-        }
-    } else if dy < 0 {
-        TouchAction::Home
-    } else {
-        TouchAction::Back
-    }
-}
-
-const fn classify_thirds(x: u16, min_x: u16, max_x: u16) -> TouchAction {
-    let span = max_x.saturating_sub(min_x) as u32;
-    let rel = x.saturating_sub(min_x) as u32;
-    if rel < span / 3 {
-        TouchAction::Prev
-    } else if rel < (span * 2) / 3 {
-        TouchAction::Confirm
-    } else {
-        TouchAction::Next
-    }
-}
-
-const fn classify_rail_slot(coord: u16) -> u8 {
-    // Dash centers sit at 120, 200, 280, 360 with 80 px spacing.
-    if coord < 160 {
-        0
-    } else if coord < 240 {
-        1
-    } else if coord < 320 {
-        2
-    } else {
-        3
-    }
-}
-
-/// Returns whether the pointer motion from `start` to `end` meets [`SWIPE_MIN_PX`]
-/// along either axis.
-pub const fn is_swipe(start: TouchPoint, end: TouchPoint) -> bool {
-    let dx = end.x as i32 - start.x as i32;
-    let dy = end.y as i32 - start.y as i32;
-    let min = SWIPE_MIN_PX as u32;
-    dx.unsigned_abs() >= min || dy.unsigned_abs() >= min
-}
-
-/// Classifies a single-contact gesture from `start` to `end` (in logical
-/// display coordinates for `layout`) into either a dash-rail slot (`0..=3`)
-/// or a navigation [`TouchAction`].
-pub const fn classify_screen_touch(
-    start: TouchPoint,
-    end: TouchPoint,
-    layout: TouchLayout,
-) -> ScreenTouch {
-    if is_swipe(start, end) {
-        let dx = end.x as i32 - start.x as i32;
-        let dy = end.y as i32 - start.y as i32;
-        return ScreenTouch::Action(classify_swipe(dx, dy));
-    }
-
-    match layout {
-        TouchLayout::PortraitShell
-        | TouchLayout::PortraitReading {
-            reading_sheet: true,
-        } => {
-            if start.y >= 724 {
-                ScreenTouch::DashSlot(classify_rail_slot(start.x))
-            } else {
-                ScreenTouch::Action(classify_thirds(start.x, 0, 480))
-            }
-        }
-        TouchLayout::PortraitReading {
-            reading_sheet: false,
-        } => ScreenTouch::Action(classify_thirds(start.x, 0, 480)),
-        TouchLayout::LandscapeLeftRail => {
-            if start.x < 180 {
-                ScreenTouch::DashSlot(classify_rail_slot(start.y))
-            } else {
-                ScreenTouch::Action(classify_thirds(start.x, 180, 800))
-            }
-        }
-        TouchLayout::LandscapeRightRail => {
-            if start.x >= 620 {
-                ScreenTouch::DashSlot(classify_rail_slot(start.y))
-            } else {
-                ScreenTouch::Action(classify_thirds(start.x, 0, 620))
-            }
-        }
-        TouchLayout::LandscapeReading => ScreenTouch::Action(classify_thirds(start.x, 0, 800)),
-    }
-}
-
-/// Classifies a single-contact gesture from `start` to `end` on a screen of
-/// `width` logical pixels into a [`TouchAction`].
-///
-/// Motions of at least [`SWIPE_MIN_PX`] along the dominant axis classify as a
-/// directional swipe (ties go to horizontal: left -> `Next`, right -> `Prev`,
-/// up -> `Home`, down -> `Back`). Shorter motions classify as a tap across the
-/// three horizontal zones (left third -> `Prev`, middle third -> `Confirm`,
-/// right third -> `Next`).
-pub const fn classify_tap_or_swipe(start: TouchPoint, end: TouchPoint, width: u16) -> TouchAction {
-    let dx = end.x as i32 - start.x as i32;
-    let dy = end.y as i32 - start.y as i32;
-    let adx = dx.unsigned_abs();
-    let ady = dy.unsigned_abs();
-    let min = SWIPE_MIN_PX as u32;
-
-    if adx >= min || ady >= min {
-        if adx >= ady {
-            if dx < 0 {
-                TouchAction::Next
-            } else {
-                TouchAction::Prev
-            }
-        } else if dy < 0 {
-            TouchAction::Home
-        } else {
-            TouchAction::Back
-        }
-    } else {
-        let left_end = (width as u32) / 3;
-        let mid_end = (width as u32 * 2) / 3;
-        let x = start.x as u32;
-        if x < left_end {
-            TouchAction::Prev
-        } else if x < mid_end {
-            TouchAction::Confirm
-        } else {
-            TouchAction::Next
-        }
+impl<E> PollError<E> {
+    pub const fn new(phase: PollErrorPhase, error: E) -> Self {
+        Self { phase, error }
     }
 }
 
@@ -505,14 +353,15 @@ impl<I: I2c> Gt911<I> {
     /// primary point from [`REG_FIRST_POINT`] if `count > 0`, clears
     /// [`REG_STATUS`] to `0`, and returns the decoded [`TouchSample`].
     ///
-    /// If reading [`REG_FIRST_POINT`] fails, returns the I2C error without
+    /// If reading [`REG_FIRST_POINT`] fails, returns the [`PollError`] without
     /// clearing [`REG_STATUS`] so the pending frame is not lost.
-    pub async fn poll(&mut self) -> Result<Option<TouchSample>, I::Error> {
+    pub async fn poll(&mut self) -> Result<Option<TouchSample>, PollError<I::Error>> {
         let status_reg = REG_STATUS.to_be_bytes();
         let mut status_buf = [0u8; 1];
         self.i2c
             .write_read(self.addr, &status_reg, &mut status_buf)
-            .await?;
+            .await
+            .map_err(|error| PollError::new(PollErrorPhase::StatusRead, error))?;
         let status = status_buf[0];
 
         if (status & STATUS_BUFFER_READY) == 0 {
@@ -526,7 +375,8 @@ impl<I: I2c> Gt911<I> {
             let point_reg = self.transform.first_point_reg().to_be_bytes();
             self.i2c
                 .write_read(self.addr, &point_reg, &mut record)
-                .await?;
+                .await
+                .map_err(|error| PollError::new(PollErrorPhase::PointRead, error))?;
             let raw = self.transform.raw_point(&record);
             (Some(self.transform.map_raw(raw)), Some(raw))
         } else {
@@ -535,7 +385,8 @@ impl<I: I2c> Gt911<I> {
 
         self.i2c
             .write(self.addr, &[status_reg[0], status_reg[1], 0x00])
-            .await?;
+            .await
+            .map_err(|error| PollError::new(PollErrorPhase::StatusClear, error))?;
 
         Ok(Some(TouchSample {
             count,
@@ -622,111 +473,6 @@ mod tests {
         assert_eq!(
             t.decode_point(&make_record(true, 480, 800)),
             TouchPoint { x: 799, y: 0 }
-        );
-    }
-
-    #[test]
-    fn classifies_tap_zones_and_swipes() {
-        let w = 800;
-        // Tap zones (movement < 60 px): left / middle / right thirds.
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 100, y: 200 },
-                TouchPoint { x: 110, y: 205 },
-                w
-            ),
-            TouchAction::Prev
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 265, y: 200 },
-                TouchPoint { x: 265, y: 200 },
-                w
-            ),
-            TouchAction::Prev
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 266, y: 200 },
-                TouchPoint { x: 266, y: 200 },
-                w
-            ),
-            TouchAction::Confirm
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 400, y: 240 },
-                TouchPoint { x: 420, y: 250 },
-                w
-            ),
-            TouchAction::Confirm
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 533, y: 200 },
-                TouchPoint { x: 533, y: 200 },
-                w
-            ),
-            TouchAction::Next
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 700, y: 300 },
-                TouchPoint { x: 690, y: 295 },
-                w
-            ),
-            TouchAction::Next
-        );
-
-        // Directional swipes (>= 60 px).
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 500, y: 240 },
-                TouchPoint { x: 400, y: 250 },
-                w
-            ),
-            TouchAction::Next
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 300, y: 240 },
-                TouchPoint { x: 400, y: 230 },
-                w
-            ),
-            TouchAction::Prev
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 400, y: 350 },
-                TouchPoint { x: 410, y: 250 },
-                w
-            ),
-            TouchAction::Home
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 400, y: 150 },
-                TouchPoint { x: 410, y: 250 },
-                w
-            ),
-            TouchAction::Back
-        );
-        // 59 px motion stays a tap; 60 px motion classifies as a swipe.
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 400, y: 200 },
-                TouchPoint { x: 459, y: 200 },
-                w
-            ),
-            TouchAction::Confirm
-        );
-        assert_eq!(
-            classify_tap_or_swipe(
-                TouchPoint { x: 400, y: 200 },
-                TouchPoint { x: 460, y: 260 },
-                w
-            ),
-            TouchAction::Prev
         );
     }
 
@@ -879,130 +625,119 @@ mod tests {
             ]),
             TouchTransform::X4_PRO_LANDSCAPE,
         );
-        assert_eq!(block_on(gt.poll()), Err(bus_err));
+        assert_eq!(
+            block_on(gt.poll()),
+            Err(PollError::new(PollErrorPhase::PointRead, bus_err))
+        );
         gt.i2c.assert_exhausted();
     }
 
     #[test]
-    fn screen_touch_maps_portrait_and_landscape_dash_bars_and_content() {
-        // Portrait shell bottom dash icons sit at x=120, 200, 280, 360, y=776.
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 120, y: 776 },
-                TouchPoint { x: 122, y: 778 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::DashSlot(0)
-        );
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 200, y: 776 },
-                TouchPoint { x: 200, y: 776 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::DashSlot(1)
-        );
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 280, y: 776 },
-                TouchPoint { x: 280, y: 776 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::DashSlot(2)
-        );
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 360, y: 776 },
-                TouchPoint { x: 360, y: 776 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::DashSlot(3)
-        );
-
-        // Portrait reading: bottom bar acts as thirds unless reading_sheet is open.
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 400, y: 776 },
-                TouchPoint { x: 400, y: 776 },
-                TouchLayout::PortraitReading {
-                    reading_sheet: false
+    fn poll_tags_status_read_point_retry_and_status_clear_errors() {
+        let bus_err = MockI2cError(ErrorKind::Bus);
+        let nak_err = MockI2cError(ErrorKind::NoAcknowledge(NoAcknowledgeSource::Data));
+        let point_record = make_record(true, 120, 350);
+        let mut gt = Gt911::new(
+            ScriptedI2c::new([
+                // 1. StatusRead fails before checking buffer ready.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Err(bus_err),
                 },
-            ),
-            ScreenTouch::Action(TouchAction::Next)
-        );
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 120, y: 776 },
-                TouchPoint { x: 120, y: 776 },
-                TouchLayout::PortraitReading {
-                    reading_sheet: true
+                // 2. Retry finds ready status, fails on PointRead without clearing 0x814E.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY | 0x01]),
                 },
-            ),
-            ScreenTouch::DashSlot(0)
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x50],
+                    read: Err(nak_err),
+                },
+                // 3. Successful retry reads same retained point and clears status.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY | 0x01]),
+                },
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x50],
+                    read: Ok(point_record.to_vec()),
+                },
+                I2cExpectation::Write {
+                    addr: PRIMARY_ADDR,
+                    data: vec![0x81, 0x4E, 0x00],
+                    result: Ok(()),
+                },
+                // 4. Subsequent poll sees StatusClear error after point read.
+                I2cExpectation::WriteRead {
+                    addr: PRIMARY_ADDR,
+                    write: vec![0x81, 0x4E],
+                    read: Ok(vec![STATUS_BUFFER_READY]),
+                },
+                I2cExpectation::Write {
+                    addr: PRIMARY_ADDR,
+                    data: vec![0x81, 0x4E, 0x00],
+                    result: Err(bus_err),
+                },
+            ]),
+            TouchTransform::X4_PRO_LANDSCAPE,
         );
 
-        // Landscape left and right rails hit slots 0..3 vertically.
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 60, y: 200 },
-                TouchPoint { x: 60, y: 200 },
-                TouchLayout::LandscapeLeftRail,
-            ),
-            ScreenTouch::DashSlot(1)
-        );
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 740, y: 360 },
-                TouchPoint { x: 740, y: 360 },
-                TouchLayout::LandscapeRightRail,
-            ),
-            ScreenTouch::DashSlot(3)
-        );
+        let err1 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err1, PollError::new(PollErrorPhase::StatusRead, bus_err));
 
-        // Portrait footer region (y < 724) stays a content/action tap rather than DashSlot.
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 120, y: 708 },
-                TouchPoint { x: 120, y: 708 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::Action(TouchAction::Prev)
-        );
-        // Swipes override tap zones.
-        assert_eq!(
-            classify_screen_touch(
-                TouchPoint { x: 300, y: 776 },
-                TouchPoint { x: 200, y: 776 },
-                TouchLayout::PortraitShell,
-            ),
-            ScreenTouch::Action(TouchAction::Next)
-        );
+        let err2 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err2, PollError::new(PollErrorPhase::PointRead, nak_err));
+
+        let sample = block_on(gt.poll()).unwrap().unwrap();
+        assert_eq!(sample.raw_point, Some(TouchPoint { x: 120, y: 350 }));
+
+        let err3 = block_on(gt.poll()).unwrap_err();
+        assert_eq!(err3, PollError::new(PollErrorPhase::StatusClear, bus_err));
+
+        gt.i2c.assert_exhausted();
     }
 
     #[test]
     fn home_key_press_is_observable_before_tap_classification() {
         let mut key = HomeKeyTracker::with_window_ms(350);
+        assert!(!key.is_pressed());
         assert!(!key.begins_press(false));
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 100), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert!(!key.begins_press(true));
         assert_eq!(key.update(false, 140), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
 
         // While a single tap is pending (and no Back action has emitted),
         // the original press was already observable; a second is distinct.
         assert!(!key.begins_press(false));
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 220), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert!(!key.begins_press(true));
         assert_eq!(key.update(false, 250), HomeKeyEvent::DoubleTap);
+        assert!(!key.is_pressed());
 
         // The same rule applies even if the second press is too late to
         // classify as a double tap.
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 1000), HomeKeyEvent::None);
+        assert!(key.is_pressed());
         assert_eq!(key.update(false, 1020), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
         assert!(key.begins_press(true));
         assert_eq!(key.update(true, 1400), HomeKeyEvent::SingleTap);
+        assert!(key.is_pressed());
+        assert_eq!(key.update(false, 1440), HomeKeyEvent::None);
+        assert!(!key.is_pressed());
+        assert_eq!(key.tick(1800), HomeKeyEvent::SingleTap);
+        assert!(!key.is_pressed());
     }
 
     #[test]

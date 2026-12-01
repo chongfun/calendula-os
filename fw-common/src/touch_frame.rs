@@ -1,0 +1,311 @@
+//! Coherent frame-fenced touch [`HitMap`] publication and idle-sleep contact veto.
+
+use app_core::touch::HitMap;
+use app_core::SleepTrigger;
+use core::cell::RefCell;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
+
+/// Lightweight published frame status safe to inspect without copying [`HitMap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedFrameMeta {
+    pub epoch: u32,
+    pub action_epoch: u32,
+    pub active: bool,
+    pub overflowed: bool,
+    pub rescan_request_id: Option<u32>,
+}
+
+impl PublishedFrameMeta {
+    pub const INACTIVE: Self = Self {
+        epoch: 0,
+        action_epoch: 0,
+        active: false,
+        overflowed: false,
+        rescan_request_id: None,
+    };
+}
+
+/// Single critical-section store pairing frame generation, active visibility, and hit metadata.
+pub struct TouchFrameStore {
+    epoch: u32,
+    action_epoch: u32,
+    rescan_request_id: Option<u32>,
+    active: bool,
+    map: HitMap,
+}
+
+impl TouchFrameStore {
+    pub const fn new() -> Self {
+        Self {
+            epoch: 0,
+            action_epoch: 0,
+            rescan_request_id: None,
+            active: false,
+            map: HitMap::EMPTY,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.active = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_request_id = None;
+        self.map = HitMap::EMPTY;
+    }
+
+    /// Invalidates active touch polling during a rescan progress repaint while
+    /// preserving the completed-action identity of the active rescan plate.
+    pub fn invalidate_preserving_rescan_action(&mut self) {
+        self.active = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.map = HitMap::EMPTY;
+    }
+
+    pub fn publish(&mut self, map: &HitMap) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_request_id = None;
+        self.map = *map;
+        self.active = !map.overflowed();
+    }
+
+    /// Publishes a Library rescan plate. When `progress_only` is true inside an
+    /// active rescan group, `action_epoch` stays pinned to the initial rescan
+    /// plate so already-queued `Back` actions survive percentage redraws while
+    /// `epoch` still advances across every panel flush.
+    pub fn publish_rescan_plate(&mut self, map: &HitMap, request_id: u32, progress_only: bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if !progress_only || self.rescan_request_id != Some(request_id) {
+            self.action_epoch = self.epoch;
+        }
+        self.rescan_request_id = (!map.overflowed()).then_some(request_id);
+        self.map = *map;
+        self.active = !map.overflowed();
+    }
+
+    pub const fn meta(&self) -> PublishedFrameMeta {
+        PublishedFrameMeta {
+            epoch: self.epoch,
+            action_epoch: self.action_epoch,
+            active: self.active,
+            overflowed: self.map.overflowed(),
+            rescan_request_id: self.rescan_request_id,
+        }
+    }
+
+    pub fn snapshot(&self, out: &mut HitMap) -> Option<PublishedFrameMeta> {
+        if self.active && !self.map.overflowed() {
+            *out = self.map;
+            Some(self.meta())
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for TouchFrameStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static PUBLISHED_TOUCH_FRAME: Mutex<CriticalSectionRawMutex, RefCell<TouchFrameStore>> =
+    Mutex::new(RefCell::new(TouchFrameStore::new()));
+
+static TOUCH_CONTACT_VETO: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+
+pub fn invalidate_touch_frame() {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().invalidate();
+    });
+}
+
+pub fn invalidate_touch_frame_for_rescan_progress() {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().invalidate_preserving_rescan_action();
+    });
+}
+
+pub fn publish_touch_frame(map: &HitMap) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().publish(map);
+    });
+}
+
+pub fn publish_touch_frame_for_rescan_plate(map: &HitMap, request_id: u32, progress_only: bool) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut()
+            .publish_rescan_plate(map, request_id, progress_only);
+    });
+}
+
+pub fn published_touch_frame_meta() -> PublishedFrameMeta {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow().meta())
+}
+
+pub fn snapshot_touch_frame(out: &mut HitMap) -> Option<PublishedFrameMeta> {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow().snapshot(out))
+}
+
+pub fn set_touch_contact_veto(active: bool) {
+    TOUCH_CONTACT_VETO.store(active, portable_atomic::Ordering::Release);
+}
+
+pub fn touch_contact_veto_active() -> bool {
+    TOUCH_CONTACT_VETO.load(portable_atomic::Ordering::Acquire)
+}
+
+pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {
+    trigger == SleepTrigger::Idle && touch_contact_veto_active()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::touch::{HitTarget, Rect, SwipePolicy, TouchModal, TouchPoint, UiAction};
+    use app_core::{AppView, Button, DisplayOrientation};
+
+    #[test]
+    fn store_publish_invalidate_and_overflow_are_coherent() {
+        let mut store = TouchFrameStore::new();
+        assert_eq!(store.meta(), PublishedFrameMeta::INACTIVE);
+        let mut out = HitMap::EMPTY;
+        assert_eq!(store.snapshot(&mut out), None);
+
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Home,
+            TouchModal::None,
+        );
+        map.push(HitTarget::tap_only(
+            Rect::new(0, 750, 120, 48),
+            UiAction::LegacyButton(Button::Back),
+        ));
+        store.publish(&map);
+        let meta = store.meta();
+        assert!(meta.active);
+        assert!(!meta.overflowed);
+        assert_eq!(meta.epoch, 1);
+        assert_eq!(meta.action_epoch, 1);
+        assert_eq!(store.snapshot(&mut out), Some(meta));
+        assert!(matches!(
+            out.hit_test(TouchPoint::new(50, 770)),
+            app_core::touch::HitResult::Target(t) if t.tap == Some(UiAction::LegacyButton(Button::Back))
+        ));
+        assert!(matches!(
+            store.snapshot(&mut out),
+            Some(m) if m.epoch == 1 && m.action_epoch == 1
+        ));
+
+        store.invalidate();
+        assert_eq!(
+            store.meta(),
+            PublishedFrameMeta {
+                epoch: 2,
+                action_epoch: 2,
+                active: false,
+                overflowed: false,
+                rescan_request_id: None,
+            }
+        );
+        assert_eq!(store.snapshot(&mut out), None);
+
+        // Overflowed HitMap must stay inactive even if published.
+        let mut overflow_map = HitMap::EMPTY;
+        overflow_map.reset(
+            DisplayOrientation::LandscapeButtonsBottom,
+            AppView::Chapters,
+            TouchModal::None,
+        );
+        overflow_map.set_swipe(SwipePolicy::LEGACY_NAV);
+        for idx in 0..=app_core::touch::MAX_HIT_TARGETS {
+            overflow_map.push(HitTarget::tap_only(
+                Rect::new(idx as u16, 0, 1, 10),
+                UiAction::DismissLibraryModal,
+            ));
+        }
+        assert!(overflow_map.overflowed());
+        store.publish(&overflow_map);
+        assert_eq!(
+            store.meta(),
+            PublishedFrameMeta {
+                epoch: 3,
+                action_epoch: 3,
+                active: false,
+                overflowed: true,
+                rescan_request_id: None,
+            }
+        );
+        assert_eq!(store.snapshot(&mut out), None);
+    }
+
+    #[test]
+    fn rescan_progress_preserves_action_epoch_while_fencing_flushes() {
+        let mut store = TouchFrameStore::new();
+        let mut plate = HitMap::EMPTY;
+        plate.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Library,
+            TouchModal::LibraryHeld,
+        );
+        plate.push(HitTarget::tap_only(
+            Rect::new(0, 750, 120, 48),
+            UiAction::LegacyButton(Button::Back),
+        ));
+        plate.set_swipe(SwipePolicy::BACK_ONLY);
+
+        store.publish_rescan_plate(&plate, 17, false);
+        let initial = store.meta();
+        assert!(initial.active);
+        assert_eq!(initial.epoch, 1);
+        assert_eq!(initial.action_epoch, 1);
+        assert_eq!(initial.rescan_request_id, Some(17));
+
+        // Progress flush invalidates polling mid-flush without resetting action_epoch.
+        store.invalidate_preserving_rescan_action();
+        let mid_flush = store.meta();
+        assert!(!mid_flush.active);
+        assert_eq!(mid_flush.epoch, 2);
+        assert_eq!(mid_flush.action_epoch, 1);
+
+        // Progress completion advances poll epoch while keeping initial action_epoch.
+        store.publish_rescan_plate(&plate, 17, true);
+        let progress = store.meta();
+        assert!(progress.active);
+        assert_eq!(progress.epoch, 3);
+        assert_eq!(progress.action_epoch, 1);
+        assert_eq!(progress.rescan_request_id, Some(17));
+
+        // Replacement screen invalidation + publish assigns a new action_epoch.
+        store.invalidate();
+        let replaced_flush = store.meta();
+        assert!(!replaced_flush.active);
+        assert_eq!(replaced_flush.action_epoch, 4);
+        store.publish(&plate);
+        let replaced = store.meta();
+        assert!(replaced.active);
+        assert_eq!(replaced.epoch, 5);
+        assert_eq!(replaced.action_epoch, 5);
+        assert_eq!(replaced.rescan_request_id, None);
+
+        // Progress for a different pick must not preserve an earlier action epoch.
+        store.publish_rescan_plate(&plate, 17, false);
+        let first_pick = store.meta();
+        store.invalidate_preserving_rescan_action();
+        store.publish_rescan_plate(&plate, 18, true);
+        let second_pick = store.meta();
+        assert_eq!(second_pick.rescan_request_id, Some(18));
+        assert_ne!(first_pick.action_epoch, second_pick.action_epoch);
+    }
+
+    #[test]
+    fn contact_veto_gates_idle_sleep_only() {
+        set_touch_contact_veto(true);
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Explicit));
+        set_touch_contact_veto(false);
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+    }
+}

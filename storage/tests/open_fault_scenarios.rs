@@ -153,13 +153,8 @@ fn a_failed_reader_resolution_after_relayout_shows_the_error() {
 
     device.app.orientation = app_core::DisplayOrientation::LandscapeButtonsBottom;
     assert!(device.store.portrait(), "the previous layout was portrait");
-    let command = app_core::open_book_command(
-        &device.app,
-        handle,
-        device.host.latest_request,
-        None,
-        None,
-    );
+    let command =
+        app_core::open_book_command(&device.app, handle, device.host.latest_request, None, None);
     device.send(command);
     device.run_queued();
 

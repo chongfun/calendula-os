@@ -153,18 +153,11 @@ pub enum InputEvent {
         button: Option<Button>,
         battery_percent: u8,
     },
-    /// Direct touchscreen tap on 0-based visible row `row` within a list view.
-    ///
-    /// `view` fences stale taps if storage completion or a button press has
-    /// already transitioned away from that screen.
-    ListRowTap {
-        view: AppView,
-        /// Displayed-frame generation when the touch was sampled; firmware
-        /// rejects taps if the glass has since changed or is repainting.
+    /// Frame-fenced touchscreen action routed from renderer hit-map metadata.
+    #[cfg(feature = "touch-ui")]
+    Touch {
+        action: touch::UiAction,
         frame_epoch: u32,
-        row: u8,
-        toggle_expand: bool,
-        battery_percent: u8,
     },
     /// Shortcut event (for example double-tapping the capacitive Home key)
     /// that toggles the board frontlight between `0` and its remembered
@@ -2269,6 +2262,22 @@ pub enum LibraryEvent {
         /// chapter. See [`loaded_repaints`].
         text_replaced: bool,
     },
+    /// The full chapter list requested by [`StorageCommand::LoadChapters`] landed.
+    ///
+    /// Carries the command's `request_id` so touch fencing correlates the
+    /// reply with the active Chapters entry rather than an earlier page load or
+    /// abandoned chapter visit, while folding the same navigation bounds as
+    /// [`Loaded`](Self::Loaded).
+    ChaptersLoaded {
+        request_id: u32,
+        book_id: u32,
+        pages: u32,
+        complete: bool,
+        chapters: u16,
+        current_chapter: u16,
+        chapter_pages: [u16; MAX_SD_CHAPTERS],
+        chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+    },
     /// A book-open transaction refused to complete, so the book was never
     /// opened and the reader must go back to the one it was reading.
     ///
@@ -2717,6 +2726,7 @@ impl LibraryEvent {
         matches!(
             self,
             Self::Loaded { .. }
+                | Self::ChaptersLoaded { .. }
                 | Self::BookOpenFailed { .. }
                 | Self::BookOpenUnreadable { .. }
                 | Self::CacheCleared { .. }
@@ -3348,7 +3358,8 @@ impl ReaderState {
                 let home_button = orient_button(self.orientation, raw_button);
                 self.apply_sample(ctx, button, home_button, battery_percent)
             }
-            InputEvent::ListRowTap { .. } => self.apply_list_row_tap(ctx, event),
+            #[cfg(feature = "touch-ui")]
+            InputEvent::Touch { action, .. } => self.apply_touch_action(ctx, action),
             InputEvent::ToggleFrontlight { battery_percent } => {
                 let mut next = self;
                 next.battery_percent = battery_percent;
@@ -3820,30 +3831,39 @@ impl ReaderState {
                 // these is folded either way.
                 text_replaced: _,
             } => {
-                if self.book_id == book_id {
-                    // Whatever this book could not do before, it has a page
-                    // now, so it may hold the durable record again.
-                    self.unreadable_book = None;
-                    self.sd_page_count = pages.max(1);
-                    self.sd_total_pages = if complete { pages.max(1) } else { 0 };
-                    self.sd_chapter_count = chapters.max(1);
-                    self.sd_chapter_pages = chapter_pages;
-                    self.sd_chapter_subsections = chapter_subsections;
-                    // A landing page the storage task chose (resume, chapter
-                    // jump) replaces the page that was asked for; otherwise
-                    // the app's own page stands and is only clamped to the
-                    // book it now knows the length of.
-                    self.page = position
-                        .unwrap_or(self.page)
-                        .min(self.sd_page_count.saturating_sub(1));
-                    // Counted under the settings this open ran with, which is
-                    // what makes the number comparable later.
-                    self.stamp_page_layout();
-                    // The firmware owns the true current chapter over the whole
-                    // book; adopt it so the cursor tracks past the cap that the
-                    // page-turn recompute (sd_chapter_for_page) saturates at.
-                    self.chapter = current_chapter;
-                }
+                self.apply_loaded_metadata(
+                    book_id,
+                    pages,
+                    complete,
+                    chapters,
+                    current_chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                    position,
+                    true,
+                );
+            }
+            LibraryEvent::ChaptersLoaded {
+                request_id: _,
+                book_id,
+                pages,
+                complete,
+                chapters,
+                current_chapter,
+                chapter_pages,
+                chapter_subsections,
+            } => {
+                self.apply_loaded_metadata(
+                    book_id,
+                    pages,
+                    complete,
+                    chapters,
+                    current_chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                    None,
+                    false,
+                );
             }
             LibraryEvent::BookOpenFailed { .. } => {
                 // The app task owns the rollback: it is the only place that
@@ -4173,6 +4193,53 @@ impl ReaderState {
                 .min(self.library_item_count(ctx).saturating_sub(1));
         }
         self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_loaded_metadata(
+        &mut self,
+        book_id: u32,
+        pages: u32,
+        complete: bool,
+        chapters: u16,
+        current_chapter: u16,
+        chapter_pages: [u16; MAX_SD_CHAPTERS],
+        chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        position: Option<u32>,
+        clear_unreadable: bool,
+    ) {
+        if self.book_id != book_id {
+            return;
+        }
+        if clear_unreadable {
+            // Whatever this book could not do before, it has a page
+            // now, so it may hold the durable record again.
+            self.unreadable_book = None;
+        } else if self.book_unreadable() {
+            // A chapter-list completion (including a failed or sync-refused
+            // TOC load) did not open a readable page; keep the unreadable
+            // fence and preserved page intact.
+            return;
+        }
+        self.sd_page_count = pages.max(1);
+        self.sd_total_pages = if complete { pages.max(1) } else { 0 };
+        self.sd_chapter_count = chapters.max(1);
+        self.sd_chapter_pages = chapter_pages;
+        self.sd_chapter_subsections = chapter_subsections;
+        // A landing page the storage task chose (resume, chapter
+        // jump) replaces the page that was asked for; otherwise
+        // the app's own page stands and is only clamped to the
+        // book it now knows the length of.
+        self.page = position
+            .unwrap_or(self.page)
+            .min(self.sd_page_count.saturating_sub(1));
+        // Counted under the settings this open ran with, which is
+        // what makes the number comparable later.
+        self.stamp_page_layout();
+        // The firmware owns the true current chapter over the whole
+        // book; adopt it so the cursor tracks past the cap that the
+        // page-turn recompute (sd_chapter_for_page) saturates at.
+        self.chapter = current_chapter;
     }
 
     pub fn apply_sync_event(mut self, event: SyncEvent) -> Self {
@@ -4557,6 +4624,7 @@ impl ReaderState {
         next
     }
 
+    #[cfg(feature = "touch-ui")]
     fn resolve_visible_chapter_row(&self, ctx: ReducerContext, row: u8) -> Option<u16> {
         let visible_rows = toc_visible_rows(is_portrait(self.orientation));
         if usize::from(row) >= visible_rows {
@@ -4649,19 +4717,73 @@ impl ReaderState {
         next
     }
 
-    fn apply_list_row_tap(self, ctx: ReducerContext, event: InputEvent) -> Self {
-        let InputEvent::ListRowTap {
-            view,
-            frame_epoch: _,
-            row,
-            toggle_expand,
-            battery_percent,
-        } = event
-        else {
-            return self;
-        };
+    #[cfg(feature = "touch-ui")]
+    fn apply_touch_action(self, ctx: ReducerContext, action: touch::UiAction) -> Self {
+        match action {
+            touch::UiAction::LegacyButton(button) => {
+                if button == Button::Power {
+                    return self;
+                }
+                self.apply_sample(ctx, Some(button), Some(button), self.battery_percent)
+            }
+            touch::UiAction::ListRow {
+                view,
+                row,
+                toggle_expand,
+            } => self.apply_list_row_tap(ctx, view, row, toggle_expand),
+            touch::UiAction::OpenLibraryActionsSheet => {
+                let mut next = self;
+                if self.view != AppView::Library
+                    || !matches!(
+                        self.library_menu,
+                        LibraryMenu::None | LibraryMenu::Done { .. }
+                    )
+                    || !self.library_browse.is_idle()
+                    || self.library_count == 0
+                {
+                    return next;
+                }
+                next.library_menu = LibraryMenu::None;
+                if self.selection < self.library_books {
+                    next.library_menu = LibraryMenu::Sheet { row: 0 };
+                }
+                next
+            }
+            touch::UiAction::LibrarySheetAction { row } => {
+                let mut next = self;
+                if self.view == AppView::Library
+                    && matches!(self.library_menu, LibraryMenu::Sheet { .. })
+                    && usize::from(row) < LIBRARY_ACTIONS.len()
+                {
+                    next.library_menu = LibraryMenu::Sheet { row };
+                    return self.confirm_library_sheet_action(next, row);
+                }
+                next
+            }
+            touch::UiAction::DismissLibraryModal => {
+                let mut next = self;
+                if self.view == AppView::Library
+                    && matches!(
+                        self.library_menu,
+                        LibraryMenu::Sheet { .. } | LibraryMenu::Details
+                    )
+                {
+                    next.library_menu = LibraryMenu::None;
+                }
+                next
+            }
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn apply_list_row_tap(
+        self,
+        ctx: ReducerContext,
+        view: AppView,
+        row: u8,
+        toggle_expand: bool,
+    ) -> Self {
         let mut next = self;
-        next.battery_percent = battery_percent;
 
         if self.view != view {
             return next;
@@ -4708,12 +4830,6 @@ impl ReaderState {
                     LibraryMenu::None => {}
                 }
                 if !self.library_browse.is_idle() || self.library_count == 0 {
-                    return next;
-                }
-                if toggle_expand && row == u8::MAX {
-                    if self.selection < self.library_books {
-                        next.library_menu = LibraryMenu::Sheet { row: 0 };
-                    }
                     return next;
                 }
                 let total = usize::from(self.library_count);
@@ -11709,6 +11825,7 @@ mod tests {
         assert_eq!(opened.chapters_expanded, Some(300));
     }
 
+    #[cfg(feature = "touch-ui")]
     #[test]
     fn chapters_row_tap_opens_target_or_toggles_subsections() {
         let mut state = ReaderState::boot();
@@ -11727,12 +11844,13 @@ mod tests {
         // Row 6 -> chapter 7!
         let tapped = state.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 6,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 6,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(tapped.view, AppView::Reading);
@@ -11743,12 +11861,13 @@ mod tests {
         // Tapping disclosure zone on chapter WITHOUT subsections still opens it.
         let opened_leaf = state.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 6,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 6,
+                    toggle_expand: true,
+                },
             },
         );
         assert_eq!(opened_leaf.view, AppView::Reading);
@@ -11757,12 +11876,13 @@ mod tests {
         // Tapping disclosure zone on parent chapter 3 toggles expansion and stays in Chapters.
         let expanded = state.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 3,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 3,
+                    toggle_expand: true,
+                },
             },
         );
         assert_eq!(expanded.view, AppView::Chapters);
@@ -11772,12 +11892,13 @@ mod tests {
         // Now row 4 is subsection 4! Tapping it opens chapter 4.
         let sub = expanded.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 4,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 4,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(sub.view, AppView::Reading);
@@ -11790,12 +11911,13 @@ mod tests {
         scrolled.selection = 22;
         let jumped = scrolled.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 0,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 0,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(jumped.view, AppView::Reading);
@@ -11806,12 +11928,13 @@ mod tests {
         short.sd_chapter_count = 3;
         let unchanged = short.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Chapters,
-                row: 5,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 5,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(unchanged.view, AppView::Chapters);
@@ -11819,18 +11942,20 @@ mod tests {
 
         let stale_view = state.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 1,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 1,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(stale_view.view, AppView::Chapters);
         assert_eq!(stale_view.selection, 0);
     }
 
+    #[cfg(feature = "touch-ui")]
     #[test]
     fn library_and_settings_row_taps_select_and_activate_rows() {
         let mut lib = ReaderState::boot();
@@ -11841,12 +11966,13 @@ mod tests {
 
         let chosen = lib.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 2,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 2,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(chosen.selection, 2);
@@ -11860,12 +11986,9 @@ mod tests {
         with_sheet.library_menu = LibraryMenu::Sheet { row: 0 };
         let dismissed = with_sheet.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 1,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::DismissLibraryModal,
             },
         );
         assert!(dismissed.library_browse.is_idle());
@@ -11875,12 +11998,13 @@ mod tests {
         // Leading-gutter tap on a book row selects it and opens LibraryMenu::Sheet { row: 0 }.
         let gutter_open = lib.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 1,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 1,
+                    toggle_expand: true,
+                },
             },
         );
         assert_eq!(gutter_open.selection, 1);
@@ -11890,37 +12014,28 @@ mod tests {
         // Footer hint tap opens LibraryMenu::Sheet { row: 0 } on the selected book row.
         let footer_open = lib.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: u8::MAX,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::OpenLibraryActionsSheet,
             },
         );
         assert_eq!(footer_open.selection, 0);
         assert_eq!(footer_open.library_menu, LibraryMenu::Sheet { row: 0 });
 
-        // Tapping sheet row 1 opens Book details; tapping anywhere dismisses Details.
+        // Tapping sheet row 1 opens Book details; outside tap dismisses Details.
         let details = gutter_open.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 1,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::LibrarySheetAction { row: 1 },
             },
         );
         assert_eq!(details.library_menu, LibraryMenu::Details);
         let details_closed = details.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 0,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::DismissLibraryModal,
             },
         );
         assert_eq!(details_closed.library_menu, LibraryMenu::None);
@@ -11928,12 +12043,9 @@ mod tests {
         // Tapping sheet row 0 executes Clear cache (Busy).
         let busy = gutter_open.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 0,
-                toggle_expand: true,
-                battery_percent: 80,
+                action: touch::UiAction::LibrarySheetAction { row: 0 },
             },
         );
         assert_eq!(
@@ -11954,12 +12066,13 @@ mod tests {
         };
         let opened_after_done = done.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Library,
-                row: 1,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 1,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(opened_after_done.library_menu, LibraryMenu::None);
@@ -11975,12 +12088,13 @@ mod tests {
         settings.frontlight_brightness = 0;
         let placeholder = settings.apply_input(
             CTX,
-            InputEvent::ListRowTap {
+            InputEvent::Touch {
                 frame_epoch: 0,
-                view: AppView::Settings,
-                row: 8,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Settings,
+                    row: 8,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(placeholder.selection, 8);
@@ -11988,12 +12102,13 @@ mod tests {
 
         let lit = placeholder.apply_input(
             CTX,
-            InputEvent::ListRowTap {
-                view: AppView::Settings,
+            InputEvent::Touch {
                 frame_epoch: 0,
-                row: 9,
-                toggle_expand: false,
-                battery_percent: 80,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Settings,
+                    row: 9,
+                    toggle_expand: false,
+                },
             },
         );
         assert_eq!(lit.selection, 9);
@@ -12115,5 +12230,107 @@ mod tests {
         );
         assert_eq!(settings_visible_rows(false, false), 8);
         assert_eq!(settings_visible_rows(false, true), 8);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn portrait_settings_pages_left_legacy_back_tap_returns_home() {
+        let mut settings = ReaderState::boot();
+        settings.orientation = DisplayOrientation::PortraitButtonsLeft;
+        settings.front_buttons = FrontButtons::PagesLeft;
+        settings.view = AppView::Settings;
+        settings.selection = 2;
+
+        let next = settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                frame_epoch: 0,
+                action: touch::UiAction::LegacyButton(Button::Back),
+            },
+        );
+        assert_eq!(next.view, AppView::Home);
+        assert_eq!(next.selection, 0);
+    }
+
+    #[test]
+    fn chapters_loaded_metadata_and_size_contract() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut chapter_pages = [0u16; MAX_SD_CHAPTERS];
+        chapter_pages[1] = 12;
+        let mut chapter_subsections = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        chapter_subsections[0] = 0b0100;
+        let event = LibraryEvent::ChaptersLoaded {
+            request_id: 42,
+            book_id,
+            pages: 50,
+            complete: true,
+            chapters: 4,
+            current_chapter: 2,
+            chapter_pages,
+            chapter_subsections,
+        };
+        assert!(event.must_be_delivered());
+        assert_eq!(open_answered_for(&event), None);
+        assert_eq!(
+            core::mem::size_of::<LibraryEvent>(),
+            408,
+            "ChaptersLoaded must not grow LibraryEvent beyond Loaded baseline"
+        );
+
+        let mut reading = ReaderState::boot();
+        reading.book_id = book_id;
+        reading.view = AppView::Chapters;
+        reading.page = 17;
+        let folded = reading.apply_library_event(CTX, event);
+        assert_eq!(folded.sd_page_count, 50);
+        assert_eq!(folded.sd_total_pages, 50);
+        assert_eq!(folded.sd_chapter_count, 4);
+        assert_eq!(folded.chapter, 2);
+        assert_eq!(folded.page, 17);
+        assert_eq!(folded.sd_chapter_pages[1], 12);
+        assert_eq!(folded.sd_chapter_subsections[0], 0b0100);
+    }
+
+    #[test]
+    fn chapters_loaded_does_not_clear_unreadable_book_or_clamp_page() {
+        let unreadable = ReaderSource::sd(2).book_id();
+        let next_book = ReaderSource::sd(3).book_id();
+
+        let state = reading(2, 1, 42).apply_library_event(
+            CTX,
+            LibraryEvent::BookOpenUnreadable {
+                book_id: unreadable,
+            },
+        );
+        assert!(state.book_unreadable());
+        assert_eq!(state.page, 42);
+
+        let after_chapters = state.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 9,
+                book_id: unreadable,
+                pages: 1,
+                complete: false,
+                chapters: 1,
+                current_chapter: 0,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            },
+        );
+        assert!(after_chapters.book_unreadable());
+        assert_eq!(after_chapters.page, 42);
+
+        let mut moving_on = after_chapters;
+        moving_on.book_id = next_book;
+        moving_on.page = 0;
+        moving_on.chapter = 0;
+        match storage_command_for_transition(&after_chapters, &moving_on, 1) {
+            Some(StorageCommand::OpenBook { previous, .. }) => assert!(
+                previous.is_none(),
+                "leaving a still-unreadable book after ChaptersLoaded must not emit close-out position"
+            ),
+            other => panic!("expected an open, got {other:?}"),
+        }
     }
 }

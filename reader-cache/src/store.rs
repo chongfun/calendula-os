@@ -1661,7 +1661,10 @@ impl ReaderStore {
     /// replacement row. Keep a retained reading identity for an explicit retry.
     pub fn reader_resolution_failed(&mut self, handle: usize) {
         if self.loaded_reader_handle() != Some(handle) {
-            self.forget_loaded_book();
+            self.begin_book_load();
+            self.clear_toc_total();
+            self.clear_cover();
+            self.set_current_chapter(0, "", (0, 0));
             self.loaded_handle = Some(handle);
         }
         self.clear_lines();

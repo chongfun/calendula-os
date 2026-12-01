@@ -885,9 +885,8 @@ pub async fn run(
                     } else {
                         true
                     };
-                let request = refresh_planner
-                    .last_request()
-                    .or(held_restore.pending())
+                let request = held_restore
+                    .request_for_sleep(refresh_planner.last_request())
                     .or_else(|| {
                         sleep_request_from_saved_state(
                             &mut crate::sd_session::card(&mut epd, &mut sd_cs),

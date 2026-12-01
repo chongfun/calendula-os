@@ -247,6 +247,40 @@ fn catalog_refresh_restores_the_chapters_window_past_the_resident_cap() {
     assert_eq!(device.app.page, page, "the original book kept its place");
 }
 
+/// A failed Contents load still settles its own request, even after the
+/// catalog has replaced the book's old row.
+#[test]
+fn catalog_refresh_failed_chapter_load_settles_the_request() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Original", 6, 2));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    let book_id = device.app.book_id;
+    let identity = device.store.loaded_identity;
+    card.delete(HOME);
+    card.put("BOOKS/A.epub", &epub("Replacement", 2, 9));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+
+    let before = device.log.len();
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    assert_eq!(device.app.view, AppView::Chapters);
+    assert!(device.log[before..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::ChaptersLoaded {
+            request_id,
+            book_id: loaded,
+            chapters: 6,
+            ..
+        } if *request_id == device.host.latest_request && *loaded == book_id
+    )));
+    assert_eq!(device.store.loaded_identity, identity);
+}
+
 /// A catalog replacement may reuse the current handle for an unrelated row.
 /// A reader jump refuses a vanished owner; an explicit new Library pick can
 /// still open the replacement at that row.

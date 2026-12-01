@@ -11,14 +11,6 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
 pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 8> = Channel::new();
-/// Increments when the S3 panel presents a new frame or enters sleep.
-/// A touch carries the frame generation at release, so it cannot select an
-/// entry from a prior visible list after a later frame has settled.
-pub static DISPLAY_FRAME_EPOCH: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
-/// False until the S3 panel has presented an app frame, and while the sleep
-/// image is visible. Taps on a sleeping/blank display are never list picks.
-pub static DISPLAY_FRAME_ACTIVE: portable_atomic::AtomicBool =
-    portable_atomic::AtomicBool::new(false);
 pub static LATEST_READER_REQUEST_ID: AtomicU32 = AtomicU32::new(0);
 /// Moves on every button press queued on `INPUT_EVENTS` (battery samples
 /// carry none), so work running on the display task can see a press the
@@ -249,6 +241,12 @@ impl HeldSleepRestore {
 
     pub const fn pending(&self) -> Option<RenderRequest> {
         self.pending
+    }
+
+    /// The original shell outranks the transient plate on the panel when
+    /// another sleep supersedes a pending restore.
+    pub fn request_for_sleep(&self, last_request: Option<RenderRequest>) -> Option<RenderRequest> {
+        self.pending.or(last_request)
     }
 
     pub fn take_for_render(&mut self) -> Option<RenderRequest> {
@@ -778,6 +776,26 @@ mod tests {
         assert_eq!(
             issued.cancellation_since(browser, SleepTrigger::Explicit),
             None
+        );
+    }
+
+    #[test]
+    fn sleep_prefers_the_original_shell_to_a_catalog_progress_plate() {
+        let original = ReaderState::boot().render_request(RenderKind::Page);
+        let progress = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(40),
+            ..original
+        };
+        let mut held = HeldSleepRestore::new();
+        assert_eq!(held.request_for_sleep(Some(progress)), Some(progress));
+        held.hold(original);
+        let request = held.request_for_sleep(Some(progress));
+        assert_eq!(request, Some(original));
+        assert!(held.supersede());
+        assert_eq!(
+            app_core::sleep_resume_restore_render(SleepResume::PowerButton, request, false),
+            Some(original)
         );
     }
 
