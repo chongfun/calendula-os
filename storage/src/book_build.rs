@@ -1761,12 +1761,14 @@ pub fn ensure_toc_chapter(
     load_chapters_into_store(card, library, index, start) && library.toc_record_loaded(chapter)
 }
 
-/// Make the TOC window cover the Chapters rows visible around `selection`,
 /// Ensure TOC records covering `start_visible..start_visible + visible_rows`
 /// (taking collapsed subsections into account) are loaded into `library`.
 /// When `aligned` is `true`, `start_visible` is clamped to an aligned
 /// `visible_rows` boundary matching [`ui::render::render_chapters`] in
 /// `TouchFirst` mode.
+///
+/// Requires `visible_rows <= reader_cache::store::TOC_SPARSE_CAPACITY`; requests
+/// exceeding that capacity are refused (`false`) before reading the card.
 pub fn ensure_toc_viewport(
     card: &mut impl Card,
     library: &mut ReaderStore,
@@ -1779,6 +1781,9 @@ pub fn ensure_toc_viewport(
     let total = library.overview_chapter_count();
     if total == 0 || visible_rows == 0 {
         return true;
+    }
+    if visible_rows > reader_cache::store::TOC_SPARSE_CAPACITY {
+        return false;
     }
     let mut visible_total = 0usize;
     let mut current_parent = None;

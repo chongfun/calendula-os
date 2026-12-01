@@ -8486,6 +8486,20 @@ fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
     ));
     assert_eq!(disk.reads.get(), 0, "covered viewport must not read card");
 
+    // A misaligned or out-of-window `selection` still loads the requested
+    // viewport `start..start + visible_rows` directly rather than recentering.
+    disk.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 0, 5, 0
+    ));
+    assert!(store.folder_covers(0, 5));
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 10, 0
+    ));
+    assert!(store.folder_covers(10, 10));
+    assert!(store.folder_row(10).is_some());
+    assert!(store.folder_row(19).is_some());
+
     // Requests exceeding LIBRARY_WINDOW are refused before touching the card
     // and preserve the existing cached window.
     disk.reads.set(0);
@@ -8497,5 +8511,5 @@ fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
         0,
     ));
     assert_eq!(disk.reads.get(), 0, "oversized viewport must not read card");
-    assert!(store.folder_covers(10, 5));
+    assert!(store.folder_covers(10, 10));
 }

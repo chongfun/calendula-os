@@ -1824,6 +1824,9 @@ pub fn storage_command_for_transition(
         // In-place layout changes while Reading (such as the TouchTypeSheet)
         // must save the departing content anchor under the OLD layout first
         // and then reopen with `resolve_place: true` under the new layout.
+        // Passing `previous.persisted()` keeps the departing state intact on
+        // refused close-out while `OpenSequence::pointer_record` applies
+        // `next.type_settings()` to the global state pointer on success.
         let departing = (!previous.book_unreadable()).then(|| previous.persisted());
         return Some(open_book_command(next, index, request_id, departing, None));
     }
@@ -4119,6 +4122,13 @@ impl ReaderState {
                 catalog_epoch,
             } => {
                 self.library_count = count;
+                // A rescan that replaces the catalog can renumber book indices,
+                // so a pending `Library -> Reading` shortcut must fall back to
+                // Home rather than reopening a shifted index unfenced.
+                #[cfg(feature = "touch-ui")]
+                if self.catalog_epoch != catalog_epoch {
+                    self.library_return_origin = ReturnOrigin::Home;
+                }
                 // Row numbers are only meaningful inside one epoch; adopt it
                 // so anything the user picks from this list is tagged with
                 // the catalog the list was drawn from.
@@ -5265,16 +5275,28 @@ impl ReaderState {
 
     #[cfg(feature = "touch-ui")]
     fn can_adjust_touch_setting(&self, key: SettingKey) -> bool {
-        let on_surface = self.view == AppView::Settings
-            || (self.view == AppView::Reading
-                && self.reading_overlay == ReadingOverlay::TouchTypeSheet);
-        if !on_surface {
-            return false;
-        }
-        !matches!(
+        let frontlight_allowed = !matches!(
             key,
             SettingKey::FrontlightBrightness | SettingKey::FrontlightWarmth
-        ) || self.frontlight_available
+        ) || self.frontlight_available;
+        if self.view == AppView::Settings {
+            return frontlight_allowed;
+        }
+        if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
+            return matches!(
+                key,
+                SettingKey::FontFamily
+                    | SettingKey::FontSize
+                    | SettingKey::FontWeight
+                    | SettingKey::LineSpacing
+                    | SettingKey::Alignment
+                    | SettingKey::RefreshPolicy
+            ) || (matches!(
+                key,
+                SettingKey::FrontlightBrightness | SettingKey::FrontlightWarmth
+            ) && self.frontlight_available);
+        }
+        false
     }
 
     #[cfg(feature = "touch-ui")]
@@ -13742,5 +13764,95 @@ mod tests {
         let rolled_back = resized.restore_after_failed_open(state.open_rollback());
         assert_eq!(rolled_back.font_size, FontSize::Medium);
         assert_eq!(rolled_back.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_type_sheet_rejects_non_sheet_settings() {
+        let mut state = reading(0, 1, 10);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+
+        let after_orient = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::Orientation,
+                    value: SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(after_orient.orientation, state.orientation);
+
+        let after_buttons = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FrontButtons,
+                    value: SettingValue::FrontButtons(FrontButtons::PagesLeft),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(after_buttons.front_buttons, state.front_buttons);
+
+        let after_images = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::ImageMode,
+                    value: SettingValue::ImageMode(ImageMode::Suppress),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(after_images.image_mode, state.image_mode);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn rescan_changing_catalog_epoch_resets_library_return_origin_to_home() {
+        let mut state = reading(1, 2, 15);
+        state.input_model = UiInputModel::TouchFirst;
+        state.catalog_epoch = 4;
+
+        let in_library = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(in_library.library_return_origin, ReturnOrigin::Reading);
+
+        // Same-epoch rescan preserves the Reading shortcut.
+        let same_epoch = in_library.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 5,
+                catalog_epoch: 4,
+            },
+        );
+        assert_eq!(same_epoch.library_return_origin, ReturnOrigin::Reading);
+
+        // New-epoch rescan may renumber catalog indices, so Back returns Home.
+        let shifted = same_epoch.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(shifted.library_return_origin, ReturnOrigin::Home);
+        assert_eq!(shifted.catalog_epoch, 5);
+        let after_back = shifted.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(after_back.view, AppView::Home);
     }
 }

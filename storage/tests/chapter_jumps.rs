@@ -244,6 +244,19 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
     assert!(ok);
     assert!(device.store.toc_window_covers(10, 6));
     assert!(device.store.toc_item(10).is_some());
+
+    // Oversized visible_rows exceeds TOC_SPARSE_CAPACITY and is refused without
+    // disturbing the cached 10..16 window.
+    assert!(!storage::book_build::ensure_toc_viewport(
+        &mut device.card,
+        &mut device.store,
+        0,
+        0,
+        reader_cache::store::TOC_SPARSE_CAPACITY + 1,
+        None,
+        true,
+    ));
+    assert!(device.store.toc_window_covers(10, 6));
 }
 
 #[test]
@@ -309,11 +322,68 @@ fn touch_type_sheet_font_change_preserves_reading_position() {
         device.app.page, page_at_medium,
         "larger typeface must resolve anchor onto a later repaginated page"
     );
+    let large_page = device.app.page;
     let anchor_after = device
         .store
-        .page_anchor(device.store.local_page_for_global(device.app.page))
+        .page_anchor(device.store.local_page_for_global(large_page))
         .expect("resolved large page anchor");
     assert!(
         (anchor_after.spine, anchor_after.offset) <= (anchor_before.spine, anchor_before.offset)
     );
+
+    // The new font size and resolved page persist across sleep and wake.
+    device.sleep();
+    let woken = Device::wake(&card);
+    assert_eq!(woken.app.font_size, display::font::FontSize::Large);
+    assert_eq!(woken.app.page, large_page);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Type Sheet Refused Closeout", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(6);
+    device.settle();
+    let page_at_medium = device.app.page;
+    assert!(page_at_medium > 0);
+
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+
+    let rollback = device.app.open_rollback();
+    let before_events = device.log.len();
+    card.disk.fail_after_writes(0);
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    assert!(
+        device.log[before_events..]
+            .iter()
+            .any(|event| matches!(event, LibraryEvent::BookOpenFailed { .. })),
+        "write fault during close-out must refuse reopen: {:?}",
+        &device.log[before_events..]
+    );
+
+    device.app = device.app.restore_after_failed_open(rollback);
+    assert_eq!(device.app.font_size, display::font::FontSize::Medium);
+    assert_eq!(device.app.page, page_at_medium);
+
+    // Lift the fault: flushing the pending save and sleeping keeps the
+    // rolled-back Medium layout rather than leaking Large.
+    card.disk.refuse_next_writes(0);
+    device.sleep();
+    let woken = Device::wake(&card);
+    assert_eq!(woken.app.font_size, display::font::FontSize::Medium);
+    assert_eq!(woken.app.page, page_at_medium);
 }

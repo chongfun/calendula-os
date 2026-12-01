@@ -783,11 +783,13 @@ impl OpenSequence {
     }
 
     /// The global state record for the book now open: this book, at the position
-    /// the open landed on, over the settings the app was already carrying.
+    /// the open landed on, over the non-typography settings the app was already
+    /// carrying and the typography settings this open adopted.
     ///
-    /// Building it from defaults instead would quietly reset the reader's font
-    /// and orientation on every book change, so the departing state is the base
-    /// and only the three fields the open actually moved are replaced.
+    /// Keeping `self.previous` at the departing layout preserves the old state
+    /// in `pending_progress` if `CloseOutDeparting` is refused, while stamping
+    /// `self.type_settings` here ensures an in-place layout change writes the
+    /// new typography to the global pointer on success so it survives reboot.
     const fn pointer_record(&self) -> PersistedAppState {
         let base = match self.previous {
             Some(previous) => previous,
@@ -823,6 +825,11 @@ impl OpenSequence {
                 // pointer moves at page zero exactly as it does anywhere else.
                 None => 0,
             },
+            font_size: self.type_settings.size as u8,
+            line_spacing: self.type_settings.spacing as u8,
+            font_weight: self.type_settings.weight as u8,
+            font_family: self.type_settings.family as u8,
+            alignment: self.type_settings.alignment as u8,
             ..base
         }
     }
@@ -1679,17 +1686,69 @@ mod tests {
         let departing = persisted(2, 4, 90);
         run_open(&mut card, &open(3, 0, 0, Some(departing)), 7);
         let global = card.global.expect("the pointer moved");
-        // Only the book and where it landed change; the device-wide reader
-        // settings are the ones the app was already carrying.
+        // Non-typography settings carry from departing; typography reflects the
+        // opened command's TypeSettings.
         assert_eq!(
             global,
             PersistedAppState {
                 book_id: 3,
                 chapter: 0,
                 screen: 0,
+                font_size: SETTINGS.size as u8,
+                line_spacing: SETTINGS.spacing as u8,
+                font_weight: SETTINGS.weight as u8,
+                font_family: SETTINGS.family as u8,
+                alignment: SETTINGS.alignment as u8,
                 ..departing
             }
         );
+    }
+
+    #[test]
+    fn in_place_relayout_close_out_keeps_departing_typography_and_pointer_writes_new() {
+        let mut previous = persisted(ReaderSource::sd(1).book_id(), 3, 120);
+        previous.font_size = FontSize::Medium as u8;
+        let command = StorageCommand::OpenBook {
+            request_id: 7,
+            book_id: previous.book_id,
+            index: 1,
+            chapter: 3,
+            catalog_epoch: None,
+            target_pages: 120,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: false,
+            previous: Some(previous),
+            resolve_place: true,
+        };
+        let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
+
+        match open.next() {
+            OpenAction::CloseOutDeparting(departing) => {
+                assert_eq!(departing.font_size, FontSize::Medium as u8);
+                assert_eq!(departing.screen, 120);
+            }
+            other => panic!("expected CloseOutDeparting, got {other:?}"),
+        }
+        open.departing_stored(true);
+        assert!(matches!(open.next(), OpenAction::StageBook { .. }));
+        open.staged();
+        assert!(matches!(open.next(), OpenAction::LoadSavedPosition { .. }));
+        open.saved_position(Some((3, 120)));
+        assert!(matches!(open.next(), OpenAction::LoadSection { .. }));
+        open.resolve_place(145);
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(pointer) => {
+                assert_eq!(pointer.book_id, previous.book_id);
+                assert_eq!(pointer.font_size, FontSize::Large as u8);
+                assert_eq!(pointer.screen, 145);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
     }
 
     #[test]
