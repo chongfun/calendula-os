@@ -730,9 +730,12 @@ const fn clamp_i16(value: i32) -> i16 {
 ///
 /// Sized from the densest current bezel layout: Portrait Contents with 15 visible
 /// chapter rows that all carry deeply-indented disclosure chevrons (`4` rail buttons
-/// + `15 * 3` row segments = `49` targets), leaving headroom for modals.
+/// Maximum number of interactive targets in a single [`HitMap`].
 ///
-/// `#404` must recheck this capacity for the TouchFirst layouts.
+/// 56 remains comfortable for worst-case `TouchFirst` layouts: Library/Contents/Settings
+/// paginated lists hold at most 10 rows plus nav/page controls (~24 targets), expanded Contents
+/// adds subsections within a 10-row page (well below 40), and the Reading Type sheet holds
+/// segmented pills + toggles within ~36 targets.
 #[cfg(feature = "touch-ui")]
 pub const MAX_HIT_TARGETS: usize = 56;
 
@@ -756,6 +759,39 @@ pub enum UiAction {
     LibrarySheetAction { row: u8 },
     /// Outside-card tap or dismiss swipe closing `LibraryMenu::Sheet` or `Details`.
     DismissLibraryModal,
+    /// Navigate back according to screen/modal/return-origin precedence.
+    Back,
+    /// Return directly to Home (closing overlays or subviews).
+    Home,
+    /// Step back one reading page.
+    PagePrev,
+    /// Advance one reading page.
+    PageNext,
+    /// Step back one paginated list viewport without wrapping.
+    ListPagePrev,
+    /// Advance one paginated list viewport without wrapping.
+    ListPageNext,
+    /// Open a top-level view (`Home`, `Library`, `Reading`, `Chapters`, `Settings`, `Wireless`).
+    OpenView(crate::AppView),
+    /// Open a reading-surface overlay (`TouchHub`, `TouchTypeSheet`, `BezelSheet`).
+    OpenReadingOverlay(crate::ReadingOverlay),
+    /// Dismiss the active reading-surface overlay.
+    DismissReadingOverlay,
+    /// Cycle the tapped setting key.
+    ActivateSetting(crate::SettingKey),
+    /// Apply an explicit setting value.
+    SetSetting {
+        key: crate::SettingKey,
+        value: crate::SettingValue,
+    },
+    /// Toggle frontlight brightness between 0 and remembered non-zero level.
+    ToggleFrontlight,
+    /// Apply an explicit frontlight brightness/warmth level.
+    SetFrontlight { brightness: u8, warmth: u8 },
+    /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
+    StartPortal,
+    /// Begin or confirm forgetting the saved Wi-Fi network.
+    ForgetWifi,
 }
 
 /// Modal or overlay kind owning the active [`HitMap`].

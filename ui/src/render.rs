@@ -57,6 +57,30 @@ const FOLDER_MARK_WIDTH: usize = 16;
 pub const fn library_visible_rows(portrait: bool) -> usize {
     app_core::library_visible_rows(portrait)
 }
+
+const fn shell_touch_first(shell: &UiShell<'_>) -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        matches!(shell.input_model, crate::UiInputModel::TouchFirst)
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = shell;
+        false
+    }
+}
+
+const fn shell_touch_viewport_start(shell: &UiShell<'_>) -> usize {
+    #[cfg(feature = "touch-ui")]
+    {
+        shell.touch_viewport_start as usize
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = shell;
+        0
+    }
+}
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
 /// historical 456). Panel-relative so the taller X3 keeps its apparatus in
 /// the corner rather than floating it mid-page.
@@ -768,11 +792,21 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         return;
     }
 
-    let start = library_scroll_start(selected_index, total, layout.portrait);
+    let touch_first = shell_touch_first(shell);
+    let visible_rows = if touch_first {
+        app_core::touch_library_visible_rows(layout.portrait)
+    } else {
+        library_visible_rows(layout.portrait)
+    };
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
+    } else {
+        library_scroll_start(selected_index, total, layout.portrait)
+    };
     let body = literata(FontStyle::Regular);
     let _ = &mut no_hit_map;
     let mut y = FIRST_ROW_Y;
-    for row in 0..library_visible_rows(layout.portrait) {
+    for row in 0..visible_rows {
         let abs = start + row;
         if abs >= total {
             break;
@@ -784,7 +818,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             y += ROW_STEP;
             continue;
         };
-        if abs == selected_index {
+        if !touch_first && abs == selected_index {
             selection_arrow(fb, layout, y);
         }
         // A folder wears a trailing separator, the way it does on a computer.
@@ -2071,9 +2105,18 @@ fn render_chapters(
         return;
     }
 
+    let touch_first = shell_touch_first(shell);
     let selected = selected_visible.min(visible_total - 1);
-    let start_visible = toc_scroll_start(selected, visible_total, layout.portrait);
-    let max_rows = toc_visible_rows(layout.portrait);
+    let max_rows = if touch_first {
+        app_core::touch_toc_visible_rows(layout.portrait)
+    } else {
+        toc_visible_rows(layout.portrait)
+    };
+    let start_visible = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), visible_total, max_rows)
+    } else {
+        toc_scroll_start(selected, visible_total, layout.portrait)
+    };
 
     // Second pass: draw rows within the visible window.
     let mut current_visible = 0usize;
@@ -2112,7 +2155,7 @@ fn render_chapters(
                 };
                 &fallback_item
             };
-            if c == shell.selection as usize {
+            if !touch_first && c == shell.selection as usize {
                 selection_arrow(fb, layout, y);
                 selected_chapter_drawn = true;
             }
@@ -2239,10 +2282,19 @@ fn render_settings(
             frontlight_warmth_label(shell.frontlight_warmth, &mut warmth_buf),
         ),
     ];
+    let touch_first = shell_touch_first(shell);
     let total_rows: usize = if shell.frontlight_available { 11 } else { 9 };
-    let visible_rows = app_core::settings_visible_rows(layout.portrait, shell.frontlight_available);
+    let visible_rows = if touch_first {
+        app_core::touch_settings_visible_rows(layout.portrait)
+    } else {
+        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
+    };
     let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
-    let start = app_core::list_scroll_start(selected, total_rows, visible_rows);
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
+    } else {
+        app_core::list_scroll_start(selected, total_rows, visible_rows)
+    };
     let end = (start + visible_rows).min(total_rows);
     for (visible_idx, index) in (start..end).enumerate() {
         let (name, value) = rows[index];
@@ -2252,7 +2304,7 @@ fn render_settings(
             name,
             value,
             FIRST_ROW_Y + visible_idx as i16 * SETTINGS_ROW_STEP,
-            selected == index,
+            !touch_first && selected == index,
         );
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
@@ -4295,6 +4347,10 @@ mod tests {
             library_move_pending: true,
             library_rescanning: true,
             library_rescan_percent: percent,
+            #[cfg(feature = "touch-ui")]
+            input_model: crate::UiInputModel::BezelKeys,
+            #[cfg(feature = "touch-ui")]
+            touch_viewport_start: 0,
         }
     }
 
@@ -5956,5 +6012,117 @@ mod tests {
                 toggle_expand: false,
             })
         );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_list_viewports_window_and_hit_targets_match_capacities() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let sample_chapters = [UiTocItem {
+            title: "Chapter",
+            level: 1,
+            page: 1,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter: 0,
+        }; 15];
+        let mut numbered_chapters = sample_chapters;
+        for (i, item) in numbered_chapters.iter_mut().enumerate() {
+            item.chapter = i as u16;
+            item.page = i as u32 + 1;
+        }
+        let lib_entries = [crate::UiLibraryRow {
+            name: "Book",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "",
+        }; 15];
+
+        // Landscape Library shows 5 rows/page at viewport start 10 (5 rows total on page 3).
+        let lib_shell = UiShell {
+            view: UiView::Library,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 10,
+            library_entries: &lib_entries[10..],
+            library_window_start: 10,
+            library_total: 15,
+            library_move_pending: false,
+            library_rescanning: false,
+            library_menu: app_core::LibraryMenu::None,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &lib_shell, &mut map);
+        let lib_rows: Vec<u8> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ListRow {
+                    view: app_core::AppView::Library,
+                    row,
+                    toggle_expand: false,
+                }) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lib_rows, vec![0, 1, 2, 3, 4]);
+
+        // Landscape Chapters shows 6 rows/page starting at viewport start 6.
+        let toc_shell = UiShell {
+            view: UiView::Chapters,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 6,
+            chapters: &numbered_chapters[6..],
+            chapters_window_start: 6,
+            chapters_total: 15,
+            chapters_expanded: None,
+            chapter_subsections: &[],
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &toc_shell, &mut map);
+        let toc_rows: Vec<u8> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ListRow {
+                    view: app_core::AppView::Chapters,
+                    row,
+                    ..
+                }) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toc_rows, vec![0, 1, 2, 3, 4, 5]);
+
+        // Settings page 2 (start = 5) shows 5 rows (indices 5..10) when frontlight is enabled.
+        let settings_shell = UiShell {
+            view: UiView::Settings,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 5,
+            frontlight_available: true,
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+        };
+        render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
+        let settings_rows: Vec<u8> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ListRow {
+                    view: app_core::AppView::Settings,
+                    row,
+                    ..
+                }) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settings_rows, vec![0, 1, 2, 3, 4]);
     }
 }

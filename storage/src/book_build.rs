@@ -1762,6 +1762,104 @@ pub fn ensure_toc_chapter(
 }
 
 /// Make the TOC window cover the Chapters rows visible around `selection`,
+/// Ensure TOC records covering `start_visible..start_visible + visible_rows`
+/// (taking collapsed subsections into account) are loaded into `library`.
+/// When `aligned` is `true`, `start_visible` is clamped to an aligned
+/// `visible_rows` boundary matching [`ui::render::render_chapters`] in
+/// `TouchFirst` mode.
+pub fn ensure_toc_viewport(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    index: usize,
+    start_visible: usize,
+    visible_rows: usize,
+    chapters_expanded: Option<u16>,
+    aligned: bool,
+) -> bool {
+    let total = library.overview_chapter_count();
+    if total == 0 || visible_rows == 0 {
+        return true;
+    }
+    let mut visible_total = 0usize;
+    let mut current_parent = None;
+    for c in 0..total {
+        let is_sub = library.is_chapter_subsection(c);
+        if !is_sub {
+            current_parent = Some(c as u16);
+        }
+        let is_vis =
+            !is_sub || (chapters_expanded.is_some() && chapters_expanded == current_parent);
+        if is_vis {
+            visible_total += 1;
+        }
+    }
+    if visible_total == 0 {
+        return true;
+    }
+
+    let start_visible = if aligned {
+        app_core::clamp_page_start(start_visible, visible_total, visible_rows)
+    } else {
+        start_visible.min(visible_total - 1)
+    };
+    let end_visible = (start_visible + visible_rows).min(visible_total);
+
+    let mut current_visible = 0usize;
+    let mut current_parent = None;
+    let mut c_first = 0usize;
+    let mut c_last = 0usize;
+    let mut found_first = false;
+    let mut visible_indices = [0u16; reader_cache::store::TOC_SPARSE_CAPACITY];
+    let mut visible_len = 0usize;
+
+    for c in 0..total {
+        let is_sub = library.is_chapter_subsection(c);
+        if !is_sub {
+            current_parent = Some(c as u16);
+        }
+        let is_vis =
+            !is_sub || (chapters_expanded.is_some() && chapters_expanded == current_parent);
+        if is_vis {
+            if current_visible >= start_visible && current_visible < end_visible {
+                if !found_first {
+                    c_first = c;
+                    found_first = true;
+                }
+                c_last = c;
+                if visible_len < visible_indices.len() {
+                    visible_indices[visible_len] = c as u16;
+                    visible_len += 1;
+                }
+            }
+            current_visible += 1;
+        }
+    }
+
+    if !found_first {
+        return true;
+    }
+
+    let visible_span = c_last.saturating_sub(c_first) + 1;
+    if visible_span > reader_cache::store::TOC_WINDOW_CAPACITY {
+        let indices = &visible_indices[..visible_len];
+        return library.toc_sparse_covers(indices)
+            || load_sparse_chapters_into_store(card, library, index, indices);
+    }
+    if library.toc_window_covers(c_first, visible_span) {
+        return true;
+    }
+
+    let target_start = if visible_span <= reader_cache::store::TOC_WINDOW_CAPACITY {
+        let slack = (reader_cache::store::TOC_WINDOW_CAPACITY - visible_span) / 2;
+        c_first.saturating_sub(slack)
+    } else {
+        c_last.saturating_sub(reader_cache::store::TOC_WINDOW_CAPACITY - 1)
+    };
+
+    load_chapters_into_store(card, library, index, target_start)
+}
+
+/// Ensures the TOC window covering the visible items around `selection` is loaded,
 /// taking collapsed subsections into account. Reloads from TOC.BIN only on a miss.
 pub fn ensure_toc_window(
     card: &mut impl Card,
@@ -1799,57 +1897,15 @@ pub fn ensure_toc_window(
     let selected = selected_visible.min(visible_total - 1);
     let start_visible = ui::render::toc_scroll_start(selected, visible_total, portrait);
     let max_rows = ui::render::toc_visible_rows(portrait);
-    let end_visible = (start_visible + max_rows).min(visible_total);
-
-    let mut current_visible = 0usize;
-    let mut current_parent = None;
-    let mut c_first = selection;
-    let mut c_last = selection;
-    let mut found_first = false;
-    let mut visible_indices = [0u16; reader_cache::store::TOC_SPARSE_CAPACITY];
-    let mut visible_len = 0usize;
-
-    for c in 0..total {
-        let is_sub = library.is_chapter_subsection(c);
-        if !is_sub {
-            current_parent = Some(c as u16);
-        }
-        let is_vis =
-            !is_sub || (chapters_expanded.is_some() && chapters_expanded == current_parent);
-        if is_vis {
-            if current_visible >= start_visible && current_visible < end_visible {
-                if !found_first {
-                    c_first = c;
-                    found_first = true;
-                }
-                c_last = c;
-                if visible_len < visible_indices.len() {
-                    visible_indices[visible_len] = c as u16;
-                    visible_len += 1;
-                }
-            }
-            current_visible += 1;
-        }
-    }
-
-    let visible_span = c_last.saturating_sub(c_first) + 1;
-    if visible_span > reader_cache::store::TOC_WINDOW_CAPACITY {
-        let indices = &visible_indices[..visible_len];
-        return library.toc_sparse_covers(indices)
-            || load_sparse_chapters_into_store(card, library, index, indices);
-    }
-    if library.toc_window_covers(c_first, visible_span) {
-        return true;
-    }
-
-    let target_start = if visible_span <= reader_cache::store::TOC_WINDOW_CAPACITY {
-        let slack = (reader_cache::store::TOC_WINDOW_CAPACITY - visible_span) / 2;
-        c_first.saturating_sub(slack)
-    } else {
-        c_last.saturating_sub(reader_cache::store::TOC_WINDOW_CAPACITY - 1)
-    };
-
-    load_chapters_into_store(card, library, index, target_start)
+    ensure_toc_viewport(
+        card,
+        library,
+        index,
+        start_visible,
+        max_rows,
+        chapters_expanded,
+        false,
+    )
 }
 
 #[inline(never)]

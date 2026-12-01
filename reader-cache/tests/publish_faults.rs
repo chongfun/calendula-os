@@ -8461,3 +8461,28 @@ fn a_cached_line_draws_from_the_style_its_text_opens_in() {
         .collect();
     assert_eq!(styles, [FontStyle::Regular, FontStyle::Bold]);
 }
+
+#[test]
+fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    seed_shuffled_books(&root, 25);
+    let mut store = in_last_folder(&root);
+
+    disk.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 5, 10
+    ));
+    assert!(disk.reads.get() > 0, "miss must read page from card");
+    assert!(store.folder_covers(10, 5));
+    assert!(store.folder_row(10).is_some());
+    assert!(store.folder_row(14).is_some());
+
+    // Cache hit on the covered slice avoids card reads completely.
+    disk.reads.set(0);
+    assert!(!reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 5, 10
+    ));
+    assert_eq!(disk.reads.get(), 0, "covered viewport must not read card");
+}

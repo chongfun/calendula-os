@@ -347,7 +347,7 @@ impl WebEmulator {
         self.sleeping = false;
         self.state.view = AppView::Home;
         self.state.selection = 0;
-        self.state.reading_sheet = false;
+        self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
         self.library_path.clear();
@@ -2179,7 +2179,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         emu.input(Button::Confirm, 3100.0);
         assert!(
-            emu.state.reading_sheet,
+            emu.state.reading_overlay.is_bezel_sheet(),
             "portrait Confirm raises the key sheet"
         );
 
@@ -2187,7 +2187,7 @@ mod tests {
         emu.input(Button::Power, 3300.0);
         emu.input(Button::Confirm, 3400.0);
         assert_eq!(emu.state.view, AppView::Reading);
-        assert!(!emu.state.reading_sheet);
+        assert!(emu.state.reading_overlay.is_none());
     }
 
     /// A Wi-Fi session does not survive a sleep either: the wake shows the

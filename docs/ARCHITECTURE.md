@@ -818,6 +818,20 @@ use the same reducer for deterministic navigation tests. This keeps button flow,
 library events, restore events, orientation, refresh policy, and render requests
 from drifting between device and emulator.
 
+Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
+(keeping C3 builds unchanged with `RenderRequest` at 112 bytes; adding
+`input_model` and `touch_viewport_start` on `touch-ui` builds, while `fw-s3`
+currently boots in `BezelKeys` until touch shell layouts land), a 1-byte
+`ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
+across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
+`InputEvent::HomeTap` for touch-first Home key routing, `ReturnOrigin`
+(`library_return_origin` / `settings_return_origin` with
+`library_return_without_open` skipping `row_open` and catalog fencing when
+returning from `Library` to an unchanged reading book), and cursorless aligned
+list pagination capacities (`Library` 10 portrait / 5 landscape, `Contents` 10/6,
+`Settings` 5/5) backed by `reader_cache::browse::ensure_viewport_page` and
+`storage::{library_sd::ensure_folder_viewport, book_build::ensure_toc_viewport}`.
+
 XML comments are discarded through their complete `-->` delimiter in both
 buffered and streamed parsing; quotes, embedded markup, and comments larger
 than the tag buffer neither become book text nor hide the following text.

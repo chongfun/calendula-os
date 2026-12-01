@@ -595,7 +595,7 @@ impl Emulator {
     fn forget_what_a_boot_loses(&mut self) {
         self.state.view = app_core::AppView::Home;
         self.state.selection = 0;
-        self.state.reading_sheet = false;
+        self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = app_core::LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
         // A root listing needs no relist below, but an unanswered pick is

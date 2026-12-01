@@ -270,13 +270,31 @@ pub async fn run(
                     != Some((request.view, request.book_id));
 
                 if !sync_session.active() {
+                    let portrait = app_core::is_portrait(request.orientation);
                     if request.view == AppView::Library {
-                        storage::library_sd::ensure_folder_page(
-                            &mut crate::sd_session::card(&mut sdmmc_bus),
-                            sd_library,
-                            request.selection,
-                            app_core::is_portrait(request.orientation),
-                        );
+                        if request.input_model == app_core::UiInputModel::TouchFirst {
+                            let rows = app_core::touch_library_visible_rows(portrait);
+                            let total = usize::from(sd_library.browse().count());
+                            let start = app_core::clamp_page_start(
+                                usize::from(request.touch_viewport_start),
+                                total,
+                                rows,
+                            );
+                            storage::library_sd::ensure_folder_viewport(
+                                &mut crate::sd_session::card(&mut sdmmc_bus),
+                                sd_library,
+                                start,
+                                rows,
+                                request.selection,
+                            );
+                        } else {
+                            storage::library_sd::ensure_folder_page(
+                                &mut crate::sd_session::card(&mut sdmmc_bus),
+                                sd_library,
+                                request.selection,
+                                portrait,
+                            );
+                        }
                     } else if ReaderSource::from_book_id(request.book_id).is_sd() {
                         if let Some(index) = ReaderStore::selected_book_index(request.book_id) {
                             if content_context_changed {
@@ -287,14 +305,26 @@ pub async fn run(
                                 );
                             }
                             if request.view == AppView::Chapters && sd_library.text_holds_toc() {
-                                book_build::ensure_toc_window(
-                                    &mut crate::sd_session::card(&mut sdmmc_bus),
-                                    sd_library,
-                                    index,
-                                    request.selection as usize,
-                                    request.chapters_expanded,
-                                    app_core::is_portrait(request.orientation),
-                                );
+                                if request.input_model == app_core::UiInputModel::TouchFirst {
+                                    book_build::ensure_toc_viewport(
+                                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                                        sd_library,
+                                        index,
+                                        usize::from(request.touch_viewport_start),
+                                        app_core::touch_toc_visible_rows(portrait),
+                                        request.chapters_expanded,
+                                        true,
+                                    );
+                                } else {
+                                    book_build::ensure_toc_window(
+                                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                                        sd_library,
+                                        index,
+                                        request.selection as usize,
+                                        request.chapters_expanded,
+                                        portrait,
+                                    );
+                                }
                             }
                         }
                     }
@@ -788,12 +818,29 @@ pub async fn run(
                     );
                     if let Some(owed) = owed {
                         if let Some(note) = rescan_plate_request(&refresh_planner) {
-                            storage::library_sd::ensure_folder_page(
-                                &mut crate::sd_session::card(&mut sdmmc_bus),
-                                sd_library,
-                                note.selection,
-                                portrait,
-                            );
+                            if note.input_model == app_core::UiInputModel::TouchFirst {
+                                let rows = app_core::touch_library_visible_rows(portrait);
+                                let total = usize::from(sd_library.browse().count());
+                                let start = app_core::clamp_page_start(
+                                    usize::from(note.touch_viewport_start),
+                                    total,
+                                    rows,
+                                );
+                                storage::library_sd::ensure_folder_viewport(
+                                    &mut crate::sd_session::card(&mut sdmmc_bus),
+                                    sd_library,
+                                    start,
+                                    rows,
+                                    note.selection,
+                                );
+                            } else {
+                                storage::library_sd::ensure_folder_page(
+                                    &mut crate::sd_session::card(&mut sdmmc_bus),
+                                    sd_library,
+                                    note.selection,
+                                    portrait,
+                                );
+                            }
                             crate::views::render_with_hit_map(fb, note, sd_library, hit_map);
                             flush_plate(
                                 &mut epd,

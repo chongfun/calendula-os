@@ -155,7 +155,7 @@ pub fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> b
         return false;
     };
     request.view == AppView::Reading
-        && !request.reading_sheet
+        && request.reading_overlay.is_none()
         && sd_library.covers_global_page(usize::from(index), request.page)
         && reading_buffer_ready(request, sd_library)
         && !reader_reads_card(request, sd_library)
@@ -1048,7 +1048,7 @@ pub fn sleep_request_from_saved_state(
             .unwrap_or(DisplayOrientation::PortraitButtonsLeft),
         front_buttons: app_core::front_buttons_from_u8(record.front_buttons)
             .unwrap_or(app_core::FrontButtons::PagesRight),
-        reading_sheet: false,
+        reading_overlay: app_core::ReadingOverlay::None,
         library_menu: app_core::LibraryMenu::None,
         library_move_pending: false,
         library_rescanning: false,
@@ -1078,6 +1078,10 @@ pub fn sleep_request_from_saved_state(
         battery_percent: 100,
         library_count: library.catalog_count_u16(),
         chapters_expanded: None,
+        #[cfg(feature = "touch-ui")]
+        input_model: app_core::UiInputModel::BezelKeys,
+        #[cfg(feature = "touch-ui")]
+        touch_viewport_start: 0,
         sync_status: SyncStatus::NotConfigured,
         wifi_ssid: [0; 32],
         wifi_ssid_len: 0,
@@ -1156,7 +1160,7 @@ mod tests {
         let mut state = app_core::ReaderState::boot();
         state.view = AppView::Reading;
         state.book_id = app_core::FIRST_SD_BOOK_ID;
-        state.reading_sheet = true;
+        state.reading_overlay = app_core::ReadingOverlay::BezelSheet;
         state.orientation = DisplayOrientation::PortraitButtonsRight;
         let request = state.render_request(RenderKind::Page);
         let mut fb = Framebuffer::new();

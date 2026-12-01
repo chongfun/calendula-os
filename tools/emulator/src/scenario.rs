@@ -225,7 +225,11 @@ impl Scenario {
             }
         }
         if let Some(reading_sheet) = self.expect.reading_sheet {
-            expect_eq("reading_sheet", reading_sheet, state.reading_sheet)?;
+            expect_eq(
+                "reading_sheet",
+                reading_sheet,
+                state.reading_overlay.is_bezel_sheet(),
+            )?;
         }
         if let Some(library_menu) = &self.expect.library_menu {
             let actual = match state.library_menu {

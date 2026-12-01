@@ -1667,33 +1667,31 @@ pub fn live_catalog_book(card: &mut impl Card, index: u16) -> LiveBook {
 /// Refill the resident folder page so it covers the visible rows around
 /// `selection`, reading from the card only when the page does not already
 /// cover them. Windowed the way the catalog snapshot is, and called before
-/// each Library render.
 #[inline(never)]
-pub fn ensure_folder_page(
+pub fn ensure_folder_viewport(
     card: &mut impl Card,
     library: &mut ReaderStore,
+    start: usize,
+    visible_rows: usize,
     selection: u16,
-    portrait: bool,
 ) {
     let started = Instant::now();
-    let read = match card
-        .with_root(|root| reader_cache::browse::ensure_page(library, root, selection, portrait))
-    {
+    let total = usize::from(library.browse().count());
+    let clamped_start = if total == 0 { 0 } else { start.min(total - 1) };
+    let read = match card.with_root(|root| {
+        reader_cache::browse::ensure_viewport_page(
+            library,
+            root,
+            clamped_start,
+            visible_rows,
+            selection,
+        )
+    }) {
         Ok(read) => read,
         Err(_) => {
             // A session that never opened is still a failed page read. Do
-            // not leave rows from another offset under the new selection.
-            let total = usize::from(library.browse().count());
-            let start = if total == 0 {
-                0
-            } else {
-                ui::render::library_scroll_start(
-                    usize::from(selection).min(total - 1),
-                    total,
-                    portrait,
-                )
-            };
-            library.begin_folder_page(start);
+            // not leave rows from another offset under the new viewport.
+            library.begin_folder_page(clamped_start);
             true
         }
     };
@@ -1710,6 +1708,24 @@ pub fn ensure_folder_page(
             Instant::now().as_millis(),
         );
     }
+}
+
+/// each Library render.
+#[inline(never)]
+pub fn ensure_folder_page(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    selection: u16,
+    portrait: bool,
+) {
+    let total = usize::from(library.browse().count());
+    let start = if total == 0 {
+        0
+    } else {
+        ui::render::library_scroll_start(usize::from(selection).min(total - 1), total, portrait)
+    };
+    let visible_rows = ui::render::library_visible_rows(portrait);
+    ensure_folder_viewport(card, library, start, visible_rows, selection);
 }
 
 /// Measure a complete catalog pass for the experimental title selector.

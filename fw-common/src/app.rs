@@ -368,6 +368,7 @@ pub async fn run_with_options(
                         storage_command = Some(extend_section_command(&state, index, request_id));
                     }
                 }
+                let mut dispatched_any_command = storage_command.is_some();
                 let dispatched = dispatch_transition_storage(
                     &mut pending_storage,
                     &mut state,
@@ -387,6 +388,7 @@ pub async fn run_with_options(
                 if frontlight_values_changed(&previous, &state) {
                     frontlight_changed_since_boot = true;
                     dispatch_frontlight_change(&mut pending_storage, &state);
+                    dispatched_any_command = true;
                 }
                 // Read back after the dispatch: a rejected open has rolled the
                 // state to where it started, which leaves nothing to persist.
@@ -395,11 +397,14 @@ pub async fn run_with_options(
                         &mut pending_storage,
                         StorageCommand::StoreProgress(state.persisted()),
                     );
+                    dispatched_any_command = true;
                 }
                 if let Some(command) = forget_command_for_transition(&previous, &state) {
                     dispatch_storage(&mut pending_storage, command);
+                    dispatched_any_command = true;
                 }
                 if let Some(command) = library_browse_command_for_transition(&previous, &state) {
+                    dispatched_any_command = true;
                     if dispatch_storage(&mut pending_storage, command) == StorageDispatch::Rejected
                     {
                         // The reducer has already frozen the Library list on a
@@ -411,6 +416,7 @@ pub async fn run_with_options(
                     }
                 }
                 if let Some(command) = library_action_command_for_transition(&previous, &state) {
+                    dispatched_any_command = true;
                     if dispatch_storage(&mut pending_storage, command) == StorageDispatch::Rejected
                     {
                         // The reducer has already put the screen on
@@ -421,6 +427,7 @@ pub async fn run_with_options(
                     }
                 }
                 if let Some(command) = sync_command_for_transition(&previous, &state) {
+                    dispatched_any_command = true;
                     crate::runtime_log!("app: sync command {:?}", command);
                     if SYNC_COMMANDS.try_send(command).is_err() {
                         crate::runtime_log!("app: sync command queue full");
@@ -445,6 +452,10 @@ pub async fn run_with_options(
                 }
                 if awaiting_chapter_list {
                     render_pending = false;
+                } else if !touch_first_input_owes_render(&previous, &state, dispatched_any_command)
+                {
+                    // No-op touch action or shortcut in `TouchFirst` mode: skip
+                    // scheduling a redundant EPD refresh.
                 } else if rendering {
                     render_pending = true;
                 } else {
@@ -822,8 +833,41 @@ fn rescan_back_matches_current_frame(
             app_core::LibraryBrowse::Choosing { request_id, .. }
                 if meta.rescan_request_id == Some(request_id)
         )
-        && action == app_core::touch::UiAction::LegacyButton(Button::Back)
+        && matches!(
+            action,
+            app_core::touch::UiAction::LegacyButton(Button::Back) | app_core::touch::UiAction::Back
+        )
         && touch_epoch == meta.action_epoch
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_first_input_owes_render(
+    previous: &ReaderState,
+    next: &ReaderState,
+    dispatched_any_command: bool,
+) -> bool {
+    if previous.input_model != app_core::UiInputModel::TouchFirst
+        || next.input_model != app_core::UiInputModel::TouchFirst
+    {
+        return true;
+    }
+    if dispatched_any_command {
+        return true;
+    }
+    let mut prev_req = previous.render_request(RenderKind::Page);
+    let mut next_req = next.render_request(RenderKind::Page);
+    prev_req.last_button = None;
+    next_req.last_button = None;
+    prev_req != next_req
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn touch_first_input_owes_render(
+    _previous: &ReaderState,
+    _next: &ReaderState,
+    _dispatched_any_command: bool,
+) -> bool {
+    true
 }
 
 /// Whether an input changed the light, regardless of whether it came from
@@ -2394,5 +2438,69 @@ mod frontlight_progress_tests {
                 warmth: 25,
             })
         );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_rescan_back_render_suppression_and_confirm_block() {
+        use super::{
+            rescan_back_matches_current_frame, should_block_post_open_confirm,
+            touch_first_input_owes_render,
+        };
+        use app_core::{touch::UiAction, LibraryBrowse, UiInputModel};
+
+        let ctx = ReducerContext::new(1, 3);
+        let mut state = ReaderState::boot();
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Library;
+        state.library_browse = LibraryBrowse::Choosing {
+            index: 0,
+            request_id: 7,
+            browse_epoch: 1,
+            rescanning: true,
+        };
+        let meta = crate::PublishedFrameMeta {
+            epoch: 3,
+            action_epoch: 2,
+            active: true,
+            overflowed: false,
+            rescan_request_id: Some(7),
+        };
+        assert!(rescan_back_matches_current_frame(
+            &state,
+            false,
+            UiAction::Back,
+            2,
+            meta,
+        ));
+
+        // No-op HomeTap on Home suppresses redundant EPD render in TouchFirst mode.
+        let mut home = ReaderState::boot();
+        home.input_model = UiInputModel::TouchFirst;
+        let same = home.apply_input(ctx, InputEvent::home_tap(home.battery_percent));
+        assert!(!touch_first_input_owes_render(&home, &same, false));
+        // Real navigation owes render, and BezelKeys always renders.
+        let lib = home.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: UiAction::OpenView(AppView::Library),
+                frame_epoch: 1,
+            },
+        );
+        assert!(touch_first_input_owes_render(&home, &lib, false));
+
+        // Post-open confirm block ignores HomeTap and UiAction::Back.
+        let mut block = Some(Instant::now() + embassy_time::Duration::from_millis(500));
+        assert!(!should_block_post_open_confirm(
+            InputEvent::home_tap(77),
+            &mut block
+        ));
+        assert!(!should_block_post_open_confirm(
+            InputEvent::Touch {
+                action: UiAction::Back,
+                frame_epoch: 1,
+            },
+            &mut block
+        ));
     }
 }

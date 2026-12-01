@@ -214,3 +214,62 @@ fn section_crossing_in_same_book_does_not_reload_chapter_map() {
     assert!(device.store.chapter_start_ready());
     assert_eq!(device.store.chapter_start_token(), token);
 }
+
+#[test]
+fn ensure_toc_viewport_loads_aligned_page_window() {
+    let card = Card::blank();
+    card.put(HOME, &epub("TOC Window Book", 16, 4));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    assert_eq!(device.app.view, AppView::Chapters);
+
+    // Ask for misaligned visible start 11 under aligned TouchFirst mode with 10 visible rows:
+    // ensure_toc_viewport clamps to aligned page start 10 and covers rows 10..16.
+    let ok = storage::book_build::ensure_toc_viewport(
+        &mut device.card,
+        &mut device.store,
+        0,
+        11,
+        10,
+        None,
+        true,
+    );
+    assert!(ok);
+    assert!(device.store.toc_window_covers(10, 6));
+    assert!(device.store.toc_item(10).is_some());
+}
+
+#[test]
+fn page_can_be_staged_requires_no_reading_overlay() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Overlay Stage Book", 4, 5));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    let mut req = device.app.render_request(app_core::RenderKind::Page);
+    req.reading_overlay = app_core::ReadingOverlay::None;
+    assert!(storage::views::page_can_be_staged(req, &device.store));
+
+    for overlay in [
+        app_core::ReadingOverlay::BezelSheet,
+        app_core::ReadingOverlay::TouchHub,
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ] {
+        req.reading_overlay = overlay;
+        assert!(
+            !storage::views::page_can_be_staged(req, &device.store),
+            "overlay {overlay:?} must prevent direct page staging"
+        );
+    }
+}
