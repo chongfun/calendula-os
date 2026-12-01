@@ -135,6 +135,7 @@ mod tests {
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
         let Ok(StorageCommand::OpenBook {
+            request_id,
             book_id: opened_id,
             index,
             chapter,
@@ -173,6 +174,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(42),
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -299,10 +301,15 @@ mod tests {
             scan_first_task.as_mut().poll(&mut cx),
             Poll::Pending
         ));
-        assert!(matches!(
-            STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::OpenBook { book_id: id, .. }) if id == book_id
-        ));
+        let Ok(StorageCommand::OpenBook {
+            request_id,
+            book_id: id,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("scan_first must dispatch OpenBook on Restored");
+        };
+        assert_eq!(id, book_id);
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
 
         INPUT_EVENTS
@@ -331,6 +338,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(42),
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             })
             .unwrap();
         assert!(matches!(
@@ -478,10 +486,15 @@ mod tests {
             sample_first_task.as_mut().poll(&mut cx),
             Poll::Pending
         ));
-        assert!(matches!(
-            STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::OpenBook { book_id: opened, .. }) if opened == book_id
-        ));
+        let Ok(StorageCommand::OpenBook {
+            request_id,
+            book_id: opened,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("sample_first must dispatch OpenBook on Restored");
+        };
+        assert_eq!(opened, book_id);
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
 
         LIBRARY_EVENTS
@@ -495,6 +508,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(42),
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             })
             .unwrap();
         assert!(matches!(
@@ -647,10 +661,15 @@ mod tests {
             opening_wake_task.as_mut().poll(&mut cx),
             Poll::Pending
         ));
-        assert!(matches!(
-            STORAGE_COMMANDS.try_receive(),
-            Ok(StorageCommand::OpenBook { book_id: id, .. }) if id == book_id
-        ));
+        let Ok(StorageCommand::OpenBook {
+            request_id,
+            book_id: id,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("opening_wake must dispatch OpenBook on Restored");
+        };
+        assert_eq!(id, book_id);
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
         LIBRARY_EVENTS
             .try_send(LibraryEvent::LibraryUnreadable { browse_epoch: 9 })
@@ -674,6 +693,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(42),
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             })
             .unwrap();
         assert!(matches!(

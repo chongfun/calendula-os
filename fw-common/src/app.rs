@@ -72,6 +72,7 @@ pub async fn run_with_options(
     // send an extend even though page and chapter are unchanged.
     let mut reader_relayout_pending = false;
     let mut opening_book: Option<u32> = None;
+    let mut opening_request_tag: Option<u16> = None;
     // Where to put the reader back if the inflight open is refused rather
     // than answered. Set for every open: a book change leaves the reader
     // between two books, storage refuses a catalog-fenced row open once that
@@ -148,6 +149,7 @@ pub async fn run_with_options(
                 accept_parked_storage(
                     &mut pending_storage,
                     &mut opening_book,
+                    &mut opening_request_tag,
                     &mut suppress_input_until_open_settled,
                     command,
                 );
@@ -376,6 +378,7 @@ pub async fn run_with_options(
                     storage_command,
                     request_id,
                     &mut opening_book,
+                    &mut opening_request_tag,
                     &mut suppress_input_until_open_settled,
                     &mut open_rollback,
                     &mut reader_relayout_pending,
@@ -502,6 +505,7 @@ pub async fn run_with_options(
                     drain_parked_storage(
                         &mut pending_storage,
                         &mut opening_book,
+                        &mut opening_request_tag,
                         &mut suppress_input_until_open_settled,
                     )
                     .await;
@@ -575,6 +579,7 @@ pub async fn run_with_options(
                     drain_parked_storage(
                         &mut pending_storage,
                         &mut opening_book,
+                        &mut opening_request_tag,
                         &mut suppress_input_until_open_settled,
                     )
                     .await;
@@ -649,6 +654,7 @@ pub async fn run_with_options(
                     ctx,
                     &mut state,
                     &mut opening_book,
+                    &mut opening_request_tag,
                     &mut open_rollback,
                     &mut boot_render_pending,
                     battery_seeded,
@@ -965,17 +971,23 @@ fn fold_library_event(
     ctx: ReducerContext,
     state: &mut ReaderState,
     opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
     open_rollback: &mut Option<BookOpenRollback>,
     boot_render_pending: bool,
     event: &crate::LibraryEvent,
 ) -> bool {
-    if let crate::LibraryEvent::BookOpenFailed { book_id } = *event {
+    if let crate::LibraryEvent::BookOpenFailed {
+        book_id,
+        catalog_mismatch,
+    } = *event
+    {
         // The book was never opened, so the reader has to land back on the
         // one it was reading rather than sit on a title the storage task
         // refused. Always repaints: the screen is currently showing the open
         // that is not going to happen.
         if *opening_book == Some(book_id) {
             *opening_book = None;
+            *opening_request_tag = None;
         }
         if let Some(rollback) = open_rollback.take() {
             crate::runtime_log!(
@@ -983,20 +995,29 @@ fn fold_library_event(
                 rollback.book_id
             );
             *state = state.restore_after_failed_open(rollback);
+            #[cfg(feature = "touch-ui")]
+            if catalog_mismatch {
+                state.library_return_origin = app_core::ReturnOrigin::Home;
+                state.settings_return_origin = app_core::ReturnOrigin::Home;
+            }
         }
+        #[cfg(not(feature = "touch-ui"))]
+        let _ = catalog_mismatch;
         return true;
+    }
+
+    if app_core::is_stale_open_loaded(event, *opening_book, *opening_request_tag) {
+        return false;
     }
 
     // Only the completion of the open we are waiting on may release its
     // initial paint. In particular, a frontlight restore can arrive before
     // the saved book and must not show Home over the retained sleep screen.
-    let boot_open_answered =
-        loaded_book_id(event).is_some_and(|book_id| *opening_book == Some(book_id));
-    if let Some(book_id) = loaded_book_id(event) {
-        if *opening_book == Some(book_id) {
-            *opening_book = None;
-            *open_rollback = None;
-        }
+    let boot_open_answered = app_core::open_answered_by(event, *opening_book, *opening_request_tag);
+    if boot_open_answered {
+        *opening_book = None;
+        *opening_request_tag = None;
+        *open_rollback = None;
     }
     // Folded first, and unconditionally: `Loaded` carries the navigation bounds
     // the reducer clamps against, and a fold skipped to save a refresh is a
@@ -1029,6 +1050,7 @@ async fn handle_library_event(
     ctx: ReducerContext,
     state: &mut ReaderState,
     opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
     open_rollback: &mut Option<BookOpenRollback>,
     boot_render_pending: &mut bool,
     battery_seeded: bool,
@@ -1057,6 +1079,7 @@ async fn handle_library_event(
         ctx,
         state,
         opening_book,
+        opening_request_tag,
         open_rollback,
         *boot_render_pending,
         event,
@@ -1121,6 +1144,7 @@ async fn handle_library_event(
         command,
         request_id,
         opening_book,
+        opening_request_tag,
         suppress_input_until_open_settled,
         open_rollback,
         reader_relayout_pending,
@@ -1388,6 +1412,7 @@ fn sleep_blockers(
 async fn drain_parked_storage(
     parked: &mut ParkedStorage,
     opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
     suppress_input_until_open_settled: &mut bool,
 ) {
     while let Some(command) = parked.front() {
@@ -1403,6 +1428,7 @@ async fn drain_parked_storage(
         accept_parked_storage(
             parked,
             opening_book,
+            opening_request_tag,
             suppress_input_until_open_settled,
             command,
         );
@@ -1429,13 +1455,15 @@ async fn offer_parked_storage(parked: &ParkedStorage) -> StorageCommand {
 fn accept_parked_storage(
     parked: &mut ParkedStorage,
     opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
     suppress_input_until_open_settled: &mut bool,
     command: StorageCommand,
 ) {
     parked.pop_front();
     log_storage_command("send", command);
-    if let Some(book_id) = open_book_id(command) {
+    if let Some((book_id, tag)) = open_book_id_and_tag(command) {
         *opening_book = Some(book_id);
+        *opening_request_tag = Some(tag);
         *suppress_input_until_open_settled = true;
     }
 }
@@ -1447,15 +1475,15 @@ fn open_book_id(command: StorageCommand) -> Option<u32> {
     }
 }
 
-/// The book an open transaction has finished with, whatever it finished as.
-///
-/// The rule lives in `app_core::open_answered_for`, where it can be tested:
-/// an ending missing from it holds `opening_book`, and with it the input gate
-/// and the sleep block, until the device reboots. `BookOpenFailed` is handled
-/// by the branch above before this is reached, and answering for it here as
-/// well costs nothing and keeps the rule one rule.
-fn loaded_book_id(event: &crate::LibraryEvent) -> Option<u32> {
-    app_core::open_answered_for(event)
+fn open_book_id_and_tag(command: StorageCommand) -> Option<(u32, u16)> {
+    match command {
+        StorageCommand::OpenBook {
+            request_id,
+            book_id,
+            ..
+        } => Some((book_id, app_core::loaded_request_tag(request_id))),
+        _ => None,
+    }
 }
 
 fn should_block_post_open_confirm(event: InputEvent, block_until: &mut Option<Instant>) -> bool {
@@ -1614,6 +1642,7 @@ fn dispatch_transition_storage(
     storage_command: Option<StorageCommand>,
     request_id: u32,
     opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
     suppress_input_until_open_settled: &mut bool,
     open_rollback: &mut Option<BookOpenRollback>,
     reader_relayout_pending: &mut bool,
@@ -1682,6 +1711,7 @@ fn dispatch_transition_storage(
                 let hold = app_core::open_hold(&command, previous);
                 if let Some(book_id) = hold.opening_book {
                     *opening_book = Some(book_id);
+                    *opening_request_tag = hold.opening_request_tag;
                     *suppress_input_until_open_settled = true;
                     *open_rollback = hold.rollback;
                 }
@@ -2122,6 +2152,7 @@ mod frontlight_progress_tests {
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: None,
             text_replaced: true,
+            request_tag: 0,
         };
         let mut chapters_state = ReaderState::boot();
         chapters_state.book_id = book_id;
@@ -2294,6 +2325,7 @@ mod frontlight_progress_tests {
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: None,
             text_replaced: false,
+            request_tag: 0,
         };
         assert!(!fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -2318,11 +2350,13 @@ mod frontlight_progress_tests {
             &matching
         ));
         let mut opening_book = None;
+        let mut opening_request_tag = None;
         let mut open_rollback = None;
         let should_render = fold_library_event(
             ctx,
             &mut chapters_state,
             &mut opening_book,
+            &mut opening_request_tag,
             &mut open_rollback,
             false,
             &matching,
@@ -2356,6 +2390,90 @@ mod frontlight_progress_tests {
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
         };
         assert!(fence.ignore_stale_chapters_loaded(AppView::Reading, book_id, &abandoned));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn fold_library_event_preserves_hold_on_stale_loaded_and_clears_origin_on_catalog_mismatch() {
+        use super::fold_library_event;
+        use app_core::{
+            loaded_request_tag, InputEvent, ReaderSource, ReturnOrigin, UiInputModel,
+            MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let ctx = ReducerContext::new(1, 3);
+        let mut before = ReaderState::boot();
+        before.book_id = ReaderSource::sd(0).book_id();
+        before.view = AppView::Reading;
+        before.input_model = UiInputModel::TouchFirst;
+        before.catalog_epoch = 4;
+        before.active_book_epoch = Some(4);
+        before.stamp_page_layout();
+
+        let in_lib = before.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: app_core::touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(in_lib.library_return_origin, ReturnOrigin::Reading);
+
+        let mut after_back = in_lib.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: app_core::touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        let mut opening_book = Some(in_lib.book_id);
+        let mut opening_request_tag = Some(loaded_request_tag(50));
+        let mut open_rollback = Some(in_lib.open_rollback());
+
+        // Stale Loaded from an earlier extend does not clear the open hold or rollback.
+        let stale_extend = LibraryEvent::Loaded {
+            book_id: in_lib.book_id,
+            pages: 40,
+            complete: true,
+            chapters: 2,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: false,
+            request_tag: loaded_request_tag(49),
+        };
+        assert!(!fold_library_event(
+            ctx,
+            &mut after_back,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &stale_extend,
+        ));
+        assert_eq!(opening_book, Some(in_lib.book_id));
+        assert!(open_rollback.is_some());
+
+        // Catalog-mismatch refusal rolls back to Library and clears ReturnOrigin::Reading.
+        let failed = LibraryEvent::BookOpenFailed {
+            book_id: in_lib.book_id,
+            catalog_mismatch: true,
+        };
+        assert!(fold_library_event(
+            ctx,
+            &mut after_back,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &failed,
+        ));
+        assert_eq!(opening_book, None);
+        assert_eq!(opening_request_tag, None);
+        assert!(open_rollback.is_none());
+        assert_eq!(after_back.view, AppView::Library);
+        assert_eq!(after_back.library_return_origin, ReturnOrigin::Home);
     }
 
     #[test]

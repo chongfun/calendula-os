@@ -672,6 +672,7 @@ impl StorageTask {
                 // The page's pixels changed under the reader: a picture
                 // where its placeholder was.
                 text_replaced: true,
+                request_tag: 0,
             });
         }
     }
@@ -1021,6 +1022,7 @@ impl StorageTask {
                             ),
                             position: Some(target),
                             text_replaced: true,
+                            request_tag: 0,
                         });
                         return;
                     }
@@ -1400,6 +1402,7 @@ impl StorageTask {
                     ),
                     position: Some(target),
                     text_replaced: true,
+                    request_tag: 0,
                 });
                 return;
             }
@@ -1430,6 +1433,7 @@ impl StorageTask {
                 // out, and this announce is only reached when the
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
+                request_tag: 0,
             });
         }
     }
@@ -2167,7 +2171,10 @@ pub fn handle_storage_command(
                 book_id,
                 ..
             } if request_id == host.latest_reader_request_id() => {
-                host.send_required(&LibraryEvent::BookOpenFailed { book_id });
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: false,
+                });
             }
             StorageCommand::ChooseLibraryRow { request_id, .. }
             | StorageCommand::LeaveLibraryFolder { request_id, .. }
@@ -2350,7 +2357,10 @@ pub fn handle_storage_command(
             ) && crate::library_sd::live_catalog_book(card, index)
                 != crate::library_sd::LiveBook::Present
             {
-                host.send_required(&LibraryEvent::BookOpenFailed { book_id });
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: true,
+                });
                 return;
             }
             // `Some(ram_hit)` once a section load was reached; a transaction the
@@ -2386,12 +2396,18 @@ pub fn handle_storage_command(
                         }
                         open.departing_stored(stored);
                     }
-                    OpenAction::Refuse { book_id } => {
+                    OpenAction::Refuse {
+                        book_id,
+                        catalog_mismatch,
+                    } => {
                         // Nothing has been opened, so the reader is still whole
                         // on the book it was reading. Announcing the new one
                         // would strand that page: the app has already left the
                         // book that owns it and will never reissue it.
-                        host.send_required(&LibraryEvent::BookOpenFailed { book_id });
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch,
+                        });
                         open.refused();
                     }
                     OpenAction::StageBook {
@@ -2736,6 +2752,7 @@ pub fn handle_storage_command(
                             ),
                             position,
                             text_replaced,
+                            request_tag: app_core::loaded_request_tag(request_id),
                         });
                         open.announced();
                     }
@@ -2967,6 +2984,7 @@ pub fn handle_storage_command(
                 position: Some(landed),
                 // A jump lands the reader on another chapter's text.
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             });
             // Landed short of the chapter: wait for the walk to reach it, and
             // hold the stored place meanwhile, since the reader did not choose

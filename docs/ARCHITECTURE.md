@@ -826,8 +826,10 @@ currently boots in `BezelKeys` until touch shell layouts land), a 1-byte
 across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 `InputEvent::HomeTap` for touch-first Home key routing, `ReturnOrigin`
 (`library_return_origin` / `settings_return_origin` with
-`library_return_without_open` skipping `row_open` and catalog fencing when
-returning from `Library` to an unchanged reading book), and cursorless aligned
+`library_return_without_open` and `settings_return_to_reading` skipping `row_open`
+close-out when returning to an unchanged reading book while still fencing
+`OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
+if the catalog changed), and cursorless aligned
 list pagination capacities (`Library` 10 portrait / 5 landscape, `Contents` 10/6,
 `Settings` 5/5) backed by `reader_cache::browse::ensure_viewport_page` and
 `storage::{library_sd::ensure_folder_viewport, book_build::ensure_toc_viewport}`.

@@ -1156,12 +1156,25 @@ pub enum StorageCommand {
     },
 }
 
+/// Compact nonzero 16-bit tag derived from a reader command `request_id` so
+/// `LibraryEvent::Loaded` fits its existing 408-byte size budget while
+/// distinguishing an active `OpenBook` reply from an earlier `ExtendSection`.
+pub const fn loaded_request_tag(request_id: u32) -> u16 {
+    if request_id == 0 {
+        0
+    } else {
+        ((request_id.wrapping_sub(1) % 65_535) + 1) as u16
+    }
+}
+
 /// What the app holds while a dispatched command is in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenHold {
     /// The book whose open is outstanding, and whose answer settles it.
     /// `None` for a command that opens nothing.
     pub opening_book: Option<u32>,
+    /// Tag correlating the outstanding `OpenBook` request with `Loaded`.
+    pub opening_request_tag: Option<u16>,
     /// Where to put the reader back if that open is refused rather than
     /// answered. `None` when it cannot be refused.
     pub rollback: Option<BookOpenRollback>,
@@ -1177,12 +1190,18 @@ pub struct OpenHold {
 /// lets a test walk the whole sequence.
 pub fn open_hold(command: &StorageCommand, previous: &ReaderState) -> OpenHold {
     match command {
-        StorageCommand::OpenBook { book_id, .. } => OpenHold {
+        StorageCommand::OpenBook {
+            request_id,
+            book_id,
+            ..
+        } => OpenHold {
             opening_book: Some(*book_id),
+            opening_request_tag: Some(loaded_request_tag(*request_id)),
             rollback: command.open_may_refuse().then(|| previous.open_rollback()),
         },
         _ => OpenHold {
             opening_book: None,
+            opening_request_tag: None,
             rollback: None,
         },
     }
@@ -1530,8 +1549,57 @@ pub const fn open_answered_for(event: &LibraryEvent) -> Option<u32> {
     match *event {
         LibraryEvent::Loaded { book_id, .. }
         | LibraryEvent::BookOpenUnreadable { book_id }
-        | LibraryEvent::BookOpenFailed { book_id } => Some(book_id),
+        | LibraryEvent::BookOpenFailed { book_id, .. } => Some(book_id),
         _ => None,
+    }
+}
+
+/// Whether `event` is a stale `Loaded` reply from an earlier request (such as
+/// a preceding page-turn `ExtendSection`) arriving while an `OpenBook` for the
+/// same book with `opening_request_tag` is still outstanding.
+pub const fn is_stale_open_loaded(
+    event: &LibraryEvent,
+    opening_book: Option<u32>,
+    opening_request_tag: Option<u16>,
+) -> bool {
+    match (*event, opening_book, opening_request_tag) {
+        (
+            LibraryEvent::Loaded {
+                book_id,
+                request_tag,
+                ..
+            },
+            Some(waiting),
+            Some(expected),
+        ) => book_id == waiting && request_tag != expected,
+        _ => false,
+    }
+}
+
+/// Whether `event` answers the currently tracked open `(opening_book, opening_request_tag)`.
+pub const fn open_answered_by(
+    event: &LibraryEvent,
+    opening_book: Option<u32>,
+    opening_request_tag: Option<u16>,
+) -> bool {
+    let Some(waiting) = opening_book else {
+        return false;
+    };
+    match *event {
+        LibraryEvent::Loaded {
+            book_id,
+            request_tag,
+            ..
+        } => {
+            book_id == waiting
+                && match opening_request_tag {
+                    Some(expected) => request_tag == expected,
+                    None => true,
+                }
+        }
+        LibraryEvent::BookOpenUnreadable { book_id }
+        | LibraryEvent::BookOpenFailed { book_id, .. } => book_id == waiting,
+        _ => false,
     }
 }
 
@@ -1644,6 +1712,8 @@ pub struct BookOpenRollback {
     #[cfg(feature = "touch-ui")]
     pub catalog_epoch: u32,
     #[cfg(feature = "touch-ui")]
+    pub active_book_epoch: Option<u32>,
+    #[cfg(feature = "touch-ui")]
     pub library_return_origin: ReturnOrigin,
     #[cfg(feature = "touch-ui")]
     pub settings_return_origin: ReturnOrigin,
@@ -1738,6 +1808,33 @@ const fn library_return_without_open(_previous: &ReaderState, _next: &ReaderStat
     false
 }
 
+#[cfg(feature = "touch-ui")]
+fn settings_return_to_reading(previous: &ReaderState, next: &ReaderState) -> bool {
+    previous.view == AppView::Settings
+        && next.view == AppView::Reading
+        && previous.input_model == UiInputModel::TouchFirst
+        && previous.settings_return_origin == ReturnOrigin::Reading
+        && previous.book_id == next.book_id
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn settings_return_to_reading(_previous: &ReaderState, _next: &ReaderState) -> bool {
+    false
+}
+
+#[cfg(feature = "touch-ui")]
+const fn return_book_fence(previous: &ReaderState, next: &ReaderState) -> Option<u32> {
+    match previous.active_book_epoch {
+        Some(epoch) => Some(epoch),
+        None => Some(next.catalog_epoch),
+    }
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn return_book_fence(_previous: &ReaderState, _next: &ReaderState) -> Option<u32> {
+    None
+}
+
 pub fn storage_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
@@ -1761,15 +1858,23 @@ pub fn storage_command_for_transition(
     // names the book already being read: storage resolved it against a
     // catalog and answered with its number, and a scan between that answer
     // and this open would leave the number naming something else. Returning
-    // from Library to the active Reading session via Back/HomeTap in
-    // `TouchFirst` mode is excluded because no book row was chosen.
+    // from Library or Settings to the active Reading session via Back/HomeTap
+    // in `TouchFirst` mode skips the `row_open` close-out while still fencing
+    // the open against the catalog epoch that established `book_id`.
     //
     // Read from the diff, which cannot tell a row naming the current book
     // from staying put. Firmware holds the answering event and stamps the
     // epoch from it, overriding this; see `dispatch_transition_storage`.
     let library_return = library_return_without_open(previous, next);
+    let settings_return = settings_return_to_reading(previous, next);
     let row_open = previous.view == AppView::Library && !library_return;
-    let fence = (row_open || library_return).then_some(next.catalog_epoch);
+    let fence = if row_open {
+        Some(next.catalog_epoch)
+    } else if library_return || settings_return {
+        return_book_fence(previous, next)
+    } else {
+        None
+    };
     // A row open closes out the book in hand even when the row carries the
     // same number: after a rescan that number can name another book, and only
     // storage can tell. Storage writes nothing for a book it holds nothing
@@ -2399,6 +2504,9 @@ pub enum LibraryEvent {
         /// spanning two cache sections does — both halves report the same
         /// chapter. See [`loaded_repaints`].
         text_replaced: bool,
+        /// Nonzero 16-bit request tag correlating an `OpenBook` answer with
+        /// its in-flight hold (`0` for unsolicited or background announcements).
+        request_tag: u16,
     },
     /// The full chapter list requested by [`StorageCommand::LoadChapters`] landed.
     ///
@@ -2424,6 +2532,7 @@ pub enum LibraryEvent {
     /// rewrite, because the reader has already left the book that owns it.
     BookOpenFailed {
         book_id: u32,
+        catalog_mismatch: bool,
     },
     /// An open ran to its end and left no readable section behind it.
     ///
@@ -3365,6 +3474,10 @@ pub struct ReaderState {
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
     #[cfg(feature = "touch-ui")]
+    pub active_book_epoch: Option<u32>,
+    #[cfg(feature = "touch-ui")]
+    pub abandoned_folder_selection: Option<u16>,
+    #[cfg(feature = "touch-ui")]
     pub library_return_origin: ReturnOrigin,
     #[cfg(feature = "touch-ui")]
     pub settings_return_origin: ReturnOrigin,
@@ -3458,6 +3571,10 @@ impl ReaderState {
             input_model: UiInputModel::BezelKeys,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,
+            #[cfg(feature = "touch-ui")]
+            active_book_epoch: None,
+            #[cfg(feature = "touch-ui")]
+            abandoned_folder_selection: None,
             #[cfg(feature = "touch-ui")]
             library_return_origin: ReturnOrigin::Home,
             #[cfg(feature = "touch-ui")]
@@ -3676,6 +3793,7 @@ impl ReaderState {
                     }
                     self.library_browse = LibraryBrowse::Idle;
                     self.read_request_pending = false;
+                    self.apply_abandoned_folder_landing();
                     return self;
                 }
                 if matches!(
@@ -3695,6 +3813,7 @@ impl ReaderState {
                     return self;
                 }
                 self.library_menu = LibraryMenu::None;
+                self.abandoned_folder_selection = None;
                 self.library_return_selection = Some(self.selection);
                 let return_view = match self.library_return_origin {
                     ReturnOrigin::Home => AppView::Home,
@@ -4036,6 +4155,10 @@ impl ReaderState {
             // is what makes that answer land on nobody, which is what the
             // request id in every reply is for.
             next.library_browse = LibraryBrowse::Idle;
+            #[cfg(feature = "touch-ui")]
+            {
+                next.abandoned_folder_selection = None;
+            }
         }
 
         next
@@ -4125,11 +4248,12 @@ impl ReaderState {
             } => {
                 self.library_count = count;
                 // A rescan that replaces the catalog can renumber book indices,
-                // so a pending `Library -> Reading` shortcut must fall back to
-                // Home rather than reopening a shifted index unfenced.
+                // so pending `Library/Settings -> Reading` shortcuts must fall
+                // back to Home rather than reopening a shifted index.
                 #[cfg(feature = "touch-ui")]
                 if self.catalog_epoch != catalog_epoch {
                     self.library_return_origin = ReturnOrigin::Home;
+                    self.settings_return_origin = ReturnOrigin::Home;
                 }
                 // Row numbers are only meaningful inside one epoch; adopt it
                 // so anything the user picks from this list is tagged with
@@ -4149,6 +4273,17 @@ impl ReaderState {
                     self.chapter = 0;
                     self.page = 0;
                     self.stamp_page_layout();
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        self.active_book_epoch = Some(catalog_epoch);
+                    }
+                } else {
+                    #[cfg(feature = "touch-ui")]
+                    if ReaderSource::from_book_id(self.book_id).is_sd()
+                        && self.active_book_epoch.is_none()
+                    {
+                        self.active_book_epoch = Some(catalog_epoch);
+                    }
                 }
                 if count == 0 {
                     self.read_request_pending = false;
@@ -4190,6 +4325,7 @@ impl ReaderState {
                 // task's question (see `loaded_repaints`), and every one of
                 // these is folded either way.
                 text_replaced: _,
+                request_tag: _,
             } => {
                 self.apply_loaded_metadata(
                     book_id,
@@ -4339,13 +4475,17 @@ impl ReaderState {
                     self.library_count = count;
                     self.library_books = books.min(count);
                     #[cfg(feature = "touch-ui")]
-                    if self.input_model == UiInputModel::TouchFirst
-                        && self.view == AppView::Library
-                        && self.library_browse.is_idle()
+                    if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library
                     {
-                        self.selection = selection.min(count.saturating_sub(1));
-                        self.library_return_selection = None;
-                        self.reanchor_touch_viewport(ctx);
+                        let landed = selection.min(count.saturating_sub(1));
+                        if self.library_browse.is_idle() {
+                            self.abandoned_folder_selection = None;
+                            self.selection = landed;
+                            self.library_return_selection = None;
+                            self.reanchor_touch_viewport(ctx);
+                        } else {
+                            self.abandoned_folder_selection = Some(landed);
+                        }
                     }
                 }
                 let mine = match request_id {
@@ -4362,6 +4502,10 @@ impl ReaderState {
                 };
                 if mine {
                     self.library_browse = LibraryBrowse::Idle;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        self.abandoned_folder_selection = None;
+                    }
                     self.library_browse_epoch = browse_epoch;
                     self.library_depth = depth;
                     self.library_count = count;
@@ -4418,6 +4562,11 @@ impl ReaderState {
                 }
                 if fresh && mine {
                     self.library_browse = LibraryBrowse::Idle;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        self.abandoned_folder_selection = None;
+                        self.active_book_epoch = Some(catalog_epoch);
+                    }
                     // What Confirm used to do the moment it was pressed, now
                     // that the row has a catalog number. The transition into
                     // Reading is what owes the open, and the caller dispatches
@@ -4448,6 +4597,10 @@ impl ReaderState {
                 };
                 if mine {
                     self.library_browse = LibraryBrowse::Idle;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        self.abandoned_folder_selection = None;
+                    }
                     self.library_browse_epoch = browse_epoch;
                     self.library_depth = 0;
                     self.library_count = 0;
@@ -4489,6 +4642,8 @@ impl ReaderState {
                     // Nothing moved. The rows on screen are the rows that are
                     // there, and the repaint puts the rail back.
                     self.library_browse = LibraryBrowse::Idle;
+                    #[cfg(feature = "touch-ui")]
+                    self.apply_abandoned_folder_landing();
                 }
             }
             LibraryEvent::Restored {
@@ -4507,6 +4662,10 @@ impl ReaderState {
                 image_mode,
             } => {
                 self.book_id = book_id;
+                #[cfg(feature = "touch-ui")]
+                {
+                    self.active_book_epoch = None;
+                }
                 self.chapter = chapter;
                 self.page = page;
                 // The restored page was counted on a previous boot; clear any
@@ -4795,6 +4954,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             catalog_epoch: self.catalog_epoch,
             #[cfg(feature = "touch-ui")]
+            active_book_epoch: self.active_book_epoch,
+            #[cfg(feature = "touch-ui")]
             library_return_origin: self.library_return_origin,
             #[cfg(feature = "touch-ui")]
             settings_return_origin: self.settings_return_origin,
@@ -4839,12 +5000,18 @@ impl ReaderState {
         #[cfg(feature = "touch-ui")]
         {
             self.touch_viewport_start = rollback.touch_viewport_start;
-            self.library_return_origin = if rollback.catalog_epoch == self.catalog_epoch {
+            self.active_book_epoch = rollback.active_book_epoch;
+            let same_epoch = rollback.catalog_epoch == self.catalog_epoch;
+            self.library_return_origin = if same_epoch {
                 rollback.library_return_origin
             } else {
                 ReturnOrigin::Home
             };
-            self.settings_return_origin = rollback.settings_return_origin;
+            self.settings_return_origin = if same_epoch {
+                rollback.settings_return_origin
+            } else {
+                ReturnOrigin::Home
+            };
             self.reading_overlay = rollback.reading_overlay;
             self.orientation = rollback.orientation;
             self.font_size = rollback.font_size;
@@ -4868,8 +5035,26 @@ impl ReaderState {
     pub fn library_browse_rejected(mut self) -> Self {
         if !self.library_browse.is_idle() {
             self.library_browse = LibraryBrowse::Idle;
+            #[cfg(feature = "touch-ui")]
+            self.apply_abandoned_folder_landing();
         }
         self
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn apply_abandoned_folder_landing(&mut self) {
+        if let Some(landed) = self.abandoned_folder_selection.take() {
+            if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library {
+                self.selection = landed.min(self.library_count.saturating_sub(1));
+                self.library_return_selection = None;
+                let visible_rows = touch_library_visible_rows(is_portrait(self.orientation));
+                self.touch_viewport_start = aligned_page_start(
+                    usize::from(self.selection),
+                    usize::from(self.library_count),
+                    visible_rows,
+                ) as u16;
+            }
+        }
     }
 
     /// Settles a picked Library action whose storage command never left the
@@ -5226,6 +5411,7 @@ impl ReaderState {
         next.reading_overlay = ReadingOverlay::None;
         next.library_menu = LibraryMenu::None;
         next.library_browse = LibraryBrowse::Idle;
+        next.abandoned_folder_selection = None;
         next.read_request_pending = false;
         match target {
             AppView::Home => {
@@ -5262,7 +5448,11 @@ impl ReaderState {
                 }
             }
             AppView::Library => {
-                next.library_return_origin = if from_reading {
+                let can_return_reading = from_reading
+                    && (!ReaderSource::from_book_id(next.book_id).is_sd()
+                        || next.active_book_epoch.is_none()
+                        || next.active_book_epoch == Some(next.catalog_epoch));
+                next.library_return_origin = if can_return_reading {
                     ReturnOrigin::Reading
                 } else {
                     ReturnOrigin::Home
@@ -5274,7 +5464,11 @@ impl ReaderState {
             }
             AppView::Chapters => next.enter_chapters(ctx),
             AppView::Settings => {
-                next.settings_return_origin = if from_reading {
+                let can_return_reading = from_reading
+                    && (!ReaderSource::from_book_id(next.book_id).is_sd()
+                        || next.active_book_epoch.is_none()
+                        || next.active_book_epoch == Some(next.catalog_epoch));
+                next.settings_return_origin = if can_return_reading {
                     ReturnOrigin::Reading
                 } else {
                     ReturnOrigin::Home
@@ -6143,6 +6337,7 @@ mod tests {
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position,
             text_replaced: true,
+            request_tag: 0,
         }
     }
 
@@ -6161,6 +6356,7 @@ mod tests {
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: None,
             text_replaced: false,
+            request_tag: 0,
         }
     }
 
@@ -6348,6 +6544,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert_eq!(state.sd_page_count, 20);
@@ -7780,7 +7977,10 @@ mod tests {
                 request_id: 1,
                 ok: true,
             },
-            LibraryEvent::BookOpenFailed { book_id: 2 },
+            LibraryEvent::BookOpenFailed {
+                book_id: 2,
+                catalog_mismatch: false,
+            },
             // The third way an open ends, and the one that looks droppable
             // because it carries nothing. Losing it holds the input gate and
             // the sleep block until the device reboots.
@@ -7795,6 +7995,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
             LibraryEvent::Restored {
                 book_id: 2,
@@ -9259,6 +9460,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(3),
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert!(
@@ -9314,12 +9516,16 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(9),
                 text_replaced: true,
+                request_tag: 0,
             }),
             Some(book_id)
         );
         // It refused before it began.
         assert_eq!(
-            open_answered_for(&LibraryEvent::BookOpenFailed { book_id }),
+            open_answered_for(&LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: false,
+            }),
             Some(book_id)
         );
         // It ran to its end and read nothing. The one that carries no
@@ -9372,6 +9578,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert_eq!(as_loaded.page, 0, "the clamp against an empty store");
@@ -11044,6 +11251,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert_eq!(state.sd_page_count, 200);
@@ -14041,5 +14249,214 @@ mod tests {
         );
         assert_eq!(tapped.view, AppView::Reading);
         assert_eq!(tapped.chapter, 2);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn rescan_while_reading_prevents_library_and_settings_stale_index_return() {
+        let mut state = reading(2, 1, 15);
+        state.input_model = UiInputModel::TouchFirst;
+        state.catalog_epoch = 4;
+        state.active_book_epoch = Some(4);
+
+        // A rescan bumps catalog_epoch to 5 while book A (sd(2)) stays open.
+        let after_scan = state.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(after_scan.catalog_epoch, 5);
+        assert_eq!(after_scan.active_book_epoch, Some(4));
+
+        // Opening Library or Settings now falls back to Home on Back/HomeTap rather
+        // than taking the stale-index ReturnOrigin::Reading shortcut.
+        let in_lib = after_scan.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(in_lib.library_return_origin, ReturnOrigin::Home);
+
+        let in_settings = after_scan.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(in_settings.settings_return_origin, ReturnOrigin::Home);
+
+        // Even if a Reading Settings shortcut was open before `Scanned`, returning fences
+        // on `active_book_epoch` (`4`), not the newly observed `catalog_epoch` (`5`).
+        let mut settings_from_reading = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(
+            settings_from_reading.settings_return_origin,
+            ReturnOrigin::Reading
+        );
+        let back_to_reading = settings_from_reading.apply_input(CTX, InputEvent::home_tap(90));
+        assert_eq!(back_to_reading.view, AppView::Reading);
+        match storage_command_for_transition(&settings_from_reading, &back_to_reading, 19) {
+            Some(StorageCommand::OpenBook {
+                catalog_epoch,
+                previous,
+                ..
+            }) => {
+                assert_eq!(catalog_epoch, Some(4));
+                assert!(previous.is_none());
+            }
+            other => panic!("expected fenced Settings return, got {other:?}"),
+        }
+        // Resetting settings_from_reading's epoch via Scanned clears settings_return_origin.
+        settings_from_reading = settings_from_reading.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(
+            settings_from_reading.settings_return_origin,
+            ReturnOrigin::Home
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_abandoned_folder_landing_restored_when_newer_pick_fails() {
+        let mut lib = reading(1, 0, 5);
+        lib.input_model = UiInputModel::TouchFirst;
+        lib = lib.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        lib.library_count = 35;
+        lib.library_books = 20;
+        lib.selection = 20;
+        lib.touch_viewport_start = 20;
+
+        // Open folder (req 10), cancel with HomeTap, then start pick (req 11).
+        lib.library_request_seq = 10;
+        lib.library_browse = LibraryBrowse::Choosing {
+            index: 20,
+            request_id: 10,
+            browse_epoch: 1,
+            rescanning: false,
+        };
+        let cancelled = lib.apply_input(CTX, InputEvent::home_tap(80));
+        assert!(cancelled.library_browse.is_idle());
+        let mut picking = cancelled;
+        picking.library_browse = LibraryBrowse::Choosing {
+            index: 21,
+            request_id: 11,
+            browse_epoch: 1,
+            rescanning: false,
+        };
+
+        // Folder move 10 landed (depth 1, 35 rows, selection 0) while 11 is in flight.
+        let adopted = picking.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(10),
+                browse_epoch: 2,
+                depth: 1,
+                count: 35,
+                books: 35,
+                selection: 0,
+            },
+        );
+        assert!(!adopted.library_browse.is_idle());
+        assert_eq!(adopted.selection, 20);
+        assert_eq!(adopted.touch_viewport_start, 20);
+
+        // Pick 11 fails: RowFailed adopts the landed folder's cursor 0 and viewport 0.
+        let failed = adopted.apply_library_event(CTX, LibraryEvent::RowFailed { request_id: 11 });
+        assert!(failed.library_browse.is_idle());
+        assert_eq!(failed.library_depth, 1);
+        assert_eq!(failed.selection, 0);
+        assert_eq!(failed.touch_viewport_start, 0);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn open_hold_correlates_loaded_request_tag_and_ignores_stale_extend() {
+        let mut state = reading(0, 2, 10);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.stamp_page_layout();
+
+        let resized = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 0,
+            },
+        );
+        let cmd = storage_command_for_transition(&state, &resized, 42).expect("OpenBook command");
+        let hold = open_hold(&cmd, &state);
+        assert_eq!(hold.opening_book, Some(state.book_id));
+        assert_eq!(hold.opening_request_tag, Some(loaded_request_tag(42)));
+        assert!(hold.rollback.is_some());
+
+        let stale_extend = LibraryEvent::Loaded {
+            book_id: state.book_id,
+            pages: 100,
+            complete: true,
+            chapters: 5,
+            current_chapter: 2,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: false,
+            request_tag: loaded_request_tag(41),
+        };
+        assert!(is_stale_open_loaded(
+            &stale_extend,
+            hold.opening_book,
+            hold.opening_request_tag
+        ));
+        assert!(!open_answered_by(
+            &stale_extend,
+            hold.opening_book,
+            hold.opening_request_tag
+        ));
+
+        let matching_open = LibraryEvent::Loaded {
+            book_id: state.book_id,
+            pages: 140,
+            complete: true,
+            chapters: 5,
+            current_chapter: 2,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(15),
+            text_replaced: true,
+            request_tag: loaded_request_tag(42),
+        };
+        assert!(!is_stale_open_loaded(
+            &matching_open,
+            hold.opening_book,
+            hold.opening_request_tag
+        ));
+        assert!(open_answered_by(
+            &matching_open,
+            hold.opening_book,
+            hold.opening_request_tag
+        ));
     }
 }

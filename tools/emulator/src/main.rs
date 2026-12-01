@@ -1744,6 +1744,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: None,
             text_replaced: false,
+            request_tag: 0,
         });
 
         assert_eq!(
@@ -3666,6 +3667,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(0),
             text_replaced: true,
+            request_tag: 0,
         });
         one.input(Button::Confirm);
         one.input(Button::Confirm);
@@ -3707,6 +3709,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(0),
             text_replaced: true,
+            request_tag: 0,
         });
         ten.input(Button::Confirm);
         ten.input(Button::Confirm);

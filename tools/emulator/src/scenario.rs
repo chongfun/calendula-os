@@ -600,6 +600,7 @@ fn parse_library_event(kind: &str, step: &Step, browse_epoch: u32) -> Result<Lib
             // written to put a frame on the panel, and the RAM-hit answer is
             // the one that deliberately does not.
             text_replaced: true,
+            request_tag: 0,
         }),
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {
             book_id: step.book_id.unwrap_or(2),

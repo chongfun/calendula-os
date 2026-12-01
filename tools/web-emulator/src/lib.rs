@@ -591,6 +591,7 @@ impl WebEmulator {
             // Only called where the browser build has just made a book's text
             // resident; it folds the event directly and always redraws.
             text_replaced: true,
+            request_tag: 0,
         };
         self.state = self.state.apply_library_event(self.ctx, event);
     }

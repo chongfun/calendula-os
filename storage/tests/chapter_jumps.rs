@@ -372,7 +372,6 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
         app_core::ReadingOverlay::TouchTypeSheet,
     ));
 
-    let rollback = device.app.open_rollback();
     let before_events = device.log.len();
     card.disk.fail_after_writes(0);
     device.touch(app_core::touch::UiAction::SetSetting {
@@ -380,22 +379,108 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
     assert!(
-        device.log[before_events..]
-            .iter()
-            .any(|event| matches!(event, LibraryEvent::BookOpenFailed { .. })),
+        device.log[before_events..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                ..
+            }
+        )),
         "write fault during close-out must refuse reopen: {:?}",
         &device.log[before_events..]
     );
 
-    device.app = device.app.restore_after_failed_open(rollback);
+    // Production rollback path in `Device::deliver` restores Medium, page, and overlay automatically.
     assert_eq!(device.app.font_size, display::font::FontSize::Medium);
     assert_eq!(device.app.page, page_at_medium);
+    assert_eq!(
+        device.app.reading_overlay,
+        app_core::ReadingOverlay::TouchTypeSheet
+    );
 
     // Lift the fault: flushing the pending save and sleeping keeps the
     // rolled-back Medium layout rather than leaking Large.
     card.disk.refuse_next_writes(0);
     device.sleep();
-    let woken = Device::wake(&card);
+    let mut woken = Device::wake(&card);
     assert_eq!(woken.app.font_size, display::font::FontSize::Medium);
     assert_eq!(woken.app.page, page_at_medium);
+
+    // Reopen into Reading and retry the font change; now it succeeds and persists.
+    woken.app.input_model = app_core::UiInputModel::TouchFirst;
+    woken.touch(app_core::touch::UiAction::OpenView(AppView::Reading));
+    assert_eq!(woken.app.view, AppView::Reading);
+    assert_eq!(woken.app.page, page_at_medium);
+    woken.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    woken.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    assert_eq!(woken.app.font_size, display::font::FontSize::Large);
+    let large_page = woken.app.page;
+    assert!(large_page > 0);
+    woken.sleep();
+    let after_retry = Device::wake(&card);
+    assert_eq!(after_retry.app.font_size, display::font::FontSize::Large);
+    assert_eq!(after_retry.app.page, large_page);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_dropped_scanned_catalog_mismatch_exits_library_on_second_back() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 4, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(
+        device.app.library_return_origin,
+        app_core::ReturnOrigin::Reading
+    );
+
+    // Add a new book that shifts catalog indices, rescan on storage, and drop `Scanned`
+    // while delivering `FolderListed`.
+    card.put("BOOKS/00-First.epub", &epub("First Book", 2, 1));
+    device.run_refresh_dropping_scanned();
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(
+        device.app.library_return_origin,
+        app_core::ReturnOrigin::Reading
+    );
+
+    // Leave any nested folder if needed, then press Back twice: the first is refused by
+    // the catalog fence (clearing ReturnOrigin::Reading), the second exits to Home.
+    while device.app.library_depth > 0 {
+        device.touch(app_core::touch::UiAction::Back);
+    }
+    let before = device.log.len();
+    device.touch(app_core::touch::UiAction::Back);
+    assert!(
+        device.log[before..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: true,
+                ..
+            }
+        )),
+        "stale epoch return must be refused with catalog_mismatch=true: {:?}",
+        &device.log[before..]
+    );
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(
+        device.app.library_return_origin,
+        app_core::ReturnOrigin::Home
+    );
+
+    device.touch(app_core::touch::UiAction::Back);
+    assert_eq!(device.app.view, AppView::Home);
 }

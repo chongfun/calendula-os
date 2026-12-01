@@ -497,10 +497,14 @@ pub enum OpenAction {
     /// write needs can no longer be resolved. Report through
     /// [`OpenSequence::departing_stored`].
     CloseOutDeparting(PersistedAppState),
-    /// The close-out failed, so the open was never attempted. Announce the
-    /// refusal: the app has already left the book that owns that page and will
-    /// never reissue it, so a silent return would strand the reader.
-    Refuse { book_id: u32 },
+    /// The open was refused before loading: either the catalog epoch did not
+    /// match or the departing close-out failed. Announce the refusal: the app
+    /// has already left the book that owns that page and will never reissue it,
+    /// so a silent return would strand the reader.
+    Refuse {
+        book_id: u32,
+        catalog_mismatch: bool,
+    },
     /// Read this book's catalog record into the active-entry slot and adopt the
     /// command's layout. Report through [`OpenSequence::staged`].
     StageBook {
@@ -538,7 +542,7 @@ enum OpenPhase {
     LoadSection,
     StorePointer,
     Announce,
-    Refuse,
+    Refuse { catalog_mismatch: bool },
     Done,
 }
 
@@ -733,7 +737,9 @@ impl OpenSequence {
                 // Nothing has been touched yet, so the refusal is clean: the
                 // departing book keeps its position and the reader goes back
                 // to it.
-                (true, _) => OpenPhase::Refuse,
+                (true, _) => OpenPhase::Refuse {
+                    catalog_mismatch: true,
+                },
                 (false, Some(previous)) => OpenPhase::CloseOut(previous),
                 (false, None) => OpenPhase::Stage,
             },
@@ -775,8 +781,9 @@ impl OpenSequence {
                 book_id: self.book_id,
                 position: self.position(),
             },
-            OpenPhase::Refuse => OpenAction::Refuse {
+            OpenPhase::Refuse { catalog_mismatch } => OpenAction::Refuse {
                 book_id: self.book_id,
+                catalog_mismatch,
             },
             OpenPhase::Done => OpenAction::Done,
         }
@@ -845,7 +852,9 @@ impl OpenSequence {
         self.phase = if stored {
             OpenPhase::Stage
         } else {
-            OpenPhase::Refuse
+            OpenPhase::Refuse {
+                catalog_mismatch: false,
+            }
         };
     }
 
@@ -1539,7 +1548,7 @@ mod tests {
                     let stored = card.store_position(previous);
                     sequence.departing_stored(stored);
                 }
-                OpenAction::Refuse { book_id } => {
+                OpenAction::Refuse { book_id, .. } => {
                     trace.push(Step::Refuse(book_id));
                     sequence.refused();
                 }

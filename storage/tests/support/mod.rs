@@ -897,6 +897,9 @@ pub struct Device {
     pub log: Vec<LibraryEvent>,
     queue: VecDeque<StorageCommand>,
     next_request_id: u32,
+    opening_book: Option<u32>,
+    opening_request_tag: Option<u16>,
+    open_rollback: Option<app_core::BookOpenRollback>,
     last_render: Option<RenderRequest>,
     /// A pick's rescan the loop owes, as the firmware keeps it between the
     /// note and the scan.
@@ -940,6 +943,9 @@ impl Device {
             log: Vec::new(),
             queue: VecDeque::new(),
             next_request_id: 1,
+            opening_book: None,
+            opening_request_tag: None,
+            open_rollback: None,
             last_render: None,
             owed_rescan: None,
             before_rescan: Vec::new(),
@@ -1050,7 +1056,7 @@ impl Device {
         self.host.library_browse_request = self.app.library_browse.request_id();
         let request_id = self.next_request_id;
         let command = storage_command_for_transition(&previous, &self.app, request_id);
-        self.dispatch_transition(command, request_id, None);
+        self.dispatch_transition(&previous, command, request_id, None);
         if app_core::progress_owed(&previous, &self.app, command.as_ref()) {
             self.queue
                 .push_back(StorageCommand::StoreProgress(self.app.persisted()));
@@ -1068,6 +1074,7 @@ impl Device {
     /// resolved in, as `dispatch_transition_storage` stamps it.
     fn dispatch_transition(
         &mut self,
+        previous_state: &ReaderState,
         command: Option<StorageCommand>,
         request_id: u32,
         catalog_fence: Option<u32>,
@@ -1105,6 +1112,12 @@ impl Device {
         if command_carries_request(&command) {
             self.host.latest_request = request_id;
             self.next_request_id = request_id + 1;
+            let hold = app_core::open_hold(&command, previous_state);
+            if let Some(book_id) = hold.opening_book {
+                self.opening_book = Some(book_id);
+                self.opening_request_tag = hold.opening_request_tag;
+                self.open_rollback = hold.rollback;
+            }
         }
         self.queue.push_back(command);
     }
@@ -1248,14 +1261,73 @@ impl Device {
         true
     }
 
-    /// Fold the storage task's events into the app, as the app task does,
+    /// Run a catalog refresh while dropping the optional `Scanned` notice (and
+    /// delivering `FolderListed`), modelling a full event channel dropping `Scanned`.
+    #[cfg(feature = "touch-ui")]
+    pub fn run_refresh_dropping_scanned(&mut self) {
+        let portrait = app_core::is_portrait(self.app.orientation);
+        let owed = self.task.handle(
+            StorageCommand::RefreshCatalog,
+            &mut self.card,
+            &mut self.host,
+            &mut self.store,
+            &mut self.metrics,
+            &mut self.sync,
+            portrait,
+        );
+        if let Some(owed) = owed {
+            self.task.abandon_rescan(owed, &mut self.host);
+        }
+        self.host
+            .events
+            .retain(|event| !matches!(event, LibraryEvent::Scanned { .. }));
+        self.deliver();
+        while let Some(command) = self.host.requeued.pop_front() {
+            self.queue.push_back(command);
+        }
+    }
+
+    /// Put a book in `path` and run a rescan? Just put + call `refresh`.
+    /// Deliver the storage task's events into the app, as the app task does,
     /// dispatching whatever a fold owes.
     fn deliver(&mut self) {
         let events = std::mem::take(&mut self.host.events);
         for event in events {
             self.log.push(event);
             let before = self.app;
-            self.app = self.app.apply_library_event(CTX, event);
+            if let LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch,
+            } = event
+            {
+                if self.opening_book == Some(book_id) {
+                    self.opening_book = None;
+                    self.opening_request_tag = None;
+                }
+                if let Some(rollback) = self.open_rollback.take() {
+                    self.app = self.app.restore_after_failed_open(rollback);
+                    #[cfg(feature = "touch-ui")]
+                    if catalog_mismatch {
+                        self.app.library_return_origin = app_core::ReturnOrigin::Home;
+                        self.app.settings_return_origin = app_core::ReturnOrigin::Home;
+                    }
+                    #[cfg(not(feature = "touch-ui"))]
+                    let _ = catalog_mismatch;
+                }
+            } else if app_core::is_stale_open_loaded(
+                &event,
+                self.opening_book,
+                self.opening_request_tag,
+            ) {
+                continue;
+            } else {
+                if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
+                    self.opening_book = None;
+                    self.opening_request_tag = None;
+                    self.open_rollback = None;
+                }
+                self.app = self.app.apply_library_event(CTX, event);
+            }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
             let rolled_back = matches!(event, LibraryEvent::BookOpenFailed { .. });
@@ -1268,7 +1340,7 @@ impl Device {
                 LibraryEvent::RowIsBook { catalog_epoch, .. } => Some(catalog_epoch),
                 _ => None,
             };
-            self.dispatch_transition(command, request_id, fence);
+            self.dispatch_transition(&before, command, request_id, fence);
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }
