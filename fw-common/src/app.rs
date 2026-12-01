@@ -1035,6 +1035,9 @@ fn fold_library_event(
         library_event_affects_view(state, &folded, event)
     };
     *state = folded;
+    if boot_open_answered && matches!(event, crate::LibraryEvent::Loaded { .. }) {
+        state.confirm_open_catalog_epoch();
+    }
     publish_library_browse(state);
     should_render
 }
@@ -1161,7 +1164,8 @@ async fn handle_library_event(
         let seq = crate::note_power_activity(view);
         let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, seq));
     }
-    if progress_owed_without_frontlight(&transition_before, state, command.as_ref()) {
+    if !rolled_back && progress_owed_without_frontlight(&transition_before, state, command.as_ref())
+    {
         dispatch_storage(parked, StorageCommand::StoreProgress(state.persisted()));
     }
     // Neither a catalog scan nor a battery sample can release the first
@@ -2705,5 +2709,69 @@ mod frontlight_progress_tests {
         assert!(open_rollback.is_none());
         assert_eq!(state.book_id, original_id);
         assert_eq!(state.page, 40);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn fold_library_event_updates_active_book_epoch_on_matching_open_loaded() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(1).book_id();
+
+        let mut state = ReaderState::boot().apply_library_event(
+            ctx,
+            crate::LibraryEvent::Restored {
+                book_id,
+                catalog_epoch: 4,
+                chapter: 1,
+                page: 10,
+                page_count: 100,
+                reading_orientation: 0,
+                refresh_policy: 0,
+                font_size: 1,
+                line_spacing: 1,
+                font_weight: 0,
+                font_family: 0,
+                front_buttons: 0,
+                alignment: 0,
+                image_mode: 0,
+            },
+        );
+        state = state.apply_library_event(
+            ctx,
+            crate::LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(state.active_book_epoch, Some(4));
+        assert_eq!(state.catalog_epoch, 5);
+
+        let mut opening_book = Some(book_id);
+        let mut opening_request_tag = Some(app_core::loaded_request_tag(21));
+        let mut open_rollback = Some(state.open_rollback());
+
+        let loaded = crate::LibraryEvent::Loaded {
+            book_id,
+            pages: 100,
+            complete: true,
+            chapters: 10,
+            current_chapter: 1,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(10),
+            text_replaced: true,
+            request_tag: app_core::loaded_request_tag(21),
+        };
+        assert!(super::fold_library_event(
+            ctx,
+            &mut state,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &loaded,
+        ));
+        assert_eq!(opening_book, None);
+        assert_eq!(state.active_book_epoch, Some(5));
     }
 }

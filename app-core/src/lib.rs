@@ -5069,11 +5069,26 @@ impl ReaderState {
             self.font_size = rollback.font_size;
             self.line_spacing = rollback.line_spacing;
             self.font_weight = rollback.font_weight;
-            self.font_family = rollback.font_family;
+            self.font_family =
+                if rollback.font_family == FontFamily::Custom && !self.custom_font_available {
+                    FontFamily::Literata
+                } else {
+                    rollback.font_family
+                };
             self.alignment = rollback.alignment;
             self.image_mode = rollback.image_mode;
         }
         self
+    }
+
+    /// Records that an active `OpenBook` transaction succeeded against the
+    /// current catalog generation, bringing `active_book_epoch` up to date
+    /// for unfenced active-book opens (e.g. Home -> Continue after a rescan).
+    pub fn confirm_open_catalog_epoch(&mut self) {
+        #[cfg(feature = "touch-ui")]
+        if ReaderSource::from_book_id(self.book_id).is_sd() {
+            self.active_book_epoch = Some(self.catalog_epoch);
+        }
     }
 
     /// Settles a move through the folder tree whose command never left the
@@ -14721,5 +14736,119 @@ mod tests {
         assert_eq!(restored.selection, 14);
         assert_eq!(restored.touch_viewport_start, 10);
         assert_eq!(restored.library_return_selection, None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn restore_after_failed_open_does_not_restore_unavailable_custom_font() {
+        let mut state = reading(0, 2, 10);
+        state.input_model = UiInputModel::TouchFirst;
+        state.custom_font_available = true;
+        state.font_family = FontFamily::Custom;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.stamp_page_layout();
+        let rollback = state.open_rollback();
+
+        let resized = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 0,
+            },
+        );
+        // Custom font becomes unavailable while the failed open is in flight.
+        let unavailable =
+            resized.apply_library_event(CTX, LibraryEvent::CustomFont { available: false });
+        assert!(!unavailable.custom_font_available);
+        assert_eq!(unavailable.font_family, FontFamily::Literata);
+
+        let rolled_back = unavailable.restore_after_failed_open(rollback);
+        assert_eq!(rolled_back.font_size, FontSize::Medium);
+        assert!(!rolled_back.custom_font_available);
+        assert_eq!(rolled_back.font_family, FontFamily::Literata);
+        assert_eq!(
+            rolled_back.render_request(RenderKind::Page).font_family,
+            FontFamily::Literata
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn confirm_open_catalog_epoch_advances_active_book_epoch_after_rescan() {
+        let state = ReaderState::boot_into_reading().apply_library_event(
+            CTX,
+            LibraryEvent::Restored {
+                book_id: ReaderSource::sd(1).book_id(),
+                catalog_epoch: 4,
+                chapter: 2,
+                page: 30,
+                page_count: 100,
+                reading_orientation: DisplayOrientation::PortraitButtonsLeft as u8,
+                refresh_policy: RefreshPolicy::FastOnly as u8,
+                font_size: FontSize::Medium as u8,
+                line_spacing: LineSpacing::Normal as u8,
+                font_weight: FontWeight::Normal as u8,
+                font_family: FontFamily::Literata as u8,
+                front_buttons: FrontButtons::PagesRight as u8,
+                alignment: 0,
+                image_mode: 0,
+            },
+        );
+        let mut scanned = state.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        scanned.input_model = UiInputModel::TouchFirst;
+        scanned.stamp_page_layout();
+        assert_eq!(scanned.active_book_epoch, Some(4));
+
+        // Simulate an unfenced Continue open completing cleanly against epoch 5.
+        scanned.confirm_open_catalog_epoch();
+        assert_eq!(scanned.active_book_epoch, Some(5));
+
+        let lib = scanned.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(lib.library_return_origin, ReturnOrigin::Reading);
+
+        let settings = scanned.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(settings.settings_return_origin, ReturnOrigin::Reading);
+
+        let mut sheet = scanned;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        let resized = sheet.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&sheet, &resized, 99),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(5),
+                resolve_place: true,
+                ..
+            })
+        ));
     }
 }

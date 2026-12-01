@@ -1322,12 +1322,21 @@ impl Device {
             ) {
                 continue;
             } else {
+                let open_loaded = matches!(event, LibraryEvent::Loaded { .. })
+                    && app_core::open_answered_by(
+                        &event,
+                        self.opening_book,
+                        self.opening_request_tag,
+                    );
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
                     self.opening_book = None;
                     self.opening_request_tag = None;
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);
+                if open_loaded {
+                    self.app.confirm_open_catalog_epoch();
+                }
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
@@ -1345,7 +1354,7 @@ impl Device {
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }
-            if app_core::progress_owed(&before, &self.app, command.as_ref()) {
+            if !rolled_back && app_core::progress_owed(&before, &self.app, command.as_ref()) {
                 self.queue
                     .push_back(StorageCommand::StoreProgress(self.app.persisted()));
             }

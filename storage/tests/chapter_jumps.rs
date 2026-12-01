@@ -500,3 +500,85 @@ fn touch_first_dropped_scanned_catalog_mismatch_exits_library_on_second_back() {
     device.touch(app_core::touch::UiAction::Back);
     assert_eq!(device.app.view, AppView::Home);
 }
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_type_sheet_epoch_mismatch_rollback_does_not_save_progress_and_continue_advances_epoch() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 10, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(2);
+    device.settle();
+    let old_epoch = device.app.active_book_epoch;
+    assert_eq!(old_epoch, Some(device.app.catalog_epoch));
+
+    // Add a book that takes index 0 and rescan so storage advances catalog_epoch
+    // while active_book_epoch still names the earlier catalog generation.
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.settle();
+    assert_ne!(Some(device.app.catalog_epoch), old_epoch);
+    assert_eq!(device.app.active_book_epoch, old_epoch);
+
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    let writes_before = device.card.disk.writes();
+    let log_before = device.log.len();
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+
+    assert!(
+        device.log[log_before..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: true,
+                ..
+            }
+        )),
+        "stale relayout fence must fail with catalog_mismatch=true: {:?}",
+        &device.log[log_before..]
+    );
+    assert_eq!(
+        device.app.font_size,
+        display::font::FontSize::Medium,
+        "rollback must restore prior font size"
+    );
+    assert_eq!(
+        device.card.disk.writes(),
+        writes_before,
+        "epoch-mismatch rollback must not dispatch StoreProgress against the replacement catalog"
+    );
+
+    // Exit to Home (Library -> Back -> Home because epoch mismatched) then Continue
+    // into Reading; the unfenced open must advance active_book_epoch to catalog_epoch.
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
+    while device.app.library_depth > 0 {
+        device.touch(app_core::touch::UiAction::Back);
+    }
+    device.touch(app_core::touch::UiAction::Back);
+    assert_eq!(device.app.view, AppView::Home);
+
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Reading));
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.active_book_epoch, Some(device.app.catalog_epoch));
+
+    // Now TouchTypeSheet relayout carries the current catalog_epoch and succeeds.
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    assert_eq!(device.app.font_size, display::font::FontSize::Large);
+}
