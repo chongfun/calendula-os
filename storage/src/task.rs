@@ -2402,6 +2402,11 @@ pub fn handle_storage_command(
                         } else {
                             crate::library_sd::load_reader_entry(card, sd_library, index as usize)
                         };
+                        // Adopt the requested layout even when resolution fails,
+                        // so the matching reader error replaces the loading plate.
+                        // On success this also invalidates old page coverage
+                        // before the RAM fast path.
+                        sd_library.set_layout(type_settings, portrait);
                         let Some(resolved) = resolved else {
                             sd_library.reader_resolution_failed(index as usize);
                             // A fenced pick just proved this row's live file.
@@ -2415,11 +2420,6 @@ pub fn handle_storage_command(
                             continue;
                         };
                         row = resolved as u16;
-                        // Adopt the command's type settings before the RAM fast
-                        // path: a settings change drops the loaded page
-                        // coverage, so the request falls through to the cache
-                        // load/rebuild below.
-                        sd_library.set_layout(type_settings, portrait);
                         open.staged();
                     }
                     OpenAction::LoadSavedPosition { .. } => {
@@ -2861,6 +2861,7 @@ pub fn handle_storage_command(
             if request_id != host.latest_reader_request_id() {
                 return;
             }
+            sd_library.set_layout(type_settings, portrait);
             let Some(row) = crate::library_sd::load_reader_entry(card, sd_library, index as usize)
             else {
                 sd_library.reader_resolution_failed(index as usize);
@@ -2868,7 +2869,6 @@ pub fn handle_storage_command(
                 return;
             };
             let index = row as u16;
-            sd_library.set_layout(type_settings, portrait);
             // Do not load the collapsed viewport here: it can be far from
             // the selected subsection. Keep the selected on-disk record in
             // the text arena before resolving its spine or page.

@@ -676,8 +676,15 @@ pub(crate) fn redraw_catalog_refresh_footer(
     fb: &mut Framebuffer,
     orientation: UiOrientation,
     percent: Option<u8>,
+    library_touch_hint: bool,
 ) {
     let layout = ShellLayout::for_orientation(orientation);
+    // The landscape touch hint sits above the footer clear and can reach
+    // into the mirrored battery column. Erase its exact glyphs, including
+    // their full ascent, without widening the clear into the battery.
+    if library_touch_hint && !layout.portrait {
+        landscape_library_touch_hint(fb, layout, true);
+    }
     let font = literata_small(FontStyle::Italic);
     let (note_y, rule_y) = rescan_lines(layout);
     let y = note_y - font.baseline as i16 - 2;
@@ -761,7 +768,7 @@ fn library_footer(
     touch_hint: bool,
 ) {
     let hint = if touch_hint {
-        "tap gutter or here for book actions"
+        LIBRARY_TOUCH_HINT
     } else {
         "page-back opens book actions"
     };
@@ -790,8 +797,7 @@ fn library_footer(
         // Only X4 Pro has touch controls. Keep its clickable hint in the
         // content hit-test area; preserve the existing non-touch layout and
         // its golden frames for the C3 boards.
-        let label = fit_text(italic, hint, layout.content_width() as u16);
-        draw_text(fb, italic, label, layout.content_x, FOOTER_Y - 20, false);
+        landscape_library_touch_hint(fb, layout, false);
         position_footer(fb, layout, current, total);
     } else if layout.mirrored {
         let width = measure_text(italic, hint) as i16;
@@ -2545,6 +2551,14 @@ fn centered_note(fb: &mut Framebuffer, layout: ShellLayout, text: &str) {
     draw_text_centered(fb, literata(FontStyle::Italic), text, layout.heading_cx, y);
 }
 
+const LIBRARY_TOUCH_HINT: &str = "tap gutter or here for book actions";
+
+fn landscape_library_touch_hint(fb: &mut Framebuffer, layout: ShellLayout, white: bool) {
+    let font = literata_small(FontStyle::Italic);
+    let label = fit_text(font, LIBRARY_TOUCH_HINT, layout.content_width() as u16);
+    draw_text(fb, font, label, layout.content_x, FOOTER_Y - 20, white);
+}
+
 /// "– n of m –" centered on the content column.
 fn position_footer(fb: &mut Framebuffer, layout: ShellLayout, current: usize, total: usize) {
     let mut buf = [0u8; 32];
@@ -4129,30 +4143,39 @@ mod tests {
             UiOrientation::PortraitButtonsLeft,
             UiOrientation::PortraitButtonsRight,
         ] {
-            let resting = UiShell {
-                library_move_pending: false,
-                library_rescanning: false,
-                library_rescan_percent: None,
-                ..rescan_shell(orientation, None)
-            };
-            let mut overlaid = Framebuffer::new();
-            overlaid.set_frame(frame_for(orientation));
-            render_shell(&mut overlaid, &resting);
-            redraw_catalog_refresh_footer(&mut overlaid, orientation, Some(45));
-
-            let mut expected = Framebuffer::new();
-            expected.set_frame(frame_for(orientation));
-            render_shell(
-                &mut expected,
-                &UiShell {
+            for frontlight_available in [false, true] {
+                let resting = UiShell {
+                    frontlight_available,
                     library_move_pending: false,
-                    ..rescan_shell(orientation, Some(45))
-                },
-            );
-            assert!(
-                overlaid.bytes() == expected.bytes(),
-                "{orientation:?}: catalog refresh footer should cleanly replace resting library footer"
-            );
+                    library_rescanning: false,
+                    library_rescan_percent: None,
+                    ..rescan_shell(orientation, None)
+                };
+                let mut overlaid = Framebuffer::new();
+                overlaid.set_frame(frame_for(orientation));
+                render_shell(&mut overlaid, &resting);
+                redraw_catalog_refresh_footer(
+                    &mut overlaid,
+                    orientation,
+                    Some(45),
+                    frontlight_available,
+                );
+
+                let mut expected = Framebuffer::new();
+                expected.set_frame(frame_for(orientation));
+                render_shell(
+                    &mut expected,
+                    &UiShell {
+                        frontlight_available,
+                        library_move_pending: false,
+                        ..rescan_shell(orientation, Some(45))
+                    },
+                );
+                assert!(
+                    overlaid.bytes() == expected.bytes(),
+                    "{orientation:?}, touch={frontlight_available}: catalog refresh footer should cleanly replace resting library footer"
+                );
+            }
         }
     }
 

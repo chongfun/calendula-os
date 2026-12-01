@@ -156,6 +156,7 @@ pub fn render_catalog_refresh_footer(fb: &mut Framebuffer, request: RenderReques
         fb,
         ui_orientation(request.orientation),
         request.footer_percent,
+        request.view == AppView::Library && request.frontlight_available,
     );
 }
 

@@ -179,8 +179,9 @@ fn a_chapter_jump_keeps_the_full_count_past_the_resident_cap() {
 /// viewport back, even if the book's catalog row has moved.
 #[test]
 fn catalog_refresh_restores_the_chapters_window_past_the_resident_cap() {
+    const CHAPTERS: usize = 280;
     let card = Card::blank();
-    card.put("BOOKS/Shelf/Long.epub", &epub("Long", 140, 3));
+    card.put("BOOKS/Shelf/Long.epub", &epub("Long", CHAPTERS, 3));
     let mut device = Device::wake(&card);
     device.open_library();
     device.choose("Shelf");
@@ -197,12 +198,14 @@ fn catalog_refresh_restores_the_chapters_window_past_the_resident_cap() {
         &mut device.card,
         &mut device.store,
         index,
-        139,
+        CHAPTERS - 1,
         None,
         true,
     ));
-    assert!(device.store.toc_record_loaded(139));
-    let title = device.store.overview_title_at(139).to_owned();
+    let start = device.store.toc_window_start();
+    assert!(start > 0, "the selection must move the TOC window");
+    assert!(device.store.toc_record_loaded(CHAPTERS - 1));
+    let title = device.store.overview_title_at(CHAPTERS - 1).to_owned();
     assert!(!title.is_empty());
 
     card.put("BOOKS/A.epub", &epub("A", 2, 2));
@@ -210,9 +213,10 @@ fn catalog_refresh_restores_the_chapters_window_past_the_resident_cap() {
     device.run_queued();
 
     assert!(device.store.text_holds_toc());
-    assert_eq!(device.store.overview_chapter_count(), 140);
-    assert!(device.store.toc_record_loaded(139));
-    assert_eq!(device.store.overview_title_at(139), title);
+    assert_eq!(device.store.overview_chapter_count(), CHAPTERS);
+    assert_eq!(device.store.toc_window_start(), start);
+    assert!(device.store.toc_record_loaded(CHAPTERS - 1));
+    assert_eq!(device.store.overview_title_at(CHAPTERS - 1), title);
     assert_ne!(device.store.loaded_index, Some(index), "the row moved");
     assert_eq!(
         device.app.book_id, book_id,
@@ -224,7 +228,7 @@ fn catalog_refresh_restores_the_chapters_window_past_the_resident_cap() {
     device.press(Button::Confirm);
     assert_eq!(device.app.view, AppView::Reading);
     assert!(!device.app.book_unreadable());
-    assert_eq!(device.app.chapter, 138);
+    assert_eq!(device.app.chapter, (CHAPTERS - 2) as u16);
     assert_eq!(device.store.loaded_identity, identity);
     assert_eq!(device.app.book_id, book_id);
     let before = device.app.page;
