@@ -2318,7 +2318,8 @@ fn render_settings(
             let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
                 + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
             let action = if touch_first {
-                let Some(key) = app_core::setting_key_for_row(row_index, shell.frontlight_available)
+                let Some(key) =
+                    app_core::setting_key_for_row(row_index, shell.frontlight_available)
                 else {
                     continue;
                 };

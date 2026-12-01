@@ -1867,6 +1867,23 @@ const fn return_book_fence(_previous: &ReaderState, _next: &ReaderState) -> Opti
     None
 }
 
+/// Continue uses the epoch that established the active book, not the last
+/// scan the app happened to observe. In particular, Restored may arrive
+/// before Scanned during wake.
+#[cfg(feature = "touch-ui")]
+fn home_continue_fence(previous: &ReaderState, next: &ReaderState) -> Option<u32> {
+    if previous.view == AppView::Home && next.input_model == UiInputModel::TouchFirst {
+        next.active_book_epoch
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn home_continue_fence(_previous: &ReaderState, _next: &ReaderState) -> Option<u32> {
+    None
+}
+
 pub fn storage_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
@@ -1905,7 +1922,7 @@ pub fn storage_command_for_transition(
     } else if library_return || settings_return {
         return_book_fence(previous, next)
     } else {
-        None
+        home_continue_fence(previous, next)
     };
     // A row open closes out the book in hand even when the row carries the
     // same number: after a rescan that number can name another book, and only
@@ -5119,16 +5136,6 @@ impl ReaderState {
         self
     }
 
-    /// Records that an active `OpenBook` transaction succeeded against the
-    /// current catalog generation, bringing `active_book_epoch` up to date
-    /// for unfenced active-book opens (e.g. Home -> Continue after a rescan).
-    pub fn confirm_open_catalog_epoch(&mut self) {
-        #[cfg(feature = "touch-ui")]
-        if ReaderSource::from_book_id(self.book_id).is_sd() {
-            self.active_book_epoch = Some(self.catalog_epoch);
-        }
-    }
-
     /// Settles a move through the folder tree whose command never left the
     /// app, as the standstill it is.
     ///
@@ -5425,7 +5432,10 @@ impl ReaderState {
             }
             AppView::Settings => clamp_page_start(
                 usize::from(self.touch_viewport_start),
-                usize::from(settings_item_count_for_model(self.frontlight_available, true)),
+                usize::from(settings_item_count_for_model(
+                    self.frontlight_available,
+                    true,
+                )),
                 touch_settings_visible_rows(portrait),
             ) as u16,
             AppView::Home | AppView::Reading | AppView::Wireless => 0,
@@ -5540,12 +5550,18 @@ impl ReaderState {
                 let origin = ReturnOrigin::Home;
                 next.library_return_origin = origin;
                 next.settings_return_origin = origin;
-                if ReaderSource::from_book_id(next.book_id).is_sd() {
+                let sd_book = ReaderSource::from_book_id(next.book_id).is_sd();
+                // A catalog index alone cannot identify the same book after
+                // a rescan. Require a fresh Library selection rather than
+                // reopening a potentially different book from Home.
+                let stale = next.input_model == UiInputModel::TouchFirst
+                    && next.active_book_epoch != Some(next.catalog_epoch);
+                if sd_book && !stale {
                     next.view = AppView::Reading;
                     next.selection = next.chapter;
                     next.touch_viewport_start = 0;
                     next
-                } else if next.library_count > 0 {
+                } else if sd_book || next.library_count > 0 {
                     next.view = AppView::Library;
                     next.selection = next.library_return_selection.take().unwrap_or(0);
                     next.reanchor_touch_viewport(ctx);
@@ -5605,7 +5621,8 @@ impl ReaderState {
         ) || self.frontlight_available;
         if self.view == AppView::Settings {
             return frontlight_allowed
-                && (self.input_model != UiInputModel::TouchFirst || key != SettingKey::FrontButtons);
+                && (self.input_model != UiInputModel::TouchFirst
+                    || key != SettingKey::FrontButtons);
         }
         if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
             return matches!(
@@ -5708,6 +5725,12 @@ impl ReaderState {
             touch::UiAction::LegacyButton(button) => {
                 if button == Button::Power {
                     return self;
+                }
+                if self.input_model == UiInputModel::TouchFirst
+                    && self.view == AppView::Home
+                    && button == Button::Confirm
+                {
+                    return self.open_touch_view(ctx, AppView::Reading);
                 }
                 self.apply_sample(ctx, Some(button), Some(button), self.battery_percent)
             }
@@ -14920,8 +14943,103 @@ mod tests {
 
     #[cfg(feature = "touch-ui")]
     #[test]
-    fn confirm_open_catalog_epoch_advances_active_book_epoch_after_rescan() {
-        let state = ReaderState::boot_into_reading().apply_library_event(
+    fn touch_first_continue_requires_a_fresh_catalog_identity() {
+        let mut home = reading(1, 2, 30);
+        home.view = AppView::Home;
+        home.input_model = UiInputModel::TouchFirst;
+        home.catalog_epoch = 4;
+        home.active_book_epoch = Some(4);
+        home.stamp_page_layout();
+
+        let tap = |state: ReaderState, action| {
+            state.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action,
+                    frame_epoch: 0,
+                },
+            )
+        };
+
+        // Even if storage has rescanned and the Scanned notice is delayed,
+        // the fresh Continue request must carry the old identity's epoch.
+        let continued = tap(home, touch::UiAction::OpenView(AppView::Reading));
+        assert_eq!(continued.view, AppView::Reading);
+        assert!(matches!(
+            storage_command_for_transition(&home, &continued, 1),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(4),
+                previous: None,
+                ..
+            })
+        ));
+
+        // A rescan may reuse the same numeric index for another book.
+        let scanned = home.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(scanned.active_book_epoch, Some(4));
+        for action in [
+            touch::UiAction::OpenView(AppView::Reading),
+            touch::UiAction::LegacyButton(Button::Confirm),
+        ] {
+            let library = tap(scanned, action);
+            assert_eq!(library.view, AppView::Library);
+            assert_eq!(library.library_return_origin, ReturnOrigin::Home);
+            assert_eq!(library.book_id, scanned.book_id);
+            assert_eq!(library.page, scanned.page);
+            assert!(storage_command_for_transition(&scanned, &library, 2).is_none());
+            assert!(!progress_owed(&scanned, &library, None));
+        }
+
+        let mut picking = tap(scanned, touch::UiAction::OpenView(AppView::Reading));
+        picking.library_browse = LibraryBrowse::Choosing {
+            index: 3,
+            request_id: 7,
+            browse_epoch: EPOCH,
+            rescanning: false,
+        };
+        let picked = picking.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: 7,
+                index: 3,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(picked.book_id, ReaderSource::sd(3).book_id());
+        assert_eq!(picked.active_book_epoch, Some(5));
+        assert!(matches!(
+            storage_command_for_transition(&picking, &picked, 3),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(5),
+                ..
+            })
+        ));
+
+        let home_again = tap(picked, touch::UiAction::Home);
+        let continued = tap(home_again, touch::UiAction::OpenView(AppView::Reading));
+        assert_eq!(continued.view, AppView::Reading);
+        assert_eq!(continued.book_id, picked.book_id);
+        assert!(matches!(
+            storage_command_for_transition(&home_again, &continued, 4),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(5),
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_wake_open_uses_restored_epoch_before_scanned() {
+        let mut boot = ReaderState::boot_into_reading();
+        boot.input_model = UiInputModel::TouchFirst;
+        let restored = boot.apply_library_event(
             CTX,
             LibraryEvent::Restored {
                 book_id: ReaderSource::sd(1).book_id(),
@@ -14940,56 +15058,12 @@ mod tests {
                 image_mode: 0,
             },
         );
-        let mut scanned = state.apply_library_event(
-            CTX,
-            LibraryEvent::Scanned {
-                count: 6,
-                catalog_epoch: 5,
-            },
-        );
-        scanned.input_model = UiInputModel::TouchFirst;
-        scanned.stamp_page_layout();
-        assert_eq!(scanned.active_book_epoch, Some(4));
-
-        // Simulate an unfenced Continue open completing cleanly against epoch 5.
-        scanned.confirm_open_catalog_epoch();
-        assert_eq!(scanned.active_book_epoch, Some(5));
-
-        let lib = scanned.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Library),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(lib.library_return_origin, ReturnOrigin::Reading);
-
-        let settings = scanned.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Settings),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(settings.settings_return_origin, ReturnOrigin::Reading);
-
-        let mut sheet = scanned;
-        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
-        let resized = sheet.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
-        );
+        assert_eq!(restored.view, AppView::Reading);
+        assert_eq!(restored.active_book_epoch, Some(4));
         assert!(matches!(
-            storage_command_for_transition(&sheet, &resized, 99),
+            storage_command_for_transition(&boot, &restored, 1),
             Some(StorageCommand::OpenBook {
-                catalog_epoch: Some(5),
-                resolve_place: true,
+                catalog_epoch: Some(4),
                 ..
             })
         ));

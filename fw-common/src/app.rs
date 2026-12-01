@@ -257,6 +257,10 @@ pub async fn run_with_options(
                         continue;
                     }
                 }
+                #[cfg(feature = "touch-ui")]
+                if chapter_touch_fence.blocks_physical_page_input(&state, event) {
+                    continue;
+                }
                 if matches!(event, InputEvent::ToggleFrontlight { .. }) {
                     state = state.apply_input(ctx, event);
                     let seq = crate::note_power_activity(state.view);
@@ -758,6 +762,22 @@ impl ChapterTouchFence {
         self.pending_request.is_some()
     }
 
+    /// Physical page keys have no frame epoch but still need the pending
+    /// chapter-list fence. Do not suppress HomeTap or Power.
+    #[cfg(feature = "touch-ui")]
+    fn blocks_physical_page_input(&self, state: &ReaderState, event: InputEvent) -> bool {
+        self.is_active()
+            && state.input_model == app_core::UiInputModel::TouchFirst
+            && state.view == AppView::Chapters
+            && matches!(
+                event,
+                InputEvent::Sample {
+                    button: Some(Button::PageNext | Button::PagePrevious),
+                    ..
+                }
+            )
+    }
+
     fn on_transition(&mut self, view: AppView, pending_chapters_request: Option<u32>) {
         if view != AppView::Chapters {
             self.pending_request = None;
@@ -1036,9 +1056,6 @@ fn fold_library_event(
         library_event_affects_view(state, &folded, event)
     };
     *state = folded;
-    if boot_open_answered && matches!(event, crate::LibraryEvent::Loaded { .. }) {
-        state.confirm_open_catalog_epoch();
-    }
     publish_library_browse(state);
     should_render
 }
@@ -2253,6 +2270,61 @@ mod frontlight_progress_tests {
         assert_eq!(rejected.pending_chapters_request, None);
         rejected_fence.on_transition(AppView::Chapters, rejected.pending_chapters_request);
         assert!(!rejected_fence.is_active());
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_physical_page_keys_wait_for_matching_chapter_list() {
+        use super::ChapterTouchFence;
+        use app_core::{ReaderSource, UiInputModel, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS};
+
+        let mut state = ReaderState::boot();
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Chapters;
+        state.book_id = ReaderSource::sd(0).book_id();
+        let mut fence = ChapterTouchFence::default();
+        fence.on_transition(AppView::Chapters, Some(20));
+        for button in [Button::PageNext, Button::PagePrevious] {
+            assert!(fence.blocks_physical_page_input(&state, InputEvent::button(button)));
+        }
+        assert!(!fence.blocks_physical_page_input(&state, InputEvent::home_tap(75)));
+        assert!(!fence.blocks_physical_page_input(&state, InputEvent::button(Button::Power)));
+
+        let stale = LibraryEvent::ChaptersLoaded {
+            request_id: 19,
+            book_id: state.book_id,
+            pages: 100,
+            complete: true,
+            chapters: 20,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(fence.ignore_stale_chapters_loaded(state.view, state.book_id, &stale));
+        assert!(fence.blocks_physical_page_input(&state, InputEvent::button(Button::PageNext)));
+
+        let matching = LibraryEvent::ChaptersLoaded {
+            request_id: 20,
+            book_id: state.book_id,
+            pages: 100,
+            complete: true,
+            chapters: 20,
+            current_chapter: 0,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        };
+        assert!(!fence.ignore_stale_chapters_loaded(state.view, state.book_id, &matching));
+        fence.on_library_event(state.view, state.book_id, &matching, true);
+        assert!(!fence.blocks_physical_page_input(&state, InputEvent::button(Button::PageNext)));
+
+        // Leaving Chapters cancels the fence, and BezelKeys remains unchanged.
+        fence.on_transition(AppView::Chapters, Some(21));
+        state.input_model = UiInputModel::BezelKeys;
+        assert!(!fence.blocks_physical_page_input(&state, InputEvent::button(Button::PageNext)));
+        state.input_model = UiInputModel::TouchFirst;
+        fence.on_transition(AppView::Reading, None);
+        assert!(!fence.is_active());
+        assert!(!fence.blocks_physical_page_input(&state, InputEvent::button(Button::PageNext)));
     }
 
     #[test]
