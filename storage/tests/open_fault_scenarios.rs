@@ -65,7 +65,10 @@ fn a_damaged_book_says_its_file_is_damaged() {
 
         let book_id = device.app.book_id;
         assert!(
-            events.contains(&LibraryEvent::BookOpenUnreadable { book_id }),
+            events.iter().any(|event| matches!(
+                event,
+                LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+            )),
             "{name}: {events:?}"
         );
         assert_eq!(device.app.view, AppView::Reading, "{name}");

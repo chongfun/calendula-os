@@ -979,9 +979,10 @@ fn fold_library_event(
     if let crate::LibraryEvent::BookOpenFailed {
         book_id,
         catalog_mismatch,
+        ..
     } = *event
     {
-        if *opening_book != Some(book_id) {
+        if !app_core::open_answered_by(event, *opening_book, *opening_request_tag) {
             return false;
         }
         // The book was never opened, so the reader has to land back on the
@@ -1007,7 +1008,7 @@ fn fold_library_event(
         return true;
     }
 
-    if app_core::is_stale_open_loaded(event, *opening_book, *opening_request_tag) {
+    if app_core::is_stale_open_reply(event, *opening_book, *opening_request_tag) {
         return false;
     }
 
@@ -1239,7 +1240,7 @@ fn library_event_affects_view(
         crate::LibraryEvent::BookOpenFailed { .. } => true,
         // The store holds an error where the page was, so the reader is owed
         // the frame that shows it.
-        crate::LibraryEvent::BookOpenUnreadable { book_id } => state.book_id == book_id,
+        crate::LibraryEvent::BookOpenUnreadable { book_id, .. } => state.book_id == book_id,
         crate::LibraryEvent::ChapterPage {
             book_id,
             chapter,
@@ -2460,10 +2461,47 @@ mod frontlight_progress_tests {
         assert_eq!(opening_book, Some(in_lib.book_id));
         assert!(open_rollback.is_some());
 
+        // A stale unreadable extend must not consume the same-book open hold.
+        let stale_unreadable = LibraryEvent::BookOpenUnreadable {
+            book_id: in_lib.book_id,
+            request_tag: loaded_request_tag(49),
+        };
+        assert!(!fold_library_event(
+            ctx,
+            &mut after_back,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &stale_unreadable,
+        ));
+        assert_eq!(opening_book, Some(in_lib.book_id));
+        assert_eq!(opening_request_tag, Some(loaded_request_tag(50)));
+        assert!(open_rollback.is_some());
+        assert!(!after_back.book_unreadable());
+
+        let stale_refusal = LibraryEvent::BookOpenFailed {
+            book_id: in_lib.book_id,
+            catalog_mismatch: true,
+            request_tag: loaded_request_tag(49),
+        };
+        assert!(!fold_library_event(
+            ctx,
+            &mut after_back,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &stale_refusal,
+        ));
+        assert_eq!(opening_book, Some(in_lib.book_id));
+        assert!(open_rollback.is_some());
+
         // Catalog-mismatch refusal rolls back to Library and clears ReturnOrigin::Reading.
         let failed = LibraryEvent::BookOpenFailed {
             book_id: in_lib.book_id,
             catalog_mismatch: true,
+            request_tag: loaded_request_tag(50),
         };
         assert!(fold_library_event(
             ctx,
@@ -2675,6 +2713,7 @@ mod frontlight_progress_tests {
         let stale = crate::LibraryEvent::BookOpenFailed {
             book_id: stale_id,
             catalog_mismatch: true,
+            request_tag: 7,
         };
         assert!(!super::fold_library_event(
             ctx,
@@ -2694,6 +2733,7 @@ mod frontlight_progress_tests {
         let matched = crate::LibraryEvent::BookOpenFailed {
             book_id: active_id,
             catalog_mismatch: false,
+            request_tag: 7,
         };
         assert!(super::fold_library_event(
             ctx,

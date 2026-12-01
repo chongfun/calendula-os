@@ -1296,11 +1296,14 @@ impl Device {
             self.log.push(event);
             let before = self.app;
             if let LibraryEvent::BookOpenFailed {
-                book_id,
-                catalog_mismatch,
+                catalog_mismatch, ..
             } = event
             {
-                if self.opening_book != Some(book_id) {
+                if !app_core::open_answered_by(
+                    &event,
+                    self.opening_book,
+                    self.opening_request_tag,
+                ) {
                     continue;
                 }
                 self.opening_book = None;
@@ -1315,7 +1318,7 @@ impl Device {
                     #[cfg(not(feature = "touch-ui"))]
                     let _ = catalog_mismatch;
                 }
-            } else if app_core::is_stale_open_loaded(
+            } else if app_core::is_stale_open_reply(
                 &event,
                 self.opening_book,
                 self.opening_request_tag,

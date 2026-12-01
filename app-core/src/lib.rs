@@ -100,6 +100,21 @@ pub const fn touch_settings_visible_rows(_portrait: bool) -> usize {
     5
 }
 
+/// Number of settings offered by the selected interaction model.
+pub const fn settings_item_count_for_model(frontlight_available: bool, touch_first: bool) -> u8 {
+    settings_item_count(frontlight_available) - touch_first as u8
+}
+
+/// Map a displayed Settings row to its stable legacy/semantic key index.
+/// TouchFirst omits Front buttons without renumbering the persisted settings.
+pub const fn settings_row_index(row: usize, touch_first: bool) -> usize {
+    if touch_first && row >= 7 {
+        row + 1
+    } else {
+        row
+    }
+}
+
 /// Snap `anchor` to the aligned `rows`-sized page boundary inside `0..total`.
 pub const fn aligned_page_start(anchor: usize, total: usize, rows: usize) -> usize {
     if total == 0 || rows == 0 {
@@ -1548,16 +1563,15 @@ pub const fn loaded_repaints(reading: bool, text_replaced: bool, page_moved: boo
 pub const fn open_answered_for(event: &LibraryEvent) -> Option<u32> {
     match *event {
         LibraryEvent::Loaded { book_id, .. }
-        | LibraryEvent::BookOpenUnreadable { book_id }
+        | LibraryEvent::BookOpenUnreadable { book_id, .. }
         | LibraryEvent::BookOpenFailed { book_id, .. } => Some(book_id),
         _ => None,
     }
 }
 
-/// Whether `event` is a stale `Loaded` reply from an earlier request (such as
-/// a preceding page-turn `ExtendSection`) arriving while an `OpenBook` for the
-/// same book with `opening_request_tag` is still outstanding.
-pub const fn is_stale_open_loaded(
+/// Whether a terminal reader reply belongs to an earlier request for the
+/// same book (including a background failure) while an open is outstanding.
+pub const fn is_stale_open_reply(
     event: &LibraryEvent,
     opening_book: Option<u32>,
     opening_request_tag: Option<u16>,
@@ -1565,6 +1579,15 @@ pub const fn is_stale_open_loaded(
     match (*event, opening_book, opening_request_tag) {
         (
             LibraryEvent::Loaded {
+                book_id,
+                request_tag,
+                ..
+            }
+            | LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag,
+            }
+            | LibraryEvent::BookOpenFailed {
                 book_id,
                 request_tag,
                 ..
@@ -1590,6 +1613,15 @@ pub const fn open_answered_by(
             book_id,
             request_tag,
             ..
+        }
+        | LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag,
+        }
+        | LibraryEvent::BookOpenFailed {
+            book_id,
+            request_tag,
+            ..
         } => {
             book_id == waiting
                 && match opening_request_tag {
@@ -1597,8 +1629,6 @@ pub const fn open_answered_by(
                     None => true,
                 }
         }
-        LibraryEvent::BookOpenUnreadable { book_id }
-        | LibraryEvent::BookOpenFailed { book_id, .. } => book_id == waiting,
         _ => false,
     }
 }
@@ -2545,6 +2575,7 @@ pub enum LibraryEvent {
     BookOpenFailed {
         book_id: u32,
         catalog_mismatch: bool,
+        request_tag: u16,
     },
     /// An open ran to its end and left no readable section behind it.
     ///
@@ -2555,11 +2586,12 @@ pub enum LibraryEvent {
     /// which is the durable position this book still has and the open failed
     /// to improve on.
     ///
-    /// So this event carries the book and nothing else. It lifts the open gate
-    /// and repaints, which shows the reader the error the store is holding,
-    /// and it moves no state, so nothing follows it to the card.
+    /// The request tag distinguishes a terminal open reply from a stale
+    /// extend, jump or background failure. A matching reply lifts the open
+    /// gate and repaints without writing a speculative position to the card.
     BookOpenUnreadable {
         book_id: u32,
+        request_tag: u16,
     },
     ChapterPage {
         book_id: u32,
@@ -3701,28 +3733,34 @@ impl ReaderState {
         next.last_button = button;
         match button {
             Some(Button::PageNext) => match self.view {
-                AppView::Reading => {
-                    if !self.reading_overlay.is_none() {
+                AppView::Reading => match self.reading_overlay {
+                    ReadingOverlay::None | ReadingOverlay::TouchHub => {
                         next.reading_overlay = ReadingOverlay::None;
-                        next
-                    } else {
                         next.turn_forward(ctx)
                     }
-                }
+                    ReadingOverlay::TouchTypeSheet => next,
+                    ReadingOverlay::BezelSheet => {
+                        next.reading_overlay = ReadingOverlay::None;
+                        next
+                    }
+                },
                 AppView::Library | AppView::Chapters | AppView::Settings => {
                     next.step_touch_list_page(ctx, true)
                 }
                 AppView::Home | AppView::Wireless => next,
             },
             Some(Button::PagePrevious) => match self.view {
-                AppView::Reading => {
-                    if !self.reading_overlay.is_none() {
+                AppView::Reading => match self.reading_overlay {
+                    ReadingOverlay::None | ReadingOverlay::TouchHub => {
                         next.reading_overlay = ReadingOverlay::None;
-                        next
-                    } else {
                         next.turn_backward(ctx)
                     }
-                }
+                    ReadingOverlay::TouchTypeSheet => next,
+                    ReadingOverlay::BezelSheet => {
+                        next.reading_overlay = ReadingOverlay::None;
+                        next
+                    }
+                },
                 AppView::Library | AppView::Chapters | AppView::Settings => {
                     next.step_touch_list_page(ctx, false)
                 }
@@ -4396,7 +4434,7 @@ impl ReaderState {
                 // still remembers which book the reader was on before the
                 // open, so it applies `restore_after_failed_open` itself.
             }
-            LibraryEvent::BookOpenUnreadable { book_id } => {
+            LibraryEvent::BookOpenUnreadable { book_id, .. } => {
                 // Mark the book unreadable without altering page or chapter,
                 // keeping it selected while preventing progress saves.
                 if self.book_id == book_id {
@@ -5385,9 +5423,9 @@ impl ReaderState {
                     touch_toc_visible_rows(portrait),
                 ) as u16
             }
-            AppView::Settings => aligned_page_start(
-                usize::from(self.selection),
-                usize::from(settings_item_count(self.frontlight_available)),
+            AppView::Settings => clamp_page_start(
+                usize::from(self.touch_viewport_start),
+                usize::from(settings_item_count_for_model(self.frontlight_available, true)),
                 touch_settings_visible_rows(portrait),
             ) as u16,
             AppView::Home | AppView::Reading | AppView::Wireless => 0,
@@ -5418,6 +5456,9 @@ impl ReaderState {
                 } else {
                     step_page_prev(cur, total, rows)
                 };
+                if start == cur {
+                    return self;
+                }
                 self.touch_viewport_start = start as u16;
                 if total > 0 {
                     self.selection = (start as u16).min((total - 1) as u16);
@@ -5437,7 +5478,10 @@ impl ReaderState {
                 self
             }
             AppView::Settings => {
-                let total = usize::from(settings_item_count(self.frontlight_available));
+                let total = usize::from(settings_item_count_for_model(
+                    self.frontlight_available,
+                    true,
+                ));
                 let rows = touch_settings_visible_rows(portrait);
                 let cur = usize::from(self.touch_viewport_start);
                 let start = if forward {
@@ -5560,7 +5604,8 @@ impl ReaderState {
             SettingKey::FrontlightBrightness | SettingKey::FrontlightWarmth
         ) || self.frontlight_available;
         if self.view == AppView::Settings {
-            return frontlight_allowed;
+            return frontlight_allowed
+                && (self.input_model != UiInputModel::TouchFirst || key != SettingKey::FrontButtons);
         }
         if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
             return matches!(
@@ -5944,7 +5989,10 @@ impl ReaderState {
                 if matches!(self.library_menu, LibraryMenu::Done { .. }) {
                     next.library_menu = LibraryMenu::None;
                 }
-                let total = usize::from(settings_item_count(self.frontlight_available));
+                let total = usize::from(settings_item_count_for_model(
+                    self.frontlight_available,
+                    touch_first,
+                ));
                 let visible_rows = if touch_first {
                     touch_settings_visible_rows(portrait)
                 } else {
@@ -5961,10 +6009,17 @@ impl ReaderState {
                 };
                 let target = start + usize::from(row);
                 if target < total {
-                    next.selection = target as u16;
-                    next = apply_setting(next);
                     if touch_first {
-                        next.reanchor_touch_viewport(ctx);
+                        if let Some(key) = setting_key_for_row(
+                            settings_row_index(target, true),
+                            self.frontlight_available,
+                        ) {
+                            return next
+                                .apply_touch_action(ctx, touch::UiAction::ActivateSetting(key));
+                        }
+                    } else {
+                        next.selection = target as u16;
+                        next = apply_setting(next);
                     }
                 }
             }
@@ -7263,6 +7318,7 @@ mod tests {
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: reading_a.book_id,
+                request_tag: 0,
             },
         );
         let deeper = ReaderState {
@@ -8050,11 +8106,15 @@ mod tests {
             LibraryEvent::BookOpenFailed {
                 book_id: 2,
                 catalog_mismatch: false,
+                request_tag: 0,
             },
             // The third way an open ends, and the one that looks droppable
             // because it carries nothing. Losing it holds the input gate and
             // the sleep block until the device reboots.
-            LibraryEvent::BookOpenUnreadable { book_id: 2 },
+            LibraryEvent::BookOpenUnreadable {
+                book_id: 2,
+                request_tag: 0,
+            },
             LibraryEvent::Loaded {
                 book_id: 2,
                 pages: 1,
@@ -9458,6 +9518,7 @@ mod tests {
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: unreadable,
+                request_tag: 0,
             },
         );
         assert!(stuck.book_unreadable());
@@ -9502,6 +9563,7 @@ mod tests {
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: unreadable,
+                request_tag: 0,
             },
         );
         assert_eq!(
@@ -9557,6 +9619,7 @@ mod tests {
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: unreadable,
+                request_tag: 0,
             },
         );
 
@@ -9596,13 +9659,17 @@ mod tests {
             open_answered_for(&LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch: false,
+                request_tag: 0,
             }),
             Some(book_id)
         );
         // It ran to its end and read nothing. The one that carries no
         // navigation metadata, and just as final as the other two.
         assert_eq!(
-            open_answered_for(&LibraryEvent::BookOpenUnreadable { book_id }),
+            open_answered_for(&LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag: 0,
+            }),
             Some(book_id)
         );
         // And events that are not an open ending answer for nothing.
@@ -9660,8 +9727,13 @@ mod tests {
         );
 
         // What it sends now.
-        let as_unreadable =
-            at_page.apply_library_event(CTX, LibraryEvent::BookOpenUnreadable { book_id });
+        let as_unreadable = at_page.apply_library_event(
+            CTX,
+            LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag: 0,
+            },
+        );
         assert_eq!(as_unreadable.page, 120, "the reader's page is untouched");
         assert_eq!(as_unreadable.chapter, 4, "and so is their chapter");
         assert_eq!(
@@ -13392,6 +13464,7 @@ mod tests {
             CTX,
             LibraryEvent::BookOpenUnreadable {
                 book_id: unreadable,
+                request_tag: 0,
             },
         );
         assert!(state.book_unreadable());
@@ -13498,6 +13571,18 @@ mod tests {
             },
         );
         assert_eq!(clamped_end.touch_viewport_start, 20);
+
+        // A restored folder row is not necessarily the first row on its page.
+        let mut anchored = p3;
+        anchored.selection = 21;
+        let unchanged = anchored.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ListPageNext,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(unchanged, anchored);
 
         // Tap folder row 1 on page 3 (20 + 1 = index 21, which is a folder).
         let entering = p3.apply_input(
@@ -13896,10 +13981,18 @@ mod tests {
         // LandscapeButtonsTop rotates PagePrevious -> PageNext.
         let turned = bare.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(turned.page, 11);
-        // Active overlay consumes physical page turn by dismissing without turning page.
-        let dismissed_key = sheet.apply_input(CTX, InputEvent::button(Button::PagePrevious));
-        assert_eq!(dismissed_key.page, 10);
-        assert_eq!(dismissed_key.reading_overlay, ReadingOverlay::None);
+        // The hub dismisses and turns; the Type sheet consumes either key.
+        let hub_next = hub.apply_input(CTX, InputEvent::button(Button::PagePrevious));
+        assert_eq!(hub_next.page, 11);
+        assert_eq!(hub_next.reading_overlay, ReadingOverlay::None);
+        let hub_prev = hub.apply_input(CTX, InputEvent::button(Button::PageNext));
+        assert_eq!(hub_prev.page, 9);
+        assert_eq!(hub_prev.reading_overlay, ReadingOverlay::None);
+        for button in [Button::PagePrevious, Button::PageNext] {
+            let blocked = sheet.apply_input(CTX, InputEvent::button(button));
+            assert_eq!(blocked.page, 10);
+            assert_eq!(blocked.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        }
         // Legacy bezel buttons are ignored in TouchFirst Sample path.
         assert_eq!(
             bare.apply_input(CTX, InputEvent::button(Button::Confirm))
@@ -13941,6 +14034,56 @@ mod tests {
             },
         );
         assert_eq!(started.sync_status, SyncStatus::Starting);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_settings_omit_front_buttons_and_page_without_wrapping() {
+        for available in [false, true] {
+            let mut state = ReaderState::boot().with_frontlight_available(available);
+            state.input_model = UiInputModel::TouchFirst;
+            state.view = AppView::Settings;
+            let tap = |state: ReaderState, action| {
+                state.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action,
+                        frame_epoch: 0,
+                    },
+                )
+            };
+            assert_eq!(
+                settings_item_count_for_model(available, true),
+                if available { 10 } else { 8 }
+            );
+            let paged = tap(state, touch::UiAction::ListPageNext);
+            assert_eq!(paged.touch_viewport_start, 5);
+            assert_eq!(tap(paged, touch::UiAction::ListPageNext), paged);
+            let unchanged = tap(
+                paged,
+                touch::UiAction::ActivateSetting(SettingKey::FrontButtons),
+            );
+            assert_eq!(unchanged, paged);
+            let unchanged = tap(
+                paged,
+                touch::UiAction::SetSetting {
+                    key: SettingKey::FrontButtons,
+                    value: SettingValue::FrontButtons(FrontButtons::PagesLeft),
+                },
+            );
+            assert_eq!(unchanged, paged);
+            let images = tap(
+                paged,
+                touch::UiAction::ListRow {
+                    view: AppView::Settings,
+                    row: 2,
+                    toggle_expand: false,
+                },
+            );
+            assert_ne!(images.image_mode, paged.image_mode);
+            assert_eq!(images.front_buttons, paged.front_buttons);
+            assert_eq!(images.touch_viewport_start, 5);
+        }
     }
 
     #[cfg(feature = "touch-ui")]
@@ -14505,7 +14648,7 @@ mod tests {
             text_replaced: false,
             request_tag: loaded_request_tag(41),
         };
-        assert!(is_stale_open_loaded(
+        assert!(is_stale_open_reply(
             &stale_extend,
             hold.opening_book,
             hold.opening_request_tag
@@ -14528,7 +14671,7 @@ mod tests {
             text_replaced: true,
             request_tag: loaded_request_tag(42),
         };
-        assert!(!is_stale_open_loaded(
+        assert!(!is_stale_open_reply(
             &matching_open,
             hold.opening_book,
             hold.opening_request_tag

@@ -55,7 +55,10 @@ fn a_chapter_jump_with_nothing_to_load_marks_the_book_unreadable() {
     let events = jump_to_last_chapter(&mut device);
 
     assert!(
-        events.contains(&LibraryEvent::BookOpenUnreadable { book_id }),
+        events.iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+        )),
         "{events:?}"
     );
     assert!(

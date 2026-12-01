@@ -1030,7 +1030,10 @@ impl StorageTask {
                     // nothing back. A `Loaded` here would say it has a
                     // page, which is the one thing it does not have.
                     PlaceOutcome::Unreadable => {
-                        host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                        host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                            book_id,
+                            request_tag: 0,
+                        });
                         return;
                     }
                     PlaceOutcome::Waiting => {}
@@ -1412,6 +1415,7 @@ impl StorageTask {
             PlaceOutcome::Unreadable => {
                 host.send_loaded(&LibraryEvent::BookOpenUnreadable {
                     book_id: pending.book_id,
+                    request_tag: 0,
                 });
                 return;
             }
@@ -2174,6 +2178,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: false,
+                    request_tag: app_core::loaded_request_tag(request_id),
                 });
             }
             StorageCommand::ChooseLibraryRow { request_id, .. }
@@ -2360,6 +2365,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: true,
+                    request_tag: app_core::loaded_request_tag(request_id),
                 });
                 return;
             }
@@ -2407,6 +2413,7 @@ pub fn handle_storage_command(
                         host.send_required(&LibraryEvent::BookOpenFailed {
                             book_id,
                             catalog_mismatch,
+                            request_tag: app_core::loaded_request_tag(request_id),
                         });
                         open.refused();
                     }
@@ -2720,7 +2727,10 @@ pub fn handle_storage_command(
                         // Notify the app that the book could not be read,
                         // avoiding invalid page clamp and save operations.
                         if landed_nothing {
-                            host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                                book_id,
+                                request_tag: app_core::loaded_request_tag(request_id),
+                            });
                             open.announced();
                             continue;
                         }
@@ -2953,7 +2963,10 @@ pub fn handle_storage_command(
                     );
                 if !fell_back {
                     slog!("jump: no page of this book would load");
-                    host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                        book_id,
+                        request_tag: app_core::loaded_request_tag(request_id),
+                    });
                     return;
                 }
                 slog!(

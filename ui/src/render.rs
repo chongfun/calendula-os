@@ -2285,7 +2285,10 @@ fn render_settings(
         ),
     ];
     let touch_first = shell_touch_first(shell);
-    let total_rows: usize = if shell.frontlight_available { 11 } else { 9 };
+    let total_rows = usize::from(app_core::settings_item_count_for_model(
+        shell.frontlight_available,
+        touch_first,
+    ));
     let visible_rows = if touch_first {
         app_core::touch_settings_visible_rows(layout.portrait)
     } else {
@@ -2299,7 +2302,8 @@ fn render_settings(
     };
     let end = (start + visible_rows).min(total_rows);
     for (visible_idx, index) in (start..end).enumerate() {
-        let (name, value) = rows[index];
+        let row_index = app_core::settings_row_index(index, touch_first);
+        let (name, value) = rows[row_index];
         index_row(
             fb,
             layout,
@@ -2313,6 +2317,19 @@ fn render_settings(
             let (content_x0, content_x1) = content_x_span(layout);
             let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
                 + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
+            let action = if touch_first {
+                let Some(key) = app_core::setting_key_for_row(row_index, shell.frontlight_available)
+                else {
+                    continue;
+                };
+                UiAction::ActivateSetting(key)
+            } else {
+                UiAction::ListRow {
+                    view: app_core::AppView::Settings,
+                    row: visible_idx as u8,
+                    toggle_expand: false,
+                }
+            };
             sink.map.push(HitTarget::tap_only(
                 Rect::new(
                     content_x0,
@@ -2320,11 +2337,7 @@ fn render_settings(
                     content_x1.saturating_sub(content_x0),
                     SETTINGS_ROW_STEP as u16,
                 ),
-                UiAction::ListRow {
-                    view: app_core::AppView::Settings,
-                    row: visible_idx as u8,
-                    toggle_expand: false,
-                },
+                action,
             ));
         }
     }
@@ -6218,7 +6231,7 @@ mod tests {
         );
         assert_eq!(jumped.chapter, 132);
 
-        // Settings page 2 (start = 5) shows 5 rows (indices 5..10) when frontlight is enabled.
+        // Settings page 2 shows five semantic controls, skipping Front buttons.
         let settings_shell = UiShell {
             view: UiView::Settings,
             input_model: crate::UiInputModel::TouchFirst,
@@ -6229,18 +6242,23 @@ mod tests {
             ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
         };
         render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
-        let settings_rows: Vec<u8> = map
+        let settings_keys: Vec<app_core::SettingKey> = map
             .targets()
             .iter()
             .filter_map(|t| match t.tap {
-                Some(UiAction::ListRow {
-                    view: app_core::AppView::Settings,
-                    row,
-                    ..
-                }) => Some(row),
+                Some(UiAction::ActivateSetting(key)) => Some(key),
                 _ => None,
             })
             .collect();
-        assert_eq!(settings_rows, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            settings_keys,
+            vec![
+                app_core::SettingKey::RefreshPolicy,
+                app_core::SettingKey::Orientation,
+                app_core::SettingKey::ImageMode,
+                app_core::SettingKey::FrontlightBrightness,
+                app_core::SettingKey::FrontlightWarmth,
+            ]
+        );
     }
 }
