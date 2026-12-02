@@ -1104,6 +1104,7 @@ impl Device {
                 pointer,
                 catalog_epoch,
                 resolve_place,
+                resume_at_start,
             } => StorageCommand::OpenBook {
                 request_id,
                 book_id,
@@ -1116,6 +1117,7 @@ impl Device {
                 pointer,
                 catalog_epoch: catalog_fence.or(catalog_epoch),
                 resolve_place,
+                resume_at_start,
             },
             other => other,
         };

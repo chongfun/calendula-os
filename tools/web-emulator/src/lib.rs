@@ -1130,6 +1130,7 @@ fn storage_command_for_transition(
             // The emulator has no card, so no copy has a stored place to
             // resolve; its opens land on the page they name.
             resolve_place: false,
+            resume_at_start: true,
         });
     }
 

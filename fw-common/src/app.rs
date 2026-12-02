@@ -1728,6 +1728,7 @@ fn dispatch_transition_storage(
             pointer,
             catalog_epoch,
             resolve_place,
+            resume_at_start,
         }) => Some(StorageCommand::OpenBook {
             request_id,
             book_id,
@@ -1744,6 +1745,7 @@ fn dispatch_transition_storage(
             // The reducer's own reading stands only where no event answered.
             catalog_epoch: catalog_fence.or(catalog_epoch),
             resolve_place,
+            resume_at_start,
         }),
         other => other,
     };

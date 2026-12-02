@@ -690,6 +690,7 @@ impl OpenSequence {
             previous,
             pointer,
             resolve_place,
+            resume_at_start,
         ) = match *command {
             StorageCommand::OpenBook {
                 request_id,
@@ -703,6 +704,7 @@ impl OpenSequence {
                 pointer,
                 catalog_epoch: _,
                 resolve_place,
+                resume_at_start,
             } => (
                 request_id,
                 book_id,
@@ -714,6 +716,7 @@ impl OpenSequence {
                 previous,
                 pointer.or_else(|| previous.map(crate::PointerSettings::from_persisted)),
                 resolve_place,
+                resume_at_start,
             ),
             // An extend stays inside the book already loaded and owes
             // nothing to any other, so it carries no departing state and
@@ -738,6 +741,7 @@ impl OpenSequence {
                 None,
                 None,
                 false,
+                false,
             ),
             _ => return None,
         };
@@ -745,8 +749,9 @@ impl OpenSequence {
             return None;
         }
         // Resolve stored position on layout changes, cold starts, and book switches.
+        // A return to a live session can deliberately name chapter/page zero.
         let resumable = matches!(command, StorageCommand::OpenBook { .. })
-            && (resolve_place || (chapter == 0 && target_pages == 0));
+            && (resolve_place || (resume_at_start && chapter == 0 && target_pages == 0));
         Some(Self {
             phase: match (fenced_out, previous, pointer.is_some()) {
                 // Nothing has been touched yet, so the refusal is clean: the
@@ -1376,6 +1381,7 @@ mod tests {
             previous,
             pointer: previous.map(crate::PointerSettings::from_persisted),
             resolve_place: false,
+            resume_at_start: true,
         }
     }
 
@@ -1537,6 +1543,7 @@ mod tests {
             previous: None,
             pointer: None,
             resolve_place: false,
+            resume_at_start: true,
         }
     }
 
@@ -1749,6 +1756,7 @@ mod tests {
             previous: Some(previous),
             pointer: None,
             resolve_place: true,
+            resume_at_start: true,
         };
         let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
 
@@ -1797,6 +1805,7 @@ mod tests {
             previous: Some(previous),
             pointer: None,
             resolve_place: true,
+            resume_at_start: true,
         };
         let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
 
@@ -1859,6 +1868,7 @@ mod tests {
             previous: None,
             pointer: Some(pointer_settings),
             resolve_place: false,
+            resume_at_start: true,
         };
         let mut open = OpenSequence::begin(&command, 11, 7).expect("an open");
 
@@ -1944,6 +1954,7 @@ mod tests {
                 frontlight_warmth: 0,
             }),
             resolve_place: false,
+            resume_at_start: true,
         };
         let mut open = OpenSequence::begin(&command, 12, 7).expect("an open");
 

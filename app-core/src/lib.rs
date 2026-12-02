@@ -1058,6 +1058,9 @@ pub enum StorageCommand {
         /// page and names content that moved. The place is content, so it
         /// answers where the reader was in the pagination this open builds.
         resolve_place: bool,
+        /// On an otherwise exact open at chapter/page zero, consult the saved
+        /// position. False for a return to an existing reading session.
+        resume_at_start: bool,
     },
     ExtendSection {
         request_id: u32,
@@ -2036,9 +2039,17 @@ pub fn storage_command_for_transition(
         // without loading anything. Entering Reading always requests
         // the section; an already-loaded book answers from RAM without
         // an SD session.
-        return Some(open_book_command(
-            next, index, request_id, None, None, fence,
-        ));
+        let mut command = open_book_command(next, index, request_id, None, None, fence);
+        if library_return || settings_return {
+            if let StorageCommand::OpenBook {
+                ref mut resume_at_start,
+                ..
+            } = command
+            {
+                *resume_at_start = false;
+            }
+        }
+        return Some(command);
     }
 
     if previous.layout_stamp() != next.layout_stamp() {
@@ -2212,6 +2223,7 @@ pub fn open_book_command(
         // nothing in the one this open adopts. The stored place is the only
         // thing that still means where the reader was.
         resolve_place: state.page_layout != Some(state.layout_stamp()),
+        resume_at_start: true,
     }
 }
 
@@ -5029,6 +5041,14 @@ impl ReaderState {
             self.selection = self
                 .selection
                 .min(self.library_item_count(ctx).saturating_sub(1));
+            #[cfg(feature = "touch-ui")]
+            if self.input_model == UiInputModel::TouchFirst {
+                self.touch_viewport_start = clamp_page_start(
+                    usize::from(self.touch_viewport_start),
+                    usize::from(self.library_count),
+                    touch_library_visible_rows(is_portrait(self.orientation)),
+                ) as u16;
+            }
         }
         self
     }
@@ -12823,6 +12843,7 @@ mod tests {
                 previous: None,
                 pointer: None,
                 resolve_place: false,
+                resume_at_start: true,
             },
             StorageCommand::ExtendSection {
                 request_id: 1,
@@ -14061,6 +14082,60 @@ mod tests {
 
     #[cfg(feature = "touch-ui")]
     #[test]
+    fn touch_first_library_shrink_and_unreadable_clamp_viewport() {
+        let mut state = in_library(20, 23);
+        state.input_model = UiInputModel::TouchFirst;
+        state.orientation = DisplayOrientation::PortraitButtonsLeft;
+        state.touch_viewport_start = 20;
+
+        let shrunk = state.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 14,
+                catalog_epoch: 2,
+            },
+        );
+        assert_eq!(shrunk.selection, 13);
+        assert_eq!(shrunk.touch_viewport_start, 10);
+        let next = InputEvent::Touch {
+            action: touch::UiAction::ListPageNext,
+            frame_epoch: 0,
+        };
+        assert_eq!(shrunk.apply_input(CTX, next), shrunk);
+
+        let empty = shrunk.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 3,
+            },
+        );
+        let unreadable = shrunk.apply_library_event(
+            CTX,
+            LibraryEvent::LibraryUnreadable {
+                browse_epoch: shrunk.library_browse_epoch.wrapping_add(1),
+            },
+        );
+        for state in [empty, unreadable] {
+            assert_eq!(state.library_count, 0);
+            assert_eq!(state.selection, 0);
+            assert_eq!(state.touch_viewport_start, 0);
+            assert_eq!(state.apply_input(CTX, next), state);
+            assert_eq!(
+                state.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::ListPagePrev,
+                        frame_epoch: 0,
+                    },
+                ),
+                state
+            );
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
     fn touch_first_deep_toc_expand_collapse_and_row_activation() {
         let mut state = reading(0, 128, 300);
         state.input_model = UiInputModel::TouchFirst;
@@ -14317,6 +14392,89 @@ mod tests {
             Some(StorageCommand::OpenBook { resolve_place, .. }) => assert!(resolve_place),
             other => panic!("expected layout-resolved open, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_unchanged_returns_preserve_page_zero() {
+        use crate::storage_loop::{OpenAction, OpenSequence};
+
+        let mut state = reading(2, 0, 0);
+        state.input_model = UiInputModel::TouchFirst;
+        state.catalog_epoch = 7;
+        state.active_book_epoch = Some(7);
+        state.stamp_page_layout();
+
+        for view in [AppView::Library, AppView::Settings] {
+            let away = state.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::OpenView(view),
+                    frame_epoch: 0,
+                },
+            );
+            let returned = away.apply_input(CTX, InputEvent::home_tap(100));
+            assert_eq!(returned.view, AppView::Reading);
+            let command = storage_command_for_transition(&away, &returned, 9).unwrap();
+            assert!(matches!(
+                command,
+                StorageCommand::OpenBook {
+                    previous: None,
+                    pointer: None,
+                    catalog_epoch: Some(7),
+                    resolve_place: false,
+                    resume_at_start: false,
+                    ..
+                }
+            ));
+            assert!(!progress_owed(&away, &returned, Some(&command)));
+            let mut sequence = OpenSequence::begin(&command, 9, 7).unwrap();
+            assert!(matches!(sequence.next(), OpenAction::StageBook { .. }));
+            sequence.staged();
+            // Even if the card still has page 3 (page 0's write is pending),
+            // an exact return must not consult that older saved position.
+            assert!(matches!(
+                sequence.next(),
+                OpenAction::LoadSection {
+                    chapter: 0,
+                    page: 0,
+                    ..
+                }
+            ));
+            sequence.section_loaded();
+            assert!(matches!(
+                sequence.next(),
+                OpenAction::Announce { position: None, .. }
+            ));
+        }
+
+        // A cold Continue retains the old saved-position behavior.
+        let mut home = state;
+        home.view = AppView::Home;
+        home.page_layout = None;
+        let continued = home.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Reading),
+                frame_epoch: 0,
+            },
+        );
+        let command = storage_command_for_transition(&home, &continued, 10).unwrap();
+        let mut sequence = OpenSequence::begin(&command, 10, 7).unwrap();
+        sequence.staged();
+        assert!(matches!(
+            sequence.next(),
+            OpenAction::LoadSavedPosition { .. }
+        ));
+        sequence.saved_position(Some((0, 3)));
+        assert!(matches!(
+            sequence.next(),
+            OpenAction::LoadSection {
+                chapter: 0,
+                page: 3,
+                ..
+            }
+        ));
     }
 
     #[cfg(feature = "touch-ui")]

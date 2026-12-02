@@ -829,7 +829,12 @@ across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 `library_return_without_open` and `settings_return_to_reading` skipping `row_open`
 close-out when returning to an unchanged reading book while still fencing
 `OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
-if the catalog changed). Under `TouchFirst`, every SD reader command
+if the catalog changed). An unchanged-layout Library or Settings return
+preserves the exact requested position, including chapter/page zero:
+`resume_at_start: false` prevents the open sequence from interpreting zero
+as a request to load an older saved place. Layout changes still resolve the
+stored logical anchor; cold Continue and actual row selection retain resume
+behavior. Under `TouchFirst`, every SD reader command
 (`OpenBook`, `ExtendSection`, `LoadChapters`, `JumpChapter`, and
 `StoreProgress`, including `Home -> Continue` and in-place `TouchTypeSheet`
 relayouts) carries the active book's `active_book_epoch` so storage rejects
