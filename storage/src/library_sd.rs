@@ -1675,6 +1675,9 @@ pub fn ensure_folder_viewport(
     visible_rows: usize,
     selection: u16,
 ) {
+    if visible_rows > reader_cache::store::LIBRARY_WINDOW {
+        return;
+    }
     let started = Instant::now();
     let total = usize::from(library.browse().count());
     let clamped_start = if total == 0 { 0 } else { start.min(total - 1) };

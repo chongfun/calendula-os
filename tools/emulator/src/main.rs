@@ -782,6 +782,7 @@ impl Emulator {
             Some(StorageCommand::OpenBook { .. }) => Some("OpenBook"),
             Some(StorageCommand::ExtendSection { .. }) => Some("ExtendSection"),
             Some(StorageCommand::StoreProgress { .. }) => Some("StoreProgress"),
+            Some(StorageCommand::StoreSettings { .. }) => Some("StoreSettings"),
             Some(StorageCommand::StoreFrontlight { .. }) => Some("StoreFrontlight"),
             Some(StorageCommand::LoanSyncMemory) => Some("LoanSyncMemory"),
             Some(StorageCommand::StoreWifiCredentials(_)) => Some("StoreWifiCredentials"),

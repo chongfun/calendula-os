@@ -670,6 +670,19 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         None
     };
     let selected_in_window = selected_entry.is_some();
+    let touch_first = shell_touch_first(shell);
+    let visible_rows = if touch_first {
+        app_core::touch_library_visible_rows(layout.portrait)
+    } else {
+        library_visible_rows(layout.portrait)
+    };
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
+    } else {
+        library_scroll_start(selected_index, total, layout.portrait)
+    };
+    let selected_visible = selected_in_window
+        && (!touch_first || (selected_index >= start && selected_index < start + visible_rows));
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
@@ -716,7 +729,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
                 1,
                 "open",
                 true,
-                if selected_in_window {
+                if selected_visible {
                     hit_map
                 } else {
                     &mut no_hit_map
@@ -792,17 +805,6 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         return;
     }
 
-    let touch_first = shell_touch_first(shell);
-    let visible_rows = if touch_first {
-        app_core::touch_library_visible_rows(layout.portrait)
-    } else {
-        library_visible_rows(layout.portrait)
-    };
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
-    } else {
-        library_scroll_start(selected_index, total, layout.portrait)
-    };
     let body = literata(FontStyle::Regular);
     let _ = &mut no_hit_map;
     let mut y = FIRST_ROW_Y;
@@ -2251,8 +2253,39 @@ fn render_settings(
 ) {
     fb.clear(true);
     let layout = shell_layout(shell);
+    let touch_first = shell_touch_first(shell);
+    let total_rows = usize::from(app_core::settings_item_count_for_model(
+        shell.frontlight_available,
+        touch_first,
+    ));
+    let visible_rows = if touch_first {
+        app_core::touch_settings_visible_rows(layout.portrait)
+    } else {
+        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
+    };
+    let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
+    } else {
+        app_core::list_scroll_start(selected, total_rows, visible_rows)
+    };
+    let end = (start + visible_rows).min(total_rows);
+    let selected_visible = !touch_first || (selected >= start && selected < end);
+    let mut no_hit_map: Option<HitMapSink<'_>> = None;
+    let _ = &mut no_hit_map;
     dash_key(fb, layout, 0, "home", false, hit_map);
-    dash_key(fb, layout, 1, "change", true, hit_map);
+    dash_key(
+        fb,
+        layout,
+        1,
+        "change",
+        true,
+        if selected_visible {
+            hit_map
+        } else {
+            &mut no_hit_map
+        },
+    );
     dash_key(fb, layout, 2, "previous", false, hit_map);
     dash_key(fb, layout, 3, "next", false, hit_map);
     heading(fb, layout, "Settings");
@@ -2284,23 +2317,6 @@ fn render_settings(
             frontlight_warmth_label(shell.frontlight_warmth, &mut warmth_buf),
         ),
     ];
-    let touch_first = shell_touch_first(shell);
-    let total_rows = usize::from(app_core::settings_item_count_for_model(
-        shell.frontlight_available,
-        touch_first,
-    ));
-    let visible_rows = if touch_first {
-        app_core::touch_settings_visible_rows(layout.portrait)
-    } else {
-        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
-    };
-    let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
-    } else {
-        app_core::list_scroll_start(selected, total_rows, visible_rows)
-    };
-    let end = (start + visible_rows).min(total_rows);
     for (visible_idx, index) in (start..end).enumerate() {
         let row_index = app_core::settings_row_index(index, touch_first);
         let (name, value) = rows[row_index];
@@ -6125,6 +6141,40 @@ mod tests {
         );
         assert_eq!(chosen.selection, 10);
 
+        // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10
+        // while stale selection = 2 is offscreen, Open must not expose a Confirm target.
+        let lib_offscreen = UiShell {
+            view: UiView::Library,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 10,
+            selection: 2,
+            library_entries: &lib_entries,
+            library_window_start: 0,
+            library_total: 15,
+            library_move_pending: false,
+            library_rescanning: false,
+            library_menu: app_core::LibraryMenu::None,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &lib_offscreen, &mut map);
+        assert!(
+            !map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open rail target must be omitted in TouchFirst when selection is outside the viewport"
+        );
+        let lib_onscreen = UiShell {
+            selection: 10,
+            ..lib_offscreen
+        };
+        render_shell_with_hit_map(&mut fb, &lib_onscreen, &mut map);
+        assert!(
+            map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open rail target must be present in TouchFirst when selection is visible"
+        );
+
         // Landscape Chapters shows 6 rows/page starting at viewport start 6.
         let toc_shell = UiShell {
             view: UiView::Chapters,
@@ -6261,6 +6311,12 @@ mod tests {
                 app_core::SettingKey::FrontlightBrightness,
                 app_core::SettingKey::FrontlightWarmth,
             ]
+        );
+        assert!(
+            !map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Change rail target must be omitted in TouchFirst Settings when selection (0) is offscreen"
         );
     }
 }

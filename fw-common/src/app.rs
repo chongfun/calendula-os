@@ -1804,6 +1804,9 @@ fn log_storage_command(label: &str, command: StorageCommand) {
         StorageCommand::StoreProgress { .. } => {
             crate::runtime_log!("app: storage {label} progress")
         }
+        StorageCommand::StoreSettings { .. } => {
+            crate::runtime_log!("app: storage {label} settings")
+        }
         StorageCommand::StoreFrontlight { .. } => {
             crate::runtime_log!("app: storage {label} frontlight")
         }

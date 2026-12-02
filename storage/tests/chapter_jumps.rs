@@ -220,6 +220,22 @@ fn section_crossing_in_same_book_does_not_reload_chapter_map() {
 
 #[test]
 fn ensure_toc_viewport_loads_aligned_page_window() {
+    let empty_card = Card::blank();
+    let mut empty_device = Device::wake(&empty_card);
+    assert_eq!(empty_device.store.overview_chapter_count(), 0);
+    assert!(
+        !storage::book_build::ensure_toc_viewport(
+            &mut empty_device.card,
+            &mut empty_device.store,
+            0,
+            0,
+            reader_cache::store::TOC_SPARSE_CAPACITY + 1,
+            None,
+            true,
+        ),
+        "oversized visible_rows must be rejected even when overview_chapter_count is 0"
+    );
+
     let card = Card::blank();
     card.put(HOME, &epub("TOC Window Book", 300, 4));
     let mut device = Device::wake(&card);
@@ -248,8 +264,16 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
     assert!(!device.store.toc_record_loaded(10));
     assert!(!device.store.toc_window_covers(10, 10));
 
+    // Collapse chapters 11..=269 as subsections under chapter 10 so visible
+    // ordinals 10..20 map to [10, 270..=278] (span 269 > TOC_WINDOW_CAPACITY),
+    // whereas unaligned ordinals 11..21 map to [270..=279]. This forces sparse
+    // loading when aligned and distinguishes aligned=true from aligned=false.
+    for ch in 11..=269 {
+        device.store.set_chapter_subsection(ch, true);
+    }
+
     // Ask for misaligned visible start 11 under aligned TouchFirst mode with 10 visible rows:
-    // ensure_toc_viewport clamps to aligned page start 10 and covers rows 10..20.
+    // ensure_toc_viewport clamps to aligned page start 10 -> [10, 270..=278].
     let ok = storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
@@ -260,12 +284,32 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
         true,
     );
     assert!(ok);
-    assert!(device.store.toc_window_covers(10, 10));
+    let expected_aligned = [10, 270, 271, 272, 273, 274, 275, 276, 277, 278];
+    assert!(device.store.toc_sparse_covers(&expected_aligned));
     assert!(device.store.toc_record_loaded(10));
-    assert!(device.store.toc_record_loaded(19));
+    assert!(device.store.toc_record_loaded(278));
+    assert!(
+        !device.store.toc_record_loaded(279),
+        "aligned clamping must keep ordinals 10..20 and omit 279"
+    );
+
+    // Compare with unaligned=false at start_visible 11 -> loads [270..=279] and not 10.
+    let ok_unaligned = storage::book_build::ensure_toc_viewport(
+        &mut device.card,
+        &mut device.store,
+        0,
+        11,
+        10,
+        None,
+        false,
+    );
+    assert!(ok_unaligned);
+    assert!(device.store.toc_window_covers(270, 10));
+    assert!(device.store.toc_record_loaded(279));
+    assert!(!device.store.toc_record_loaded(10));
 
     // Oversized visible_rows exceeds TOC_SPARSE_CAPACITY and is refused without
-    // disturbing the cached 10..20 window.
+    // disturbing the cached window.
     assert!(!storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
@@ -275,7 +319,7 @@ fn ensure_toc_viewport_loads_aligned_page_window() {
         None,
         true,
     ));
-    assert!(device.store.toc_window_covers(10, 10));
+    assert!(device.store.toc_window_covers(270, 10));
 }
 
 #[test]
@@ -479,7 +523,12 @@ fn touch_first_dropped_scanned_catalog_mismatch_exits_library_on_second_back() {
     // Leave any nested folder if needed, then press Back twice: the first is refused by
     // the catalog fence (clearing ReturnOrigin::Reading), the second exits to Home.
     while device.app.library_depth > 0 {
+        let prev_depth = device.app.library_depth;
         device.touch(app_core::touch::UiAction::Back);
+        assert!(
+            device.app.library_depth < prev_depth,
+            "Back must ascend a library folder"
+        );
     }
     let before = device.log.len();
     device.touch(app_core::touch::UiAction::Back);
@@ -589,7 +638,12 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
         match folder {
             None => {
                 while device.app.library_depth > 0 {
+                    let prev_depth = device.app.library_depth;
                     device.touch(app_core::touch::UiAction::Back);
+                    assert!(
+                        device.app.library_depth < prev_depth,
+                        "Back must ascend a library folder"
+                    );
                 }
             }
             Some(dir) => {
@@ -860,7 +914,12 @@ fn touch_first_fresh_selection_after_invalidation_persists_global_pointer_on_sle
 
     // Select the unread book fresh and immediately sleep without turning a page.
     while device.app.library_depth > 0 {
+        let prev_depth = device.app.library_depth;
         device.touch(app_core::touch::UiAction::Back);
+        assert!(
+            device.app.library_depth < prev_depth,
+            "Back must ascend a library folder"
+        );
     }
     let first_row = device
         .rows()
@@ -924,7 +983,12 @@ fn touch_first_dropped_scanned_in_library_allows_direct_book_selection() {
 
     let log_before = device.log.len();
     while device.app.library_depth > 0 {
+        let prev_depth = device.app.library_depth;
         device.touch(app_core::touch::UiAction::Back);
+        assert!(
+            device.app.library_depth < prev_depth,
+            "Back must ascend a library folder"
+        );
     }
     let first_row = device
         .rows()
@@ -1000,7 +1064,12 @@ fn touch_first_pointer_only_open_flushes_pending_progress_and_refuses_on_write_f
     // fails `live_catalog_book` and invalidates the active session.
     device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
     while device.app.library_depth > 0 {
+        let prev_depth = device.app.library_depth;
         device.touch(app_core::touch::UiAction::Back);
+        assert!(
+            device.app.library_depth < prev_depth,
+            "Back must ascend a library folder"
+        );
     }
     card.delete(HOME);
     card.put(HOME, b"short");
@@ -1082,4 +1151,75 @@ fn touch_first_pointer_only_open_flushes_pending_progress_and_refuses_on_write_f
     woken.settle();
     assert_eq!(woken.app.chapter, saved_chapter);
     assert_eq!(woken.app.page, saved_page);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_settings_remain_durable_after_sd_session_invalidation() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(2);
+    device.settle();
+    let saved_page = device.app.page;
+    let saved_chapter = device.app.chapter;
+
+    // Invalidate the SD reading session via a catalog rebuild + navigation refusal.
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    device.run_refresh_dropping_scanned();
+    device.touch(app_core::touch::UiAction::PageNext);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
+    assert!(device.app.has_stale_touch_sd_book());
+
+    // Enter Settings and change RefreshPolicy while the SD session is stale.
+    // Must persist via StoreSettings without disturbing Second Book's position.
+    device.touch(app_core::touch::UiAction::Home);
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Settings));
+    assert_eq!(device.app.view, AppView::Settings);
+    device.touch(app_core::touch::UiAction::ActivateSetting(
+        app_core::SettingKey::RefreshPolicy,
+    ));
+    let expected_policy = device.app.refresh_policy;
+    assert_ne!(expected_policy, app_core::RefreshPolicy::FullOnWake);
+    device.settle();
+
+    device.sleep();
+    let woken = Device::wake(&card);
+    assert_eq!(woken.app.refresh_policy, expected_policy);
+    assert_eq!(woken.app.chapter, saved_chapter);
+    assert_eq!(woken.app.page, saved_page);
+}
+
+#[test]
+fn ensure_folder_viewport_ignores_oversized_visible_rows_without_clearing_cache() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 2, 1));
+    card.put("BOOKS/Beta.epub", &epub("Beta", 2, 2));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    assert_eq!(device.store.folder_rows().len(), 2);
+
+    // An invalid visible_rows > LIBRARY_WINDOW must return early before opening
+    // the card or wiping resident folder entries, even when card reads would fail.
+    device.card.disk.refuse_read_in(Some(0));
+    storage::library_sd::ensure_folder_viewport(
+        &mut device.card,
+        &mut device.store,
+        1,
+        reader_cache::store::LIBRARY_WINDOW + 1,
+        0,
+    );
+    assert!(
+        device.card.disk.read_refusal_armed(),
+        "oversized request must return before opening the card"
+    );
+    device.card.disk.refuse_read_in(None);
+    assert_eq!(device.store.folder_rows().len(), 2);
 }

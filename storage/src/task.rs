@@ -3303,6 +3303,22 @@ pub fn handle_storage_command(
             // records, including while boot restore or an open is in flight.
             frontlight.sync_values(card, brightness, warmth, true);
         }
+        StorageCommand::StoreSettings { state: settings } => {
+            sd_library.set_image_mode(settings.image_mode);
+            if let Some(mut pending) = *pending_progress {
+                book_build::apply_global_settings(&mut pending, settings);
+                *pending_progress = Some(pending);
+                let _ = flush_pending_progress(
+                    card,
+                    sd_library,
+                    pending_progress,
+                    last_progress_write,
+                    pending_place,
+                );
+            } else {
+                let _ = book_build::store_global_settings(card, settings);
+            }
+        }
         StorageCommand::StoreProgress {
             state: persisted,
             catalog_epoch,

@@ -1102,6 +1102,11 @@ pub enum StorageCommand {
         state: PersistedAppState,
         catalog_epoch: Option<u32>,
     },
+    /// Persist global device and reader settings to STATEA/B without touching
+    /// any book position or overwriting an invalidated SD book's saved identity.
+    StoreSettings {
+        state: PersistedAppState,
+    },
     /// Save frontlight settings without touching STATEA/B or any book position.
     /// Safe during an unresolved open or before saved reader state is restored.
     StoreFrontlight {
@@ -2225,7 +2230,14 @@ pub fn extend_section_command(state: &ReaderState, index: u16, request_id: u32) 
 
 /// Persists `state`'s progress, fenced with `active_book_epoch` for
 /// `TouchFirst` SD books so stale pre-invalidation writes are dropped on disk.
+/// When the current `TouchFirst` SD session is already stale, persists only
+/// global settings via `StoreSettings` without touching book identity/position.
 pub fn store_progress_command(state: &ReaderState) -> StorageCommand {
+    if has_stale_touch_sd_book(state) {
+        return StorageCommand::StoreSettings {
+            state: state.persisted(),
+        };
+    }
     let catalog_epoch = if ReaderSource::from_book_id(state.book_id).is_sd() {
         active_book_fence(state)
     } else {
@@ -2262,6 +2274,7 @@ impl SyncSession {
             SyncSession::Loaned => matches!(
                 command,
                 StorageCommand::StoreProgress { .. }
+                    | StorageCommand::StoreSettings { .. }
                     | StorageCommand::StoreFrontlight { .. }
                     | StorageCommand::StoreWifiCredentials(_)
                     // Learned at the moment of joining, which is inside the
@@ -4901,8 +4914,9 @@ impl ReaderState {
                         .is_sd()
                         .then_some(catalog_epoch);
                 }
-                #[cfg(not(feature = "touch-ui"))]
-                let _ = catalog_epoch;
+                if self.catalog_epoch == 0 && catalog_epoch != 0 {
+                    self.catalog_epoch = catalog_epoch;
+                }
                 self.chapter = chapter;
                 self.page = page;
                 // The restored page was counted on a previous boot; clear any
@@ -6283,6 +6297,14 @@ impl ReaderState {
     }
 }
 
+#[cfg(feature = "touch-ui")]
+fn settings_only_persisted_change(previous: &ReaderState, next: &ReaderState) -> bool {
+    previous.book_id == next.book_id
+        && previous.chapter == next.chapter
+        && previous.page == next.page
+        && previous.persisted() != next.persisted()
+}
+
 /// Whether a state transition requires persisting a progress record to storage.
 ///
 /// Returns `false` for open commands, chapter jumps, book switches, rollbacks,
@@ -6292,8 +6314,11 @@ pub fn progress_owed(
     next: &ReaderState,
     dispatched: Option<&StorageCommand>,
 ) -> bool {
+    #[cfg(feature = "touch-ui")]
     if has_stale_touch_sd_book(next) {
-        return false;
+        return dispatched.is_none()
+            && next.view == AppView::Settings
+            && settings_only_persisted_change(previous, next);
     }
     match dispatched {
         Some(StorageCommand::OpenBook { .. } | StorageCommand::JumpChapter { .. }) => false,
@@ -15417,6 +15442,8 @@ mod tests {
         );
         assert_eq!(restored.view, AppView::Reading);
         assert_eq!(restored.active_book_epoch, Some(4));
+        assert_eq!(restored.catalog_epoch, 4);
+        assert!(!restored.has_stale_touch_sd_book());
         assert!(matches!(
             storage_command_for_transition(&boot, &restored, 1),
             Some(StorageCommand::OpenBook {
@@ -15424,6 +15451,78 @@ mod tests {
                 ..
             })
         ));
+
+        // If a non-zero catalog_epoch was already observed (e.g. 7 > 4), Restored
+        // preserves it so the stale mismatch remains detectable and Continue routes
+        // through Library instead of reopening the old index.
+        let mut stale_boot = ReaderState::boot();
+        stale_boot.input_model = UiInputModel::TouchFirst;
+        stale_boot.catalog_epoch = 7;
+        let stale_restored = stale_boot.apply_library_event(
+            CTX,
+            LibraryEvent::Restored {
+                book_id: ReaderSource::sd(1).book_id(),
+                catalog_epoch: 4,
+                chapter: 2,
+                page: 30,
+                page_count: 100,
+                reading_orientation: DisplayOrientation::PortraitButtonsLeft as u8,
+                refresh_policy: RefreshPolicy::FastOnly as u8,
+                font_size: FontSize::Medium as u8,
+                line_spacing: LineSpacing::Normal as u8,
+                font_weight: FontWeight::Normal as u8,
+                font_family: FontFamily::Literata as u8,
+                front_buttons: FrontButtons::PagesRight as u8,
+                alignment: 0,
+                image_mode: 0,
+            },
+        );
+        assert_eq!(stale_restored.catalog_epoch, 7);
+        assert_eq!(stale_restored.active_book_epoch, Some(4));
+        assert!(stale_restored.has_stale_touch_sd_book());
+
+        // When Scanned was dropped at boot (catalog_epoch initialized to 4 from
+        // Restored), Home -> Continue and Library return shortcuts treat the
+        // restored SD book as live.
+        let home_restored = {
+            let mut s = ReaderState::boot();
+            s.input_model = UiInputModel::TouchFirst;
+            s.apply_library_event(
+                CTX,
+                LibraryEvent::Restored {
+                    book_id: ReaderSource::sd(1).book_id(),
+                    catalog_epoch: 4,
+                    chapter: 2,
+                    page: 30,
+                    page_count: 100,
+                    reading_orientation: DisplayOrientation::PortraitButtonsLeft as u8,
+                    refresh_policy: RefreshPolicy::FastOnly as u8,
+                    font_size: FontSize::Medium as u8,
+                    line_spacing: LineSpacing::Normal as u8,
+                    font_weight: FontWeight::Normal as u8,
+                    font_family: FontFamily::Literata as u8,
+                    front_buttons: FrontButtons::PagesRight as u8,
+                    alignment: 0,
+                    image_mode: 0,
+                },
+            )
+        };
+        let continued = home_restored.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Reading),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(continued.view, AppView::Reading);
+        let library = continued.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Library),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(library.library_return_origin, ReturnOrigin::Reading);
     }
 
     #[cfg(feature = "touch-ui")]
@@ -15488,6 +15587,35 @@ mod tests {
                 pointer: Some(_),
                 ..
             })
+        ));
+
+        // Global Settings edits remain durable via StoreSettings even while
+        // the TouchFirst SD session is stale, without emitting StoreProgress.
+        let in_settings = invalidated.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(in_settings.view, AppView::Settings);
+        assert!(in_settings.has_stale_touch_sd_book());
+        let updated_settings = in_settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::RefreshPolicy,
+                    value: SettingValue::RefreshPolicy(RefreshPolicy::FullEveryTen),
+                },
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(updated_settings.refresh_policy, RefreshPolicy::FullEveryTen);
+        assert!(progress_owed(&in_settings, &updated_settings, None));
+        assert!(matches!(
+            store_progress_command(&updated_settings),
+            StorageCommand::StoreSettings { state }
+                if state.refresh_policy == RefreshPolicy::FullEveryTen as u8
         ));
     }
 
