@@ -1374,6 +1374,21 @@ pub fn store_global_settings(card: &mut impl Card, settings: app_core::Persisted
             Ok(None) => AppStateRecord::new(0),
             Err(()) => return Err(()),
         };
+        if record.legacy_source_identity && (record.source_hash, record.source_size) != (0, 0) {
+            let Some((hash, size)) = crate::library_sd::migrate_legacy_identity(
+                root,
+                record.source_hash,
+                record.source_size,
+            ) else {
+                // Writing V5 clears the legacy-identity interpretation flag;
+                // refuse rather than losing resume when the legacy identity
+                // cannot be migrated to the current v8 catalog identity.
+                return Err(());
+            };
+            record.source_hash = hash;
+            record.source_size = size;
+            record.legacy_source_identity = false;
+        }
         apply_global_settings(&mut record, settings);
         files::write_state_file(root, record)
     })

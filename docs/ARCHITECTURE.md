@@ -837,9 +837,11 @@ commands or drops progress writes from stale epochs. Any `catalog_epoch` advance
 or `catalog_mismatch` refusal stamps storage's authoritative `catalog_epoch`
 (so a subsequent fresh `RowIsBook` recovers after a dropped `Scanned` event),
 invalidates the Reading/Chapters session to `Library` (or `Home` when empty)
-and requires a fresh book selection, and suppresses `progress_owed` and
-departing-book close-out while invalidated so speculative positions cannot be
-persisted. `OpenBook` separates departing close-out (`previous`) from global
+and requires a fresh book selection, and suppresses book-position saves
+(`StoreProgress`) and departing-book close-out while invalidated so speculative
+positions cannot be persisted (settings-only edits in `AppView::Settings` still
+route through `StoreSettings` to update global preferences in `STATEA`/`STATEB`
+without disturbing book identity or position). `OpenBook` separates departing close-out (`previous`) from global
 pointer persistence (`pointer: Option<PointerSettings>`) so fresh book
 selection after invalidation (or leaving an unreadable book) flushes any
 previously valid `pending_progress` (refusing the open on write failure) and

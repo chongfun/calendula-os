@@ -1473,6 +1473,35 @@ where
     .flatten()
 }
 
+/// Resolve a legacy pre-v8 `(display_path_hash, byte_size)` identity against
+/// the current catalog and return the current v5 `(source_hash, byte_size)`
+/// pair when uniquely matched.
+pub(crate) fn migrate_legacy_identity<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source_hash: u32,
+    byte_size: u32,
+) -> Option<(u32, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let index = find_in_catalog_by_legacy_identity(root, source_hash, byte_size)?;
+    with_catalog_file(root, |file, count| {
+        if usize::from(index) >= count as usize {
+            return Ok(None);
+        }
+        Ok(Some(record_identity(file, usize::from(index))?))
+    })
+    .ok()
+    .flatten()
+}
+
 fn record_identity<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
     file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     index: usize,

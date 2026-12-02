@@ -4475,9 +4475,13 @@ impl ReaderState {
                 self.library_count = count;
                 // A rescan that replaces the catalog can renumber book indices,
                 // so pending `Library/Settings -> Reading` shortcuts must fall
-                // back to Home rather than reopening a shifted index.
+                // back to Home when they refer to an SD book rather than
+                // reopening a shifted index. Keep them when the built-in guide
+                // is active.
                 #[cfg(feature = "touch-ui")]
-                if self.catalog_epoch != catalog_epoch {
+                if self.catalog_epoch != catalog_epoch
+                    && ReaderSource::from_book_id(self.book_id).is_sd()
+                {
                     self.library_return_origin = ReturnOrigin::Home;
                     self.settings_return_origin = ReturnOrigin::Home;
                 }
@@ -6331,6 +6335,29 @@ fn settings_only_persisted_change(previous: &ReaderState, next: &ReaderState) ->
         && previous.persisted() != next.persisted()
 }
 
+#[cfg(feature = "touch-ui")]
+fn touch_settings_persist_when_unreadable(
+    previous: &ReaderState,
+    next: &ReaderState,
+    dispatched: Option<&StorageCommand>,
+) -> bool {
+    dispatched.is_none()
+        && next.view == AppView::Settings
+        && next.input_model == UiInputModel::TouchFirst
+        && ReaderSource::from_book_id(next.book_id).is_sd()
+        && active_book_fence(next).is_some()
+        && settings_only_persisted_change(previous, next)
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn touch_settings_persist_when_unreadable(
+    _previous: &ReaderState,
+    _next: &ReaderState,
+    _dispatched: Option<&StorageCommand>,
+) -> bool {
+    false
+}
+
 /// Whether a state transition requires persisting a progress record to storage.
 ///
 /// Returns `false` for open commands, chapter jumps, book switches, rollbacks,
@@ -6349,7 +6376,11 @@ pub fn progress_owed(
     match dispatched {
         Some(StorageCommand::OpenBook { .. } | StorageCommand::JumpChapter { .. }) => false,
         None if previous.book_id != next.book_id => false,
-        _ => previous.persisted() != next.persisted() && !next.book_unreadable(),
+        _ => {
+            previous.persisted() != next.persisted()
+                && (!next.book_unreadable()
+                    || touch_settings_persist_when_unreadable(previous, next, dispatched))
+        }
     }
 }
 
@@ -12700,7 +12731,7 @@ mod tests {
     /// One of every StorageCommand variant, so the admission table below is
     /// exhaustive by construction: a new variant fails the count assertion
     /// until it is classified here.
-    fn every_storage_command() -> [StorageCommand; 11] {
+    fn every_storage_command() -> [StorageCommand; 12] {
         let persisted = PersistedAppState {
             book_id: 0,
             chapter: 0,
@@ -12769,6 +12800,7 @@ mod tests {
                 state: persisted,
                 catalog_epoch: None,
             },
+            StorageCommand::StoreSettings { state: persisted },
             StorageCommand::LoanSyncMemory,
             StorageCommand::StoreWifiCredentials(credentials),
             StorageCommand::ForgetWifiCredentials,
@@ -12919,7 +12951,9 @@ mod tests {
         for command in every_storage_command() {
             let loan_safe = matches!(
                 command,
-                StorageCommand::StoreProgress { .. } | StorageCommand::StoreWifiCredentials(_)
+                StorageCommand::StoreProgress { .. }
+                    | StorageCommand::StoreSettings { .. }
+                    | StorageCommand::StoreWifiCredentials(_)
             );
             assert_eq!(
                 session.admits(&command),
@@ -12928,7 +12962,7 @@ mod tests {
             );
             admitted += usize::from(loan_safe);
         }
-        assert_eq!(admitted, 2);
+        assert_eq!(admitted, 3);
         assert!(session.admits(&StorageCommand::ReceiveUpload));
         // Notably refused: a second loan of memory that is already gone.
         assert!(!session.admits(&StorageCommand::LoanSyncMemory));
@@ -15578,6 +15612,80 @@ mod tests {
             StorageCommand::StoreSettings { state }
                 if state.refresh_policy == RefreshPolicy::FullEveryTen as u8
         ));
+
+        // Settings edits also stay durable via StoreSettings when the active SD
+        // book is marked unreadable at the current epoch, while Reading changes
+        // remain blocked.
+        let mut unreadable_sd = active;
+        unreadable_sd.unreadable_book = Some(active.book_id);
+        let mut unreadable_reading = unreadable_sd;
+        unreadable_reading.page = 16;
+        assert!(!progress_owed(&unreadable_sd, &unreadable_reading, None));
+        let in_unreadable_settings = unreadable_sd.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 1,
+            },
+        );
+        let updated_unreadable_settings = in_unreadable_settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::RefreshPolicy,
+                    value: SettingValue::RefreshPolicy(RefreshPolicy::FullEveryTen),
+                },
+                frame_epoch: 1,
+            },
+        );
+        assert!(progress_owed(
+            &in_unreadable_settings,
+            &updated_unreadable_settings,
+            None
+        ));
+        assert!(matches!(
+            store_progress_command(&updated_unreadable_settings),
+            StorageCommand::StoreSettings { state }
+                if state.refresh_policy == RefreshPolicy::FullEveryTen as u8
+        ));
+
+        // Folding an empty scan while the built-in guide is active keeps
+        // Library/Settings return-to-Reading shortcuts pointing at the guide.
+        let mut guide = ReaderState::boot();
+        guide.input_model = UiInputModel::TouchFirst;
+        guide.book_id = 1;
+        guide.view = AppView::Reading;
+        guide.chapter = 2;
+        guide.catalog_epoch = 4;
+        let guide_settings = guide.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(guide_settings.settings_return_origin, ReturnOrigin::Reading);
+        let after_empty_scan = guide_settings.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(
+            after_empty_scan.settings_return_origin,
+            ReturnOrigin::Reading
+        );
+        let returned_to_guide = after_empty_scan.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(returned_to_guide.view, AppView::Reading);
+        assert_eq!(returned_to_guide.book_id, 1);
+        assert_eq!(returned_to_guide.chapter, 2);
 
         let mut bezel = active;
         bezel.input_model = UiInputModel::BezelKeys;

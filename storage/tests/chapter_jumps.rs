@@ -555,7 +555,7 @@ fn touch_first_dropped_scanned_catalog_mismatch_exits_library_on_second_back() {
 
 #[cfg(feature = "touch-ui")]
 #[test]
-fn touch_type_sheet_epoch_mismatch_rollback_does_not_save_progress_and_continue_advances_epoch() {
+fn touch_first_delivered_scanned_invalidates_session_and_recovers_after_fresh_selection() {
     let card = Card::blank();
     card.put(HOME, &epub("Second Book", 10, 8));
     let mut device = Device::wake(&card);
@@ -1431,4 +1431,77 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     device.touch(row0);
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.chapter, 280);
+}
+
+#[test]
+fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
+    let book_bytes = epub("Flat Legacy Book", 8, 5);
+    let card = Card::blank();
+    card.put("BOOKS/Flat.epub", &book_bytes);
+    let mut device = Device::wake(&card);
+    let (display_name, size) = {
+        let entry = device
+            .store
+            .catalog_entry(0)
+            .expect("flat catalog entry present");
+        (entry.display_name.clone(), entry.byte_size)
+    };
+    let legacy_hash = proto::cache::legacy_source_hash(&display_name, size)
+        .expect("flat book has a pre-v8 legacy identity");
+
+    let remove_state_files = || {
+        for name in ["READER/STATEA.BIN", "READER/STATEB.BIN", "READER/STATE.BIN"] {
+            if card.read(name).is_some() {
+                card.delete(name);
+            }
+        }
+    };
+    let encode_v4 = |hash: u32| -> [u8; proto::nvm::AppStateRecord::ENCODED_LEN] {
+        let mut record = proto::nvm::AppStateRecord::new(app_core::FIRST_SD_BOOK_ID);
+        record.chapter = 2;
+        record.screen = 7;
+        record.source_hash = hash;
+        record.source_size = size;
+        let mut raw = record.encode();
+        raw[4] = 4;
+        let mut fnv = 0x811C_9DC5u32;
+        for byte in &raw[..32] {
+            fnv ^= *byte as u32;
+            fnv = fnv.wrapping_mul(0x0100_0193);
+        }
+        raw[32..36].copy_from_slice(&fnv.to_le_bytes());
+        raw
+    };
+
+    // An unresolvable legacy identity refuses StoreSettings rather than dropping
+    // legacy interpretation across a V5 rewrite.
+    remove_state_files();
+    card.put_short("READER/STATE.BIN", &encode_v4(legacy_hash ^ 1));
+    let mut bad_settings = device.app.persisted();
+    bad_settings.refresh_policy = app_core::RefreshPolicy::FullEveryTen as u8;
+    assert!(
+        !storage::book_build::store_global_settings(&mut device.card, bad_settings),
+        "unresolvable legacy identity must refuse settings-only V5 rewrite"
+    );
+
+    // A uniquely matched legacy identity migrates to v8 on StoreSettings and
+    // preserves both the updated setting and resume to the original book/position.
+    remove_state_files();
+    card.put_short("READER/STATE.BIN", &encode_v4(legacy_hash));
+    let mut next_settings = device.app.persisted();
+    next_settings.refresh_policy = app_core::RefreshPolicy::FullEveryTen as u8;
+    assert!(storage::book_build::store_global_settings(
+        &mut device.card,
+        next_settings
+    ));
+    device.sleep();
+
+    let woken = Device::wake(&card);
+    assert_eq!(
+        woken.app.refresh_policy,
+        app_core::RefreshPolicy::FullEveryTen
+    );
+    assert_eq!(woken.app.book_id, app_core::FIRST_SD_BOOK_ID);
+    assert_eq!(woken.app.chapter, 2);
+    assert_eq!(woken.app.page, 7);
 }
