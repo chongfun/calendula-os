@@ -5314,6 +5314,7 @@ impl ReaderState {
         self.chapters_expanded = rollback.chapters_expanded;
         #[cfg(feature = "touch-ui")]
         {
+            self.orientation = rollback.orientation;
             if self.view == AppView::Library
                 && rollback.library_browse_epoch != self.library_browse_epoch
             {
@@ -5348,7 +5349,14 @@ impl ReaderState {
                 ReturnOrigin::Home
             };
             self.reading_overlay = rollback.reading_overlay;
-            self.orientation = rollback.orientation;
+            if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library {
+                self.selection = self.selection.min(self.library_count.saturating_sub(1));
+                self.touch_viewport_start = clamp_page_start(
+                    usize::from(self.touch_viewport_start),
+                    usize::from(self.library_count),
+                    touch_library_visible_rows(is_portrait(self.orientation)),
+                ) as u16;
+            }
             self.font_size = rollback.font_size;
             self.line_spacing = rollback.line_spacing;
             self.font_weight = rollback.font_weight;
@@ -15610,6 +15618,45 @@ mod tests {
         assert_eq!(restored.selection, 14);
         assert_eq!(restored.touch_viewport_start, 10);
         assert_eq!(restored.library_return_selection, None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn restore_after_failed_open_clamps_shrunk_library_in_restored_orientation() {
+        let mut origin = in_library(24, 30);
+        origin.input_model = UiInputModel::TouchFirst;
+        origin.orientation = DisplayOrientation::PortraitButtonsLeft;
+        origin.touch_viewport_start = 20;
+        let rollback = origin.open_rollback();
+
+        for count in [14, 0] {
+            let mut opening = origin;
+            opening.view = AppView::Reading;
+            opening.orientation = DisplayOrientation::LandscapeButtonsBottom;
+            let updated = opening.apply_library_event(
+                CTX,
+                LibraryEvent::Scanned {
+                    count,
+                    catalog_epoch: origin.catalog_epoch,
+                },
+            );
+            assert_eq!(updated.library_browse_epoch, origin.library_browse_epoch);
+            let restored = updated.restore_after_failed_open(rollback);
+            assert_eq!(restored.view, AppView::Library);
+            assert_eq!(restored.orientation, origin.orientation);
+            assert_eq!(restored.selection, count.saturating_sub(1));
+            assert_eq!(restored.touch_viewport_start, if count == 0 { 0 } else { 10 });
+            assert_eq!(
+                restored.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::ListPageNext,
+                        frame_epoch: 0,
+                    },
+                ),
+                restored
+            );
+        }
     }
 
     #[cfg(feature = "touch-ui")]

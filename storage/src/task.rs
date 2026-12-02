@@ -1539,6 +1539,7 @@ fn resolve_pending_place(
     let Some(reader_page) = reader_page else {
         if let Some(waiting) = pending_place.as_mut() {
             waiting.stopped = true;
+            waiting.paused_away = true;
         }
         return PlaceOutcome::Waiting;
     };
@@ -1801,6 +1802,10 @@ pub struct PendingPlace {
     /// still cannot write that page over the stored one, and the settle
     /// slices stop being scheduled for it.
     stopped: bool,
+    /// Stopped solely because the reader left Reading. A fenced exact return
+    /// may resume this wait, but not one that reached its target or exhausted
+    /// its retry budget.
+    paused_away: bool,
     /// Whether the reader chose the place, as a jump to a chapter the walk
     /// has not reached does. A restore's place is the one already on the
     /// card, so the page it reaches is held like the landing. A chosen place
@@ -2402,6 +2407,16 @@ pub fn handle_storage_command(
             // Read at the saved-position step and spent at the section load,
             // which is where a place first has a pagination to resolve in.
             let mut opening_place: Option<book_build::SavedPlace> = None;
+            let exact_return = matches!(
+                command,
+                StorageCommand::OpenBook {
+                    previous: None,
+                    pointer: None,
+                    resolve_place: false,
+                    resume_at_start: false,
+                    ..
+                }
+            );
             loop {
                 match open.next() {
                     OpenAction::CloseOutDeparting(previous) => {
@@ -2469,8 +2484,10 @@ pub fn handle_storage_command(
                         // a page raises one, and ending the place here would
                         // have the restore cancel itself. An overtaken place
                         // is retired in `resolve_pending_place`, where the
-                        // reader's own move can be told apart.
-                        if !open.is_extend() {
+                        // reader's own move can be told apart. A fenced exact
+                        // return also continues the same session; validate its
+                        // hold below once the current catalog entry is staged.
+                        if !open.is_extend() && !exact_return {
                             *pending_place = None;
                         }
                         // Read this book's catalog record into the active-entry
@@ -2479,6 +2496,17 @@ pub fn handle_storage_command(
                         // the list window. A failure leaves the entry unset and
                         // the open falls through to the usual bad-index error.
                         crate::library_sd::load_active_entry(card, sd_library, index as usize);
+                        if exact_return
+                            && pending_place.as_ref().is_some_and(|waiting| {
+                                waiting.index != index
+                                    || waiting.source_identity
+                                        != source_identity(sd_library, book_id)
+                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
+                                        != app_core::storage_loop::HoldVerdict::Held
+                            })
+                        {
+                            *pending_place = None;
+                        }
                         // Adopt the command's type settings before the RAM fast
                         // path: a settings change drops the loaded page
                         // coverage, so the request falls through to the cache
@@ -2713,8 +2741,30 @@ pub fn handle_storage_command(
                                 place,
                                 refusals: 0,
                                 stopped: reached,
+                                paused_away: false,
                                 chosen: false,
                             });
+                        }
+                        if exact_return {
+                            if let Some(waiting) = pending_place.as_mut() {
+                                if landed_nothing {
+                                    // No page was recovered. Keep the persistence
+                                    // guard but do not send a later move into the
+                                    // unreadable session.
+                                    waiting.stopped = true;
+                                    waiting.paused_away = false;
+                                } else if open.target_page() != page {
+                                    // The load's fallback is not a reader choice.
+                                    waiting.hold.settled_on(u32::from(open.target_page()));
+                                    waiting.stopped = true;
+                                    waiting.paused_away = false;
+                                } else if waiting.paused_away {
+                                    // Resume only a wait paused by leaving Reading,
+                                    // retaining its original identity and retry count.
+                                    waiting.stopped = false;
+                                    waiting.paused_away = false;
+                                }
+                            }
                         }
                         if landed_nothing {
                             open.section_failed();
@@ -3086,6 +3136,7 @@ pub fn handle_storage_command(
                 },
                 refusals: 0,
                 stopped: false,
+                paused_away: false,
                 chosen: true,
             });
         }

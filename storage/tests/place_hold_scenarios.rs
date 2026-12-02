@@ -195,6 +195,59 @@ fn waiting_in_one_session(card: &Card) -> (Device, u32, PositionFile, BookId) {
     (device, deep, position, id)
 }
 
+/// Same-session TouchFirst returns retain the hold even if the background
+/// walk has finished while the reader was away. Test both immediate sleep
+/// (which flushes the landing page) and continued deferred resolution.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_exact_returns_keep_and_resume_the_pending_place() {
+    use app_core::{touch::UiAction, UiInputModel};
+
+    for view in [AppView::Library, AppView::Settings] {
+        for sleep_at_landing in [true, false] {
+            let card = shelf();
+            let (mut device, deep, position, id) = waiting_in_one_session(&card);
+            let PlaceRead::Found(place) = stored_place(&card, id) else {
+                panic!("the place is on the card");
+            };
+            let landed = device.app.page;
+            device.app.input_model = UiInputModel::TouchFirst;
+            device.touch_only(UiAction::OpenView(view));
+            device.run_queued();
+            assert_eq!(device.app.view, view);
+            // Exercise the paused case as well as the immediate return:
+            // let the walk finish with no Reading frame to move.
+            if !sleep_at_landing {
+                device.settle();
+                assert!(device.task.pending_place.is_some());
+            }
+            while device.app.view == AppView::Library && device.app.library_depth > 0 {
+                device.touch_only(UiAction::Back);
+                device.run_queued();
+            }
+            device.touch_only(UiAction::Back);
+            device.run_queued();
+            assert_eq!(device.app.view, AppView::Reading);
+            assert_eq!(device.app.page, landed, "{:?}", device.log);
+            assert!(
+                device.task.pending_place.is_some(),
+                "the return kept the hold"
+            );
+
+            if !sleep_at_landing {
+                device.settle();
+                assert_eq!(device.app.page, deep, "{:?}", device.log);
+            }
+            device.sleep();
+            let PlaceRead::Found(after) = stored_place(&card, id) else {
+                panic!("the place is gone");
+            };
+            assert_eq!(after.anchor, place.anchor);
+            assert_eq!(position.page(&card), Some(deep));
+        }
+    }
+}
+
 /// Waiting on the walk, the reader picks the other book. The close-out is at
 /// the landing page, so it may write neither the place nor the position there.
 #[test]

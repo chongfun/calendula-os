@@ -832,7 +832,11 @@ close-out when returning to an unchanged reading book while still fencing
 if the catalog changed). An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:
 `resume_at_start: false` prevents the open sequence from interpreting zero
-as a request to load an older saved place. Layout changes still resolve the
+as a request to load an older saved place. The exact return also preserves
+a matching pending logical-place hold (book, source identity and held page),
+re-arming deferred resolution only if it was paused by leaving Reading.
+The provisional landing must not overwrite the saved anchor on sleep.
+Layout changes still resolve the
 stored logical anchor; cold Continue and actual row selection retain resume
 behavior. Under `TouchFirst`, every SD reader command
 (`OpenBook`, `ExtendSection`, `LoadChapters`, `JumpChapter`, and
