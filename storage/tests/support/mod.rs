@@ -1101,6 +1101,7 @@ impl Device {
                 type_settings,
                 portrait,
                 previous,
+                pointer,
                 catalog_epoch,
                 resolve_place,
             } => StorageCommand::OpenBook {
@@ -1112,6 +1113,7 @@ impl Device {
                 type_settings,
                 portrait,
                 previous,
+                pointer,
                 catalog_epoch: catalog_fence.or(catalog_epoch),
                 resolve_place,
             },

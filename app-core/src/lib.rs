@@ -1040,9 +1040,16 @@ pub enum StorageCommand {
         /// Paginate into the portrait page box. Rides beside the type
         /// settings because it changes wrap points the same way.
         portrait: bool,
-        /// The departing book's final position, when this open changes books.
-        /// `None` re-opens the book already active, which owes nothing.
+        /// The departing book's final position, when this open must close out a
+        /// departing book before staging the new one. `None` when re-opening
+        /// the already-active book or when departing close-out must be skipped
+        /// (e.g. leaving an unreadable or invalidated `TouchFirst` book).
         previous: Option<PersistedAppState>,
+        /// Non-typography settings for updating the global state pointer
+        /// (`STATEA`/`STATEB`) when this open completes, decoupled from
+        /// departing close-out (`previous`). `Some` on book switches and
+        /// in-place relayouts; `None` when re-opening the active book.
+        pointer: Option<PointerSettings>,
         /// Resolve the copy's stored place rather than opening at the page
         /// this command carries.
         ///
@@ -1893,6 +1900,19 @@ const fn has_stale_touch_sd_book(_state: &ReaderState) -> bool {
     false
 }
 
+#[cfg(feature = "touch-ui")]
+fn has_epoch_mismatched_touch_sd_book(previous: &ReaderState, next: &ReaderState) -> bool {
+    previous.input_model == UiInputModel::TouchFirst
+        && ReaderSource::from_book_id(previous.book_id).is_sd()
+        && next.catalog_epoch != 0
+        && previous.active_book_epoch != Some(next.catalog_epoch)
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn has_epoch_mismatched_touch_sd_book(_previous: &ReaderState, _next: &ReaderState) -> bool {
+    false
+}
+
 pub fn storage_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
@@ -1959,13 +1979,19 @@ pub fn storage_command_for_transition(
         // switch owes rides in this command.
         //
         // Unless the book being left could not be read or its `TouchFirst`
-        // session was already invalidated after a catalog change. Its real
-        // position was already flushed before the catalog rebuild; writing a
-        // speculative page advance or chapter jump accumulated after a
-        // dropped `Scanned` would overwrite the saved position on disk.
-        let skip_departing = previous.book_unreadable() || has_stale_touch_sd_book(previous);
+        // session was already invalidated after a catalog change (or lags the
+        // arriving catalog epoch). Its real position was already flushed before
+        // the catalog rebuild; writing a speculative position accumulated after
+        // a dropped `Scanned` would overwrite the saved position on disk. Still
+        // carry `pointer` so the newly selected book updates STATEA/B.
+        let skip_departing = previous.book_unreadable()
+            || has_stale_touch_sd_book(previous)
+            || has_epoch_mismatched_touch_sd_book(previous, next);
         let departing = (!skip_departing).then(|| departing_record(previous, next));
-        return Some(open_book_command(next, index, request_id, departing, fence));
+        let pointer = Some(PointerSettings::from_persisted(next.persisted()));
+        return Some(open_book_command(
+            next, index, request_id, departing, pointer, fence,
+        ));
     }
 
     if previous.view != AppView::Reading {
@@ -2005,7 +2031,9 @@ pub fn storage_command_for_transition(
         // without loading anything. Entering Reading always requests
         // the section; an already-loaded book answers from RAM without
         // an SD session.
-        return Some(open_book_command(next, index, request_id, None, fence));
+        return Some(open_book_command(
+            next, index, request_id, None, None, fence,
+        ));
     }
 
     if previous.layout_stamp() != next.layout_stamp() {
@@ -2016,6 +2044,7 @@ pub fn storage_command_for_transition(
         // refused close-out while `OpenSequence::pointer_record` applies
         // `next.type_settings()` to the global state pointer on success.
         let departing = (!previous.book_unreadable()).then(|| previous.persisted());
+        let pointer = Some(PointerSettings::from_persisted(next.persisted()));
         let relayout_fence = active_book_fence(previous);
         if touch_first && relayout_fence.is_none() {
             return None;
@@ -2025,6 +2054,7 @@ pub fn storage_command_for_transition(
             index,
             request_id,
             departing,
+            pointer,
             relayout_fence,
         ));
     }
@@ -2159,6 +2189,7 @@ pub fn open_book_command(
     index: u16,
     request_id: u32,
     previous: Option<PersistedAppState>,
+    pointer: Option<PointerSettings>,
     catalog_epoch: Option<u32>,
 ) -> StorageCommand {
     StorageCommand::OpenBook {
@@ -2171,6 +2202,7 @@ pub fn open_book_command(
         type_settings: state.type_settings(),
         portrait: is_portrait(state.orientation),
         previous,
+        pointer,
         // The page in hand was counted under another layout, so it names
         // nothing in the one this open adopts. The stored place is the only
         // thing that still means where the reader was.
@@ -3474,6 +3506,36 @@ pub struct PersistedAppState {
     pub source_size: u32,
 }
 
+/// Non-typography device settings carried by [`StorageCommand::OpenBook`]
+/// when a successful open must point the global state file (`STATEA`/`STATEB`)
+/// at the newly opened book, separate from departing-book close-out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerSettings {
+    pub shell_orientation: u8,
+    pub reading_orientation: u8,
+    pub refresh_policy: u8,
+    pub front_buttons: u8,
+    pub image_mode: u8,
+    pub frontlight_available: bool,
+    pub frontlight_brightness: u8,
+    pub frontlight_warmth: u8,
+}
+
+impl PointerSettings {
+    pub const fn from_persisted(state: PersistedAppState) -> Self {
+        Self {
+            shell_orientation: state.shell_orientation,
+            reading_orientation: state.reading_orientation,
+            refresh_policy: state.refresh_policy,
+            front_buttons: state.front_buttons,
+            image_mode: state.image_mode,
+            frontlight_available: state.frontlight_available,
+            frontlight_brightness: state.frontlight_brightness,
+            frontlight_warmth: state.frontlight_warmth,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReducerContext {
     pub builtin_book_count: u8,
@@ -4711,12 +4773,14 @@ impl ReaderState {
                 index,
                 catalog_epoch,
             } => {
-                // The row was resolved against a catalog the app may since
-                // have been told was replaced, in which case the number it
-                // carries names some other book. The open the transition
-                // below owes is fenced too, because this event can arrive
-                // before the `Scanned` that would have caught it here.
-                let fresh = catalog_epoch == self.catalog_epoch;
+                // The row was resolved against storage's current catalog. A
+                // response from an older epoch (prior to a rebuild the app has
+                // already folded) is stale and rejected, whereas a matching
+                // response at the same or newer epoch (e.g. when `Scanned` was
+                // dropped while browsing Library) synchronizes `catalog_epoch`.
+                // The OpenBook that follows still carries `catalog_epoch` so
+                // storage can refuse any rebuild that lands afterward.
+                let fresh = (catalog_epoch.wrapping_sub(self.catalog_epoch) as i32) >= 0;
                 // Both readings answer one request, so both check that it is
                 // the one still being waited on. A stale answer to a press
                 // the reader has already moved past would otherwise end a
@@ -4727,11 +4791,13 @@ impl ReaderState {
                     self.library_browse = LibraryBrowse::Idle;
                 }
                 if fresh && mine {
+                    self.catalog_epoch = catalog_epoch;
                     self.library_browse = LibraryBrowse::Idle;
                     #[cfg(feature = "touch-ui")]
                     {
                         self.abandoned_folder_selection = None;
                         self.active_book_epoch = Some(catalog_epoch);
+                        self.library_return_origin = ReturnOrigin::Home;
                     }
                     // What Confirm used to do the moment it was pressed, now
                     // that the row has a catalog number. The transition into
@@ -7386,7 +7452,7 @@ mod tests {
             "and the restore adopts a page it did not count"
         );
 
-        match open_book_command(&restored, 2, 1, None, None) {
+        match open_book_command(&restored, 2, 1, None, None, None) {
             StorageCommand::OpenBook { resolve_place, .. } => assert!(
                 resolve_place,
                 "the page came off the card, so the place decides where to open"
@@ -7460,7 +7526,7 @@ mod tests {
         let turned = reading(1, 3, 89);
         let arriving = reading(2, 0, 0);
         let extend = extend_section_command(&turned, 1, 1);
-        let open = open_book_command(&arriving, 2, 1, Some(reading_a.persisted()), None);
+        let open = open_book_command(&arriving, 2, 1, Some(reading_a.persisted()), None, None);
         let jump = StorageCommand::JumpChapter {
             request_id: 1,
             book_id: reading_a.book_id,
@@ -7490,7 +7556,7 @@ mod tests {
         // in hand is provisional and writing it would overwrite the place the
         // open is about to resolve.
         let reselected = reading(1, 0, 0);
-        let reopen = open_book_command(&reselected, 1, 1, None, None);
+        let reopen = open_book_command(&reselected, 1, 1, None, None, None);
         assert!(
             !progress_owed(&reading_a, &reselected, Some(&reopen)),
             "an open owns its landing whether or not the book changed"
@@ -9651,7 +9717,7 @@ mod tests {
         let mut state = reading(0, 3, 120);
         state.stamp_page_layout();
         assert!(
-            !resolves_place(&open_book_command(&state, 0, 1, None, None)),
+            !resolves_place(&open_book_command(&state, 0, 1, None, None, None)),
             "nothing has changed, so the page in hand still counts"
         );
 
@@ -9664,7 +9730,7 @@ mod tests {
         );
         assert_eq!(changed.page, 120, "the app still holds the old number");
         assert!(
-            resolves_place(&open_book_command(&changed, 0, 1, None, None)),
+            resolves_place(&open_book_command(&changed, 0, 1, None, None, None)),
             "and the open must not open at it"
         );
     }
@@ -9681,7 +9747,7 @@ mod tests {
         let changed = apply_setting(state);
         assert_ne!(changed.line_spacing, state.line_spacing);
         assert!(resolves_place(&open_book_command(
-            &changed, 0, 1, None, None
+            &changed, 0, 1, None, None, None
         )));
     }
 
@@ -9694,11 +9760,13 @@ mod tests {
         state.selection = 2;
         state.view = AppView::Settings;
         let there = apply_setting(state);
-        assert!(resolves_place(&open_book_command(&there, 0, 1, None, None)));
+        assert!(resolves_place(&open_book_command(
+            &there, 0, 1, None, None, None
+        )));
         let back = apply_setting(there);
         assert_eq!(back.font_weight, state.font_weight, "back where it started");
         assert!(
-            !resolves_place(&open_book_command(&back, 0, 1, None, None)),
+            !resolves_place(&open_book_command(&back, 0, 1, None, None, None)),
             "so the page counted under that layout is good again"
         );
     }
@@ -9950,17 +10018,17 @@ mod tests {
     #[test]
     fn an_open_that_can_be_refused_says_so() {
         let state = in_library(0, 3);
-        let plain = open_book_command(&state, 0, 1, None, None);
+        let plain = open_book_command(&state, 0, 1, None, None, None);
         assert!(
             plain.open_may_refuse(),
             "nothing to close out and no catalog named, and the Wi-Fi loan still refuses it"
         );
         assert!(
-            open_book_command(&state, 0, 1, Some(state.persisted()), None).open_may_refuse(),
+            open_book_command(&state, 0, 1, Some(state.persisted()), None, None).open_may_refuse(),
             "a switch leaves the reader between two books"
         );
         assert!(
-            open_book_command(&state, 0, 1, None, Some(EPOCH)).open_may_refuse(),
+            open_book_command(&state, 0, 1, None, None, Some(EPOCH)).open_may_refuse(),
             "a named catalog can be refused for having been replaced"
         );
         assert!(
@@ -12616,6 +12684,7 @@ mod tests {
                 type_settings: TypeSettings::DEFAULT,
                 portrait: false,
                 previous: None,
+                pointer: None,
                 resolve_place: false,
             },
             StorageCommand::ExtendSection {
@@ -15414,7 +15483,94 @@ mod tests {
         next_pick.active_book_epoch = Some(5);
         assert!(matches!(
             storage_command_for_transition(&invalidated, &next_pick, 9),
-            Some(StorageCommand::OpenBook { previous: None, .. })
+            Some(StorageCommand::OpenBook {
+                previous: None,
+                pointer: Some(_),
+                ..
+            })
         ));
+    }
+
+    #[test]
+    fn row_is_book_accepts_newer_epoch_after_dropped_scanned_and_rejects_older() {
+        let base = press(in_library(1, 3), Button::Confirm);
+        let req = base.library_browse.request_id().expect("a move is out");
+        assert_eq!(base.catalog_epoch, EPOCH);
+
+        // An older epoch response is rejected and clears LibraryBrowse::Idle.
+        let older = base.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: req,
+                index: 1,
+                catalog_epoch: EPOCH - 1,
+            },
+        );
+        assert_eq!(older.view, AppView::Library);
+        assert_eq!(older.catalog_epoch, EPOCH);
+        assert!(older.library_browse.is_idle());
+
+        // An unmatched request_id response never mutates catalog_epoch or opens.
+        let unmatched = base.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: req.wrapping_add(1),
+                index: 1,
+                catalog_epoch: EPOCH + 5,
+            },
+        );
+        assert_eq!(unmatched.view, AppView::Library);
+        assert_eq!(unmatched.catalog_epoch, EPOCH);
+        assert_eq!(unmatched.library_browse, base.library_browse);
+
+        // A matching newer epoch response (when `Scanned` was dropped) adopts
+        // the authoritative epoch and opens the selected book cleanly.
+        #[cfg(feature = "touch-ui")]
+        let mut touch_base = base;
+        #[cfg(feature = "touch-ui")]
+        {
+            touch_base.input_model = UiInputModel::TouchFirst;
+            touch_base.library_return_origin = ReturnOrigin::Reading;
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        let touch_base = base;
+
+        let newer = touch_base.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: req,
+                index: 2,
+                catalog_epoch: EPOCH + 3,
+            },
+        );
+        assert_eq!(newer.view, AppView::Reading);
+        assert_eq!(newer.book_id, ReaderSource::sd(2).book_id());
+        assert_eq!(newer.catalog_epoch, EPOCH + 3);
+        assert!(newer.library_browse.is_idle());
+        #[cfg(feature = "touch-ui")]
+        {
+            assert_eq!(newer.active_book_epoch, Some(EPOCH + 3));
+            assert_eq!(newer.library_return_origin, ReturnOrigin::Home);
+        }
+
+        // Wraparound across u32::MAX -> 0 is treated as forward progress.
+        let mut wrap_base = in_library(1, 3);
+        wrap_base.catalog_epoch = u32::MAX;
+        wrap_base.library_browse = LibraryBrowse::Choosing {
+            index: 1,
+            request_id: 42,
+            browse_epoch: EPOCH,
+            rescanning: false,
+        };
+        let wrapped = wrap_base.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: 42,
+                index: 0,
+                catalog_epoch: 0,
+            },
+        );
+        assert_eq!(wrapped.view, AppView::Reading);
+        assert_eq!(wrapped.catalog_epoch, 0);
     }
 }

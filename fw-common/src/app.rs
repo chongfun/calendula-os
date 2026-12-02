@@ -1716,6 +1716,7 @@ fn dispatch_transition_storage(
             type_settings,
             portrait,
             previous,
+            pointer,
             catalog_epoch,
             resolve_place,
         }) => Some(StorageCommand::OpenBook {
@@ -1727,6 +1728,7 @@ fn dispatch_transition_storage(
             type_settings,
             portrait,
             previous,
+            pointer,
             // The event is the better witness: it carries the epoch the row
             // was resolved in, including for a row naming the book already
             // being read, which the state diff cannot tell from staying put.

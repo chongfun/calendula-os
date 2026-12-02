@@ -2686,6 +2686,7 @@ pub fn handle_storage_command(
                         }
                     }
                     OpenAction::StorePointer(state) => {
+                        sd_library.set_image_mode(state.image_mode);
                         let record = record_for_persisted(sd_library, state);
                         let stored = book_build::store_global_state(card, record);
                         if stored {

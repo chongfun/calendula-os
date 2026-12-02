@@ -824,3 +824,142 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
         assert_eq!(device.app.chapter, saved_chapter);
     }
 }
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_fresh_selection_after_invalidation_persists_global_pointer_on_sleep() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(2);
+    device.settle();
+    let saved_page = device.app.page;
+    let saved_chapter = device.app.chapter;
+
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    device.run_refresh_dropping_scanned();
+
+    // Trigger session invalidation via a stale PageNext refusal without writing
+    // speculative progress to disk.
+    device.touch_only(app_core::touch::UiAction::PageNext);
+    device.run_queued();
+    device.settle();
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
+    let new_epoch = device.app.catalog_epoch;
+    assert_eq!(
+        card.session(reader_cache::files::read_state_file)
+            .map(|record| (record.chapter, record.screen)),
+        Some((saved_chapter, saved_page))
+    );
+
+    // Select the unread book fresh and immediately sleep without turning a page.
+    while device.app.library_depth > 0 {
+        device.touch(app_core::touch::UiAction::Back);
+    }
+    let first_row = device
+        .rows()
+        .iter()
+        .position(|row| row == "00-First.epub")
+        .expect("00-First.epub present at root");
+    device.touch(app_core::touch::UiAction::ListRow {
+        view: AppView::Library,
+        row: first_row as u8,
+        toggle_expand: false,
+    });
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.book_id, app_core::ReaderSource::sd(0).book_id());
+    assert_eq!(device.app.page, 0);
+    assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+
+    device.sleep();
+
+    // Waking restores the newly selected unread book, and reopening Second Book
+    // restores its exact saved chapter/page rather than any speculative advance.
+    let mut woken = Device::wake(&card);
+    assert_eq!(woken.app.book_id, app_core::ReaderSource::sd(0).book_id());
+    assert_eq!(woken.app.page, 0);
+
+    woken.open_library();
+    if woken.app.library_depth == 0 {
+        woken.choose("86");
+    }
+    woken.choose(BOOK);
+    woken.settle();
+    assert_eq!(woken.app.view, AppView::Reading);
+    assert_eq!(woken.app.chapter, saved_chapter);
+    assert_eq!(woken.app.page, saved_page);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_dropped_scanned_in_library_allows_direct_book_selection() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    device.turn(2);
+    device.settle();
+    let old_epoch = device.app.catalog_epoch;
+    let saved_page = device.app.page;
+    let saved_chapter = device.app.chapter;
+
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
+    assert_eq!(device.app.view, AppView::Library);
+
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    device.run_refresh_dropping_scanned();
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.catalog_epoch, old_epoch);
+
+    let log_before = device.log.len();
+    while device.app.library_depth > 0 {
+        device.touch(app_core::touch::UiAction::Back);
+    }
+    let first_row = device
+        .rows()
+        .iter()
+        .position(|row| row == "00-First.epub")
+        .expect("00-First.epub present at root");
+    device.touch(app_core::touch::UiAction::ListRow {
+        view: AppView::Library,
+        row: first_row as u8,
+        toggle_expand: false,
+    });
+    device.settle();
+
+    assert!(
+        !device.log[log_before..]
+            .iter()
+            .any(|event| matches!(event, LibraryEvent::BookOpenFailed { .. })),
+        "direct Library selection must recover via RowIsBook without failing first: {:?}",
+        &device.log[log_before..]
+    );
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_ne!(device.app.catalog_epoch, old_epoch);
+    assert_eq!(device.app.active_book_epoch, Some(device.app.catalog_epoch));
+    assert_eq!(device.app.book_id, app_core::ReaderSource::sd(0).book_id());
+
+    device.sleep();
+    let mut woken = Device::wake(&card);
+    assert_eq!(woken.app.book_id, app_core::ReaderSource::sd(0).book_id());
+
+    woken.open_library();
+    if woken.app.library_depth == 0 {
+        woken.choose("86");
+    }
+    woken.choose(BOOK);
+    woken.settle();
+    assert_eq!(woken.app.chapter, saved_chapter);
+    assert_eq!(woken.app.page, saved_page);
+}

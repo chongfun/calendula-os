@@ -635,10 +635,10 @@ pub struct OpenSequence {
     page: u16,
     type_settings: TypeSettings,
     portrait: bool,
-    /// Set only for an open that changes books; also the base record the global
-    /// pointer is built from, so device-wide reader settings carry across the
-    /// switch instead of resetting to defaults.
-    previous: Option<PersistedAppState>,
+    /// Non-typography global settings carried by `OpenBook::pointer` (or falling
+    /// back to `previous`), stored when `OpenSequence::StorePointer` updates
+    /// STATEA/B even if departing close-out (`OpenPhase::CloseOut`) was skipped.
+    pointer: Option<crate::PointerSettings>,
     /// A bare selection (chapter 0, page 0) of a book, which resumes from that
     /// book's own saved position. Extends never resume.
     resumable: bool,
@@ -681,6 +681,7 @@ impl OpenSequence {
             type_settings,
             portrait,
             previous,
+            pointer,
             resolve_place,
         ) = match *command {
             StorageCommand::OpenBook {
@@ -692,6 +693,7 @@ impl OpenSequence {
                 type_settings,
                 portrait,
                 previous,
+                pointer,
                 catalog_epoch: _,
                 resolve_place,
             } => (
@@ -703,6 +705,7 @@ impl OpenSequence {
                 type_settings,
                 portrait,
                 previous,
+                pointer.or_else(|| previous.map(crate::PointerSettings::from_persisted)),
                 resolve_place,
             ),
             // An extend stays inside the book already loaded and owes
@@ -725,6 +728,7 @@ impl OpenSequence {
                 target_pages,
                 type_settings,
                 portrait,
+                None,
                 None,
                 false,
             ),
@@ -753,7 +757,7 @@ impl OpenSequence {
             page: target_pages,
             type_settings,
             portrait,
-            previous,
+            pointer,
             resumable,
             resumed: false,
             resolve_place,
@@ -794,49 +798,42 @@ impl OpenSequence {
     }
 
     /// The global state record for the book now open: this book, at the position
-    /// the open landed on, over the non-typography settings the app was already
-    /// carrying and the typography settings this open adopted.
-    ///
-    /// Keeping `self.previous` at the departing layout preserves the old state
-    /// in `pending_progress` if `CloseOutDeparting` is refused, while stamping
-    /// `self.type_settings` here ensures an in-place layout change writes the
-    /// new typography to the global pointer on success so it survives reboot.
+    /// the open landed on, over the non-typography settings carried in `pointer`
+    /// and the typography settings this open adopted.
     const fn pointer_record(&self) -> PersistedAppState {
-        let base = match self.previous {
-            Some(previous) => previous,
-            // Unreachable: the pointer only moves for an open that changes
-            // books, which is the only case that carries departing state.
-            None => PersistedAppState {
-                book_id: self.book_id,
-                chapter: self.chapter,
-                screen: 0,
+        let pointer = match self.pointer {
+            Some(pointer) => pointer,
+            // Unreachable: StorePointer is only reached when `self.pointer.is_some()`.
+            None => crate::PointerSettings {
                 shell_orientation: 0,
                 reading_orientation: 0,
                 refresh_policy: 0,
-                font_size: 0,
-                line_spacing: 0,
-                font_weight: 0,
-                font_family: 0,
                 front_buttons: 0,
-                alignment: 0,
                 image_mode: 0,
                 frontlight_available: false,
                 frontlight_brightness: 0,
                 frontlight_warmth: 0,
-                source_hash: 0,
-                source_size: 0,
             },
         };
         PersistedAppState {
             book_id: self.book_id,
             chapter: self.chapter,
             screen: self.page as u32,
+            shell_orientation: pointer.shell_orientation,
+            reading_orientation: pointer.reading_orientation,
+            refresh_policy: pointer.refresh_policy,
             font_size: self.type_settings.size as u8,
             line_spacing: self.type_settings.spacing as u8,
             font_weight: self.type_settings.weight as u8,
             font_family: self.type_settings.family as u8,
+            front_buttons: pointer.front_buttons,
             alignment: self.type_settings.alignment as u8,
-            ..base
+            image_mode: pointer.image_mode,
+            frontlight_available: pointer.frontlight_available,
+            frontlight_brightness: pointer.frontlight_brightness,
+            frontlight_warmth: pointer.frontlight_warmth,
+            source_hash: 0,
+            source_size: 0,
         }
     }
 
@@ -903,7 +900,7 @@ impl OpenSequence {
 
     /// The section covering the target page is resident.
     pub fn section_loaded(&mut self) {
-        self.phase = if self.previous.is_some() {
+        self.phase = if self.pointer.is_some() {
             OpenPhase::StorePointer
         } else {
             OpenPhase::Announce
@@ -1367,6 +1364,7 @@ mod tests {
             type_settings: SETTINGS,
             portrait: false,
             previous,
+            pointer: previous.map(crate::PointerSettings::from_persisted),
             resolve_place: false,
         }
     }
@@ -1527,6 +1525,7 @@ mod tests {
             type_settings: TypeSettings::default(),
             portrait: false,
             previous: None,
+            pointer: None,
             resolve_place: false,
         }
     }
@@ -1708,6 +1707,8 @@ mod tests {
                 font_weight: SETTINGS.weight as u8,
                 font_family: SETTINGS.family as u8,
                 alignment: SETTINGS.alignment as u8,
+                source_hash: 0,
+                source_size: 0,
                 ..departing
             }
         );
@@ -1730,6 +1731,7 @@ mod tests {
             },
             portrait: false,
             previous: Some(previous),
+            pointer: None,
             resolve_place: true,
         };
         let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
@@ -1777,6 +1779,7 @@ mod tests {
             },
             portrait: false,
             previous: Some(previous),
+            pointer: None,
             resolve_place: true,
         };
         let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
@@ -1810,6 +1813,93 @@ mod tests {
             OpenAction::Announce { position, .. } => assert_eq!(position, None),
             other => panic!("expected Announce, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pointer_only_open_skips_close_out_and_stores_pointer_with_settings() {
+        let pointer_settings = crate::PointerSettings {
+            shell_orientation: 1,
+            reading_orientation: 2,
+            refresh_policy: 2,
+            front_buttons: 1,
+            image_mode: 1,
+            frontlight_available: true,
+            frontlight_brightness: 45,
+            frontlight_warmth: 30,
+        };
+        let target_book = ReaderSource::sd(3).book_id();
+        let command = StorageCommand::OpenBook {
+            request_id: 11,
+            book_id: target_book,
+            index: 3,
+            catalog_epoch: Some(7),
+            chapter: 0,
+            target_pages: 0,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: true,
+            previous: None,
+            pointer: Some(pointer_settings),
+            resolve_place: false,
+        };
+        let mut open = OpenSequence::begin(&command, 11, 7).expect("an open");
+
+        assert!(matches!(
+            open.next(),
+            OpenAction::StageBook { index: 3, .. }
+        ));
+        open.staged();
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSavedPosition { index: 3 }
+        ));
+        open.saved_position(Some((2, 18)));
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSection {
+                index: 3,
+                chapter: 2,
+                page: 18
+            }
+        ));
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(record) => {
+                assert_eq!(record.book_id, target_book);
+                assert_eq!(record.chapter, 2);
+                assert_eq!(record.screen, 18);
+                assert_eq!(record.shell_orientation, pointer_settings.shell_orientation);
+                assert_eq!(
+                    record.reading_orientation,
+                    pointer_settings.reading_orientation
+                );
+                assert_eq!(record.refresh_policy, pointer_settings.refresh_policy);
+                assert_eq!(record.front_buttons, pointer_settings.front_buttons);
+                assert_eq!(record.image_mode, pointer_settings.image_mode);
+                assert_eq!(
+                    record.frontlight_available,
+                    pointer_settings.frontlight_available
+                );
+                assert_eq!(
+                    record.frontlight_brightness,
+                    pointer_settings.frontlight_brightness
+                );
+                assert_eq!(record.frontlight_warmth, pointer_settings.frontlight_warmth);
+                assert_eq!(record.font_size, FontSize::Large as u8);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
+        open.pointer_stored(true);
+        assert!(matches!(
+            open.next(),
+            OpenAction::Announce {
+                book_id,
+                position: Some(18)
+            } if book_id == target_book
+        ));
     }
 
     #[test]

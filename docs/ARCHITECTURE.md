@@ -839,7 +839,12 @@ or `catalog_mismatch` refusal stamps storage's authoritative `catalog_epoch`
 invalidates the Reading/Chapters session to `Library` (or `Home` when empty)
 and requires a fresh book selection, and suppresses `progress_owed` and
 departing-book close-out while invalidated so speculative positions cannot be
-persisted. List views use
+persisted. `OpenBook` separates departing close-out (`previous`) from global
+pointer persistence (`pointer: Option<PointerSettings>`) so fresh book
+selection after invalidation (or leaving an unreadable book) still updates
+`STATEA`/`STATEB`, and a matching outstanding `RowIsBook` adopts a newer
+authoritative `catalog_epoch` so direct Library selection recovers even if
+`Scanned` was dropped while browsing Library. List views use
 cursorless aligned pagination capacities (`Library` 10 portrait / 5 landscape,
 `Contents` 10/6, `Settings` 5/5) backed by
 `reader_cache::browse::ensure_viewport_page` and
