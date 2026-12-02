@@ -781,7 +781,7 @@ impl Emulator {
             Some(StorageCommand::RefreshCatalog) => Some("RefreshCatalog"),
             Some(StorageCommand::OpenBook { .. }) => Some("OpenBook"),
             Some(StorageCommand::ExtendSection { .. }) => Some("ExtendSection"),
-            Some(StorageCommand::StoreProgress(_)) => Some("StoreProgress"),
+            Some(StorageCommand::StoreProgress { .. }) => Some("StoreProgress"),
             Some(StorageCommand::StoreFrontlight { .. }) => Some("StoreFrontlight"),
             Some(StorageCommand::LoanSyncMemory) => Some("LoanSyncMemory"),
             Some(StorageCommand::StoreWifiCredentials(_)) => Some("StoreWifiCredentials"),
@@ -946,7 +946,10 @@ fn storage_command_for_transition(
     }
 
     if previous.page != next.page {
-        return Some(StorageCommand::StoreProgress(next.persisted()));
+        return Some(StorageCommand::StoreProgress {
+            state: next.persisted(),
+            catalog_epoch: None,
+        });
     }
 
     None

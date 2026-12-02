@@ -830,11 +830,16 @@ across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 close-out when returning to an unchanged reading book while still fencing
 `OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
 if the catalog changed). Under `TouchFirst`, every SD reader command
-(`OpenBook`, `ExtendSection`, `LoadChapters`, and `JumpChapter`, including
-`Home -> Continue` and in-place `TouchTypeSheet` relayouts) carries the active
-book's `active_book_epoch`, and any `catalog_epoch` advance or
-`catalog_mismatch` refusal invalidates the Reading/Chapters session to `Library`
-(or `Home` when empty) and requires a fresh book selection. List views use
+(`OpenBook`, `ExtendSection`, `LoadChapters`, `JumpChapter`, and
+`StoreProgress`, including `Home -> Continue` and in-place `TouchTypeSheet`
+relayouts) carries the active book's `active_book_epoch` so storage rejects
+commands or drops progress writes from stale epochs. Any `catalog_epoch` advance
+or `catalog_mismatch` refusal stamps storage's authoritative `catalog_epoch`
+(so a subsequent fresh `RowIsBook` recovers after a dropped `Scanned` event),
+invalidates the Reading/Chapters session to `Library` (or `Home` when empty)
+and requires a fresh book selection, and suppresses `progress_owed` and
+departing-book close-out while invalidated so speculative positions cannot be
+persisted. List views use
 cursorless aligned pagination capacities (`Library` 10 portrait / 5 landscape,
 `Contents` 10/6, `Settings` 5/5) backed by
 `reader_cache::browse::ensure_viewport_page` and

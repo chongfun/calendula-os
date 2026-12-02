@@ -582,7 +582,45 @@ fn touch_type_sheet_epoch_mismatch_rollback_does_not_save_progress_and_continue_
 #[cfg(feature = "touch-ui")]
 #[test]
 fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
-    let open_second_book_stale = |in_chapters: bool| -> (Card, Device) {
+    let pick_library_book = |device: &mut Device, folder: Option<&str>, name: &str| {
+        if device.app.view != AppView::Library {
+            device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
+        }
+        match folder {
+            None => {
+                while device.app.library_depth > 0 {
+                    device.touch(app_core::touch::UiAction::Back);
+                }
+            }
+            Some(dir) => {
+                if device.app.library_depth == 0 {
+                    let folder_row = device
+                        .rows()
+                        .iter()
+                        .position(|row| row == dir)
+                        .expect("folder present");
+                    device.touch(app_core::touch::UiAction::ListRow {
+                        view: AppView::Library,
+                        row: folder_row as u8,
+                        toggle_expand: false,
+                    });
+                }
+            }
+        }
+        let book_row = device
+            .rows()
+            .iter()
+            .position(|row| row == name)
+            .expect("book present in folder");
+        device.touch(app_core::touch::UiAction::ListRow {
+            view: AppView::Library,
+            row: book_row as u8,
+            toggle_expand: false,
+        });
+        device.settle();
+    };
+
+    let open_second_book_stale = |in_chapters: bool| -> (Card, Device, u32, u32, u16) {
         let card = Card::blank();
         card.put(HOME, &epub("Second Book", 12, 8));
         let mut device = Device::wake(&card);
@@ -593,82 +631,160 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
         device.app.input_model = app_core::UiInputModel::TouchFirst;
         device.turn(2);
         device.settle();
+        let old_epoch = device.app.catalog_epoch;
+        let saved_page = device.app.page;
+        let saved_chapter = device.app.chapter;
         if in_chapters {
             device.touch(app_core::touch::UiAction::OpenView(AppView::Chapters));
             assert_eq!(device.app.view, AppView::Chapters);
         }
         card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
         device.run_refresh_dropping_scanned();
-        (card, device)
+        (card, device, old_epoch, saved_page, saved_chapter)
     };
 
-    // 1. Page turn (ExtendSection) with dropped Scanned is refused and invalidates to Library.
+    // 1. Page turn (ExtendSection + StoreProgress) with dropped Scanned is refused,
+    // does not write speculative progress to disk or departing close-out, syncs
+    // catalog_epoch, and allows recovery via fresh Library selection to exact saved_page.
     {
-        let (_card, mut device) = open_second_book_stale(false);
+        let (card, mut device, old_epoch, saved_page, saved_chapter) =
+            open_second_book_stale(false);
+        let writes_before = device.card.disk.writes();
         let log_before = device.log.len();
-        device.touch(app_core::touch::UiAction::PageNext);
-        assert!(
-            device.log[log_before..].iter().any(|e| matches!(
-                e,
+        device.touch_only(app_core::touch::UiAction::PageNext);
+        device.run_queued();
+        assert_eq!(
+            device.card.disk.writes(),
+            writes_before,
+            "fenced StoreProgress from rejected page turn must not write to disk"
+        );
+        assert_eq!(device.task.pending_progress, None);
+        device.settle();
+        assert_eq!(
+            card.session(reader_cache::files::read_state_file)
+                .map(|record| (record.chapter, record.screen)),
+            Some((saved_chapter, saved_page))
+        );
+        let new_epoch = device.log[log_before..]
+            .iter()
+            .find_map(|e| match *e {
                 LibraryEvent::BookOpenFailed {
                     catalog_mismatch: true,
+                    catalog_epoch: Some(epoch),
                     ..
-                }
-            )),
-            "stale ExtendSection must fail with catalog_mismatch=true: {:?}",
-            &device.log[log_before..]
-        );
+                } => Some(epoch),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "stale ExtendSection must fail with catalog_mismatch=true and epoch: {:?}",
+                    &device.log[log_before..]
+                )
+            });
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(device.app.catalog_epoch, new_epoch);
         assert_eq!(device.app.view, AppView::Library);
         assert_eq!(device.app.active_book_epoch, None);
+
+        // Select another book first (exercising invalidated departing close-out), then reopen Second Book.
+        pick_library_book(&mut device, None, "00-First.epub");
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+
+        pick_library_book(&mut device, Some("86"), BOOK);
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+        assert_eq!(device.app.page, saved_page);
+        assert_eq!(device.app.chapter, saved_chapter);
     }
 
-    // 2. Opening Contents (LoadChapters) with dropped Scanned is refused and invalidates to Library.
+    // 2. Opening Contents (LoadChapters) with dropped Scanned is refused, invalidates to Library
+    // with authoritative catalog_epoch, and recovers via fresh Library selection.
     {
-        let (_card, mut device) = open_second_book_stale(false);
+        let (_card, mut device, old_epoch, saved_page, saved_chapter) =
+            open_second_book_stale(false);
         let log_before = device.log.len();
         device.touch(app_core::touch::UiAction::OpenView(AppView::Chapters));
-        assert!(
-            device.log[log_before..].iter().any(|e| matches!(
-                e,
+        let new_epoch = device.log[log_before..]
+            .iter()
+            .find_map(|e| match *e {
                 LibraryEvent::BookOpenFailed {
                     catalog_mismatch: true,
+                    catalog_epoch: Some(epoch),
                     ..
-                }
-            )),
-            "stale LoadChapters must fail with catalog_mismatch=true: {:?}",
-            &device.log[log_before..]
-        );
+                } => Some(epoch),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "stale LoadChapters must fail with catalog_mismatch=true and epoch: {:?}",
+                    &device.log[log_before..]
+                )
+            });
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(device.app.catalog_epoch, new_epoch);
         assert_eq!(device.app.view, AppView::Library);
         assert_eq!(device.app.active_book_epoch, None);
+
+        pick_library_book(&mut device, Some("86"), BOOK);
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+        assert_eq!(device.app.page, saved_page);
+        assert_eq!(device.app.chapter, saved_chapter);
     }
 
-    // 3. Chapter jump (JumpChapter) from Chapters with dropped Scanned is refused and invalidates to Library.
+    // 3. Chapter jump (JumpChapter) from Chapters with dropped Scanned is refused, invalidates
+    // without corrupting saved position, and recovers via fresh Library selection.
     {
-        let (_card, mut device) = open_second_book_stale(true);
+        let (card, mut device, old_epoch, saved_page, saved_chapter) = open_second_book_stale(true);
+        let writes_before = device.card.disk.writes();
         let log_before = device.log.len();
-        device.touch(app_core::touch::UiAction::ListRow {
+        device.touch_only(app_core::touch::UiAction::ListRow {
             view: AppView::Chapters,
             row: 4,
             toggle_expand: false,
         });
-        assert!(
-            device.log[log_before..].iter().any(|e| matches!(
-                e,
+        device.run_queued();
+        assert_eq!(device.card.disk.writes(), writes_before);
+        device.settle();
+        assert_eq!(
+            card.session(reader_cache::files::read_state_file)
+                .map(|record| (record.chapter, record.screen)),
+            Some((saved_chapter, saved_page))
+        );
+        let new_epoch = device.log[log_before..]
+            .iter()
+            .find_map(|e| match *e {
                 LibraryEvent::BookOpenFailed {
                     catalog_mismatch: true,
+                    catalog_epoch: Some(epoch),
                     ..
-                }
-            )),
-            "stale JumpChapter must fail with catalog_mismatch=true: {:?}",
-            &device.log[log_before..]
-        );
+                } => Some(epoch),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "stale JumpChapter must fail with catalog_mismatch=true and epoch: {:?}",
+                    &device.log[log_before..]
+                )
+            });
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(device.app.catalog_epoch, new_epoch);
         assert_eq!(device.app.view, AppView::Library);
         assert_eq!(device.app.active_book_epoch, None);
+
+        pick_library_book(&mut device, Some("86"), BOOK);
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+        assert_eq!(device.app.page, saved_page);
+        assert_eq!(device.app.chapter, saved_chapter);
     }
 
-    // 4. TouchTypeSheet relayout (OpenBook) with dropped Scanned refuses without StoreProgress and invalidates.
+    // 4. TouchTypeSheet relayout (OpenBook) with dropped Scanned refuses without StoreProgress,
+    // invalidates with authoritative catalog_epoch, and recovers via fresh Library selection.
     {
-        let (_card, mut device) = open_second_book_stale(false);
+        let (_card, mut device, old_epoch, saved_page, saved_chapter) =
+            open_second_book_stale(false);
         device.touch(app_core::touch::UiAction::OpenReadingOverlay(
             app_core::ReadingOverlay::TouchTypeSheet,
         ));
@@ -678,20 +794,33 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
             key: app_core::SettingKey::FontSize,
             value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
         });
-        assert!(
-            device.log[log_before..].iter().any(|e| matches!(
-                e,
+        let new_epoch = device.log[log_before..]
+            .iter()
+            .find_map(|e| match *e {
                 LibraryEvent::BookOpenFailed {
                     catalog_mismatch: true,
+                    catalog_epoch: Some(epoch),
                     ..
-                }
-            )),
-            "stale TouchTypeSheet OpenBook must fail with catalog_mismatch=true: {:?}",
-            &device.log[log_before..]
-        );
+                } => Some(epoch),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "stale TouchTypeSheet OpenBook must fail with catalog_mismatch=true and epoch: {:?}",
+                    &device.log[log_before..]
+                )
+            });
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(device.app.catalog_epoch, new_epoch);
         assert_eq!(device.app.font_size, display::font::FontSize::Medium);
         assert_eq!(device.app.view, AppView::Library);
         assert_eq!(device.app.active_book_epoch, None);
         assert_eq!(device.card.disk.writes(), writes_before);
+
+        pick_library_book(&mut device, Some("86"), BOOK);
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.active_book_epoch, Some(new_epoch));
+        assert_eq!(device.app.page, saved_page);
+        assert_eq!(device.app.chapter, saved_chapter);
     }
 }

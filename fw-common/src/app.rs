@@ -409,7 +409,7 @@ pub async fn run_with_options(
                 if progress_owed_without_frontlight(&previous, &state, storage_command.as_ref()) {
                     dispatch_storage(
                         &mut pending_storage,
-                        StorageCommand::StoreProgress(state.persisted()),
+                        app_core::store_progress_command(&state),
                     );
                     dispatched_any_command = true;
                 }
@@ -1006,6 +1006,7 @@ fn fold_library_event(
     if let crate::LibraryEvent::BookOpenFailed {
         book_id,
         catalog_mismatch,
+        catalog_epoch,
         ..
     } = *event
     {
@@ -1019,6 +1020,11 @@ fn fold_library_event(
             // that is not going to happen.
             *opening_book = None;
             *opening_request_tag = None;
+            if catalog_mismatch {
+                if let Some(epoch) = catalog_epoch {
+                    state.catalog_epoch = epoch;
+                }
+            }
             if let Some(rollback) = open_rollback.take() {
                 crate::runtime_log!(
                     "app: book open failed book_id={book_id}; back to book_id={}",
@@ -1030,20 +1036,24 @@ fn fold_library_event(
             if catalog_mismatch {
                 state.invalidate_stale_reading_session(ctx);
             }
-            #[cfg(not(feature = "touch-ui"))]
-            let _ = catalog_mismatch;
             return true;
         }
-        #[cfg(feature = "touch-ui")]
-        if catalog_mismatch
-            && state.book_id == book_id
-            && state.input_model == app_core::UiInputModel::TouchFirst
-            && (matches!(state.view, AppView::Reading | AppView::Chapters)
-                || state.active_book_epoch.is_some())
-        {
-            state.invalidate_stale_reading_session(ctx);
-            return true;
+        if catalog_mismatch {
+            if let Some(epoch) = catalog_epoch {
+                state.catalog_epoch = epoch;
+            }
+            #[cfg(feature = "touch-ui")]
+            if state.book_id == book_id
+                && state.input_model == app_core::UiInputModel::TouchFirst
+                && (matches!(state.view, AppView::Reading | AppView::Chapters)
+                    || state.active_book_epoch.is_some())
+            {
+                state.invalidate_stale_reading_session(ctx);
+                return true;
+            }
         }
+        #[cfg(not(feature = "touch-ui"))]
+        let _ = book_id;
         return false;
     }
 
@@ -1203,7 +1213,7 @@ async fn handle_library_event(
     }
     if !rolled_back && progress_owed_without_frontlight(&transition_before, state, command.as_ref())
     {
-        dispatch_storage(parked, StorageCommand::StoreProgress(state.persisted()));
+        dispatch_storage(parked, app_core::store_progress_command(state));
     }
     // Neither a catalog scan nor a battery sample can release the first
     // wake paint while saved-position restoration is outstanding. After
@@ -1789,7 +1799,7 @@ fn log_storage_command(label: &str, command: StorageCommand) {
         } => crate::runtime_log!(
             "app: storage {label} extend request={request_id} book_id={book_id} index={index} chapter={chapter} target={target_pages}"
         ),
-        StorageCommand::StoreProgress(_) => {
+        StorageCommand::StoreProgress { .. } => {
             crate::runtime_log!("app: storage {label} progress")
         }
         StorageCommand::StoreFrontlight { .. } => {
@@ -2578,6 +2588,7 @@ mod frontlight_progress_tests {
         let stale_refusal = LibraryEvent::BookOpenFailed {
             book_id: in_lib.book_id,
             catalog_mismatch: true,
+            catalog_epoch: Some(in_lib.catalog_epoch.wrapping_add(1)),
             request_tag: loaded_request_tag(49),
         };
         assert!(!fold_library_event(
@@ -2596,6 +2607,7 @@ mod frontlight_progress_tests {
         let failed = LibraryEvent::BookOpenFailed {
             book_id: in_lib.book_id,
             catalog_mismatch: true,
+            catalog_epoch: Some(in_lib.catalog_epoch.wrapping_add(1)),
             request_tag: loaded_request_tag(50),
         };
         assert!(fold_library_event(
@@ -2808,6 +2820,7 @@ mod frontlight_progress_tests {
         let stale = crate::LibraryEvent::BookOpenFailed {
             book_id: stale_id,
             catalog_mismatch: true,
+            catalog_epoch: Some(9),
             request_tag: 7,
         };
         assert!(!super::fold_library_event(
@@ -2828,6 +2841,7 @@ mod frontlight_progress_tests {
         let matched = crate::LibraryEvent::BookOpenFailed {
             book_id: active_id,
             catalog_mismatch: false,
+            catalog_epoch: None,
             request_tag: 7,
         };
         assert!(super::fold_library_event(
@@ -2902,7 +2916,8 @@ mod frontlight_progress_tests {
 
         // 2. A catalog_mismatch refusal on a fenced non-OpenBook command (e.g.
         // ExtendSection / LoadChapters / JumpChapter with opening_book == None)
-        // invalidates Reading/Chapters into Library and requests a repaint.
+        // invalidates Reading/Chapters into Library, updates catalog_epoch, and
+        // allows a subsequent fresh Library RowIsBook selection to succeed.
         let mut stale_reading = reading_state;
         assert!(super::fold_library_event(
             ctx,
@@ -2914,15 +2929,48 @@ mod frontlight_progress_tests {
             &crate::LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch: true,
+                catalog_epoch: Some(7),
                 request_tag: 0,
             },
         ));
         assert_eq!(stale_reading.view, AppView::Library);
         assert_eq!(stale_reading.active_book_epoch, None);
+        assert_eq!(stale_reading.catalog_epoch, 7);
+
+        stale_reading = stale_reading.apply_input(
+            ctx,
+            app_core::InputEvent::Touch {
+                action: app_core::touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+                frame_epoch: 0,
+            },
+        );
+        let request_id = stale_reading
+            .library_browse
+            .request_id()
+            .expect("tapping Library row starts a RowIsBook request");
+        assert!(super::fold_library_event(
+            ctx,
+            &mut stale_reading,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &crate::LibraryEvent::RowIsBook {
+                request_id,
+                index: 2,
+                catalog_epoch: 7,
+            },
+        ));
+        assert_eq!(stale_reading.view, AppView::Reading);
+        assert_eq!(stale_reading.active_book_epoch, Some(7));
 
         // 3. A catalog_mismatch refusal on a Home -> Continue OpenBook clears
-        // active_book_epoch even after rolling back to Home, so retrying
-        // Continue diverts to Library.
+        // active_book_epoch and syncs catalog_epoch even after rolling back to
+        // Home, so retrying Continue diverts to Library.
         let mut home_origin = reading_state;
         home_origin.view = AppView::Home;
         let mut continuing = home_origin;
@@ -2940,10 +2988,12 @@ mod frontlight_progress_tests {
             &crate::LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch: true,
+                catalog_epoch: Some(8),
                 request_tag: app_core::loaded_request_tag(21),
             },
         ));
         assert_eq!(continuing.view, AppView::Home);
         assert_eq!(continuing.active_book_epoch, None);
+        assert_eq!(continuing.catalog_epoch, 8);
     }
 }

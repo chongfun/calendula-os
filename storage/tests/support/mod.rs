@@ -1044,6 +1044,15 @@ impl Device {
         self.settle();
     }
 
+    /// Dispatch a touch UI action and queue what it owes, running nothing.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_only(&mut self, action: app_core::touch::UiAction) {
+        self.apply_event_only(InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        });
+    }
+
     /// Press a button and queue what it owes, running nothing.
     pub fn press_only(&mut self, button: Button) {
         self.apply_event_only(InputEvent::button(button));
@@ -1059,7 +1068,7 @@ impl Device {
         self.dispatch_transition(&previous, command, request_id, None);
         if app_core::progress_owed(&previous, &self.app, command.as_ref()) {
             self.queue
-                .push_back(StorageCommand::StoreProgress(self.app.persisted()));
+                .push_back(app_core::store_progress_command(&self.app));
         }
         if let Some(command) = library_browse_command_for_transition(&previous, &self.app) {
             self.queue.push_back(command);
@@ -1298,6 +1307,7 @@ impl Device {
             if let LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch,
+                catalog_epoch,
                 ..
             } = event
             {
@@ -1311,6 +1321,11 @@ impl Device {
                     }
                     self.opening_book = None;
                     self.opening_request_tag = None;
+                    if catalog_mismatch {
+                        if let Some(epoch) = catalog_epoch {
+                            self.app.catalog_epoch = epoch;
+                        }
+                    }
                     if let Some(rollback) = self.open_rollback.take() {
                         self.app = self.app.restore_after_failed_open(rollback);
                     }
@@ -1318,9 +1333,12 @@ impl Device {
                     if catalog_mismatch {
                         self.app.invalidate_stale_reading_session(CTX);
                     }
-                    #[cfg(not(feature = "touch-ui"))]
-                    let _ = catalog_mismatch;
                 } else {
+                    if catalog_mismatch {
+                        if let Some(epoch) = catalog_epoch {
+                            self.app.catalog_epoch = epoch;
+                        }
+                    }
                     #[cfg(feature = "touch-ui")]
                     let invalidated = if catalog_mismatch
                         && self.app.book_id == book_id
@@ -1336,7 +1354,7 @@ impl Device {
                     #[cfg(not(feature = "touch-ui"))]
                     let invalidated = false;
                     #[cfg(not(feature = "touch-ui"))]
-                    let _ = (book_id, catalog_mismatch);
+                    let _ = book_id;
                     if !invalidated {
                         continue;
                     }
@@ -1373,7 +1391,7 @@ impl Device {
             }
             if !rolled_back && app_core::progress_owed(&before, &self.app, command.as_ref()) {
                 self.queue
-                    .push_back(StorageCommand::StoreProgress(self.app.persisted()));
+                    .push_back(app_core::store_progress_command(&self.app));
             }
             self.render();
         }

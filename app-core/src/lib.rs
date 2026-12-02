@@ -1086,7 +1086,15 @@ pub enum StorageCommand {
         type_settings: TypeSettings,
         portrait: bool,
     },
-    StoreProgress(PersistedAppState),
+    /// Persist the active book's position/settings.
+    ///
+    /// Under `TouchFirst`, SD book writes carry `catalog_epoch: Some(epoch)` so
+    /// storage drops stale progress records queued before a dropped `Scanned`
+    /// invalidates the session. `None` for built-in books and unfenced paths.
+    StoreProgress {
+        state: PersistedAppState,
+        catalog_epoch: Option<u32>,
+    },
     /// Save frontlight settings without touching STATEA/B or any book position.
     /// Safe during an unresolved open or before saved reader state is restored.
     StoreFrontlight {
@@ -1389,7 +1397,8 @@ impl ParkedStorage {
         self.queue[..self.len].iter().position(|parked| {
             matches!(
                 parked,
-                Some(StorageCommand::StoreProgress(record)) if record.book_id == departing.book_id
+                Some(StorageCommand::StoreProgress { state: record, .. })
+                    if record.book_id == departing.book_id
             )
         })
     }
@@ -1874,6 +1883,16 @@ const fn active_book_fence(_state: &ReaderState) -> Option<u32> {
     None
 }
 
+#[cfg(feature = "touch-ui")]
+fn has_stale_touch_sd_book(state: &ReaderState) -> bool {
+    state.has_stale_touch_sd_book()
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn has_stale_touch_sd_book(_state: &ReaderState) -> bool {
+    false
+}
+
 pub fn storage_command_for_transition(
     previous: &ReaderState,
     next: &ReaderState,
@@ -1939,12 +1958,13 @@ pub fn storage_command_for_transition(
         // The cases that close out the book being left. Everything the
         // switch owes rides in this command.
         //
-        // Unless the book being left could not be read. Its page is whatever
-        // the app was holding when the open failed, which names nothing that
-        // loaded, and writing it would put a speculative page over the real
-        // one that book already has on the card. It was closed out before the
-        // failed open, and it has owed nothing since.
-        let departing = (!previous.book_unreadable()).then(|| departing_record(previous, next));
+        // Unless the book being left could not be read or its `TouchFirst`
+        // session was already invalidated after a catalog change. Its real
+        // position was already flushed before the catalog rebuild; writing a
+        // speculative page advance or chapter jump accumulated after a
+        // dropped `Scanned` would overwrite the saved position on disk.
+        let skip_departing = previous.book_unreadable() || has_stale_touch_sd_book(previous);
+        let departing = (!skip_departing).then(|| departing_record(previous, next));
         return Some(open_book_command(next, index, request_id, departing, fence));
     }
 
@@ -2171,6 +2191,20 @@ pub fn extend_section_command(state: &ReaderState, index: u16, request_id: u32) 
     }
 }
 
+/// Persists `state`'s progress, fenced with `active_book_epoch` for
+/// `TouchFirst` SD books so stale pre-invalidation writes are dropped on disk.
+pub fn store_progress_command(state: &ReaderState) -> StorageCommand {
+    let catalog_epoch = if ReaderSource::from_book_id(state.book_id).is_sd() {
+        active_book_fence(state)
+    } else {
+        None
+    };
+    StorageCommand::StoreProgress {
+        state: state.persisted(),
+        catalog_epoch,
+    }
+}
+
 /// The sync session's storage-admission rules. Granting the loan is one-way:
 /// the EPUB scratch becomes radio heap, so every scratch-using storage command
 /// is refused from then on and only the session-ending software reset brings
@@ -2195,7 +2229,7 @@ impl SyncSession {
             SyncSession::Idle => !matches!(command, StorageCommand::ReceiveUpload),
             SyncSession::Loaned => matches!(
                 command,
-                StorageCommand::StoreProgress(_)
+                StorageCommand::StoreProgress { .. }
                     | StorageCommand::StoreFrontlight { .. }
                     | StorageCommand::StoreWifiCredentials(_)
                     // Learned at the moment of joining, which is inside the
@@ -2608,6 +2642,12 @@ pub enum LibraryEvent {
     BookOpenFailed {
         book_id: u32,
         catalog_mismatch: bool,
+        /// Authoritative catalog epoch from storage when `catalog_mismatch` is
+        /// true (`None` for non-mismatch refusals such as departing-book
+        /// close-out write failure or sync-session loan refusal). Adopting this
+        /// epoch lets the app recover from a dropped `Scanned` event so a fresh
+        /// `RowIsBook` from Library is accepted.
+        catalog_epoch: Option<u32>,
         request_tag: u16,
     },
     /// An open ran to its end and left no readable section behind it.
@@ -6186,6 +6226,9 @@ pub fn progress_owed(
     next: &ReaderState,
     dispatched: Option<&StorageCommand>,
 ) -> bool {
+    if has_stale_touch_sd_book(next) {
+        return false;
+    }
     match dispatched {
         Some(StorageCommand::OpenBook { .. } | StorageCommand::JumpChapter { .. }) => false,
         None if previous.book_id != next.book_id => false,
@@ -6639,7 +6682,10 @@ mod tests {
     }
 
     fn progress_for(book_index: u16, page: u32) -> StorageCommand {
-        StorageCommand::StoreProgress(reading(book_index, 0, page).persisted())
+        StorageCommand::StoreProgress {
+            state: reading(book_index, 0, page).persisted(),
+            catalog_epoch: None,
+        }
     }
 
     fn open_closing(previous: &ReaderState, next: &ReaderState) -> StorageCommand {
@@ -8256,6 +8302,7 @@ mod tests {
             LibraryEvent::BookOpenFailed {
                 book_id: 2,
                 catalog_mismatch: false,
+                catalog_epoch: None,
                 request_tag: 0,
             },
             // The third way an open ends, and the one that looks droppable
@@ -9809,6 +9856,7 @@ mod tests {
             open_answered_for(&LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch: false,
+                catalog_epoch: None,
                 request_tag: 0,
             }),
             Some(book_id)
@@ -12597,7 +12645,10 @@ mod tests {
                 type_settings: TypeSettings::DEFAULT,
                 portrait: false,
             },
-            StorageCommand::StoreProgress(persisted),
+            StorageCommand::StoreProgress {
+                state: persisted,
+                catalog_epoch: None,
+            },
             StorageCommand::LoanSyncMemory,
             StorageCommand::StoreWifiCredentials(credentials),
             StorageCommand::ForgetWifiCredentials,
@@ -12748,7 +12799,7 @@ mod tests {
         for command in every_storage_command() {
             let loan_safe = matches!(
                 command,
-                StorageCommand::StoreProgress(_) | StorageCommand::StoreWifiCredentials(_)
+                StorageCommand::StoreProgress { .. } | StorageCommand::StoreWifiCredentials(_)
             );
             assert_eq!(
                 session.admits(&command),
@@ -14008,6 +14059,7 @@ mod tests {
         picking.library_books = 4;
         picking.selection = 2;
         picking.catalog_epoch = 12;
+        picking.active_book_epoch = Some(12);
         picking.library_browse = LibraryBrowse::Choosing {
             index: 2,
             request_id: 5,
@@ -15302,6 +15354,67 @@ mod tests {
                 catalog_epoch: Some(4),
                 ..
             })
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_store_progress_fencing_and_invalidated_session_guards() {
+        let mut active = reading(1, 2, 15);
+        active.input_model = UiInputModel::TouchFirst;
+        active.catalog_epoch = 4;
+        active.active_book_epoch = Some(4);
+
+        assert!(matches!(
+            store_progress_command(&active),
+            StorageCommand::StoreProgress {
+                catalog_epoch: Some(4),
+                ..
+            }
+        ));
+
+        let mut bezel = active;
+        bezel.input_model = UiInputModel::BezelKeys;
+        assert!(matches!(
+            store_progress_command(&bezel),
+            StorageCommand::StoreProgress {
+                catalog_epoch: None,
+                ..
+            }
+        ));
+
+        let mut builtin = active;
+        builtin.book_id = ReaderSource::BuiltIn { book_id: 1 }.book_id();
+        assert!(matches!(
+            store_progress_command(&builtin),
+            StorageCommand::StoreProgress {
+                catalog_epoch: None,
+                ..
+            }
+        ));
+
+        // After session invalidation (or catalog_epoch mismatch), progress_owed
+        // stays false and switching to a newly picked book drops departing close-out.
+        let mut stale = active;
+        stale.catalog_epoch = 5;
+        let mut speculative = stale;
+        speculative.page = 16;
+        assert!(!progress_owed(&stale, &speculative, None));
+
+        let mut invalidated = speculative;
+        invalidated.invalidate_stale_reading_session(CTX);
+        assert_eq!(invalidated.active_book_epoch, None);
+        assert!(invalidated.has_stale_touch_sd_book());
+
+        let mut next_pick = invalidated;
+        next_pick.view = AppView::Reading;
+        next_pick.book_id = ReaderSource::sd(0).book_id();
+        next_pick.chapter = 0;
+        next_pick.page = 0;
+        next_pick.active_book_epoch = Some(5);
+        assert!(matches!(
+            storage_command_for_transition(&invalidated, &next_pick, 9),
+            Some(StorageCommand::OpenBook { previous: None, .. })
         ));
     }
 }

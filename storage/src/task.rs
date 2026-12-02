@@ -2178,6 +2178,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: false,
+                    catalog_epoch: None,
                     request_tag: app_core::loaded_request_tag(request_id),
                 });
             }
@@ -2365,6 +2366,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: true,
+                    catalog_epoch: Some(sd_library.catalog_epoch()),
                     request_tag: app_core::loaded_request_tag(request_id),
                 });
                 return;
@@ -2413,6 +2415,7 @@ pub fn handle_storage_command(
                         host.send_required(&LibraryEvent::BookOpenFailed {
                             book_id,
                             catalog_mismatch,
+                            catalog_epoch: catalog_mismatch.then(|| sd_library.catalog_epoch()),
                             request_tag: app_core::loaded_request_tag(request_id),
                         });
                         open.refused();
@@ -2841,6 +2844,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: true,
+                    catalog_epoch: Some(sd_library.catalog_epoch()),
                     request_tag: app_core::loaded_request_tag(request_id),
                 });
                 return;
@@ -2885,6 +2889,7 @@ pub fn handle_storage_command(
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: true,
+                    catalog_epoch: Some(sd_library.catalog_epoch()),
                     request_tag: app_core::loaded_request_tag(request_id),
                 });
                 return;
@@ -3280,7 +3285,21 @@ pub fn handle_storage_command(
             // records, including while boot restore or an open is in flight.
             frontlight.sync_values(card, brightness, warmth, true);
         }
-        StorageCommand::StoreProgress(persisted) => {
+        StorageCommand::StoreProgress {
+            state: persisted,
+            catalog_epoch,
+        } => {
+            if let Some(named) = catalog_epoch {
+                if named != sd_library.catalog_epoch() {
+                    slog!(
+                        "storage: dropping stale progress write book_id={} epoch={} current={}",
+                        persisted.book_id,
+                        named,
+                        sd_library.catalog_epoch()
+                    );
+                    return;
+                }
+            }
             sd_library.set_image_mode(persisted.image_mode);
             // Full reader-position writes may have been queued before a more
             // recent frontlight-only edit. Only StoreFrontlight owns LIGHTA/B,

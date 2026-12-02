@@ -2119,7 +2119,10 @@ mod tests {
     #[test]
     fn queued_work_is_applied_before_the_panel_goes_down() {
         let mut queue = Queue::default();
-        assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, 10))));
+        assert!(queue.push(StorageCommand::StoreProgress {
+            state: persisted(3, 1, 10),
+            catalog_epoch: None,
+        }));
         assert!(queue.push(open(4, 0, 0, Some(persisted(3, 1, 10)))));
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Slept);
@@ -2134,7 +2137,10 @@ mod tests {
     fn a_full_queue_is_drained_within_its_own_depth() {
         let mut queue = Queue::default();
         for page in 0..Queue::CAPACITY as u32 {
-            assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, page))));
+            assert!(queue.push(StorageCommand::StoreProgress {
+                state: persisted(3, 1, page),
+                catalog_epoch: None,
+            }));
         }
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Slept);
@@ -2169,7 +2175,10 @@ mod tests {
     #[test]
     fn work_queued_ahead_of_an_upload_is_still_applied_before_the_refusal() {
         let mut queue = Queue::default();
-        assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, 10))));
+        assert!(queue.push(StorageCommand::StoreProgress {
+            state: persisted(3, 1, 10),
+            catalog_epoch: None,
+        }));
         assert!(queue.push(StorageCommand::ReceiveUpload));
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Refused(SleepRefusal::UploadQueued));
@@ -2182,7 +2191,10 @@ mod tests {
         let mut queue = Queue::default();
         assert!(queue.push(StorageCommand::ReceiveUpload));
         for page in 0..Queue::CAPACITY as u32 - 1 {
-            assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, page))));
+            assert!(queue.push(StorageCommand::StoreProgress {
+                state: persisted(3, 1, page),
+                catalog_epoch: None,
+            }));
         }
         // What the producer slips into the slot the upload vacates. An open is
         // the costly thing to lose this way: it carries the departing book's
@@ -2434,7 +2446,10 @@ mod tests {
         for command in [
             StorageCommand::LoadCatalogCache,
             StorageCommand::RefreshCatalog,
-            StorageCommand::StoreProgress(persisted(3, 1, 10)),
+            StorageCommand::StoreProgress {
+                state: persisted(3, 1, 10),
+                catalog_epoch: None,
+            },
             open(3, 0, 0, None),
             extend(3, 1, 20),
             StorageCommand::ForgetWifiCredentials,

@@ -230,7 +230,10 @@ fn a_settings_save_while_the_place_waits_keeps_both_records() {
 
     device.app.refresh_policy = RefreshPolicy::FastOnly;
     let saved = device.app.persisted();
-    device.send(StorageCommand::StoreProgress(saved));
+    device.send(StorageCommand::StoreProgress {
+        state: saved,
+        catalog_epoch: None,
+    });
     device.run_queued();
     device.sleep();
     let mirror = card.session(read_state_file).expect("a saved state");
@@ -337,7 +340,10 @@ fn saves_on_the_restored_page_keep_the_place(
     );
 
     let saved = device.app.persisted();
-    device.send(StorageCommand::StoreProgress(saved));
+    device.send(StorageCommand::StoreProgress {
+        state: saved,
+        catalog_epoch: None,
+    });
     device.run_queued();
     device.sleep();
     let PlaceRead::Found(after) = stored_place(card, id) else {
@@ -415,7 +421,10 @@ fn a_walk_resolves_the_app_has_not_seen(card: &Card) -> (Device, BookId, Content
     // A settings save at the landing, twice: the first is written, and the
     // second, inside the write interval, waits in the coalescer.
     for _ in 0..2 {
-        device.send(StorageCommand::StoreProgress(device.app.persisted()));
+        device.send(StorageCommand::StoreProgress {
+            state: device.app.persisted(),
+            catalog_epoch: None,
+        });
         device.run_queued();
     }
     assert!(
@@ -469,7 +478,10 @@ fn a_landing_save_flushed_before_the_app_takes_the_walks_move_keeps_the_place() 
 fn a_landing_save_in_flight_when_the_walk_moves_the_reader_keeps_the_place() {
     let card = shelf();
     let (mut device, id, anchor) = a_walk_resolves_the_app_has_not_seen(&card);
-    device.send(StorageCommand::StoreProgress(device.app.persisted()));
+    device.send(StorageCommand::StoreProgress {
+        state: device.app.persisted(),
+        catalog_epoch: None,
+    });
     device.sleep();
     let PlaceRead::Found(after) = stored_place(&card, id) else {
         panic!("the place is gone");
@@ -501,7 +513,10 @@ fn a_refused_jump_while_the_place_waits_keeps_it() {
     // A settings save at the landing, twice: the first is written, and the
     // second, inside the write interval, waits in the coalescer.
     for _ in 0..2 {
-        device.send(StorageCommand::StoreProgress(device.app.persisted()));
+        device.send(StorageCommand::StoreProgress {
+            state: device.app.persisted(),
+            catalog_epoch: None,
+        });
         device.run_queued();
     }
     assert_ne!(landed, deep);

@@ -270,7 +270,7 @@ impl WebEmulator {
                         },
                     ));
                 }
-                StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress(_) => {
+                StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress { .. } => {
                     // The whole fake book is resident; progress persistence
                     // is the page's job via the snapshot buffer.
                 }
@@ -1146,7 +1146,10 @@ fn storage_command_for_transition(
     }
 
     if previous.page != next.page {
-        return Some(StorageCommand::StoreProgress(next.persisted()));
+        return Some(StorageCommand::StoreProgress {
+            state: next.persisted(),
+            catalog_epoch: None,
+        });
     }
 
     None
