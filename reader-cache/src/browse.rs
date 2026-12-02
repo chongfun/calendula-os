@@ -276,6 +276,56 @@ where
     Some(filled)
 }
 
+/// Load the page covering `start..start + visible_rows` into `store` if not
+/// already resident.
+///
+/// Supports only a single resident window (`1 <= visible_rows <= LIBRARY_WINDOW`).
+/// Requests with `visible_rows == 0` or `visible_rows > LIBRARY_WINDOW` are
+/// refused before any card read (`false`) so callers cannot populate a partial
+/// window that repeatedly misses the cache. Returns `true` when the SD card was
+/// touched (or an open failed and the previous cached rows were cleared).
+pub fn ensure_viewport_page<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    store: &mut ReaderStore,
+    card_root: &Directory<'_, D, T, MD, MF, MV>,
+    start: usize,
+    visible_rows: usize,
+    selection: u16,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let total = usize::from(store.browse().count());
+    if total == 0 {
+        store.begin_folder_page(0);
+        return false;
+    }
+    if visible_rows == 0 || visible_rows > LIBRARY_WINDOW {
+        return false;
+    }
+    let start = start.min(total - 1);
+    let need = visible_rows.min(total - start);
+    if store.folder_covers(start, need) {
+        return false;
+    }
+    let path = store.browse().path().clone();
+    let read = match open_listing(card_root, &path).ok().flatten() {
+        Some(listing) => read_page(store, card_root, &listing, start, selection).is_some(),
+        None => false,
+    };
+    if !read {
+        // Best-effort, as the doc above says: a card that would not answer
+        // costs this paint its rows. Both ways of failing cost the same,
+        // whether the card would not open the folder or would not read the
+        // page: the resident rows belong to the offset this call was asked
+        // to move away from, and leaving them would keep serving a page the
+        // reader has scrolled off. `read_page` mutates nothing until its own
+        // read has succeeded, so there is no half-filled page to undo.
+        store.begin_folder_page(start);
+    }
+    true
+}
+
 /// Slide the resident page over the rows a render is about to draw, and say
 /// whether that cost a read.
 ///
@@ -300,27 +350,13 @@ where
         store.begin_folder_page(0);
         return false;
     };
-    let need =
-        ui::render::library_visible_rows(portrait).min(store.browse().count() as usize - start);
-    if store.folder_covers(start, need) {
-        return false;
-    }
-    let path = store.browse().path().clone();
-    let read = match open_listing(card_root, &path).ok().flatten() {
-        Some(listing) => read_page(store, card_root, &listing, start, selection).is_some(),
-        None => false,
-    };
-    if !read {
-        // Best-effort, as the doc above says: a card that would not answer
-        // costs this paint its rows. Both ways of failing cost the same,
-        // whether the card would not open the folder or would not read the
-        // page: the resident rows belong to the offset this call was asked
-        // to move away from, and leaving them would keep serving a page the
-        // reader has scrolled off. `read_page` mutates nothing until its own
-        // read has succeeded, so there is no half-filled page to undo.
-        store.begin_folder_page(start);
-    }
-    true
+    ensure_viewport_page(
+        store,
+        card_root,
+        start,
+        ui::render::library_visible_rows(portrait),
+        selection,
+    )
 }
 
 /// Count where browsing is and put the page around the cursor in front of the

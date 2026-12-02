@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub use app_core::LibraryMenu;
+#[cfg(feature = "touch-ui")]
+pub use app_core::UiInputModel;
 use app_core::{PortalPsk, PortalSsid};
 
 pub mod app_render;
@@ -223,6 +225,10 @@ pub struct UiShell<'a> {
     pub library_rescanning: bool,
     /// How far that rescan has got, once it has said.
     pub library_rescan_percent: Option<u8>,
+    #[cfg(feature = "touch-ui")]
+    pub input_model: UiInputModel,
+    #[cfg(feature = "touch-ui")]
+    pub touch_viewport_start: u16,
 }
 
 #[cfg(test)]
@@ -276,6 +282,10 @@ mod tests {
             library_move_pending: false,
             library_rescanning: false,
             library_rescan_percent: None,
+            #[cfg(feature = "touch-ui")]
+            input_model: UiInputModel::BezelKeys,
+            #[cfg(feature = "touch-ui")]
+            touch_viewport_start: 0,
         };
         for rendered in [format!("{status:?}"), format!("{shell:?}")] {
             assert!(

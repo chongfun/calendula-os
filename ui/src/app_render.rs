@@ -50,7 +50,7 @@ pub fn fb_frame(orientation: DisplayOrientation) -> FbFrame {
 /// SD reader paths, the web emulator), so the band and its labels cannot
 /// drift between them. A no-op unless the request holds the sheet up.
 pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest) {
-    if !request.reading_sheet || !app_core::is_portrait(request.orientation) {
+    if !request.reading_overlay.is_bezel_sheet() || !app_core::is_portrait(request.orientation) {
         return;
     }
     crate::render::render_reading_sheet(
@@ -62,7 +62,7 @@ pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest
 
 #[cfg(feature = "touch-ui")]
 pub fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut crate::hit_map::HitMap) {
-    if request.reading_sheet && app_core::is_portrait(request.orientation) {
+    if request.reading_overlay.is_bezel_sheet() && app_core::is_portrait(request.orientation) {
         crate::render::populate_reading_sheet_hit_map(
             ui_orientation(request.orientation),
             request.front_buttons == FrontButtons::PagesLeft,
@@ -101,7 +101,7 @@ fn render_reading_sheet_overlay_inner(
     request: RenderRequest,
     hit_map: Option<&mut crate::hit_map::HitMap>,
 ) {
-    if !request.reading_sheet || !app_core::is_portrait(request.orientation) {
+    if !request.reading_overlay.is_bezel_sheet() || !app_core::is_portrait(request.orientation) {
         if let Some(hit_map) = hit_map {
             populate_reading_hit_map(request, hit_map);
         }
@@ -237,6 +237,10 @@ fn render_request_inner(
         library_move_pending: request.library_move_pending,
         library_rescanning: request.library_rescanning,
         library_rescan_percent: request.footer_percent,
+        #[cfg(feature = "touch-ui")]
+        input_model: request.input_model,
+        #[cfg(feature = "touch-ui")]
+        touch_viewport_start: request.touch_viewport_start,
     };
     #[cfg(feature = "touch-ui")]
     if let Some(hit_map) = hit_map {

@@ -2942,7 +2942,8 @@ where
 
 /// [`read_state_file`] for a caller about to write the record back: `Err`
 /// unless both generations answered, since the newer may be the one refused.
-fn read_state_file_whole<
+#[allow(clippy::result_unit_err)] // Nothing to report beyond fault: callers refuse to overwrite STATEA/B unless both sides answered cleanly.
+pub fn read_state_file_whole<
     D,
     T,
     const MAX_DIRS: usize,

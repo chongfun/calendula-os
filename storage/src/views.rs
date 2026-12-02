@@ -155,7 +155,7 @@ pub fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> b
         return false;
     };
     request.view == AppView::Reading
-        && !request.reading_sheet
+        && request.reading_overlay.is_none()
         && sd_library.covers_global_page(usize::from(index), request.page)
         && reading_buffer_ready(request, sd_library)
         && !reader_reads_card(request, sd_library)
@@ -507,8 +507,29 @@ fn fill_chapters<'a>(
 
         let portrait = app_core::is_portrait(request.orientation);
         let selected = selected_visible.min(visible_total.saturating_sub(1));
-        let start_visible = ui::render::toc_scroll_start(selected, visible_total, portrait);
-        let max_rows = ui::render::toc_visible_rows(portrait);
+        #[cfg(feature = "touch-ui")]
+        let (start_visible, max_rows) = if request.input_model == app_core::UiInputModel::TouchFirst
+        {
+            let rows = app_core::touch_toc_visible_rows(portrait);
+            (
+                app_core::clamp_page_start(
+                    usize::from(request.touch_viewport_start),
+                    visible_total,
+                    rows,
+                ),
+                rows,
+            )
+        } else {
+            (
+                ui::render::toc_scroll_start(selected, visible_total, portrait),
+                ui::render::toc_visible_rows(portrait),
+            )
+        };
+        #[cfg(not(feature = "touch-ui"))]
+        let (start_visible, max_rows) = (
+            ui::render::toc_scroll_start(selected, visible_total, portrait),
+            ui::render::toc_visible_rows(portrait),
+        );
         let end_visible = (start_visible + max_rows).min(visible_total);
 
         // Find visible row range c_first..=c_last
@@ -1048,7 +1069,7 @@ pub fn sleep_request_from_saved_state(
             .unwrap_or(DisplayOrientation::PortraitButtonsLeft),
         front_buttons: app_core::front_buttons_from_u8(record.front_buttons)
             .unwrap_or(app_core::FrontButtons::PagesRight),
-        reading_sheet: false,
+        reading_overlay: app_core::ReadingOverlay::None,
         library_menu: app_core::LibraryMenu::None,
         library_move_pending: false,
         library_rescanning: false,
@@ -1078,6 +1099,10 @@ pub fn sleep_request_from_saved_state(
         battery_percent: 100,
         library_count: library.catalog_count_u16(),
         chapters_expanded: None,
+        #[cfg(feature = "touch-ui")]
+        input_model: app_core::UiInputModel::BezelKeys,
+        #[cfg(feature = "touch-ui")]
+        touch_viewport_start: 0,
         sync_status: SyncStatus::NotConfigured,
         wifi_ssid: [0; 32],
         wifi_ssid_len: 0,
@@ -1094,25 +1119,44 @@ pub fn open_loading_plate_request(
     sd_library: &ReaderStore,
     refresh_planner: &RefreshPlanner,
 ) -> Option<RenderRequest> {
-    let (book_id, index, target_pages, type_settings, portrait) = match *command {
+    let (book_id, index, catalog_epoch, target_pages, type_settings, portrait) = match *command {
         StorageCommand::OpenBook {
             book_id,
             index,
+            catalog_epoch,
             target_pages,
             type_settings,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            catalog_epoch,
+            target_pages,
+            type_settings,
+            portrait,
+        ),
         StorageCommand::ExtendSection {
             book_id,
             index,
+            catalog_epoch,
             target_pages,
             type_settings,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            catalog_epoch,
+            target_pages,
+            type_settings,
+            portrait,
+        ),
         _ => return None,
     };
+    if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+        return None;
+    }
     // Only SD books re-paginate and route to the reader loading plate; the
     // built-in book renders from embedded content and never rebuilds.
     if !ReaderSource::from_book_id(book_id).is_sd() {
@@ -1156,7 +1200,7 @@ mod tests {
         let mut state = app_core::ReaderState::boot();
         state.view = AppView::Reading;
         state.book_id = app_core::FIRST_SD_BOOK_ID;
-        state.reading_sheet = true;
+        state.reading_overlay = app_core::ReadingOverlay::BezelSheet;
         state.orientation = DisplayOrientation::PortraitButtonsRight;
         let request = state.render_request(RenderKind::Page);
         let mut fb = Framebuffer::new();

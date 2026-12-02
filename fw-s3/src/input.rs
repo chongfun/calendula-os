@@ -25,12 +25,14 @@ struct PhysicalButtonContext {
     view: AppView,
     orientation: DisplayOrientation,
     front_buttons: FrontButtons,
+    input_model: app_core::UiInputModel,
 }
 
 const DEFAULT_PHYSICAL_CONTEXT: u32 = pack_physical_context(PhysicalButtonContext {
     view: AppView::Home,
     orientation: DisplayOrientation::PortraitButtonsLeft,
     front_buttons: FrontButtons::PagesRight,
+    input_model: app_core::UiInputModel::BezelKeys,
 });
 static PHYSICAL_BUTTON_CONTEXT: AtomicU32 = AtomicU32::new(DEFAULT_PHYSICAL_CONTEXT);
 
@@ -53,7 +55,11 @@ const fn pack_physical_context(ctx: PhysicalButtonContext) -> u32 {
         FrontButtons::PagesRight => 0,
         FrontButtons::PagesLeft => 1,
     };
-    view_bits | (orient_bits << 4) | (front_bits << 8)
+    let input_bits = match ctx.input_model {
+        app_core::UiInputModel::BezelKeys => 0,
+        app_core::UiInputModel::TouchFirst => 1,
+    };
+    view_bits | (orient_bits << 4) | (front_bits << 8) | (input_bits << 9)
 }
 
 fn unpack_physical_context(bits: u32) -> PhysicalButtonContext {
@@ -76,10 +82,16 @@ fn unpack_physical_context(bits: u32) -> PhysicalButtonContext {
     } else {
         FrontButtons::PagesRight
     };
+    let input_model = if ((bits >> 9) & 1) == 1 {
+        app_core::UiInputModel::TouchFirst
+    } else {
+        app_core::UiInputModel::BezelKeys
+    };
     PhysicalButtonContext {
         view,
         orientation,
         front_buttons,
+        input_model,
     }
 }
 
@@ -89,6 +101,7 @@ pub fn set_physical_button_context(request: &RenderRequest) {
             view: request.view,
             orientation: request.orientation,
             front_buttons: request.front_buttons,
+            input_model: request.input_model,
         }),
         Ordering::Relaxed,
     );
@@ -303,6 +316,16 @@ fn emit_button(button: Button, last_battery: Option<(u16, u8)>) {
 }
 
 fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u8)>) {
+    let (mv, soc) = last_battery.unwrap_or((FALLBACK_BATTERY_MV, FALLBACK_BATTERY_SOC));
+    if ctx.input_model == app_core::UiInputModel::TouchFirst {
+        esp_println::println!(
+            "s3-touch: home_key touch_first home_tap view={:?}",
+            ctx.view
+        );
+        // The Home press itself was already recorded by the GT911 poll.
+        send_input_event(InputEvent::home_tap(soc));
+        return;
+    }
     if let Some(button) =
         physical_key_for(ctx.view, ctx.orientation, ctx.front_buttons, Button::Back)
     {
@@ -312,7 +335,6 @@ fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u
             ctx.orientation,
             button
         );
-        let (mv, soc) = last_battery.unwrap_or((FALLBACK_BATTERY_MV, FALLBACK_BATTERY_SOC));
         // The Home press itself was already recorded by the GT911 poll.
         emit_sample(Some(button), mv, soc, false);
     }

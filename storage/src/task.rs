@@ -98,6 +98,7 @@ pub struct PendingRescan {
 pub struct StorageTask {
     pub epub_scratch: Option<&'static mut ReaderCacheScratch<'static>>,
     pub pending_progress: Option<AppStateRecord>,
+    pub pending_settings: Option<PersistedAppState>,
     pub last_progress_write: Option<Instant>,
     pub state_restored: StateRestore,
     pub background_build: Option<BackgroundBuild>,
@@ -409,6 +410,7 @@ impl StorageTask {
             &mut self.epub_scratch,
             sync_session,
             &mut self.pending_progress,
+            &mut self.pending_settings,
             &mut self.last_progress_write,
             &mut self.state_restored,
             &mut self.background_build,
@@ -556,8 +558,10 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
-        // Frontlight persistence is best-effort on sleep so a missing/faulted
-        // card after a brightness change cannot permanently block deep sleep.
+        // Settings-only and frontlight persistence are best-effort on sleep so a
+        // missing/faulted card with no owed reading progress cannot permanently
+        // block deep sleep.
+        let _ = flush_pending_settings(card, &mut self.pending_settings);
         let _ = self.frontlight.flush(card);
         progress_ok
     }
@@ -672,6 +676,7 @@ impl StorageTask {
                 // The page's pixels changed under the reader: a picture
                 // where its placeholder was.
                 text_replaced: true,
+                request_tag: 0,
             });
         }
     }
@@ -1021,6 +1026,7 @@ impl StorageTask {
                             ),
                             position: Some(target),
                             text_replaced: true,
+                            request_tag: 0,
                         });
                         return;
                     }
@@ -1028,7 +1034,10 @@ impl StorageTask {
                     // nothing back. A `Loaded` here would say it has a
                     // page, which is the one thing it does not have.
                     PlaceOutcome::Unreadable => {
-                        host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                        host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                            book_id,
+                            request_tag: 0,
+                        });
                         return;
                     }
                     PlaceOutcome::Waiting => {}
@@ -1400,6 +1409,7 @@ impl StorageTask {
                     ),
                     position: Some(target),
                     text_replaced: true,
+                    request_tag: 0,
                 });
                 return;
             }
@@ -1409,6 +1419,7 @@ impl StorageTask {
             PlaceOutcome::Unreadable => {
                 host.send_loaded(&LibraryEvent::BookOpenUnreadable {
                     book_id: pending.book_id,
+                    request_tag: 0,
                 });
                 return;
             }
@@ -1430,6 +1441,7 @@ impl StorageTask {
                 // out, and this announce is only reached when the
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
+                request_tag: 0,
             });
         }
     }
@@ -1527,6 +1539,7 @@ fn resolve_pending_place(
     let Some(reader_page) = reader_page else {
         if let Some(waiting) = pending_place.as_mut() {
             waiting.stopped = true;
+            waiting.paused_away = true;
         }
         return PlaceOutcome::Waiting;
     };
@@ -1789,6 +1802,10 @@ pub struct PendingPlace {
     /// still cannot write that page over the stored one, and the settle
     /// slices stop being scheduled for it.
     stopped: bool,
+    /// Stopped solely because the reader left Reading. A fenced exact return
+    /// may resume this wait, but not one that reached its target or exhausted
+    /// its retry budget.
+    paused_away: bool,
     /// Whether the reader chose the place, as a jump to a chapter the walk
     /// has not reached does. A restore's place is the one already on the
     /// card, so the page it reaches is held like the landing. A chosen place
@@ -2141,6 +2158,7 @@ pub fn handle_storage_command(
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     pending_progress: &mut Option<AppStateRecord>,
+    pending_settings: &mut Option<PersistedAppState>,
     last_progress_write: &mut Option<Instant>,
     state_restored: &mut StateRestore,
     background_build: &mut Option<BackgroundBuild>,
@@ -2167,7 +2185,12 @@ pub fn handle_storage_command(
                 book_id,
                 ..
             } if request_id == host.latest_reader_request_id() => {
-                host.send_required(&LibraryEvent::BookOpenFailed { book_id });
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: false,
+                    catalog_epoch: None,
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
             }
             StorageCommand::ChooseLibraryRow { request_id, .. }
             | StorageCommand::LeaveLibraryFolder { request_id, .. }
@@ -2213,7 +2236,8 @@ pub fn handle_storage_command(
                 pending_progress,
                 last_progress_write,
                 pending_place,
-            ) || !frontlight.flush(card)
+            ) || !flush_pending_settings(card, pending_settings)
+                || !frontlight.flush(card)
             {
                 // The wifi task is blocked on this answer; a silent return
                 // would strand it (and the Wireless screen) forever. Refuse
@@ -2341,17 +2365,36 @@ pub fn handle_storage_command(
             // A Library pick crosses the app queue before returning as this
             // open. The catalog epoch fences the row; check the exact live
             // place and size again before a cache hit can bypass the EPUB.
+            // Gate on matching catalog_epoch so a card read refusal cannot mask
+            // an already-detected epoch mismatch.
             if matches!(
                 command,
                 StorageCommand::OpenBook {
-                    catalog_epoch: Some(_),
+                    catalog_epoch: Some(named),
                     ..
+                } if named == sd_library.catalog_epoch()
+            ) {
+                match crate::library_sd::live_catalog_book(card, index) {
+                    crate::library_sd::LiveBook::Present => {}
+                    crate::library_sd::LiveBook::Missing => {
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch: true,
+                            catalog_epoch: Some(sd_library.catalog_epoch()),
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
+                    crate::library_sd::LiveBook::Unreadable => {
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch: false,
+                            catalog_epoch: None,
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
                 }
-            ) && crate::library_sd::live_catalog_book(card, index)
-                != crate::library_sd::LiveBook::Present
-            {
-                host.send_required(&LibraryEvent::BookOpenFailed { book_id });
-                return;
             }
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
@@ -2364,6 +2407,16 @@ pub fn handle_storage_command(
             // Read at the saved-position step and spent at the section load,
             // which is where a place first has a pagination to resolve in.
             let mut opening_place: Option<book_build::SavedPlace> = None;
+            let exact_return = matches!(
+                command,
+                StorageCommand::OpenBook {
+                    previous: None,
+                    pointer: None,
+                    resolve_place: false,
+                    resume_at_start: false,
+                    ..
+                }
+            );
             loop {
                 match open.next() {
                     OpenAction::CloseOutDeparting(previous) => {
@@ -2386,12 +2439,37 @@ pub fn handle_storage_command(
                         }
                         open.departing_stored(stored);
                     }
-                    OpenAction::Refuse { book_id } => {
+                    OpenAction::FlushPending => {
+                        let flushed = flush_pending_progress(
+                            card,
+                            sd_library,
+                            pending_progress,
+                            last_progress_write,
+                            pending_place,
+                        ) && flush_pending_settings(card, pending_settings);
+                        if !flushed {
+                            slog!(
+                                "storage: book open {:?} book_id={} pending_flush_failed",
+                                book_open_outcome(false, false),
+                                book_id,
+                            );
+                        }
+                        open.departing_stored(flushed);
+                    }
+                    OpenAction::Refuse {
+                        book_id,
+                        catalog_mismatch,
+                    } => {
                         // Nothing has been opened, so the reader is still whole
                         // on the book it was reading. Announcing the new one
                         // would strand that page: the app has already left the
                         // book that owns it and will never reissue it.
-                        host.send_required(&LibraryEvent::BookOpenFailed { book_id });
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch,
+                            catalog_epoch: catalog_mismatch.then(|| sd_library.catalog_epoch()),
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
                         open.refused();
                     }
                     OpenAction::StageBook {
@@ -2406,8 +2484,10 @@ pub fn handle_storage_command(
                         // a page raises one, and ending the place here would
                         // have the restore cancel itself. An overtaken place
                         // is retired in `resolve_pending_place`, where the
-                        // reader's own move can be told apart.
-                        if !open.is_extend() {
+                        // reader's own move can be told apart. A fenced exact
+                        // return also continues the same session; validate its
+                        // hold below once the current catalog entry is staged.
+                        if !open.is_extend() && !exact_return {
                             *pending_place = None;
                         }
                         // Read this book's catalog record into the active-entry
@@ -2416,6 +2496,17 @@ pub fn handle_storage_command(
                         // the list window. A failure leaves the entry unset and
                         // the open falls through to the usual bad-index error.
                         crate::library_sd::load_active_entry(card, sd_library, index as usize);
+                        if exact_return
+                            && pending_place.as_ref().is_some_and(|waiting| {
+                                waiting.index != index
+                                    || waiting.source_identity
+                                        != source_identity(sd_library, book_id)
+                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
+                                        != app_core::storage_loop::HoldVerdict::Held
+                            })
+                        {
+                            *pending_place = None;
+                        }
                         // Adopt the command's type settings before the RAM fast
                         // path: a settings change drops the loaded page
                         // coverage, so the request falls through to the cache
@@ -2650,8 +2741,30 @@ pub fn handle_storage_command(
                                 place,
                                 refusals: 0,
                                 stopped: reached,
+                                paused_away: false,
                                 chosen: false,
                             });
+                        }
+                        if exact_return {
+                            if let Some(waiting) = pending_place.as_mut() {
+                                if landed_nothing {
+                                    // No page was recovered. Keep the persistence
+                                    // guard but do not send a later move into the
+                                    // unreadable session.
+                                    waiting.stopped = true;
+                                    waiting.paused_away = false;
+                                } else if open.target_page() != page {
+                                    // The load's fallback is not a reader choice.
+                                    waiting.hold.settled_on(u32::from(open.target_page()));
+                                    waiting.stopped = true;
+                                    waiting.paused_away = false;
+                                } else if waiting.paused_away {
+                                    // Resume only a wait paused by leaving Reading,
+                                    // retaining its original identity and retry count.
+                                    waiting.stopped = false;
+                                    waiting.paused_away = false;
+                                }
+                            }
                         }
                         if landed_nothing {
                             open.section_failed();
@@ -2660,8 +2773,12 @@ pub fn handle_storage_command(
                         }
                     }
                     OpenAction::StorePointer(state) => {
+                        sd_library.set_image_mode(state.image_mode);
                         let record = record_for_persisted(sd_library, state);
                         let stored = book_build::store_global_state(card, record);
+                        // The complete pointer supersedes any older settings, even
+                        // when the write is deferred to pending_progress.
+                        *pending_settings = None;
                         if stored {
                             *pending_progress = None;
                             *last_progress_write = Some(Instant::now());
@@ -2704,7 +2821,10 @@ pub fn handle_storage_command(
                         // Notify the app that the book could not be read,
                         // avoiding invalid page clamp and save operations.
                         if landed_nothing {
-                            host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                                book_id,
+                                request_tag: app_core::loaded_request_tag(request_id),
+                            });
                             open.announced();
                             continue;
                         }
@@ -2736,6 +2856,7 @@ pub fn handle_storage_command(
                             ),
                             position,
                             text_replaced,
+                            request_tag: app_core::loaded_request_tag(request_id),
                         });
                         open.announced();
                     }
@@ -2805,8 +2926,18 @@ pub fn handle_storage_command(
             request_id,
             book_id,
             index,
+            catalog_epoch,
         } => {
             if request_id != host.latest_reader_request_id() {
+                return;
+            }
+            if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: true,
+                    catalog_epoch: Some(sd_library.catalog_epoch()),
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
                 return;
             }
             crate::library_sd::load_active_entry(card, sd_library, index as usize);
@@ -2835,6 +2966,7 @@ pub fn handle_storage_command(
             request_id,
             book_id,
             index,
+            catalog_epoch,
             chapter,
             origin_chapter,
             origin_page,
@@ -2842,6 +2974,15 @@ pub fn handle_storage_command(
             portrait,
         } => {
             if request_id != host.latest_reader_request_id() {
+                return;
+            }
+            if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: true,
+                    catalog_epoch: Some(sd_library.catalog_epoch()),
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
                 return;
             }
             crate::library_sd::load_active_entry(card, sd_library, index as usize);
@@ -2936,7 +3077,10 @@ pub fn handle_storage_command(
                     );
                 if !fell_back {
                     slog!("jump: no page of this book would load");
-                    host.send_loaded(&LibraryEvent::BookOpenUnreadable { book_id });
+                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                        book_id,
+                        request_tag: app_core::loaded_request_tag(request_id),
+                    });
                     return;
                 }
                 slog!(
@@ -2967,6 +3111,7 @@ pub fn handle_storage_command(
                 position: Some(landed),
                 // A jump lands the reader on another chapter's text.
                 text_replaced: true,
+                request_tag: app_core::loaded_request_tag(request_id),
             });
             // Landed short of the chapter: wait for the walk to reach it, and
             // hold the stored place meanwhile, since the reader did not choose
@@ -2991,6 +3136,7 @@ pub fn handle_storage_command(
                 },
                 refusals: 0,
                 stopped: false,
+                paused_away: false,
                 chosen: true,
             });
         }
@@ -3231,7 +3377,40 @@ pub fn handle_storage_command(
             // records, including while boot restore or an open is in flight.
             frontlight.sync_values(card, brightness, warmth, true);
         }
-        StorageCommand::StoreProgress(persisted) => {
+        StorageCommand::StoreSettings { state: settings } => {
+            sd_library.set_image_mode(settings.image_mode);
+            if let Some(mut pending) = *pending_progress {
+                book_build::apply_global_settings(&mut pending, settings);
+                *pending_progress = Some(pending);
+                *pending_settings = None;
+                let _ = flush_pending_progress(
+                    card,
+                    sd_library,
+                    pending_progress,
+                    last_progress_write,
+                    pending_place,
+                );
+            } else if book_build::store_global_settings(card, settings) {
+                *pending_settings = None;
+            } else {
+                *pending_settings = Some(settings);
+            }
+        }
+        StorageCommand::StoreProgress {
+            state: persisted,
+            catalog_epoch,
+        } => {
+            if let Some(named) = catalog_epoch {
+                if named != sd_library.catalog_epoch() {
+                    slog!(
+                        "storage: dropping stale progress write book_id={} epoch={} current={}",
+                        persisted.book_id,
+                        named,
+                        sd_library.catalog_epoch()
+                    );
+                    return;
+                }
+            }
             sd_library.set_image_mode(persisted.image_mode);
             // Full reader-position writes may have been queued before a more
             // recent frontlight-only edit. Only StoreFrontlight owns LIGHTA/B,
@@ -3281,6 +3460,7 @@ pub fn handle_storage_command(
                 slog!("storage: progress context switch deferred after write failure");
                 return;
             }
+            *pending_settings = None;
             if context_changed || due {
                 let progress_start = Instant::now();
                 let stored = book_build::store_app_state(
@@ -3624,6 +3804,7 @@ pub fn restore_saved_state(
     library.set_image_mode(image_mode);
     host.send_required(&LibraryEvent::Restored {
         book_id: ReaderSource::sd(index).book_id(),
+        catalog_epoch: library.catalog_epoch(),
         chapter,
         page: screen,
         page_count,
@@ -3696,6 +3877,21 @@ pub fn flush_pending_progress(
         stored
     } else {
         true
+    }
+}
+
+pub fn flush_pending_settings(
+    card: &mut impl Card,
+    pending_settings: &mut Option<PersistedAppState>,
+) -> bool {
+    let Some(settings) = *pending_settings else {
+        return true;
+    };
+    if book_build::store_global_settings(card, settings) {
+        *pending_settings = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -3933,6 +4129,7 @@ mod tests {
         let mut scratch = None;
         let mut sync_session = SyncSession::Idle;
         let mut pending_progress = None;
+        let mut pending_settings = None;
         let mut last_progress_write = None;
         let mut state_restored = StateRestore::Pending;
         let mut background_build = None;
@@ -3947,6 +4144,7 @@ mod tests {
                 request_id: 77,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,
@@ -3955,6 +4153,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,
@@ -3985,6 +4184,7 @@ mod tests {
                 request_id: 77,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,
@@ -3993,6 +4193,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,
@@ -4010,6 +4211,7 @@ mod tests {
                 request_id: 88,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,
@@ -4018,6 +4220,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,

@@ -497,10 +497,20 @@ pub enum OpenAction {
     /// write needs can no longer be resolved. Report through
     /// [`OpenSequence::departing_stored`].
     CloseOutDeparting(PersistedAppState),
-    /// The close-out failed, so the open was never attempted. Announce the
-    /// refusal: the app has already left the book that owns that page and will
-    /// never reissue it, so a silent return would strand the reader.
-    Refuse { book_id: u32 },
+    /// Flush any previously coalesced or failed progress write before staging a
+    /// pointer-only open (whose `StorePointer` will replace `pending_progress`).
+    /// Unlike `CloseOutDeparting`, this never synthesizes a position from the
+    /// invalidated or unreadable departing reader state. Report through
+    /// [`OpenSequence::departing_stored`].
+    FlushPending,
+    /// The open was refused before loading: either the catalog epoch did not
+    /// match or the departing close-out failed. Announce the refusal: the app
+    /// has already left the book that owns that page and will never reissue it,
+    /// so a silent return would strand the reader.
+    Refuse {
+        book_id: u32,
+        catalog_mismatch: bool,
+    },
     /// Read this book's catalog record into the active-entry slot and adopt the
     /// command's layout. Report through [`OpenSequence::staged`].
     StageBook {
@@ -533,12 +543,13 @@ pub enum OpenAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenPhase {
     CloseOut(PersistedAppState),
+    FlushPending,
     Stage,
     LoadSaved,
     LoadSection,
     StorePointer,
     Announce,
-    Refuse,
+    Refuse { catalog_mismatch: bool },
     Done,
 }
 
@@ -631,10 +642,10 @@ pub struct OpenSequence {
     page: u16,
     type_settings: TypeSettings,
     portrait: bool,
-    /// Set only for an open that changes books; also the base record the global
-    /// pointer is built from, so device-wide reader settings carry across the
-    /// switch instead of resetting to defaults.
-    previous: Option<PersistedAppState>,
+    /// Non-typography global settings carried by `OpenBook::pointer` (or falling
+    /// back to `previous`), stored when `OpenSequence::StorePointer` updates
+    /// STATEA/B even if departing close-out (`OpenPhase::CloseOut`) was skipped.
+    pointer: Option<crate::PointerSettings>,
     /// A bare selection (chapter 0, page 0) of a book, which resumes from that
     /// book's own saved position. Extends never resume.
     resumable: bool,
@@ -663,6 +674,9 @@ impl OpenSequence {
             StorageCommand::OpenBook {
                 catalog_epoch: Some(named),
                 ..
+            } | StorageCommand::ExtendSection {
+                catalog_epoch: Some(named),
+                ..
             } if named != catalog_epoch
         );
         let (
@@ -674,7 +688,9 @@ impl OpenSequence {
             type_settings,
             portrait,
             previous,
+            pointer,
             resolve_place,
+            resume_at_start,
         ) = match *command {
             StorageCommand::OpenBook {
                 request_id,
@@ -685,8 +701,10 @@ impl OpenSequence {
                 type_settings,
                 portrait,
                 previous,
+                pointer,
                 catalog_epoch: _,
                 resolve_place,
+                resume_at_start,
             } => (
                 request_id,
                 book_id,
@@ -696,7 +714,9 @@ impl OpenSequence {
                 type_settings,
                 portrait,
                 previous,
+                pointer.or_else(|| previous.map(crate::PointerSettings::from_persisted)),
                 resolve_place,
+                resume_at_start,
             ),
             // An extend stays inside the book already loaded and owes
             // nothing to any other, so it carries no departing state and
@@ -705,6 +725,7 @@ impl OpenSequence {
                 request_id,
                 book_id,
                 index,
+                catalog_epoch: _,
                 chapter,
                 target_pages,
                 type_settings,
@@ -718,6 +739,8 @@ impl OpenSequence {
                 type_settings,
                 portrait,
                 None,
+                None,
+                false,
                 false,
             ),
             _ => return None,
@@ -726,16 +749,20 @@ impl OpenSequence {
             return None;
         }
         // Resolve stored position on layout changes, cold starts, and book switches.
+        // A return to a live session can deliberately name chapter/page zero.
         let resumable = matches!(command, StorageCommand::OpenBook { .. })
-            && (resolve_place || (chapter == 0 && target_pages == 0));
+            && (resolve_place || (resume_at_start && chapter == 0 && target_pages == 0));
         Some(Self {
-            phase: match (fenced_out, previous) {
+            phase: match (fenced_out, previous, pointer.is_some()) {
                 // Nothing has been touched yet, so the refusal is clean: the
                 // departing book keeps its position and the reader goes back
                 // to it.
-                (true, _) => OpenPhase::Refuse,
-                (false, Some(previous)) => OpenPhase::CloseOut(previous),
-                (false, None) => OpenPhase::Stage,
+                (true, _, _) => OpenPhase::Refuse {
+                    catalog_mismatch: true,
+                },
+                (false, Some(previous), _) => OpenPhase::CloseOut(previous),
+                (false, None, true) => OpenPhase::FlushPending,
+                (false, None, false) => OpenPhase::Stage,
             },
             book_id,
             index,
@@ -743,7 +770,7 @@ impl OpenSequence {
             page: target_pages,
             type_settings,
             portrait,
-            previous,
+            pointer,
             resumable,
             resumed: false,
             resolve_place,
@@ -759,6 +786,7 @@ impl OpenSequence {
     pub const fn next(&self) -> OpenAction {
         match self.phase {
             OpenPhase::CloseOut(previous) => OpenAction::CloseOutDeparting(previous),
+            OpenPhase::FlushPending => OpenAction::FlushPending,
             OpenPhase::Stage => OpenAction::StageBook {
                 index: self.index,
                 type_settings: self.type_settings,
@@ -775,55 +803,51 @@ impl OpenSequence {
                 book_id: self.book_id,
                 position: self.position(),
             },
-            OpenPhase::Refuse => OpenAction::Refuse {
+            OpenPhase::Refuse { catalog_mismatch } => OpenAction::Refuse {
                 book_id: self.book_id,
+                catalog_mismatch,
             },
             OpenPhase::Done => OpenAction::Done,
         }
     }
 
     /// The global state record for the book now open: this book, at the position
-    /// the open landed on, over the settings the app was already carrying.
-    ///
-    /// Building it from defaults instead would quietly reset the reader's font
-    /// and orientation on every book change, so the departing state is the base
-    /// and only the three fields the open actually moved are replaced.
+    /// the open landed on, over the non-typography settings carried in `pointer`
+    /// and the typography settings this open adopted.
     const fn pointer_record(&self) -> PersistedAppState {
-        let base = match self.previous {
-            Some(previous) => previous,
-            // Unreachable: the pointer only moves for an open that changes
-            // books, which is the only case that carries departing state.
-            None => PersistedAppState {
-                book_id: self.book_id,
-                chapter: self.chapter,
-                screen: 0,
+        let pointer = match self.pointer {
+            Some(pointer) => pointer,
+            // Unreachable: StorePointer is only reached when `self.pointer.is_some()`.
+            None => crate::PointerSettings {
                 shell_orientation: 0,
                 reading_orientation: 0,
                 refresh_policy: 0,
-                font_size: 0,
-                line_spacing: 0,
-                font_weight: 0,
-                font_family: 0,
                 front_buttons: 0,
-                alignment: 0,
                 image_mode: 0,
                 frontlight_available: false,
                 frontlight_brightness: 0,
                 frontlight_warmth: 0,
-                source_hash: 0,
-                source_size: 0,
             },
         };
         PersistedAppState {
             book_id: self.book_id,
             chapter: self.chapter,
-            screen: match self.position() {
-                Some(page) => page,
-                // A book opened at its start is still the active book. The
-                // pointer moves at page zero exactly as it does anywhere else.
-                None => 0,
-            },
-            ..base
+            screen: self.page as u32,
+            shell_orientation: pointer.shell_orientation,
+            reading_orientation: pointer.reading_orientation,
+            refresh_policy: pointer.refresh_policy,
+            font_size: self.type_settings.size as u8,
+            line_spacing: self.type_settings.spacing as u8,
+            font_weight: self.type_settings.weight as u8,
+            font_family: self.type_settings.family as u8,
+            front_buttons: pointer.front_buttons,
+            alignment: self.type_settings.alignment as u8,
+            image_mode: pointer.image_mode,
+            frontlight_available: pointer.frontlight_available,
+            frontlight_brightness: pointer.frontlight_brightness,
+            frontlight_warmth: pointer.frontlight_warmth,
+            source_hash: 0,
+            source_size: 0,
         }
     }
 
@@ -838,12 +862,15 @@ impl OpenSequence {
         }
     }
 
-    /// Whether the departing book's position reached its own file.
+    /// Whether the departing close-out (`CloseOutDeparting`) or outstanding
+    /// progress flush (`FlushPending`) succeeded.
     pub fn departing_stored(&mut self, stored: bool) {
         self.phase = if stored {
             OpenPhase::Stage
         } else {
-            OpenPhase::Refuse
+            OpenPhase::Refuse {
+                catalog_mismatch: false,
+            }
         };
     }
 
@@ -888,7 +915,7 @@ impl OpenSequence {
 
     /// The section covering the target page is resident.
     pub fn section_loaded(&mut self) {
-        self.phase = if self.previous.is_some() {
+        self.phase = if self.pointer.is_some() {
             OpenPhase::StorePointer
         } else {
             OpenPhase::Announce
@@ -1352,7 +1379,9 @@ mod tests {
             type_settings: SETTINGS,
             portrait: false,
             previous,
+            pointer: previous.map(crate::PointerSettings::from_persisted),
             resolve_place: false,
+            resume_at_start: true,
         }
     }
 
@@ -1369,6 +1398,7 @@ mod tests {
             request_id: 7,
             book_id,
             index: ReaderSource::from_book_id(book_id).sd_index().unwrap(),
+            catalog_epoch: None,
             chapter,
             target_pages: page,
             type_settings: SETTINGS,
@@ -1511,7 +1541,9 @@ mod tests {
             type_settings: TypeSettings::default(),
             portrait: false,
             previous: None,
+            pointer: None,
             resolve_place: false,
+            resume_at_start: true,
         }
     }
 
@@ -1530,14 +1562,20 @@ mod tests {
         else {
             return trace;
         };
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            assert!(steps <= 32, "open sequence did not terminate");
             match sequence.next() {
                 OpenAction::CloseOutDeparting(previous) => {
                     trace.push(Step::CloseOut(previous.book_id));
                     let stored = card.store_position(previous);
                     sequence.departing_stored(stored);
                 }
-                OpenAction::Refuse { book_id } => {
+                OpenAction::FlushPending => {
+                    sequence.departing_stored(true);
+                }
+                OpenAction::Refuse { book_id, .. } => {
                     trace.push(Step::Refuse(book_id));
                     sequence.refused();
                 }
@@ -1679,17 +1717,258 @@ mod tests {
         let departing = persisted(2, 4, 90);
         run_open(&mut card, &open(3, 0, 0, Some(departing)), 7);
         let global = card.global.expect("the pointer moved");
-        // Only the book and where it landed change; the device-wide reader
-        // settings are the ones the app was already carrying.
+        // Non-typography settings carry from departing; typography reflects the
+        // opened command's TypeSettings.
         assert_eq!(
             global,
             PersistedAppState {
                 book_id: 3,
                 chapter: 0,
                 screen: 0,
+                font_size: SETTINGS.size as u8,
+                line_spacing: SETTINGS.spacing as u8,
+                font_weight: SETTINGS.weight as u8,
+                font_family: SETTINGS.family as u8,
+                alignment: SETTINGS.alignment as u8,
+                source_hash: 0,
+                source_size: 0,
                 ..departing
             }
         );
+    }
+
+    #[test]
+    fn in_place_relayout_close_out_keeps_departing_typography_and_pointer_writes_new() {
+        let mut previous = persisted(ReaderSource::sd(1).book_id(), 3, 120);
+        previous.font_size = FontSize::Medium as u8;
+        let command = StorageCommand::OpenBook {
+            request_id: 7,
+            book_id: previous.book_id,
+            index: 1,
+            chapter: 3,
+            catalog_epoch: None,
+            target_pages: 120,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: false,
+            previous: Some(previous),
+            pointer: None,
+            resolve_place: true,
+            resume_at_start: true,
+        };
+        let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
+
+        match open.next() {
+            OpenAction::CloseOutDeparting(departing) => {
+                assert_eq!(departing.font_size, FontSize::Medium as u8);
+                assert_eq!(departing.screen, 120);
+            }
+            other => panic!("expected CloseOutDeparting, got {other:?}"),
+        }
+        open.departing_stored(true);
+        assert!(matches!(open.next(), OpenAction::StageBook { .. }));
+        open.staged();
+        assert!(matches!(open.next(), OpenAction::LoadSavedPosition { .. }));
+        open.saved_position(Some((3, 120)));
+        assert!(matches!(open.next(), OpenAction::LoadSection { .. }));
+        open.resolve_place(145);
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(pointer) => {
+                assert_eq!(pointer.book_id, previous.book_id);
+                assert_eq!(pointer.font_size, FontSize::Large as u8);
+                assert_eq!(pointer.screen, 145);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_place_relayout_without_saved_position_writes_loaded_page_to_pointer() {
+        let mut previous = persisted(ReaderSource::sd(1).book_id(), 3, 120);
+        previous.font_size = FontSize::Medium as u8;
+        let command = StorageCommand::OpenBook {
+            request_id: 7,
+            book_id: previous.book_id,
+            index: 1,
+            chapter: 3,
+            catalog_epoch: None,
+            target_pages: 120,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: false,
+            previous: Some(previous),
+            pointer: None,
+            resolve_place: true,
+            resume_at_start: true,
+        };
+        let mut open = OpenSequence::begin(&command, 7, 0).expect("an open");
+
+        assert!(matches!(open.next(), OpenAction::CloseOutDeparting(_)));
+        open.departing_stored(true);
+        assert!(matches!(open.next(), OpenAction::StageBook { .. }));
+        open.staged();
+        assert!(matches!(open.next(), OpenAction::LoadSavedPosition { .. }));
+        open.saved_position(None);
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSection {
+                chapter: 3,
+                page: 120,
+                ..
+            }
+        ));
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(pointer) => {
+                assert_eq!(pointer.book_id, previous.book_id);
+                assert_eq!(pointer.font_size, FontSize::Large as u8);
+                assert_eq!(pointer.screen, 120);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
+        open.pointer_stored(true);
+        match open.next() {
+            OpenAction::Announce { position, .. } => assert_eq!(position, None),
+            other => panic!("expected Announce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pointer_only_open_skips_close_out_and_stores_pointer_with_settings() {
+        let pointer_settings = crate::PointerSettings {
+            shell_orientation: 1,
+            reading_orientation: 2,
+            refresh_policy: 2,
+            front_buttons: 1,
+            image_mode: 1,
+            frontlight_available: true,
+            frontlight_brightness: 45,
+            frontlight_warmth: 30,
+        };
+        let target_book = ReaderSource::sd(3).book_id();
+        let command = StorageCommand::OpenBook {
+            request_id: 11,
+            book_id: target_book,
+            index: 3,
+            catalog_epoch: Some(7),
+            chapter: 0,
+            target_pages: 0,
+            type_settings: TypeSettings {
+                size: FontSize::Large,
+                ..SETTINGS
+            },
+            portrait: true,
+            previous: None,
+            pointer: Some(pointer_settings),
+            resolve_place: false,
+            resume_at_start: true,
+        };
+        let mut open = OpenSequence::begin(&command, 11, 7).expect("an open");
+
+        assert!(matches!(open.next(), OpenAction::FlushPending));
+        open.departing_stored(true);
+        assert!(matches!(
+            open.next(),
+            OpenAction::StageBook { index: 3, .. }
+        ));
+        open.staged();
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSavedPosition { index: 3 }
+        ));
+        open.saved_position(Some((2, 18)));
+        assert!(matches!(
+            open.next(),
+            OpenAction::LoadSection {
+                index: 3,
+                chapter: 2,
+                page: 18
+            }
+        ));
+        open.section_loaded();
+
+        match open.next() {
+            OpenAction::StorePointer(record) => {
+                assert_eq!(record.book_id, target_book);
+                assert_eq!(record.chapter, 2);
+                assert_eq!(record.screen, 18);
+                assert_eq!(record.shell_orientation, pointer_settings.shell_orientation);
+                assert_eq!(
+                    record.reading_orientation,
+                    pointer_settings.reading_orientation
+                );
+                assert_eq!(record.refresh_policy, pointer_settings.refresh_policy);
+                assert_eq!(record.front_buttons, pointer_settings.front_buttons);
+                assert_eq!(record.image_mode, pointer_settings.image_mode);
+                assert_eq!(
+                    record.frontlight_available,
+                    pointer_settings.frontlight_available
+                );
+                assert_eq!(
+                    record.frontlight_brightness,
+                    pointer_settings.frontlight_brightness
+                );
+                assert_eq!(record.frontlight_warmth, pointer_settings.frontlight_warmth);
+                assert_eq!(record.font_size, FontSize::Large as u8);
+            }
+            other => panic!("expected StorePointer, got {other:?}"),
+        }
+        open.pointer_stored(true);
+        assert!(matches!(
+            open.next(),
+            OpenAction::Announce {
+                book_id,
+                position: Some(18)
+            } if book_id == target_book
+        ));
+    }
+
+    #[test]
+    fn pointer_only_open_flushes_pending_and_refuses_on_flush_failure() {
+        let target_book = ReaderSource::sd(3).book_id();
+        let command = StorageCommand::OpenBook {
+            request_id: 12,
+            book_id: target_book,
+            index: 3,
+            catalog_epoch: Some(7),
+            chapter: 0,
+            target_pages: 0,
+            type_settings: SETTINGS,
+            portrait: false,
+            previous: None,
+            pointer: Some(crate::PointerSettings {
+                shell_orientation: 0,
+                reading_orientation: 0,
+                refresh_policy: 0,
+                front_buttons: 0,
+                image_mode: 0,
+                frontlight_available: false,
+                frontlight_brightness: 0,
+                frontlight_warmth: 0,
+            }),
+            resolve_place: false,
+            resume_at_start: true,
+        };
+        let mut open = OpenSequence::begin(&command, 12, 7).expect("an open");
+
+        assert!(matches!(open.next(), OpenAction::FlushPending));
+        open.departing_stored(false);
+        assert!(matches!(
+            open.next(),
+            OpenAction::Refuse {
+                book_id,
+                catalog_mismatch: false,
+            } if book_id == target_book
+        ));
+        open.refused();
+        assert!(matches!(open.next(), OpenAction::Done));
     }
 
     #[test]
@@ -1999,7 +2278,10 @@ mod tests {
     #[test]
     fn queued_work_is_applied_before_the_panel_goes_down() {
         let mut queue = Queue::default();
-        assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, 10))));
+        assert!(queue.push(StorageCommand::StoreProgress {
+            state: persisted(3, 1, 10),
+            catalog_epoch: None,
+        }));
         assert!(queue.push(open(4, 0, 0, Some(persisted(3, 1, 10)))));
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Slept);
@@ -2014,7 +2296,10 @@ mod tests {
     fn a_full_queue_is_drained_within_its_own_depth() {
         let mut queue = Queue::default();
         for page in 0..Queue::CAPACITY as u32 {
-            assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, page))));
+            assert!(queue.push(StorageCommand::StoreProgress {
+                state: persisted(3, 1, page),
+                catalog_epoch: None,
+            }));
         }
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Slept);
@@ -2049,7 +2334,10 @@ mod tests {
     #[test]
     fn work_queued_ahead_of_an_upload_is_still_applied_before_the_refusal() {
         let mut queue = Queue::default();
-        assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, 10))));
+        assert!(queue.push(StorageCommand::StoreProgress {
+            state: persisted(3, 1, 10),
+            catalog_epoch: None,
+        }));
         assert!(queue.push(StorageCommand::ReceiveUpload));
         let (outcome, applied) = run_sleep(&mut queue, true);
         assert_eq!(outcome, SleepOutcome::Refused(SleepRefusal::UploadQueued));
@@ -2062,7 +2350,10 @@ mod tests {
         let mut queue = Queue::default();
         assert!(queue.push(StorageCommand::ReceiveUpload));
         for page in 0..Queue::CAPACITY as u32 - 1 {
-            assert!(queue.push(StorageCommand::StoreProgress(persisted(3, 1, page))));
+            assert!(queue.push(StorageCommand::StoreProgress {
+                state: persisted(3, 1, page),
+                catalog_epoch: None,
+            }));
         }
         // What the producer slips into the slot the upload vacates. An open is
         // the costly thing to lose this way: it carries the departing book's
@@ -2314,7 +2605,10 @@ mod tests {
         for command in [
             StorageCommand::LoadCatalogCache,
             StorageCommand::RefreshCatalog,
-            StorageCommand::StoreProgress(persisted(3, 1, 10)),
+            StorageCommand::StoreProgress {
+                state: persisted(3, 1, 10),
+                catalog_epoch: None,
+            },
             open(3, 0, 0, None),
             extend(3, 1, 20),
             StorageCommand::ForgetWifiCredentials,

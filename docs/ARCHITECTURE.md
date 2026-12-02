@@ -818,6 +818,56 @@ use the same reducer for deterministic navigation tests. This keeps button flow,
 library events, restore events, orientation, refresh policy, and render requests
 from drifting between device and emulator.
 
+Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
+(keeping C3 builds unchanged with `RenderRequest` at 112 bytes; adding
+`input_model` and `touch_viewport_start` on `touch-ui` builds, while `fw-s3`
+currently boots in `BezelKeys` until touch shell layouts land), a 1-byte
+`ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
+across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
+`InputEvent::HomeTap` for touch-first Home key routing, `ReturnOrigin`
+(`library_return_origin` / `settings_return_origin` with
+`library_return_without_open` and `settings_return_to_reading` skipping `row_open`
+close-out when returning to an unchanged reading book while still fencing
+`OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
+if the catalog changed). An unchanged-layout Library or Settings return
+preserves the exact requested position, including chapter/page zero:
+`resume_at_start: false` prevents the open sequence from interpreting zero
+as a request to load an older saved place. The exact return also preserves
+a matching pending logical-place hold (book, source identity and held page),
+re-arming deferred resolution only if it was paused by leaving Reading.
+The provisional landing must not overwrite the saved anchor on sleep.
+Layout changes still resolve the
+stored logical anchor; cold Continue and actual row selection retain resume
+behavior. Under `TouchFirst`, every SD reader command
+(`OpenBook`, `ExtendSection`, `LoadChapters`, `JumpChapter`, and
+`StoreProgress`, including `Home -> Continue` and in-place `TouchTypeSheet`
+relayouts) carries the active book's `active_book_epoch` so storage rejects
+commands or drops progress writes from stale epochs. Any `catalog_epoch` advance
+or `catalog_mismatch` refusal stamps storage's authoritative `catalog_epoch`
+(so a subsequent fresh `RowIsBook` recovers after a dropped `Scanned` event),
+invalidates the Reading/Chapters session to `Library` (or `Home` when empty)
+and requires a fresh book selection, and suppresses book-position saves
+(`StoreProgress`) and departing-book close-out while invalidated so speculative
+positions cannot be persisted (settings-only edits in `AppView::Settings` still
+route through `StoreSettings` to update global preferences in `STATEA`/`STATEB`
+without disturbing book identity or position). A refused open invalidates a
+restored snapshot whose epoch is stale. An unreadable in-place relayout
+restores the old settings and position but keeps the reader error frame:
+the previous buffer is no longer guaranteed resident. Back to Home and
+Continue (or a fresh Library selection) retries the old layout from the saved
+place; the failure itself owes no position write. `OpenBook` separates
+departing close-out (`previous`) from global
+pointer persistence (`pointer: Option<PointerSettings>`) so fresh book
+selection after invalidation (or leaving an unreadable book) flushes any
+previously valid `pending_progress` (refusing the open on write failure) and
+still updates `STATEA`/`STATEB`, and a matching outstanding `RowIsBook` adopts a
+newer authoritative `catalog_epoch` so direct Library selection recovers even if
+`Scanned` was dropped while browsing Library. List views use
+cursorless aligned pagination capacities (`Library` 10 portrait / 5 landscape,
+`Contents` 10/6, `Settings` 5/5) backed by
+`reader_cache::browse::ensure_viewport_page` and
+`storage::{library_sd::ensure_folder_viewport, book_build::ensure_toc_viewport}`.
+
 XML comments are discarded through their complete `-->` delimiter in both
 buffered and streamed parsing; quotes, embedded markup, and comments larger
 than the tag buffer neither become book text nor hide the following text.

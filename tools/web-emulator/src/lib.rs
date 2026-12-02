@@ -270,7 +270,7 @@ impl WebEmulator {
                         },
                     ));
                 }
-                StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress(_) => {
+                StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress { .. } => {
                     // The whole fake book is resident; progress persistence
                     // is the page's job via the snapshot buffer.
                 }
@@ -347,7 +347,7 @@ impl WebEmulator {
         self.sleeping = false;
         self.state.view = AppView::Home;
         self.state.selection = 0;
-        self.state.reading_sheet = false;
+        self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
         self.library_path.clear();
@@ -591,6 +591,7 @@ impl WebEmulator {
             // Only called where the browser build has just made a book's text
             // resident; it folds the event directly and always redraws.
             text_replaced: true,
+            request_tag: 0,
         };
         self.state = self.state.apply_library_event(self.ctx, event);
     }
@@ -600,6 +601,7 @@ impl WebEmulator {
             self.ctx,
             LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: self.state.catalog_epoch,
                 chapter: chapter.min(u16::MAX as u32) as u16,
                 page,
                 page_count: 0,
@@ -623,6 +625,7 @@ impl WebEmulator {
             self.ctx,
             LibraryEvent::Restored {
                 book_id: snapshot[0],
+                catalog_epoch: self.state.catalog_epoch,
                 chapter: snapshot[1].min(u16::MAX as u32) as u16,
                 page: snapshot[2],
                 page_count: 0,
@@ -1123,14 +1126,17 @@ fn storage_command_for_transition(
             type_settings: next.type_settings(),
             portrait: app_core::is_portrait(next.orientation),
             previous: (previous.book_id != next.book_id).then(|| previous.persisted()),
+            pointer: None,
             // The emulator has no card, so no copy has a stored place to
             // resolve; its opens land on the page they name.
             resolve_place: false,
+            resume_at_start: true,
         });
     }
 
     if next.page.saturating_add(2) >= next.sd_page_count {
         return Some(StorageCommand::ExtendSection {
+            catalog_epoch: None,
             request_id: 0,
             book_id: next.book_id,
             index,
@@ -1142,7 +1148,10 @@ fn storage_command_for_transition(
     }
 
     if previous.page != next.page {
-        return Some(StorageCommand::StoreProgress(next.persisted()));
+        return Some(StorageCommand::StoreProgress {
+            state: next.persisted(),
+            catalog_epoch: None,
+        });
     }
 
     None
@@ -2179,7 +2188,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         emu.input(Button::Confirm, 3100.0);
         assert!(
-            emu.state.reading_sheet,
+            emu.state.reading_overlay.is_bezel_sheet(),
             "portrait Confirm raises the key sheet"
         );
 
@@ -2187,7 +2196,7 @@ mod tests {
         emu.input(Button::Power, 3300.0);
         emu.input(Button::Confirm, 3400.0);
         assert_eq!(emu.state.view, AppView::Reading);
-        assert!(!emu.state.reading_sheet);
+        assert!(emu.state.reading_overlay.is_none());
     }
 
     /// A Wi-Fi session does not survive a sleep either: the wake shows the

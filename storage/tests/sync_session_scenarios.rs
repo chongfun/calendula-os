@@ -62,7 +62,14 @@ fn an_open_during_the_loan_is_answered_as_failed() {
     let book_id = device.app.book_id;
     let events = &device.log[before..];
     assert!(
-        events.contains(&LibraryEvent::BookOpenFailed { book_id }),
+        events.iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                book_id: id,
+                catalog_mismatch: false,
+                ..
+            } if *id == book_id
+        )),
         "{events:?}"
     );
 }

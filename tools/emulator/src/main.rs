@@ -595,7 +595,7 @@ impl Emulator {
     fn forget_what_a_boot_loses(&mut self) {
         self.state.view = app_core::AppView::Home;
         self.state.selection = 0;
-        self.state.reading_sheet = false;
+        self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = app_core::LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
         // A root listing needs no relist below, but an unanswered pick is
@@ -781,7 +781,8 @@ impl Emulator {
             Some(StorageCommand::RefreshCatalog) => Some("RefreshCatalog"),
             Some(StorageCommand::OpenBook { .. }) => Some("OpenBook"),
             Some(StorageCommand::ExtendSection { .. }) => Some("ExtendSection"),
-            Some(StorageCommand::StoreProgress(_)) => Some("StoreProgress"),
+            Some(StorageCommand::StoreProgress { .. }) => Some("StoreProgress"),
+            Some(StorageCommand::StoreSettings { .. }) => Some("StoreSettings"),
             Some(StorageCommand::StoreFrontlight { .. }) => Some("StoreFrontlight"),
             Some(StorageCommand::LoanSyncMemory) => Some("LoanSyncMemory"),
             Some(StorageCommand::StoreWifiCredentials(_)) => Some("StoreWifiCredentials"),
@@ -926,9 +927,11 @@ fn storage_command_for_transition(
             type_settings: next.type_settings(),
             portrait: app_core::is_portrait(next.orientation),
             previous: (previous.book_id != next.book_id).then(|| previous.persisted()),
+            pointer: None,
             // The emulator has no card, so no copy has a stored place to
             // resolve; its opens land on the page they name.
             resolve_place: false,
+            resume_at_start: true,
         });
     }
 
@@ -937,6 +940,7 @@ fn storage_command_for_transition(
             request_id: 0,
             book_id: next.book_id,
             index,
+            catalog_epoch: None,
             chapter: next.chapter,
             target_pages: next.page.saturating_add(5).min(u16::MAX as u32) as u16,
             type_settings: next.type_settings(),
@@ -945,7 +949,10 @@ fn storage_command_for_transition(
     }
 
     if previous.page != next.page {
-        return Some(StorageCommand::StoreProgress(next.persisted()));
+        return Some(StorageCommand::StoreProgress {
+            state: next.persisted(),
+            catalog_epoch: None,
+        });
     }
 
     None
@@ -1744,6 +1751,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: None,
             text_replaced: false,
+            request_tag: 0,
         });
 
         assert_eq!(
@@ -3666,6 +3674,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(0),
             text_replaced: true,
+            request_tag: 0,
         });
         one.input(Button::Confirm);
         one.input(Button::Confirm);
@@ -3707,6 +3716,7 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(0),
             text_replaced: true,
+            request_tag: 0,
         });
         ten.input(Button::Confirm);
         ten.input(Button::Confirm);

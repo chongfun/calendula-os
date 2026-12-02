@@ -57,6 +57,30 @@ const FOLDER_MARK_WIDTH: usize = 16;
 pub const fn library_visible_rows(portrait: bool) -> usize {
     app_core::library_visible_rows(portrait)
 }
+
+const fn shell_touch_first(shell: &UiShell<'_>) -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        matches!(shell.input_model, crate::UiInputModel::TouchFirst)
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = shell;
+        false
+    }
+}
+
+const fn shell_touch_viewport_start(shell: &UiShell<'_>) -> usize {
+    #[cfg(feature = "touch-ui")]
+    {
+        shell.touch_viewport_start as usize
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = shell;
+        0
+    }
+}
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
 /// historical 456). Panel-relative so the taller X3 keeps its apparatus in
 /// the corner rather than floating it mid-page.
@@ -324,6 +348,9 @@ pub fn render_shell_with_hit_map(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_
     reset_hit_map_for_shell(hit_map, shell, TouchModal::None);
     let mut sink = Some(HitMapSink { map: hit_map });
     render_shell_inner(fb, shell, &mut sink);
+    if shell_touch_first(shell) {
+        hit_map.use_touch_list_rail();
+    }
 }
 
 fn render_shell_inner(
@@ -646,6 +673,19 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         None
     };
     let selected_in_window = selected_entry.is_some();
+    let touch_first = shell_touch_first(shell);
+    let visible_rows = if touch_first {
+        app_core::touch_library_visible_rows(layout.portrait)
+    } else {
+        library_visible_rows(layout.portrait)
+    };
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
+    } else {
+        library_scroll_start(selected_index, total, layout.portrait)
+    };
+    let selected_visible = selected_in_window
+        && (!touch_first || (selected_index >= start && selected_index < start + visible_rows));
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
@@ -692,7 +732,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
                 1,
                 "open",
                 true,
-                if selected_in_window {
+                if selected_visible {
                     hit_map
                 } else {
                     &mut no_hit_map
@@ -768,11 +808,10 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         return;
     }
 
-    let start = library_scroll_start(selected_index, total, layout.portrait);
     let body = literata(FontStyle::Regular);
     let _ = &mut no_hit_map;
     let mut y = FIRST_ROW_Y;
-    for row in 0..library_visible_rows(layout.portrait) {
+    for row in 0..visible_rows {
         let abs = start + row;
         if abs >= total {
             break;
@@ -784,7 +823,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             y += ROW_STEP;
             continue;
         };
-        if abs == selected_index {
+        if !touch_first && abs == selected_index {
             selection_arrow(fb, layout, y);
         }
         // A folder wears a trailing separator, the way it does on a computer.
@@ -2071,9 +2110,18 @@ fn render_chapters(
         return;
     }
 
+    let touch_first = shell_touch_first(shell);
     let selected = selected_visible.min(visible_total - 1);
-    let start_visible = toc_scroll_start(selected, visible_total, layout.portrait);
-    let max_rows = toc_visible_rows(layout.portrait);
+    let max_rows = if touch_first {
+        app_core::touch_toc_visible_rows(layout.portrait)
+    } else {
+        toc_visible_rows(layout.portrait)
+    };
+    let start_visible = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), visible_total, max_rows)
+    } else {
+        toc_scroll_start(selected, visible_total, layout.portrait)
+    };
 
     // Second pass: draw rows within the visible window.
     let mut current_visible = 0usize;
@@ -2113,7 +2161,9 @@ fn render_chapters(
                 &fallback_item
             };
             if c == shell.selection as usize {
-                selection_arrow(fb, layout, y);
+                if !touch_first {
+                    selection_arrow(fb, layout, y);
+                }
                 selected_chapter_drawn = true;
             }
             draw_toc_row(fb, layout, item, c, y);
@@ -2206,8 +2256,39 @@ fn render_settings(
 ) {
     fb.clear(true);
     let layout = shell_layout(shell);
+    let touch_first = shell_touch_first(shell);
+    let total_rows = usize::from(app_core::settings_item_count_for_model(
+        shell.frontlight_available,
+        touch_first,
+    ));
+    let visible_rows = if touch_first {
+        app_core::touch_settings_visible_rows(layout.portrait)
+    } else {
+        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
+    };
+    let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
+    let start = if touch_first {
+        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
+    } else {
+        app_core::list_scroll_start(selected, total_rows, visible_rows)
+    };
+    let end = (start + visible_rows).min(total_rows);
+    let selected_visible = !touch_first || (selected >= start && selected < end);
+    let mut no_hit_map: Option<HitMapSink<'_>> = None;
+    let _ = &mut no_hit_map;
     dash_key(fb, layout, 0, "home", false, hit_map);
-    dash_key(fb, layout, 1, "change", true, hit_map);
+    dash_key(
+        fb,
+        layout,
+        1,
+        "change",
+        true,
+        if selected_visible {
+            hit_map
+        } else {
+            &mut no_hit_map
+        },
+    );
     dash_key(fb, layout, 2, "previous", false, hit_map);
     dash_key(fb, layout, 3, "next", false, hit_map);
     heading(fb, layout, "Settings");
@@ -2239,26 +2320,36 @@ fn render_settings(
             frontlight_warmth_label(shell.frontlight_warmth, &mut warmth_buf),
         ),
     ];
-    let total_rows: usize = if shell.frontlight_available { 11 } else { 9 };
-    let visible_rows = app_core::settings_visible_rows(layout.portrait, shell.frontlight_available);
-    let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
-    let start = app_core::list_scroll_start(selected, total_rows, visible_rows);
-    let end = (start + visible_rows).min(total_rows);
     for (visible_idx, index) in (start..end).enumerate() {
-        let (name, value) = rows[index];
+        let row_index = app_core::settings_row_index(index, touch_first);
+        let (name, value) = rows[row_index];
         index_row(
             fb,
             layout,
             name,
             value,
             FIRST_ROW_Y + visible_idx as i16 * SETTINGS_ROW_STEP,
-            selected == index,
+            !touch_first && selected == index,
         );
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
             let (content_x0, content_x1) = content_x_span(layout);
             let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
                 + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
+            let action = if touch_first {
+                let Some(key) =
+                    app_core::setting_key_for_row(row_index, shell.frontlight_available)
+                else {
+                    continue;
+                };
+                UiAction::ActivateSetting(key)
+            } else {
+                UiAction::ListRow {
+                    view: app_core::AppView::Settings,
+                    row: visible_idx as u8,
+                    toggle_expand: false,
+                }
+            };
             sink.map.push(HitTarget::tap_only(
                 Rect::new(
                     content_x0,
@@ -2266,11 +2357,7 @@ fn render_settings(
                     content_x1.saturating_sub(content_x0),
                     SETTINGS_ROW_STEP as u16,
                 ),
-                UiAction::ListRow {
-                    view: app_core::AppView::Settings,
-                    row: visible_idx as u8,
-                    toggle_expand: false,
-                },
+                action,
             ));
         }
     }
@@ -3174,6 +3261,7 @@ mod tests {
             ctx,
             app_core::LibraryEvent::Restored {
                 book_id,
+                catalog_epoch: 0,
                 chapter: 3,
                 page: 0,
                 page_count: 0,
@@ -3202,6 +3290,7 @@ mod tests {
                 chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert_eq!(
@@ -3222,6 +3311,7 @@ mod tests {
                 chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: false,
+                request_tag: 0,
             },
         );
         assert_eq!(
@@ -3242,6 +3332,7 @@ mod tests {
                 chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: None,
                 text_replaced: true,
+                request_tag: 0,
             },
         );
         assert_eq!(
@@ -3255,6 +3346,7 @@ mod tests {
             ctx,
             app_core::LibraryEvent::Restored {
                 book_id: book_b,
+                catalog_epoch: 0,
                 chapter: 1,
                 page: 10,
                 page_count: 0,
@@ -4295,6 +4387,10 @@ mod tests {
             library_move_pending: true,
             library_rescanning: true,
             library_rescan_percent: percent,
+            #[cfg(feature = "touch-ui")]
+            input_model: crate::UiInputModel::BezelKeys,
+            #[cfg(feature = "touch-ui")]
+            touch_viewport_start: 0,
         }
     }
 
@@ -5955,6 +6051,314 @@ mod tests {
                 row: 1,
                 toggle_expand: false,
             })
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_list_viewports_window_and_hit_targets_match_capacities() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let sample_chapters = [UiTocItem {
+            title: "Chapter",
+            level: 1,
+            page: 1,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter: 0,
+        }; 15];
+        let mut numbered_chapters = sample_chapters;
+        for (i, item) in numbered_chapters.iter_mut().enumerate() {
+            item.chapter = i as u16;
+            item.page = i as u32 + 1;
+        }
+        let lib_entries = [crate::UiLibraryRow {
+            name: "Book",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "",
+        }; 15];
+
+        // Landscape Library shows 5 rows/page at viewport start 10 (5 rows total on page 3).
+        let lib_shell = UiShell {
+            view: UiView::Library,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 10,
+            library_entries: &lib_entries[10..],
+            library_window_start: 10,
+            library_total: 15,
+            library_move_pending: false,
+            library_rescanning: false,
+            library_menu: app_core::LibraryMenu::None,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &lib_shell, &mut map);
+        let lib_rows: Vec<u8> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ListRow {
+                    view: app_core::AppView::Library,
+                    row,
+                    toggle_expand: false,
+                }) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lib_rows, vec![0, 1, 2, 3, 4]);
+
+        // Deliver the rendered first-row tap action to ReaderState with inherited
+        // selection = 2 and verify TouchFirst resolves against touch_viewport_start = 10.
+        let first_action = map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(
+                    action @ UiAction::ListRow {
+                        view: app_core::AppView::Library,
+                        row: 0,
+                        toggle_expand: false,
+                    },
+                ) => Some(action),
+                _ => None,
+            })
+            .expect("first Library row target");
+        let mut lib_state = app_core::ReaderState::boot();
+        lib_state.input_model = app_core::UiInputModel::TouchFirst;
+        lib_state.orientation = app_core::DisplayOrientation::LandscapeButtonsBottom;
+        lib_state.view = app_core::AppView::Library;
+        lib_state.library_count = 15;
+        lib_state.library_books = 15;
+        lib_state.selection = 2;
+        lib_state.touch_viewport_start = 10;
+        let chosen = lib_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: first_action,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(chosen.selection, 10);
+        let previous = map
+            .targets()
+            .iter()
+            .find_map(|target| {
+                target
+                    .tap
+                    .filter(|action| *action == UiAction::ListPagePrev)
+            })
+            .expect("touch Library previous-page rail");
+        let paged = lib_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: previous,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 5);
+
+        // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10
+        // while stale selection = 2 is offscreen, Open must not expose a Confirm target.
+        let lib_offscreen = UiShell {
+            view: UiView::Library,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 10,
+            selection: 2,
+            library_entries: &lib_entries,
+            library_window_start: 0,
+            library_total: 15,
+            library_move_pending: false,
+            library_rescanning: false,
+            library_menu: app_core::LibraryMenu::None,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &lib_offscreen, &mut map);
+        assert!(
+            !map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open rail target must be omitted in TouchFirst when selection is outside the viewport"
+        );
+        let lib_onscreen = UiShell {
+            selection: 10,
+            ..lib_offscreen
+        };
+        render_shell_with_hit_map(&mut fb, &lib_onscreen, &mut map);
+        assert!(
+            map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open rail target must be present in TouchFirst when selection is visible"
+        );
+
+        // Landscape Chapters shows 6 rows/page starting at viewport start 6.
+        let toc_shell = UiShell {
+            view: UiView::Chapters,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 6,
+            chapters: &numbered_chapters[6..],
+            chapters_window_start: 6,
+            chapters_total: 15,
+            chapters_expanded: None,
+            chapter_subsections: &[],
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
+        };
+        render_shell_with_hit_map(&mut fb, &toc_shell, &mut map);
+        let toc_rows: Vec<u8> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ListRow {
+                    view: app_core::AppView::Chapters,
+                    row,
+                    ..
+                }) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toc_rows, vec![0, 1, 2, 3, 4, 5]);
+
+        // Deep portrait Chapters with collapsed earlier subsection (5) + expanded chapter 128
+        // at touch_viewport_start = 130 aligns rendered row 1 with physical chapter 132.
+        let mut deep_subs = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        deep_subs[0] |= 1 << 5;
+        deep_subs[129 / 8] |= 1 << (129 % 8);
+        deep_subs[130 / 8] |= 1 << (130 % 8);
+        deep_subs[131 / 8] |= 1 << (131 % 8);
+        let mut deep_items = [UiTocItem {
+            title: "",
+            level: 1,
+            page: 1,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter: 0,
+        }; 10];
+        for (idx, item) in deep_items.iter_mut().enumerate() {
+            let phys = 127 + idx;
+            item.chapter = phys as u16;
+            item.level = if (129..=131).contains(&phys) { 2 } else { 1 };
+            item.is_subsection = (129..=131).contains(&phys);
+            item.has_subsections = phys == 128;
+            item.expanded = phys == 128;
+            item.page = phys as u32;
+        }
+        let deep_toc_shell = UiShell {
+            view: UiView::Chapters,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 130,
+            selection: 132,
+            chapters: &deep_items,
+            chapters_window_start: 127,
+            chapters_total: 150,
+            chapters_expanded: Some(128),
+            chapter_subsections: &deep_subs,
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+        };
+        render_shell_with_hit_map(&mut fb, &deep_toc_shell, &mut map);
+        assert!(
+            map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Open target must stay active when selected chapter is visible in TouchFirst"
+        );
+        let row1_action = map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(
+                    action @ UiAction::ListRow {
+                        view: app_core::AppView::Chapters,
+                        row: 1,
+                        toggle_expand: false,
+                    },
+                ) => Some(action),
+                _ => None,
+            })
+            .expect("deep chapter row 1 target");
+        let mut toc_state = app_core::ReaderState::boot();
+        toc_state.input_model = app_core::UiInputModel::TouchFirst;
+        toc_state.view = app_core::AppView::Chapters;
+        toc_state.book_id = app_core::FIRST_SD_BOOK_ID;
+        toc_state.active_book_epoch = Some(toc_state.catalog_epoch);
+        toc_state.sd_chapter_count = 150;
+        toc_state.sd_chapter_subsections = deep_subs;
+        toc_state.chapters_expanded = Some(128);
+        toc_state.selection = 132;
+        toc_state.touch_viewport_start = 130;
+        let jumped = toc_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: row1_action,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(jumped.chapter, 132);
+
+        // Settings page 2 shows five semantic controls, skipping Front buttons.
+        let settings_shell = UiShell {
+            view: UiView::Settings,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 5,
+            frontlight_available: true,
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+        };
+        render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
+        let settings_keys: Vec<app_core::SettingKey> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::ActivateSetting(key)) => Some(key),
+                _ => None,
+            })
+            .collect();
+        let previous = map
+            .targets()
+            .iter()
+            .find_map(|target| {
+                target
+                    .tap
+                    .filter(|action| *action == UiAction::ListPagePrev)
+            })
+            .expect("touch Settings previous-page rail");
+        let mut state = app_core::ReaderState::boot();
+        state.input_model = app_core::UiInputModel::TouchFirst;
+        state.view = app_core::AppView::Settings;
+        state.frontlight_available = true;
+        state.touch_viewport_start = 5;
+        let paged = state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: previous,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 0);
+        assert_eq!(
+            settings_keys,
+            vec![
+                app_core::SettingKey::RefreshPolicy,
+                app_core::SettingKey::Orientation,
+                app_core::SettingKey::ImageMode,
+                app_core::SettingKey::FrontlightBrightness,
+                app_core::SettingKey::FrontlightWarmth,
+            ]
+        );
+        assert!(
+            !map.targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
+            "Change rail target must be omitted in TouchFirst Settings when selection (0) is offscreen"
         );
     }
 }

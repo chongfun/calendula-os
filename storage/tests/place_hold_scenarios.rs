@@ -195,6 +195,64 @@ fn waiting_in_one_session(card: &Card) -> (Device, u32, PositionFile, BookId) {
     (device, deep, position, id)
 }
 
+/// Same-session TouchFirst returns retain the hold even if the background
+/// walk has finished while the reader was away. Test both immediate sleep
+/// (which flushes the landing page) and continued deferred resolution.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_exact_returns_keep_and_resume_the_pending_place() {
+    use app_core::{touch::UiAction, UiInputModel};
+
+    for view in [AppView::Library, AppView::Settings] {
+        for sleep_at_landing in [true, false] {
+            let card = shelf();
+            let (mut device, deep, position, id) = waiting_in_one_session(&card);
+            let PlaceRead::Found(place) = stored_place(&card, id) else {
+                panic!("the place is on the card");
+            };
+            let landed = device.app.page;
+            device.app.input_model = UiInputModel::TouchFirst;
+            device.touch_only(UiAction::OpenView(view));
+            device.run_queued();
+            assert_eq!(device.app.view, view);
+            // Exercise the paused case as well as the immediate return:
+            // let the walk finish with no Reading frame to move.
+            if !sleep_at_landing {
+                device.settle();
+                assert!(device.task.pending_place.is_some());
+            }
+            while device.app.view == AppView::Library && device.app.library_depth > 0 {
+                let previous_depth = device.app.library_depth;
+                device.touch_only(UiAction::Back);
+                device.run_queued();
+                assert!(
+                    device.app.library_depth < previous_depth,
+                    "Back must ascend a library folder"
+                );
+            }
+            device.touch_only(UiAction::Back);
+            device.run_queued();
+            assert_eq!(device.app.view, AppView::Reading);
+            assert_eq!(device.app.page, landed, "{:?}", device.log);
+            assert!(
+                device.task.pending_place.is_some(),
+                "the return kept the hold"
+            );
+
+            if !sleep_at_landing {
+                device.settle();
+                assert_eq!(device.app.page, deep, "{:?}", device.log);
+            }
+            device.sleep();
+            let PlaceRead::Found(after) = stored_place(&card, id) else {
+                panic!("the place is gone");
+            };
+            assert_eq!(after.anchor, place.anchor);
+            assert_eq!(position.page(&card), Some(deep));
+        }
+    }
+}
+
 /// Waiting on the walk, the reader picks the other book. The close-out is at
 /// the landing page, so it may write neither the place nor the position there.
 #[test]
@@ -230,7 +288,10 @@ fn a_settings_save_while_the_place_waits_keeps_both_records() {
 
     device.app.refresh_policy = RefreshPolicy::FastOnly;
     let saved = device.app.persisted();
-    device.send(StorageCommand::StoreProgress(saved));
+    device.send(StorageCommand::StoreProgress {
+        state: saved,
+        catalog_epoch: None,
+    });
     device.run_queued();
     device.sleep();
     let mirror = card.session(read_state_file).expect("a saved state");
@@ -337,7 +398,10 @@ fn saves_on_the_restored_page_keep_the_place(
     );
 
     let saved = device.app.persisted();
-    device.send(StorageCommand::StoreProgress(saved));
+    device.send(StorageCommand::StoreProgress {
+        state: saved,
+        catalog_epoch: None,
+    });
     device.run_queued();
     device.sleep();
     let PlaceRead::Found(after) = stored_place(card, id) else {
@@ -415,7 +479,10 @@ fn a_walk_resolves_the_app_has_not_seen(card: &Card) -> (Device, BookId, Content
     // A settings save at the landing, twice: the first is written, and the
     // second, inside the write interval, waits in the coalescer.
     for _ in 0..2 {
-        device.send(StorageCommand::StoreProgress(device.app.persisted()));
+        device.send(StorageCommand::StoreProgress {
+            state: device.app.persisted(),
+            catalog_epoch: None,
+        });
         device.run_queued();
     }
     assert!(
@@ -469,7 +536,10 @@ fn a_landing_save_flushed_before_the_app_takes_the_walks_move_keeps_the_place() 
 fn a_landing_save_in_flight_when_the_walk_moves_the_reader_keeps_the_place() {
     let card = shelf();
     let (mut device, id, anchor) = a_walk_resolves_the_app_has_not_seen(&card);
-    device.send(StorageCommand::StoreProgress(device.app.persisted()));
+    device.send(StorageCommand::StoreProgress {
+        state: device.app.persisted(),
+        catalog_epoch: None,
+    });
     device.sleep();
     let PlaceRead::Found(after) = stored_place(&card, id) else {
         panic!("the place is gone");
@@ -501,7 +571,10 @@ fn a_refused_jump_while_the_place_waits_keeps_it() {
     // A settings save at the landing, twice: the first is written, and the
     // second, inside the write interval, waits in the coalescer.
     for _ in 0..2 {
-        device.send(StorageCommand::StoreProgress(device.app.persisted()));
+        device.send(StorageCommand::StoreProgress {
+            state: device.app.persisted(),
+            catalog_epoch: None,
+        });
         device.run_queued();
     }
     assert_ne!(landed, deep);

@@ -225,7 +225,11 @@ impl Scenario {
             }
         }
         if let Some(reading_sheet) = self.expect.reading_sheet {
-            expect_eq("reading_sheet", reading_sheet, state.reading_sheet)?;
+            expect_eq(
+                "reading_sheet",
+                reading_sheet,
+                state.reading_overlay.is_bezel_sheet(),
+            )?;
         }
         if let Some(library_menu) = &self.expect.library_menu {
             let actual = match state.library_menu {
@@ -596,6 +600,7 @@ fn parse_library_event(kind: &str, step: &Step, browse_epoch: u32) -> Result<Lib
             // written to put a frame on the panel, and the RAM-hit answer is
             // the one that deliberately does not.
             text_replaced: true,
+            request_tag: 0,
         }),
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {
             book_id: step.book_id.unwrap_or(2),

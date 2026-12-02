@@ -63,7 +63,10 @@ fn a_settings_save_before_any_open_leaves_the_books_position_alone() {
 
     // What a settings change dispatches.
     let record = device.app.persisted();
-    device.send(StorageCommand::StoreProgress(record));
+    device.send(StorageCommand::StoreProgress {
+        state: record,
+        catalog_epoch: None,
+    });
     device.settle();
     device.sleep();
 

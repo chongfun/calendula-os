@@ -8461,3 +8461,75 @@ fn a_cached_line_draws_from_the_style_its_text_opens_in() {
         .collect();
     assert_eq!(styles, [FontStyle::Regular, FontStyle::Bold]);
 }
+
+#[test]
+fn ensure_viewport_page_loads_aligned_non_zero_window_and_skips_hit() {
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    seed_shuffled_books(&root, 25);
+    let mut store = in_last_folder(&root);
+
+    disk.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 5, 10
+    ));
+    assert!(disk.reads.get() > 0, "miss must read page from card");
+    assert!(store.folder_covers(10, 5));
+    assert!(store.folder_row(10).is_some());
+    assert!(store.folder_row(14).is_some());
+
+    // Cache hit on the covered slice avoids card reads completely.
+    disk.reads.set(0);
+    assert!(!reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 5, 10
+    ));
+    assert_eq!(disk.reads.get(), 0, "covered viewport must not read card");
+
+    // A misaligned or out-of-window `selection` still loads the requested
+    // viewport `start..start + visible_rows` directly rather than recentering.
+    disk.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 0, 5, 0
+    ));
+    assert!(store.folder_covers(0, 5));
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store, &root, 10, 10, 0
+    ));
+    assert!(store.folder_covers(10, 10));
+    assert!(store.folder_row(10).is_some());
+    assert!(store.folder_row(19).is_some());
+
+    // Requests exceeding LIBRARY_WINDOW are refused before touching the card
+    // and preserve the existing cached window.
+    disk.reads.set(0);
+    assert!(!reader_cache::browse::ensure_viewport_page(
+        &mut store,
+        &root,
+        0,
+        reader_cache::store::LIBRARY_WINDOW + 1,
+        0,
+    ));
+    assert_eq!(disk.reads.get(), 0, "oversized viewport must not read card");
+    assert!(store.folder_covers(10, 10));
+
+    // Partial tail page in a 23-row folder: start = 20, visible_rows = 10,
+    // selection = 22 must load only the remaining 3 rows (20..23).
+    let disk23 = new_card();
+    let mgr23 = open_mgr(&disk23);
+    let root23 = open_root(&mgr23);
+    seed_shuffled_books(&root23, 23);
+    let mut store23 = in_last_folder(&root23);
+    disk23.reads.set(0);
+    assert!(reader_cache::browse::ensure_viewport_page(
+        &mut store23,
+        &root23,
+        20,
+        10,
+        22
+    ));
+    assert!(disk23.reads.get() > 0);
+    assert!(store23.folder_covers(20, 3));
+    assert!(store23.folder_row(20).is_some());
+    assert!(store23.folder_row(22).is_some());
+}

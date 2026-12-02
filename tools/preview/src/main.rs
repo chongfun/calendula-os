@@ -1934,6 +1934,10 @@ fn write_shell_preview(out: &Path, name: &str, view: UiView, selection: u16) -> 
         library_move_pending: false,
         library_rescanning: false,
         library_rescan_percent: None,
+        #[cfg(feature = "touch-ui")]
+        input_model: ui::UiInputModel::BezelKeys,
+        #[cfg(feature = "touch-ui")]
+        touch_viewport_start: 0,
         library_window_start: 0,
         library_total: entries.len() as u16,
         chapters: &chapters,

@@ -727,12 +727,14 @@ const fn clamp_i16(value: i32) -> i16 {
 }
 
 /// Maximum number of non-overlapping targets registered in a single [`HitMap`].
+/// Maximum number of interactive targets in a single [`HitMap`].
 ///
-/// Sized from the densest current bezel layout: Portrait Contents with 15 visible
-/// chapter rows that all carry deeply-indented disclosure chevrons (`4` rail buttons
-/// + `15 * 3` row segments = `49` targets), leaving headroom for modals.
-///
-/// `#404` must recheck this capacity for the TouchFirst layouts.
+/// 56 remains comfortable for worst-case `TouchFirst` layouts: Library/Contents/Settings
+/// paginated lists hold at most 10 rows plus nav/page controls (~24 targets), expanded Contents
+/// adds subsections within a 10-row page (well below 40), and the Reading Type sheet holds
+/// segmented pills + toggles within ~36 targets. `#404` and `#407` must assert their rendered
+/// worst-case configurations (including Type sheet with frontlight and dismissal targets)
+/// remain `<= 56` without overflowing.
 #[cfg(feature = "touch-ui")]
 pub const MAX_HIT_TARGETS: usize = 56;
 
@@ -756,6 +758,40 @@ pub enum UiAction {
     LibrarySheetAction { row: u8 },
     /// Outside-card tap or dismiss swipe closing `LibraryMenu::Sheet` or `Details`.
     DismissLibraryModal,
+    /// Navigate back according to screen/modal/return-origin precedence.
+    Back,
+    /// Return directly to Home (closing overlays or subviews).
+    /// On Wireless, an active forget confirmation is cancelled first.
+    Home,
+    /// Step back one reading page.
+    PagePrev,
+    /// Advance one reading page.
+    PageNext,
+    /// Step back one paginated list viewport without wrapping.
+    ListPagePrev,
+    /// Advance one paginated list viewport without wrapping.
+    ListPageNext,
+    /// Open a top-level view (`Home`, `Library`, `Reading`, `Chapters`, `Settings`, `Wireless`).
+    OpenView(crate::AppView),
+    /// Open a reading-surface overlay (`TouchHub`, `TouchTypeSheet`, `BezelSheet`).
+    OpenReadingOverlay(crate::ReadingOverlay),
+    /// Dismiss the active reading-surface overlay.
+    DismissReadingOverlay,
+    /// Cycle the tapped setting key.
+    ActivateSetting(crate::SettingKey),
+    /// Apply an explicit setting value.
+    SetSetting {
+        key: crate::SettingKey,
+        value: crate::SettingValue,
+    },
+    /// Toggle frontlight brightness between 0 and remembered non-zero level.
+    ToggleFrontlight,
+    /// Apply an explicit frontlight brightness/warmth level.
+    SetFrontlight { brightness: u8, warmth: u8 },
+    /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
+    StartPortal,
+    /// Begin or confirm forgetting the saved Wi-Fi network.
+    ForgetWifi,
 }
 
 /// Modal or overlay kind owning the active [`HitMap`].
@@ -958,6 +994,34 @@ impl HitMap {
 
     pub const fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    /// The temporary touch list rail shares the legacy geometry, not its
+    /// cursor semantics. Keep sheet controls as legacy actions.
+    pub fn use_touch_list_rail(&mut self) {
+        let list = matches!(
+            self.view,
+            crate::AppView::Library | crate::AppView::Chapters | crate::AppView::Settings
+        );
+        if !list {
+            return;
+        }
+        for target in &mut self.targets[..usize::from(self.len)] {
+            target.tap = match target.tap {
+                Some(UiAction::LegacyButton(crate::Button::Back)) => Some(UiAction::Back),
+                Some(UiAction::LegacyButton(crate::Button::Previous))
+                    if self.modal == TouchModal::None =>
+                {
+                    Some(UiAction::ListPagePrev)
+                }
+                Some(UiAction::LegacyButton(crate::Button::Next))
+                    if self.modal == TouchModal::None =>
+                {
+                    Some(UiAction::ListPageNext)
+                }
+                other => other,
+            };
+        }
     }
 
     pub fn targets(&self) -> &[HitTarget] {
