@@ -15645,7 +15645,10 @@ mod tests {
             assert_eq!(restored.view, AppView::Library);
             assert_eq!(restored.orientation, origin.orientation);
             assert_eq!(restored.selection, count.saturating_sub(1));
-            assert_eq!(restored.touch_viewport_start, if count == 0 { 0 } else { 10 });
+            assert_eq!(
+                restored.touch_viewport_start,
+                if count == 0 { 0 } else { 10 }
+            );
             assert_eq!(
                 restored.apply_input(
                     CTX,
