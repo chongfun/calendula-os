@@ -3009,5 +3009,30 @@ mod frontlight_progress_tests {
         assert_eq!(continuing.view, AppView::Home);
         assert_eq!(continuing.active_book_epoch, None);
         assert_eq!(continuing.catalog_epoch, 8);
+
+        // A non-mismatch refusal after Scanned must not resurrect the old
+        // reading session from its rollback snapshot.
+        let mut pending = reading_state;
+        pending.catalog_epoch = 9;
+        let mut opening_book = Some(book_id);
+        let mut opening_request_tag = Some(app_core::loaded_request_tag(22));
+        let mut open_rollback = Some(reading_state.open_rollback());
+        assert!(super::fold_library_event(
+            ctx,
+            &mut pending,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_rollback,
+            false,
+            &crate::LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: false,
+                catalog_epoch: None,
+                request_tag: app_core::loaded_request_tag(22),
+            },
+        ));
+        assert_eq!(pending.view, AppView::Library);
+        assert_eq!(pending.catalog_epoch, 9);
+        assert_eq!(pending.active_book_epoch, None);
     }
 }

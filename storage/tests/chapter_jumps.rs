@@ -1409,11 +1409,27 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     assert_eq!(model.chapters[first_idx].chapter, 280);
     assert_eq!(model.chapters[first_idx].title, "Chapter 281");
 
-    // Render the page + hit map and tap row 0 to confirm the rendered first row
-    // is chapter 280 (and jumps there rather than selection 2).
+    // Independently prove chapter 280's title is rendered: changing only that
+    // resident title must change the framebuffer, not merely the row action.
+    // Then tap row 0 to check the reducer independently.
     let mut fb = display::fb::Framebuffer::new();
     let mut hit_map = ui::hit_map::HitMap::EMPTY;
     ui::app_render::render_request_with_hit_map(&mut fb, request, &model, &mut hit_map);
+    let mut changed_chapters = model.chapters.to_vec();
+    changed_chapters[first_idx].title = "Different title";
+    let changed_model = ui::app_render::UiRenderModel {
+        chapters: &changed_chapters,
+        ..model
+    };
+    let mut changed_frame = display::fb::Framebuffer::new();
+    let mut changed_map = ui::hit_map::HitMap::EMPTY;
+    ui::app_render::render_request_with_hit_map(
+        &mut changed_frame,
+        request,
+        &changed_model,
+        &mut changed_map,
+    );
+    assert_ne!(fb.bytes(), changed_frame.bytes(), "chapter 280 must be drawn");
     let row0 = hit_map
         .targets()
         .iter()

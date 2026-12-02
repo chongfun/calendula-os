@@ -1010,9 +1010,15 @@ impl HitMap {
             target.tap = match target.tap {
                 Some(UiAction::LegacyButton(crate::Button::Back)) => Some(UiAction::Back),
                 Some(UiAction::LegacyButton(crate::Button::Previous))
-                    if self.modal == TouchModal::None => Some(UiAction::ListPagePrev),
+                    if self.modal == TouchModal::None =>
+                {
+                    Some(UiAction::ListPagePrev)
+                }
                 Some(UiAction::LegacyButton(crate::Button::Next))
-                    if self.modal == TouchModal::None => Some(UiAction::ListPageNext),
+                    if self.modal == TouchModal::None =>
+                {
+                    Some(UiAction::ListPageNext)
+                }
                 other => other,
             };
         }

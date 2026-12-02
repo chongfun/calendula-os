@@ -841,7 +841,13 @@ and requires a fresh book selection, and suppresses book-position saves
 (`StoreProgress`) and departing-book close-out while invalidated so speculative
 positions cannot be persisted (settings-only edits in `AppView::Settings` still
 route through `StoreSettings` to update global preferences in `STATEA`/`STATEB`
-without disturbing book identity or position). `OpenBook` separates departing close-out (`previous`) from global
+without disturbing book identity or position). A refused open invalidates a
+restored snapshot whose epoch is stale. An unreadable in-place relayout
+restores the old settings and position but keeps the reader error frame:
+the previous buffer is no longer guaranteed resident. Back to Home and
+Continue (or a fresh Library selection) retries the old layout from the saved
+place; the failure itself owes no position write. `OpenBook` separates
+departing close-out (`previous`) from global
 pointer persistence (`pointer: Option<PointerSettings>`) so fresh book
 selection after invalidation (or leaving an unreadable book) flushes any
 previously valid `pending_progress` (refusing the open on write failure) and

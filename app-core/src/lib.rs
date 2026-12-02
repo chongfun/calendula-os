@@ -5349,11 +5349,7 @@ impl ReaderState {
     /// Restore the previous settings and place, but retain an unreadable error
     /// frame until the reader explicitly retries from Home or selects a book.
     #[cfg(feature = "touch-ui")]
-    pub fn recover_unreadable_relayout(
-        &mut self,
-        ctx: ReducerContext,
-        rollback: BookOpenRollback,
-    ) {
+    pub fn recover_unreadable_relayout(&mut self, ctx: ReducerContext, rollback: BookOpenRollback) {
         if self.input_model != UiInputModel::TouchFirst
             || rollback.view != AppView::Reading
             || self.book_id != rollback.book_id
@@ -6026,7 +6022,10 @@ impl ReaderState {
                     return self.open_touch_view(ctx, AppView::Reading);
                 }
                 if self.input_model == UiInputModel::TouchFirst
-                    && matches!(self.view, AppView::Library | AppView::Chapters | AppView::Settings)
+                    && matches!(
+                        self.view,
+                        AppView::Library | AppView::Chapters | AppView::Settings
+                    )
                 {
                     if button == Button::Back {
                         return self.apply_touch_back(ctx);
@@ -14633,6 +14632,61 @@ mod tests {
         let rolled_back = resized.restore_after_failed_open(state.open_rollback());
         assert_eq!(rolled_back.font_size, FontSize::Medium);
         assert_eq!(rolled_back.reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+        // A load failure is not a clean refusal: the prior buffer may be gone.
+        let mut failed = resized;
+        failed.recover_unreadable_relayout(CTX, state.open_rollback());
+        assert!(failed.book_unreadable());
+        assert_eq!(failed.font_size, FontSize::Medium);
+        assert_eq!(failed.page, 120);
+        assert_eq!(failed.reading_overlay, ReadingOverlay::None);
+        assert!(!progress_owed(&resized, &failed, None));
+        let home = failed.apply_touch_back(CTX);
+        let retry = home.open_touch_view(CTX, AppView::Reading);
+        assert!(matches!(
+            storage_command_for_transition(&home, &retry, 18),
+            Some(StorageCommand::OpenBook {
+                resolve_place: true,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_guide_reader_origin_survives_scan_and_fallback_clears_totals() {
+        let mut guide = ReaderState::boot();
+        guide.input_model = UiInputModel::TouchFirst;
+        guide.view = AppView::Reading;
+        guide.chapter = 2;
+        for view in [AppView::Library, AppView::Settings] {
+            let visiting = guide.open_touch_view(CTX, view);
+            let scanned = visiting.apply_library_event(
+                CTX,
+                LibraryEvent::Scanned {
+                    count: 3,
+                    catalog_epoch: 4,
+                },
+            );
+            assert_eq!(scanned.book_id, guide.book_id);
+            let returned = scanned.apply_touch_action(
+                CTX,
+                touch::UiAction::LegacyButton(Button::Back),
+            );
+            assert_eq!(returned.view, AppView::Reading);
+            assert_eq!(returned.chapter, 2);
+        }
+
+        let mut stale = reading(0, 3, 120);
+        stale.input_model = UiInputModel::TouchFirst;
+        stale.view = AppView::Home;
+        stale.library_count = 0;
+        stale.active_book_epoch = None;
+        let fallback = stale.open_touch_view(CTX, AppView::Reading);
+        assert!(!ReaderSource::from_book_id(fallback.book_id).is_sd());
+        assert_eq!(fallback.sd_page_count, 0);
+        assert_eq!(fallback.sd_total_pages, 0);
+        assert_eq!(fallback.chapter, 0);
     }
 
     #[cfg(feature = "touch-ui")]
