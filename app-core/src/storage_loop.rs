@@ -497,6 +497,12 @@ pub enum OpenAction {
     /// write needs can no longer be resolved. Report through
     /// [`OpenSequence::departing_stored`].
     CloseOutDeparting(PersistedAppState),
+    /// Flush any previously coalesced or failed progress write before staging a
+    /// pointer-only open (whose `StorePointer` will replace `pending_progress`).
+    /// Unlike `CloseOutDeparting`, this never synthesizes a position from the
+    /// invalidated or unreadable departing reader state. Report through
+    /// [`OpenSequence::departing_stored`].
+    FlushPending,
     /// The open was refused before loading: either the catalog epoch did not
     /// match or the departing close-out failed. Announce the refusal: the app
     /// has already left the book that owns that page and will never reissue it,
@@ -537,6 +543,7 @@ pub enum OpenAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenPhase {
     CloseOut(PersistedAppState),
+    FlushPending,
     Stage,
     LoadSaved,
     LoadSection,
@@ -741,15 +748,16 @@ impl OpenSequence {
         let resumable = matches!(command, StorageCommand::OpenBook { .. })
             && (resolve_place || (chapter == 0 && target_pages == 0));
         Some(Self {
-            phase: match (fenced_out, previous) {
+            phase: match (fenced_out, previous, pointer.is_some()) {
                 // Nothing has been touched yet, so the refusal is clean: the
                 // departing book keeps its position and the reader goes back
                 // to it.
-                (true, _) => OpenPhase::Refuse {
+                (true, _, _) => OpenPhase::Refuse {
                     catalog_mismatch: true,
                 },
-                (false, Some(previous)) => OpenPhase::CloseOut(previous),
-                (false, None) => OpenPhase::Stage,
+                (false, Some(previous), _) => OpenPhase::CloseOut(previous),
+                (false, None, true) => OpenPhase::FlushPending,
+                (false, None, false) => OpenPhase::Stage,
             },
             book_id,
             index,
@@ -773,6 +781,7 @@ impl OpenSequence {
     pub const fn next(&self) -> OpenAction {
         match self.phase {
             OpenPhase::CloseOut(previous) => OpenAction::CloseOutDeparting(previous),
+            OpenPhase::FlushPending => OpenAction::FlushPending,
             OpenPhase::Stage => OpenAction::StageBook {
                 index: self.index,
                 type_settings: self.type_settings,
@@ -848,7 +857,8 @@ impl OpenSequence {
         }
     }
 
-    /// Whether the departing book's position reached its own file.
+    /// Whether the departing close-out (`CloseOutDeparting`) or outstanding
+    /// progress flush (`FlushPending`) succeeded.
     pub fn departing_stored(&mut self, stored: bool) {
         self.phase = if stored {
             OpenPhase::Stage
@@ -1552,6 +1562,9 @@ mod tests {
                     let stored = card.store_position(previous);
                     sequence.departing_stored(stored);
                 }
+                OpenAction::FlushPending => {
+                    sequence.departing_stored(true);
+                }
                 OpenAction::Refuse { book_id, .. } => {
                     trace.push(Step::Refuse(book_id));
                     sequence.refused();
@@ -1846,6 +1859,8 @@ mod tests {
         };
         let mut open = OpenSequence::begin(&command, 11, 7).expect("an open");
 
+        assert!(matches!(open.next(), OpenAction::FlushPending));
+        open.departing_stored(true);
         assert!(matches!(
             open.next(),
             OpenAction::StageBook { index: 3, .. }
@@ -1900,6 +1915,46 @@ mod tests {
                 position: Some(18)
             } if book_id == target_book
         ));
+    }
+
+    #[test]
+    fn pointer_only_open_flushes_pending_and_refuses_on_flush_failure() {
+        let target_book = ReaderSource::sd(3).book_id();
+        let command = StorageCommand::OpenBook {
+            request_id: 12,
+            book_id: target_book,
+            index: 3,
+            catalog_epoch: Some(7),
+            chapter: 0,
+            target_pages: 0,
+            type_settings: SETTINGS,
+            portrait: false,
+            previous: None,
+            pointer: Some(crate::PointerSettings {
+                shell_orientation: 0,
+                reading_orientation: 0,
+                refresh_policy: 0,
+                front_buttons: 0,
+                image_mode: 0,
+                frontlight_available: false,
+                frontlight_brightness: 0,
+                frontlight_warmth: 0,
+            }),
+            resolve_place: false,
+        };
+        let mut open = OpenSequence::begin(&command, 12, 7).expect("an open");
+
+        assert!(matches!(open.next(), OpenAction::FlushPending));
+        open.departing_stored(false);
+        assert!(matches!(
+            open.next(),
+            OpenAction::Refuse {
+                book_id,
+                catalog_mismatch: false,
+            } if book_id == target_book
+        ));
+        open.refused();
+        assert!(matches!(open.next(), OpenAction::Done));
     }
 
     #[test]

@@ -963,3 +963,123 @@ fn touch_first_dropped_scanned_in_library_allows_direct_book_selection() {
     assert_eq!(woken.app.chapter, saved_chapter);
     assert_eq!(woken.app.page, saved_page);
 }
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_pointer_only_open_flushes_pending_progress_and_refuses_on_write_fault() {
+    let card = Card::blank();
+    let second_bytes = epub("Second Book", 12, 8);
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    card.put(HOME, &second_bytes);
+
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+
+    // Land one save on disk so `last_progress_write` is set, then turn inside
+    // the coalescing window so the newer page stays owed in `pending_progress`.
+    device.turn(1);
+    device.settle();
+    device.turn(2);
+    device.settle();
+    let saved_page = device.app.page;
+    let saved_chapter = device.app.chapter;
+    assert_eq!(
+        device
+            .task
+            .pending_progress
+            .map(|record| (record.chapter, record.screen)),
+        Some((saved_chapter, saved_page))
+    );
+
+    // Trigger catalog_mismatch invalidation without flushing or unloading
+    // Second Book: temporarily alter HOME's length so Back from root Library
+    // fails `live_catalog_book` and invalidates the active session.
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
+    while device.app.library_depth > 0 {
+        device.touch(app_core::touch::UiAction::Back);
+    }
+    card.delete(HOME);
+    card.put(HOME, b"short");
+    device.touch(app_core::touch::UiAction::Back);
+    card.delete(HOME);
+    card.put(HOME, &second_bytes);
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
+    assert_eq!(
+        device
+            .task
+            .pending_progress
+            .map(|record| (record.chapter, record.screen)),
+        Some((saved_chapter, saved_page))
+    );
+
+    // Selecting another book after invalidation runs a pointer-only open
+    // (`previous: None`, `pointer: Some(_)`). A write fault while flushing
+    // `pending_progress` must refuse the open and preserve `pending_progress`.
+    card.disk.fail_after_writes(0);
+    let log_before = device.log.len();
+    let first_row = device
+        .rows()
+        .iter()
+        .position(|row| row == "00-First.epub")
+        .expect("00-First.epub present at root");
+    device.touch(app_core::touch::UiAction::ListRow {
+        view: AppView::Library,
+        row: first_row as u8,
+        toggle_expand: false,
+    });
+    device.settle();
+    assert!(
+        device.log[log_before..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                ..
+            }
+        )),
+        "write fault during FlushPending must refuse pointer-only open: {:?}",
+        &device.log[log_before..]
+    );
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
+    assert_eq!(
+        device
+            .task
+            .pending_progress
+            .map(|record| (record.chapter, record.screen)),
+        Some((saved_chapter, saved_page))
+    );
+
+    // Clear the write fault and retry: FlushPending writes Second Book's owed
+    // progress, opens 00-First.epub, and updates the global pointer.
+    card.disk.refuse_next_writes(0);
+    device.touch(app_core::touch::UiAction::ListRow {
+        view: AppView::Library,
+        row: first_row as u8,
+        toggle_expand: false,
+    });
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.book_id, app_core::ReaderSource::sd(0).book_id());
+    assert_eq!(device.app.page, 0);
+    assert_eq!(device.task.pending_progress, None);
+
+    // Sleeping immediately without turning a page persists the new global
+    // pointer, while reopening Second Book proves its coalesced page survived.
+    device.sleep();
+    let mut woken = Device::wake(&card);
+    assert_eq!(woken.app.book_id, app_core::ReaderSource::sd(0).book_id());
+
+    woken.open_library();
+    if woken.app.library_depth == 0 {
+        woken.choose("86");
+    }
+    woken.choose(BOOK);
+    woken.settle();
+    assert_eq!(woken.app.chapter, saved_chapter);
+    assert_eq!(woken.app.page, saved_page);
+}

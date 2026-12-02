@@ -2404,6 +2404,23 @@ pub fn handle_storage_command(
                         }
                         open.departing_stored(stored);
                     }
+                    OpenAction::FlushPending => {
+                        let flushed = flush_pending_progress(
+                            card,
+                            sd_library,
+                            pending_progress,
+                            last_progress_write,
+                            pending_place,
+                        );
+                        if !flushed {
+                            slog!(
+                                "storage: book open {:?} book_id={} pending_flush_failed",
+                                book_open_outcome(false, false),
+                                book_id,
+                            );
+                        }
+                        open.departing_stored(flushed);
+                    }
                     OpenAction::Refuse {
                         book_id,
                         catalog_mismatch,
