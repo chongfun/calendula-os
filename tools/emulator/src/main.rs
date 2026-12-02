@@ -10,6 +10,7 @@ mod scenario;
 use app_core::{
     touch::{GestureConfig, GestureEvent, RecognizerPhase, TouchPoint, TouchRecognizer, UiAction},
     AppView, Button, InputEvent, LibraryEvent, ReaderSource, RefreshPlanner, StorageCommand,
+    UiInputModel,
 };
 use display::fb::FbFrame;
 #[cfg(feature = "gui")]
@@ -42,6 +43,7 @@ struct Args {
     present_dump: Option<PathBuf>,
     check: Option<PathBuf>,
     gui: bool,
+    input_model: UiInputModel,
 }
 
 impl Args {
@@ -52,6 +54,7 @@ impl Args {
         let mut present_dump = None;
         let mut check = None;
         let mut gui = false;
+        let mut input_model = UiInputModel::BezelKeys;
         let mut iter = env::args().skip(1);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -70,10 +73,16 @@ impl Args {
                 "--check" => {
                     check = Some(PathBuf::from(iter.next().ok_or("--check needs a path")?))
                 }
+                "--input-model" => {
+                    let value = iter
+                        .next()
+                        .ok_or("--input-model needs bezel-keys|touch-first")?;
+                    input_model = parse_input_model(&value)?;
+                }
                 "--gui" => gui = true,
                 "--help" | "-h" => {
                     return Err(
-                        "usage: x4-emulator [--gui] [--scenario PATH] [--sd-root PATH] [--dump out.png] [--present-dump out.png] [--check golden.png]"
+                        "usage: x4-emulator [--gui] [--input-model bezel-keys|touch-first] [--scenario PATH] [--sd-root PATH] [--dump out.png] [--present-dump out.png] [--check golden.png]"
                             .into(),
                     );
                 }
@@ -87,14 +96,30 @@ impl Args {
             present_dump,
             check,
             gui,
+            input_model,
         })
+    }
+}
+
+pub(crate) fn parse_input_model(value: &str) -> Result<UiInputModel, String> {
+    if value.eq_ignore_ascii_case("bezel-keys") || value.eq_ignore_ascii_case("bezel_keys") {
+        Ok(UiInputModel::BezelKeys)
+    } else if value.eq_ignore_ascii_case("touch-first") || value.eq_ignore_ascii_case("touch_first")
+    {
+        Ok(UiInputModel::TouchFirst)
+    } else {
+        Err(format!("unknown input model: {value}"))
     }
 }
 
 fn run_headless(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let scenarios = scenario_paths(args.scenario.as_deref())?;
     if scenarios.is_empty() {
-        let emu = Emulator::boot(args.sd_root);
+        let emu = Emulator::boot_with_options(
+            args.sd_root,
+            args.input_model,
+            args.input_model == UiInputModel::TouchFirst,
+        );
         if let Some(path) = args.dump {
             write_png(&path, emu.framebuffer())?;
         }
@@ -108,8 +133,13 @@ fn run_headless(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for path in scenarios {
-        let mut emu = Emulator::boot(args.sd_root.clone());
         let scenario = Scenario::load(&path)?;
+        let input_model = scenario.input_model(args.input_model)?;
+        let frontlight = scenario.frontlight(input_model == UiInputModel::TouchFirst);
+        let mut emu = Emulator::boot_with_options(args.sd_root.clone(), input_model, frontlight);
+        if let Some(custom) = scenario.custom_font() {
+            emu.set_custom_font_available(custom);
+        }
         scenario
             .run(&mut emu)
             .map_err(|err| format!("{}: {err}", path.display()))?;
@@ -216,10 +246,11 @@ fn run_gui(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         };
         let sd_root = args.sd_root.clone();
+        let input_model = args.input_model;
         eframe::run_native(
             "Xteink X4 Emulator",
             native_options,
-            Box::new(move |_cc| Ok(Box::new(EmulatorApp::new(sd_root)))),
+            Box::new(move |_cc| Ok(Box::new(EmulatorApp::new(sd_root, input_model)))),
         )?;
         Ok(())
     }
@@ -259,6 +290,7 @@ pub struct Emulator {
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
+    refresh_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,8 +302,18 @@ enum EmulatedReaderStatus {
 
 impl Emulator {
     pub fn boot(sd_root: Option<PathBuf>) -> Self {
+        Self::boot_with_options(sd_root, UiInputModel::BezelKeys, false)
+    }
+
+    pub fn boot_with_options(
+        sd_root: Option<PathBuf>,
+        input_model: UiInputModel,
+        frontlight_available: bool,
+    ) -> Self {
+        let mut state = app_core::ReaderState::boot().with_input_model(input_model);
+        state.frontlight_available = frontlight_available;
         let mut emu = Self {
-            state: app_core::ReaderState::boot(),
+            state,
             ctx: app_core::ReducerContext::new(1, 4),
             refresh_planner: RefreshPlanner::new(),
             panel: PanelModel::new(),
@@ -293,6 +335,7 @@ impl Emulator {
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
             last_gesture: None,
+            refresh_count: 0,
         };
         emu.panel.init_sequence().expect("panel init");
         // A saved network, like the firmware's boot probe of WIFI.BIN:
@@ -306,6 +349,43 @@ impl Emulator {
             ));
         emu.render(app_core::RenderKind::Boot);
         emu
+    }
+
+    pub fn set_custom_font_available(&mut self, available: bool) {
+        self.state.custom_font_available = available;
+    }
+
+    pub fn set_input_model(&mut self, input_model: UiInputModel) {
+        if self.state.input_model != input_model {
+            self.state = self.state.with_input_model(input_model);
+            self.state.frontlight_available = input_model == UiInputModel::TouchFirst;
+            if !self.sleeping {
+                self.render(app_core::RenderKind::Page);
+            }
+        }
+    }
+
+    pub fn displayed_hit_map(&self) -> &HitMap {
+        &self.displayed_hit_map
+    }
+
+    pub fn refresh_count(&self) -> u64 {
+        self.refresh_count
+    }
+
+    pub fn home_tap(&mut self) {
+        if self.touch.is_active() {
+            if let Some(event) = self.touch.cancel() {
+                self.last_gesture = Some(event);
+            }
+            self.down_hit_map = None;
+        }
+        if self.sleeping {
+            return;
+        }
+        self.apply_input_event(InputEvent::HomeTap {
+            battery_percent: self.state.battery_percent,
+        });
     }
 
     pub fn input(&mut self, button: Button) {
@@ -338,6 +418,61 @@ impl Emulator {
     fn apply_input_event(&mut self, event: InputEvent) {
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
+        if self.state.input_model == UiInputModel::TouchFirst {
+            let mut dispatched_any_command = false;
+            if let Some(command) =
+                app_core::storage_command_for_transition(&previous, &self.state, 1)
+            {
+                dispatched_any_command = true;
+                if matches!(command, StorageCommand::OpenBook { .. }) {
+                    self.sd_reader_status = EmulatedReaderStatus::Loading;
+                }
+                self.last_storage = Some(command);
+            }
+            if self.state.sync_status != previous.sync_status
+                && matches!(
+                    self.state.sync_status,
+                    app_core::SyncStatus::Starting | app_core::SyncStatus::ForgetPending
+                )
+            {
+                dispatched_any_command = true;
+            }
+            let action_cmd =
+                app_core::library_action_command_for_transition(&previous, &self.state);
+            let browse_cmd =
+                app_core::library_browse_command_for_transition(&previous, &self.state);
+            if action_cmd.is_some() || browse_cmd.is_some() {
+                dispatched_any_command = true;
+            }
+            let frame_usable = !self.displayed_hit_map.overflowed();
+            if app_core::touch_first_input_owes_render(
+                &previous,
+                &self.state,
+                dispatched_any_command,
+                frame_usable,
+            ) {
+                self.render(app_core::RenderKind::Page);
+            }
+            if let Some(command) = action_cmd {
+                self.last_storage = Some(command);
+                if let StorageCommand::ClearBookCache { request_id, .. } = command {
+                    if !self.hold_storage {
+                        self.library_event(LibraryEvent::CacheCleared {
+                            request_id,
+                            ok: true,
+                        });
+                    }
+                }
+            }
+            if let Some(command) = browse_cmd {
+                self.last_storage = Some(command);
+                if !self.hold_storage {
+                    self.answer_library_move(command);
+                }
+            }
+            return;
+        }
+
         self.render(app_core::RenderKind::Page);
         if let Some(command) = storage_command_for_transition(previous, self.state) {
             if matches!(command, StorageCommand::OpenBook { .. }) {
@@ -595,6 +730,9 @@ impl Emulator {
     fn forget_what_a_boot_loses(&mut self) {
         self.state.view = app_core::AppView::Home;
         self.state.selection = 0;
+        self.state.touch_viewport_start = 0;
+        self.state.library_return_origin = app_core::ReturnOrigin::Home;
+        self.state.settings_return_origin = app_core::ReturnOrigin::Home;
         self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = app_core::LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
@@ -677,7 +815,12 @@ impl Emulator {
         }
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
-        if let Some(command) = storage_command_for_transition(before, self.state) {
+        let command = if self.state.input_model == UiInputModel::TouchFirst {
+            app_core::storage_command_for_transition(&before, &self.state, 1)
+        } else {
+            storage_command_for_transition(before, self.state)
+        };
+        if let Some(command) = command {
             if matches!(command, StorageCommand::OpenBook { .. }) {
                 self.sd_reader_status = EmulatedReaderStatus::Loading;
             }
@@ -714,6 +857,7 @@ impl Emulator {
         };
         self.fb.copy_from(&self.prev_fb);
         ui::app_render::render_library_rescan_progress(&mut self.fb, request);
+        ui::app_render::rescan_plate_hit_map(request, &mut self.displayed_hit_map);
         let mode = self.refresh_planner.mode_for(request);
         let flushed = self
             .panel
@@ -725,6 +869,7 @@ impl Emulator {
             .record_render(request, flushed.effective_mode);
         self.prev_fb.copy_from(&self.fb);
         self.fb_revision = self.fb_revision.wrapping_add(1);
+        self.refresh_count += 1;
         // A plate: held, and no software prestage follows it. On X3 all
         // completed refreshes synchronize old RAM; X4 remains conservative.
         self.panel.settle(flushed.settle_ms).expect("panel settle");
@@ -853,6 +998,7 @@ impl Emulator {
         }
         self.prev_fb.copy_from(&self.fb);
         self.fb_revision = self.fb_revision.wrapping_add(1);
+        self.refresh_count += 1;
         // The firmware's order (`fw::tasks::display`): report the frame, then
         // hold the interval, then prestage. The model rejects a plane write
         // taken inside it, so dropping this line fails the panel tests.
@@ -889,6 +1035,7 @@ impl Emulator {
             .expect("panel sleep flush");
         self.prev_fb.copy_from(&self.fb);
         self.fb_revision = self.fb_revision.wrapping_add(1);
+        self.refresh_count += 1;
         self.prev_prestaged = false;
         // Both Full and PowerDown settle between their two refreshes, not
         // after the flush. Still honor the result returned by the plan.
@@ -1470,9 +1617,13 @@ struct EmulatorApp {
 
 #[cfg(feature = "gui")]
 impl EmulatorApp {
-    fn new(sd_root: Option<PathBuf>) -> Self {
+    fn new(sd_root: Option<PathBuf>, input_model: UiInputModel) -> Self {
         Self {
-            emulator: Emulator::boot(sd_root),
+            emulator: Emulator::boot_with_options(
+                sd_root,
+                input_model,
+                input_model == UiInputModel::TouchFirst,
+            ),
             texture: None,
             frame_upload: FrameUploadState::default(),
             started_at: std::time::Instant::now(),
@@ -1570,6 +1721,24 @@ impl eframe::App for EmulatorApp {
                 self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
                 self.emulator.input(Button::Power);
             }
+            if ui.button("Home Pad").clicked() {
+                self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
+                self.emulator.home_tap();
+            }
+            ui.horizontal(|ui| {
+                ui.label("Model:");
+                let mut model = state.input_model;
+                if ui
+                    .selectable_value(&mut model, UiInputModel::BezelKeys, "BezelKeys")
+                    .clicked()
+                    || ui
+                        .selectable_value(&mut model, UiInputModel::TouchFirst, "TouchFirst")
+                        .clicked()
+                {
+                    self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
+                    self.emulator.set_input_model(model);
+                }
+            });
             ui.separator();
             let mut hold_test_enabled = self.touch_bridge.hold_test_enabled;
             if ui
@@ -2018,8 +2187,15 @@ mod tests {
     fn all_scenario_contracts_pass_for_selected_panel() {
         let scenarios = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenarios");
         for path in scenario_paths(Some(&scenarios)).expect("list scenarios") {
-            let mut emulator = Emulator::boot(None);
             let scenario = Scenario::load(&path).expect("load scenario");
+            let input_model = scenario
+                .input_model(UiInputModel::BezelKeys)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            let frontlight = scenario.frontlight(input_model == UiInputModel::TouchFirst);
+            let mut emulator = Emulator::boot_with_options(None, input_model, frontlight);
+            if let Some(custom) = scenario.custom_font() {
+                emulator.set_custom_font_available(custom);
+            }
             scenario
                 .run(&mut emulator)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
@@ -2039,8 +2215,15 @@ mod tests {
             "expected at least one touch scenario fixture"
         );
         for path in paths {
-            let mut emulator = Emulator::boot(None);
             let scenario = Scenario::load(&path).expect("load touch scenario");
+            let input_model = scenario
+                .input_model(UiInputModel::BezelKeys)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            let frontlight = scenario.frontlight(input_model == UiInputModel::TouchFirst);
+            let mut emulator = Emulator::boot_with_options(None, input_model, frontlight);
+            if let Some(custom) = scenario.custom_font() {
+                emulator.set_custom_font_available(custom);
+            }
             scenario
                 .run(&mut emulator)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
@@ -3739,5 +3922,450 @@ mod tests {
         ten.touch_up(Some((220, 190)), 240);
         assert_eq!(ten.state().view, AppView::Reading);
         assert_eq!(ten.state().chapter, 2);
+    }
+
+    fn tap_center(emu: &mut Emulator, rect: display::Rect, clock_ms: &mut u32) {
+        let x = rect.x + rect.w / 2;
+        let y = rect.y + rect.h / 2;
+        emu.touch_down(x, y, *clock_ms, None);
+        *clock_ms += 40;
+        emu.touch_up(Some((x, y)), *clock_ms);
+        *clock_ms += 60;
+    }
+
+    fn find_target_rect(emu: &Emulator, action: UiAction) -> display::Rect {
+        emu.displayed_hit_map()
+            .targets()
+            .iter()
+            .find(|t| t.tap == Some(action))
+            .unwrap_or_else(|| panic!("missing tap target {action:?} in {:?}", emu.state().view))
+            .bounds
+    }
+
+    fn find_setting_rect(
+        emu: &Emulator,
+        key: app_core::SettingKey,
+        want_value: app_core::SettingValue,
+    ) -> display::Rect {
+        emu.displayed_hit_map()
+            .targets()
+            .iter()
+            .find(|t| {
+                t.tap
+                    == Some(UiAction::SetSetting {
+                        key,
+                        value: want_value,
+                    })
+            })
+            .unwrap_or_else(|| panic!("missing setting target {key:?} = {want_value:?}"))
+            .bounds
+    }
+
+    fn assert_touch_hit_map_invariants(emu: &Emulator, label: &str) {
+        let map = emu.displayed_hit_map();
+        assert!(!map.overflowed(), "{label}: hit map overflowed");
+        assert!(
+            map.len() <= app_core::touch::MAX_HIT_TARGETS,
+            "{label}: {} targets > {}",
+            map.len(),
+            app_core::touch::MAX_HIT_TARGETS
+        );
+        for (i, t) in map.targets().iter().enumerate() {
+            assert!(
+                t.bounds.x + t.bounds.w <= map.frame_width
+                    && t.bounds.y + t.bounds.h <= map.frame_height,
+                "{label}: out of bounds target {i} {:?}",
+                t.bounds
+            );
+            if t.tap.is_some() || t.long_press.is_some() {
+                assert!(
+                    t.bounds.w >= 56 && t.bounds.h >= 56,
+                    "{label}: target {i} {:?} < 56x56",
+                    t.bounds
+                );
+                if t.bounds.y == 0
+                    && matches!(t.tap, Some(UiAction::Back | UiAction::DismissLibraryModal))
+                {
+                    assert!(
+                        t.bounds.w >= 64 && t.bounds.h >= 56,
+                        "{label}: header back {i} {:?} < 64x56",
+                        t.bounds
+                    );
+                }
+            }
+            assert!(
+                !matches!(t.tap, Some(UiAction::LegacyButton(_)))
+                    && !matches!(t.long_press, Some(UiAction::LegacyButton(_))),
+                "{label}: target {i} used LegacyButton"
+            );
+            for (_j, other) in map.targets().iter().enumerate().skip(i + 1) {
+                let ax1 = t.bounds.x + t.bounds.w;
+                let ay1 = t.bounds.y + t.bounds.h;
+                let bx1 = other.bounds.x + other.bounds.w;
+                let by1 = other.bounds.y + other.bounds.h;
+                assert!(
+                    !(t.bounds.x < bx1
+                        && ax1 > other.bounds.x
+                        && t.bounds.y < by1
+                        && ay1 > other.bounds.y),
+                    "{label}: overlap between {:?} and {:?}",
+                    t.bounds,
+                    other.bounds
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touch_first_shell_end_to_end_flows_and_refresh_discipline() {
+        let mut clock = 100u32;
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        assert_eq!(emu.state().view, AppView::Home);
+        assert_eq!(emu.state().input_model, UiInputModel::TouchFirst);
+        assert_touch_hit_map_invariants(&emu, "Home initial");
+
+        // Ignored physical keys on TouchFirst shell owe 0 refreshes even if battery changes.
+        let r0 = emu.refresh_count();
+        emu.apply_input_event(InputEvent::Sample {
+            button: Some(Button::Confirm),
+            battery_percent: 71,
+        });
+        emu.apply_input_event(InputEvent::Sample {
+            button: Some(Button::Back),
+            battery_percent: 69,
+        });
+        assert_eq!(
+            emu.refresh_count(),
+            r0,
+            "ignored bezel keys must cost 0 refreshes"
+        );
+        assert_eq!(emu.state().view, AppView::Home);
+
+        // Whitespace tap on Home costs 0 refreshes.
+        emu.touch_down(10, 420, clock, None);
+        clock += 40;
+        emu.touch_up(Some((10, 420)), clock);
+        clock += 60;
+        assert_eq!(
+            emu.refresh_count(),
+            r0,
+            "whitespace tap must cost 0 refreshes"
+        );
+
+        // Open Library via dock tap (costs 1 refresh).
+        let lib_rect = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_rect, &mut clock);
+        assert_eq!(emu.state().view, AppView::Library);
+        assert_eq!(emu.refresh_count(), r0 + 1);
+        assert_touch_hit_map_invariants(&emu, "Library empty");
+
+        // Scan 12 items (10 books + 2 folders), partial page 2 has 2 items.
+        emu.library_event(LibraryEvent::Scanned {
+            count: 12,
+            catalog_epoch: 1,
+        });
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state().library_browse_epoch + 1,
+            depth: 0,
+            count: 12,
+            books: 10,
+            selection: 0,
+        });
+        assert_touch_hit_map_invariants(&emu, "Library p1");
+
+        // Long-press hold on book row 1 opens Actions Sheet and consumes lift cleanly.
+        let r_before_hold = emu.refresh_count();
+        let row1_rect = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 1,
+                toggle_expand: false,
+            },
+        );
+        let hx = row1_rect.x + row1_rect.w / 2;
+        let hy = row1_rect.y + row1_rect.h / 2;
+        emu.touch_down(hx, hy, clock, None);
+        clock += 520;
+        emu.touch_tick(clock);
+        assert!(matches!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Sheet { .. }
+        ));
+        assert_eq!(emu.refresh_count(), r_before_hold + 1);
+        // Lift must NOT fire tap/sheet action.
+        clock += 30;
+        emu.touch_up(Some((hx, hy)), clock);
+        clock += 60;
+        assert!(matches!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Sheet { .. }
+        ));
+        assert_eq!(emu.refresh_count(), r_before_hold + 1);
+        assert_touch_hit_map_invariants(&emu, "Library sheet");
+
+        // Details -> Close.
+        let details_rect = find_target_rect(&emu, UiAction::LibrarySheetAction { row: 1 });
+        tap_center(&mut emu, details_rect, &mut clock);
+        assert_eq!(emu.state().library_menu, app_core::LibraryMenu::Details);
+        assert_touch_hit_map_invariants(&emu, "Library details");
+        let close_rect = find_target_rect(&emu, UiAction::DismissLibraryModal);
+        tap_center(&mut emu, close_rect, &mut clock);
+        assert_eq!(emu.state().library_menu, app_core::LibraryMenu::None);
+
+        // Hold again -> Busy on ClearCache with hold_storage -> Done.
+        emu.set_hold_storage(true);
+        let hx = row1_rect.x + row1_rect.w / 2;
+        let hy = row1_rect.y + row1_rect.h / 2;
+        emu.touch_down(hx, hy, clock, None);
+        clock += 520;
+        emu.touch_tick(clock);
+        emu.touch_up(Some((hx, hy)), clock + 20);
+        clock += 80;
+        let clear_rect = find_target_rect(&emu, UiAction::LibrarySheetAction { row: 0 });
+        tap_center(&mut emu, clear_rect, &mut clock);
+        assert!(matches!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Busy { .. }
+        ));
+        let req_id = emu.outstanding_request().expect("busy request");
+        emu.set_hold_storage(false);
+        emu.library_event(LibraryEvent::CacheCleared {
+            request_id: req_id,
+            ok: true,
+        });
+        assert!(matches!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Done { ok: true, .. }
+        ));
+
+        // Page Next in Library -> partial page 2 (only rows 10, 11 exist; bottom rows are whitespace).
+        let next_rect = find_target_rect(&emu, UiAction::ListPageNext);
+        tap_center(&mut emu, next_rect, &mut clock);
+        assert_eq!(emu.state().touch_viewport_start, 10);
+        let r_partial = emu.refresh_count();
+        // Tap empty row slot 5 (y ~ 372) on partial last page -> 0 refreshes.
+        emu.touch_down(220, 372, clock, None);
+        clock += 40;
+        emu.touch_up(Some((220, 372)), clock);
+        clock += 60;
+        assert_eq!(
+            emu.refresh_count(),
+            r_partial,
+            "partial last page empty slot must cost 0 refreshes"
+        );
+        // Boundary swipe left on last page -> 0 refreshes.
+        emu.touch_down(360, 220, clock, None);
+        clock += 20;
+        emu.touch_move(160, 220, clock);
+        clock += 20;
+        emu.touch_up(Some((160, 220)), clock);
+        clock += 60;
+        assert_eq!(
+            emu.refresh_count(),
+            r_partial,
+            "boundary swipe on last page must cost 0 refreshes"
+        );
+
+        // Open book row 0 on page 1 (swipe right to page 1 first).
+        emu.touch_down(140, 220, clock, None);
+        clock += 20;
+        emu.touch_move(340, 220, clock);
+        clock += 20;
+        emu.touch_up(Some((340, 220)), clock);
+        clock += 60;
+        assert_eq!(emu.state().touch_viewport_start, 0);
+        let row0_rect = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0_rect, &mut clock);
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert_eq!(emu.reader_status_name(), "Loading");
+        let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        ch_pages[..4].copy_from_slice(&[0, 3, 6, 8]);
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(1),
+            text_replaced: true,
+            request_tag: 0,
+        });
+        assert_touch_hit_map_invariants(&emu, "Reading bare portrait");
+
+        // Tap right zone to advance (from loaded page 1 to page 2), then tap center -> BezelSheet.
+        let right_zone = find_target_rect(&emu, UiAction::PageNext);
+        tap_center(&mut emu, right_zone, &mut clock);
+        assert_eq!(emu.state().page, 2);
+        let sheet_btn = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        tap_center(&mut emu, sheet_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        assert_touch_hit_map_invariants(&emu, "Reading BezelSheet portrait");
+
+        // Outside tap dismisses BezelSheet without moving page.
+        let r_sheet = emu.refresh_count();
+        emu.touch_down(240, 120, clock, None);
+        clock += 40;
+        emu.touch_up(Some((240, 120)), clock);
+        clock += 60;
+        assert!(emu.state().reading_overlay.is_none());
+        assert_eq!(emu.state().page, 2);
+        assert_eq!(emu.refresh_count(), r_sheet + 1);
+
+        // Open BezelSheet again, press physical PageNext -> dismisses sheet AND turns 1 page.
+        let sheet_btn = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        tap_center(&mut emu, sheet_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        emu.input(Button::PageNext);
+        assert!(emu.state().reading_overlay.is_none());
+        assert_eq!(emu.state().page, 3);
+
+        // Open BezelSheet -> HomeTap dismisses sheet first, second HomeTap goes Home!
+        let sheet_btn = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        tap_center(&mut emu, sheet_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        emu.home_tap();
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert!(emu.state().reading_overlay.is_none());
+        emu.home_tap();
+        assert_eq!(emu.state().view, AppView::Home);
+
+        // Home Settings -> switch Orientation to Landscape and back to Reading -> BezelSheet works in Landscape too!
+        let settings_rect = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+        tap_center(&mut emu, settings_rect, &mut clock);
+        assert_eq!(emu.state().view, AppView::Settings);
+        assert_touch_hit_map_invariants(&emu, "Settings p1");
+        let next_page = find_target_rect(&emu, UiAction::ListPageNext);
+        tap_center(&mut emu, next_page, &mut clock);
+        assert_touch_hit_map_invariants(&emu, "Settings p2");
+        let land_rect = find_setting_rect(
+            &emu,
+            app_core::SettingKey::Orientation,
+            app_core::SettingValue::Orientation(
+                app_core::DisplayOrientation::LandscapeButtonsBottom,
+            ),
+        );
+        tap_center(&mut emu, land_rect, &mut clock);
+        assert_eq!(
+            emu.state().orientation,
+            app_core::DisplayOrientation::LandscapeButtonsBottom
+        );
+        // Header Home -> Continue opens Reading in Landscape -> center tap opens BezelSheet!
+        let back_rect = find_target_rect(&emu, UiAction::Back);
+        tap_center(&mut emu, back_rect, &mut clock);
+        assert_eq!(emu.state().view, AppView::Home);
+        let cont_rect = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+        tap_center(&mut emu, cont_rect, &mut clock);
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(2),
+            text_replaced: true,
+            request_tag: 0,
+        });
+        let land_sheet_btn = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        tap_center(&mut emu, land_sheet_btn, &mut clock);
+        assert!(
+            emu.state().reading_overlay.is_bezel_sheet(),
+            "landscape BezelSheet must open on TouchFirst"
+        );
+        assert_touch_hit_map_invariants(&emu, "Reading BezelSheet landscape");
+
+        // Wireless connect/forget flow from Home.
+        emu.home_tap();
+        emu.home_tap();
+        assert_eq!(emu.state().view, AppView::Home);
+        let wifi_rect = find_target_rect(&emu, UiAction::OpenView(AppView::Wireless));
+        tap_center(&mut emu, wifi_rect, &mut clock);
+        assert_eq!(emu.state().view, AppView::Wireless);
+        assert_touch_hit_map_invariants(&emu, "Wireless idle");
+        let forget_rect = find_target_rect(&emu, UiAction::ForgetWifi);
+        tap_center(&mut emu, forget_rect, &mut clock);
+        assert_eq!(emu.state().sync_status, app_core::SyncStatus::ForgetPending);
+        let confirm_rect = find_target_rect(&emu, UiAction::ForgetWifi);
+        tap_center(&mut emu, confirm_rect, &mut clock);
+        assert_eq!(emu.state().sync_status, app_core::SyncStatus::NotConfigured);
+        assert_touch_hit_map_invariants(&emu, "Wireless not-configured");
+
+        // Sleep + wake preserves TouchFirst and frontlight_available.
+        emu.input(Button::Power);
+        assert!(emu.sleeping());
+        emu.input(Button::Power);
+        assert!(!emu.sleeping());
+        assert_eq!(emu.state().input_model, UiInputModel::TouchFirst);
+        assert!(emu.state().frontlight_available);
+        assert_eq!(emu.state().view, AppView::Home);
+    }
+
+    #[test]
+    fn touch_first_all_four_orientations_hit_map_invariants() {
+        for orientation in [
+            app_core::DisplayOrientation::PortraitButtonsLeft,
+            app_core::DisplayOrientation::PortraitButtonsRight,
+            app_core::DisplayOrientation::LandscapeButtonsBottom,
+            app_core::DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            emu.set_custom_font_available(true);
+            emu.state.orientation = orientation;
+            emu.state.view = AppView::Home;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, &format!("Home {orientation:?}"));
+
+            emu.library_event(LibraryEvent::Scanned {
+                count: 14,
+                catalog_epoch: 1,
+            });
+            emu.library_event(LibraryEvent::FolderListed {
+                request_id: None,
+                browse_epoch: emu.state().library_browse_epoch + 1,
+                depth: 0,
+                count: 14,
+                books: 12,
+                selection: 0,
+            });
+            emu.state.view = AppView::Library;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, &format!("Library {orientation:?}"));
+
+            emu.state.view = AppView::Settings;
+            emu.state.touch_viewport_start = 0;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, &format!("Settings p1 {orientation:?}"));
+            emu.state.touch_viewport_start = 5;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, &format!("Settings p2 {orientation:?}"));
+
+            emu.state.view = AppView::Wireless;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, &format!("Wireless {orientation:?}"));
+        }
     }
 }

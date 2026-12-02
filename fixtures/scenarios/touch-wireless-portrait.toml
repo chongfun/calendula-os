@@ -1,0 +1,20 @@
+# TouchFirst Wireless saved-network screen in portrait opened from Home dock.
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+touch = "down"
+x = 240
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 240
+y = 768
+advance_ms = 40
+
+[expect]
+view = "Wireless"
+orientation = "portrait-left"
+sync_status = "idle"

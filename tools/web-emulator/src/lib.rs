@@ -77,6 +77,7 @@ struct WebEmulator {
     ops: Vec<(f64, Op)>,
     frame_seq: u32,
     last_refresh: u32,
+    refresh_count: u64,
     snapshot: [u32; 11],
     touch: TouchRecognizer,
     displayed_hit_map: HitMap,
@@ -86,8 +87,14 @@ struct WebEmulator {
 
 impl WebEmulator {
     fn boot() -> Self {
+        Self::boot_with_options(app_core::UiInputModel::BezelKeys, false)
+    }
+
+    fn boot_with_options(input_model: app_core::UiInputModel, frontlight_available: bool) -> Self {
+        let mut state = app_core::ReaderState::boot().with_input_model(input_model);
+        state.frontlight_available = frontlight_available;
         let mut emu = Self {
-            state: app_core::ReaderState::boot(),
+            state,
             ctx: app_core::ReducerContext::new(1, 4),
             planner: RefreshPlanner::new(),
             fb: Framebuffer::new(),
@@ -103,6 +110,7 @@ impl WebEmulator {
             ops: Vec::new(),
             frame_seq: 0,
             last_refresh: 0,
+            refresh_count: 0,
             snapshot: [0; 11],
             touch: TouchRecognizer::new(),
             displayed_hit_map: HitMap::EMPTY,
@@ -140,6 +148,53 @@ impl WebEmulator {
         emu.open_or_await_book(0, false);
         emu.render(RenderKind::Boot);
         emu
+    }
+
+    fn set_input_model(&mut self, input_model: app_core::UiInputModel) {
+        if self.state.input_model != input_model {
+            self.state = self.state.with_input_model(input_model);
+            if !self.sleeping {
+                self.render(RenderKind::Page);
+            }
+        }
+    }
+
+    fn set_frontlight_available(&mut self, available: bool) {
+        if self.state.frontlight_available != available {
+            self.state.frontlight_available = available;
+            if !self.sleeping {
+                self.render(RenderKind::Page);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn set_custom_font_available(&mut self, available: bool) {
+        if self.state.custom_font_available != available {
+            self.state.custom_font_available = available;
+            if !self.sleeping {
+                self.render(RenderKind::Page);
+            }
+        }
+    }
+
+    fn home_tap(&mut self, now: f64) {
+        if self.touch.is_active() {
+            if let Some(ev) = self.touch.cancel() {
+                self.last_gesture = Some(ev);
+            }
+            self.down_hit_map = None;
+        }
+        if self.sleeping {
+            return;
+        }
+        self.apply_input_event(
+            InputEvent::HomeTap {
+                battery_percent: 87,
+            },
+            false,
+            now,
+        );
     }
 
     /// Hydrate `book_index` now if its body has been delivered; otherwise
@@ -216,15 +271,28 @@ impl WebEmulator {
         // answers at once, before the open below is read off the transition:
         // a row that is a book moves the reader into Reading, and that move
         // owes the open exactly as a keypress into Reading does.
+        let mut dispatched_any_command = false;
         if let Some(command) =
             app_core::library_browse_command_for_transition(&previous, &self.state)
         {
+            dispatched_any_command = true;
             self.answer_library_move(command);
         }
 
-        if let Some(command) = storage_command_for_transition(previous, self.state) {
+        let transition_command = if self.state.input_model == app_core::UiInputModel::TouchFirst {
+            app_core::storage_command_for_transition(&previous, &self.state, 1)
+        } else {
+            storage_command_for_transition(previous, self.state)
+        };
+        if let Some(command) = transition_command {
+            dispatched_any_command = true;
             match command {
-                StorageCommand::OpenBook { book_id, .. } => {
+                StorageCommand::OpenBook {
+                    book_id,
+                    resolve_place,
+                    resume_at_start,
+                    ..
+                } => {
                     let book_index = ReaderSource::from_book_id(book_id).sd_index().unwrap_or(0);
                     let warm = self.store_ready_for(book_index);
                     // Storage lands a row open on the book's own place, and a
@@ -244,7 +312,9 @@ impl WebEmulator {
                         None
                     };
                     let resume = chapter.is_none()
-                        && (previous.view == AppView::Library
+                        && (resolve_place
+                            || !resume_at_start
+                            || previous.view == AppView::Library
                             || relayout
                             || (self.awaiting_resume(book_index)
                                 && previous.chapter == self.state.chapter));
@@ -270,6 +340,27 @@ impl WebEmulator {
                         },
                     ));
                 }
+                StorageCommand::JumpChapter {
+                    book_id, chapter, ..
+                } => {
+                    let book_index = ReaderSource::from_book_id(book_id).sd_index().unwrap_or(0);
+                    let warm = self.store_ready_for(book_index);
+                    if !warm {
+                        self.load_status = LoadStatus::Loading;
+                    }
+                    self.wanted_book = book_text(book_index).is_none().then_some(book_index);
+                    let delay = if warm { REOPEN_BOOK_MS } else { OPEN_BOOK_MS };
+                    self.ops
+                        .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
+                    self.ops.push((
+                        now + delay,
+                        Op::FinishOpen {
+                            book_index,
+                            resume: false,
+                            chapter: Some(chapter),
+                        },
+                    ));
+                }
                 StorageCommand::ExtendSection { .. } | StorageCommand::StoreProgress { .. } => {
                     // The whole fake book is resident; progress persistence
                     // is the page's job via the snapshot buffer.
@@ -280,6 +371,7 @@ impl WebEmulator {
         if let Some(StorageCommand::ClearBookCache { request_id, .. }) =
             app_core::library_action_command_for_transition(&previous, &self.state)
         {
+            dispatched_any_command = true;
             // The fake shelf has no on-card cache; the clear settles
             // instantly and always succeeds.
             self.state = self.state.apply_library_event(
@@ -289,6 +381,15 @@ impl WebEmulator {
                     ok: true,
                 },
             );
+        }
+
+        if self.state.sync_status != previous.sync_status
+            && matches!(
+                self.state.sync_status,
+                SyncStatus::Starting | SyncStatus::ForgetPending
+            )
+        {
+            dispatched_any_command = true;
         }
 
         if self.state.sync_status == SyncStatus::Starting
@@ -335,7 +436,19 @@ impl WebEmulator {
         if self.state.page != previous.page {
             self.note_place();
         }
-        self.render(RenderKind::Page);
+        if self.state.input_model == app_core::UiInputModel::TouchFirst {
+            let frame_usable = !self.displayed_hit_map.overflowed();
+            if app_core::touch_first_input_owes_render(
+                &previous,
+                &self.state,
+                dispatched_any_command,
+                frame_usable,
+            ) {
+                self.render(RenderKind::Page);
+            }
+        } else {
+            self.render(RenderKind::Page);
+        }
     }
 
     /// Deep sleep does not return on the device: waking is a boot. It keeps
@@ -347,6 +460,9 @@ impl WebEmulator {
         self.sleeping = false;
         self.state.view = AppView::Home;
         self.state.selection = 0;
+        self.state.touch_viewport_start = 0;
+        self.state.library_return_origin = app_core::ReturnOrigin::Home;
+        self.state.settings_return_origin = app_core::ReturnOrigin::Home;
         self.state.reading_overlay = app_core::ReadingOverlay::None;
         self.state.library_menu = LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
@@ -760,6 +876,7 @@ impl WebEmulator {
         self.planner.record_sleep(true);
         self.planner.hold_sleep_frame();
         self.last_refresh = RefreshMode::Full as u32 + 1;
+        self.refresh_count += 1;
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
@@ -774,6 +891,7 @@ impl WebEmulator {
         self.planner.record_render(request, mode);
         self.last_refresh = mode as u32 + 1;
         self.blit();
+        self.refresh_count += 1;
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
@@ -957,7 +1075,11 @@ impl WebEmulator {
             chapters_total: toc.len() as u16,
             chapter_subsections: &[],
             chapter_title,
-            custom_font_name: "",
+            custom_font_name: if self.state.custom_font_available {
+                "Custom"
+            } else {
+                ""
+            },
         };
         if sleep {
             render_shared_sleep(&mut self.fb, request, &model);
@@ -1235,6 +1357,25 @@ fn emulator() -> &'static mut WebEmulator {
 #[no_mangle]
 pub extern "C" fn x4_boot() {
     emulator();
+}
+
+#[no_mangle]
+pub extern "C" fn x4_set_input_model(model: u32) {
+    let model = match model {
+        1 => app_core::UiInputModel::TouchFirst,
+        _ => app_core::UiInputModel::BezelKeys,
+    };
+    emulator().set_input_model(model);
+}
+
+#[no_mangle]
+pub extern "C" fn x4_set_frontlight_available(available: u32) {
+    emulator().set_frontlight_available(available != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn x4_home_tap(now_ms: f64) {
+    emulator().home_tap(now_ms);
 }
 
 #[no_mangle]
@@ -2639,5 +2780,178 @@ mod tests {
         emu.touch_move(300, 200, now + 40.0);
         emu.touch_up(300, 200, now + 60.0);
         assert_eq!(emu.state.page, start_page + 1);
+    }
+
+    fn tap_target(emu: &mut WebEmulator, now: &mut f64, action: UiAction) {
+        let rect = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find(|t| t.tap == Some(action))
+            .unwrap_or_else(|| panic!("missing web target {action:?} in {:?}", emu.state.view))
+            .bounds;
+        let x = u32::from(rect.x + rect.w / 2);
+        let y = u32::from(rect.y + rect.h / 2);
+        emu.touch_down(x, y, *now);
+        *now += 40.0;
+        emu.touch_up(x, y, *now);
+        *now += 60.0;
+    }
+
+    fn tap_setting_target(
+        emu: &mut WebEmulator,
+        now: &mut f64,
+        key: app_core::SettingKey,
+        value: app_core::SettingValue,
+    ) {
+        let rect = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find(|t| t.tap == Some(UiAction::SetSetting { key, value }))
+            .unwrap_or_else(|| panic!("missing web setting {key:?} = {value:?}"))
+            .bounds;
+        let x = u32::from(rect.x + rect.w / 2);
+        let y = u32::from(rect.y + rect.h / 2);
+        emu.touch_down(x, y, *now);
+        *now += 40.0;
+        emu.touch_up(x, y, *now);
+        *now += 60.0;
+    }
+
+    #[test]
+    fn web_touch_first_shell_reading_relayout_wake_and_refresh_discipline() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = WebEmulator::boot_with_options(app_core::UiInputModel::TouchFirst, true);
+        let mut now = 3_000.0;
+        now = settle(&mut emu, now);
+        assert_eq!(emu.state.input_model, app_core::UiInputModel::TouchFirst);
+        assert_eq!(emu.state.view, AppView::Home);
+
+        // Ignored bezel key and whitespace owe 0 refreshes.
+        let r0 = emu.refresh_count;
+        emu.input(Button::Confirm, now);
+        emu.touch_down(12, 420, now + 20.0);
+        emu.touch_up(12, 420, now + 60.0);
+        now += 100.0;
+        assert_eq!(emu.refresh_count, r0);
+
+        // Library row tap opens book 0 (Alice), page turns save anchor.
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
+        assert_eq!(emu.state.view, AppView::Library);
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        assert_eq!(emu.state.view, AppView::Reading);
+        now = settle(&mut emu, now);
+        assert_eq!(emu.state.page, 0);
+
+        // Turn forward via right zone tap and horizontal swipe.
+        tap_target(&mut emu, &mut now, UiAction::PageNext);
+        assert_eq!(emu.state.page, 1);
+        emu.touch_down(360, 300, now);
+        emu.touch_move(200, 300, now + 20.0);
+        emu.touch_up(200, 300, now + 40.0);
+        now += 80.0;
+        assert_eq!(emu.state.page, 2);
+
+        // Center zone tap opens BezelSheet -> navigate to Contents -> jump to chapter 1.
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
+        assert_eq!(emu.state.view, AppView::Chapters);
+        assert!(emu.displayed_hit_map.targets().iter().any(|t| matches!(
+            t.tap,
+            Some(UiAction::ListRow {
+                view: AppView::Chapters,
+                toggle_expand: false,
+                ..
+            })
+        )));
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::ListRow {
+                view: AppView::Chapters,
+                row: 1,
+                toggle_expand: false,
+            },
+        );
+        assert_eq!(emu.state.view, AppView::Reading);
+        now = settle(&mut emu, now);
+        let ch1_page = u32::from(emu.store.as_ref().unwrap().chapters[1].start_page);
+        assert_eq!(emu.state.page, ch1_page);
+        let ch1_anchor = emu.places[0].expect("saved chapter 1 anchor");
+
+        // HomeTap goes Home, then open Settings -> change font size & orientation -> Continue re-anchors.
+        emu.home_tap(now);
+        assert_eq!(emu.state.view, AppView::Home);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Settings));
+        tap_setting_target(
+            &mut emu,
+            &mut now,
+            app_core::SettingKey::FontSize,
+            app_core::SettingValue::FontSize(display::font::FontSize::Large),
+        );
+        tap_target(&mut emu, &mut now, UiAction::ListPageNext);
+        tap_setting_target(
+            &mut emu,
+            &mut now,
+            app_core::SettingKey::Orientation,
+            app_core::SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
+        );
+        tap_target(&mut emu, &mut now, UiAction::Back);
+        assert_eq!(emu.state.view, AppView::Home);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        now = settle(&mut emu, now);
+        assert_eq!(emu.places[0], Some(ch1_anchor));
+        assert_eq!(
+            emu.state.orientation,
+            DisplayOrientation::LandscapeButtonsBottom
+        );
+
+        // Landscape BezelSheet opens on center tap; physical PageNext dismisses AND turns 1 page.
+        let p_before = emu.state.page;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+        );
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        emu.input(Button::PageNext, now);
+        now += 80.0;
+        assert!(emu.state.reading_overlay.is_none());
+        assert_eq!(emu.state.page, p_before + 1);
+
+        // Sleep + wake preserves TouchFirst and frontlight_available.
+        emu.input(Button::Power, now);
+        assert!(emu.sleeping);
+        emu.input(Button::Power, now + 100.0);
+        assert!(!emu.sleeping);
+        assert_eq!(emu.state.input_model, app_core::UiInputModel::TouchFirst);
+        assert!(emu.state.frontlight_available);
+        assert_eq!(emu.state.view, AppView::Home);
+
+        // Direct ABI export smoke checks (`x4_set_input_model`, `x4_home_tap`).
+        x4_boot();
+        x4_set_input_model(1);
+        x4_set_frontlight_available(1);
+        assert_eq!(
+            emulator().state.input_model,
+            app_core::UiInputModel::TouchFirst
+        );
+        assert!(emulator().state.frontlight_available);
+        x4_home_tap(5_000.0);
+        assert_eq!(emulator().state.view, AppView::Home);
     }
 }

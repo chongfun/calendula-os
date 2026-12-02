@@ -1102,6 +1102,14 @@ pub fn sleep_request_from_saved_state(
         #[cfg(feature = "touch-ui")]
         input_model: app_core::UiInputModel::BezelKeys,
         #[cfg(feature = "touch-ui")]
+        touch_return_origin: app_core::ReturnOrigin::Home,
+        #[cfg(feature = "touch-ui")]
+        touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
+        #[cfg(feature = "touch-ui")]
+        custom_font_available: library.custom_font_available(),
+        #[cfg(feature = "touch-ui")]
+        touch_library_in_folder: false,
+        #[cfg(feature = "touch-ui")]
         touch_viewport_start: 0,
         sync_status: SyncStatus::NotConfigured,
         wifi_ssid: [0; 32],

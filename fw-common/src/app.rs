@@ -45,6 +45,44 @@ pub async fn run_with_options(
     frontlight_available: bool,
     wake_into_reading: bool,
 ) {
+    #[cfg(feature = "touch-ui")]
+    {
+        run_with_input_model(
+            initial_ssid,
+            frontlight_available,
+            wake_into_reading,
+            app_core::UiInputModel::BezelKeys,
+        )
+        .await;
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    run_inner(initial_ssid, frontlight_available, wake_into_reading).await;
+}
+
+/// [`run_with_options`], selecting the board-fixed [`app_core::UiInputModel`]
+/// before boot render or wake restore.
+#[cfg(feature = "touch-ui")]
+pub async fn run_with_input_model(
+    initial_ssid: Option<app_core::WifiSsid>,
+    frontlight_available: bool,
+    wake_into_reading: bool,
+    input_model: app_core::UiInputModel,
+) {
+    run_inner(
+        initial_ssid,
+        frontlight_available,
+        wake_into_reading,
+        input_model,
+    )
+    .await;
+}
+
+async fn run_inner(
+    initial_ssid: Option<app_core::WifiSsid>,
+    frontlight_available: bool,
+    wake_into_reading: bool,
+    #[cfg(feature = "touch-ui")] input_model: app_core::UiInputModel,
+) {
     crate::runtime_log!("app: started");
     let ctx = reducer_context();
     let base = if wake_into_reading {
@@ -53,6 +91,10 @@ pub async fn run_with_options(
         ReaderState::boot()
     };
     let mut state = base.with_frontlight_available(frontlight_available);
+    #[cfg(feature = "touch-ui")]
+    {
+        state = state.with_input_model(input_model);
+    }
     // A late frontlight restore must not undo settings changed while boot
     // storage was still loading. Only user edits set this one-way guard.
     let mut frontlight_changed_since_boot = false;
@@ -895,22 +937,7 @@ fn touch_first_input_owes_render(
     dispatched_any_command: bool,
     frame_usable: bool,
 ) -> bool {
-    if !frame_usable {
-        return true;
-    }
-    if previous.input_model != app_core::UiInputModel::TouchFirst
-        || next.input_model != app_core::UiInputModel::TouchFirst
-    {
-        return true;
-    }
-    if dispatched_any_command {
-        return true;
-    }
-    let mut prev_req = previous.render_request(RenderKind::Page);
-    let mut next_req = next.render_request(RenderKind::Page);
-    prev_req.last_button = None;
-    next_req.last_button = None;
-    prev_req != next_req
+    app_core::touch_first_input_owes_render(previous, next, dispatched_any_command, frame_usable)
 }
 
 #[cfg(not(feature = "touch-ui"))]

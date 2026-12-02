@@ -123,7 +123,8 @@ fn recovery_combo_confirmed(btn_right: &Input<'_>, btn_power: &Input<'_>) -> boo
 async fn app(wake_into_reading: bool) {
     let initial_ssid =
         tasks::wifi::credentials().and_then(|(ssid, _)| fw_common::WifiSsid::new(ssid));
-    fw_common::app::run_with_options(initial_ssid, true, wake_into_reading).await;
+    fw_common::app::run_with_input_model(initial_ssid, true, wake_into_reading, board::INPUT_MODEL)
+        .await;
 }
 
 #[esp_rtos::main]

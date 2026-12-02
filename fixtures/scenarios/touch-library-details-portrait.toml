@@ -1,0 +1,53 @@
+# TouchFirst Library Book Details screen opened via Actions Sheet Details row.
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+touch = "down"
+x = 80
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 80
+y = 768
+advance_ms = 40
+
+[[steps]]
+library = "Scanned"
+count = 5
+
+[[steps]]
+touch = "down"
+x = 240
+y = 148
+advance_ms = 60
+
+[[steps]]
+touch = "tick"
+advance_ms = 520
+
+[[steps]]
+touch = "up"
+x = 240
+y = 148
+advance_ms = 30
+
+# Tap Details row inside Sheet (y = 684 hits row 1 on both X4 and X3).
+[[steps]]
+touch = "down"
+x = 240
+y = 684
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 684
+advance_ms = 40
+
+[expect]
+view = "Library"
+library_menu = "Details"
+library_count = 5

@@ -6,6 +6,9 @@ use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity};
 /// X4 Pro OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes).
 pub const BOARD_IDENTITY: &str = proto::ota::IDENTITY_X4_PRO;
 
+/// Interaction model for X4 Pro (`TouchFirst`).
+pub const INPUT_MODEL: app_core::UiInputModel = app_core::UiInputModel::TouchFirst;
+
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 

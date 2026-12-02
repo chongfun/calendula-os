@@ -278,7 +278,11 @@ fn demo_model<'a>(
         chapters_total,
         chapter_subsections,
         chapter_title: "",
-        custom_font_name: "",
+        custom_font_name: if state.custom_font_available {
+            "Custom Sans"
+        } else {
+            ""
+        },
     }
 }
 
