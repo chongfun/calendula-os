@@ -829,9 +829,15 @@ across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 `library_return_without_open` and `settings_return_to_reading` skipping `row_open`
 close-out when returning to an unchanged reading book while still fencing
 `OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
-if the catalog changed), and cursorless aligned
-list pagination capacities (`Library` 10 portrait / 5 landscape, `Contents` 10/6,
-`Settings` 5/5) backed by `reader_cache::browse::ensure_viewport_page` and
+if the catalog changed). Under `TouchFirst`, every SD reader command
+(`OpenBook`, `ExtendSection`, `LoadChapters`, and `JumpChapter`, including
+`Home -> Continue` and in-place `TouchTypeSheet` relayouts) carries the active
+book's `active_book_epoch`, and any `catalog_epoch` advance or
+`catalog_mismatch` refusal invalidates the Reading/Chapters session to `Library`
+(or `Home` when empty) and requires a fresh book selection. List views use
+cursorless aligned pagination capacities (`Library` 10 portrait / 5 landscape,
+`Contents` 10/6, `Settings` 5/5) backed by
+`reader_cache::browse::ensure_viewport_page` and
 `storage::{library_sd::ensure_folder_viewport, book_build::ensure_toc_viewport}`.
 
 XML comments are discarded through their complete `-->` delimiter in both

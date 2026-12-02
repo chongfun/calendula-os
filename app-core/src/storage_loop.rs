@@ -667,6 +667,9 @@ impl OpenSequence {
             StorageCommand::OpenBook {
                 catalog_epoch: Some(named),
                 ..
+            } | StorageCommand::ExtendSection {
+                catalog_epoch: Some(named),
+                ..
             } if named != catalog_epoch
         );
         let (
@@ -709,6 +712,7 @@ impl OpenSequence {
                 request_id,
                 book_id,
                 index,
+                catalog_epoch: _,
                 chapter,
                 target_pages,
                 type_settings,
@@ -1380,6 +1384,7 @@ mod tests {
             request_id: 7,
             book_id,
             index: ReaderSource::from_book_id(book_id).sd_index().unwrap(),
+            catalog_epoch: None,
             chapter,
             target_pages: page,
             type_settings: SETTINGS,

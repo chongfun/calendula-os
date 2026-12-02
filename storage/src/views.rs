@@ -1098,25 +1098,44 @@ pub fn open_loading_plate_request(
     sd_library: &ReaderStore,
     refresh_planner: &RefreshPlanner,
 ) -> Option<RenderRequest> {
-    let (book_id, index, target_pages, type_settings, portrait) = match *command {
+    let (book_id, index, catalog_epoch, target_pages, type_settings, portrait) = match *command {
         StorageCommand::OpenBook {
             book_id,
             index,
+            catalog_epoch,
             target_pages,
             type_settings,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            catalog_epoch,
+            target_pages,
+            type_settings,
+            portrait,
+        ),
         StorageCommand::ExtendSection {
             book_id,
             index,
+            catalog_epoch,
             target_pages,
             type_settings,
             portrait,
             ..
-        } => (book_id, index, target_pages, type_settings, portrait),
+        } => (
+            book_id,
+            index,
+            catalog_epoch,
+            target_pages,
+            type_settings,
+            portrait,
+        ),
         _ => return None,
     };
+    if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+        return None;
+    }
     // Only SD books re-paginate and route to the reader loading plate; the
     // built-in book renders from embedded content and never rebuilds.
     if !ReaderSource::from_book_id(book_id).is_sd() {

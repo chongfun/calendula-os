@@ -523,59 +523,52 @@ fn touch_type_sheet_epoch_mismatch_rollback_does_not_save_progress_and_continue_
     assert_eq!(old_epoch, Some(device.app.catalog_epoch));
 
     // Add a book that takes index 0 and rescan so storage advances catalog_epoch
-    // while active_book_epoch still names the earlier catalog generation.
+    // and sends `Scanned`. TouchFirst invalidates the stale Reading session
+    // directly into Library, clears active_book_epoch, and Home -> Continue
+    // requires a fresh Library selection instead of reopening index 0.
     card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
     device.send(app_core::StorageCommand::RefreshCatalog);
     device.settle();
     assert_ne!(Some(device.app.catalog_epoch), old_epoch);
-    assert_eq!(device.app.active_book_epoch, old_epoch);
-
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
-    let writes_before = device.card.disk.writes();
-    let log_before = device.log.len();
-    device.touch(app_core::touch::UiAction::SetSetting {
-        key: app_core::SettingKey::FontSize,
-        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
-    });
-
-    assert!(
-        device.log[log_before..].iter().any(|event| matches!(
-            event,
-            LibraryEvent::BookOpenFailed {
-                catalog_mismatch: true,
-                ..
-            }
-        )),
-        "stale relayout fence must fail with catalog_mismatch=true: {:?}",
-        &device.log[log_before..]
-    );
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
     assert_eq!(
-        device.app.font_size,
-        display::font::FontSize::Medium,
-        "rollback must restore prior font size"
-    );
-    assert_eq!(
-        device.card.disk.writes(),
-        writes_before,
-        "epoch-mismatch rollback must not dispatch StoreProgress against the replacement catalog"
+        device.app.library_return_origin,
+        app_core::ReturnOrigin::Home
     );
 
-    // Exit to Home (Library -> Back -> Home because epoch mismatched) then Continue
-    // into Reading; the unfenced open must advance active_book_epoch to catalog_epoch.
-    device.touch(app_core::touch::UiAction::OpenView(AppView::Library));
-    while device.app.library_depth > 0 {
-        device.touch(app_core::touch::UiAction::Back);
-    }
-    device.touch(app_core::touch::UiAction::Back);
+    device.touch(app_core::touch::UiAction::Home);
     assert_eq!(device.app.view, AppView::Home);
-
     device.touch(app_core::touch::UiAction::OpenView(AppView::Reading));
+    assert_eq!(device.app.view, AppView::Library);
+
+    // Selecting the book fresh via TouchFirst establishes its epoch so
+    // TouchTypeSheet relayout now succeeds.
+    if device.app.library_depth == 0 {
+        let folder_row = device
+            .rows()
+            .iter()
+            .position(|row| row == "86")
+            .expect("86 folder present");
+        device.touch(app_core::touch::UiAction::ListRow {
+            view: AppView::Library,
+            row: folder_row as u8,
+            toggle_expand: false,
+        });
+    }
+    let book_row = device
+        .rows()
+        .iter()
+        .position(|row| row == BOOK)
+        .expect("book present in 86 folder");
+    device.touch(app_core::touch::UiAction::ListRow {
+        view: AppView::Library,
+        row: book_row as u8,
+        toggle_expand: false,
+    });
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.active_book_epoch, Some(device.app.catalog_epoch));
 
-    // Now TouchTypeSheet relayout carries the current catalog_epoch and succeeds.
     device.touch(app_core::touch::UiAction::OpenReadingOverlay(
         app_core::ReadingOverlay::TouchTypeSheet,
     ));
@@ -584,4 +577,121 @@ fn touch_type_sheet_epoch_mismatch_rollback_does_not_save_progress_and_continue_
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
     assert_eq!(device.app.font_size, display::font::FontSize::Large);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
+    let open_second_book_stale = |in_chapters: bool| -> (Card, Device) {
+        let card = Card::blank();
+        card.put(HOME, &epub("Second Book", 12, 8));
+        let mut device = Device::wake(&card);
+        device.open_library();
+        device.choose("86");
+        device.choose(BOOK);
+        device.settle();
+        device.app.input_model = app_core::UiInputModel::TouchFirst;
+        device.turn(2);
+        device.settle();
+        if in_chapters {
+            device.touch(app_core::touch::UiAction::OpenView(AppView::Chapters));
+            assert_eq!(device.app.view, AppView::Chapters);
+        }
+        card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+        device.run_refresh_dropping_scanned();
+        (card, device)
+    };
+
+    // 1. Page turn (ExtendSection) with dropped Scanned is refused and invalidates to Library.
+    {
+        let (_card, mut device) = open_second_book_stale(false);
+        let log_before = device.log.len();
+        device.touch(app_core::touch::UiAction::PageNext);
+        assert!(
+            device.log[log_before..].iter().any(|e| matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "stale ExtendSection must fail with catalog_mismatch=true: {:?}",
+            &device.log[log_before..]
+        );
+        assert_eq!(device.app.view, AppView::Library);
+        assert_eq!(device.app.active_book_epoch, None);
+    }
+
+    // 2. Opening Contents (LoadChapters) with dropped Scanned is refused and invalidates to Library.
+    {
+        let (_card, mut device) = open_second_book_stale(false);
+        let log_before = device.log.len();
+        device.touch(app_core::touch::UiAction::OpenView(AppView::Chapters));
+        assert!(
+            device.log[log_before..].iter().any(|e| matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "stale LoadChapters must fail with catalog_mismatch=true: {:?}",
+            &device.log[log_before..]
+        );
+        assert_eq!(device.app.view, AppView::Library);
+        assert_eq!(device.app.active_book_epoch, None);
+    }
+
+    // 3. Chapter jump (JumpChapter) from Chapters with dropped Scanned is refused and invalidates to Library.
+    {
+        let (_card, mut device) = open_second_book_stale(true);
+        let log_before = device.log.len();
+        device.touch(app_core::touch::UiAction::ListRow {
+            view: AppView::Chapters,
+            row: 4,
+            toggle_expand: false,
+        });
+        assert!(
+            device.log[log_before..].iter().any(|e| matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "stale JumpChapter must fail with catalog_mismatch=true: {:?}",
+            &device.log[log_before..]
+        );
+        assert_eq!(device.app.view, AppView::Library);
+        assert_eq!(device.app.active_book_epoch, None);
+    }
+
+    // 4. TouchTypeSheet relayout (OpenBook) with dropped Scanned refuses without StoreProgress and invalidates.
+    {
+        let (_card, mut device) = open_second_book_stale(false);
+        device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+            app_core::ReadingOverlay::TouchTypeSheet,
+        ));
+        let writes_before = device.card.disk.writes();
+        let log_before = device.log.len();
+        device.touch(app_core::touch::UiAction::SetSetting {
+            key: app_core::SettingKey::FontSize,
+            value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+        });
+        assert!(
+            device.log[log_before..].iter().any(|e| matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "stale TouchTypeSheet OpenBook must fail with catalog_mismatch=true: {:?}",
+            &device.log[log_before..]
+        );
+        assert_eq!(device.app.font_size, display::font::FontSize::Medium);
+        assert_eq!(device.app.view, AppView::Library);
+        assert_eq!(device.app.active_book_epoch, None);
+        assert_eq!(device.card.disk.writes(), writes_before);
+    }
 }

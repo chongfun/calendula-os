@@ -6218,6 +6218,7 @@ mod tests {
         toc_state.input_model = app_core::UiInputModel::TouchFirst;
         toc_state.view = app_core::AppView::Chapters;
         toc_state.book_id = app_core::FIRST_SD_BOOK_ID;
+        toc_state.active_book_epoch = Some(toc_state.catalog_epoch);
         toc_state.sd_chapter_count = 150;
         toc_state.sd_chapter_subsections = deep_subs;
         toc_state.chapters_expanded = Some(128);

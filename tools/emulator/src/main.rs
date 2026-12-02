@@ -937,6 +937,7 @@ fn storage_command_for_transition(
             request_id: 0,
             book_id: next.book_id,
             index,
+            catalog_epoch: None,
             chapter: next.chapter,
             target_pages: next.page.saturating_add(5).min(u16::MAX as u32) as u16,
             type_settings: next.type_settings(),

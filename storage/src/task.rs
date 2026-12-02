@@ -2832,8 +2832,17 @@ pub fn handle_storage_command(
             request_id,
             book_id,
             index,
+            catalog_epoch,
         } => {
             if request_id != host.latest_reader_request_id() {
+                return;
+            }
+            if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: true,
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
                 return;
             }
             crate::library_sd::load_active_entry(card, sd_library, index as usize);
@@ -2862,6 +2871,7 @@ pub fn handle_storage_command(
             request_id,
             book_id,
             index,
+            catalog_epoch,
             chapter,
             origin_chapter,
             origin_page,
@@ -2869,6 +2879,14 @@ pub fn handle_storage_command(
             portrait,
         } => {
             if request_id != host.latest_reader_request_id() {
+                return;
+            }
+            if catalog_epoch.is_some_and(|named| named != sd_library.catalog_epoch()) {
+                host.send_required(&LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: true,
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
                 return;
             }
             crate::library_sd::load_active_entry(card, sd_library, index as usize);
@@ -3979,6 +3997,7 @@ mod tests {
                 request_id: 77,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,
@@ -4017,6 +4036,7 @@ mod tests {
                 request_id: 77,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,
@@ -4042,6 +4062,7 @@ mod tests {
                 request_id: 88,
                 book_id,
                 index: 0,
+                catalog_epoch: None,
             },
             &mut card,
             &mut host,

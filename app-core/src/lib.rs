@@ -1056,6 +1056,7 @@ pub enum StorageCommand {
         request_id: u32,
         book_id: u32,
         index: u16,
+        catalog_epoch: Option<u32>,
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
@@ -1067,6 +1068,7 @@ pub enum StorageCommand {
         request_id: u32,
         book_id: u32,
         index: u16,
+        catalog_epoch: Option<u32>,
     },
     /// Jump to a chapter from the overview. The display task resolves the
     /// chapter's start page from the on-disk TOC (the reducer's chapter-page
@@ -1075,6 +1077,7 @@ pub enum StorageCommand {
         request_id: u32,
         book_id: u32,
         index: u16,
+        catalog_epoch: Option<u32>,
         chapter: u16,
         /// Previous reading position, restored if the selected TOC record
         /// cannot be loaded. The app has already optimistically left Contents.
@@ -1854,33 +1857,20 @@ const fn settings_return_to_reading(_previous: &ReaderState, _next: &ReaderState
     false
 }
 
+/// Active-book catalog fence for `TouchFirst` SD reader commands so any index
+/// reused across a catalog rebuild is rejected by storage rather than silently
+/// addressing another book.
 #[cfg(feature = "touch-ui")]
-const fn return_book_fence(previous: &ReaderState, next: &ReaderState) -> Option<u32> {
-    match previous.active_book_epoch {
-        Some(epoch) => Some(epoch),
-        None => Some(next.catalog_epoch),
-    }
-}
-
-#[cfg(not(feature = "touch-ui"))]
-const fn return_book_fence(_previous: &ReaderState, _next: &ReaderState) -> Option<u32> {
-    None
-}
-
-/// Continue uses the epoch that established the active book, not the last
-/// scan the app happened to observe. In particular, Restored may arrive
-/// before Scanned during wake.
-#[cfg(feature = "touch-ui")]
-fn home_continue_fence(previous: &ReaderState, next: &ReaderState) -> Option<u32> {
-    if previous.view == AppView::Home && next.input_model == UiInputModel::TouchFirst {
-        next.active_book_epoch
+fn active_book_fence(state: &ReaderState) -> Option<u32> {
+    if state.input_model == UiInputModel::TouchFirst {
+        state.active_book_epoch
     } else {
         None
     }
 }
 
 #[cfg(not(feature = "touch-ui"))]
-const fn home_continue_fence(_previous: &ReaderState, _next: &ReaderState) -> Option<u32> {
+const fn active_book_fence(_state: &ReaderState) -> Option<u32> {
     None
 }
 
@@ -1889,14 +1879,23 @@ pub fn storage_command_for_transition(
     next: &ReaderState,
     request_id: u32,
 ) -> Option<StorageCommand> {
+    #[cfg(feature = "touch-ui")]
+    let touch_first = next.input_model == UiInputModel::TouchFirst;
+    #[cfg(not(feature = "touch-ui"))]
+    let touch_first = false;
     let index = ReaderSource::from_book_id(next.book_id).sd_index()?;
     // Entering the overview loads the full chapter list into the section
     // buffer; the reading section reloads on exit.
     if next.view == AppView::Chapters && previous.view != AppView::Chapters {
+        let fence = active_book_fence(previous).or_else(|| active_book_fence(next));
+        if touch_first && fence.is_none() {
+            return None;
+        }
         return Some(StorageCommand::LoadChapters {
             request_id,
             book_id: next.book_id,
             index,
+            catalog_epoch: fence,
         });
     }
     if next.view != AppView::Reading {
@@ -1920,9 +1919,17 @@ pub fn storage_command_for_transition(
     let fence = if row_open {
         Some(next.catalog_epoch)
     } else if library_return || settings_return {
-        return_book_fence(previous, next)
+        let fence = active_book_fence(previous);
+        if touch_first && fence.is_none() {
+            return None;
+        }
+        fence
     } else {
-        home_continue_fence(previous, next)
+        let fence = active_book_fence(next).or_else(|| active_book_fence(previous));
+        if touch_first && fence.is_none() {
+            return None;
+        }
+        fence
     };
     // A row open closes out the book in hand even when the row carries the
     // same number: after a rescan that number can name another book, and only
@@ -1943,6 +1950,10 @@ pub fn storage_command_for_transition(
 
     if previous.view != AppView::Reading {
         if previous.view == AppView::Chapters {
+            let chapters_fence = active_book_fence(previous).or_else(|| active_book_fence(next));
+            if touch_first && chapters_fence.is_none() {
+                return None;
+            }
             // The buffer held the TOC, so the section always reloads. A new
             // chapter selection resolves its page from the on-disk TOC; a
             // plain back-out just reloads the page we left. A chapter past
@@ -1958,6 +1969,7 @@ pub fn storage_command_for_transition(
                     request_id,
                     book_id: next.book_id,
                     index,
+                    catalog_epoch: chapters_fence,
                     chapter: next.chapter,
                     origin_chapter: previous.chapter,
                     origin_page: previous.page,
@@ -1984,10 +1996,10 @@ pub fn storage_command_for_transition(
         // refused close-out while `OpenSequence::pointer_record` applies
         // `next.type_settings()` to the global state pointer on success.
         let departing = (!previous.book_unreadable()).then(|| previous.persisted());
-        #[cfg(feature = "touch-ui")]
-        let relayout_fence = previous.active_book_epoch;
-        #[cfg(not(feature = "touch-ui"))]
-        let relayout_fence = None;
+        let relayout_fence = active_book_fence(previous);
+        if touch_first && relayout_fence.is_none() {
+            return None;
+        }
         return Some(open_book_command(
             next,
             index,
@@ -1998,6 +2010,9 @@ pub fn storage_command_for_transition(
     }
 
     if previous.page != next.page || previous.chapter != next.chapter {
+        if touch_first && active_book_fence(next).is_none() {
+            return None;
+        }
         return Some(extend_section_command(next, index, request_id));
     }
 
@@ -2148,6 +2163,7 @@ pub fn extend_section_command(state: &ReaderState, index: u16, request_id: u32) 
         request_id,
         book_id: state.book_id,
         index,
+        catalog_epoch: active_book_fence(state),
         chapter: state.chapter,
         target_pages: state.page.min(u16::MAX as u32) as u16,
         type_settings: state.type_settings(),
@@ -3750,34 +3766,46 @@ impl ReaderState {
         next.last_button = button;
         match button {
             Some(Button::PageNext) => match self.view {
-                AppView::Reading => match self.reading_overlay {
-                    ReadingOverlay::None | ReadingOverlay::TouchHub => {
-                        next.reading_overlay = ReadingOverlay::None;
-                        next.turn_forward(ctx)
+                AppView::Reading => {
+                    if next.has_stale_touch_sd_book() {
+                        next.invalidate_stale_reading_session(ctx);
+                        return next;
                     }
-                    ReadingOverlay::TouchTypeSheet => next,
-                    ReadingOverlay::BezelSheet => {
-                        next.reading_overlay = ReadingOverlay::None;
-                        next
+                    match self.reading_overlay {
+                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next.turn_forward(ctx)
+                        }
+                        ReadingOverlay::TouchTypeSheet => next,
+                        ReadingOverlay::BezelSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
                     }
-                },
+                }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
                     next.step_touch_list_page(ctx, true)
                 }
                 AppView::Home | AppView::Wireless => next,
             },
             Some(Button::PagePrevious) => match self.view {
-                AppView::Reading => match self.reading_overlay {
-                    ReadingOverlay::None | ReadingOverlay::TouchHub => {
-                        next.reading_overlay = ReadingOverlay::None;
-                        next.turn_backward(ctx)
+                AppView::Reading => {
+                    if next.has_stale_touch_sd_book() {
+                        next.invalidate_stale_reading_session(ctx);
+                        return next;
                     }
-                    ReadingOverlay::TouchTypeSheet => next,
-                    ReadingOverlay::BezelSheet => {
-                        next.reading_overlay = ReadingOverlay::None;
-                        next
+                    match self.reading_overlay {
+                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next.turn_backward(ctx)
+                        }
+                        ReadingOverlay::TouchTypeSheet => next,
+                        ReadingOverlay::BezelSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
                     }
-                },
+                }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
                     next.step_touch_list_page(ctx, false)
                 }
@@ -3814,11 +3842,11 @@ impl ReaderState {
             next.read_request_pending = false;
             return next;
         }
-        next.apply_touch_back()
+        next.apply_touch_back(ctx)
     }
 
     #[cfg(feature = "touch-ui")]
-    fn apply_touch_back(mut self) -> Self {
+    fn apply_touch_back(mut self, ctx: ReducerContext) -> Self {
         match self.view {
             AppView::Home => self,
             AppView::Reading => {
@@ -3841,6 +3869,10 @@ impl ReaderState {
                 self
             }
             AppView::Chapters => {
+                if self.has_stale_touch_sd_book() {
+                    self.invalidate_stale_reading_session(ctx);
+                    return self;
+                }
                 self.view = AppView::Reading;
                 self.selection = self.chapter;
                 self.reading_overlay = ReadingOverlay::None;
@@ -3883,10 +3915,14 @@ impl ReaderState {
                 self.library_menu = LibraryMenu::None;
                 self.abandoned_folder_selection = None;
                 self.library_return_selection = Some(self.selection);
-                let return_view = match self.library_return_origin {
+                let mut return_view = match self.library_return_origin {
                     ReturnOrigin::Home => AppView::Home,
                     ReturnOrigin::Reading => AppView::Reading,
                 };
+                if return_view == AppView::Reading && self.has_stale_touch_sd_book() {
+                    self.invalidate_stale_reading_session(ctx);
+                    return_view = AppView::Home;
+                }
                 self.library_return_origin = ReturnOrigin::Home;
                 self.view = return_view;
                 self.selection = if return_view == AppView::Reading {
@@ -3900,10 +3936,14 @@ impl ReaderState {
                 self
             }
             AppView::Settings => {
-                let return_view = match self.settings_return_origin {
+                let mut return_view = match self.settings_return_origin {
                     ReturnOrigin::Home => AppView::Home,
                     ReturnOrigin::Reading => AppView::Reading,
                 };
+                if return_view == AppView::Reading && self.has_stale_touch_sd_book() {
+                    self.invalidate_stale_reading_session(ctx);
+                    return_view = AppView::Home;
+                }
                 self.settings_return_origin = ReturnOrigin::Home;
                 self.view = return_view;
                 self.selection = if return_view == AppView::Reading {
@@ -4345,6 +4385,12 @@ impl ReaderState {
                     {
                         self.active_book_epoch = Some(catalog_epoch);
                     }
+                }
+                #[cfg(feature = "touch-ui")]
+                if matches!(self.view, AppView::Reading | AppView::Chapters)
+                    && self.has_stale_touch_sd_book()
+                {
+                    self.invalidate_stale_reading_session(ctx);
                 }
                 if count == 0 {
                     self.read_request_pending = false;
@@ -5136,6 +5182,54 @@ impl ReaderState {
         self
     }
 
+    /// Whether the currently selected SD book under [`UiInputModel::TouchFirst`]
+    /// no longer matches [`Self::catalog_epoch`], so its numeric index cannot
+    /// be trusted to address the same book.
+    #[cfg(feature = "touch-ui")]
+    pub fn has_stale_touch_sd_book(&self) -> bool {
+        self.input_model == UiInputModel::TouchFirst
+            && ReaderSource::from_book_id(self.book_id).is_sd()
+            && match self.active_book_epoch {
+                Some(epoch) => self.catalog_epoch != 0 && epoch != self.catalog_epoch,
+                None => true,
+            }
+    }
+
+    /// Invalidates a stale [`UiInputModel::TouchFirst`] SD Reading/Chapters session,
+    /// clearing its active epoch and return shortcuts and routing out of
+    /// Reading/Chapters so the reader picks a fresh book from Library.
+    #[cfg(feature = "touch-ui")]
+    pub fn invalidate_stale_reading_session(&mut self, ctx: ReducerContext) {
+        if self.input_model != UiInputModel::TouchFirst
+            || !ReaderSource::from_book_id(self.book_id).is_sd()
+        {
+            return;
+        }
+        self.active_book_epoch = None;
+        self.library_return_origin = ReturnOrigin::Home;
+        self.settings_return_origin = ReturnOrigin::Home;
+        self.reading_overlay = ReadingOverlay::None;
+        self.read_request_pending = false;
+        if matches!(self.view, AppView::Reading | AppView::Chapters) {
+            self.library_menu = LibraryMenu::None;
+            self.library_browse = LibraryBrowse::Idle;
+            self.abandoned_folder_selection = None;
+            if self.library_count > 0 {
+                self.view = AppView::Library;
+                self.selection = self
+                    .library_return_selection
+                    .take()
+                    .unwrap_or(0)
+                    .min(self.library_count.saturating_sub(1));
+                self.reanchor_touch_viewport(ctx);
+            } else {
+                self.view = AppView::Home;
+                self.selection = 0;
+                self.touch_viewport_start = 0;
+            }
+        }
+    }
+
     /// Settles a move through the folder tree whose command never left the
     /// app, as the standstill it is.
     ///
@@ -5508,6 +5602,10 @@ impl ReaderState {
 
     #[cfg(feature = "touch-ui")]
     fn enter_chapters(mut self, ctx: ReducerContext) -> Self {
+        if self.has_stale_touch_sd_book() {
+            self.invalidate_stale_reading_session(ctx);
+            return self;
+        }
         self.view = AppView::Chapters;
         self.selection = self.chapter;
         if ReaderSource::from_book_id(self.book_id).is_sd()
@@ -5789,7 +5887,7 @@ impl ReaderState {
                         self.battery_percent,
                     )
                 } else {
-                    self.apply_touch_back()
+                    self.apply_touch_back(ctx)
                 }
             }
             touch::UiAction::Home => {
@@ -5814,6 +5912,11 @@ impl ReaderState {
             }
             touch::UiAction::PagePrev => {
                 if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                    if self.has_stale_touch_sd_book() {
+                        let mut next = self;
+                        next.invalidate_stale_reading_session(ctx);
+                        return next;
+                    }
                     self.turn_backward(ctx)
                 } else {
                     self
@@ -5821,6 +5924,11 @@ impl ReaderState {
             }
             touch::UiAction::PageNext => {
                 if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                    if self.has_stale_touch_sd_book() {
+                        let mut next = self;
+                        next.invalidate_stale_reading_session(ctx);
+                        return next;
+                    }
                     self.turn_forward(ctx)
                 } else {
                     self
@@ -5830,6 +5938,11 @@ impl ReaderState {
             touch::UiAction::ListPageNext => self.step_touch_list_page(ctx, true),
             touch::UiAction::OpenView(target) => self.open_touch_view(ctx, target),
             touch::UiAction::OpenReadingOverlay(overlay) => {
+                if self.has_stale_touch_sd_book() {
+                    let mut next = self;
+                    next.invalidate_stale_reading_session(ctx);
+                    return next;
+                }
                 let mut next = self;
                 if self.view == AppView::Reading
                     && (!overlay.is_bezel_sheet() || is_portrait(self.orientation))
@@ -5847,6 +5960,10 @@ impl ReaderState {
             }
             touch::UiAction::ActivateSetting(key) => {
                 let mut next = self;
+                if next.view == AppView::Reading && next.has_stale_touch_sd_book() {
+                    next.invalidate_stale_reading_session(ctx);
+                    return next;
+                }
                 if next.can_adjust_touch_setting(key) {
                     let was_portrait = is_portrait(next.orientation);
                     next = apply_setting_key(next, key);
@@ -5860,6 +5977,10 @@ impl ReaderState {
             }
             touch::UiAction::SetSetting { key, value } => {
                 let mut next = self;
+                if next.view == AppView::Reading && next.has_stale_touch_sd_book() {
+                    next.invalidate_stale_reading_session(ctx);
+                    return next;
+                }
                 if next.can_adjust_touch_setting(key) {
                     let was_portrait = is_portrait(next.orientation);
                     next = apply_setting_value(next, key, value);
@@ -5932,6 +6053,10 @@ impl ReaderState {
 
         match view {
             AppView::Chapters => {
+                if touch_first && self.has_stale_touch_sd_book() {
+                    next.invalidate_stale_reading_session(ctx);
+                    return next;
+                }
                 if matches!(self.library_menu, LibraryMenu::Done { .. }) {
                     next.library_menu = LibraryMenu::None;
                 }
@@ -6953,6 +7078,7 @@ mod tests {
                     request_id: 2,
                     book_id: reader.book_id,
                     index: 0,
+                    catalog_epoch: None,
                 },
                 full_channel
             ),
@@ -7293,6 +7419,7 @@ mod tests {
             request_id: 1,
             book_id: reading_a.book_id,
             index: 1,
+            catalog_epoch: None,
             chapter: 7,
             origin_chapter: reading_a.chapter,
             origin_page: reading_a.page,
@@ -9793,6 +9920,7 @@ mod tests {
                 request_id: 1,
                 book_id: state.book_id,
                 index: 0,
+                catalog_epoch: None,
                 chapter: 0,
                 target_pages: 0,
                 type_settings: state.type_settings(),
@@ -12446,6 +12574,7 @@ mod tests {
                 request_id: 1,
                 book_id: 1,
                 index: 0,
+                catalog_epoch: None,
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
@@ -12455,11 +12584,13 @@ mod tests {
                 request_id: 1,
                 book_id: 1,
                 index: 0,
+                catalog_epoch: None,
             },
             StorageCommand::JumpChapter {
                 request_id: 1,
                 book_id: 1,
                 index: 0,
+                catalog_epoch: None,
                 chapter: 0,
                 origin_chapter: 0,
                 origin_page: 0,
@@ -14505,7 +14636,8 @@ mod tests {
         state.catalog_epoch = 4;
         state.active_book_epoch = Some(4);
 
-        // A rescan bumps catalog_epoch to 5 while book A (sd(2)) stays open.
+        // A rescan bumping catalog_epoch to 5 while in TouchFirst Reading
+        // invalidates the active session immediately to Library.
         let after_scan = state.apply_library_event(
             CTX,
             LibraryEvent::Scanned {
@@ -14513,31 +14645,15 @@ mod tests {
                 catalog_epoch: 5,
             },
         );
+        assert_eq!(after_scan.view, AppView::Library);
         assert_eq!(after_scan.catalog_epoch, 5);
-        assert_eq!(after_scan.active_book_epoch, Some(4));
+        assert_eq!(after_scan.active_book_epoch, None);
+        assert_eq!(after_scan.library_return_origin, ReturnOrigin::Home);
+        assert_eq!(after_scan.settings_return_origin, ReturnOrigin::Home);
 
-        // Opening Library or Settings now falls back to Home on Back/HomeTap rather
-        // than taking the stale-index ReturnOrigin::Reading shortcut.
-        let in_lib = after_scan.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Library),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(in_lib.library_return_origin, ReturnOrigin::Home);
-
-        let in_settings = after_scan.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Settings),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(in_settings.settings_return_origin, ReturnOrigin::Home);
-
-        // Even if a Reading Settings shortcut was open before `Scanned`, returning fences
-        // on `active_book_epoch` (`4`), not the newly observed `catalog_epoch` (`5`).
+        // A Settings transition entered before `Scanned` still fences its return
+        // on `active_book_epoch` (`4`), and a subsequent `Scanned(5)` clears both
+        // the shortcut and `active_book_epoch`.
         let mut settings_from_reading = state.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14562,7 +14678,6 @@ mod tests {
             }
             other => panic!("expected fenced Settings return, got {other:?}"),
         }
-        // Resetting settings_from_reading's epoch via Scanned clears settings_return_origin.
         settings_from_reading = settings_from_reading.apply_library_event(
             CTX,
             LibraryEvent::Scanned {
@@ -14574,6 +14689,7 @@ mod tests {
             settings_from_reading.settings_return_origin,
             ReturnOrigin::Home
         );
+        assert!(settings_from_reading.has_stale_touch_sd_book());
     }
 
     #[cfg(feature = "touch-ui")]
@@ -14729,42 +14845,16 @@ mod tests {
             },
         );
         state.input_model = UiInputModel::TouchFirst;
+        state.library_count = 6;
+        state.sd_page_count = 100;
+        state.sd_chapter_count = 10;
         state.stamp_page_layout();
         assert_eq!(state.active_book_epoch, Some(4));
 
-        // A later catalog scan advances `catalog_epoch` to 5 while still on the
-        // restored epoch-4 book.
-        let scanned = state.apply_library_event(
-            CTX,
-            LibraryEvent::Scanned {
-                count: 6,
-                catalog_epoch: 5,
-            },
-        );
-        assert_eq!(scanned.active_book_epoch, Some(4));
-        assert_eq!(scanned.catalog_epoch, 5);
-
-        // Entering Library or Settings must NOT grant a Reading return shortcut.
-        let lib = scanned.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Library),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(lib.library_return_origin, ReturnOrigin::Home);
-
-        let settings = scanned.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::OpenView(AppView::Settings),
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(settings.settings_return_origin, ReturnOrigin::Home);
-
-        // In-place TouchTypeSheet relayout must fence OpenBook to active_book_epoch (4).
-        let mut sheet_state = scanned;
+        // Before `Scanned(5)` is folded, every TouchFirst reader command fences on
+        // `active_book_epoch` (4): relayout OpenBook, ExtendSection, LoadChapters,
+        // JumpChapter, and Chapters -> Back ExtendSection.
+        let mut sheet_state = state;
         sheet_state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         let resized = sheet_state.apply_input(
             CTX,
@@ -14784,6 +14874,152 @@ mod tests {
                 ..
             })
         ));
+
+        let turned = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::PageNext,
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&state, &turned, 78),
+            Some(StorageCommand::ExtendSection {
+                catalog_epoch: Some(4),
+                ..
+            })
+        ));
+
+        let chapters = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Chapters),
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&state, &chapters, 79),
+            Some(StorageCommand::LoadChapters {
+                catalog_epoch: Some(4),
+                ..
+            })
+        ));
+
+        let jumped = chapters.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 5,
+                    toggle_expand: false,
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&chapters, &jumped, 80),
+            Some(StorageCommand::JumpChapter {
+                catalog_epoch: Some(4),
+                chapter: 5,
+                ..
+            })
+        ));
+
+        let back_reading = chapters.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        assert!(matches!(
+            storage_command_for_transition(&chapters, &back_reading, 81),
+            Some(StorageCommand::ExtendSection {
+                catalog_epoch: Some(4),
+                ..
+            })
+        ));
+
+        // Once Scanned(5) arrives, the stale Reading session is invalidated to
+        // Library and active_book_epoch is cleared.
+        let scanned = state.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 6,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(scanned.view, AppView::Library);
+        assert_eq!(scanned.active_book_epoch, None);
+        assert_eq!(scanned.catalog_epoch, 5);
+        assert_eq!(scanned.library_return_origin, ReturnOrigin::Home);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn scanned_invalidates_touch_first_reading_and_chapters_but_preserves_builtin_and_matching_wake(
+    ) {
+        // Stale scan while Reading -> Library when count > 0, or Home when count == 0.
+        let mut sd_reading = reading(1, 2, 10);
+        sd_reading.input_model = UiInputModel::TouchFirst;
+        sd_reading.catalog_epoch = 4;
+        sd_reading.active_book_epoch = Some(4);
+        let to_lib = sd_reading.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 5,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(to_lib.view, AppView::Library);
+        assert_eq!(to_lib.active_book_epoch, None);
+        let to_home = sd_reading.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(to_home.view, AppView::Home);
+        assert_eq!(to_home.active_book_epoch, None);
+
+        // Stale scan while in Chapters -> Library when count > 0.
+        let mut sd_chapters = sd_reading;
+        sd_chapters.view = AppView::Chapters;
+        let ch_to_lib = sd_chapters.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 5,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(ch_to_lib.view, AppView::Library);
+        assert_eq!(ch_to_lib.active_book_epoch, None);
+
+        // Matching-epoch Scanned after wake-into-reading preserves Reading.
+        let restored = sd_reading.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 5,
+                catalog_epoch: 4,
+            },
+        );
+        assert_eq!(restored.view, AppView::Reading);
+        assert_eq!(restored.active_book_epoch, Some(4));
+
+        // Built-in book open in Reading stays put across Scanned.
+        let mut builtin = ReaderState::boot();
+        builtin.input_model = UiInputModel::TouchFirst;
+        builtin.view = AppView::Reading;
+        let builtin_after = builtin.apply_library_event(
+            CTX,
+            LibraryEvent::Scanned {
+                count: 5,
+                catalog_epoch: 5,
+            },
+        );
+        assert_eq!(builtin_after.view, AppView::Reading);
+        assert_eq!(builtin_after.book_id, 1);
     }
 
     #[cfg(feature = "touch-ui")]

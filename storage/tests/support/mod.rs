@@ -1296,24 +1296,50 @@ impl Device {
             self.log.push(event);
             let before = self.app;
             if let LibraryEvent::BookOpenFailed {
-                catalog_mismatch, ..
+                book_id,
+                catalog_mismatch,
+                ..
             } = event
             {
-                if !app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag)
-                {
-                    continue;
-                }
-                self.opening_book = None;
-                self.opening_request_tag = None;
-                if let Some(rollback) = self.open_rollback.take() {
-                    self.app = self.app.restore_after_failed_open(rollback);
+                if self.opening_book.is_some() {
+                    if !app_core::open_answered_by(
+                        &event,
+                        self.opening_book,
+                        self.opening_request_tag,
+                    ) {
+                        continue;
+                    }
+                    self.opening_book = None;
+                    self.opening_request_tag = None;
+                    if let Some(rollback) = self.open_rollback.take() {
+                        self.app = self.app.restore_after_failed_open(rollback);
+                    }
                     #[cfg(feature = "touch-ui")]
                     if catalog_mismatch {
-                        self.app.library_return_origin = app_core::ReturnOrigin::Home;
-                        self.app.settings_return_origin = app_core::ReturnOrigin::Home;
+                        self.app.invalidate_stale_reading_session(CTX);
                     }
                     #[cfg(not(feature = "touch-ui"))]
                     let _ = catalog_mismatch;
+                } else {
+                    #[cfg(feature = "touch-ui")]
+                    let invalidated = if catalog_mismatch
+                        && self.app.book_id == book_id
+                        && self.app.input_model == app_core::UiInputModel::TouchFirst
+                        && (matches!(self.app.view, AppView::Reading | AppView::Chapters)
+                            || self.app.active_book_epoch.is_some())
+                    {
+                        self.app.invalidate_stale_reading_session(CTX);
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "touch-ui"))]
+                    let invalidated = false;
+                    #[cfg(not(feature = "touch-ui"))]
+                    let _ = (book_id, catalog_mismatch);
+                    if !invalidated {
+                        continue;
+                    }
                 }
             } else if app_core::is_stale_open_reply(
                 &event,
