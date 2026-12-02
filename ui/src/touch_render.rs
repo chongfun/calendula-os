@@ -721,7 +721,18 @@ fn render_library(
 
     let has_listing = shell.library_total > 0 && !shell.library_entries.is_empty();
     if !has_listing {
-        draw_centered_note(fb, layout, "no books \u{2014} add EPUB files to /books");
+        draw_centered_note(
+            fb,
+            layout,
+            if shell.library_total == 0 {
+                "no books \u{2014} add EPUB files to /books"
+            } else {
+                "reading the card\u{2026}"
+            },
+        );
+        if shell.library_rescanning {
+            rescan_footer(fb, layout, shell.library_rescan_percent);
+        }
         return;
     }
 
@@ -2600,6 +2611,40 @@ mod tests {
             assert_eq!(
                 full_map, plate_map,
                 "rescan plate hit map mismatch for {orientation:?}"
+            );
+
+            // Empty window while library_total > 0 shows the loading note and still keeps the
+            // rescan plate identical between full render and progressive footer redraw.
+            let empty_window = crate::app_render::UiRenderModel {
+                library_entries: &[],
+                ..model
+            };
+            let mut full_loading = Framebuffer::new();
+            let mut full_loading_map = HitMap::EMPTY;
+            crate::app_render::render_request_with_hit_map(
+                &mut full_loading,
+                full_req,
+                &empty_window,
+                &mut full_loading_map,
+            );
+            let mut redrawn_loading = Framebuffer::new();
+            let mut plate_loading_map = HitMap::EMPTY;
+            crate::app_render::render_request_with_hit_map(
+                &mut redrawn_loading,
+                start_req,
+                &empty_window,
+                &mut plate_loading_map,
+            );
+            crate::app_render::render_library_rescan_progress(&mut redrawn_loading, full_req);
+            crate::app_render::rescan_plate_hit_map(full_req, &mut plate_loading_map);
+            assert_eq!(
+                full_loading.bytes(),
+                redrawn_loading.bytes(),
+                "rescan loading fallback pixel mismatch for {orientation:?}"
+            );
+            assert_eq!(
+                full_loading_map, plate_loading_map,
+                "rescan loading fallback hit map mismatch for {orientation:?}"
             );
         }
     }

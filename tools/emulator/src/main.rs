@@ -134,7 +134,9 @@ fn run_headless(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     for path in scenarios {
         let scenario = Scenario::load(&path)?;
-        let input_model = scenario.input_model(args.input_model)?;
+        let input_model = scenario
+            .input_model(args.input_model)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let frontlight = scenario.frontlight(input_model == UiInputModel::TouchFirst);
         let mut emu = Emulator::boot_with_options(args.sd_root.clone(), input_model, frontlight);
         if let Some(custom) = scenario.custom_font() {
@@ -1721,20 +1723,24 @@ impl eframe::App for EmulatorApp {
                 self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
                 self.emulator.input(Button::Power);
             }
-            if ui.button("Home Pad").clicked() {
+            ui.add_space(6.0);
+            if ui
+                .add_sized([120.0, 44.0], egui::Button::new("Home Pad"))
+                .clicked()
+            {
                 self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
                 self.emulator.home_tap();
             }
             ui.horizontal(|ui| {
                 ui.label("Model:");
                 let mut model = state.input_model;
-                if ui
+                let bezel_clicked = ui
                     .selectable_value(&mut model, UiInputModel::BezelKeys, "BezelKeys")
-                    .clicked()
-                    || ui
-                        .selectable_value(&mut model, UiInputModel::TouchFirst, "TouchFirst")
-                        .clicked()
-                {
+                    .clicked();
+                let touch_clicked = ui
+                    .selectable_value(&mut model, UiInputModel::TouchFirst, "TouchFirst")
+                    .clicked();
+                if bezel_clicked || touch_clicked {
                     self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
                     self.emulator.set_input_model(model);
                 }

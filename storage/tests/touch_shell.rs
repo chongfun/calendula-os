@@ -9,7 +9,10 @@ use app_core::{
 };
 use display::fb::Framebuffer;
 use display::font::FontFamily;
-use proto::font_pack::{FontPackFaceRecord, FONT_PACK_MAGIC, FONT_PACK_VERSION};
+use proto::font_pack::{
+    FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_HEADER_BYTES, FONT_PACK_MAGIC, FONT_PACK_MAX_NAME_BYTES,
+    FONT_PACK_VERSION,
+};
 use support::{epub, epub_shaped, Card, Device};
 use ui::hit_map::HitMap;
 
@@ -21,18 +24,33 @@ fn touch_device(card: &Card) -> Device {
 }
 
 fn minimal_font_pack(name: &str) -> Vec<u8> {
-    let mut header = [0u8; 64];
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(FONT_PACK_MAX_NAME_BYTES);
+    let face_table_offset = FONT_PACK_HEADER_BYTES as u32;
+    let codepoints_offset = face_table_offset + FONT_PACK_FACE_RECORD_BYTES as u32;
+    let name_offset = codepoints_offset;
+    let data_offset = name_offset + name_len as u32;
+    let total_len = data_offset;
+
+    let mut header = [0u8; FONT_PACK_HEADER_BYTES];
     header[0..4].copy_from_slice(FONT_PACK_MAGIC);
     header[4..6].copy_from_slice(&FONT_PACK_VERSION.to_le_bytes());
-    let name_bytes = name.as_bytes();
-    let len = name_bytes.len().min(32);
-    header[8..8 + len].copy_from_slice(&name_bytes[..len]);
-    // face_count = 0 is invalid, wait: let's encode 1 minimal face record (or let ReaderStore handle it).
-    header[6..8].copy_from_slice(&1u16.to_le_bytes());
-    let mut out = header.to_vec();
-    // 1 face record = 32 bytes (size_of::<FontPackFaceRecord>()).
-    let rec = [0u8; core::mem::size_of::<FontPackFaceRecord>()];
-    out.extend_from_slice(&rec);
+    header[6..8].copy_from_slice(&(FONT_PACK_HEADER_BYTES as u16).to_le_bytes());
+    header[8..12].copy_from_slice(&total_len.to_le_bytes());
+    header[12..20].copy_from_slice(&1u64.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&0u16.to_le_bytes());
+    header[24..26].copy_from_slice(&(name_len as u16).to_le_bytes());
+    header[26..28].copy_from_slice(&0u16.to_le_bytes());
+    header[28..32].copy_from_slice(&face_table_offset.to_le_bytes());
+    header[32..36].copy_from_slice(&codepoints_offset.to_le_bytes());
+    header[36..40].copy_from_slice(&name_offset.to_le_bytes());
+    header[40..44].copy_from_slice(&data_offset.to_le_bytes());
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&[0u8; FONT_PACK_FACE_RECORD_BYTES]);
+    out.extend_from_slice(&name_bytes[..name_len]);
     out
 }
 
@@ -101,11 +119,15 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     let card = Card::blank();
     card.put("BOOKS/Alpha.epub", &epub("Alpha", 4, 1));
     card.put("BOOKS/Shelf/Beta.epub", &epub("Beta", 3, 2));
-    card.put("READER/FONT.BIN", &minimal_font_pack("Custom"));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short("READER/FONTS/CUSTOM.FNT", &minimal_font_pack("Custom"));
 
     let mut device = touch_device(&card);
-    // CustomFont event emitted at boot/catalog load is folded when card holds FONT.BIN (or
-    // tested explicitly via LibraryEvent::CustomFont when font pack parses).
+    assert!(
+        device.app.custom_font_available,
+        "wake should propagate READER/FONTS/CUSTOM.FNT availability"
+    );
     let home_map = render_and_assert_invariants(&device, "Home");
     assert!(home_map
         .targets()
@@ -166,6 +188,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     device.touch(UiAction::Back);
     device.touch(UiAction::Home);
     device.touch(UiAction::OpenView(AppView::Settings));
+    // From Merriweather, the next font step offers Custom iff custom_font_available is true.
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontFamily,
+        value: SettingValue::FontFamily(FontFamily::Merriweather),
+    });
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
         LibraryEvent::CustomFont { available: false },
@@ -184,13 +211,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
         LibraryEvent::CustomFont { available: true },
     );
     let custom_map = render_and_assert_invariants(&device, "Settings with custom");
-    // Step right from Literata -> Merriweather -> Custom exists across two steps, so
-    // tapping next from Merriweather offers Custom only when custom_font_available is true.
     assert!(custom_map.targets().iter().any(|t| matches!(
         t.tap,
         Some(UiAction::SetSetting {
             key: SettingKey::FontFamily,
-            ..
+            value: SettingValue::FontFamily(FontFamily::Custom),
         })
     )));
 
@@ -297,9 +322,10 @@ fn touch_stale_catalog_refuses_continue_and_shows_choose_from_library() {
     if device.app.touch_home_continue() == TouchHomeContinue::ResumeBook {
         device.touch(UiAction::OpenView(AppView::Reading));
     }
-    assert_ne!(
+    assert_eq!(device.app.view, AppView::Home);
+    assert_eq!(
         device.app.touch_home_continue(),
-        TouchHomeContinue::ResumeBook,
+        TouchHomeContinue::ChooseFromLibrary,
         "removed book session should be invalidated after catalog refresh"
     );
     render_and_assert_invariants(&device, "Home after invalidation");
