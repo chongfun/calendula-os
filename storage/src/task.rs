@@ -2726,9 +2726,11 @@ pub fn handle_storage_command(
                         sd_library.set_image_mode(state.image_mode);
                         let record = record_for_persisted(sd_library, state);
                         let stored = book_build::store_global_state(card, record);
+                        // The complete pointer supersedes any older settings, even
+                        // when the write is deferred to pending_progress.
+                        *pending_settings = None;
                         if stored {
                             *pending_progress = None;
-                            *pending_settings = None;
                             *last_progress_write = Some(Instant::now());
                         } else {
                             // Left owed rather than retried here: the book is

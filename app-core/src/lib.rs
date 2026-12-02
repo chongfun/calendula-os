@@ -4495,9 +4495,18 @@ impl ReaderState {
                 // placeholder. Saved progress (Restored) arrives after
                 // and overrides this default, and a demo book that is
                 // actually open stays put.
+                #[cfg(feature = "touch-ui")]
+                let reader_origin = self.input_model == UiInputModel::TouchFirst
+                    && ((self.view == AppView::Library
+                        && self.library_return_origin == ReturnOrigin::Reading)
+                        || (self.view == AppView::Settings
+                            && self.settings_return_origin == ReturnOrigin::Reading));
+                #[cfg(not(feature = "touch-ui"))]
+                let reader_origin = false;
                 if count > 0
                     && !ReaderSource::from_book_id(self.book_id).is_sd()
                     && !matches!(self.view, AppView::Reading | AppView::Chapters)
+                    && !reader_origin
                 {
                     self.book_id = ReaderSource::sd(0).book_id();
                     self.chapter = 0;
@@ -4587,6 +4596,10 @@ impl ReaderState {
                             self.visible_chapters_info(ctx, self.selection);
                         aligned_page_start(selected_visible, visible_total, visible_rows) as u16
                     });
+                #[cfg(feature = "touch-ui")]
+                let old_first = old_anchor_page.and_then(|_| {
+                    self.nth_visible_chapter(ctx, usize::from(self.touch_viewport_start))
+                });
                 self.apply_loaded_metadata(
                     book_id,
                     pages,
@@ -4616,13 +4629,18 @@ impl ReaderState {
                         self.visible_chapters_info(ctx, self.selection);
                     let new_anchor_page =
                         aligned_page_start(selected_visible, visible_total, visible_rows) as u16;
-                    if self.selection != old_selection
-                        || self.chapters_expanded != old_expanded
-                        || old_anchor_page.is_some_and(|old| {
-                            self.touch_viewport_start == old && new_anchor_page != old
-                        })
+                    let followed_selection =
+                        old_anchor_page == Some(self.touch_viewport_start);
+                    if followed_selection
+                        && (self.selection != old_selection
+                            || self.chapters_expanded != old_expanded
+                            || new_anchor_page != self.touch_viewport_start)
                     {
                         self.reanchor_touch_viewport(ctx);
+                    } else if let Some(first) = old_first {
+                        let (_, ordinal) = self.visible_chapters_info(ctx, first);
+                        self.touch_viewport_start =
+                            aligned_page_start(ordinal, visible_total, visible_rows) as u16;
                     } else {
                         self.touch_viewport_start = clamp_page_start(
                             usize::from(self.touch_viewport_start),
@@ -5327,6 +5345,31 @@ impl ReaderState {
         self
     }
 
+    /// An in-place relayout may have replaced the storage buffer before failing.
+    /// Restore the previous settings and place, but retain an unreadable error
+    /// frame until the reader explicitly retries from Home or selects a book.
+    #[cfg(feature = "touch-ui")]
+    pub fn recover_unreadable_relayout(
+        &mut self,
+        ctx: ReducerContext,
+        rollback: BookOpenRollback,
+    ) {
+        if self.input_model != UiInputModel::TouchFirst
+            || rollback.view != AppView::Reading
+            || self.book_id != rollback.book_id
+        {
+            return;
+        }
+        *self = self.restore_after_failed_open(rollback);
+        self.page_layout = None;
+        self.reading_overlay = ReadingOverlay::None;
+        self.unreadable_book = Some(self.book_id);
+        self.read_request_pending = false;
+        if self.has_stale_touch_sd_book() {
+            self.invalidate_stale_reading_session(ctx);
+        }
+    }
+
     /// Whether the currently selected SD book under [`UiInputModel::TouchFirst`]
     /// no longer matches [`Self::catalog_epoch`], so its numeric index cannot
     /// be trusted to address the same book.
@@ -5816,6 +5859,8 @@ impl ReaderState {
                         next.chapter = 0;
                         next.page = 0;
                         next.active_book_epoch = None;
+                        next.sd_page_count = 0;
+                        next.sd_total_pages = 0;
                     }
                     next.selection = next.chapter;
                     next.touch_viewport_start = 0;
@@ -5979,6 +6024,18 @@ impl ReaderState {
                     && button == Button::Confirm
                 {
                     return self.open_touch_view(ctx, AppView::Reading);
+                }
+                if self.input_model == UiInputModel::TouchFirst
+                    && matches!(self.view, AppView::Library | AppView::Chapters | AppView::Settings)
+                {
+                    if button == Button::Back {
+                        return self.apply_touch_back(ctx);
+                    }
+                    if !matches!(self.library_menu, LibraryMenu::Sheet { .. })
+                        && matches!(button, Button::Previous | Button::Next)
+                    {
+                        return self.step_touch_list_page(ctx, button == Button::Next);
+                    }
                 }
                 self.apply_sample(ctx, Some(button), Some(button), self.battery_percent)
             }
@@ -15857,7 +15914,7 @@ mod tests {
         assert_eq!(reanchored.touch_viewport_start, 0);
 
         // If the user explicitly paged away from the initial anchor page before
-        // ChaptersLoaded arrived, their chosen viewport stands (still clamped to valid pages).
+        // ChaptersLoaded arrived, preserve the first visible chapter rather than the old ordinal.
         let paged = opened.apply_input(
             CTX,
             InputEvent::Touch {
@@ -15879,7 +15936,7 @@ mod tests {
                 chapter_subsections: subs,
             },
         );
-        assert_eq!(kept_paged.touch_viewport_start, 20);
+        assert_eq!(kept_paged.touch_viewport_start, 10);
     }
 
     #[test]

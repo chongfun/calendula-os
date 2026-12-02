@@ -761,6 +761,7 @@ pub enum UiAction {
     /// Navigate back according to screen/modal/return-origin precedence.
     Back,
     /// Return directly to Home (closing overlays or subviews).
+    /// On Wireless, an active forget confirmation is cancelled first.
     Home,
     /// Step back one reading page.
     PagePrev,
@@ -993,6 +994,28 @@ impl HitMap {
 
     pub const fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    /// The temporary touch list rail shares the legacy geometry, not its
+    /// cursor semantics. Keep sheet controls as legacy actions.
+    pub fn use_touch_list_rail(&mut self) {
+        let list = matches!(
+            self.view,
+            crate::AppView::Library | crate::AppView::Chapters | crate::AppView::Settings
+        );
+        if !list {
+            return;
+        }
+        for target in &mut self.targets[..usize::from(self.len)] {
+            target.tap = match target.tap {
+                Some(UiAction::LegacyButton(crate::Button::Back)) => Some(UiAction::Back),
+                Some(UiAction::LegacyButton(crate::Button::Previous))
+                    if self.modal == TouchModal::None => Some(UiAction::ListPagePrev),
+                Some(UiAction::LegacyButton(crate::Button::Next))
+                    if self.modal == TouchModal::None => Some(UiAction::ListPageNext),
+                other => other,
+            };
+        }
     }
 
     pub fn targets(&self) -> &[HitTarget] {

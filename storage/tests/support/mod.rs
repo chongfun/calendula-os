@@ -1332,7 +1332,7 @@ impl Device {
                         self.app = self.app.restore_after_failed_open(rollback);
                     }
                     #[cfg(feature = "touch-ui")]
-                    if catalog_mismatch {
+                    if catalog_mismatch || self.app.has_stale_touch_sd_book() {
                         self.app.invalidate_stale_reading_session(CTX);
                     }
                 } else {
@@ -1371,13 +1371,22 @@ impl Device {
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
                     self.opening_book = None;
                     self.opening_request_tag = None;
+                    #[cfg(feature = "touch-ui")]
+                    if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
+                        if let Some(rollback) = self.open_rollback.take() {
+                            self.app.recover_unreadable_relayout(CTX, rollback);
+                        }
+                    }
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
-            let rolled_back = matches!(event, LibraryEvent::BookOpenFailed { .. });
+            let rolled_back = matches!(
+                event,
+                LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
+            );
             let command = if rolled_back {
                 None
             } else {

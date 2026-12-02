@@ -348,6 +348,9 @@ pub fn render_shell_with_hit_map(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_
     reset_hit_map_for_shell(hit_map, shell, TouchModal::None);
     let mut sink = Some(HitMapSink { map: hit_map });
     render_shell_inner(fb, shell, &mut sink);
+    if shell_touch_first(shell) {
+        hit_map.use_touch_list_rail();
+    }
 }
 
 fn render_shell_inner(
@@ -6140,6 +6143,19 @@ mod tests {
             },
         );
         assert_eq!(chosen.selection, 10);
+        let previous = map
+            .targets()
+            .iter()
+            .find_map(|target| target.tap.filter(|action| *action == UiAction::ListPagePrev))
+            .expect("touch Library previous-page rail");
+        let paged = lib_state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: previous,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 5);
 
         // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10
         // while stale selection = 2 is offscreen, Open must not expose a Confirm target.
@@ -6302,6 +6318,24 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let previous = map
+            .targets()
+            .iter()
+            .find_map(|target| target.tap.filter(|action| *action == UiAction::ListPagePrev))
+            .expect("touch Settings previous-page rail");
+        let mut state = app_core::ReaderState::boot();
+        state.input_model = app_core::UiInputModel::TouchFirst;
+        state.view = app_core::AppView::Settings;
+        state.frontlight_available = true;
+        state.touch_viewport_start = 5;
+        let paged = state.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::Touch {
+                action: previous,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 0);
         assert_eq!(
             settings_keys,
             vec![

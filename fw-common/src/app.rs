@@ -1033,7 +1033,7 @@ fn fold_library_event(
                 *state = state.restore_after_failed_open(rollback);
             }
             #[cfg(feature = "touch-ui")]
-            if catalog_mismatch {
+            if catalog_mismatch || state.has_stale_touch_sd_book() {
                 state.invalidate_stale_reading_session(ctx);
             }
             return true;
@@ -1068,6 +1068,12 @@ fn fold_library_event(
     if boot_open_answered {
         *opening_book = None;
         *opening_request_tag = None;
+        #[cfg(feature = "touch-ui")]
+        if matches!(event, crate::LibraryEvent::BookOpenUnreadable { .. }) {
+            if let Some(rollback) = open_rollback.take() {
+                state.recover_unreadable_relayout(ctx, rollback);
+            }
+        }
         *open_rollback = None;
     }
     // Folded first, and unconditionally: `Loaded` carries the navigation bounds
@@ -1176,7 +1182,10 @@ async fn handle_library_event(
     // it over the real one that book has on the card, and dispatch an open for
     // a book the store is already holding. The open that failed touched
     // nothing, so the reader is back where they started and nothing is owed.
-    let rolled_back = matches!(event, crate::LibraryEvent::BookOpenFailed { .. });
+    let rolled_back = matches!(
+        event,
+        crate::LibraryEvent::BookOpenFailed { .. } | crate::LibraryEvent::BookOpenUnreadable { .. }
+    );
     let command = if rolled_back {
         None
     } else {
