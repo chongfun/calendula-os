@@ -244,6 +244,7 @@ fn draw_pager(
     start: usize,
     total: usize,
     visible_rows: usize,
+    allow_paging: bool,
     hit_map: &mut Option<&mut HitMap>,
 ) {
     let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
@@ -266,6 +267,10 @@ fn draw_pager(
         layout.heading_cx,
         baseline,
     );
+
+    if !allow_paging {
+        return;
+    }
 
     let pager_w = layout.pager_width();
     if page > 1 {
@@ -831,12 +836,21 @@ fn render_library(
         }
     }
 
-    let pager_sink = if mode == LibraryTouchMode::Live {
+    let allow_paging = mode == LibraryTouchMode::Live;
+    let pager_sink = if allow_paging {
         &mut *hit_map
     } else {
         &mut no_hit_map
     };
-    draw_pager(fb, layout, start, total, visible_rows, pager_sink);
+    draw_pager(
+        fb,
+        layout,
+        start,
+        total,
+        visible_rows,
+        allow_paging,
+        pager_sink,
+    );
 
     if mode == LibraryTouchMode::Live {
         let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
@@ -1263,7 +1277,15 @@ fn render_chapters(
         }
     }
 
-    draw_pager(fb, layout, start_visible, visible_total, max_rows, hit_map);
+    draw_pager(
+        fb,
+        layout,
+        start_visible,
+        visible_total,
+        max_rows,
+        true,
+        hit_map,
+    );
     let (page, page_count) = app_core::viewport_page_info(start_visible, visible_total, max_rows);
     set_swipe(
         hit_map,
@@ -1443,7 +1465,7 @@ fn render_settings(
         draw_setting_control(fb, shell, key, ctrl_rect, hit_map);
     }
 
-    draw_pager(fb, layout, start, total_rows, visible_rows, hit_map);
+    draw_pager(fb, layout, start, total_rows, visible_rows, true, hit_map);
     let (page, page_count) = app_core::viewport_page_info(start, total_rows, visible_rows);
     set_swipe(
         hit_map,
@@ -2580,5 +2602,74 @@ mod tests {
                 "rescan plate hit map mismatch for {orientation:?}"
             );
         }
+    }
+
+    #[test]
+    fn held_multi_page_library_hides_pager_arrows_while_keeping_page_number() {
+        let mut fb_held_multi = Framebuffer::new();
+        let mut fb_held_single = Framebuffer::new();
+        let mut fb_live_multi = Framebuffer::new();
+        for fb in [&mut fb_held_multi, &mut fb_held_single, &mut fb_live_multi] {
+            fb.set_frame(FbFrame::Portrait);
+        }
+        let mut map = HitMap::EMPTY;
+
+        let rows = [crate::UiLibraryRow {
+            name: "Book",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "",
+        }; 12];
+
+        let mut live = base_touch_shell(UiOrientation::PortraitButtonsLeft);
+        live.view = UiView::Library;
+        live.library_entries = &rows;
+        live.library_total = 12;
+        live.library_window_start = 0;
+
+        crate::render::render_shell_with_hit_map(&mut fb_live_multi, &live, &mut map);
+        assert!(map
+            .targets()
+            .iter()
+            .any(|t| t.tap == Some(UiAction::ListPageNext)));
+
+        let mut held = live;
+        held.library_move_pending = true;
+        crate::render::render_shell_with_hit_map(&mut fb_held_multi, &held, &mut map);
+        assert!(map
+            .targets()
+            .iter()
+            .all(|t| !matches!(t.tap, Some(UiAction::ListPagePrev | UiAction::ListPageNext))));
+
+        let mut held_single = held;
+        held_single.library_entries = &rows[..5];
+        held_single.library_total = 5;
+        crate::render::render_shell_with_hit_map(&mut fb_held_single, &held_single, &mut map);
+
+        let layout = TouchLayout::for_orientation(UiOrientation::PortraitButtonsLeft);
+        let arrow_x0 = (layout.frame_width as usize).saturating_sub(layout.pager_width() as usize);
+        let arrow_y0 = layout.footer_top as usize + 1;
+        let live_has_ink = (arrow_y0..layout.frame_height as usize)
+            .any(|y| (arrow_x0..layout.frame_width as usize).any(|x| !fb_live_multi.pixel(x, y)));
+        let held_has_ink = (arrow_y0..layout.frame_height as usize)
+            .any(|y| (arrow_x0..layout.frame_width as usize).any(|x| !fb_held_multi.pixel(x, y)));
+        let single_has_ink = (arrow_y0..layout.frame_height as usize)
+            .any(|y| (arrow_x0..layout.frame_width as usize).any(|x| !fb_held_single.pixel(x, y)));
+        assert!(live_has_ink, "Live multi-page Library draws Next arrow");
+        assert!(
+            !held_has_ink && !single_has_ink,
+            "Held multi-page Library hides Next arrow"
+        );
+        let counter_differs = (arrow_y0..layout.frame_height as usize).any(|y| {
+            (layout.pager_width() as usize..arrow_x0)
+                .any(|x| fb_held_multi.pixel(x, y) != fb_held_single.pixel(x, y))
+        });
+        assert!(
+            counter_differs,
+            "Held multi-page Library keeps page number (1 of 2 vs 1 of 1)"
+        );
     }
 }

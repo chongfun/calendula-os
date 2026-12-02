@@ -58,29 +58,6 @@ pub const fn library_visible_rows(portrait: bool) -> usize {
     app_core::library_visible_rows(portrait)
 }
 
-const fn shell_touch_first(shell: &UiShell<'_>) -> bool {
-    #[cfg(feature = "touch-ui")]
-    {
-        matches!(shell.input_model, crate::UiInputModel::TouchFirst)
-    }
-    #[cfg(not(feature = "touch-ui"))]
-    {
-        let _ = shell;
-        false
-    }
-}
-
-const fn shell_touch_viewport_start(shell: &UiShell<'_>) -> usize {
-    #[cfg(feature = "touch-ui")]
-    {
-        shell.touch_viewport_start as usize
-    }
-    #[cfg(not(feature = "touch-ui"))]
-    {
-        let _ = shell;
-        0
-    }
-}
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
 /// historical 456). Panel-relative so the taller X3 keeps its apparatus in
 /// the corner rather than floating it mid-page.
@@ -356,7 +333,7 @@ fn render_shell_inner(
     hit_map: &mut Option<HitMapSink<'_>>,
 ) {
     #[cfg(feature = "touch-ui")]
-    if shell_touch_first(shell) {
+    if matches!(shell.input_model, crate::UiInputModel::TouchFirst) {
         crate::touch_render::render_shell(fb, shell, hit_map.as_mut().map(|s| &mut *s.map));
         return;
     }
@@ -675,19 +652,9 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         None
     };
     let selected_in_window = selected_entry.is_some();
-    let touch_first = shell_touch_first(shell);
-    let visible_rows = if touch_first {
-        app_core::touch_library_visible_rows(layout.portrait)
-    } else {
-        library_visible_rows(layout.portrait)
-    };
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
-    } else {
-        library_scroll_start(selected_index, total, layout.portrait)
-    };
-    let selected_visible = selected_in_window
-        && (!touch_first || (selected_index >= start && selected_index < start + visible_rows));
+    let visible_rows = library_visible_rows(layout.portrait);
+    let start = library_scroll_start(selected_index, total, layout.portrait);
+    let selected_visible = selected_in_window;
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
@@ -825,7 +792,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             y += ROW_STEP;
             continue;
         };
-        if !touch_first && abs == selected_index {
+        if abs == selected_index {
             selection_arrow(fb, layout, y);
         }
         // A folder wears a trailing separator, the way it does on a computer.
@@ -2129,18 +2096,9 @@ fn render_chapters(
         return;
     }
 
-    let touch_first = shell_touch_first(shell);
     let selected = selected_visible.min(visible_total - 1);
-    let max_rows = if touch_first {
-        app_core::touch_toc_visible_rows(layout.portrait)
-    } else {
-        toc_visible_rows(layout.portrait)
-    };
-    let start_visible = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), visible_total, max_rows)
-    } else {
-        toc_scroll_start(selected, visible_total, layout.portrait)
-    };
+    let max_rows = toc_visible_rows(layout.portrait);
+    let start_visible = toc_scroll_start(selected, visible_total, layout.portrait);
 
     // Second pass: draw rows within the visible window.
     let mut current_visible = 0usize;
@@ -2180,9 +2138,7 @@ fn render_chapters(
                 &fallback_item
             };
             if c == shell.selection as usize {
-                if !touch_first {
-                    selection_arrow(fb, layout, y);
-                }
+                selection_arrow(fb, layout, y);
                 selected_chapter_drawn = true;
             }
             draw_toc_row(fb, layout, item, c, y);
@@ -2275,24 +2231,15 @@ fn render_settings(
 ) {
     fb.clear(true);
     let layout = shell_layout(shell);
-    let touch_first = shell_touch_first(shell);
     let total_rows = usize::from(app_core::settings_item_count_for_model(
         shell.frontlight_available,
-        touch_first,
+        false,
     ));
-    let visible_rows = if touch_first {
-        app_core::touch_settings_visible_rows(layout.portrait)
-    } else {
-        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
-    };
+    let visible_rows = app_core::settings_visible_rows(layout.portrait, shell.frontlight_available);
     let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
-    } else {
-        app_core::list_scroll_start(selected, total_rows, visible_rows)
-    };
+    let start = app_core::list_scroll_start(selected, total_rows, visible_rows);
     let end = (start + visible_rows).min(total_rows);
-    let selected_visible = !touch_first || (selected >= start && selected < end);
+    let selected_visible = selected >= start && selected < end;
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     let _ = &mut no_hit_map;
     dash_key(fb, layout, 0, "home", false, hit_map);
@@ -2340,7 +2287,7 @@ fn render_settings(
         ),
     ];
     for (visible_idx, index) in (start..end).enumerate() {
-        let row_index = app_core::settings_row_index(index, touch_first);
+        let row_index = app_core::settings_row_index(index, false);
         let (name, value) = rows[row_index];
         index_row(
             fb,
@@ -2348,27 +2295,13 @@ fn render_settings(
             name,
             value,
             FIRST_ROW_Y + visible_idx as i16 * SETTINGS_ROW_STEP,
-            !touch_first && selected == index,
+            selected == index,
         );
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
             let (content_x0, content_x1) = content_x_span(layout);
             let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
                 + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
-            let action = if touch_first {
-                let Some(key) =
-                    app_core::setting_key_for_row(row_index, shell.frontlight_available)
-                else {
-                    continue;
-                };
-                UiAction::ActivateSetting(key)
-            } else {
-                UiAction::ListRow {
-                    view: app_core::AppView::Settings,
-                    row: visible_idx as u8,
-                    toggle_expand: false,
-                }
-            };
             sink.map.push(HitTarget::tap_only(
                 Rect::new(
                     content_x0,
@@ -2376,7 +2309,11 @@ fn render_settings(
                     content_x1.saturating_sub(content_x0),
                     SETTINGS_ROW_STEP as u16,
                 ),
-                action,
+                UiAction::ListRow {
+                    view: app_core::AppView::Settings,
+                    row: visible_idx as u8,
+                    toggle_expand: false,
+                },
             ));
         }
     }

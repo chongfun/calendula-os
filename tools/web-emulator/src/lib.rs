@@ -280,7 +280,7 @@ impl WebEmulator {
         }
 
         let transition_command = if self.state.input_model == app_core::UiInputModel::TouchFirst {
-            app_core::storage_command_for_transition(&previous, &self.state, 1)
+            app_core::storage_command_for_transition(&previous, &self.state, 0)
         } else {
             storage_command_for_transition(previous, self.state)
         };
@@ -2836,7 +2836,7 @@ mod tests {
         now += 100.0;
         assert_eq!(emu.refresh_count, r0);
 
-        // Library row tap opens book 0 (Alice), page turns save anchor.
+        // Library row tap opens root row 0, page turns save anchor.
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
         assert_eq!(emu.state.view, AppView::Library);
         tap_target(
@@ -2849,6 +2849,7 @@ mod tests {
             },
         );
         assert_eq!(emu.state.view, AppView::Reading);
+        let shelf_idx = usize::from(reading_shelf_index(&emu));
         now = settle(&mut emu, now);
         assert_eq!(emu.state.page, 0);
 
@@ -2891,7 +2892,7 @@ mod tests {
         now = settle(&mut emu, now);
         let ch1_page = u32::from(emu.store.as_ref().unwrap().chapters[1].start_page);
         assert_eq!(emu.state.page, ch1_page);
-        let ch1_anchor = emu.places[0].expect("saved chapter 1 anchor");
+        let ch1_anchor = emu.places[shelf_idx].expect("saved chapter 1 anchor");
 
         // HomeTap goes Home, then open Settings -> change font size & orientation -> Continue re-anchors.
         emu.home_tap(now);
@@ -2914,7 +2915,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Home);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
         now = settle(&mut emu, now);
-        assert_eq!(emu.places[0], Some(ch1_anchor));
+        assert_eq!(emu.places[shelf_idx], Some(ch1_anchor));
         assert_eq!(
             emu.state.orientation,
             DisplayOrientation::LandscapeButtonsBottom

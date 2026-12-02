@@ -421,7 +421,7 @@ impl Emulator {
         if self.state.input_model == UiInputModel::TouchFirst {
             let mut dispatched_any_command = false;
             if let Some(command) =
-                app_core::storage_command_for_transition(&previous, &self.state, 1)
+                app_core::storage_command_for_transition(&previous, &self.state, 0)
             {
                 dispatched_any_command = true;
                 if matches!(command, StorageCommand::OpenBook { .. }) {
@@ -816,7 +816,7 @@ impl Emulator {
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
         let command = if self.state.input_model == UiInputModel::TouchFirst {
-            app_core::storage_command_for_transition(&before, &self.state, 1)
+            app_core::storage_command_for_transition(&before, &self.state, 0)
         } else {
             storage_command_for_transition(before, self.state)
         };

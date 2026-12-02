@@ -3064,4 +3064,24 @@ mod frontlight_progress_tests {
         assert_eq!(pending.catalog_epoch, 9);
         assert_eq!(pending.active_book_epoch, None);
     }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_wireless_done_from_credentials_saved_requests_sync_exit() {
+        let mut state = ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+        state.view = AppView::Wireless;
+        state.sync_status = crate::SyncStatus::CredentialsSaved;
+        let next = state.apply_input(
+            ReducerContext::new(1, 3),
+            InputEvent::Touch {
+                action: app_core::touch::UiAction::Back,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(next.view, AppView::Home);
+        assert_eq!(
+            super::sync_command_for_transition(&state, &next),
+            Some(crate::SyncCommand::Exit)
+        );
+    }
 }
