@@ -1179,17 +1179,28 @@ fn touch_first_settings_remain_durable_after_sd_session_invalidation() {
     assert!(device.app.has_stale_touch_sd_book());
 
     // Enter Settings and change RefreshPolicy while the SD session is stale.
-    // Must persist via StoreSettings without disturbing Second Book's position.
+    // Inject a temporary write fault first so pending_settings retains the change
+    // until sleep flushes it, without disturbing Second Book's position.
     device.touch(app_core::touch::UiAction::Home);
     device.touch(app_core::touch::UiAction::OpenView(AppView::Settings));
     assert_eq!(device.app.view, AppView::Settings);
+    card.disk.fail_after_writes(0);
     device.touch(app_core::touch::UiAction::ActivateSetting(
         app_core::SettingKey::RefreshPolicy,
     ));
     let expected_policy = device.app.refresh_policy;
     assert_ne!(expected_policy, app_core::RefreshPolicy::FullOnWake);
     device.settle();
+    assert!(
+        device.task.pending_settings.is_some(),
+        "failed StoreSettings write must retain pending_settings"
+    );
 
+    card.disk.refuse_next_writes(0);
+    assert!(device
+        .task
+        .flush_pending_progress(&mut device.card, &mut device.store));
+    assert_eq!(device.task.pending_settings, None);
     device.sleep();
     let woken = Device::wake(&card);
     assert_eq!(woken.app.refresh_policy, expected_policy);
@@ -1206,9 +1217,14 @@ fn ensure_folder_viewport_ignores_oversized_visible_rows_without_clearing_cache(
     device.open_library();
     assert_eq!(device.store.folder_rows().len(), 2);
 
-    // An invalid visible_rows > LIBRARY_WINDOW must return early before opening
-    // the card or wiping resident folder entries, even when card reads would fail.
+    // Invalid visible_rows (0 or > LIBRARY_WINDOW) must return early before
+    // opening the card or wiping resident folder entries.
     device.card.disk.refuse_read_in(Some(0));
+    storage::library_sd::ensure_folder_viewport(&mut device.card, &mut device.store, 1, 0, 0);
+    assert!(
+        device.card.disk.read_refusal_armed(),
+        "zero-row request must return before opening the card"
+    );
     storage::library_sd::ensure_folder_viewport(
         &mut device.card,
         &mut device.store,
@@ -1222,4 +1238,115 @@ fn ensure_folder_viewport_ignores_oversized_visible_rows_without_clearing_cache(
     );
     device.card.disk.refuse_read_in(None);
     assert_eq!(device.store.folder_rows().len(), 2);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Second Book", 12, 8));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+    let active_epoch = device.app.active_book_epoch;
+
+    // A transient SD read refusal during live_catalog_book must roll back with
+    // catalog_mismatch=false without invalidating the live TouchFirst session.
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    let log_before = device.log.len();
+    card.disk.refuse_read_in(Some(0));
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    card.disk.refuse_read_in(None);
+    assert!(
+        device.log[log_before..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                catalog_epoch: None,
+                ..
+            }
+        )),
+        "transient probe fault must fail with catalog_mismatch=false: {:?}",
+        &device.log[log_before..]
+    );
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.active_book_epoch, active_epoch);
+    assert_eq!(device.app.font_size, display::font::FontSize::Medium);
+
+    // Retrying once the card answers succeeds in the preserved session.
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.font_size, display::font::FontSize::Large);
+    assert_eq!(device.app.active_book_epoch, active_epoch);
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
+    let card = Card::blank();
+    card.put(HOME, &epub("TOC View Book", 300, 4));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+    device.app.input_model = app_core::UiInputModel::TouchFirst;
+
+    device.touch(app_core::touch::UiAction::OpenView(AppView::Chapters));
+    device.settle();
+    assert_eq!(device.app.view, AppView::Chapters);
+
+    // Keep selection = 2 while TouchFirst viewport moves to 280.
+    device.app.selection = 2;
+    device.app.touch_viewport_start = 280;
+    let portrait = app_core::is_portrait(device.app.orientation);
+    let rows = app_core::touch_toc_visible_rows(portrait);
+    assert!(storage::book_build::ensure_toc_viewport(
+        &mut device.card,
+        &mut device.store,
+        0,
+        280,
+        rows,
+        device.app.chapters_expanded,
+        true,
+    ));
+
+    let request = device.app.render_request(app_core::RenderKind::Page);
+    let mut library_entries = [ui::UiLibraryRow {
+        name: "",
+        is_folder: false,
+        series: "",
+        title_suffix: "",
+        title_len: 0,
+        volume: "",
+        file_name: "",
+    }; reader_cache::store::LIBRARY_WINDOW];
+    let mut chapters = [ui::UiTocItem {
+        title: "",
+        level: 1,
+        page: 0,
+        has_subsections: false,
+        expanded: false,
+        is_subsection: false,
+        chapter: 0,
+    }; storage::views::MAX_UI_CHAPTERS];
+    let model =
+        storage::views::ui_model(request, &device.store, &mut library_entries, &mut chapters);
+    let first_chapter = model
+        .chapters
+        .iter()
+        .find(|item| item.chapter == 280)
+        .expect("TouchFirst ui_model must cover touch_viewport_start row 280");
+    assert_eq!(first_chapter.title, "Chapter 281");
 }

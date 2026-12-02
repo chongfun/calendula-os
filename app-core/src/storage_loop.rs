@@ -1555,7 +1555,10 @@ mod tests {
         else {
             return trace;
         };
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            assert!(steps <= 32, "open sequence did not terminate");
             match sequence.next() {
                 OpenAction::CloseOutDeparting(previous) => {
                     trace.push(Step::CloseOut(previous.book_id));

@@ -507,8 +507,29 @@ fn fill_chapters<'a>(
 
         let portrait = app_core::is_portrait(request.orientation);
         let selected = selected_visible.min(visible_total.saturating_sub(1));
-        let start_visible = ui::render::toc_scroll_start(selected, visible_total, portrait);
-        let max_rows = ui::render::toc_visible_rows(portrait);
+        #[cfg(feature = "touch-ui")]
+        let (start_visible, max_rows) = if request.input_model == app_core::UiInputModel::TouchFirst
+        {
+            let rows = app_core::touch_toc_visible_rows(portrait);
+            (
+                app_core::clamp_page_start(
+                    usize::from(request.touch_viewport_start),
+                    visible_total,
+                    rows,
+                ),
+                rows,
+            )
+        } else {
+            (
+                ui::render::toc_scroll_start(selected, visible_total, portrait),
+                ui::render::toc_visible_rows(portrait),
+            )
+        };
+        #[cfg(not(feature = "touch-ui"))]
+        let (start_visible, max_rows) = (
+            ui::render::toc_scroll_start(selected, visible_total, portrait),
+            ui::render::toc_visible_rows(portrait),
+        );
         let end_visible = (start_visible + max_rows).min(visible_total);
 
         // Find visible row range c_first..=c_last

@@ -98,6 +98,7 @@ pub struct PendingRescan {
 pub struct StorageTask {
     pub epub_scratch: Option<&'static mut ReaderCacheScratch<'static>>,
     pub pending_progress: Option<AppStateRecord>,
+    pub pending_settings: Option<PersistedAppState>,
     pub last_progress_write: Option<Instant>,
     pub state_restored: StateRestore,
     pub background_build: Option<BackgroundBuild>,
@@ -409,6 +410,7 @@ impl StorageTask {
             &mut self.epub_scratch,
             sync_session,
             &mut self.pending_progress,
+            &mut self.pending_settings,
             &mut self.last_progress_write,
             &mut self.state_restored,
             &mut self.background_build,
@@ -556,10 +558,11 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
+        let settings_ok = flush_pending_settings(card, &mut self.pending_settings);
         // Frontlight persistence is best-effort on sleep so a missing/faulted
         // card after a brightness change cannot permanently block deep sleep.
         let _ = self.frontlight.flush(card);
-        progress_ok
+        progress_ok && settings_ok
     }
 
     /// Whether this task owes itself a background slice: a walk, a waiting
@@ -2149,6 +2152,7 @@ pub fn handle_storage_command(
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     pending_progress: &mut Option<AppStateRecord>,
+    pending_settings: &mut Option<PersistedAppState>,
     last_progress_write: &mut Option<Instant>,
     state_restored: &mut StateRestore,
     background_build: &mut Option<BackgroundBuild>,
@@ -2226,7 +2230,8 @@ pub fn handle_storage_command(
                 pending_progress,
                 last_progress_write,
                 pending_place,
-            ) || !frontlight.flush(card)
+            ) || !flush_pending_settings(card, pending_settings)
+                || !frontlight.flush(card)
             {
                 // The wifi task is blocked on this answer; a silent return
                 // would strand it (and the Wireless screen) forever. Refuse
@@ -2360,16 +2365,28 @@ pub fn handle_storage_command(
                     catalog_epoch: Some(_),
                     ..
                 }
-            ) && crate::library_sd::live_catalog_book(card, index)
-                != crate::library_sd::LiveBook::Present
-            {
-                host.send_required(&LibraryEvent::BookOpenFailed {
-                    book_id,
-                    catalog_mismatch: true,
-                    catalog_epoch: Some(sd_library.catalog_epoch()),
-                    request_tag: app_core::loaded_request_tag(request_id),
-                });
-                return;
+            ) {
+                match crate::library_sd::live_catalog_book(card, index) {
+                    crate::library_sd::LiveBook::Present => {}
+                    crate::library_sd::LiveBook::Missing => {
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch: true,
+                            catalog_epoch: Some(sd_library.catalog_epoch()),
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
+                    crate::library_sd::LiveBook::Unreadable => {
+                        host.send_required(&LibraryEvent::BookOpenFailed {
+                            book_id,
+                            catalog_mismatch: false,
+                            catalog_epoch: None,
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
+                }
             }
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
@@ -2411,7 +2428,7 @@ pub fn handle_storage_command(
                             pending_progress,
                             last_progress_write,
                             pending_place,
-                        );
+                        ) && flush_pending_settings(card, pending_settings);
                         if !flushed {
                             slog!(
                                 "storage: book open {:?} book_id={} pending_flush_failed",
@@ -2708,6 +2725,7 @@ pub fn handle_storage_command(
                         let stored = book_build::store_global_state(card, record);
                         if stored {
                             *pending_progress = None;
+                            *pending_settings = None;
                             *last_progress_write = Some(Instant::now());
                         } else {
                             // Left owed rather than retried here: the book is
@@ -3308,6 +3326,7 @@ pub fn handle_storage_command(
             if let Some(mut pending) = *pending_progress {
                 book_build::apply_global_settings(&mut pending, settings);
                 *pending_progress = Some(pending);
+                *pending_settings = None;
                 let _ = flush_pending_progress(
                     card,
                     sd_library,
@@ -3315,8 +3334,10 @@ pub fn handle_storage_command(
                     last_progress_write,
                     pending_place,
                 );
+            } else if book_build::store_global_settings(card, settings) {
+                *pending_settings = None;
             } else {
-                let _ = book_build::store_global_settings(card, settings);
+                *pending_settings = Some(settings);
             }
         }
         StorageCommand::StoreProgress {
@@ -3383,6 +3404,7 @@ pub fn handle_storage_command(
                 slog!("storage: progress context switch deferred after write failure");
                 return;
             }
+            *pending_settings = None;
             if context_changed || due {
                 let progress_start = Instant::now();
                 let stored = book_build::store_app_state(
@@ -3802,6 +3824,21 @@ pub fn flush_pending_progress(
     }
 }
 
+pub fn flush_pending_settings(
+    card: &mut impl Card,
+    pending_settings: &mut Option<PersistedAppState>,
+) -> bool {
+    let Some(settings) = *pending_settings else {
+        return true;
+    };
+    if book_build::store_global_settings(card, settings) {
+        *pending_settings = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4036,6 +4073,7 @@ mod tests {
         let mut scratch = None;
         let mut sync_session = SyncSession::Idle;
         let mut pending_progress = None;
+        let mut pending_settings = None;
         let mut last_progress_write = None;
         let mut state_restored = StateRestore::Pending;
         let mut background_build = None;
@@ -4059,6 +4097,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,
@@ -4098,6 +4137,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,
@@ -4124,6 +4164,7 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
             &mut background_build,

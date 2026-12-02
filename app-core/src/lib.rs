@@ -4571,6 +4571,15 @@ impl ReaderState {
                 chapter_pages,
                 chapter_subsections,
             } => {
+                #[cfg(feature = "touch-ui")]
+                let old_anchor_page = (self.input_model == UiInputModel::TouchFirst
+                    && self.view == AppView::Chapters)
+                    .then(|| {
+                        let visible_rows = touch_toc_visible_rows(is_portrait(self.orientation));
+                        let (visible_total, selected_visible) =
+                            self.visible_chapters_info(ctx, self.selection);
+                        aligned_page_start(selected_visible, visible_total, visible_rows) as u16
+                    });
                 self.apply_loaded_metadata(
                     book_id,
                     pages,
@@ -4595,14 +4604,23 @@ impl ReaderState {
                             self.chapters_expanded = self.find_parent_chapter(self.selection);
                         }
                     }
-                    if self.selection != old_selection || self.chapters_expanded != old_expanded {
+                    let visible_rows = touch_toc_visible_rows(is_portrait(self.orientation));
+                    let (visible_total, selected_visible) =
+                        self.visible_chapters_info(ctx, self.selection);
+                    let new_anchor_page =
+                        aligned_page_start(selected_visible, visible_total, visible_rows) as u16;
+                    if self.selection != old_selection
+                        || self.chapters_expanded != old_expanded
+                        || old_anchor_page.is_some_and(|old| {
+                            self.touch_viewport_start == old && new_anchor_page != old
+                        })
+                    {
                         self.reanchor_touch_viewport(ctx);
                     } else {
-                        let (visible_total, _) = self.visible_chapters_info(ctx, self.selection);
                         self.touch_viewport_start = clamp_page_start(
                             usize::from(self.touch_viewport_start),
                             visible_total,
-                            touch_toc_visible_rows(is_portrait(self.orientation)),
+                            visible_rows,
                         ) as u16;
                     }
                 }
@@ -5779,7 +5797,7 @@ impl ReaderState {
                     next.selection = next.chapter;
                     next.touch_viewport_start = 0;
                     next
-                } else if sd_book || next.library_count > 0 {
+                } else if next.library_count > 0 {
                     next.view = AppView::Library;
                     next.selection = next.library_return_selection.take().unwrap_or(0);
                     next.reanchor_touch_viewport(ctx);
@@ -5787,8 +5805,11 @@ impl ReaderState {
                 } else {
                     next.view = AppView::Reading;
                     next.book_id = 1;
+                    next.chapter = 0;
+                    next.page = 0;
                     next.selection = 0;
                     next.touch_viewport_start = 0;
+                    next.active_book_epoch = None;
                     next
                 }
             }
@@ -15617,6 +15638,99 @@ mod tests {
             StorageCommand::StoreSettings { state }
                 if state.refresh_policy == RefreshPolicy::FullEveryTen as u8
         ));
+
+        // When the last SD book disappears (library_count == 0) after session
+        // invalidation, Home -> Continue falls back to the built-in reader cleanly.
+        let mut emptied = invalidated;
+        emptied.library_count = 0;
+        emptied.library_books = 0;
+        let home_emptied = emptied.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Home,
+                frame_epoch: 1,
+            },
+        );
+        let fallback_builtin = home_emptied.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Reading),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(fallback_builtin.view, AppView::Reading);
+        assert_eq!(fallback_builtin.book_id, 1);
+        assert_eq!(fallback_builtin.chapter, 0);
+        assert_eq!(fallback_builtin.page, 0);
+        assert_eq!(fallback_builtin.active_book_epoch, None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_chapters_loaded_reanchors_when_subsection_collapse_shifts_anchor_page() {
+        let mut base = reading(0, 12, 5);
+        base.input_model = UiInputModel::TouchFirst;
+        base.orientation = DisplayOrientation::PortraitButtonsLeft;
+        base.sd_chapter_count = 30;
+        base.active_book_epoch = Some(base.catalog_epoch);
+
+        // Provisional flat TOC places chapter 12 on page 1 (rows 10..20 of 30).
+        let opened = base.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Chapters),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(opened.view, AppView::Chapters);
+        assert_eq!(opened.touch_viewport_start, 10);
+
+        // ChaptersLoaded identifies 1..=5 as collapsed subsections, shifting chapter 12
+        // to visible ordinal 7 on page 0. Because viewport was still at old anchor 10,
+        // it reanchors to 0.
+        let mut subs = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
+        for c in 1..=5 {
+            subs[c / 8] |= 1 << (c % 8);
+        }
+        let reanchored = opened.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 1,
+                book_id: opened.book_id,
+                pages: 100,
+                complete: true,
+                chapters: 30,
+                current_chapter: 12,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: subs,
+            },
+        );
+        assert_eq!(reanchored.touch_viewport_start, 0);
+
+        // If the user explicitly paged away from the initial anchor page before
+        // ChaptersLoaded arrived, their chosen viewport stands (still clamped to valid pages).
+        let paged = opened.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ListPageNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(paged.touch_viewport_start, 20);
+        let kept_paged = paged.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 2,
+                book_id: paged.book_id,
+                pages: 100,
+                complete: true,
+                chapters: 30,
+                current_chapter: 12,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: subs,
+            },
+        );
+        assert_eq!(kept_paged.touch_viewport_start, 20);
     }
 
     #[test]

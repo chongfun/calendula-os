@@ -1675,7 +1675,7 @@ pub fn ensure_folder_viewport(
     visible_rows: usize,
     selection: u16,
 ) {
-    if visible_rows > reader_cache::store::LIBRARY_WINDOW {
+    if visible_rows == 0 || visible_rows > reader_cache::store::LIBRARY_WINDOW {
         return;
     }
     let started = Instant::now();
