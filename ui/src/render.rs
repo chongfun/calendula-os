@@ -6179,6 +6179,7 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
         };
+        fb.set_frame(display::fb::FbFrame::Landscape);
         render_shell_with_hit_map(&mut fb, &toc_shell, &mut map);
         let toc_rows: Vec<u8> = map
             .targets()
@@ -6233,6 +6234,7 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
         };
+        fb.set_frame(display::fb::FbFrame::Portrait);
         render_shell_with_hit_map(&mut fb, &deep_toc_shell, &mut map);
         assert!(
             !map.targets()
@@ -6283,6 +6285,7 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
         };
+        fb.set_frame(display::fb::FbFrame::Portrait);
         render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
         let mut settings_keys: Vec<app_core::SettingKey> = map
             .targets()
