@@ -6146,7 +6146,11 @@ mod tests {
         let previous = map
             .targets()
             .iter()
-            .find_map(|target| target.tap.filter(|action| *action == UiAction::ListPagePrev))
+            .find_map(|target| {
+                target
+                    .tap
+                    .filter(|action| *action == UiAction::ListPagePrev)
+            })
             .expect("touch Library previous-page rail");
         let paged = lib_state.apply_input(
             app_core::ReducerContext::new(1, 3),
@@ -6321,7 +6325,11 @@ mod tests {
         let previous = map
             .targets()
             .iter()
-            .find_map(|target| target.tap.filter(|action| *action == UiAction::ListPagePrev))
+            .find_map(|target| {
+                target
+                    .tap
+                    .filter(|action| *action == UiAction::ListPagePrev)
+            })
             .expect("touch Settings previous-page rail");
         let mut state = app_core::ReaderState::boot();
         state.input_model = app_core::UiInputModel::TouchFirst;

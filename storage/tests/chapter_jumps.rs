@@ -1429,7 +1429,11 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
         &changed_model,
         &mut changed_map,
     );
-    assert_ne!(fb.bytes(), changed_frame.bytes(), "chapter 280 must be drawn");
+    assert_ne!(
+        fb.bytes(),
+        changed_frame.bytes(),
+        "chapter 280 must be drawn"
+    );
     let row0 = hit_map
         .targets()
         .iter()

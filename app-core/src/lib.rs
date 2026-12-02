@@ -4629,8 +4629,7 @@ impl ReaderState {
                         self.visible_chapters_info(ctx, self.selection);
                     let new_anchor_page =
                         aligned_page_start(selected_visible, visible_total, visible_rows) as u16;
-                    let followed_selection =
-                        old_anchor_page == Some(self.touch_viewport_start);
+                    let followed_selection = old_anchor_page == Some(self.touch_viewport_start);
                     if followed_selection
                         && (self.selection != old_selection
                             || self.chapters_expanded != old_expanded
@@ -14669,10 +14668,8 @@ mod tests {
                 },
             );
             assert_eq!(scanned.book_id, guide.book_id);
-            let returned = scanned.apply_touch_action(
-                CTX,
-                touch::UiAction::LegacyButton(Button::Back),
-            );
+            let returned =
+                scanned.apply_touch_action(CTX, touch::UiAction::LegacyButton(Button::Back));
             assert_eq!(returned.view, AppView::Reading);
             assert_eq!(returned.chapter, 2);
         }
