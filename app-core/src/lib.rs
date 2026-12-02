@@ -5863,8 +5863,7 @@ impl ReaderState {
                 // A catalog index alone cannot identify the same book after
                 // a rescan. Require a fresh Library selection rather than
                 // reopening a potentially different book from Home.
-                let stale = next.input_model == UiInputModel::TouchFirst
-                    && next.active_book_epoch != Some(next.catalog_epoch);
+                let stale = next.has_stale_touch_sd_book();
                 if sd_book && !stale {
                     next.view = AppView::Reading;
                     next.selection = next.chapter;
@@ -15891,6 +15890,14 @@ mod tests {
             },
         );
         assert_eq!(continued.view, AppView::Reading);
+        assert_eq!(continued.book_id, ReaderSource::sd(1).book_id());
+        assert!(matches!(
+            storage_command_for_transition(&home_restored, &continued, 2),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(4),
+                ..
+            })
+        ));
         let library = continued.apply_input(
             CTX,
             InputEvent::Touch {
@@ -15899,6 +15906,28 @@ mod tests {
             },
         );
         assert_eq!(library.library_return_origin, ReturnOrigin::Reading);
+
+        // Even before Scanned sets a non-zero catalog_epoch, a restored book
+        // with active_book_epoch keeps Continue aligned with has_stale_touch_sd_book
+        // and preserves its restored epoch on OpenBook for storage validation.
+        let mut pre_scan_home = home_restored;
+        pre_scan_home.catalog_epoch = 0;
+        let pre_scan_continued = pre_scan_home.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Reading),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(pre_scan_continued.view, AppView::Reading);
+        assert_eq!(pre_scan_continued.book_id, ReaderSource::sd(1).book_id());
+        assert!(matches!(
+            storage_command_for_transition(&pre_scan_home, &pre_scan_continued, 3),
+            Some(StorageCommand::OpenBook {
+                catalog_epoch: Some(4),
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "touch-ui")]
