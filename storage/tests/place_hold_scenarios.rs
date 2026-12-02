@@ -222,8 +222,13 @@ fn touch_first_exact_returns_keep_and_resume_the_pending_place() {
                 assert!(device.task.pending_place.is_some());
             }
             while device.app.view == AppView::Library && device.app.library_depth > 0 {
+                let previous_depth = device.app.library_depth;
                 device.touch_only(UiAction::Back);
                 device.run_queued();
+                assert!(
+                    device.app.library_depth < previous_depth,
+                    "Back must ascend a library folder"
+                );
             }
             device.touch_only(UiAction::Back);
             device.run_queued();
