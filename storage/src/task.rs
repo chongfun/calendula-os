@@ -558,11 +558,12 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
-        let settings_ok = flush_pending_settings(card, &mut self.pending_settings);
-        // Frontlight persistence is best-effort on sleep so a missing/faulted
-        // card after a brightness change cannot permanently block deep sleep.
+        // Settings-only and frontlight persistence are best-effort on sleep so a
+        // missing/faulted card with no owed reading progress cannot permanently
+        // block deep sleep.
+        let _ = flush_pending_settings(card, &mut self.pending_settings);
         let _ = self.frontlight.flush(card);
-        progress_ok && settings_ok
+        progress_ok
     }
 
     /// Whether this task owes itself a background slice: a walk, a waiting
@@ -2359,12 +2360,14 @@ pub fn handle_storage_command(
             // A Library pick crosses the app queue before returning as this
             // open. The catalog epoch fences the row; check the exact live
             // place and size again before a cache hit can bypass the EPUB.
+            // Gate on matching catalog_epoch so a card read refusal cannot mask
+            // an already-detected epoch mismatch.
             if matches!(
                 command,
                 StorageCommand::OpenBook {
-                    catalog_epoch: Some(_),
+                    catalog_epoch: Some(named),
                     ..
-                }
+                } if named == sd_library.catalog_epoch()
             ) {
                 match crate::library_sd::live_catalog_book(card, index) {
                     crate::library_sd::LiveBook::Present => {}

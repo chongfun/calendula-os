@@ -2233,12 +2233,15 @@ pub fn extend_section_command(state: &ReaderState, index: u16, request_id: u32) 
 /// When the current `TouchFirst` SD session is already stale, persists only
 /// global settings via `StoreSettings` without touching book identity/position.
 pub fn store_progress_command(state: &ReaderState) -> StorageCommand {
-    if has_stale_touch_sd_book(state) {
+    let is_sd = ReaderSource::from_book_id(state.book_id).is_sd();
+    if has_stale_touch_sd_book(state)
+        || (is_sd && state.view == AppView::Settings && active_book_fence(state).is_some())
+    {
         return StorageCommand::StoreSettings {
             state: state.persisted(),
         };
     }
-    let catalog_epoch = if ReaderSource::from_book_id(state.book_id).is_sd() {
+    let catalog_epoch = if is_sd {
         active_book_fence(state)
     } else {
         None
@@ -5805,11 +5808,13 @@ impl ReaderState {
                 } else {
                     next.view = AppView::Reading;
                     next.book_id = 1;
-                    next.chapter = 0;
-                    next.page = 0;
-                    next.selection = 0;
+                    if sd_book {
+                        next.chapter = 0;
+                        next.page = 0;
+                        next.active_book_epoch = None;
+                    }
+                    next.selection = next.chapter;
                     next.touch_viewport_start = 0;
-                    next.active_book_epoch = None;
                     next
                 }
             }
@@ -15562,6 +15567,18 @@ mod tests {
             }
         ));
 
+        // Even while the TouchFirst SD session is still considered live, edits in
+        // Settings route through StoreSettings (unfenced) so a dropped Scanned
+        // cannot discard preference changes.
+        let mut live_settings = active;
+        live_settings.view = AppView::Settings;
+        live_settings.refresh_policy = RefreshPolicy::FullEveryTen;
+        assert!(matches!(
+            store_progress_command(&live_settings),
+            StorageCommand::StoreSettings { state }
+                if state.refresh_policy == RefreshPolicy::FullEveryTen as u8
+        ));
+
         let mut bezel = active;
         bezel.input_model = UiInputModel::BezelKeys;
         assert!(matches!(
@@ -15663,6 +15680,30 @@ mod tests {
         assert_eq!(fallback_builtin.chapter, 0);
         assert_eq!(fallback_builtin.page, 0);
         assert_eq!(fallback_builtin.active_book_epoch, None);
+
+        // Continuing an already-open built-in book with library_count == 0
+        // preserves its current chapter rather than resetting to chapter 0.
+        let mut builtin_ch2 = fallback_builtin;
+        builtin_ch2.chapter = 2;
+        builtin_ch2.selection = 2;
+        let builtin_home = builtin_ch2.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Home,
+                frame_epoch: 1,
+            },
+        );
+        let builtin_continued = builtin_home.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Reading),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(builtin_continued.view, AppView::Reading);
+        assert_eq!(builtin_continued.book_id, 1);
+        assert_eq!(builtin_continued.chapter, 2);
+        assert_eq!(builtin_continued.selection, 2);
     }
 
     #[cfg(feature = "touch-ui")]

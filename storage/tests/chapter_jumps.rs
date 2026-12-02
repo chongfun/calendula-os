@@ -1195,6 +1195,13 @@ fn touch_first_settings_remain_durable_after_sd_session_invalidation() {
         device.task.pending_settings.is_some(),
         "failed StoreSettings write must retain pending_settings"
     );
+    // While the card still refuses writes and no reading progress is owed,
+    // sleep flush still returns true (best-effort) while retaining pending_settings
+    // until writes succeed.
+    assert!(device
+        .task
+        .flush_pending_progress(&mut device.card, &mut device.store));
+    assert!(device.task.pending_settings.is_some());
 
     card.disk.refuse_next_writes(0);
     assert!(device
@@ -1206,6 +1213,28 @@ fn touch_first_settings_remain_durable_after_sd_session_invalidation() {
     assert_eq!(woken.app.refresh_policy, expected_policy);
     assert_eq!(woken.app.chapter, saved_chapter);
     assert_eq!(woken.app.page, saved_page);
+
+    // Even when Scanned was dropped so the app still considers Second Book current
+    // (old epoch), editing RefreshPolicy in Settings routes via StoreSettings and
+    // persists across reboot without losing the saved chapter/page.
+    let mut dropped_device = Device::wake(&card);
+    dropped_device.app.input_model = app_core::UiInputModel::TouchFirst;
+    card.put("BOOKS/000-Early.epub", &epub("Early Book", 4, 2));
+    dropped_device.run_refresh_dropping_scanned();
+    assert!(!dropped_device.app.has_stale_touch_sd_book());
+    dropped_device.touch(app_core::touch::UiAction::Home);
+    dropped_device.touch(app_core::touch::UiAction::OpenView(AppView::Settings));
+    dropped_device.touch(app_core::touch::UiAction::ActivateSetting(
+        app_core::SettingKey::RefreshPolicy,
+    ));
+    let expected_dropped_policy = dropped_device.app.refresh_policy;
+    assert_ne!(expected_dropped_policy, expected_policy);
+    dropped_device.settle();
+    dropped_device.sleep();
+    let woken_after_drop = Device::wake(&card);
+    assert_eq!(woken_after_drop.app.refresh_policy, expected_dropped_policy);
+    assert_eq!(woken_after_drop.app.chapter, saved_chapter);
+    assert_eq!(woken_after_drop.app.page, saved_page);
 }
 
 #[test]
@@ -1289,6 +1318,37 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.font_size, display::font::FontSize::Large);
     assert_eq!(device.app.active_book_epoch, active_epoch);
+
+    // Conversely, if storage already rebuilt to a newer epoch (with Scanned
+    // dropped), a card read refusal must NOT mask the epoch mismatch.
+    card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
+    device.run_refresh_dropping_scanned();
+    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
+        app_core::ReadingOverlay::TouchTypeSheet,
+    ));
+    let mismatch_log_before = device.log.len();
+    card.disk.refuse_read_in(Some(0));
+    device.touch(app_core::touch::UiAction::SetSetting {
+        key: app_core::SettingKey::FontSize,
+        value: app_core::SettingValue::FontSize(display::font::FontSize::Small),
+    });
+    card.disk.refuse_read_in(None);
+    assert!(
+        device.log[mismatch_log_before..]
+            .iter()
+            .any(|event| matches!(
+                event,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    catalog_epoch: Some(_),
+                    ..
+                }
+            )),
+        "read refusal must not mask epoch mismatch: {:?}",
+        &device.log[mismatch_log_before..]
+    );
+    assert_eq!(device.app.view, AppView::Library);
+    assert_eq!(device.app.active_book_epoch, None);
 }
 
 #[cfg(feature = "touch-ui")]
@@ -1307,11 +1367,11 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     device.settle();
     assert_eq!(device.app.view, AppView::Chapters);
 
-    // Keep selection = 2 while TouchFirst viewport moves to 280.
+    // Keep selection = 2 while TouchFirst viewport moves to 280 in portrait.
+    device.app.orientation = app_core::DisplayOrientation::PortraitButtonsLeft;
     device.app.selection = 2;
     device.app.touch_viewport_start = 280;
-    let portrait = app_core::is_portrait(device.app.orientation);
-    let rows = app_core::touch_toc_visible_rows(portrait);
+    let rows = app_core::touch_toc_visible_rows(true);
     assert!(storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
@@ -1343,10 +1403,32 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     }; storage::views::MAX_UI_CHAPTERS];
     let model =
         storage::views::ui_model(request, &device.store, &mut library_entries, &mut chapters);
-    let first_chapter = model
-        .chapters
+    let first_idx = 280usize
+        .checked_sub(usize::from(model.chapters_window_start))
+        .expect("window covers chapter 280");
+    assert_eq!(model.chapters[first_idx].chapter, 280);
+    assert_eq!(model.chapters[first_idx].title, "Chapter 281");
+
+    // Render the page + hit map and tap row 0 to confirm the rendered first row
+    // is chapter 280 (and jumps there rather than selection 2).
+    let mut fb = display::fb::Framebuffer::new();
+    let mut hit_map = ui::hit_map::HitMap::EMPTY;
+    ui::app_render::render_request_with_hit_map(&mut fb, request, &model, &mut hit_map);
+    let row0 = hit_map
+        .targets()
         .iter()
-        .find(|item| item.chapter == 280)
-        .expect("TouchFirst ui_model must cover touch_viewport_start row 280");
-    assert_eq!(first_chapter.title, "Chapter 281");
+        .find_map(|t| match t.tap {
+            Some(
+                action @ app_core::touch::UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            ) => Some(action),
+            _ => None,
+        })
+        .expect("rendered row 0 touch target");
+    device.touch(row0);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.chapter, 280);
 }
