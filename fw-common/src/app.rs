@@ -45,6 +45,44 @@ pub async fn run_with_options(
     frontlight_available: bool,
     wake_into_reading: bool,
 ) {
+    #[cfg(feature = "touch-ui")]
+    {
+        run_with_input_model(
+            initial_ssid,
+            frontlight_available,
+            wake_into_reading,
+            app_core::UiInputModel::BezelKeys,
+        )
+        .await;
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    run_inner(initial_ssid, frontlight_available, wake_into_reading).await;
+}
+
+/// [`run_with_options`], selecting the board-fixed [`app_core::UiInputModel`]
+/// before boot render or wake restore.
+#[cfg(feature = "touch-ui")]
+pub async fn run_with_input_model(
+    initial_ssid: Option<app_core::WifiSsid>,
+    frontlight_available: bool,
+    wake_into_reading: bool,
+    input_model: app_core::UiInputModel,
+) {
+    run_inner(
+        initial_ssid,
+        frontlight_available,
+        wake_into_reading,
+        input_model,
+    )
+    .await;
+}
+
+async fn run_inner(
+    initial_ssid: Option<app_core::WifiSsid>,
+    frontlight_available: bool,
+    wake_into_reading: bool,
+    #[cfg(feature = "touch-ui")] input_model: app_core::UiInputModel,
+) {
     crate::runtime_log!("app: started");
     let ctx = reducer_context();
     let base = if wake_into_reading {
@@ -53,6 +91,10 @@ pub async fn run_with_options(
         ReaderState::boot()
     };
     let mut state = base.with_frontlight_available(frontlight_available);
+    #[cfg(feature = "touch-ui")]
+    {
+        state = state.with_input_model(input_model);
+    }
     // A late frontlight restore must not undo settings changed while boot
     // storage was still loading. Only user edits set this one-way guard.
     let mut frontlight_changed_since_boot = false;
@@ -895,22 +937,7 @@ fn touch_first_input_owes_render(
     dispatched_any_command: bool,
     frame_usable: bool,
 ) -> bool {
-    if !frame_usable {
-        return true;
-    }
-    if previous.input_model != app_core::UiInputModel::TouchFirst
-        || next.input_model != app_core::UiInputModel::TouchFirst
-    {
-        return true;
-    }
-    if dispatched_any_command {
-        return true;
-    }
-    let mut prev_req = previous.render_request(RenderKind::Page);
-    let mut next_req = next.render_request(RenderKind::Page);
-    prev_req.last_button = None;
-    next_req.last_button = None;
-    prev_req != next_req
+    app_core::touch_first_input_owes_render(previous, next, dispatched_any_command, frame_usable)
 }
 
 #[cfg(not(feature = "touch-ui"))]
@@ -1598,6 +1625,8 @@ async fn send_render(kind: RenderKind, state: &ReaderState, next_page: &mut Next
         state.page,
         state.selection,
     );
+    #[cfg(all(feature = "bench-selftest", feature = "touch-ui"))]
+    crate::bench_selftest::publish_touch_navigation(state, reducer_context());
     let mut request = state.render_request(kind);
     request.requested_at_ms = Instant::now().as_millis();
     DISPLAY_COMMANDS
@@ -3036,5 +3065,25 @@ mod frontlight_progress_tests {
         assert_eq!(pending.view, AppView::Library);
         assert_eq!(pending.catalog_epoch, 9);
         assert_eq!(pending.active_book_epoch, None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_wireless_done_from_credentials_saved_requests_sync_exit() {
+        let mut state = ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+        state.view = AppView::Wireless;
+        state.sync_status = crate::SyncStatus::CredentialsSaved;
+        let next = state.apply_input(
+            ReducerContext::new(1, 3),
+            InputEvent::Touch {
+                action: app_core::touch::UiAction::Back,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(next.view, AppView::Home);
+        assert_eq!(
+            super::sync_command_for_transition(&state, &next),
+            Some(crate::SyncCommand::Exit)
+        );
     }
 }

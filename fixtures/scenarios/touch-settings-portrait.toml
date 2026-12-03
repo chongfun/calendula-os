@@ -1,0 +1,21 @@
+# TouchFirst Settings page 1 in portrait with Custom typeface enabled.
+input_model = "touch-first"
+frontlight = true
+custom_font = true
+
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+touch_viewport_start = 0

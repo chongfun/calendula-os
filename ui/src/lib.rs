@@ -20,6 +20,8 @@ pub mod layout;
 pub mod qr_generated;
 pub mod reading;
 pub mod render;
+#[cfg(feature = "touch-ui")]
+pub mod touch_render;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiView {
@@ -228,6 +230,14 @@ pub struct UiShell<'a> {
     #[cfg(feature = "touch-ui")]
     pub input_model: UiInputModel,
     #[cfg(feature = "touch-ui")]
+    pub touch_return_origin: app_core::ReturnOrigin,
+    #[cfg(feature = "touch-ui")]
+    pub touch_home_continue: app_core::TouchHomeContinue,
+    #[cfg(feature = "touch-ui")]
+    pub custom_font_available: bool,
+    #[cfg(feature = "touch-ui")]
+    pub touch_library_in_folder: bool,
+    #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
 }
 
@@ -284,6 +294,14 @@ mod tests {
             library_rescan_percent: None,
             #[cfg(feature = "touch-ui")]
             input_model: UiInputModel::BezelKeys,
+            #[cfg(feature = "touch-ui")]
+            touch_return_origin: app_core::ReturnOrigin::Home,
+            #[cfg(feature = "touch-ui")]
+            touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
+            #[cfg(feature = "touch-ui")]
+            custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,
         };

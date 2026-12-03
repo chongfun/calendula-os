@@ -32,7 +32,7 @@ const DEFAULT_PHYSICAL_CONTEXT: u32 = pack_physical_context(PhysicalButtonContex
     view: AppView::Home,
     orientation: DisplayOrientation::PortraitButtonsLeft,
     front_buttons: FrontButtons::PagesRight,
-    input_model: app_core::UiInputModel::BezelKeys,
+    input_model: board::INPUT_MODEL,
 });
 static PHYSICAL_BUTTON_CONTEXT: AtomicU32 = AtomicU32::new(DEFAULT_PHYSICAL_CONTEXT);
 

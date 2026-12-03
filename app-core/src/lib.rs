@@ -735,6 +735,19 @@ pub enum ReturnOrigin {
     Reading = 1,
 }
 
+/// Authoritative Home primary-action capability for `TouchFirst` rendering.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchHomeContinue {
+    ResumeBook = 0,
+    #[default]
+    OpenGuide = 1,
+    ChooseFromLibrary = 2,
+    Unavailable = 3,
+    RetryBook = 4,
+}
+
 /// Typed identifier for a setting row in Settings / Reading Type sheet.
 #[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -857,6 +870,14 @@ pub struct RenderRequest {
     pub chapters_expanded: Option<u16>,
     #[cfg(feature = "touch-ui")]
     pub input_model: UiInputModel,
+    #[cfg(feature = "touch-ui")]
+    pub touch_return_origin: ReturnOrigin,
+    #[cfg(feature = "touch-ui")]
+    pub touch_home_continue: TouchHomeContinue,
+    #[cfg(feature = "touch-ui")]
+    pub custom_font_available: bool,
+    #[cfg(feature = "touch-ui")]
+    pub touch_library_in_folder: bool,
     /// Aligned first-row index of the current paginated list view (`TouchFirst`).
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
@@ -3804,6 +3825,13 @@ impl ReaderState {
         self
     }
 
+    /// Selects the board-fixed [`UiInputModel`] before boot render or restore.
+    #[cfg(feature = "touch-ui")]
+    pub const fn with_input_model(mut self, input_model: UiInputModel) -> Self {
+        self.input_model = input_model;
+        self
+    }
+
     /// The saved network's name; empty when none is saved.
     pub fn wifi_ssid(&self) -> &str {
         core::str::from_utf8(&self.wifi_ssid[..self.wifi_ssid_len.min(32) as usize]).unwrap_or("")
@@ -3902,15 +3930,13 @@ impl ReaderState {
                         return next;
                     }
                     match self.reading_overlay {
-                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
+                        ReadingOverlay::None
+                        | ReadingOverlay::TouchHub
+                        | ReadingOverlay::BezelSheet => {
                             next.reading_overlay = ReadingOverlay::None;
                             next.turn_forward(ctx)
                         }
                         ReadingOverlay::TouchTypeSheet => next,
-                        ReadingOverlay::BezelSheet => {
-                            next.reading_overlay = ReadingOverlay::None;
-                            next
-                        }
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -3925,15 +3951,13 @@ impl ReaderState {
                         return next;
                     }
                     match self.reading_overlay {
-                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
+                        ReadingOverlay::None
+                        | ReadingOverlay::TouchHub
+                        | ReadingOverlay::BezelSheet => {
                             next.reading_overlay = ReadingOverlay::None;
                             next.turn_backward(ctx)
                         }
                         ReadingOverlay::TouchTypeSheet => next,
-                        ReadingOverlay::BezelSheet => {
-                            next.reading_overlay = ReadingOverlay::None;
-                            next
-                        }
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -5173,6 +5197,14 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             input_model: self.input_model,
             #[cfg(feature = "touch-ui")]
+            touch_return_origin: self.touch_effective_return_origin(),
+            #[cfg(feature = "touch-ui")]
+            touch_home_continue: self.touch_home_continue(),
+            #[cfg(feature = "touch-ui")]
+            custom_font_available: self.custom_font_available,
+            #[cfg(feature = "touch-ui")]
+            touch_library_in_folder: self.library_depth > 0,
+            #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
             sync_status: self.sync_status,
             wifi_ssid: self.wifi_ssid,
@@ -5390,6 +5422,59 @@ impl ReaderState {
         self.read_request_pending = false;
         if self.has_stale_touch_sd_book() {
             self.invalidate_stale_reading_session(ctx);
+        }
+    }
+
+    /// Authoritative Home primary-action capability for `TouchFirst` rendering.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_home_continue(&self) -> TouchHomeContinue {
+        let sd_book = ReaderSource::from_book_id(self.book_id).is_sd();
+        let stale = self.has_stale_touch_sd_book();
+        if sd_book && !stale {
+            if self.book_unreadable() {
+                TouchHomeContinue::RetryBook
+            } else {
+                TouchHomeContinue::ResumeBook
+            }
+        } else if self.library_count > 0 {
+            TouchHomeContinue::ChooseFromLibrary
+        } else if self.book_unreadable() {
+            TouchHomeContinue::Unavailable
+        } else {
+            TouchHomeContinue::OpenGuide
+        }
+    }
+
+    /// Authoritative return destination for `TouchFirst` subview Back headers.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_effective_return_origin(&self) -> ReturnOrigin {
+        match self.view {
+            AppView::Library => {
+                if self.library_return_origin == ReturnOrigin::Reading
+                    && !self.has_stale_touch_sd_book()
+                {
+                    ReturnOrigin::Reading
+                } else {
+                    ReturnOrigin::Home
+                }
+            }
+            AppView::Settings => {
+                if self.settings_return_origin == ReturnOrigin::Reading
+                    && !self.has_stale_touch_sd_book()
+                {
+                    ReturnOrigin::Reading
+                } else {
+                    ReturnOrigin::Home
+                }
+            }
+            AppView::Chapters => {
+                if self.has_stale_touch_sd_book() {
+                    ReturnOrigin::Home
+                } else {
+                    ReturnOrigin::Reading
+                }
+            }
+            AppView::Home | AppView::Reading | AppView::Wireless => ReturnOrigin::Home,
         }
     }
 
@@ -5956,8 +6041,9 @@ impl ReaderState {
         false
     }
 
+    /// Map a visible Contents row to its absolute chapter identity.
     #[cfg(feature = "touch-ui")]
-    fn resolve_visible_chapter_row(&self, ctx: ReducerContext, row: u8) -> Option<u16> {
+    pub fn resolve_visible_chapter_row(&self, ctx: ReducerContext, row: u8) -> Option<u16> {
         let touch_first = self.input_model == UiInputModel::TouchFirst;
         let portrait = is_portrait(self.orientation);
         let visible_rows = if touch_first {
@@ -6143,25 +6229,35 @@ impl ReaderState {
                 next
             }
             touch::UiAction::PagePrev => {
-                if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                if self.view == AppView::Reading
+                    && (self.reading_overlay.is_none()
+                        || (self.input_model == UiInputModel::TouchFirst
+                            && self.reading_overlay == ReadingOverlay::BezelSheet))
+                {
+                    let mut next = self;
                     if self.has_stale_touch_sd_book() {
-                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    self.turn_backward(ctx)
+                    next.reading_overlay = ReadingOverlay::None;
+                    next.turn_backward(ctx)
                 } else {
                     self
                 }
             }
             touch::UiAction::PageNext => {
-                if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                if self.view == AppView::Reading
+                    && (self.reading_overlay.is_none()
+                        || (self.input_model == UiInputModel::TouchFirst
+                            && self.reading_overlay == ReadingOverlay::BezelSheet))
+                {
+                    let mut next = self;
                     if self.has_stale_touch_sd_book() {
-                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    self.turn_forward(ctx)
+                    next.reading_overlay = ReadingOverlay::None;
+                    next.turn_forward(ctx)
                 } else {
                     self
                 }
@@ -6177,7 +6273,9 @@ impl ReaderState {
                 }
                 let mut next = self;
                 if self.view == AppView::Reading
-                    && (!overlay.is_bezel_sheet() || is_portrait(self.orientation))
+                    && (!overlay.is_bezel_sheet()
+                        || is_portrait(self.orientation)
+                        || self.input_model == UiInputModel::TouchFirst)
                 {
                     next.reading_overlay = overlay;
                 }
@@ -6407,6 +6505,35 @@ impl ReaderState {
         }
         next
     }
+}
+
+/// Whether a `TouchFirst` input transition requires a panel refresh when a
+/// settled, non-overflowed frame is already displayed.
+#[cfg(feature = "touch-ui")]
+pub fn touch_first_input_owes_render(
+    previous: &ReaderState,
+    next: &ReaderState,
+    dispatched_any_command: bool,
+    frame_usable: bool,
+) -> bool {
+    if !frame_usable {
+        return true;
+    }
+    if previous.input_model != UiInputModel::TouchFirst
+        || next.input_model != UiInputModel::TouchFirst
+    {
+        return true;
+    }
+    if dispatched_any_command {
+        return true;
+    }
+    let mut prev_req = previous.render_request(RenderKind::Page);
+    let mut next_req = next.render_request(RenderKind::Page);
+    prev_req.last_button = None;
+    next_req.last_button = None;
+    prev_req.battery_percent = 0;
+    next_req.battery_percent = 0;
+    prev_req != next_req
 }
 
 #[cfg(feature = "touch-ui")]
@@ -6778,7 +6905,9 @@ fn apply_setting_value(
         (SettingKey::RefreshPolicy, SettingValue::RefreshPolicy(policy)) => {
             state.refresh_policy = policy;
         }
-        (SettingKey::Orientation, SettingValue::Orientation(orientation)) => {
+        (SettingKey::Orientation, SettingValue::Orientation(orientation))
+            if orientation != DisplayOrientation::PortraitButtonsRight =>
+        {
             state.orientation = orientation;
         }
         (SettingKey::FrontButtons, SettingValue::FrontButtons(front_buttons)) => {
@@ -14403,6 +14532,35 @@ mod tests {
 
     #[cfg(feature = "touch-ui")]
     #[test]
+    fn touch_first_injected_side_keys_turn_in_the_requested_direction() {
+        for orientation in [
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::PortraitButtonsRight,
+        ] {
+            for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+                let mut state = reading(2, 0, 10);
+                state.input_model = UiInputModel::TouchFirst;
+                state.orientation = orientation;
+                state.front_buttons = front;
+                for (action, expected) in [(Button::PageNext, 11), (Button::PagePrevious, 9)] {
+                    let key = physical_key_for(
+                        AppView::Reading,
+                        orientation,
+                        FrontButtons::PagesRight,
+                        action,
+                    )
+                    .unwrap();
+                    let turned = state.apply_input(CTX, InputEvent::button(key));
+                    assert_eq!(turned.page, expected);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
     fn touch_first_unchanged_returns_preserve_page_zero() {
         use crate::storage_loop::{OpenAction, OpenSequence};
 
@@ -16308,5 +16466,118 @@ mod tests {
         );
         assert_eq!(wrapped.view, AppView::Reading);
         assert_eq!(wrapped.catalog_epoch, 0);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_first_home_continue_return_origin_and_transitional_reading_contracts() {
+        assert!(core::mem::size_of::<touch::UiAction>() <= 4);
+        assert!(core::mem::size_of::<InputEvent>() <= 8);
+
+        let mut guide = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        assert_eq!(guide.touch_home_continue(), TouchHomeContinue::OpenGuide);
+        guide.library_count = 3;
+        assert_eq!(
+            guide.touch_home_continue(),
+            TouchHomeContinue::ChooseFromLibrary
+        );
+        guide.library_count = 0;
+        guide.unreadable_book = Some(guide.book_id);
+        assert_eq!(guide.touch_home_continue(), TouchHomeContinue::Unavailable);
+
+        let mut sd = reading(0, 1, 10).with_input_model(UiInputModel::TouchFirst);
+        sd.view = AppView::Home;
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::ResumeBook);
+        sd.unreadable_book = Some(sd.book_id);
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::RetryBook);
+        sd.library_count = 0;
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::RetryBook);
+        sd.active_book_epoch = None;
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::Unavailable);
+        sd.unreadable_book = None;
+        sd.active_book_epoch = None;
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::OpenGuide);
+        sd.library_count = 2;
+        assert_eq!(
+            sd.touch_home_continue(),
+            TouchHomeContinue::ChooseFromLibrary
+        );
+
+        // Return origin metadata reflects effective Reading vs Home and folder depth.
+        let mut reading_sd = reading(0, 1, 10).with_input_model(UiInputModel::TouchFirst);
+        let lib_from_reading = reading_sd.open_touch_view(CTX, AppView::Library);
+        let lib_req = lib_from_reading.render_request(RenderKind::Page);
+        assert_eq!(lib_req.touch_return_origin, ReturnOrigin::Reading);
+        assert!(!lib_req.touch_library_in_folder);
+        let mut in_folder = lib_from_reading;
+        in_folder.library_depth = 1;
+        assert!(
+            in_folder
+                .render_request(RenderKind::Page)
+                .touch_library_in_folder
+        );
+        in_folder.catalog_epoch = in_folder.catalog_epoch.wrapping_add(1);
+        assert_eq!(
+            in_folder
+                .render_request(RenderKind::Page)
+                .touch_return_origin,
+            ReturnOrigin::Home
+        );
+
+        // Transitional Reading overlay opens on both portrait and landscape and
+        // physical PageNext/PagePrevious dismisses it AND turns one page.
+        reading_sd.orientation = DisplayOrientation::LandscapeButtonsBottom;
+        let overlay_open = reading_sd.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::BezelSheet),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(overlay_open.reading_overlay, ReadingOverlay::BezelSheet);
+        let turned = overlay_open.apply_input(CTX, InputEvent::button(Button::PageNext));
+        assert_eq!(turned.reading_overlay, ReadingOverlay::None);
+        assert_eq!(turned.page, 11);
+        for (action, expected_page) in [
+            (touch::UiAction::PageNext, 11),
+            (touch::UiAction::PagePrev, 9),
+        ] {
+            let turned = overlay_open.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action,
+                    frame_epoch: 1,
+                },
+            );
+            assert_eq!(turned.reading_overlay, ReadingOverlay::None);
+            assert_eq!(turned.page, expected_page);
+        }
+
+        // PortraitButtonsRight cannot be selected through SetSetting.
+        let settings = reading_sd.open_touch_view(CTX, AppView::Settings);
+        let rejected = settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::Orientation,
+                    value: SettingValue::Orientation(DisplayOrientation::PortraitButtonsRight),
+                },
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(rejected.orientation, settings.orientation);
+
+        // No-op inputs with changed battery_percent / last_button owe zero renders.
+        let mut home = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        home.battery_percent = 80;
+        let ignored = home.apply_input(
+            CTX,
+            InputEvent::Sample {
+                button: Some(Button::Confirm),
+                battery_percent: 79,
+            },
+        );
+        assert!(!touch_first_input_owes_render(&home, &ignored, false, true));
+        assert!(touch_first_input_owes_render(&home, &ignored, false, false));
     }
 }

@@ -1,0 +1,110 @@
+# TouchFirst transitional Reading BezelSheet overlay in landscape.
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 380
+y = 400
+advance_ms = 60
+
+[[steps]]
+touch = "move"
+x = 140
+y = 400
+advance_ms = 20
+
+[[steps]]
+touch = "up"
+x = 140
+y = 400
+advance_ms = 20
+
+[[steps]]
+touch = "down"
+x = 444
+y = 268
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 444
+y = 268
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 40
+y = 28
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 40
+y = 28
+advance_ms = 40
+
+# In Landscape Home: dock Library slot (x=130, y=445 fits X4 416..480 and X3? Wait: 470 hits X4 416..480 and X3 464..528!)
+[[steps]]
+touch = "down"
+x = 130
+y = 470
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 130
+y = 470
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 240
+y = 92
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 92
+advance_ms = 40
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 5
+chapters = 2
+
+[[steps]]
+touch = "down"
+x = 400
+y = 240
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 240
+advance_ms = 40
+
+[expect]
+view = "Reading"
+orientation = "landscape-bottom"
+reading_sheet = true
+book_id = 2

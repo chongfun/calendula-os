@@ -51,36 +51,13 @@ const SETTINGS_ROW_STEP: i16 = 45;
 pub(crate) const MIRRORED_RAIL_X: u16 = 620;
 /// Room kept at the end of a folder row for its trailing separator, so the
 /// mark that makes it a folder is never the part that gets truncated away.
-const FOLDER_MARK_WIDTH: usize = 16;
+pub(crate) const FOLDER_MARK_WIDTH: usize = 16;
 /// Rows the Library list shows at once. Delegated to `app_core` so rendering
 /// and touch hit-testing share one definition.
 pub const fn library_visible_rows(portrait: bool) -> usize {
     app_core::library_visible_rows(portrait)
 }
 
-const fn shell_touch_first(shell: &UiShell<'_>) -> bool {
-    #[cfg(feature = "touch-ui")]
-    {
-        matches!(shell.input_model, crate::UiInputModel::TouchFirst)
-    }
-    #[cfg(not(feature = "touch-ui"))]
-    {
-        let _ = shell;
-        false
-    }
-}
-
-const fn shell_touch_viewport_start(shell: &UiShell<'_>) -> usize {
-    #[cfg(feature = "touch-ui")]
-    {
-        shell.touch_viewport_start as usize
-    }
-    #[cfg(not(feature = "touch-ui"))]
-    {
-        let _ = shell;
-        0
-    }
-}
 /// Footer baseline: 24px up from the panel's bottom edge (the X4's
 /// historical 456). Panel-relative so the taller X3 keeps its apparatus in
 /// the corner rather than floating it mid-page.
@@ -88,7 +65,7 @@ const FOOTER_Y: i16 = HEIGHT as i16 - 24;
 /// Baseline-to-baseline leading for the wrapped 46px display title,
 /// tighter than the face's default 62px line height as title blocks
 /// conventionally are.
-const TITLE_LEADING: i16 = 54;
+pub(crate) const TITLE_LEADING: i16 = 54;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ShellLayout {
@@ -209,7 +186,7 @@ fn reset_hit_map_for_shell(hit_map: &mut HitMap, shell: &UiShell<'_>, modal: Tou
 }
 
 #[cfg(feature = "touch-ui")]
-const fn app_view(view: UiView) -> app_core::AppView {
+pub(crate) const fn app_view(view: UiView) -> app_core::AppView {
     match view {
         UiView::Home => app_core::AppView::Home,
         UiView::Library => app_core::AppView::Library,
@@ -220,7 +197,7 @@ const fn app_view(view: UiView) -> app_core::AppView {
 }
 
 #[cfg(feature = "touch-ui")]
-const fn app_orientation(orientation: UiOrientation) -> app_core::DisplayOrientation {
+pub(crate) const fn app_orientation(orientation: UiOrientation) -> app_core::DisplayOrientation {
     match orientation {
         UiOrientation::LandscapeButtonsBottom => {
             app_core::DisplayOrientation::LandscapeButtonsBottom
@@ -348,9 +325,6 @@ pub fn render_shell_with_hit_map(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_
     reset_hit_map_for_shell(hit_map, shell, TouchModal::None);
     let mut sink = Some(HitMapSink { map: hit_map });
     render_shell_inner(fb, shell, &mut sink);
-    if shell_touch_first(shell) {
-        hit_map.use_touch_list_rail();
-    }
 }
 
 fn render_shell_inner(
@@ -358,6 +332,11 @@ fn render_shell_inner(
     shell: &UiShell<'_>,
     hit_map: &mut Option<HitMapSink<'_>>,
 ) {
+    #[cfg(feature = "touch-ui")]
+    if matches!(shell.input_model, crate::UiInputModel::TouchFirst) {
+        crate::touch_render::render_shell(fb, shell, hit_map.as_mut().map(|s| &mut *s.map));
+        return;
+    }
     fb.clear(true);
     match shell.view {
         UiView::Home => render_home(fb, shell, hit_map),
@@ -673,19 +652,9 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         None
     };
     let selected_in_window = selected_entry.is_some();
-    let touch_first = shell_touch_first(shell);
-    let visible_rows = if touch_first {
-        app_core::touch_library_visible_rows(layout.portrait)
-    } else {
-        library_visible_rows(layout.portrait)
-    };
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total, visible_rows)
-    } else {
-        library_scroll_start(selected_index, total, layout.portrait)
-    };
-    let selected_visible = selected_in_window
-        && (!touch_first || (selected_index >= start && selected_index < start + visible_rows));
+    let visible_rows = library_visible_rows(layout.portrait);
+    let start = library_scroll_start(selected_index, total, layout.portrait);
+    let selected_visible = selected_in_window;
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     // No label may promise an action the press will not take.
     match rail {
@@ -823,7 +792,7 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             y += ROW_STEP;
             continue;
         };
-        if !touch_first && abs == selected_index {
+        if abs == selected_index {
             selection_arrow(fb, layout, y);
         }
         // A folder wears a trailing separator, the way it does on a computer.
@@ -1021,10 +990,10 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
     finish_working_screen(fb, shell, layout);
 }
 
-const RESCAN_NOTE: &str = "updating the library\u{2026}";
-const RESCAN_RULE_WIDTH: i16 = 200;
+pub(crate) const RESCAN_NOTE: &str = "updating the library\u{2026}";
+pub(crate) const RESCAN_RULE_WIDTH: i16 = 200;
 /// Room either side of the rescan note and rule, for italic overhang.
-const RESCAN_NOTE_PAD: i16 = 8;
+pub(crate) const RESCAN_NOTE_PAD: i16 = 8;
 
 /// The note's baseline and the rule's line, straddling the footer line. The
 /// redraw clears between them, so both read them from here.
@@ -1133,7 +1102,7 @@ fn library_footer(
 }
 
 /// The sheet row label for an action.
-const fn library_action_row(action: app_core::LibraryAction) -> &'static str {
+pub(crate) const fn library_action_row(action: app_core::LibraryAction) -> &'static str {
     match action {
         app_core::LibraryAction::ClearCache => "Clear cache",
         app_core::LibraryAction::Details => "Book details",
@@ -1254,11 +1223,11 @@ const WORD_SLACK_DIVISOR: u16 = 20;
 
 /// Marks text a row or a catalog record left out: the single ellipsis
 /// glyph, which Literata draws narrower than three periods.
-const OMISSION: &str = "\u{2026}";
+pub(crate) const OMISSION: &str = "\u{2026}";
 
 /// Room for a joined catalog title: the stored prefix, an omission mark,
 /// and the stored ending.
-const JOINED_TITLE_BYTES: usize = proto::catalog::CATALOG_TITLE_BYTES
+pub(crate) const JOINED_TITLE_BYTES: usize = proto::catalog::CATALOG_TITLE_BYTES
     + OMISSION.len()
     + proto::catalog::CATALOG_TITLE_SUFFIX_BYTES;
 
@@ -1315,7 +1284,7 @@ fn title_suffix_continuation<'a>(
 /// Return the book's title as one string. A kept ending follows the prefix
 /// past their proven overlap, or after an omission mark; the returned flag
 /// says the mark is present. One string wraps a straddling word whole.
-fn joined_title<'a>(
+pub(crate) fn joined_title<'a>(
     book: &crate::UiLibraryRow<'a>,
     buf: &'a mut [u8; JOINED_TITLE_BYTES],
 ) -> (&'a str, bool) {
@@ -1476,7 +1445,7 @@ fn end_truncated<'a>(font: &BitmapFont, text: &'a str, max_w: u16) -> (&'a str, 
 
 /// Draw `text` cut at its end to `max_w`, with an omission mark when cut,
 /// and return the width drawn.
-fn draw_end_truncated(
+pub(crate) fn draw_end_truncated(
     fb: &mut Framebuffer,
     font: &BitmapFont,
     text: &str,
@@ -1497,7 +1466,7 @@ fn draw_end_truncated(
 /// A volume as the Library shows it: leading zeros and a zero fraction
 /// dropped, so a Calibre "1.0" or a padded "01" reads "1". The result is a
 /// slice of `volume`.
-fn display_volume(volume: &str) -> &str {
+pub(crate) fn display_volume(volume: &str) -> &str {
     let mut text = volume;
     if let Some((whole, fraction)) = text.split_once('.') {
         let fraction = fraction.trim_end_matches('0');
@@ -1829,22 +1798,15 @@ fn library_volume_width(font: &BitmapFont, volume: &str) -> usize {
 }
 
 /// Right-align the volume at the row's right edge and return its width.
-fn draw_library_volume(
+fn draw_library_volume_at(
     fb: &mut Framebuffer,
     font: &BitmapFont,
-    layout: ShellLayout,
+    content_right: i16,
     volume: &str,
     y: i16,
 ) -> usize {
     let width = library_volume_width(font, volume);
-    draw_text(
-        fb,
-        font,
-        volume,
-        layout.content_right - width as i16,
-        y,
-        false,
-    );
+    draw_text(fb, font, volume, content_right - width as i16, y, false);
     width
 }
 
@@ -1860,7 +1822,27 @@ fn draw_library_book(
     folder: &str,
     y: i16,
 ) {
-    let width = layout.content_width().max(0) as usize;
+    draw_library_book_in_measure(
+        fb,
+        font,
+        layout.content_x,
+        layout.content_right,
+        book,
+        folder,
+        y,
+    );
+}
+
+pub(crate) fn draw_library_book_in_measure(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    content_x: i16,
+    content_right: i16,
+    book: &crate::UiLibraryRow<'_>,
+    folder: &str,
+    y: i16,
+) {
+    let width = (content_right - content_x).max(0) as usize;
     let volume = display_volume(book.volume);
     let mut joined = [0; JOINED_TITLE_BYTES];
     if volume.is_empty() {
@@ -1881,14 +1863,14 @@ fn draw_library_book(
             gap,
             width.min(usize::from(u16::MAX)) as u16,
         );
-        let mut at = draw_text(fb, font, head, layout.content_x, y, false);
+        let mut at = draw_text(fb, font, head, content_x, y, false);
         if omitted {
             at = draw_text(fb, font, OMISSION, at, y, false);
         }
         draw_text(fb, font, tail, at, y, false);
         return;
     }
-    let column = draw_library_volume(fb, font, layout, volume, y) + LIBRARY_VOLUME_GAP;
+    let column = draw_library_volume_at(fb, font, content_right, volume, y) + LIBRARY_VOLUME_GAP;
     let (title, _) = joined_title(book, &mut joined);
     let mut shown = [0; JOINED_TITLE_BYTES];
     let title = title_without_volume(title, volume, &mut shown);
@@ -1896,7 +1878,7 @@ fn draw_library_book(
         fb,
         font,
         title_without_series_prefix(title, book, folder),
-        layout.content_x,
+        content_x,
         y,
         width.saturating_sub(column),
     );
@@ -1906,7 +1888,11 @@ fn draw_library_book(
 /// a line may also end after `_` or `-`, or before a `.` so an extension
 /// moves down whole. With no such break in the line's second half, the line
 /// ends where the measure ends.
-fn wrap_file_name<'a>(font: &BitmapFont, name: &'a str, max_w: u16) -> ([&'a str; 2], usize, bool) {
+pub(crate) fn wrap_file_name<'a>(
+    font: &BitmapFont,
+    name: &'a str,
+    max_w: u16,
+) -> ([&'a str; 2], usize, bool) {
     if measure_text(font, name) <= max_w {
         return ([name, ""], 1, false);
     }
@@ -1921,7 +1907,7 @@ fn wrap_file_name<'a>(font: &BitmapFont, name: &'a str, max_w: u16) -> ([&'a str
 }
 
 /// The label column beside Book details values in landscape.
-const DETAILS_LABEL_WIDTH: i16 = 96;
+pub(crate) const DETAILS_LABEL_WIDTH: i16 = 96;
 
 /// Draw the read-only Book details sheet: the catalog's prefix and ending
 /// joined and wrapped as one title, then the series, volume and file name
@@ -2110,18 +2096,9 @@ fn render_chapters(
         return;
     }
 
-    let touch_first = shell_touch_first(shell);
     let selected = selected_visible.min(visible_total - 1);
-    let max_rows = if touch_first {
-        app_core::touch_toc_visible_rows(layout.portrait)
-    } else {
-        toc_visible_rows(layout.portrait)
-    };
-    let start_visible = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), visible_total, max_rows)
-    } else {
-        toc_scroll_start(selected, visible_total, layout.portrait)
-    };
+    let max_rows = toc_visible_rows(layout.portrait);
+    let start_visible = toc_scroll_start(selected, visible_total, layout.portrait);
 
     // Second pass: draw rows within the visible window.
     let mut current_visible = 0usize;
@@ -2161,9 +2138,7 @@ fn render_chapters(
                 &fallback_item
             };
             if c == shell.selection as usize {
-                if !touch_first {
-                    selection_arrow(fb, layout, y);
-                }
+                selection_arrow(fb, layout, y);
                 selected_chapter_drawn = true;
             }
             draw_toc_row(fb, layout, item, c, y);
@@ -2256,24 +2231,15 @@ fn render_settings(
 ) {
     fb.clear(true);
     let layout = shell_layout(shell);
-    let touch_first = shell_touch_first(shell);
     let total_rows = usize::from(app_core::settings_item_count_for_model(
         shell.frontlight_available,
-        touch_first,
+        false,
     ));
-    let visible_rows = if touch_first {
-        app_core::touch_settings_visible_rows(layout.portrait)
-    } else {
-        app_core::settings_visible_rows(layout.portrait, shell.frontlight_available)
-    };
+    let visible_rows = app_core::settings_visible_rows(layout.portrait, shell.frontlight_available);
     let selected = (shell.selection as usize).min(total_rows.saturating_sub(1));
-    let start = if touch_first {
-        app_core::clamp_page_start(shell_touch_viewport_start(shell), total_rows, visible_rows)
-    } else {
-        app_core::list_scroll_start(selected, total_rows, visible_rows)
-    };
+    let start = app_core::list_scroll_start(selected, total_rows, visible_rows);
     let end = (start + visible_rows).min(total_rows);
-    let selected_visible = !touch_first || (selected >= start && selected < end);
+    let selected_visible = selected >= start && selected < end;
     let mut no_hit_map: Option<HitMapSink<'_>> = None;
     let _ = &mut no_hit_map;
     dash_key(fb, layout, 0, "home", false, hit_map);
@@ -2321,7 +2287,7 @@ fn render_settings(
         ),
     ];
     for (visible_idx, index) in (start..end).enumerate() {
-        let row_index = app_core::settings_row_index(index, touch_first);
+        let row_index = app_core::settings_row_index(index, false);
         let (name, value) = rows[row_index];
         index_row(
             fb,
@@ -2329,27 +2295,13 @@ fn render_settings(
             name,
             value,
             FIRST_ROW_Y + visible_idx as i16 * SETTINGS_ROW_STEP,
-            !touch_first && selected == index,
+            selected == index,
         );
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
             let (content_x0, content_x1) = content_x_span(layout);
             let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
                 + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
-            let action = if touch_first {
-                let Some(key) =
-                    app_core::setting_key_for_row(row_index, shell.frontlight_available)
-                else {
-                    continue;
-                };
-                UiAction::ActivateSetting(key)
-            } else {
-                UiAction::ListRow {
-                    view: app_core::AppView::Settings,
-                    row: visible_idx as u8,
-                    toggle_expand: false,
-                }
-            };
             sink.map.push(HitTarget::tap_only(
                 Rect::new(
                     content_x0,
@@ -2357,7 +2309,11 @@ fn render_settings(
                     content_x1.saturating_sub(content_x0),
                     SETTINGS_ROW_STEP as u16,
                 ),
-                action,
+                UiAction::ListRow {
+                    view: app_core::AppView::Settings,
+                    row: visible_idx as u8,
+                    toggle_expand: false,
+                },
             ));
         }
     }
@@ -2537,7 +2493,7 @@ fn render_wireless(
 /// needs the full four on every side (two is a Micro QR allowance), and
 /// marginal phone cameras punish anything less. Keep neighbors out of
 /// the cleared band.
-fn draw_qr(
+pub(crate) fn draw_qr(
     fb: &mut Framebuffer,
     qr: &qrcodegen_no_heap::QrCode<'_>,
     cx: i16,
@@ -2578,7 +2534,7 @@ fn draw_qr(
     }
 }
 
-fn push_ipv4(buf: &mut [u8], cursor: &mut usize, ip: [u8; 4]) {
+pub(crate) fn push_ipv4(buf: &mut [u8], cursor: &mut usize, ip: [u8; 4]) {
     for (index, octet) in ip.iter().enumerate() {
         if index > 0 {
             push_str(buf, cursor, ".");
@@ -2587,7 +2543,7 @@ fn push_ipv4(buf: &mut [u8], cursor: &mut usize, ip: [u8; 4]) {
     }
 }
 
-fn text_in(buf: &[u8], len: usize) -> &str {
+pub(crate) fn text_in(buf: &[u8], len: usize) -> &str {
     core::str::from_utf8(&buf[..len]).unwrap_or("?")
 }
 
@@ -2985,16 +2941,22 @@ fn finish_working_screen(fb: &mut Framebuffer, shell: &UiShell<'_>, layout: Shel
     draw_battery_percent(fb, layout, shell.battery_percent);
 }
 
-fn hline(fb: &mut Framebuffer, x: i16, y: i16, w: i16) {
+pub(crate) fn hline(fb: &mut Framebuffer, x: i16, y: i16, w: i16) {
     fill_rect(fb, Rect::new(x as u16, y as u16, w as u16, 1), false);
 }
 
-fn draw_text_centered(fb: &mut Framebuffer, font: &BitmapFont, text: &str, cx: i16, y: i16) {
+pub(crate) fn draw_text_centered(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    text: &str,
+    cx: i16,
+    y: i16,
+) {
     let x = cx - measure_text(font, text) as i16 / 2;
     draw_text(fb, font, text, x, y, false);
 }
 
-fn fmt_numbered_chapter(number: usize, buf: &mut [u8; 32]) -> &str {
+pub(crate) fn fmt_numbered_chapter(number: usize, buf: &mut [u8; 32]) -> &str {
     let mut cursor = 0;
     push_str(buf, &mut cursor, "Chapter ");
     push_usize(buf, &mut cursor, number);
@@ -3003,7 +2965,7 @@ fn fmt_numbered_chapter(number: usize, buf: &mut [u8; 32]) -> &str {
 
 /// Draws `text` clipped to `max_w`, and reports the width it actually took,
 /// so a caller can put something immediately after it.
-fn draw_text_truncated(
+pub(crate) fn draw_text_truncated(
     fb: &mut Framebuffer,
     font: &BitmapFont,
     text: &str,
@@ -3098,7 +3060,7 @@ pub(crate) fn fit_text<'a>(font: &BitmapFont, text: &'a str, max_w: u16) -> &'a 
     text[..end].trim_end()
 }
 
-fn push_str(buf: &mut [u8], cursor: &mut usize, value: &str) {
+pub(crate) fn push_str(buf: &mut [u8], cursor: &mut usize, value: &str) {
     for byte in value.bytes() {
         if *cursor >= buf.len() {
             return;
@@ -3108,7 +3070,7 @@ fn push_str(buf: &mut [u8], cursor: &mut usize, value: &str) {
     }
 }
 
-fn push_usize(buf: &mut [u8], cursor: &mut usize, value: usize) {
+pub(crate) fn push_usize(buf: &mut [u8], cursor: &mut usize, value: usize) {
     let mut digits = [0u8; 20];
     let mut len = 0;
     let mut value = value;
@@ -3130,7 +3092,7 @@ fn push_usize(buf: &mut [u8], cursor: &mut usize, value: usize) {
     }
 }
 
-fn refresh_policy_label(policy: UiRefreshPolicy) -> &'static str {
+pub(crate) fn refresh_policy_label(policy: UiRefreshPolicy) -> &'static str {
     match policy {
         UiRefreshPolicy::FastOnly => "fast only",
         UiRefreshPolicy::FullOnWake => "full on wake",
@@ -3138,7 +3100,7 @@ fn refresh_policy_label(policy: UiRefreshPolicy) -> &'static str {
     }
 }
 
-fn image_mode_label(mode: UiImageMode) -> &'static str {
+pub(crate) fn image_mode_label(mode: UiImageMode) -> &'static str {
     match mode {
         UiImageMode::Display => "display",
         UiImageMode::Placeholder => "placeholder",
@@ -3146,7 +3108,7 @@ fn image_mode_label(mode: UiImageMode) -> &'static str {
     }
 }
 
-fn orientation_label(orientation: UiOrientation) -> &'static str {
+pub(crate) fn orientation_label(orientation: UiOrientation) -> &'static str {
     match orientation {
         UiOrientation::LandscapeButtonsBottom => "buttons down",
         UiOrientation::LandscapeButtonsTop => "buttons up",
@@ -3169,7 +3131,7 @@ fn format_percent(pct: u8, buf: &mut [u8; 8]) -> &str {
     core::str::from_utf8(&buf[..cursor]).unwrap_or("0%")
 }
 
-fn frontlight_brightness_label(pct: u8, buf: &mut [u8; 8]) -> &str {
+pub(crate) fn frontlight_brightness_label(pct: u8, buf: &mut [u8; 8]) -> &str {
     if pct == 0 {
         "off"
     } else {
@@ -3177,7 +3139,7 @@ fn frontlight_brightness_label(pct: u8, buf: &mut [u8; 8]) -> &str {
     }
 }
 
-fn frontlight_warmth_label(pct: u8, buf: &mut [u8; 8]) -> &str {
+pub(crate) fn frontlight_warmth_label(pct: u8, buf: &mut [u8; 8]) -> &str {
     match pct.min(100) {
         0 => "cool",
         100 => "warm",
@@ -3185,7 +3147,7 @@ fn frontlight_warmth_label(pct: u8, buf: &mut [u8; 8]) -> &str {
     }
 }
 
-fn font_size_label(size: display::font::FontSize) -> &'static str {
+pub(crate) fn font_size_label(size: display::font::FontSize) -> &'static str {
     match size {
         display::font::FontSize::Small => "small",
         display::font::FontSize::Medium => "medium",
@@ -3193,7 +3155,7 @@ fn font_size_label(size: display::font::FontSize) -> &'static str {
     }
 }
 
-fn line_spacing_label(spacing: display::font::LineSpacing) -> &'static str {
+pub(crate) fn line_spacing_label(spacing: display::font::LineSpacing) -> &'static str {
     match spacing {
         display::font::LineSpacing::Compact => "compact",
         display::font::LineSpacing::Normal => "normal",
@@ -3201,21 +3163,21 @@ fn line_spacing_label(spacing: display::font::LineSpacing) -> &'static str {
     }
 }
 
-fn font_weight_label(weight: display::font::FontWeight) -> &'static str {
+pub(crate) fn font_weight_label(weight: display::font::FontWeight) -> &'static str {
     match weight {
         display::font::FontWeight::Normal => "regular",
         display::font::FontWeight::Heavy => "heavier",
     }
 }
 
-fn alignment_label(alignment: display::font::Alignment) -> &'static str {
+pub(crate) fn alignment_label(alignment: display::font::Alignment) -> &'static str {
     match alignment {
         display::font::Alignment::Justified => "justified",
         display::font::Alignment::Left => "left",
     }
 }
 
-fn font_family_label(family: display::font::FontFamily, custom_name: &str) -> &str {
+pub(crate) fn font_family_label(family: display::font::FontFamily, custom_name: &str) -> &str {
     match family {
         display::font::FontFamily::Literata => "literata",
         display::font::FontFamily::Merriweather => "merriweather",
@@ -4389,6 +4351,14 @@ mod tests {
             library_rescan_percent: percent,
             #[cfg(feature = "touch-ui")]
             input_model: crate::UiInputModel::BezelKeys,
+            #[cfg(feature = "touch-ui")]
+            touch_return_origin: app_core::ReturnOrigin::Home,
+            #[cfg(feature = "touch-ui")]
+            touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
+            #[cfg(feature = "touch-ui")]
+            custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,
         }
@@ -6161,8 +6131,8 @@ mod tests {
         );
         assert_eq!(paged.touch_viewport_start, 5);
 
-        // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10
-        // while stale selection = 2 is offscreen, Open must not expose a Confirm target.
+        // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10,
+        // rows 10..14 are rendered regardless of stale selection = 2.
         let lib_offscreen = UiShell {
             view: UiView::Library,
             input_model: crate::UiInputModel::TouchFirst,
@@ -6180,19 +6150,19 @@ mod tests {
         assert!(
             !map.targets()
                 .iter()
-                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
-            "Open rail target must be omitted in TouchFirst when selection is outside the viewport"
+                .any(|t| matches!(t.tap, Some(UiAction::LegacyButton(_)))),
+            "TouchFirst Library must not emit LegacyButton targets"
         );
-        let lib_onscreen = UiShell {
-            selection: 10,
-            ..lib_offscreen
-        };
-        render_shell_with_hit_map(&mut fb, &lib_onscreen, &mut map);
         assert!(
-            map.targets()
-                .iter()
-                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
-            "Open rail target must be present in TouchFirst when selection is visible"
+            map.targets().iter().any(|t| {
+                t.tap
+                    == Some(UiAction::ListRow {
+                        view: app_core::AppView::Library,
+                        row: 0,
+                        toggle_expand: false,
+                    })
+            }),
+            "Row 0 target must be present in TouchFirst Library"
         );
 
         // Landscape Chapters shows 6 rows/page starting at viewport start 6.
@@ -6209,6 +6179,7 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
         };
+        fb.set_frame(display::fb::FbFrame::Landscape);
         render_shell_with_hit_map(&mut fb, &toc_shell, &mut map);
         let toc_rows: Vec<u8> = map
             .targets()
@@ -6263,12 +6234,13 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
         };
+        fb.set_frame(display::fb::FbFrame::Portrait);
         render_shell_with_hit_map(&mut fb, &deep_toc_shell, &mut map);
         assert!(
-            map.targets()
+            !map.targets()
                 .iter()
-                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
-            "Open target must stay active when selected chapter is visible in TouchFirst"
+                .any(|t| matches!(t.tap, Some(UiAction::LegacyButton(_)))),
+            "TouchFirst Contents must not emit LegacyButton targets"
         );
         let row1_action = map
             .targets()
@@ -6313,15 +6285,17 @@ mod tests {
             library_rescanning: false,
             ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
         };
+        fb.set_frame(display::fb::FbFrame::Portrait);
         render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
-        let settings_keys: Vec<app_core::SettingKey> = map
+        let mut settings_keys: Vec<app_core::SettingKey> = map
             .targets()
             .iter()
             .filter_map(|t| match t.tap {
-                Some(UiAction::ActivateSetting(key)) => Some(key),
+                Some(UiAction::SetSetting { key, .. }) => Some(key),
                 _ => None,
             })
             .collect();
+        settings_keys.dedup();
         let previous = map
             .targets()
             .iter()
@@ -6330,7 +6304,7 @@ mod tests {
                     .tap
                     .filter(|action| *action == UiAction::ListPagePrev)
             })
-            .expect("touch Settings previous-page rail");
+            .expect("touch Settings previous-page footer");
         let mut state = app_core::ReaderState::boot();
         state.input_model = app_core::UiInputModel::TouchFirst;
         state.view = app_core::AppView::Settings;
@@ -6357,8 +6331,8 @@ mod tests {
         assert!(
             !map.targets()
                 .iter()
-                .any(|t| t.tap == Some(UiAction::LegacyButton(app_core::Button::Confirm))),
-            "Change rail target must be omitted in TouchFirst Settings when selection (0) is offscreen"
+                .any(|t| matches!(t.tap, Some(UiAction::LegacyButton(_)))),
+            "TouchFirst Settings must not emit LegacyButton targets"
         );
     }
 }

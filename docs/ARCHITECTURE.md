@@ -819,9 +819,13 @@ library events, restore events, orientation, refresh policy, and render requests
 from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
-(keeping C3 builds unchanged with `RenderRequest` at 112 bytes; adding
-`input_model` and `touch_viewport_start` on `touch-ui` builds, while `fw-s3`
-currently boots in `BezelKeys` until touch shell layouts land), a 1-byte
+(keeping C3 builds unchanged on `BezelKeys` with `RenderRequest` at 112 bytes;
+`touch-ui` builds hold `input_model`, `touch_viewport_start`, and four
+single-byte shell metadata fields `touch_return_origin`,
+`touch_home_continue`, `custom_font_available`, and `touch_library_in_folder`
+packed inside existing struct padding so `RenderRequest` stays 120 bytes,
+while `fw-s3` activates `TouchFirst` via `board::INPUT_MODEL` on both cold boot
+and wake-into-reading before initial restore/render), a 1-byte
 `ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
 across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 `InputEvent::HomeTap` for touch-first Home key routing, `ReturnOrigin`
@@ -829,7 +833,23 @@ across `ReaderState` and `RenderRequest` in place of the old boolean sheet flag,
 `library_return_without_open` and `settings_return_to_reading` skipping `row_open`
 close-out when returning to an unchanged reading book while still fencing
 `OpenBook` to the active book's `catalog_epoch` so storage refuses stale indices
-if the catalog changed). An unchanged-layout Library or Settings return
+if the catalog changed). When `TouchFirst` is active, `ui::touch_render` draws
+the full-measure Imprint touch shell across `Home`, `Library`, `Chapters`,
+`Settings`, and `Wireless` with renderer-owned `HitMap` invariants (all interactive
+targets `>= 56x56`, header back/up/home/close/cancel/done targets `>= 64x56`,
+pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56`, strict modal
+isolation, and no `LegacyButton` bindings), while transitional Reading keeps
+left/right tap and horizontal swipe page turns plus a center-tap 4-button
+`BezelSheet` strip (`HOME`, `LIBRARY`, `CONTENTS`, `CLOSE`) in both portrait and
+landscape (dismissed cleanly by outside taps, by horizontal swipes or
+physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the overlay before
+returning Home) until the final reader hub lands. Firmware and emulators gate
+`TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
+whitespace taps, disabled/current controls, boundary swipes, and ignored
+physical keys owe zero refreshes when the current frame is usable and no
+command was dispatched, and both native (`--input-model touch-first`)
+and web (`?model=touch-first`) emulators expose explicit model selection alongside
+the `BezelKeys` default. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:
 `resume_at_start: false` prevents the open sequence from interpreting zero
 as a request to load an older saved place. The exact return also preserves
@@ -2227,7 +2247,7 @@ fw_c3::reader_store        bounded loaded-book/library state shared by cache and
 fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
-fw_s3::board               X4 Pro pin map, frontlight curve, and deep-sleep pad contract
+fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT, active_driver_token)
 fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8279-x4)

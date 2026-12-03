@@ -25,11 +25,21 @@ pub struct Scenario {
     /// Optional scenario-wide override for `GestureConfig::edge_slide_enabled`.
     #[serde(default)]
     edge_slide: Option<bool>,
+    /// Optional scenario-wide input model (`bezel-keys` | `touch-first`).
+    #[serde(default)]
+    input_model: Option<String>,
+    /// Optional scenario-wide frontlight availability (`true` | `false`).
+    #[serde(default)]
+    frontlight: Option<bool>,
+    /// Optional scenario-wide custom font availability (`true` | `false`).
+    #[serde(default)]
+    custom_font: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Step {
     button: Option<String>,
+    home_tap: Option<bool>,
     touch: Option<String>,
     x: Option<u16>,
     y: Option<u16>,
@@ -97,12 +107,32 @@ struct Expect {
     sync_status: Option<String>,
     last_gesture: Option<String>,
     touch_phase: Option<String>,
+    touch_viewport_start: Option<u16>,
+    refresh_count: Option<u64>,
 }
 
 impl Scenario {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(path)?;
         Ok(toml::from_str(&text)?)
+    }
+
+    pub fn input_model(
+        &self,
+        fallback: app_core::UiInputModel,
+    ) -> Result<app_core::UiInputModel, String> {
+        match self.input_model.as_deref() {
+            Some(value) => crate::parse_input_model(value),
+            None => Ok(fallback),
+        }
+    }
+
+    pub fn frontlight(&self, fallback: bool) -> bool {
+        self.frontlight.unwrap_or(fallback)
+    }
+
+    pub fn custom_font(&self) -> Option<bool> {
+        self.custom_font
     }
 
     /// Apply the storage-hold setting and scripted steps to the emulator,
@@ -139,6 +169,9 @@ impl Scenario {
             }
             if let Some(button) = &step.button {
                 emu.input(parse_button(button)?);
+            }
+            if step.home_tap == Some(true) {
+                emu.home_tap();
             }
             if let Some(library) = &step.library {
                 // A settling event has to name the request it answers, and
@@ -413,6 +446,12 @@ impl Scenario {
             if !expected.eq_ignore_ascii_case(actual) {
                 return Err(format!("expected touch_phase {expected:?}, got {actual:?}"));
             }
+        }
+        if let Some(expected) = self.expect.touch_viewport_start {
+            expect_eq("touch_viewport_start", expected, state.touch_viewport_start)?;
+        }
+        if let Some(expected) = self.expect.refresh_count {
+            expect_eq("refresh_count", expected, emu.refresh_count())?;
         }
         Ok(())
     }

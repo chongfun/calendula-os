@@ -1,0 +1,40 @@
+# TouchFirst Library Actions Sheet summoned by long-press hold on row 1.
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+touch = "down"
+x = 80
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 80
+y = 768
+advance_ms = 40
+
+[[steps]]
+library = "Scanned"
+count = 5
+
+[[steps]]
+touch = "down"
+x = 240
+y = 148
+advance_ms = 60
+
+[[steps]]
+touch = "tick"
+advance_ms = 520
+
+[[steps]]
+touch = "up"
+x = 240
+y = 148
+advance_ms = 30
+
+[expect]
+view = "Library"
+library_menu = "Sheet"
+library_count = 5

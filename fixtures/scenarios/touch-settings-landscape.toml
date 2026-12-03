@@ -1,0 +1,50 @@
+# TouchFirst Settings page 2 in landscape (Refresh, Orientation, Images, Frontlight, Warmth).
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 380
+y = 400
+advance_ms = 60
+
+[[steps]]
+touch = "move"
+x = 140
+y = 400
+advance_ms = 20
+
+[[steps]]
+touch = "up"
+x = 140
+y = 400
+advance_ms = 20
+
+[[steps]]
+touch = "down"
+x = 444
+y = 268
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 444
+y = 268
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "landscape-bottom"
+touch_viewport_start = 5

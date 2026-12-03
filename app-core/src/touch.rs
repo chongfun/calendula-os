@@ -847,6 +847,30 @@ impl SwipePolicy {
         down: Some(UiAction::DismissLibraryModal),
     };
 
+    pub const READING_TOUCH: Self = Self {
+        left: Some(UiAction::PageNext),
+        right: Some(UiAction::PagePrev),
+        up: None,
+        down: None,
+    };
+
+    pub const fn list_paging(has_prev: bool, has_next: bool) -> Self {
+        Self {
+            left: if has_next {
+                Some(UiAction::ListPageNext)
+            } else {
+                None
+            },
+            right: if has_prev {
+                Some(UiAction::ListPagePrev)
+            } else {
+                None
+            },
+            up: None,
+            down: None,
+        }
+    }
+
     pub const fn action_for(self, direction: SwipeDirection) -> Option<UiAction> {
         match direction {
             SwipeDirection::Left => self.left,
@@ -994,34 +1018,6 @@ impl HitMap {
 
     pub const fn overflowed(&self) -> bool {
         self.overflowed
-    }
-
-    /// The temporary touch list rail shares the legacy geometry, not its
-    /// cursor semantics. Keep sheet controls as legacy actions.
-    pub fn use_touch_list_rail(&mut self) {
-        let list = matches!(
-            self.view,
-            crate::AppView::Library | crate::AppView::Chapters | crate::AppView::Settings
-        );
-        if !list {
-            return;
-        }
-        for target in &mut self.targets[..usize::from(self.len)] {
-            target.tap = match target.tap {
-                Some(UiAction::LegacyButton(crate::Button::Back)) => Some(UiAction::Back),
-                Some(UiAction::LegacyButton(crate::Button::Previous))
-                    if self.modal == TouchModal::None =>
-                {
-                    Some(UiAction::ListPagePrev)
-                }
-                Some(UiAction::LegacyButton(crate::Button::Next))
-                    if self.modal == TouchModal::None =>
-                {
-                    Some(UiAction::ListPageNext)
-                }
-                other => other,
-            };
-        }
     }
 
     pub fn targets(&self) -> &[HitTarget] {

@@ -650,20 +650,24 @@
           wasm: "x3_web_emulator.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
           pageTurn: "~424 ms measured, 379 ms panel busy", busyMs: 379 },
   };
-  const boardParam = new URLSearchParams(location.search).get("board");
+  const searchParams = new URLSearchParams(location.search);
+  const boardParam = searchParams.get("board");
   const board = BOARDS[boardParam] ? boardParam : "x3";
   const cfg = BOARDS[board];
   const WIDTH = cfg.w, HEIGHT = cfg.h;
-  const touchEnabled = ["1", "true"].includes(
-    new URLSearchParams(location.search).get("touch") || "",
+  const modelParam = (searchParams.get("model") || "").toLowerCase();
+  const touchFirstModel = modelParam === "touch-first" || modelParam === "touch_first";
+  const touchEnabled = touchFirstModel || ["1", "true"].includes(
+    searchParams.get("touch") || "",
   );
-  if (touchEnabled) {
-    const touchParam = new URLSearchParams(location.search).get("touch");
+  if (touchEnabled || modelParam) {
+    const touchParam = searchParams.get("touch");
     for (const id of ["sw-x3", "sw-x4"]) {
       const link = document.getElementById(id);
       if (!link) continue;
       const url = new URL(link.getAttribute("href"), location.href);
-      url.searchParams.set("touch", touchParam);
+      if (touchParam !== null) url.searchParams.set("touch", touchParam);
+      if (modelParam) url.searchParams.set("model", modelParam);
       link.setAttribute("href", url.search);
     }
   }
@@ -756,6 +760,12 @@
   );
   const wasm = instance.exports;
   wasm.x4_boot();
+  if (touchFirstModel && typeof wasm.x4_set_input_model === "function") {
+    wasm.x4_set_input_model(1);
+    if (typeof wasm.x4_set_frontlight_available === "function") {
+      wasm.x4_set_frontlight_available(1);
+    }
+  }
 
   // Hand a fetched body to the wasm: stage a buffer, copy, commit. The
   // memory view is taken after x4_book_alloc — growing the buffer can move
@@ -1113,6 +1123,16 @@
       ArrowLeft: BTN.pagePrev, ArrowRight: BTN.pageNext, Enter: BTN.ok,
       Escape: BTN.back, q: BTN.power, Q: BTN.power,
     };
+    if (touchFirstModel && (event.key === "h" || event.key === "H") &&
+        typeof wasm.x4_home_tap === "function") {
+      event.preventDefault();
+      if (!busy) {
+        cancelActiveTouch(performance.now());
+        wasm.x4_home_tap(performance.now());
+        presentPendingFrame();
+      }
+      return;
+    }
     if (map[event.key] !== undefined) {
       event.preventDefault();
       press(map[event.key]);
