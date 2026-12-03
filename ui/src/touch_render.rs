@@ -740,8 +740,11 @@ fn render_library(
         }
         let total = usize::from(shell.library_total);
         let visible_rows = app_core::touch_library_visible_rows(layout.portrait);
-        let start =
-            app_core::clamp_page_start(usize::from(shell.touch_viewport_start), total, visible_rows);
+        let start = app_core::clamp_page_start(
+            usize::from(shell.touch_viewport_start),
+            total,
+            visible_rows,
+        );
         draw_pager(fb, layout, start, total, visible_rows, true, hit_map);
         let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
         set_swipe(
@@ -2378,16 +2381,14 @@ mod tests {
             crate::render::render_shell_with_hit_map(&mut fb, &missing, &mut map);
             assert_map_invariants(&map, "Library missing rows");
             assert_eq!(map.swipe, SwipePolicy::list_paging(false, true));
-            assert!(
-                map.targets()
-                    .iter()
-                    .any(|t| t.tap == Some(UiAction::ListPageNext))
-            );
-            assert!(
-                !map.targets()
-                    .iter()
-                    .any(|t| matches!(t.tap, Some(UiAction::ListRow { .. })))
-            );
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::ListPageNext)));
+            assert!(!map
+                .targets()
+                .iter()
+                .any(|t| matches!(t.tap, Some(UiAction::ListRow { .. }))));
             missing.library_move_pending = true;
             crate::render::render_shell_with_hit_map(&mut fb, &missing, &mut map);
             assert_eq!(map.swipe, SwipePolicy::NONE);

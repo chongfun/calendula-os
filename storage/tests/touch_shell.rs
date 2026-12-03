@@ -312,7 +312,11 @@ fn touch_home_retry_reopens_live_unreadable_book() {
     );
     let map = render_and_assert_invariants(&device, "Home retry");
     let action = UiAction::OpenView(AppView::Reading);
-    let target = map.targets().iter().find(|t| t.tap == Some(action)).unwrap();
+    let target = map
+        .targets()
+        .iter()
+        .find(|t| t.tap == Some(action))
+        .unwrap();
     let point = app_core::touch::TouchPoint::new(
         target.bounds.x + target.bounds.w / 2,
         target.bounds.y + target.bounds.h / 2,
@@ -321,11 +325,10 @@ fn touch_home_retry_reopens_live_unreadable_book() {
         panic!("retry hit target missing");
     };
     assert_eq!(hit.tap, Some(action));
-    assert!(
-        map.targets()
-            .iter()
-            .any(|t| t.tap == Some(UiAction::OpenView(AppView::Library)))
-    );
+    assert!(map
+        .targets()
+        .iter()
+        .any(|t| t.tap == Some(UiAction::OpenView(AppView::Library))));
     device.touch(hit.tap.unwrap());
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.book_id, book);

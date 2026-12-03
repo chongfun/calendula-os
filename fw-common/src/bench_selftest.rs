@@ -227,7 +227,11 @@ fn is_touch_bench() -> bool {
 fn touch_event(action: app_core::touch::UiAction) -> Option<InputEvent> {
     let mut map = app_core::touch::HitMap::EMPTY;
     let meta = crate::snapshot_touch_frame(&mut map)?;
-    if !map.targets().iter().any(|target| target.tap == Some(action)) {
+    if !map
+        .targets()
+        .iter()
+        .any(|target| target.tap == Some(action))
+    {
         return None;
     }
     Some(InputEvent::Touch {

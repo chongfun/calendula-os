@@ -4336,7 +4336,10 @@ mod tests {
         let confirm_rect = find_target_rect(&emu, UiAction::ForgetWifi);
         tap_center(&mut emu, confirm_rect, &mut clock);
         assert_eq!(emu.state().sync_status, app_core::SyncStatus::NotConfigured);
-        assert_eq!(emu.last_storage, Some(StorageCommand::ForgetWifiCredentials));
+        assert_eq!(
+            emu.last_storage,
+            Some(StorageCommand::ForgetWifiCredentials)
+        );
         assert_touch_hit_map_invariants(&emu, "Wireless not-configured");
 
         // Sleep + wake preserves TouchFirst and frontlight_available.
