@@ -1394,6 +1394,71 @@ fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
 }
 
 #[test]
+fn failed_touch_jump_reloads_readable_origin_before_page_zero() {
+    let card = Card::blank();
+    card.put("BOOKS/Recover.epub", &epub("Recover", 36, 416));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.touch(UiAction::PageNext);
+    let origin = device.app.page;
+    let origin_chapter = device.app.chapter;
+    let book_id = device.app.book_id;
+    let index = ReaderSource::from_book_id(book_id).sd_index().unwrap();
+    assert!(origin > 0);
+    assert_eq!(device.store.current_section_start_page, 0);
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let mut sections = card.list(&format!("{cache}/SECTIONS"));
+    sections.sort();
+    assert!(sections.len() > 1);
+    let target = device.app.sd_chapter_count.saturating_sub(1);
+    assert!(u32::from(device.app.sd_chapter_pages[target as usize]) > origin);
+
+    // The requested section cannot load or rebuild, but the origin's
+    // independent section file is still on the card.
+    card.delete("BOOKS/Recover.epub");
+    card.delete(&format!("{cache}/CONT.BIN"));
+    card.delete(&format!("{cache}/SECTIONS/{}", sections.last().unwrap()));
+    device.store.clear_lines();
+
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    let before = device.log.len();
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target,
+        origin_chapter,
+        origin_page: origin,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.log[before..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            position: Some(page),
+            jump_landing: app_core::JumpLanding::OriginRestored,
+            request_tag,
+            ..
+        } if *page == origin && *request_tag == app_core::loaded_request_tag(request_id)
+    )));
+    assert_eq!(
+        (device.app.chapter, device.app.page),
+        (origin_chapter, origin)
+    );
+    assert!(device.store.covers_global_page(index as usize, origin));
+    assert!(!device.app.book_unreadable());
+}
+
+#[test]
 fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
     let card = Card::blank();
     card.put("BOOKS/Fallback.epub", &epub("Fallback", 36, 412));

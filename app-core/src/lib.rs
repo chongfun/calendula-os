@@ -4777,8 +4777,7 @@ impl ReaderState {
                 request_tag: _,
                 #[cfg(feature = "touch-ui")]
                 place_pending,
-                #[cfg(feature = "touch-ui")]
-                jump_landing: _,
+                ..
             } => {
                 #[cfg(feature = "touch-ui")]
                 if self.book_id == book_id {

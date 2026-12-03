@@ -923,9 +923,7 @@ impl Emulator {
             }
         }
         if let Some((ob, tag)) = self.sd_open_pending {
-            if app_core::open_answered_by(&event, Some(ob), Some(tag))
-                || self.state.book_id != ob
-            {
+            if app_core::open_answered_by(&event, Some(ob), Some(tag)) || self.state.book_id != ob {
                 self.sd_open_pending = None;
             }
         }

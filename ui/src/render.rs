@@ -3255,6 +3255,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             },
         );
         assert_eq!(
@@ -3278,6 +3280,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             },
         );
         assert_eq!(
@@ -3301,6 +3305,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             },
         );
         assert_eq!(

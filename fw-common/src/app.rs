@@ -3528,7 +3528,9 @@ mod frontlight_progress_tests {
         }
         let first = jumped.apply_library_event(ctx, first_page);
         assert!(app_core::jump_landing_progress_owed(
-            origin, &first, &first_page
+            origin,
+            &first,
+            &first_page
         ));
         // A target refusal that restores the origin owes no new save.
         assert!(!app_core::jump_landing_progress_owed(
@@ -3536,6 +3538,42 @@ mod frontlight_progress_tests {
             &jumped,
             &matched_loaded
         ));
+
+        // A readable origin recovery reports the actual reloaded page,
+        // restores the hub, and refreshes its metadata without saving it.
+        let mut recovered = next;
+        let mut recovered_open = Some(book_id);
+        let mut recovered_tag = Some(loaded_request_tag(33));
+        let mut recovered_kind = Some(OpenHoldKind::JumpChapter);
+        let mut recovered_rollback = Some(state.open_rollback());
+        let mut recovery = matched_loaded;
+        if let crate::LibraryEvent::Loaded {
+            position,
+            current_chapter,
+            jump_landing,
+            ..
+        } = &mut recovery
+        {
+            *position = Some(state.page);
+            *current_chapter = state.chapter;
+            *jump_landing = app_core::JumpLanding::OriginRestored;
+        }
+        assert!(super::fold_library_event(
+            ctx,
+            &mut recovered,
+            &mut recovered_open,
+            &mut recovered_tag,
+            &mut recovered_kind,
+            &mut recovered_rollback,
+            false,
+            &recovery,
+        ));
+        assert_eq!(recovered.reading_overlay, ReadingOverlay::TouchHub);
+        assert_eq!(
+            (recovered.chapter, recovered.page),
+            (state.chapter, state.page)
+        );
+        assert!(recovered_open.is_none());
 
         // BookOpenFailed rolls back to the open TouchHub.
         let mut fail_state = next;
