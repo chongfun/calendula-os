@@ -1957,6 +1957,10 @@ pub struct PendingPlace {
     /// `hold.landed()`, preventing pre-jump frames from retiring or pausing
     /// this wait before `Loaded` paints.
     awaiting_landing: bool,
+    /// True only for an emergency fallback to page 0 after a failed chapter-jump
+    /// reload; normal `flush_pending_progress` (e.g. `RefreshCatalog`) must not
+    /// retire it on behalf of an older `pending_progress` before `StoreProgress(0)` runs.
+    fallback_hold: bool,
 }
 
 /// Whether a progress record may replace its book's stored place, ending the
@@ -2897,6 +2901,7 @@ pub fn handle_storage_command(
                                 paused_away: false,
                                 chosen: false,
                                 awaiting_landing: false,
+                                fallback_hold: false,
                             });
                         }
                         if exact_return || open.is_extend() {
@@ -3282,6 +3287,7 @@ pub fn handle_storage_command(
                     paused_away: false,
                     chosen: false,
                     awaiting_landing: false,
+                    fallback_hold: true,
                 });
             } else if refused_at.is_none() && target_ready {
                 *pending_place = unbuilt_spine.map(|spine| PendingPlace {
@@ -3298,6 +3304,7 @@ pub fn handle_storage_command(
                     paused_away: false,
                     chosen: true,
                     awaiting_landing: true,
+                    fallback_hold: false,
                 });
             }
             // The page came from the on-disk TOC, not from the app, so it
@@ -4062,7 +4069,16 @@ pub fn flush_pending_progress(
 ) -> bool {
     if let Some(record) = *pending_progress {
         let start = Instant::now();
-        let may_replace = place_may_be_replaced(pending_place, &record);
+        let fallback_bypass = pending_place.as_ref().is_some_and(|w| {
+            w.fallback_hold
+                && w.hold.verdict(record.book_id, record.screen)
+                    == app_core::storage_loop::HoldVerdict::Superseded
+        });
+        let may_replace = if fallback_bypass {
+            true
+        } else {
+            place_may_be_replaced(pending_place, &record)
+        };
         let stored = book_build::store_app_state(card, sd_library, record, may_replace);
         if stored {
             *pending_progress = None;

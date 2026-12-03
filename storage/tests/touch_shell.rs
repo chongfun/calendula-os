@@ -1470,6 +1470,19 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         Some(saved_page)
     );
 
+    // Even if a queued RefreshCatalog tries to flush `pending_progress` (and fails its write)
+    // before the fallback `StoreProgress(screen: 0)` arrives, the page-0 `fallback_hold` must
+    // stay active so `StoreProgress(screen: 0)` still cannot overwrite `saved_page`.
+    card.disk.refuse_next_writes(1);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_writes(0);
+    assert!(device.task.pending_place.is_some());
+    assert_eq!(
+        device.task.pending_progress.map(|r| r.screen),
+        Some(saved_page)
+    );
+
     // Once writes succeed and another `StoreProgress(screen: 0)` arrives, `saved_page` flushes
     // directly while the fallback page-0 hold stays active so subsequent `screen: 0` saves still
     // cannot overwrite `saved_page` on disk.

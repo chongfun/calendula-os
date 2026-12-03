@@ -889,6 +889,7 @@ impl Emulator {
         if let Some((jb, tag, rollback)) = self.touch_jump_pending {
             if app_core::open_answered_by(&event, Some(jb), Some(tag)) {
                 self.touch_jump_pending = None;
+                self.canceled_jump_tags.insert(tag);
                 if let LibraryEvent::BookOpenFailed {
                     catalog_mismatch,
                     catalog_epoch,
@@ -4922,6 +4923,25 @@ mod tests {
             place_pending: false,
         });
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
+        let r_settled = emu.refresh_count();
+        // Replaying the completed jump tag AFTER Continue has settled must also be ignored
+        // rather than reaching the reducer and triggering a spurious refresh.
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: origin.book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 2,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(8),
+            text_replaced: true,
+            request_tag: prev_tag,
+            place_pending: false,
+        });
+        assert_eq!(emu.refresh_count(), r_settled);
+        assert_eq!(emu.state().chapter, origin.chapter);
+        assert_eq!(emu.state().page, origin.page);
 
         // Library & Contents buttons inside TouchHub navigate cleanly.
         let hub_open = find_target_rect(
