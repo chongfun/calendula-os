@@ -196,18 +196,16 @@ pub fn publish_touch_navigation(state: &app_core::ReaderState, ctx: app_core::Re
         hidden_start_parent: None,
         next_chapter: None,
     };
-    if nav.active {
-        if state.view == AppView::Chapters {
-            // Entering Contents can change the expanded parent. Choose the
-            // next visible chapter from this listing, not the Reading state.
-            let next = state.next_visible_chapter(state.chapter, ctx);
-            nav.next_chapter = (next != state.chapter).then_some(next);
-            for (row, chapter) in nav.chapter_rows.iter_mut().enumerate() {
-                *chapter = state.resolve_visible_chapter_row(ctx, row as u8);
-            }
-            if !state.is_chapter_visible(START_CHAPTER) {
-                nav.hidden_start_parent = state.find_parent_chapter(START_CHAPTER);
-            }
+    if nav.active && state.view == AppView::Chapters {
+        // Entering Contents can change the expanded parent. Choose the
+        // next visible chapter from this listing, not the Reading state.
+        let next = state.next_visible_chapter(state.chapter, ctx);
+        nav.next_chapter = (next != state.chapter).then_some(next);
+        for (row, chapter) in nav.chapter_rows.iter_mut().enumerate() {
+            *chapter = state.resolve_visible_chapter_row(ctx, row as u8);
+        }
+        if !state.is_chapter_visible(START_CHAPTER) {
+            nav.hidden_start_parent = state.find_parent_chapter(START_CHAPTER);
         }
     }
     critical_section::with(|cs| TOUCH_NAV.borrow(cs).set(nav));
