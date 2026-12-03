@@ -983,7 +983,7 @@ async fn seek_touch_chapter(target: u16) -> bool {
         let Some(first) = nav.chapter_rows.iter().flatten().next().copied() else {
             return leave_chapters(false).await;
         };
-        let Some(last) = nav.chapter_rows.iter().flatten().last().copied() else {
+        let Some(last) = nav.chapter_rows.iter().flatten().next_back().copied() else {
             return leave_chapters(false).await;
         };
         let button = if sought < first {
