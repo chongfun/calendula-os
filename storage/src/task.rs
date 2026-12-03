@@ -1021,7 +1021,7 @@ impl StorageTask {
                     &mut self.background_build,
                 );
                 match resolved {
-                    PlaceOutcome::Moved(target) => {
+                    PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                         slog!(
                             "restore: the place resolved on a later look, page {}",
                             target
@@ -1042,7 +1042,11 @@ impl StorageTask {
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(&self.pending_place, book_id),
                             #[cfg(feature = "touch-ui")]
-                            jump_landing: app_core::JumpLanding::Chosen,
+                            jump_landing: if matches!(resolved, PlaceOutcome::Fallback(_)) {
+                                app_core::JumpLanding::Fallback
+                            } else {
+                                app_core::JumpLanding::Chosen
+                            },
                         });
                         return;
                     }
@@ -1477,7 +1481,7 @@ impl StorageTask {
             &mut self.background_build,
         );
         match resolved_place {
-            PlaceOutcome::Moved(target) => {
+            PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                 slog!(
                     "restore: the place resolved once the book reached it, page {}",
                     target
@@ -1498,7 +1502,11 @@ impl StorageTask {
                     #[cfg(feature = "touch-ui")]
                     place_pending: pending_place_active(&self.pending_place, pending.book_id),
                     #[cfg(feature = "touch-ui")]
-                    jump_landing: app_core::JumpLanding::Chosen,
+                    jump_landing: if matches!(resolved_place, PlaceOutcome::Fallback(_)) {
+                        app_core::JumpLanding::Fallback
+                    } else {
+                        app_core::JumpLanding::Chosen
+                    },
                 });
                 return;
             }
@@ -1767,7 +1775,7 @@ fn resolve_pending_place(
                         waiting.resolved_page = Some(page);
                         waiting.stopped = true;
                     }
-                    PlaceOutcome::Moved(page)
+                    PlaceOutcome::Fallback(page)
                 }
                 None => {
                     *pending_place = None;
@@ -1897,6 +1905,8 @@ fn settle_on_a_readable_page(
 pub enum PlaceOutcome {
     /// The reader belongs on this page now.
     Moved(u32),
+    /// The requested and provisional pages failed; recovered to page zero.
+    Fallback(u32),
     /// Nothing to tell the app: the place is still waiting, or it is gone, or
     /// the reader is already where it settled.
     Waiting,
@@ -2019,7 +2029,11 @@ pub fn place_may_be_replaced(
     record: &AppStateRecord,
 ) -> bool {
     retire_superseded_place(pending_place, record);
-    !matches!(
+    !progress_is_held(pending_place, record)
+}
+
+fn progress_is_held(pending_place: &Option<PendingPlace>, record: &AppStateRecord) -> bool {
+    matches!(
         pending_place
             .as_ref()
             .map(|waiting| waiting.hold.verdict(record.book_id, record.screen)),
@@ -3689,6 +3703,11 @@ pub fn handle_storage_command(
             // recent frontlight-only edit. Only StoreFrontlight owns LIGHTA/B,
             // so stale progress never rolls the light settings backwards.
             let record = record_for_persisted(sd_library, persisted);
+            // Classify the older record before acknowledging this page:
+            // PlaceHold::saved can forget the previous provisional page.
+            let older_held = pending_progress.is_some_and(|pending| {
+                pending.book_id == record.book_id && progress_is_held(pending_place, &pending)
+            });
             // Clear superseded hold immediately on navigation, before coalescing.
             retire_superseded_place(pending_place, &record);
             // Drop records with no source identity since they cannot be written.
@@ -3736,30 +3755,25 @@ pub fn handle_storage_command(
             let may_replace = place_may_be_replaced(pending_place, &record);
             if !may_replace {
                 if let Some(mut pending) = *pending_progress {
-                    if pending.book_id == record.book_id {
-                        // A pending place holds the stored place against `record.screen`,
-                        // so `record` must not overwrite an earlier refused save of a
-                        // different page in the coalescer; carry global settings only.
+                    if pending.book_id == record.book_id && !older_held {
+                        // Preserve an earlier confirmed save, not a provisional
+                        // page the hold protects. Carry global settings forward.
                         book_build::apply_global_settings(&mut pending, persisted);
                         *pending_progress = Some(pending);
                         *pending_settings = None;
                         if context_changed || due {
-                            // Land `pending` (`saved_page`) directly without calling
-                            // `flush_pending_progress`, which would retire the fallback
-                            // page-0 `PendingPlace` hold and leave a subsequent
-                            // `StoreProgress(screen: 0)` able to overwrite it.
-                            if book_build::store_app_state(
-                                card,
-                                sd_library,
-                                pending,
-                                pending.screen != record.screen,
-                            ) {
+                            // This is an older confirmed record, not a new
+                            // navigation. Leave the current hold intact.
+                            if book_build::store_app_state(card, sd_library, pending, true) {
                                 *pending_progress = None;
                                 *last_progress_write = Some(Instant::now());
                             }
                         }
                         return;
                     }
+                    // A coalesced provisional page is superseded by the
+                    // current held record. The normal path below persists
+                    // settings/mirror only and cannot replace the saved place.
                 }
             }
             *pending_settings = None;
@@ -3837,8 +3851,23 @@ pub fn close_out_departing_book(
         return true;
     }
     let record = record_for_persisted(sd_library, previous);
+    if progress_is_held(pending_place, &record) {
+        if let Some(pending) = *pending_progress {
+            if !progress_is_held(pending_place, &pending) {
+                // The departing page is only a recovery/restore landing.
+                // Its no-op close-out cannot discharge an older confirmed save.
+                if !book_build::store_app_state(card, sd_library, pending, true) {
+                    return false;
+                }
+                *last_progress_write = Some(Instant::now());
+            }
+            // Held provisional records do not owe a new durable place.
+            *pending_progress = None;
+        }
+        return true;
+    }
     let start = Instant::now();
-    // Preserve a held place; otherwise the departing position may replace it.
+    // The departing position supersedes any older same-book save.
     let stored = book_build::store_book_position(
         card,
         sd_library,

@@ -287,6 +287,7 @@ pub struct Emulator {
     hold_storage: bool,
     sd_reader_status: EmulatedReaderStatus,
     sd_open_pending: Option<(u32, u16)>,
+    sd_open_rollback: Option<(app_core::BookOpenRollback, EmulatedReaderStatus)>,
     touch_jump_pending: Option<(u32, u16, Option<app_core::BookOpenRollback>)>,
     next_reader_request_id: u32,
     canceled_jump_tags: std::collections::HashSet<u16>,
@@ -337,6 +338,7 @@ impl Emulator {
             hold_storage: false,
             sd_reader_status: EmulatedReaderStatus::Empty,
             sd_open_pending: None,
+            sd_open_rollback: None,
             touch_jump_pending: None,
             next_reader_request_id: 1,
             canceled_jump_tags: std::collections::HashSet::new(),
@@ -449,26 +451,18 @@ impl Emulator {
                 self.canceled_jump_tags
                     .remove(&app_core::loaded_request_tag(req_id));
                 dispatched_any_command = true;
-                if let StorageCommand::OpenBook {
-                    request_id,
-                    book_id,
-                    ..
-                } = command
-                {
-                    self.sd_reader_status = EmulatedReaderStatus::Loading;
-                    self.sd_open_pending =
-                        Some((book_id, app_core::loaded_request_tag(request_id)));
-                } else if let StorageCommand::JumpChapter { book_id, .. } = command {
-                    if previous.view == AppView::Reading && previous.reading_overlay.is_touch_hub()
-                    {
-                        self.sd_open_pending = None;
-                        awaiting_jump_result = true;
-                        let hold = app_core::open_hold(&command, &previous);
-                        self.touch_jump_pending =
-                            Some((book_id, app_core::loaded_request_tag(req_id), hold.rollback));
-                        // Invalidate the current hit map while the jump resolves.
-                        self.displayed_hit_map = HitMap::EMPTY;
-                    }
+                let hold = app_core::open_hold(&command, &previous);
+                if hold.kind == Some(app_core::OpenHoldKind::OpenBook) {
+                    self.track_touch_open(&previous, &command);
+                } else if hold.kind == Some(app_core::OpenHoldKind::JumpChapter) {
+                    self.cancel_pending_sd_open();
+                    awaiting_jump_result = true;
+                    self.touch_jump_pending = hold
+                        .opening_book
+                        .zip(hold.opening_request_tag)
+                        .map(|(book, tag)| (book, tag, hold.rollback));
+                    // Invalidate the current hit map while the jump resolves.
+                    self.displayed_hit_map = HitMap::EMPTY;
                 }
                 self.last_storage = Some(command);
             }
@@ -525,6 +519,9 @@ impl Emulator {
         self.render(app_core::RenderKind::Page);
         if let Some(command) = storage_command_for_transition(previous, self.state) {
             if matches!(command, StorageCommand::OpenBook { .. }) {
+                // The bezel simulator uses untagged replies. Retire the
+                // earlier TouchFirst request before dispatching its replacement.
+                self.cancel_pending_sd_open();
                 self.sd_reader_status = EmulatedReaderStatus::Loading;
                 self.render(app_core::RenderKind::Page);
             }
@@ -829,10 +826,19 @@ impl Emulator {
         };
     }
 
+    fn track_touch_open(&mut self, previous: &app_core::ReaderState, command: &StorageCommand) {
+        let hold = app_core::open_hold(command, previous);
+        self.cancel_pending_sd_open();
+        self.sd_open_pending = hold.opening_book.zip(hold.opening_request_tag);
+        self.sd_open_rollback = hold.rollback.map(|rollback| (rollback, self.sd_reader_status));
+        self.sd_reader_status = EmulatedReaderStatus::Loading;
+    }
+
     fn cancel_pending_sd_open(&mut self) {
         if let Some((_, tag)) = self.sd_open_pending.take() {
             self.canceled_jump_tags.insert(tag);
         }
+        self.sd_open_rollback = None;
     }
 
     fn cancel_touch_jump(&mut self) {
@@ -878,6 +884,9 @@ impl Emulator {
         }
         let before = self.state;
         let matched_jump = self.touch_jump_pending.is_some_and(|(book_id, tag, _)| {
+            app_core::open_answered_by(&event, Some(book_id), Some(tag))
+        });
+        let matched_open = self.sd_open_pending.is_some_and(|(book_id, tag)| {
             app_core::open_answered_by(&event, Some(book_id), Some(tag))
         });
         self.state = self.state.apply_library_event(self.ctx, event);
@@ -930,10 +939,32 @@ impl Emulator {
                 self.touch_jump_pending = None;
             }
         }
-        if let Some((ob, tag)) = self.sd_open_pending {
-            if app_core::open_answered_by(&event, Some(ob), Some(tag)) || self.state.book_id != ob {
-                self.sd_open_pending = None;
+        if matched_open {
+            let rollback = self.sd_open_rollback.take();
+            self.cancel_pending_sd_open();
+            if let LibraryEvent::BookOpenFailed {
+                catalog_mismatch,
+                catalog_epoch,
+                ..
+            } = event
+            {
+                if let Some((rollback, status)) = rollback {
+                    self.state = self.state.restore_after_failed_open(rollback);
+                    self.sd_reader_status = status;
+                } else {
+                    self.sd_reader_status = EmulatedReaderStatus::Error;
+                }
+                if catalog_mismatch {
+                    if let Some(epoch) = catalog_epoch {
+                        self.state.catalog_epoch = epoch;
+                    }
+                    self.state.invalidate_stale_reading_session(self.ctx);
+                }
             }
+        } else if self.sd_open_pending.is_some_and(|(ob, _)| {
+            self.state.book_id != ob || self.state.view != AppView::Reading
+        }) {
+            self.cancel_pending_sd_open();
         }
         match event {
             LibraryEvent::Loaded { book_id, .. }
@@ -947,17 +978,6 @@ impl Emulator {
                     && book_id == self.state.book_id =>
             {
                 self.sd_reader_status = EmulatedReaderStatus::Error;
-            }
-            LibraryEvent::BookOpenFailed { book_id, .. }
-                if !matched_jump
-                    && self.sd_open_pending.is_none()
-                    && book_id == self.state.book_id =>
-            {
-                self.sd_reader_status = if self.state.book_unreadable() {
-                    EmulatedReaderStatus::Error
-                } else {
-                    EmulatedReaderStatus::Ready
-                };
             }
             _ => {}
         }
@@ -974,6 +994,7 @@ impl Emulator {
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
         let command = if matched_jump
+            || matched_open
             || self.touch_jump_pending.is_some()
             || app_core::jump_recovery_reply(&event)
         {
@@ -991,16 +1012,12 @@ impl Emulator {
             storage_command_for_transition(before, self.state)
         };
         if let Some(command) = command {
-            if let StorageCommand::OpenBook {
-                request_id,
-                book_id,
-                ..
-            } = command
-            {
-                self.sd_reader_status = EmulatedReaderStatus::Loading;
+            if matches!(command, StorageCommand::OpenBook { .. }) {
                 if self.state.input_model == UiInputModel::TouchFirst {
-                    self.sd_open_pending =
-                        Some((book_id, app_core::loaded_request_tag(request_id)));
+                    self.track_touch_open(&before, &command);
+                } else {
+                    self.cancel_pending_sd_open();
+                    self.sd_reader_status = EmulatedReaderStatus::Loading;
                 }
             }
             self.last_storage = Some(command);

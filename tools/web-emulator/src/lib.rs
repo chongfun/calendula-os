@@ -446,12 +446,13 @@ impl WebEmulator {
         if self.state.page != previous.page {
             self.note_place();
         }
-        let awaiting_jump_result = self.state.input_model == app_core::UiInputModel::TouchFirst
-            && matches!(transition_command, Some(StorageCommand::JumpChapter { .. }))
-            && previous.view == AppView::Reading
-            && previous.reading_overlay.is_touch_hub();
-        if awaiting_jump_result {
-            self.touch_jump_pending = Some(previous.open_rollback());
+        let jump_hold = transition_command
+            .as_ref()
+            .map(|command| app_core::open_hold(command, &previous))
+            .filter(|hold| hold.kind == Some(app_core::OpenHoldKind::JumpChapter));
+        let awaiting_jump_result = jump_hold.is_some();
+        if let Some(hold) = jump_hold {
+            self.touch_jump_pending = hold.rollback;
             self.displayed_hit_map = HitMap::EMPTY;
         }
         if self.state.input_model == app_core::UiInputModel::TouchFirst {

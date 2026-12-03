@@ -1713,7 +1713,7 @@ fn touch_hub_page_turn_off_provisional_landing_cancels_pending_place_before_exte
 #[test]
 fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
     let card = Card::blank();
-    card.put("BOOKS/Multi.epub", &epub("Multi", 24, 420));
+    card.put("BOOKS/Multi.epub", &epub("Multi", 48, 420));
 
     let mut device = touch_device(&card);
     device.touch(UiAction::OpenView(AppView::Library));
@@ -1730,7 +1730,7 @@ fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
     let book_id = device.app.book_id;
     let pre_jump_req = Some(device.app.render_request(RenderKind::Page));
 
-    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let target_chapter = device.app.sd_chapter_count / 3;
     let request_id = device.host.latest_request.wrapping_add(1).max(1);
     device.host.latest_request = request_id;
     device.send(app_core::StorageCommand::JumpChapter {
@@ -1769,6 +1769,7 @@ fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
     // draws `Render(resolved)`. If a second background slice runs while `last_request` still
     // names `landed`, it must preserve `resolved` rather than evicting it.
     let landed_req = Some(device.app.render_request(RenderKind::Page));
+    device.host.events.clear();
     let mut resolved = None;
     for _ in 0..40 {
         if !device.task.background_owed(&device.store, landed_req) {
@@ -1795,22 +1796,22 @@ fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
             break;
         }
     }
-    if let Some(resolved_page) = resolved {
-        assert!(device.store.covers_global_page(index, resolved_page));
-        if device.task.background_owed(&device.store, landed_req) {
-            device.task.background_step(
-                &mut device.card,
-                &mut device.host,
-                &mut device.store,
-                &mut device.metrics,
-                landed_req,
-            );
-            assert!(
-                device.store.covers_global_page(index, resolved_page),
-                "slice before Render(resolved_page) must not evict resolved section"
-            );
-        }
-    }
+    let resolved_page = resolved.expect("the requested chapter must resolve within 40 slices");
+    assert!(resolved_page > landed);
+    assert!(device.store.covers_global_page(index, resolved_page));
+    assert!(device.task.background_build.is_some(), "test requires a live build");
+    assert!(device.task.background_owed(&device.store, landed_req));
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        landed_req,
+    );
+    assert!(
+        device.store.covers_global_page(index, resolved_page),
+        "slice before Render(resolved_page) must not evict resolved section"
+    );
 }
 
 #[test]
@@ -1885,10 +1886,6 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
     )));
     assert!(!device.host.events.iter().any(|evt| matches!(
         evt,
-        LibraryEvent::Loaded {
-            book_id,
-            position: None,
-            ..
-        } if *book_id == old_book_id
+        LibraryEvent::Loaded { book_id, .. } if *book_id == old_book_id
     )));
 }
