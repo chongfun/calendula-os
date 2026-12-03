@@ -1642,9 +1642,22 @@ fn fallback_close_out_retries_original_owed_progress() {
     let (mut device, saved_page) = fallback_with_owed_progress(&card);
     let confirmed = device.task.pending_progress.expect("owed confirmed record");
     let fallback = device.app.persisted();
-    // Leaving a recovered page must not treat its held-page close-out as a
-    // successful write of the older confirmed record.
-    card.disk.refuse_next_writes(1);
+    let loaded = device.store.loaded_book_snapshot().expect("fallback book");
+    let key = proto::cache::cache_key_from(loaded.identity.0);
+    let root = loaded.root;
+    let locator = loaded.path.to_string();
+    let owner = proto::cache::CacheOwner {
+        key: key.as_str(),
+        root,
+        locator: &locator,
+    };
+    let position = || card.session(|root| reader_cache::files::read_position_file(root, &owner));
+    let older_position = position().expect("older per-book position");
+    assert_eq!(older_position.1, saved_page - 1);
+
+    // Refuse every write: the position and global mirror are independent,
+    // and a single refusal can still allow one of them to advance.
+    card.disk.refuse_next_writes(u32::MAX);
     assert!(!storage::task::close_out_departing_book(
         &mut device.card,
         &device.store,
@@ -1657,11 +1670,12 @@ fn fallback_close_out_retries_original_owed_progress() {
     assert_eq!(device.task.pending_progress, Some(confirmed));
     assert!(device.task.pending_place.is_some());
 
-    assert_ne!(
+    assert_eq!(position(), Some(older_position));
+    assert_eq!(
         card.session(reader_cache::files::read_state_file)
             .expect("older durable record")
             .screen,
-        saved_page
+        older_position.1
     );
     // Retry the original record, before any other command writes it.
     assert!(storage::task::close_out_departing_book(
@@ -1674,6 +1688,7 @@ fn fallback_close_out_retries_original_owed_progress() {
     ));
     assert!(device.task.pending_progress.is_none());
     assert!(device.task.pending_place.is_some());
+    assert_eq!(position(), Some((confirmed.chapter, saved_page)));
     assert_eq!(
         card.session(reader_cache::files::read_state_file)
             .expect("confirmed durable record")
