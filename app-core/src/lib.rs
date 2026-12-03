@@ -14553,10 +14553,7 @@ mod tests {
                     )
                     .unwrap();
                     let turned = state.apply_input(CTX, InputEvent::button(key));
-                    assert_eq!(
-                        turned.page, expected,
-                        "{orientation:?}/{front:?}/{action:?}"
-                    );
+                    assert_eq!(turned.page, expected);
                 }
             }
         }
