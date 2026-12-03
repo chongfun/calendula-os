@@ -90,6 +90,7 @@ struct Expect {
     image_mode: Option<String>,
     sleeping: Option<bool>,
     reading_sheet: Option<bool>,
+    reading_overlay: Option<String>,
     library_menu: Option<String>,
     library_count: Option<u16>,
     library_rescanning: Option<bool>,
@@ -263,6 +264,19 @@ impl Scenario {
                 reading_sheet,
                 state.reading_overlay.is_bezel_sheet(),
             )?;
+        }
+        if let Some(expected) = &self.expect.reading_overlay {
+            let actual = match state.reading_overlay {
+                app_core::ReadingOverlay::None => "none",
+                app_core::ReadingOverlay::BezelSheet => "bezel-sheet",
+                app_core::ReadingOverlay::TouchHub => "touch-hub",
+                app_core::ReadingOverlay::TouchTypeSheet => "touch-type-sheet",
+            };
+            if !expected.eq_ignore_ascii_case(actual) {
+                return Err(format!(
+                    "expected reading_overlay {expected:?}, got {actual:?}"
+                ));
+            }
         }
         if let Some(library_menu) = &self.expect.library_menu {
             let actual = match state.library_menu {
@@ -640,6 +654,7 @@ fn parse_library_event(kind: &str, step: &Step, browse_epoch: u32) -> Result<Lib
             // the one that deliberately does not.
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
         }),
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {
             book_id: step.book_id.unwrap_or(2),

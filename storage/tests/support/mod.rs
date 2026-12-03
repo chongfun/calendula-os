@@ -899,6 +899,7 @@ pub struct Device {
     next_request_id: u32,
     opening_book: Option<u32>,
     opening_request_tag: Option<u16>,
+    open_hold_kind: Option<app_core::OpenHoldKind>,
     open_rollback: Option<app_core::BookOpenRollback>,
     last_render: Option<RenderRequest>,
     /// A pick's rescan the loop owes, as the firmware keeps it between the
@@ -945,6 +946,7 @@ impl Device {
             next_request_id: 1,
             opening_book: None,
             opening_request_tag: None,
+            open_hold_kind: None,
             open_rollback: None,
             last_render: None,
             owed_rescan: None,
@@ -1129,6 +1131,7 @@ impl Device {
             if let Some(book_id) = hold.opening_book {
                 self.opening_book = Some(book_id);
                 self.opening_request_tag = hold.opening_request_tag;
+                self.open_hold_kind = hold.kind;
                 self.open_rollback = hold.rollback;
             }
         }
@@ -1325,6 +1328,7 @@ impl Device {
                     }
                     self.opening_book = None;
                     self.opening_request_tag = None;
+                    self.open_hold_kind = None;
                     if catalog_mismatch {
                         if let Some(epoch) = catalog_epoch {
                             self.app.catalog_epoch = epoch;
@@ -1371,14 +1375,18 @@ impl Device {
                 continue;
             } else {
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
+                    let kind = self.open_hold_kind.take();
                     self.opening_book = None;
                     self.opening_request_tag = None;
                     #[cfg(feature = "touch-ui")]
-                    if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
+                    if matches!(event, LibraryEvent::BookOpenUnreadable { .. })
+                        && kind == Some(app_core::OpenHoldKind::OpenBook)
+                    {
                         if let Some(rollback) = self.open_rollback.take() {
                             self.app.recover_unreadable_relayout(CTX, rollback);
                         }
                     }
+                    let _ = kind;
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);

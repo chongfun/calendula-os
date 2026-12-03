@@ -176,6 +176,8 @@ mod tests {
                 position: Some(42),
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -342,6 +344,8 @@ mod tests {
                 position: Some(42),
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             })
             .unwrap();
         assert!(matches!(
@@ -514,6 +518,8 @@ mod tests {
                 position: Some(42),
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             })
             .unwrap();
         assert!(matches!(
@@ -700,6 +706,8 @@ mod tests {
                 position: Some(42),
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             })
             .unwrap();
         assert!(matches!(

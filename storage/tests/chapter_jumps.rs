@@ -372,9 +372,7 @@ fn touch_type_sheet_font_change_preserves_reading_position() {
         .page_anchor(device.store.local_page_for_global(page_at_medium))
         .expect("current page anchor");
 
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     device.touch(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
@@ -431,9 +429,7 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
     let page_at_medium = device.app.page;
     assert!(page_at_medium > 0);
 
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
 
     let before_events = device.log.len();
     card.disk.fail_after_writes(0);
@@ -474,9 +470,7 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
     woken.touch(app_core::touch::UiAction::OpenView(AppView::Reading));
     assert_eq!(woken.app.view, AppView::Reading);
     assert_eq!(woken.app.page, page_at_medium);
-    woken.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    woken.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     woken.touch(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
@@ -618,9 +612,7 @@ fn touch_first_delivered_scanned_invalidates_session_and_recovers_after_fresh_se
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.active_book_epoch, Some(device.app.catalog_epoch));
 
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     device.touch(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
@@ -839,9 +831,8 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
     {
         let (_card, mut device, old_epoch, saved_page, saved_chapter) =
             open_second_book_stale(false);
-        device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-            app_core::ReadingOverlay::TouchTypeSheet,
-        ));
+        device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
+        device.settle();
         let writes_before = device.card.disk.writes();
         let log_before = device.log.len();
         device.touch(app_core::touch::UiAction::SetSetting {
@@ -1284,9 +1275,7 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
 
     // A transient SD read refusal during live_catalog_book must roll back with
     // catalog_mismatch=false without invalidating the live TouchFirst session.
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     let log_before = device.log.len();
     card.disk.refuse_read_in(Some(0));
     device.touch(app_core::touch::UiAction::SetSetting {
@@ -1323,9 +1312,7 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
     // dropped), a card read refusal must NOT mask the epoch mismatch.
     card.put("BOOKS/00-First.epub", &epub("First Book", 6, 1));
     device.run_refresh_dropping_scanned();
-    device.touch(app_core::touch::UiAction::OpenReadingOverlay(
-        app_core::ReadingOverlay::TouchTypeSheet,
-    ));
+    device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     let mismatch_log_before = device.log.len();
     card.disk.refuse_read_in(Some(0));
     device.touch(app_core::touch::UiAction::SetSetting {

@@ -286,6 +286,7 @@ pub struct Emulator {
     /// answered would freeze the list for good.
     hold_storage: bool,
     sd_reader_status: EmulatedReaderStatus,
+    touch_jump_pending: bool,
     touch: TouchRecognizer,
     frame_epoch: u32,
     fb_revision: u64,
@@ -331,6 +332,7 @@ impl Emulator {
             last_storage: None,
             hold_storage: false,
             sd_reader_status: EmulatedReaderStatus::Empty,
+            touch_jump_pending: false,
             touch: TouchRecognizer::new(),
             frame_epoch: 0,
             fb_revision: 0,
@@ -400,6 +402,7 @@ impl Emulator {
         if button == Button::Power {
             if self.sleeping {
                 self.sleeping = false;
+                self.touch_jump_pending = false;
                 self.panel.init_sequence().expect("panel wake init");
                 self.prev_prestaged = false;
                 self.forget_what_a_boot_loses();
@@ -425,12 +428,21 @@ impl Emulator {
         self.state = self.state.apply_input(self.ctx, event);
         if self.state.input_model == UiInputModel::TouchFirst {
             let mut dispatched_any_command = false;
+            let mut awaiting_jump_result = false;
             if let Some(command) =
                 app_core::storage_command_for_transition(&previous, &self.state, 0)
             {
                 dispatched_any_command = true;
                 if matches!(command, StorageCommand::OpenBook { .. }) {
                     self.sd_reader_status = EmulatedReaderStatus::Loading;
+                } else if matches!(command, StorageCommand::JumpChapter { .. })
+                    && previous.view == AppView::Reading
+                    && previous.reading_overlay.is_touch_hub()
+                {
+                    awaiting_jump_result = true;
+                    self.touch_jump_pending = true;
+                    // Invalidate the current hit map while the jump resolves.
+                    self.displayed_hit_map = HitMap::EMPTY;
                 }
                 self.last_storage = Some(command);
             }
@@ -454,12 +466,14 @@ impl Emulator {
                 dispatched_any_command = true;
             }
             let frame_usable = !self.displayed_hit_map.overflowed();
-            if app_core::touch_first_input_owes_render(
-                &previous,
-                &self.state,
-                dispatched_any_command,
-                frame_usable,
-            ) {
+            if !awaiting_jump_result
+                && app_core::touch_first_input_owes_render(
+                    &previous,
+                    &self.state,
+                    dispatched_any_command,
+                    frame_usable,
+                )
+            {
                 self.render(app_core::RenderKind::Page);
             }
             if let Some(command) = action_cmd {
@@ -548,9 +562,10 @@ impl Emulator {
     }
 
     fn touch_open_pending(&self) -> bool {
-        self.state.view == AppView::Reading
-            && ReaderSource::from_book_id(self.state.book_id).is_sd()
-            && self.sd_reader_status == EmulatedReaderStatus::Loading
+        self.touch_jump_pending
+            || (self.state.view == AppView::Reading
+                && ReaderSource::from_book_id(self.state.book_id).is_sd()
+                && self.sd_reader_status == EmulatedReaderStatus::Loading)
     }
 
     pub fn touch_down(
@@ -807,10 +822,18 @@ impl Emulator {
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
         // the emulated reader as ready for the one still loading.
-        if let LibraryEvent::Loaded { book_id, .. } = event {
-            if book_id == self.state.book_id {
+        match event {
+            LibraryEvent::Loaded { book_id, .. } if book_id == self.state.book_id => {
                 self.sd_reader_status = EmulatedReaderStatus::Ready;
+                self.touch_jump_pending = false;
             }
+            LibraryEvent::BookOpenFailed { book_id, .. }
+            | LibraryEvent::BookOpenUnreadable { book_id, .. }
+                if book_id == self.state.book_id =>
+            {
+                self.touch_jump_pending = false;
+            }
+            _ => {}
         }
         // Built from what the reducer took, not from what arrived. A listing
         // answering a press the reader has moved past is refused, and reading
@@ -1934,6 +1957,7 @@ mod tests {
             position: None,
             text_replaced: false,
             request_tag: 0,
+            place_pending: false,
         });
 
         assert_eq!(
@@ -3871,6 +3895,7 @@ mod tests {
             position: Some(0),
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
         });
         one.input(Button::Confirm);
         one.input(Button::Confirm);
@@ -3913,6 +3938,7 @@ mod tests {
             position: Some(0),
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
         });
         ten.input(Button::Confirm);
         ten.input(Button::Confirm);
@@ -4222,22 +4248,23 @@ mod tests {
             position: Some(1),
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
         });
         assert_touch_hit_map_invariants(&emu, "Reading bare portrait");
 
-        // Tap right zone to advance (from loaded page 1 to page 2), then tap center -> BezelSheet.
+        // Tap right zone to advance (from loaded page 1 to page 2), then tap center -> TouchHub.
         let right_zone = find_target_rect(&emu, UiAction::PageNext);
         tap_center(&mut emu, right_zone, &mut clock);
         assert_eq!(emu.state().page, 2);
-        let sheet_btn = find_target_rect(
+        let hub_btn = find_target_rect(
             &emu,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        tap_center(&mut emu, sheet_btn, &mut clock);
-        assert!(emu.state().reading_overlay.is_bezel_sheet());
-        assert_touch_hit_map_invariants(&emu, "Reading BezelSheet portrait");
+        tap_center(&mut emu, hub_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_touch_hub());
+        assert_touch_hit_map_invariants(&emu, "Reading TouchHub portrait");
 
-        // Outside tap dismisses BezelSheet without moving page.
+        // Outside tap dismisses TouchHub without moving page.
         let r_sheet = emu.refresh_count();
         emu.touch_down(240, 120, clock, None);
         clock += 40;
@@ -4247,31 +4274,31 @@ mod tests {
         assert_eq!(emu.state().page, 2);
         assert_eq!(emu.refresh_count(), r_sheet + 1);
 
-        // Open BezelSheet again, press physical PageNext -> dismisses sheet AND turns 1 page.
-        let sheet_btn = find_target_rect(
+        // Open TouchHub again, press physical PageNext -> dismisses hub AND turns 1 page.
+        let hub_btn = find_target_rect(
             &emu,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        tap_center(&mut emu, sheet_btn, &mut clock);
-        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        tap_center(&mut emu, hub_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_touch_hub());
         emu.input(Button::PageNext);
         assert!(emu.state().reading_overlay.is_none());
         assert_eq!(emu.state().page, 3);
 
-        // Open BezelSheet -> HomeTap dismisses sheet first, second HomeTap goes Home!
-        let sheet_btn = find_target_rect(
+        // Open TouchHub -> HomeTap dismisses hub first, second HomeTap goes Home!
+        let hub_btn = find_target_rect(
             &emu,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        tap_center(&mut emu, sheet_btn, &mut clock);
-        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        tap_center(&mut emu, hub_btn, &mut clock);
+        assert!(emu.state().reading_overlay.is_touch_hub());
         emu.home_tap();
         assert_eq!(emu.state().view, AppView::Reading);
         assert!(emu.state().reading_overlay.is_none());
         emu.home_tap();
         assert_eq!(emu.state().view, AppView::Home);
 
-        // Home Settings -> switch Orientation to Landscape and back to Reading -> BezelSheet works in Landscape too!
+        // Home Settings -> switch Orientation to Landscape and back to Reading -> TouchHub works in Landscape too!
         let settings_rect = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
         tap_center(&mut emu, settings_rect, &mut clock);
         assert_eq!(emu.state().view, AppView::Settings);
@@ -4291,7 +4318,7 @@ mod tests {
             emu.state().orientation,
             app_core::DisplayOrientation::LandscapeButtonsBottom
         );
-        // Header Home -> Continue opens Reading in Landscape -> center tap opens BezelSheet!
+        // Header Home -> Continue opens Reading in Landscape -> center tap opens TouchHub!
         let back_rect = find_target_rect(&emu, UiAction::Back);
         tap_center(&mut emu, back_rect, &mut clock);
         assert_eq!(emu.state().view, AppView::Home);
@@ -4308,17 +4335,18 @@ mod tests {
             position: Some(2),
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
         });
-        let land_sheet_btn = find_target_rect(
+        let land_hub_btn = find_target_rect(
             &emu,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        tap_center(&mut emu, land_sheet_btn, &mut clock);
+        tap_center(&mut emu, land_hub_btn, &mut clock);
         assert!(
-            emu.state().reading_overlay.is_bezel_sheet(),
-            "landscape BezelSheet must open on TouchFirst"
+            emu.state().reading_overlay.is_touch_hub(),
+            "landscape TouchHub must open on TouchFirst"
         );
-        assert_touch_hit_map_invariants(&emu, "Reading BezelSheet landscape");
+        assert_touch_hit_map_invariants(&emu, "Reading TouchHub landscape");
 
         // Wireless connect/forget flow from Home.
         emu.home_tap();
@@ -4395,5 +4423,170 @@ mod tests {
             emu.render(app_core::RenderKind::Page);
             assert_touch_hit_map_invariants(&emu, &format!("Wireless {orientation:?}"));
         }
+    }
+
+    #[test]
+    fn touch_hub_coordinate_driven_open_swallows_chapter_nav_and_render_counts() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 1000u32;
+
+        // Open built-in guide via Home Continue -> bare reading in portrait.
+        let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+        tap_center(&mut emu, cont, &mut clock);
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert!(emu.state().reading_overlay.is_none());
+
+        // Center tap opens TouchHub in 1 refresh.
+        let r0 = emu.refresh_count();
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        assert_eq!(
+            emu.state().reading_overlay,
+            app_core::ReadingOverlay::TouchHub
+        );
+        assert_eq!(emu.refresh_count(), r0 + 1);
+        assert_eq!(emu.displayed_hit_map.len(), 9);
+        assert_touch_hit_map_invariants(&emu, "Built-in TouchHub portrait");
+
+        // All inside-card swallow targets (header info, progress band, muted Aa, disabled ChapterPrev at ch 0)
+        // must produce 0 refreshes and keep TouchHub open.
+        let swallow_points: Vec<(u16, u16)> = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .filter(|t| t.tap.is_none() && t.long_press.is_none())
+            .map(|t| (t.bounds.x + t.bounds.w / 2, t.bounds.y + t.bounds.h / 2))
+            .collect();
+        assert_eq!(
+            swallow_points.len(),
+            4,
+            "at chapter 0, header + progress + Aa + disabled Prev = 4 swallow targets"
+        );
+        let r_swallow = emu.refresh_count();
+        for (x, y) in swallow_points {
+            emu.touch_down(x, y, clock, None);
+            clock += 40;
+            emu.touch_up(Some((x, y)), clock);
+            clock += 40;
+            emu.touch_tick(clock);
+            assert_eq!(
+                emu.state().reading_overlay,
+                app_core::ReadingOverlay::TouchHub
+            );
+            assert_eq!(emu.refresh_count(), r_swallow);
+        }
+
+        // Built-in ChapterNext jumps immediately in 1 refresh and dismisses TouchHub.
+        let next_ch = find_target_rect(&emu, UiAction::ChapterNext);
+        let r_ch = emu.refresh_count();
+        tap_center(&mut emu, next_ch, &mut clock);
+        assert_eq!(emu.state().chapter, 1);
+        assert_eq!(emu.state().reading_overlay, app_core::ReadingOverlay::None);
+        assert_eq!(emu.refresh_count(), r_ch + 1);
+
+        // Reopen TouchHub -> Close button dismisses in 1 refresh without moving chapter.
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        let close_btn = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+        let r_close = emu.refresh_count();
+        tap_center(&mut emu, close_btn, &mut clock);
+        assert_eq!(emu.state().reading_overlay, app_core::ReadingOverlay::None);
+        assert_eq!(emu.state().chapter, 1);
+        assert_eq!(emu.refresh_count(), r_close + 1);
+
+        // SD book: hub-origin ChapterNext emits JumpChapter and holds pre-jump dismissal render until Loaded.
+        emu.home_tap();
+        emu.library_event(LibraryEvent::Scanned {
+            count: 2,
+            catalog_epoch: 1,
+        });
+        let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_btn, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        ch_pages[..4].copy_from_slice(&[0, 3, 6, 8]);
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(0),
+            text_replaced: true,
+            request_tag: 0,
+            place_pending: false,
+        });
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        let r_before_jump = emu.refresh_count();
+        let next_sd_ch = find_target_rect(&emu, UiAction::ChapterNext);
+        tap_center(&mut emu, next_sd_ch, &mut clock);
+        assert!(matches!(
+            emu.last_storage,
+            Some(StorageCommand::JumpChapter { chapter: 1, .. })
+        ));
+        assert_eq!(
+            emu.refresh_count(),
+            r_before_jump,
+            "SD hub JumpChapter must hold pre-jump dismissal render until Loaded"
+        );
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 1,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(3),
+            text_replaced: true,
+            request_tag: 0,
+            place_pending: false,
+        });
+        assert_eq!(emu.refresh_count(), r_before_jump + 1);
+        assert_eq!(emu.state().chapter, 1);
+        assert_eq!(emu.state().page, 3);
+        assert_eq!(emu.state().reading_overlay, app_core::ReadingOverlay::None);
+
+        // Library & Contents buttons inside TouchHub navigate cleanly.
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        let toc_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Chapters));
+        tap_center(&mut emu, toc_btn, &mut clock);
+        assert_eq!(emu.state().view, AppView::Chapters);
+        let back_btn = find_target_rect(&emu, UiAction::Back);
+        tap_center(&mut emu, back_btn, &mut clock);
+        assert_eq!(emu.state().view, AppView::Reading);
+
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        let lib_hub_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_hub_btn, &mut clock);
+        assert_eq!(emu.state().view, AppView::Library);
     }
 }

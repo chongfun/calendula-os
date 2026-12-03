@@ -4,6 +4,7 @@
 //! `fb.frame_height()`) so both orientations and both panel geometries (X4 and X3)
 //! share one proportional layout without bezel-rail or button-side assumptions.
 
+use crate::app_render::ReadingHubModel;
 use crate::render::{
     app_orientation, app_view, book_progress_permille, display_volume, draw_chapter_colophon,
     draw_end_truncated, draw_library_book_in_measure, draw_qr, draw_text_centered,
@@ -35,7 +36,6 @@ const HEADER_H: i16 = 56;
 const FOOTER_H: i16 = 56;
 const ROW_H: i16 = 56;
 const DOCK_H: i16 = 64;
-const READING_OVERLAY_H: i16 = 64;
 const MIN_BACK_W: i16 = 80;
 const MAX_BACK_W: i16 = 160;
 const BATTERY_RESERVE_W: i16 = 72;
@@ -2079,77 +2079,459 @@ fn paired_button_rects(layout: TouchLayout, y: i16) -> (Rect, Rect) {
 }
 
 // ------------------------------------------------------------------
-// 6. Transitional Reading Surface (until #405)
+// 6. Reading Surface & Imprint Reader Hub
 // ------------------------------------------------------------------
 
-pub(crate) fn render_reading_nav_overlay(fb: &mut Framebuffer, orientation: UiOrientation) {
-    let layout = TouchLayout::for_orientation(orientation);
-    let top = layout.frame_height - READING_OVERLAY_H;
-    let fw = layout.frame_width as u16;
-    fill_rect(
-        fb,
-        Rect::new(0, top as u16, fw, READING_OVERLAY_H as u16),
-        true,
-    );
-    hline(fb, 0, top, layout.frame_width);
-    let small = literata_small(FontStyle::Regular);
-    let items = ["home", "library", "contents", "close"];
-    for (idx, label) in items.iter().enumerate() {
-        let x0 = ((u32::from(fw) * idx as u32) / 4) as u16;
-        let x1 = ((u32::from(fw) * (idx as u32 + 1)) / 4) as u16;
-        if idx > 0 {
-            fill_rect(
-                fb,
-                Rect::new(x0, (top + 12) as u16, 1, (READING_OVERLAY_H - 24) as u16),
-                false,
-            );
+#[derive(Clone, Copy)]
+struct ReadingHubLayout {
+    portrait: bool,
+    card: Rect,
+    header_info: Rect,
+    close: Rect,
+    progress_band: Rect,
+    prev_chapter: Rect,
+    next_chapter: Rect,
+    actions: [Rect; 4],
+}
+
+impl ReadingHubLayout {
+    const HEADER_H: u16 = 56;
+    const CHAPTER_H: u16 = 56;
+    const ACTION_H: u16 = 60;
+    const CLOSE_W: u16 = 96;
+
+    const fn for_frame(fw: u16, fh: u16) -> Self {
+        let portrait = fw < fh;
+        let card_w = if portrait {
+            let avail = fw.saturating_sub(32);
+            if avail < 496 {
+                avail
+            } else {
+                496
+            }
+        } else {
+            let avail = fw.saturating_sub(80);
+            if avail < 720 {
+                avail
+            } else {
+                720
+            }
+        };
+        let x0 = (fw.saturating_sub(card_w)) / 2;
+        let progress_h: u16 = if portrait { 104 } else { 96 };
+        let actions_h: u16 = if portrait {
+            Self::ACTION_H * 2
+        } else {
+            Self::ACTION_H
+        };
+        let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h;
+        let bottom_margin: u16 = if portrait { 28 } else { 24 };
+        let top = fh.saturating_sub(bottom_margin + card_h);
+
+        let card = Rect::new(x0, top, card_w, card_h);
+        let close_w = if Self::CLOSE_W < card_w {
+            Self::CLOSE_W
+        } else {
+            card_w / 2
+        };
+        let header_info = Rect::new(x0, top, card_w - close_w, Self::HEADER_H);
+        let close = Rect::new(x0 + card_w - close_w, top, close_w, Self::HEADER_H);
+
+        let progress_top = top + Self::HEADER_H;
+        let progress_band = Rect::new(x0, progress_top, card_w, progress_h);
+
+        let chapter_top = progress_top + progress_h;
+        let half_w = card_w / 2;
+        let prev_chapter = Rect::new(x0, chapter_top, half_w, Self::CHAPTER_H);
+        let next_chapter = Rect::new(x0 + half_w, chapter_top, card_w - half_w, Self::CHAPTER_H);
+
+        let actions_top = chapter_top + Self::CHAPTER_H;
+        let actions = if portrait {
+            [
+                Rect::new(x0, actions_top, half_w, Self::ACTION_H),
+                Rect::new(x0 + half_w, actions_top, card_w - half_w, Self::ACTION_H),
+                Rect::new(x0, actions_top + Self::ACTION_H, half_w, Self::ACTION_H),
+                Rect::new(
+                    x0 + half_w,
+                    actions_top + Self::ACTION_H,
+                    card_w - half_w,
+                    Self::ACTION_H,
+                ),
+            ]
+        } else {
+            let c0 = x0;
+            let c1 = x0 + card_w / 4;
+            let c2 = x0 + card_w / 2;
+            let c3 = x0 + (card_w * 3) / 4;
+            let c4 = x0 + card_w;
+            [
+                Rect::new(c0, actions_top, c1 - c0, Self::ACTION_H),
+                Rect::new(c1, actions_top, c2 - c1, Self::ACTION_H),
+                Rect::new(c2, actions_top, c3 - c2, Self::ACTION_H),
+                Rect::new(c3, actions_top, c4 - c3, Self::ACTION_H),
+            ]
+        };
+
+        Self {
+            portrait,
+            card,
+            header_info,
+            close,
+            progress_band,
+            prev_chapter,
+            next_chapter,
+            actions,
         }
-        let w = ls_width(small, label, 2);
-        let cx = x0 as i16 + ((x1 - x0) as i16) / 2;
-        ls_caps(fb, small, label, cx - w / 2, top + 38, 2);
     }
 }
 
-pub(crate) fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut HitMap) {
+fn mute_rect(fb: &mut Framebuffer, rect: Rect) {
+    let x_end = (rect.x + rect.w) as usize;
+    let y_end = (rect.y + rect.h) as usize;
+    for y in rect.y as usize..y_end {
+        for x in rect.x as usize..x_end {
+            if (x + y).is_multiple_of(2) {
+                fb.set_pixel(x, y, true);
+            }
+        }
+    }
+}
+
+fn draw_indeterminate_track(fb: &mut Framebuffer, x: i16, y: i16, w: i16) {
+    if w <= 0 {
+        return;
+    }
+    let mut cur = x;
+    let end = x + w;
+    while cur < end {
+        let seg = (end - cur).min(6);
+        fill_rect(fb, Rect::new(cur as u16, y as u16, seg as u16, 1), false);
+        cur += 12;
+    }
+}
+
+fn draw_centered_small_caps_control(
+    fb: &mut Framebuffer,
+    rect: Rect,
+    prefix: &str,
+    caps_label: &str,
+    suffix: &str,
+    enabled: bool,
+) {
+    let small = literata_small(FontStyle::Regular);
+    let prefix_w = measure_text(small, prefix) as i16;
+    let caps_w = ls_width(small, caps_label, 2);
+    let suffix_w = measure_text(small, suffix) as i16;
+    let total_w = prefix_w + caps_w + suffix_w;
+    let cx = rect.x as i16 + (rect.w as i16) / 2;
+    let x0 = cx - total_w / 2;
+    let baseline = rect.y as i16 + 35;
+
+    let mut cursor = x0;
+    if !prefix.is_empty() {
+        cursor = draw_text(fb, small, prefix, cursor, baseline, false);
+    }
+    ls_caps(fb, small, caps_label, cursor, baseline, 2);
+    cursor += caps_w;
+    if !suffix.is_empty() {
+        draw_text(fb, small, suffix, cursor, baseline, false);
+    }
+    if !enabled {
+        mute_rect(
+            fb,
+            Rect::new(
+                (x0 - 2).max(rect.x as i16 + 2) as u16,
+                rect.y + 8,
+                (total_w + 4).min(rect.w as i16 - 4).max(0) as u16,
+                rect.h.saturating_sub(16),
+            ),
+        );
+    }
+}
+
+pub(crate) fn render_reading_hub(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+) {
+    if !request.reading_overlay.is_touch_hub() {
+        return;
+    }
+    let layout = ReadingHubLayout::for_frame(fb.frame_width() as u16, fb.frame_height() as u16);
+    let card = layout.card;
+    let x0 = card.x as i16;
+    let y0 = card.y as i16;
+    let w = card.w as i16;
+    let h = card.h as i16;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+
+    // Opaque white card with 2px Imprint border.
+    fill_rect(fb, card, true);
+    for (bx, by, bw, bh) in [
+        (x0, y0, w, 2),
+        (x0, y1 - 2, w, 2),
+        (x0, y0, 2, h),
+        (x1 - 2, y0, 2, h),
+    ] {
+        fill_rect(
+            fb,
+            Rect::new(bx as u16, by as u16, bw as u16, bh as u16),
+            false,
+        );
+    }
+
+    let small = literata_small(FontStyle::Regular);
+    let bold = literata(FontStyle::Bold);
+    let italic = literata_small(FontStyle::Italic);
+
+    // 1. Header row: truncated book title + battery on left, Close button on right.
+    let mut bat_buf = [0u8; 8];
+    let mut bat_cur = 0;
+    push_usize(
+        &mut bat_buf,
+        &mut bat_cur,
+        usize::from(request.battery_percent.min(100)),
+    );
+    push_str(&mut bat_buf, &mut bat_cur, "%");
+    let bat_label = text_in(&bat_buf, bat_cur);
+    let bat_w = measure_text(small, bat_label) as i16;
+    let bat_x = layout.close.x as i16 - 16 - bat_w;
+    draw_text(fb, small, bat_label, bat_x, y0 + 35, false);
+
+    let title = if hub.book_title.is_empty() {
+        "Untitled"
+    } else {
+        hub.book_title
+    };
+    let title_x = x0 + 20;
+    let title_max_w = (bat_x - 14 - title_x).max(24) as usize;
+    draw_end_truncated(fb, bold, title, title_x, y0 + 36, title_max_w);
+
+    fill_rect(
+        fb,
+        Rect::new(layout.close.x, (y0 + 10) as u16, 1, 36),
+        false,
+    );
+    draw_centered_small_caps_control(fb, layout.close, "", "close", "", true);
+    hline(fb, x0 + 16, layout.progress_band.y as i16, w - 32);
+
+    // 2. Chapter label, truthful progress text, and non-interactive track.
+    let prog_top = layout.progress_band.y as i16;
+    let pad_x = 20i16;
+    let inner_w = (w - pad_x * 2).max(40);
+    let ch_y = prog_top + if layout.portrait { 30 } else { 28 };
+    let prog_y = ch_y + 28;
+    let track_y = prog_y + if layout.portrait { 24 } else { 20 };
+
+    let mut ch_buf = [0u8; 32];
+    let ch_text = if hub.place_pending {
+        "Resolving chapter\u{2026}"
+    } else if !hub.chapter_title.is_empty() {
+        hub.chapter_title
+    } else {
+        let mut c = 0;
+        push_str(&mut ch_buf, &mut c, "Chapter ");
+        push_usize(&mut ch_buf, &mut c, usize::from(hub.chapter_index) + 1);
+        text_in(&ch_buf, c)
+    };
+    draw_end_truncated(fb, italic, ch_text, x0 + pad_x, ch_y, inner_w as usize);
+
+    let mut prog_buf = [0u8; 96];
+    let mut pc = 0;
+    if hub.place_pending {
+        if let Some(pct) = hub.build_percent {
+            push_str(&mut prog_buf, &mut pc, "Indexing ");
+            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
+            push_str(&mut prog_buf, &mut pc, "% \u{00b7} loading chapter\u{2026}");
+        } else {
+            push_str(&mut prog_buf, &mut pc, "Loading chapter\u{2026}");
+        }
+    } else if let Some(total) = hub.chapter_count.filter(|&t| hub.chapter_index < t) {
+        push_str(&mut prog_buf, &mut pc, "Chapter ");
+        push_usize(&mut prog_buf, &mut pc, usize::from(hub.chapter_index) + 1);
+        push_str(&mut prog_buf, &mut pc, " of ");
+        push_usize(&mut prog_buf, &mut pc, usize::from(total));
+        if let (Some(cur), Some(tot)) = (hub.page_current, hub.page_total) {
+            if tot > 0 {
+                push_str(&mut prog_buf, &mut pc, " \u{00b7} Page ");
+                push_usize(&mut prog_buf, &mut pc, cur.min(tot) as usize);
+                push_str(&mut prog_buf, &mut pc, " of ");
+                push_usize(&mut prog_buf, &mut pc, tot as usize);
+            }
+        } else if let Some(pct) = hub.build_percent {
+            push_str(&mut prog_buf, &mut pc, " \u{00b7} Indexing ");
+            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
+            push_str(&mut prog_buf, &mut pc, "%");
+        }
+    } else {
+        push_str(&mut prog_buf, &mut pc, "Chapter ");
+        push_usize(&mut prog_buf, &mut pc, usize::from(hub.chapter_index) + 1);
+        if let Some(pct) = hub.build_percent {
+            push_str(&mut prog_buf, &mut pc, " \u{00b7} Indexing ");
+            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
+            push_str(&mut prog_buf, &mut pc, "%");
+        } else {
+            push_str(&mut prog_buf, &mut pc, " \u{00b7} Progress unknown");
+        }
+    }
+    draw_end_truncated(
+        fb,
+        small,
+        text_in(&prog_buf, pc),
+        x0 + pad_x,
+        prog_y,
+        inner_w as usize,
+    );
+
+    if !hub.place_pending {
+        if let (Some(cur), Some(tot)) = (hub.page_current, hub.page_total) {
+            if tot > 0 {
+                let permille = ((cur.min(tot) as u64 * 1000) / tot as u64).min(1000) as u16;
+                progress_rule(fb, x0 + pad_x, track_y, inner_w, permille);
+            } else {
+                draw_indeterminate_track(fb, x0 + pad_x, track_y, inner_w);
+            }
+        } else if let Some(total) = hub
+            .chapter_count
+            .filter(|&t| t > 1 && hub.chapter_index < t)
+        {
+            let permille =
+                (((u64::from(hub.chapter_index) + 1) * 1000) / u64::from(total)).min(1000) as u16;
+            progress_rule(fb, x0 + pad_x, track_y, inner_w, permille);
+        } else {
+            draw_indeterminate_track(fb, x0 + pad_x, track_y, inner_w);
+        }
+    } else {
+        draw_indeterminate_track(fb, x0 + pad_x, track_y, inner_w);
+    }
+
+    hline(fb, x0 + 16, layout.prev_chapter.y as i16, w - 32);
+
+    // 3. Chapter navigation row: <- PREV CHAPTER | NEXT CHAPTER ->
+    draw_centered_small_caps_control(
+        fb,
+        layout.prev_chapter,
+        "\u{2190} ",
+        "prev chapter",
+        "",
+        hub.can_prev_chapter,
+    );
+    fill_rect(
+        fb,
+        Rect::new(layout.next_chapter.x, layout.prev_chapter.y + 12, 1, 32),
+        false,
+    );
+    draw_centered_small_caps_control(
+        fb,
+        layout.next_chapter,
+        "",
+        "next chapter",
+        " \u{2192}",
+        hub.can_next_chapter,
+    );
+
+    hline(fb, x0 + 16, layout.actions[0].y as i16, w - 32);
+
+    // 4. Primary navigation actions: Library | Contents | Aa (disabled) | Home
+    draw_centered_small_caps_control(fb, layout.actions[0], "", "library", "", true);
+    draw_centered_small_caps_control(fb, layout.actions[1], "", "contents", "", true);
+
+    // Visibly muted/unavailable Aa control (live Type sheet is #407).
+    let aa_rect = layout.actions[2];
+    let aa_font = literata(FontStyle::Regular);
+    let aa_w = measure_text(aa_font, "Aa") as i16;
+    let aa_x = aa_rect.x as i16 + (aa_rect.w as i16 - aa_w) / 2;
+    let aa_y = aa_rect.y as i16 + 38;
+    draw_text(fb, aa_font, "Aa", aa_x, aa_y, false);
+    mute_rect(
+        fb,
+        Rect::new(
+            (aa_x - 2).max(aa_rect.x as i16 + 2) as u16,
+            aa_rect.y + 10,
+            (aa_w + 4).min(aa_rect.w as i16 - 4).max(0) as u16,
+            aa_rect.h.saturating_sub(20),
+        ),
+    );
+
+    draw_centered_small_caps_control(fb, layout.actions[3], "", "home", "", true);
+
+    if layout.portrait {
+        hline(fb, x0 + 16, layout.actions[2].y as i16, w - 32);
+        fill_rect(
+            fb,
+            Rect::new(layout.actions[1].x, layout.actions[0].y + 12, 1, 36),
+            false,
+        );
+        fill_rect(
+            fb,
+            Rect::new(layout.actions[3].x, layout.actions[2].y + 12, 1, 36),
+            false,
+        );
+    } else {
+        for idx in 1..4 {
+            fill_rect(
+                fb,
+                Rect::new(layout.actions[idx].x, layout.actions[0].y + 12, 1, 36),
+                false,
+            );
+        }
+    }
+}
+
+pub(crate) fn populate_reading_hit_map(
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+    hit_map: &mut HitMap,
+) {
     let layout =
         TouchLayout::for_orientation(crate::app_render::ui_orientation(request.orientation));
     let fw = layout.frame_width as u16;
     let fh = layout.frame_height as u16;
 
-    if request.reading_overlay.is_bezel_sheet() {
+    if request.reading_overlay.is_touch_hub() {
+        let hub_layout = ReadingHubLayout::for_frame(fw, fh);
         hit_map.reset(
             request.orientation,
             AppView::Reading,
             TouchModal::ReadingSheet,
         );
-        let top = (layout.frame_height - READING_OVERLAY_H) as u16;
-        let actions = [
-            UiAction::Home,
-            UiAction::OpenView(AppView::Library),
-            UiAction::OpenView(AppView::Chapters),
+        hit_map.push(HitTarget::swallow(hub_layout.header_info));
+        hit_map.push(HitTarget::tap_only(
+            hub_layout.close,
             UiAction::DismissReadingOverlay,
-        ];
-        for (idx, action) in actions.iter().enumerate() {
-            let x0 = ((u32::from(fw) * idx as u32) / 4) as u16;
-            let x1 = ((u32::from(fw) * (idx as u32 + 1)) / 4) as u16;
-            hit_map.push(HitTarget::tap_only(
-                Rect::new(x0, top, x1.saturating_sub(x0), READING_OVERLAY_H as u16),
-                *action,
-            ));
-        }
+        ));
+        hit_map.push(HitTarget::swallow(hub_layout.progress_band));
+        hit_map.push(if hub.can_prev_chapter {
+            HitTarget::tap_only(hub_layout.prev_chapter, UiAction::ChapterPrev)
+        } else {
+            HitTarget::swallow(hub_layout.prev_chapter)
+        });
+        hit_map.push(if hub.can_next_chapter {
+            HitTarget::tap_only(hub_layout.next_chapter, UiAction::ChapterNext)
+        } else {
+            HitTarget::swallow(hub_layout.next_chapter)
+        });
+        hit_map.push(HitTarget::tap_only(
+            hub_layout.actions[0],
+            UiAction::OpenView(AppView::Library),
+        ));
+        hit_map.push(HitTarget::tap_only(
+            hub_layout.actions[1],
+            UiAction::OpenView(AppView::Chapters),
+        ));
+        // Aa is visibly unavailable until #407: swallow inside the card with no action.
+        hit_map.push(HitTarget::swallow(hub_layout.actions[2]));
+        hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
+
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
         hit_map.set_swipe(SwipePolicy::READING_TOUCH);
         return;
     }
 
     if !request.reading_overlay.is_none() {
-        hit_map.reset(
-            request.orientation,
-            AppView::Reading,
-            TouchModal::ReadingSheet,
-        );
-        hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
-        hit_map.set_swipe(SwipePolicy::NONE);
+        // Non-rendered overlays on TouchFirst must never expose dead controls.
+        *hit_map = HitMap::empty_plate(request.orientation, AppView::Reading);
         return;
     }
 
@@ -2162,7 +2544,7 @@ pub(crate) fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut Hit
     ));
     hit_map.push(HitTarget::tap_only(
         Rect::new(split1, 0, split2.saturating_sub(split1), fh),
-        UiAction::OpenReadingOverlay(ReadingOverlay::BezelSheet),
+        UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
     ));
     hit_map.push(HitTarget::tap_only(
         Rect::new(split2, 0, fw.saturating_sub(split2), fh),
@@ -2518,32 +2900,63 @@ mod tests {
                 max_targets = max_targets.max(map.len());
             }
 
-            // 6. Transitional Reading (None and BezelSheet)
+            // 6. TouchFirst Reading (None and TouchHub)
             let mut req_state =
                 app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+            req_state.book_id = app_core::FIRST_SD_BOOK_ID;
+            req_state.sd_page_count = 100;
+            req_state.sd_total_pages = 100;
+            req_state.sd_chapter_count = 10;
+            req_state.chapter = 3;
+            req_state.page = 24;
             req_state.orientation = app_orientation(orientation);
             req_state.view = AppView::Reading;
             let req_none = req_state.render_request(app_core::RenderKind::Page);
-            populate_reading_hit_map(req_none, &mut map);
+            crate::app_render::populate_reading_hit_map(req_none, &mut map);
             assert_map_invariants(&map, "Reading None");
             assert_eq!(map.len(), 3);
             assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub))));
 
-            req_state.reading_overlay = ReadingOverlay::BezelSheet;
-            let req_sheet = req_state.render_request(app_core::RenderKind::Page);
-            crate::app_render::render_reading_sheet_overlay_with_hit_map(
-                &mut fb, req_sheet, &mut map,
+            req_state.reading_overlay = ReadingOverlay::TouchHub;
+            let req_hub = req_state.render_request(app_core::RenderKind::Page);
+            let hub_model = ReadingHubModel {
+                book_title: "Middlemarch",
+                chapter_title: "Miss Brooke",
+                chapter_index: 3,
+                chapter_count: Some(10),
+                page_current: Some(25),
+                page_total: Some(100),
+                can_prev_chapter: true,
+                can_next_chapter: true,
+                place_pending: false,
+                build_percent: None,
+            };
+            fb.set_frame(crate::app_render::fb_frame(req_hub.orientation));
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb, req_hub, &hub_model, &mut map,
             );
-            assert_map_invariants(&map, "Reading BezelSheet");
+            assert_map_invariants(&map, "Reading TouchHub");
             assert_eq!(map.modal, TouchModal::ReadingSheet);
-            assert_eq!(map.len(), 4);
+            assert_eq!(map.len(), 9);
             assert_eq!(map.outside_tap, Some(UiAction::DismissReadingOverlay));
             assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
-            // Tapping outside the bottom 64px strip dismisses without turning.
+            max_targets = max_targets.max(map.len());
+            // Tapping outside the card dismisses without turning.
             assert_eq!(
-                map.hit_test(TouchPoint::new(map.frame_width / 2, 100)),
+                map.hit_test(TouchPoint::new(map.frame_width / 2, 20)),
                 HitResult::Outside(UiAction::DismissReadingOverlay)
             );
+            // Close target meets >= 64x56 header invariant.
+            let close_target = map
+                .targets()
+                .iter()
+                .find(|t| t.tap == Some(UiAction::DismissReadingOverlay))
+                .expect("Close target present");
+            assert!(close_target.bounds.w >= 64 && close_target.bounds.h >= 56);
         }
 
         assert!(max_targets <= MAX_HIT_TARGETS);
@@ -2757,5 +3170,231 @@ mod tests {
             counter_differs,
             "Held multi-page Library keeps page number (1 of 2 vs 1 of 1)"
         );
+    }
+
+    #[test]
+    fn touch_hub_covers_boundaries_long_utf8_titles_unknown_progress_and_modal_isolation() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+
+        for orientation in ALL_ORIENTATIONS {
+            let mut state =
+                app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+            state.book_id = app_core::FIRST_SD_BOOK_ID;
+            state.sd_page_count = 40;
+            state.sd_total_pages = 0;
+            state.sd_chapter_count = 4;
+            state.orientation = app_orientation(orientation);
+            state.view = AppView::Reading;
+            state.reading_overlay = ReadingOverlay::TouchHub;
+
+            // Boundary 1: First chapter, long multi-byte UTF-8 title, partial/unknown total pages.
+            state.chapter = 0;
+            let req_first = state.render_request(app_core::RenderKind::Page);
+            let first_hub = ReadingHubModel {
+                book_title: "Über die Entwicklung der Naturwissenschaften — Band I: Einführung in die Botanik",
+                chapter_title: "Kapitel 1: Vorwort mit außergewöhnlich langem Titel für den Umbruch",
+                chapter_index: 0,
+                chapter_count: Some(4),
+                page_current: None,
+                page_total: None,
+                can_prev_chapter: false,
+                can_next_chapter: true,
+                place_pending: false,
+                build_percent: Some(35),
+            };
+            fb.set_frame(crate::app_render::fb_frame(req_first.orientation));
+            fb.clear(true);
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb, req_first, &first_hub, &mut map,
+            );
+            assert_map_invariants(&map, "TouchHub first chapter");
+            assert!(!map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::ChapterPrev)));
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::ChapterNext)));
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::OpenView(AppView::Library))));
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::OpenView(AppView::Chapters))));
+            assert!(map.targets().iter().any(|t| t.tap == Some(UiAction::Home)));
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::DismissReadingOverlay)));
+
+            // Modal isolation: tapping Aa, progress band, header info, or disabled ChapterPrev swallows!
+            let hub_layout = ReadingHubLayout::for_frame(map.frame_width, map.frame_height);
+            for swallow_rect in [
+                hub_layout.header_info,
+                hub_layout.progress_band,
+                hub_layout.prev_chapter,
+                hub_layout.actions[2],
+            ] {
+                let pt = TouchPoint::new(
+                    swallow_rect.x + swallow_rect.w / 2,
+                    swallow_rect.y + swallow_rect.h / 2,
+                );
+                assert!(
+                    matches!(
+                        map.hit_test(pt),
+                        HitResult::Target(t) if t.tap.is_none() && t.long_press.is_none()
+                    ),
+                    "{orientation:?}: {swallow_rect:?} must swallow taps, got {:?}",
+                    map.hit_test(pt)
+                );
+            }
+            // No bare-page left/right thirds underneath!
+            assert_eq!(
+                map.hit_test(TouchPoint::new(10, 10)),
+                HitResult::Outside(UiAction::DismissReadingOverlay)
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(map.frame_width - 10, 10)),
+                HitResult::Outside(UiAction::DismissReadingOverlay)
+            );
+
+            // Boundary 2: Last chapter, missing book/chapter titles, place_pending = true.
+            state.chapter = 3;
+            state.touch_place_pending = true;
+            let req_last = state.render_request(app_core::RenderKind::Page);
+            let pending_hub = ReadingHubModel {
+                book_title: "",
+                chapter_title: "",
+                chapter_index: 3,
+                chapter_count: None,
+                page_current: None,
+                page_total: None,
+                can_prev_chapter: false,
+                can_next_chapter: false,
+                place_pending: true,
+                build_percent: None,
+            };
+            fb.clear(true);
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req_last,
+                &pending_hub,
+                &mut map,
+            );
+            assert_map_invariants(&map, "TouchHub place_pending");
+            assert!(!map
+                .targets()
+                .iter()
+                .any(|t| matches!(t.tap, Some(UiAction::ChapterPrev | UiAction::ChapterNext))));
+
+            // Non-rendered overlays on TouchFirst expose no targets (empty plate).
+            state.touch_place_pending = false;
+            for disallowed in [ReadingOverlay::BezelSheet, ReadingOverlay::TouchTypeSheet] {
+                state.reading_overlay = disallowed;
+                let req_disallowed = state.render_request(app_core::RenderKind::Page);
+                fb.clear(true);
+                crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                    &mut fb,
+                    req_disallowed,
+                    &first_hub,
+                    &mut map,
+                );
+                assert!(
+                    map.is_empty(),
+                    "{disallowed:?} must produce empty map on TouchFirst"
+                );
+                assert_eq!(map.modal, TouchModal::Plate);
+            }
+        }
+
+        // Built-in guide suppresses BACK RETURNS HOME and last_button in TouchFirst, preserves in BezelKeys.
+        let mut guide_touch =
+            app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        guide_touch.view = AppView::Reading;
+        guide_touch.last_button = Some(app_core::Button::Confirm);
+        let mut guide_bezel = app_core::ReaderState::boot();
+        guide_bezel.view = AppView::Reading;
+        guide_bezel.last_button = Some(app_core::Button::Confirm);
+        let guide_chapters = [
+            UiTocItem {
+                title: "Welcome",
+                level: 1,
+                page: 0,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 0,
+            },
+            UiTocItem {
+                title: "Navigation",
+                level: 1,
+                page: 0,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 1,
+            },
+        ];
+        let guide_model = crate::app_render::UiRenderModel {
+            active_book: UiBook {
+                title: "About This Reader",
+                author: "CalendulaOS",
+                progress_permille: 0,
+                cover: None,
+            },
+            library_status: UiLibraryStatus::Empty,
+            library_entries: &[],
+            library_folder: "",
+            library_window_start: 0,
+            chapters: &guide_chapters,
+            chapters_window_start: 0,
+            chapters_total: 2,
+            chapter_subsections: &[],
+            chapter_title: "",
+            custom_font_name: "",
+        };
+        let mut fb_touch = Framebuffer::new();
+        let mut fb_bezel = Framebuffer::new();
+        crate::app_render::render_request_with_hit_map(
+            &mut fb_touch,
+            guide_touch.render_request(app_core::RenderKind::Page),
+            &guide_model,
+            &mut map,
+        );
+        crate::app_render::render_request(
+            &mut fb_bezel,
+            guide_bezel.render_request(app_core::RenderKind::Page),
+            &guide_model,
+        );
+        assert_ne!(fb_touch.bytes(), fb_bezel.bytes());
+        assert_eq!(map.len(), 3);
+        // BezelKeys debug region (y=176 and y=280) has ink on BezelKeys and none on TouchFirst.
+        let bezel_hint_ink = (176..196).any(|y| (64..320).any(|x| !fb_bezel.pixel(x, y)));
+        let touch_hint_ink = (176..190).any(|y| (64..320).any(|x| !fb_touch.pixel(x, y)));
+        assert!(bezel_hint_ink);
+        assert!(!touch_hint_ink);
+
+        // Built-in guide TouchHub respects chapters_total from model for can_next_chapter.
+        guide_touch.reading_overlay = ReadingOverlay::TouchHub;
+        guide_touch.chapter = 1;
+        crate::app_render::render_request_with_hit_map(
+            &mut fb_touch,
+            guide_touch.render_request(app_core::RenderKind::Page),
+            &guide_model,
+            &mut map,
+        );
+        assert_map_invariants(&map, "Built-in guide last chapter TouchHub");
+        assert!(map
+            .targets()
+            .iter()
+            .any(|t| t.tap == Some(UiAction::ChapterPrev)));
+        assert!(!map
+            .targets()
+            .iter()
+            .any(|t| t.tap == Some(UiAction::ChapterNext)));
     }
 }

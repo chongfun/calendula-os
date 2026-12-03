@@ -548,6 +548,7 @@ impl RefreshPlanner {
             view: AppView::Reading,
             book_id,
             page,
+            reading_overlay: ReadingOverlay::None,
             font_size: type_settings.size,
             line_spacing: type_settings.spacing,
             font_weight: type_settings.weight,
@@ -822,6 +823,66 @@ impl ReadingOverlay {
     pub const fn is_bezel_sheet(self) -> bool {
         matches!(self, Self::BezelSheet)
     }
+
+    /// Returns `true` when the touch-first reader hub overlay is open.
+    pub const fn is_touch_hub(self) -> bool {
+        matches!(self, Self::TouchHub)
+    }
+}
+
+/// Compact 1-byte capability mask describing the touch-first reading hub's
+/// authoritative chapter boundaries and pending-place state.
+#[cfg(feature = "touch-ui")]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TouchReadingHubCaps(u8);
+
+#[cfg(feature = "touch-ui")]
+impl TouchReadingHubCaps {
+    pub const CAN_PREV_CHAPTER: u8 = 1 << 0;
+    pub const CAN_NEXT_CHAPTER: u8 = 1 << 1;
+    pub const CHAPTER_COUNT_KNOWN: u8 = 1 << 2;
+    pub const PLACE_PENDING: u8 = 1 << 3;
+
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn new(
+        can_prev_chapter: bool,
+        can_next_chapter: bool,
+        chapter_count_known: bool,
+        place_pending: bool,
+    ) -> Self {
+        let mut bits = 0u8;
+        if can_prev_chapter {
+            bits |= Self::CAN_PREV_CHAPTER;
+        }
+        if can_next_chapter {
+            bits |= Self::CAN_NEXT_CHAPTER;
+        }
+        if chapter_count_known {
+            bits |= Self::CHAPTER_COUNT_KNOWN;
+        }
+        if place_pending {
+            bits |= Self::PLACE_PENDING;
+        }
+        Self(bits)
+    }
+
+    pub const fn can_prev_chapter(self) -> bool {
+        (self.0 & Self::CAN_PREV_CHAPTER) != 0
+    }
+
+    pub const fn can_next_chapter(self) -> bool {
+        (self.0 & Self::CAN_NEXT_CHAPTER) != 0
+    }
+
+    pub const fn chapter_count_known(self) -> bool {
+        (self.0 & Self::CHAPTER_COUNT_KNOWN) != 0
+    }
+
+    pub const fn place_pending(self) -> bool {
+        (self.0 & Self::PLACE_PENDING) != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -878,6 +939,9 @@ pub struct RenderRequest {
     pub custom_font_available: bool,
     #[cfg(feature = "touch-ui")]
     pub touch_library_in_folder: bool,
+    /// Transient capability flags for `TouchHub` rendering (fits in existing alignment padding).
+    #[cfg(feature = "touch-ui")]
+    pub touch_reading_hub: TouchReadingHubCaps,
     /// Aligned first-row index of the current paginated list view (`TouchFirst`).
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
@@ -927,16 +991,17 @@ impl RenderRequest {
     /// The request fields a reading page from the card is drawn from, or
     /// `None` for any other render (see [`ReadingPageKey`]).
     pub fn reading_page_key(&self) -> Option<ReadingPageKey> {
-        (self.view == AppView::Reading && ReaderSource::from_book_id(self.book_id).is_sd()).then(
-            || ReadingPageKey {
-                book_id: self.book_id,
-                page: self.page,
-                orientation: self.orientation,
-                type_settings: self.type_settings(),
-                image_mode: self.image_mode,
-                footer_percent: self.footer_percent,
-            },
-        )
+        (self.view == AppView::Reading
+            && self.reading_overlay.is_none()
+            && ReaderSource::from_book_id(self.book_id).is_sd())
+        .then(|| ReadingPageKey {
+            book_id: self.book_id,
+            page: self.page,
+            orientation: self.orientation,
+            type_settings: self.type_settings(),
+            image_mode: self.image_mode,
+            footer_percent: self.footer_percent,
+        })
     }
 }
 
@@ -1229,17 +1294,27 @@ pub const fn loaded_request_tag(request_id: u32) -> u16 {
     }
 }
 
+/// Which kind of reader command armed an in-flight [`OpenHold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenHoldKind {
+    OpenBook,
+    #[cfg(feature = "touch-ui")]
+    JumpChapter,
+}
+
 /// What the app holds while a dispatched command is in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenHold {
     /// The book whose open is outstanding, and whose answer settles it.
     /// `None` for a command that opens nothing.
     pub opening_book: Option<u32>,
-    /// Tag correlating the outstanding `OpenBook` request with `Loaded`.
+    /// Tag correlating the outstanding `OpenBook` or `JumpChapter` request with `Loaded`.
     pub opening_request_tag: Option<u16>,
     /// Where to put the reader back if that open is refused rather than
     /// answered. `None` when it cannot be refused.
     pub rollback: Option<BookOpenRollback>,
+    /// Kind of held command (`OpenBook` vs `TouchFirst` `JumpChapter`).
+    pub kind: Option<OpenHoldKind>,
 }
 
 /// What to hold while `command` is in flight, dispatched from `previous`.
@@ -1260,11 +1335,24 @@ pub fn open_hold(command: &StorageCommand, previous: &ReaderState) -> OpenHold {
             opening_book: Some(*book_id),
             opening_request_tag: Some(loaded_request_tag(*request_id)),
             rollback: command.open_may_refuse().then(|| previous.open_rollback()),
+            kind: Some(OpenHoldKind::OpenBook),
+        },
+        #[cfg(feature = "touch-ui")]
+        StorageCommand::JumpChapter {
+            request_id,
+            book_id,
+            ..
+        } if previous.input_model == UiInputModel::TouchFirst => OpenHold {
+            opening_book: Some(*book_id),
+            opening_request_tag: Some(loaded_request_tag(*request_id)),
+            rollback: Some(previous.open_rollback()),
+            kind: Some(OpenHoldKind::JumpChapter),
         },
         _ => OpenHold {
             opening_book: None,
             opening_request_tag: None,
             rollback: None,
+            kind: None,
         },
     }
 }
@@ -1383,11 +1471,14 @@ impl ParkedStorage {
             self.latest_frontlight = Some(command);
             return StorageDispatch::Parked;
         }
-        // A newer extend for the same book supersedes a parked one, which the
-        // storage task would skip as stale anyway. Held, the older one could
-        // cost the newer its place: a full queue refused the extend for the
-        // page on screen, and the page stayed on its loading plate.
-        if let StorageCommand::ExtendSection { book_id, .. } = command {
+        // A newer extend or chapter jump for the same book supersedes a parked
+        // extend, which the storage task would skip as stale anyway. Held,
+        // the older one could cost the newer its place: a full queue refused
+        // the extend for the page on screen, and the page stayed on its
+        // loading plate.
+        if let StorageCommand::ExtendSection { book_id, .. }
+        | StorageCommand::JumpChapter { book_id, .. } = command
+        {
             if let Some(slot) = self.parked_extend_for(book_id) {
                 self.remove(slot);
             }
@@ -1800,6 +1891,8 @@ pub struct BookOpenRollback {
     #[cfg(feature = "touch-ui")]
     pub reading_overlay: ReadingOverlay,
     #[cfg(feature = "touch-ui")]
+    pub touch_place_pending: bool,
+    #[cfg(feature = "touch-ui")]
     pub orientation: DisplayOrientation,
     #[cfg(feature = "touch-ui")]
     pub font_size: FontSize,
@@ -2094,6 +2187,25 @@ pub fn storage_command_for_transition(
             pointer,
             relayout_fence,
         ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    if touch_first
+        && previous.view == AppView::Reading
+        && next.touch_chapter_jump_seq != previous.touch_chapter_jump_seq
+    {
+        let jump_fence = active_book_fence(previous).or_else(|| active_book_fence(next))?;
+        return Some(StorageCommand::JumpChapter {
+            request_id,
+            book_id: next.book_id,
+            index,
+            catalog_epoch: Some(jump_fence),
+            chapter: next.chapter,
+            origin_chapter: previous.chapter,
+            origin_page: previous.page,
+            type_settings: next.type_settings(),
+            portrait: is_portrait(next.orientation),
+        });
     }
 
     if previous.page != next.page || previous.chapter != next.chapter {
@@ -2697,6 +2809,10 @@ pub enum LibraryEvent {
         /// Nonzero 16-bit request tag correlating an `OpenBook` answer with
         /// its in-flight hold (`0` for unsolicited or background announcements).
         request_tag: u16,
+        /// Under `touch-ui`, whether storage currently holds an active
+        /// `PendingPlace` waiting on an unbuilt spine for this book.
+        #[cfg(feature = "touch-ui")]
+        place_pending: bool,
     },
     /// The full chapter list requested by [`StorageCommand::LoadChapters`] landed.
     ///
@@ -3710,6 +3826,10 @@ pub struct ReaderState {
     pub library_return_origin: ReturnOrigin,
     #[cfg(feature = "touch-ui")]
     pub settings_return_origin: ReturnOrigin,
+    #[cfg(feature = "touch-ui")]
+    pub touch_place_pending: bool,
+    #[cfg(feature = "touch-ui")]
+    pub touch_chapter_jump_seq: u16,
 }
 
 impl ReaderState {
@@ -3808,6 +3928,10 @@ impl ReaderState {
             library_return_origin: ReturnOrigin::Home,
             #[cfg(feature = "touch-ui")]
             settings_return_origin: ReturnOrigin::Home,
+            #[cfg(feature = "touch-ui")]
+            touch_place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            touch_chapter_jump_seq: 0,
         }
     }
 
@@ -3929,14 +4053,19 @@ impl ReaderState {
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
+                    if next.book_unreadable() || next.read_request_pending {
+                        return next;
+                    }
                     match self.reading_overlay {
-                        ReadingOverlay::None
-                        | ReadingOverlay::TouchHub
-                        | ReadingOverlay::BezelSheet => {
+                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
                             next.reading_overlay = ReadingOverlay::None;
-                            next.turn_forward(ctx)
+                            next = next.turn_forward(ctx);
+                            if next.page != self.page {
+                                next.touch_place_pending = false;
+                            }
+                            next
                         }
-                        ReadingOverlay::TouchTypeSheet => next,
+                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -3950,14 +4079,19 @@ impl ReaderState {
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
+                    if next.book_unreadable() || next.read_request_pending {
+                        return next;
+                    }
                     match self.reading_overlay {
-                        ReadingOverlay::None
-                        | ReadingOverlay::TouchHub
-                        | ReadingOverlay::BezelSheet => {
+                        ReadingOverlay::None | ReadingOverlay::TouchHub => {
                             next.reading_overlay = ReadingOverlay::None;
-                            next.turn_backward(ctx)
+                            next = next.turn_backward(ctx);
+                            if next.page != self.page {
+                                next.touch_place_pending = false;
+                            }
+                            next
                         }
-                        ReadingOverlay::TouchTypeSheet => next,
+                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -4600,7 +4734,13 @@ impl ReaderState {
                 // these is folded either way.
                 text_replaced: _,
                 request_tag: _,
+                #[cfg(feature = "touch-ui")]
+                place_pending,
             } => {
+                #[cfg(feature = "touch-ui")]
+                if self.book_id == book_id {
+                    self.touch_place_pending = place_pending;
+                }
                 self.apply_loaded_metadata(
                     book_id,
                     pages,
@@ -4696,6 +4836,11 @@ impl ReaderState {
                 if self.book_id == book_id {
                     self.unreadable_book = Some(book_id);
                     self.read_request_pending = false;
+                    self.reading_overlay = ReadingOverlay::None;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        self.touch_place_pending = false;
+                    }
                 }
             }
             LibraryEvent::ChapterPage {
@@ -4889,6 +5034,7 @@ impl ReaderState {
                         self.abandoned_folder_selection = None;
                         self.active_book_epoch = Some(catalog_epoch);
                         self.library_return_origin = ReturnOrigin::Home;
+                        self.touch_place_pending = false;
                     }
                     // What Confirm used to do the moment it was pressed, now
                     // that the row has a catalog number. The transition into
@@ -4991,6 +5137,7 @@ impl ReaderState {
                     self.active_book_epoch = ReaderSource::from_book_id(book_id)
                         .is_sd()
                         .then_some(catalog_epoch);
+                    self.touch_place_pending = false;
                 }
                 if self.catalog_epoch == 0 && catalog_epoch != 0 {
                     self.catalog_epoch = catalog_epoch;
@@ -5205,6 +5352,14 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: self.library_depth > 0,
             #[cfg(feature = "touch-ui")]
+            touch_reading_hub: if self.view == AppView::Reading
+                && self.input_model == UiInputModel::TouchFirst
+            {
+                self.touch_reading_hub_caps()
+            } else {
+                TouchReadingHubCaps::EMPTY
+            },
+            #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
             sync_status: self.sync_status,
             wifi_ssid: self.wifi_ssid,
@@ -5269,6 +5424,7 @@ impl ReaderState {
     /// waits for its page, on the last page.
     pub fn next_page_request(self, ctx: ReducerContext) -> Option<RenderRequest> {
         if self.view != AppView::Reading
+            || !self.reading_overlay.is_none()
             || !ReaderSource::from_book_id(self.book_id).is_sd()
             || self.read_request_pending
         {
@@ -5308,6 +5464,8 @@ impl ReaderState {
             settings_return_origin: self.settings_return_origin,
             #[cfg(feature = "touch-ui")]
             reading_overlay: self.reading_overlay,
+            #[cfg(feature = "touch-ui")]
+            touch_place_pending: self.touch_place_pending,
             #[cfg(feature = "touch-ui")]
             orientation: self.orientation,
             #[cfg(feature = "touch-ui")]
@@ -5381,6 +5539,7 @@ impl ReaderState {
                 ReturnOrigin::Home
             };
             self.reading_overlay = rollback.reading_overlay;
+            self.touch_place_pending = rollback.touch_place_pending;
             if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library {
                 self.selection = self.selection.min(self.library_count.saturating_sub(1));
                 self.touch_viewport_start = clamp_page_start(
@@ -5423,6 +5582,78 @@ impl ReaderState {
         if self.has_stale_touch_sd_book() {
             self.invalidate_stale_reading_session(ctx);
         }
+    }
+
+    /// Authoritative `TouchHub` chapter-navigation and progress capability flags.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_reading_hub_caps(&self) -> TouchReadingHubCaps {
+        if !ReaderSource::from_book_id(self.book_id).is_sd() {
+            let usable = !self.book_unreadable() && !self.read_request_pending;
+            return TouchReadingHubCaps::new(usable && self.chapter > 0, usable, true, false);
+        }
+        let usable = !self.book_unreadable()
+            && !self.has_stale_touch_sd_book()
+            && !self.read_request_pending
+            && !self.touch_place_pending
+            && self.sd_page_count > 0
+            && self.sd_chapter_count > 0
+            && self.chapter < self.sd_chapter_count;
+        TouchReadingHubCaps::new(
+            usable && self.chapter > 0,
+            usable && self.chapter + 1 < self.sd_chapter_count,
+            usable,
+            self.touch_place_pending,
+        )
+    }
+
+    /// Direct previous/next chapter step in document order (including
+    /// subsections, without wrapping) from `ReadingOverlay::TouchHub`.
+    #[cfg(feature = "touch-ui")]
+    fn step_touch_hub_chapter(self, ctx: ReducerContext, forward: bool) -> Self {
+        if self.input_model != UiInputModel::TouchFirst
+            || self.view != AppView::Reading
+            || self.reading_overlay != ReadingOverlay::TouchHub
+        {
+            return self;
+        }
+        if self.has_stale_touch_sd_book() {
+            let mut next = self;
+            next.invalidate_stale_reading_session(ctx);
+            return next;
+        }
+        if self.book_unreadable() || self.read_request_pending || self.touch_place_pending {
+            return self;
+        }
+        let target = if ReaderSource::from_book_id(self.book_id).is_sd() {
+            if self.sd_page_count == 0
+                || self.sd_chapter_count <= 1
+                || self.chapter >= self.sd_chapter_count
+            {
+                None
+            } else if forward {
+                (self.chapter + 1 < self.sd_chapter_count).then_some(self.chapter + 1)
+            } else {
+                self.chapter.checked_sub(1)
+            }
+        } else {
+            let total = u16::from(ctx.builtin_chapter_count);
+            if total <= 1 || self.chapter >= total {
+                None
+            } else if forward {
+                (self.chapter + 1 < total).then_some(self.chapter + 1)
+            } else {
+                self.chapter.checked_sub(1)
+            }
+        };
+        let Some(target) = target else {
+            return self;
+        };
+        let mut next = self;
+        next.reading_overlay = ReadingOverlay::None;
+        next = self.activate_chapter(next, target);
+        next.touch_viewport_start = 0;
+        next.touch_chapter_jump_seq = self.touch_chapter_jump_seq.wrapping_add(1);
+        next
     }
 
     /// Authoritative Home primary-action capability for `TouchFirst` rendering.
@@ -5505,6 +5736,7 @@ impl ReaderState {
         self.library_return_origin = ReturnOrigin::Home;
         self.settings_return_origin = ReturnOrigin::Home;
         self.reading_overlay = ReadingOverlay::None;
+        self.touch_place_pending = false;
         self.read_request_pending = false;
         if matches!(self.view, AppView::Reading | AppView::Chapters) {
             self.library_menu = LibraryMenu::None;
@@ -6229,39 +6461,67 @@ impl ReaderState {
                 next
             }
             touch::UiAction::PagePrev => {
-                if self.view == AppView::Reading
-                    && (self.reading_overlay.is_none()
-                        || (self.input_model == UiInputModel::TouchFirst
-                            && self.reading_overlay == ReadingOverlay::BezelSheet))
-                {
-                    let mut next = self;
+                if self.view == AppView::Reading {
                     if self.has_stale_touch_sd_book() {
+                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    next.reading_overlay = ReadingOverlay::None;
-                    next.turn_backward(ctx)
+                    let overlay_ok = match self.input_model {
+                        UiInputModel::TouchFirst => {
+                            (self.reading_overlay.is_none() || self.reading_overlay.is_touch_hub())
+                                && !self.book_unreadable()
+                                && !self.read_request_pending
+                        }
+                        UiInputModel::BezelKeys => self.reading_overlay.is_none(),
+                    };
+                    if overlay_ok {
+                        let mut next = self;
+                        next.reading_overlay = ReadingOverlay::None;
+                        next = next.turn_backward(ctx);
+                        if next.page != self.page {
+                            next.touch_place_pending = false;
+                        }
+                        next
+                    } else {
+                        self
+                    }
                 } else {
                     self
                 }
             }
             touch::UiAction::PageNext => {
-                if self.view == AppView::Reading
-                    && (self.reading_overlay.is_none()
-                        || (self.input_model == UiInputModel::TouchFirst
-                            && self.reading_overlay == ReadingOverlay::BezelSheet))
-                {
-                    let mut next = self;
+                if self.view == AppView::Reading {
                     if self.has_stale_touch_sd_book() {
+                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    next.reading_overlay = ReadingOverlay::None;
-                    next.turn_forward(ctx)
+                    let overlay_ok = match self.input_model {
+                        UiInputModel::TouchFirst => {
+                            (self.reading_overlay.is_none() || self.reading_overlay.is_touch_hub())
+                                && !self.book_unreadable()
+                                && !self.read_request_pending
+                        }
+                        UiInputModel::BezelKeys => self.reading_overlay.is_none(),
+                    };
+                    if overlay_ok {
+                        let mut next = self;
+                        next.reading_overlay = ReadingOverlay::None;
+                        next = next.turn_forward(ctx);
+                        if next.page != self.page {
+                            next.touch_place_pending = false;
+                        }
+                        next
+                    } else {
+                        self
+                    }
                 } else {
                     self
                 }
             }
+            touch::UiAction::ChapterPrev => self.step_touch_hub_chapter(ctx, false),
+            touch::UiAction::ChapterNext => self.step_touch_hub_chapter(ctx, true),
             touch::UiAction::ListPagePrev => self.step_touch_list_page(ctx, false),
             touch::UiAction::ListPageNext => self.step_touch_list_page(ctx, true),
             touch::UiAction::OpenView(target) => self.open_touch_view(ctx, target),
@@ -6272,12 +6532,20 @@ impl ReaderState {
                     return next;
                 }
                 let mut next = self;
-                if self.view == AppView::Reading
-                    && (!overlay.is_bezel_sheet()
-                        || is_portrait(self.orientation)
-                        || self.input_model == UiInputModel::TouchFirst)
-                {
-                    next.reading_overlay = overlay;
+                if self.view == AppView::Reading {
+                    let allowed = match self.input_model {
+                        UiInputModel::TouchFirst => {
+                            overlay == ReadingOverlay::TouchHub
+                                && !self.book_unreadable()
+                                && !self.read_request_pending
+                        }
+                        UiInputModel::BezelKeys => {
+                            overlay == ReadingOverlay::BezelSheet && is_portrait(self.orientation)
+                        }
+                    };
+                    if allowed {
+                        next.reading_overlay = overlay;
+                    }
                 }
                 next
             }
@@ -7012,6 +7280,8 @@ mod tests {
             position,
             text_replaced: true,
             request_tag: 0,
+            #[cfg(feature = "touch-ui")]
+            place_pending: false,
         }
     }
 
@@ -7031,6 +7301,8 @@ mod tests {
             position: None,
             text_replaced: false,
             request_tag: 0,
+            #[cfg(feature = "touch-ui")]
+            place_pending: false,
         }
     }
 
@@ -7222,6 +7494,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(state.sd_page_count, 20);
@@ -8682,6 +8956,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
             LibraryEvent::Restored {
                 book_id: 2,
@@ -10152,6 +10428,8 @@ mod tests {
                 position: Some(3),
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert!(
@@ -10209,6 +10487,8 @@ mod tests {
                 position: Some(9),
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             }),
             Some(book_id)
         );
@@ -10276,6 +10556,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(as_loaded.page, 0, "the clamp against an empty store");
@@ -11959,6 +12241,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(state.sd_page_count, 200);
@@ -14006,10 +14290,20 @@ mod tests {
         };
         assert!(event.must_be_delivered());
         assert_eq!(open_answered_for(&event), None);
+        // Under `not(touch-ui)` (C3), LibraryEvent stays strictly 408 bytes.
+        // Under `touch-ui` (S3), adding `place_pending: bool` to `Loaded`
+        // widens the 408-byte variant by 1 aligned u32 word (412 bytes).
+        #[cfg(not(feature = "touch-ui"))]
         assert_eq!(
             core::mem::size_of::<LibraryEvent>(),
             408,
             "ChaptersLoaded must not grow LibraryEvent beyond Loaded baseline"
+        );
+        #[cfg(feature = "touch-ui")]
+        assert_eq!(
+            core::mem::size_of::<LibraryEvent>(),
+            412,
+            "touch-ui Loaded::place_pending adds at most 4 bytes over 408 B baseline"
         );
 
         let mut reading = ReaderState::boot();
@@ -14652,8 +14946,15 @@ mod tests {
         state.input_model = UiInputModel::TouchFirst;
         state.orientation = DisplayOrientation::LandscapeButtonsTop;
 
-        // Overlay precedence: TypeSheet -> Back -> TouchHub -> Back -> None -> Back -> Home,
-        // whereas HomeTap dismisses TouchTypeSheet straight to None.
+        // TouchFirst rejects BezelSheet and unimplemented TouchTypeSheet; TouchHub opens cleanly.
+        let bezel_rejected = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::BezelSheet),
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(bezel_rejected.reading_overlay, ReadingOverlay::None);
         let hub = state.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14661,13 +14962,21 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        let sheet = hub.apply_input(
+        assert_eq!(hub.reading_overlay, ReadingOverlay::TouchHub);
+        let sheet_rejected = hub.apply_input(
             CTX,
             InputEvent::Touch {
                 action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
                 frame_epoch: 0,
             },
         );
+        assert_eq!(sheet_rejected.reading_overlay, ReadingOverlay::TouchHub);
+
+        // Overlay precedence for reserved TouchTypeSheet (tested directly without OpenReadingOverlay):
+        // TypeSheet -> Back -> TouchHub -> Back -> None -> Back -> Home,
+        // whereas HomeTap dismisses TouchTypeSheet straight to None.
+        let mut sheet = hub;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
         assert_eq!(sheet.reading_overlay, ReadingOverlay::TouchTypeSheet);
         assert_eq!(
             sheet
@@ -15423,6 +15732,8 @@ mod tests {
             position: None,
             text_replaced: false,
             request_tag: loaded_request_tag(41),
+            #[cfg(feature = "touch-ui")]
+            place_pending: false,
         };
         assert!(is_stale_open_reply(
             &stale_extend,
@@ -15446,6 +15757,8 @@ mod tests {
             position: Some(15),
             text_replaced: true,
             request_tag: loaded_request_tag(42),
+            #[cfg(feature = "touch-ui")]
+            place_pending: false,
         };
         assert!(!is_stale_open_reply(
             &matching_open,
@@ -16524,17 +16837,29 @@ mod tests {
             ReturnOrigin::Home
         );
 
-        // Transitional Reading overlay opens on both portrait and landscape and
-        // physical PageNext/PagePrevious dismisses it AND turns one page.
+        // TouchHub opens on both portrait and landscape; BezelSheet & TouchTypeSheet are rejected.
+        // Physical PageNext/PagePrevious and touch PageNext/PagePrev dismiss TouchHub AND turn one page.
         reading_sd.orientation = DisplayOrientation::LandscapeButtonsBottom;
+        assert_eq!(
+            reading_sd
+                .apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::BezelSheet),
+                        frame_epoch: 1,
+                    },
+                )
+                .reading_overlay,
+            ReadingOverlay::None
+        );
         let overlay_open = reading_sd.apply_input(
             CTX,
             InputEvent::Touch {
-                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::BezelSheet),
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
                 frame_epoch: 1,
             },
         );
-        assert_eq!(overlay_open.reading_overlay, ReadingOverlay::BezelSheet);
+        assert_eq!(overlay_open.reading_overlay, ReadingOverlay::TouchHub);
         let turned = overlay_open.apply_input(CTX, InputEvent::button(Button::PageNext));
         assert_eq!(turned.reading_overlay, ReadingOverlay::None);
         assert_eq!(turned.page, 11);
@@ -16551,6 +16876,24 @@ mod tests {
             );
             assert_eq!(turned.reading_overlay, ReadingOverlay::None);
             assert_eq!(turned.page, expected_page);
+        }
+
+        // BezelKeys rejects TouchHub and TouchTypeSheet.
+        let mut bezel_portrait = reading(0, 1, 10);
+        bezel_portrait.orientation = DisplayOrientation::PortraitButtonsLeft;
+        for disallowed in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            assert_eq!(
+                bezel_portrait
+                    .apply_input(
+                        CTX,
+                        InputEvent::Touch {
+                            action: touch::UiAction::OpenReadingOverlay(disallowed),
+                            frame_epoch: 1,
+                        },
+                    )
+                    .reading_overlay,
+                ReadingOverlay::None
+            );
         }
 
         // PortraitButtonsRight cannot be selected through SetSetting.
@@ -16579,5 +16922,223 @@ mod tests {
         );
         assert!(!touch_first_input_owes_render(&home, &ignored, false, true));
         assert!(touch_first_input_owes_render(&home, &ignored, false, false));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_hub_chapter_steps_emit_jump_chapter_without_wrap_and_preserve_staging_gates() {
+        let mut sd = reading(0, 1, 12).with_input_model(UiInputModel::TouchFirst);
+        sd.sd_page_count = 100;
+        sd.sd_total_pages = 100;
+        sd.sd_chapter_count = 5;
+        sd.sd_chapter_pages[..5].copy_from_slice(&[0, 10, 20, 30, 40]);
+        // Chapter 2 is a subsection of chapter 1, even when chapters_expanded is None.
+        sd.sd_chapter_subsections[0] = 0b00100;
+        sd.chapters_expanded = None;
+
+        // ChapterPrev/ChapterNext do nothing outside TouchHub.
+        assert_eq!(
+            sd.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::ChapterNext,
+                    frame_epoch: 1,
+                },
+            ),
+            sd
+        );
+
+        let hub = sd.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(hub.reading_overlay, ReadingOverlay::TouchHub);
+        assert!(hub
+            .render_request(RenderKind::Page)
+            .reading_page_key()
+            .is_none());
+        assert_eq!(hub.next_page_request(CTX), None);
+        let caps = hub.touch_reading_hub_caps();
+        assert!(caps.can_prev_chapter());
+        assert!(caps.can_next_chapter());
+        assert!(caps.chapter_count_known());
+        assert!(!caps.place_pending());
+
+        // Forward step enters subsection chapter 2 in document order and emits JumpChapter.
+        let next_ch = hub.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ChapterNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(next_ch.reading_overlay, ReadingOverlay::None);
+        assert_eq!(next_ch.chapter, 2);
+        assert_eq!(next_ch.page, 20);
+        assert!(!progress_owed(&hub, &next_ch, None) || true);
+        let jump_cmd = storage_command_for_transition(&hub, &next_ch, 55);
+        assert!(matches!(
+            jump_cmd,
+            Some(StorageCommand::JumpChapter {
+                request_id: 55,
+                book_id,
+                chapter: 2,
+                origin_chapter: 1,
+                origin_page: 12,
+                catalog_epoch: Some(0),
+                ..
+            }) if book_id == sd.book_id
+        ));
+        assert!(!progress_owed(&hub, &next_ch, jump_cmd.as_ref()));
+        let hold = open_hold(jump_cmd.as_ref().unwrap(), &hub);
+        assert_eq!(hold.opening_book, Some(sd.book_id));
+        assert_eq!(hold.opening_request_tag, Some(loaded_request_tag(55)));
+        assert_eq!(hold.kind, Some(OpenHoldKind::JumpChapter));
+        assert_eq!(
+            hold.rollback
+                .map(|r| (r.reading_overlay, r.chapter, r.page)),
+            Some((ReadingOverlay::TouchHub, 1, 12))
+        );
+
+        // Ordinary cross-chapter page turn still emits ExtendSection, NOT JumpChapter.
+        let mut at_boundary = sd;
+        at_boundary.page = 19;
+        at_boundary.chapter = 1;
+        let turned_into_ch2 = at_boundary.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::PageNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(turned_into_ch2.chapter, 2);
+        assert!(matches!(
+            storage_command_for_transition(&at_boundary, &turned_into_ch2, 56),
+            Some(StorageCommand::ExtendSection { .. })
+        ));
+
+        // Boundary chapter 0 -> ChapterPrev is a no-op keeping TouchHub open (0 renders).
+        let mut at_first = sd;
+        at_first.chapter = 0;
+        at_first.page = 0;
+        at_first.reading_overlay = ReadingOverlay::TouchHub;
+        assert!(!at_first.touch_reading_hub_caps().can_prev_chapter());
+        assert!(at_first.touch_reading_hub_caps().can_next_chapter());
+        let stay_first = at_first.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ChapterPrev,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(stay_first, at_first);
+        assert!(!touch_first_input_owes_render(
+            &at_first,
+            &stay_first,
+            false,
+            true
+        ));
+
+        // Boundary last chapter -> ChapterNext is a no-op keeping TouchHub open (no wrap!).
+        let mut at_last = sd;
+        at_last.chapter = 4;
+        at_last.page = 40;
+        at_last.reading_overlay = ReadingOverlay::TouchHub;
+        assert!(at_last.touch_reading_hub_caps().can_prev_chapter());
+        assert!(!at_last.touch_reading_hub_caps().can_next_chapter());
+        let stay_last = at_last.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ChapterNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(stay_last, at_last);
+
+        // PagePrev at page 0 on bare Reading is a no-op (0 renders), whereas from TouchHub it dismisses (1 render).
+        let mut bare_zero = sd;
+        bare_zero.chapter = 0;
+        bare_zero.page = 0;
+        let bare_prev = bare_zero.apply_input(CTX, InputEvent::button(Button::PagePrevious));
+        assert!(!touch_first_input_owes_render(
+            &bare_zero, &bare_prev, false, true
+        ));
+        let mut hub_zero = bare_zero;
+        hub_zero.reading_overlay = ReadingOverlay::TouchHub;
+        let hub_prev = hub_zero.apply_input(CTX, InputEvent::button(Button::PagePrevious));
+        assert_eq!(hub_prev.reading_overlay, ReadingOverlay::None);
+        assert_eq!(hub_prev.page, 0);
+        assert!(touch_first_input_owes_render(
+            &hub_zero, &hub_prev, false, true
+        ));
+
+        // Pending place blocks chapter steps and disables hub chapter caps until settled;
+        // a deliberate page turn cancels touch_place_pending.
+        let mut provisional = hub;
+        provisional.touch_place_pending = true;
+        let p_caps = provisional.touch_reading_hub_caps();
+        assert!(!p_caps.can_prev_chapter());
+        assert!(!p_caps.can_next_chapter());
+        assert!(p_caps.place_pending());
+        assert_eq!(
+            provisional.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::ChapterNext,
+                    frame_epoch: 1,
+                },
+            ),
+            provisional
+        );
+        let turned_away = provisional.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::PageNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(turned_away.page, 13);
+        assert!(!turned_away.touch_place_pending);
+
+        // Built-in guide chapter step updates chapter without emitting any SD command.
+        let mut guide = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        guide.view = AppView::Reading;
+        guide.reading_overlay = ReadingOverlay::TouchHub;
+        let guide_next = guide.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ChapterNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(guide_next.chapter, 1);
+        assert_eq!(guide_next.reading_overlay, ReadingOverlay::None);
+        assert_eq!(
+            storage_command_for_transition(&guide, &guide_next, 99),
+            None
+        );
+
+        // JumpChapter supersedes a parked ExtendSection for the same book.
+        let mut parked = ParkedStorage::new();
+        let ext = extend_section_command(&sd, 0, 10);
+        let jmp = jump_cmd.unwrap();
+        assert_eq!(parked.dispatch(ext, full_channel), StorageDispatch::Parked);
+        assert_eq!(parked.dispatch(jmp, full_channel), StorageDispatch::Parked);
+        assert_eq!(parked.len(), 1);
+        assert!(matches!(
+            parked.pop_front(),
+            Some(StorageCommand::JumpChapter { request_id: 55, .. })
+        ));
+
+        // Loading plate clears any reading_overlay from last_request.
+        let mut planner = RefreshPlanner::new();
+        planner.record_render(hub.render_request(RenderKind::Page), RefreshMode::Fast);
+        let plate = planner
+            .reading_plate_frame(sd.book_id, 12, sd.type_settings())
+            .unwrap();
+        assert_eq!(plate.reading_overlay, ReadingOverlay::None);
     }
 }

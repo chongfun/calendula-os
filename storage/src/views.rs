@@ -110,6 +110,14 @@ pub fn render_sd_reading_while(
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
     let outcome = draw_sd_reader_page(fb, request, sd_library, go_on);
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        if outcome == SdPageOutcome::Page {
+            let hub = sd_reading_hub_model(request, sd_library);
+            app_render::render_reading_overlay_with_model(fb, request, &hub);
+        }
+        return outcome != SdPageOutcome::Interrupted;
+    }
     app_render::render_reading_sheet_overlay(fb, request);
     outcome != SdPageOutcome::Interrupted
 }
@@ -127,13 +135,32 @@ pub fn render_sd_reading_while_with_hit_map(
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
     let outcome = draw_sd_reader_page(fb, request, sd_library, go_on);
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        return match outcome {
+            SdPageOutcome::Plate | SdPageOutcome::Error => {
+                *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
+                true
+            }
+            SdPageOutcome::Page => {
+                let hub = sd_reading_hub_model(request, sd_library);
+                app_render::render_reading_overlay_with_model_and_hit_map(
+                    fb, request, &hub, hit_map,
+                );
+                true
+            }
+            SdPageOutcome::Interrupted => {
+                *hit_map = ui::hit_map::HitMap::EMPTY;
+                false
+            }
+        };
+    }
     match outcome {
         SdPageOutcome::Plate => {
             app_render::render_reading_sheet_overlay(fb, request);
             *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
             true
         }
-        SdPageOutcome::Page => {
+        SdPageOutcome::Page | SdPageOutcome::Error => {
             app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
             true
         }
@@ -328,6 +355,32 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
         true
     });
     #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        match outcome {
+            SdPageOutcome::Plate | SdPageOutcome::Error => {
+                if let Some(hit_map) = hit_map {
+                    *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
+                }
+            }
+            SdPageOutcome::Page => {
+                let hub = sd_reading_hub_model(request, sd_library);
+                if let Some(hit_map) = hit_map {
+                    app_render::render_reading_overlay_with_model_and_hit_map(
+                        fb, request, &hub, hit_map,
+                    );
+                } else {
+                    app_render::render_reading_overlay_with_model(fb, request, &hub);
+                }
+            }
+            SdPageOutcome::Interrupted => {
+                if let Some(hit_map) = hit_map {
+                    *hit_map = ui::hit_map::HitMap::EMPTY;
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(feature = "touch-ui")]
     match outcome {
         SdPageOutcome::Plate => {
             app_render::render_reading_sheet_overlay(fb, request);
@@ -335,7 +388,7 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
                 *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
             }
         }
-        SdPageOutcome::Page => {
+        SdPageOutcome::Page | SdPageOutcome::Error => {
             if let Some(hit_map) = hit_map {
                 app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
             } else {
@@ -785,9 +838,56 @@ fn reading_layout_ready(request: RenderRequest, sd_library: &ReaderStore) -> boo
         && !sd_library.text_holds_toc()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "touch-ui")]
+fn sd_reading_hub_model<'a>(
+    request: RenderRequest,
+    sd_library: &'a ReaderStore,
+) -> app_render::ReadingHubModel<'a> {
+    let fallback = catalog::active_book(request.book_id);
+    let (book_title, _) =
+        sd_library.active_book_labels(request.book_id, fallback.title, fallback.author);
+    let chapter_title = if !sd_library.current_chapter_title().is_empty()
+        && sd_library.current_chapter_source()
+            == sd_library.current_catalog_identity(request.book_id)
+    {
+        sd_library.current_chapter_title()
+    } else {
+        ""
+    };
+    let caps = request.touch_reading_hub;
+    let place_pending = caps.place_pending();
+    let authoritative_toc = sd_library.toc_total() > 0
+        || sd_library.toc_count() > 0
+        || !sd_library.book_index_is_partial();
+    let chapter_count = (!place_pending && caps.chapter_count_known() && authoritative_toc)
+        .then(|| sd_library.chapter_count_for_ui());
+    let (page_current, page_total) =
+        if !place_pending && request.page_count > 0 && request.page < request.page_count {
+            (
+                Some(request.page.saturating_add(1)),
+                Some(request.page_count),
+            )
+        } else {
+            (None, None)
+        };
+    app_render::ReadingHubModel {
+        book_title,
+        chapter_title,
+        chapter_index: request.chapter,
+        chapter_count,
+        page_current,
+        page_total,
+        can_prev_chapter: !place_pending && caps.can_prev_chapter(),
+        can_next_chapter: !place_pending && caps.can_next_chapter(),
+        place_pending,
+        build_percent: request.footer_percent,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SdPageOutcome {
     Plate,
+    Error,
     Page,
     Interrupted,
 }
@@ -862,6 +962,7 @@ fn draw_sd_reader_page_with(
     match sd_library.reader_status() {
         BookLoadStatus::Error => {
             draw_sd_reader_error(fb, request, sd_library);
+            SdPageOutcome::Error
         }
         _ => {
             let plan = layout::ReaderPagePlan::new(sd_library, request.page);
@@ -870,9 +971,9 @@ fn draw_sd_reader_page_with(
                 return SdPageOutcome::Interrupted;
             }
             draw_reader_footer(fb, request, sd_library, page_count);
+            SdPageOutcome::Page
         }
     }
-    SdPageOutcome::Page
 }
 
 /// The reading page is full bleed; its only resident furniture is the
@@ -1110,6 +1211,8 @@ pub fn sleep_request_from_saved_state(
         #[cfg(feature = "touch-ui")]
         touch_library_in_folder: false,
         #[cfg(feature = "touch-ui")]
+        touch_reading_hub: app_core::TouchReadingHubCaps::EMPTY,
+        #[cfg(feature = "touch-ui")]
         touch_viewport_start: 0,
         sync_status: SyncStatus::NotConfigured,
         wifi_ssid: [0; 32],
@@ -1233,5 +1336,150 @@ mod tests {
         assert!(map.is_empty());
         assert_eq!(map.hit_test(sheet_point), HitResult::Miss);
         assert_eq!(map.swipe, SwipePolicy::NONE);
+    }
+
+    #[test]
+    fn touch_first_sd_loading_plate_and_error_suppress_hub_and_publish_empty_plate() {
+        let mut store = ReaderStore::new();
+        let mut state =
+            app_core::ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+        state.view = AppView::Reading;
+        state.book_id = app_core::FIRST_SD_BOOK_ID;
+        state.active_book_epoch = Some(state.catalog_epoch);
+        state.reading_overlay = app_core::ReadingOverlay::TouchHub;
+        state.orientation = DisplayOrientation::PortraitButtonsRight;
+        state.sd_page_count = 10;
+        state.sd_total_pages = 10;
+        state.sd_chapter_count = 3;
+        let request = state.render_request(RenderKind::Page);
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+
+        // Loading plate does not draw hub pixels and publishes an empty Plate hit map.
+        let mut bare_fb = Framebuffer::new();
+        bare_fb.set_frame(app_render::fb_frame(request.orientation));
+        bare_fb.clear(true);
+        draw_sd_reader_loading(&mut bare_fb, request, &store);
+        assert!(render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &store,
+            || panic!("plate must not draw reading lines"),
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::Plate);
+        assert!(map.is_empty());
+        assert_eq!(map.swipe, SwipePolicy::NONE);
+        assert_eq!(fb.bytes(), bare_fb.bytes());
+
+        // Error state returns SdPageOutcome::Error, draws error without hub, and publishes empty Plate.
+        store.set_layout(
+            request.type_settings(),
+            app_core::is_portrait(request.orientation),
+        );
+        store.finish_book_load(0, 0, BookLoadStatus::Error);
+        let mut error_fb = Framebuffer::new();
+        error_fb.set_frame(app_render::fb_frame(request.orientation));
+        error_fb.clear(true);
+        draw_sd_reader_error(&mut error_fb, request, &store);
+        assert_eq!(
+            draw_sd_reader_page_with(&mut Framebuffer::new(), request, &store, |_, _| true),
+            SdPageOutcome::Error
+        );
+        assert!(render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &store,
+            || panic!("error screen must not draw reading lines"),
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::Plate);
+        assert!(map.is_empty());
+        assert_eq!(map.swipe, SwipePolicy::NONE);
+        assert_eq!(fb.bytes(), error_fb.bytes());
+    }
+
+    #[test]
+    fn touch_first_sd_interrupted_and_ready_pages_publish_expected_hit_maps_and_hub_model() {
+        let mut store = ReaderStore::new();
+        let mut state =
+            app_core::ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+        state.view = AppView::Reading;
+        state.book_id = app_core::FIRST_SD_BOOK_ID;
+        state.active_book_epoch = Some(state.catalog_epoch);
+        state.reading_overlay = app_core::ReadingOverlay::TouchHub;
+        state.orientation = DisplayOrientation::PortraitButtonsRight;
+        state.page = 0;
+        state.sd_page_count = 12;
+        state.sd_total_pages = 12;
+        state.sd_chapter_count = 3;
+        state.chapter = 1;
+
+        let request = state.render_request(RenderKind::Page);
+        store.set_layout(
+            request.type_settings(),
+            app_core::is_portrait(request.orientation),
+        );
+        assert!(store.push_line_block(
+            "Hello world paragraph",
+            FontStyle::Regular,
+            proto::text::TextRole::Body,
+            proto::text::TextAlign::Left,
+            true,
+            proto::anchor::ContentAnchor::at(0, 0),
+        ));
+        let _ = layout::rebuild_page_index(&mut store);
+        assert!(store.push_toc_record("One", 1, 0));
+        assert!(store.push_toc_record("Chapter Two", 1, 0));
+        assert!(store.push_toc_record("Three", 1, 0));
+        store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        store.commit_book_index(12, false);
+        let id = store.current_catalog_identity(app_core::FIRST_SD_BOOK_ID);
+        store.set_current_chapter(1, "Chapter Two", id);
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+
+        // Interrupted render returns false and clears hit_map to HitMap::EMPTY.
+        assert!(!render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &store,
+            || false,
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::None);
+        assert!(map.is_empty());
+
+        // Ready page renders the hub and populates all 9 hub hit targets.
+        assert!(render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &store,
+            || true,
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::ReadingSheet);
+        assert_eq!(map.len(), 9);
+        assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+
+        let model = sd_reading_hub_model(request, &store);
+        assert_eq!(model.chapter_title, "Chapter Two");
+        assert_eq!(model.chapter_count, Some(3));
+        assert_eq!(model.page_current, Some(1));
+        assert_eq!(model.page_total, Some(12));
+        assert!(model.can_prev_chapter);
+        assert!(model.can_next_chapter);
+        assert!(!model.place_pending);
+
+        // Pending place suppresses page total and chapter buttons even when TOC is built.
+        state.touch_place_pending = true;
+        let pending_req = state.render_request(RenderKind::Page);
+        let pending_model = sd_reading_hub_model(pending_req, &store);
+        assert!(pending_model.place_pending);
+        assert_eq!(pending_model.chapter_count, None);
+        assert_eq!(pending_model.page_current, None);
+        assert_eq!(pending_model.page_total, None);
+        assert!(!pending_model.can_prev_chapter);
+        assert!(!pending_model.can_next_chapter);
     }
 }

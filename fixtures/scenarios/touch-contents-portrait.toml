@@ -1,4 +1,4 @@
-# TouchFirst Contents screen in portrait entered from transitional Reading BezelSheet.
+# TouchFirst Contents screen in portrait entered from Reading TouchHub.
 input_model = "touch-first"
 frontlight = true
 
@@ -48,16 +48,17 @@ x = 240
 y = 400
 advance_ms = 40
 
+# Tap Contents inside TouchHub (actions[1]: [264..464] x [652..704] on both X4 and X3).
 [[steps]]
 touch = "down"
-x = 300
-y = 760
+x = 340
+y = 678
 advance_ms = 60
 
 [[steps]]
 touch = "up"
-x = 300
-y = 760
+x = 340
+y = 678
 advance_ms = 40
 
 [expect]

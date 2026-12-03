@@ -820,10 +820,12 @@ from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
 (keeping C3 builds unchanged on `BezelKeys` with `RenderRequest` at 112 bytes;
-`touch-ui` builds hold `input_model`, `touch_viewport_start`, and four
+`touch-ui` builds pack `input_model`, `touch_viewport_start`, and five
 single-byte shell metadata fields `touch_return_origin`,
-`touch_home_continue`, `custom_font_available`, and `touch_library_in_folder`
-packed inside existing struct padding so `RenderRequest` stays 120 bytes,
+`touch_home_continue`, `custom_font_available`, `touch_library_in_folder`, and
+`touch_reading_hub` (`TouchReadingHubCaps`) inside existing struct padding so
+`RenderRequest` stays 120 bytes and `LibraryEvent` carries `place_pending: bool`
+at 412 bytes while C3 stays 408 bytes,
 while `fw-s3` activates `TouchFirst` via `board::INPUT_MODEL` on both cold boot
 and wake-into-reading before initial restore/render), a 1-byte
 `ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
@@ -837,13 +839,24 @@ if the catalog changed). When `TouchFirst` is active, `ui::touch_render` draws
 the full-measure Imprint touch shell across `Home`, `Library`, `Chapters`,
 `Settings`, and `Wireless` with renderer-owned `HitMap` invariants (all interactive
 targets `>= 56x56`, header back/up/home/close/cancel/done targets `>= 64x56`,
-pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56`, strict modal
-isolation, and no `LegacyButton` bindings), while transitional Reading keeps
-left/right tap and horizontal swipe page turns plus a center-tap 4-button
-`BezelSheet` strip (`HOME`, `LIBRARY`, `CONTENTS`, `CLOSE`) in both portrait and
-landscape (dismissed cleanly by outside taps, by horizontal swipes or
-physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the overlay before
-returning Home) until the final reader hub lands. Firmware and emulators gate
+pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
+emitting 9 card targets plus outside-tap dismiss, strict modal
+isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
+key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps left/right tap
+and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
+`ReadingOverlay::TouchHub` card (up to 9 hit targets: `HeaderInfo` swallow,
+`Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
+document-order navigation, `Library`, `Contents`, muted/swallowed `Aa`, and
+`Home`) rendered from `ReadingHubModel` in both portrait and landscape
+(dismissed cleanly by `Close`/outside taps, by horizontal swipes or
+physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the hub before
+returning Home). Hub-origin `ChapterPrev`/`ChapterNext` emits
+`StorageCommand::JumpChapter` directly (never `ExtendSection`) armed with
+`OpenHoldKind::JumpChapter`, holds the pre-jump hub frame until `Loaded` /
+`BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and
+skipping `recover_unreadable_relayout`), while `storage::views::SdPageOutcome::Error`
+keeps `BookLoadStatus::Error` on `TouchModal::Plate` without publishing hub
+controls. Firmware and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no

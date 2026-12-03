@@ -3253,6 +3253,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(
@@ -3274,6 +3276,8 @@ mod tests {
                 position: None,
                 text_replaced: false,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(
@@ -3295,6 +3299,8 @@ mod tests {
                 position: None,
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
             },
         );
         assert_eq!(

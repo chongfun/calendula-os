@@ -2713,6 +2713,10 @@ impl ReaderStore {
         self.toc_count
     }
 
+    pub fn toc_total(&self) -> usize {
+        self.toc_total
+    }
+
     pub fn toc_capacity(&self) -> usize {
         self.toc.len()
     }

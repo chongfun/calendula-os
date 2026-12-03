@@ -677,6 +677,8 @@ impl StorageTask {
                 // where its placeholder was.
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, book_id),
             });
         }
     }
@@ -996,6 +998,8 @@ impl StorageTask {
             // place is still held but asks nothing, so this skips it.
             if let Some(waiting) = self.pending_place.as_ref() {
                 let book_id = waiting.hold.book_id();
+                #[cfg(feature = "touch-ui")]
+                let was_place_pending = pending_place_active(&self.pending_place, book_id);
                 let resolved = resolve_pending_place(
                     card,
                     host,
@@ -1027,6 +1031,8 @@ impl StorageTask {
                             position: Some(target),
                             text_replaced: true,
                             request_tag: 0,
+                            #[cfg(feature = "touch-ui")]
+                            place_pending: pending_place_active(&self.pending_place, book_id),
                         });
                         return;
                     }
@@ -1040,7 +1046,31 @@ impl StorageTask {
                         });
                         return;
                     }
-                    PlaceOutcome::Waiting => {}
+                    PlaceOutcome::Waiting => {
+                        #[cfg(feature = "touch-ui")]
+                        if was_place_pending
+                            && !pending_place_active(&self.pending_place, book_id)
+                            && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
+                        {
+                            host.send_loaded(&LibraryEvent::Loaded {
+                                book_id,
+                                pages: sd_library.advertised_page_count(),
+                                complete: !sd_library.book_index_is_partial(),
+                                chapters: sd_library.chapter_count_for_ui(),
+                                current_chapter: sd_library.current_chapter(),
+                                chapter_pages: reader_cache::store::chapter_pages_for_event(
+                                    sd_library,
+                                ),
+                                chapter_subsections:
+                                    reader_cache::store::chapter_subsections_for_event(sd_library),
+                                position: None,
+                                text_replaced: false,
+                                request_tag: 0,
+                                place_pending: false,
+                            });
+                            return;
+                        }
+                    }
                 }
             }
             // No walk owed, so the slice goes to reading the open
@@ -1376,6 +1406,8 @@ impl StorageTask {
         // can make a waiting place resolvable. Asked here rather than
         // inside the open, because the walk advances one sliced step
         // at a time and the open cannot hold the executor for it.
+        #[cfg(feature = "touch-ui")]
+        let was_place_pending = pending_place_active(&self.pending_place, pending.book_id);
         let resolved_place = resolve_pending_place(
             card,
             host,
@@ -1410,6 +1442,8 @@ impl StorageTask {
                     position: Some(target),
                     text_replaced: true,
                     request_tag: 0,
+                    #[cfg(feature = "touch-ui")]
+                    place_pending: pending_place_active(&self.pending_place, pending.book_id),
                 });
                 return;
             }
@@ -1425,6 +1459,12 @@ impl StorageTask {
             }
             PlaceOutcome::Waiting => {}
         }
+        #[cfg(feature = "touch-ui")]
+        let announce = announce
+            || (was_place_pending
+                && step != book_build::BackgroundStep::Abandoned
+                && !pending_place_active(&self.pending_place, pending.book_id)
+                && !self.pending_place.as_ref().is_some_and(|w| w.paused_away));
         if announce {
             // `position: None` — the book grew, the reader did not
             // move, and adopting a page here would yank them.
@@ -1442,6 +1482,8 @@ impl StorageTask {
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, pending.book_id),
             });
         }
     }
@@ -1781,6 +1823,13 @@ pub enum PlaceOutcome {
 /// for the walk to come far enough, rather than a second pagination driver
 /// running inside the open and holding the executor through a minute of
 /// building.
+#[cfg(feature = "touch-ui")]
+fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> bool {
+    pending_place
+        .as_ref()
+        .is_some_and(|waiting| !waiting.stopped && waiting.hold.book_id() == book_id)
+}
+
 pub struct PendingPlace {
     /// The book and page this place is holding the card's copy against.
     hold: app_core::storage_loop::PlaceHold,
@@ -2181,6 +2230,11 @@ pub fn handle_storage_command(
             // Only the open still being waited on: a failed open rolls back
             // whichever open is current.
             StorageCommand::OpenBook {
+                request_id,
+                book_id,
+                ..
+            }
+            | StorageCommand::JumpChapter {
                 request_id,
                 book_id,
                 ..
@@ -2857,6 +2911,8 @@ pub fn handle_storage_command(
                             position,
                             text_replaced,
                             request_tag: app_core::loaded_request_tag(request_id),
+                            #[cfg(feature = "touch-ui")]
+                            place_pending: pending_place_active(pending_place, book_id),
                         });
                         open.announced();
                     }
@@ -3098,6 +3154,31 @@ pub fn handle_storage_command(
                 landed,
                 request_id,
             );
+            // Landed short of the chapter: wait for the walk to reach it, and
+            // hold the stored place meanwhile, since the reader did not choose
+            // the page they are on. Inexact with no progression is the
+            // resolver's "top of this spine item", which is where a chapter
+            // starts; an exact anchor would need the item's first offset.
+            //
+            // A refused jump leaves the reader where they were, so a wait
+            // already holding that page still holds it. Only a jump that
+            // went ahead replaces it.
+            if refused_at.is_none() && target_ready {
+                *pending_place = unbuilt_spine.map(|spine| PendingPlace {
+                    hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
+                    index,
+                    source_identity: source_identity(sd_library, book_id),
+                    place: book_build::SavedPlace::Place {
+                        anchor: proto::anchor::ContentAnchor::at(spine, 0),
+                        exact: false,
+                        progression: None,
+                    },
+                    refusals: 0,
+                    stopped: false,
+                    paused_away: false,
+                    chosen: true,
+                });
+            }
             // The page came from the on-disk TOC, not from the app, so it
             // rides with the load rather than following as a second event.
             host.send_loaded(&LibraryEvent::Loaded {
@@ -3112,32 +3193,8 @@ pub fn handle_storage_command(
                 // A jump lands the reader on another chapter's text.
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
-            });
-            // Landed short of the chapter: wait for the walk to reach it, and
-            // hold the stored place meanwhile, since the reader did not choose
-            // the page they are on. Inexact with no progression is the
-            // resolver's "top of this spine item", which is where a chapter
-            // starts; an exact anchor would need the item's first offset.
-            //
-            // A refused jump leaves the reader where they were, so a wait
-            // already holding that page still holds it. Only a jump that
-            // went ahead replaces it.
-            if refused_at.is_some() || !target_ready {
-                return;
-            }
-            *pending_place = unbuilt_spine.map(|spine| PendingPlace {
-                hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
-                index,
-                source_identity: source_identity(sd_library, book_id),
-                place: book_build::SavedPlace::Place {
-                    anchor: proto::anchor::ContentAnchor::at(spine, 0),
-                    exact: false,
-                    progression: None,
-                },
-                refusals: 0,
-                stopped: false,
-                paused_away: false,
-                chosen: true,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(pending_place, book_id),
             });
         }
         StorageCommand::ReceiveUpload => {

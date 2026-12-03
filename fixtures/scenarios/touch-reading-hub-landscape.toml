@@ -1,4 +1,4 @@
-# TouchFirst transitional Reading BezelSheet overlay in landscape.
+# TouchFirst Imprint Reading Hub overlay in landscape.
 input_model = "touch-first"
 frontlight = true
 
@@ -60,7 +60,7 @@ x = 40
 y = 28
 advance_ms = 40
 
-# In Landscape Home: dock Library slot (x=130, y=445 fits X4 416..480 and X3? Wait: 470 hits X4 416..480 and X3 464..528!)
+# In Landscape Home: dock Library slot (y=470 hits both X4 and X3).
 [[steps]]
 touch = "down"
 x = 130
@@ -88,8 +88,10 @@ advance_ms = 40
 [[steps]]
 library = "Loaded"
 book_id = 2
-pages = 5
-chapters = 2
+pages = 12
+chapters = 4
+chapter = 1
+page = 3
 
 [[steps]]
 touch = "down"
@@ -106,5 +108,5 @@ advance_ms = 40
 [expect]
 view = "Reading"
 orientation = "landscape-bottom"
-reading_sheet = true
+reading_overlay = "touch-hub"
 book_id = 2
