@@ -365,7 +365,7 @@ impl Emulator {
         if self.state.input_model != input_model {
             self.state = self.state.with_input_model(input_model);
             self.state.frontlight_available = input_model == UiInputModel::TouchFirst;
-            if !self.sleeping {
+            if !self.sleeping && self.touch_jump_pending.is_none() {
                 self.render(app_core::RenderKind::Page);
             }
         }
@@ -4613,6 +4613,8 @@ mod tests {
             place_pending: false,
         });
         emu.sync_event(app_core::SyncEvent::Connected([192, 168, 1, 2]));
+        emu.set_input_model(UiInputModel::BezelKeys);
+        emu.set_input_model(UiInputModel::TouchFirst);
         assert!(emu.touch_open_pending());
         assert_eq!(emu.refresh_count(), r_before_jump);
         emu.library_event(LibraryEvent::Loaded {

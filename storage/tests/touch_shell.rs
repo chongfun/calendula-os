@@ -975,3 +975,74 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
     device.touch(UiAction::PageNext);
     assert!(device.task.pending_place.is_none());
 }
+
+#[test]
+fn touch_hub_pending_place_pauses_away_on_library_and_home_before_resolution_runs() {
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 408));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    assert!(device.store.book_index_is_partial());
+
+    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    let index = match ReaderSource::from_book_id(device.app.book_id) {
+        ReaderSource::Sd { index } => index,
+        _ => panic!("expected SD book"),
+    };
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id: device.app.book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.task.pending_place.is_some());
+    let landed_page = device.app.page;
+
+    // If the reader opens Home right after the landing frame settles and before a background
+    // slice clears awaiting_landing, background_owed/step must pause_away cleanly (stopped)
+    // instead of keeping PendingPlace active indefinitely.
+    let mut home_state = device.app;
+    home_state.view = AppView::Home;
+    let home_req = Some(home_state.render_request(RenderKind::Page));
+    assert!(device.task.background_owed(&device.store, home_req));
+    for _ in 0..200 {
+        if !device.task.background_owed(&device.store, home_req) {
+            break;
+        }
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            home_req,
+        );
+    }
+    assert!(!device.task.background_owed(&device.store, home_req));
+    assert!(device.task.pending_place.is_some());
+
+    // Exact return via Library -> Back resumes the paused_away PendingPlace and resolves
+    // directly to the target chapter now that the walk has completed.
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenView(AppView::Library));
+    assert_eq!(device.app.view, AppView::Library);
+    device.touch(UiAction::Back);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.chapter, target_chapter);
+    assert!(device.app.page > landed_page);
+    assert!(!device.app.touch_place_pending);
+}

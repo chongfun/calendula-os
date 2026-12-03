@@ -238,6 +238,11 @@ impl WebEmulator {
                 self.wake();
             } else {
                 self.sleeping = true;
+                if self.touch_jump_pending {
+                    self.touch_jump_pending = false;
+                    self.ops
+                        .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
+                }
                 // A Wi-Fi session ends with the sleep: its remaining steps
                 // neither play out while asleep nor wait for the next
                 // Wireless screen.
@@ -3082,14 +3087,41 @@ mod tests {
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert!(emu.state.reading_overlay.is_none());
 
-        // Sleep + wake preserves TouchFirst and frontlight_available.
+        // Sleep + wake cancels any queued TouchHub jump and preserves TouchFirst and frontlight_available.
+        let pre_sleep_page = emu.state.page;
+        let pre_sleep_chapter = emu.state.chapter;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_target(&mut emu, &mut now, UiAction::ChapterNext);
+        let pending_jump_page = emu.state.page;
+        assert!(emu.touch_open_pending());
+        assert!(!emu.ops.is_empty());
         emu.input(Button::Power, now);
         assert!(emu.sleeping);
+        assert!(!emu.touch_open_pending());
+        assert!(emu.ops.is_empty());
+        let r_asleep = emu.refresh_count;
+        now = settle(&mut emu, now);
+        assert_eq!(emu.refresh_count, r_asleep);
+        assert_eq!(emu.state.page, pending_jump_page);
+        let saved_page = emu
+            .store
+            .as_ref()
+            .unwrap()
+            .page_for_anchor(emu.places[shelf_idx].expect("saved place preserved"));
+        assert_eq!(saved_page, pre_sleep_page);
+        assert_eq!(pre_sleep_chapter, 0);
         emu.input(Button::Power, now + 100.0);
         assert!(!emu.sleeping);
         assert_eq!(emu.state.input_model, app_core::UiInputModel::TouchFirst);
         assert!(emu.state.frontlight_available);
         assert_eq!(emu.state.view, AppView::Home);
+        let r_wake = emu.refresh_count;
+        let _ = settle(&mut emu, now + 100.0);
+        assert_eq!(emu.refresh_count, r_wake);
 
         // Direct ABI export smoke checks (`x4_set_input_model`, `x4_home_tap`).
         x4_boot();

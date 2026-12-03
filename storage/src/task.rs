@@ -1006,7 +1006,7 @@ impl StorageTask {
                     sd_library,
                     &mut self.pending_place,
                     book_id,
-                    reader_page_of(last_request, book_id),
+                    last_request,
                     false,
                     &mut self.epub_scratch,
                     font_metrics,
@@ -1414,7 +1414,7 @@ impl StorageTask {
             sd_library,
             &mut self.pending_place,
             pending.book_id,
-            reader_page_of(last_request, pending.book_id),
+            last_request,
             matches!(
                 step,
                 book_build::BackgroundStep::Continued | book_build::BackgroundStep::Retry
@@ -1549,12 +1549,13 @@ fn resolve_pending_place(
     sd_library: &mut ReaderStore,
     pending_place: &mut Option<PendingPlace>,
     book_id: u32,
-    reader_page: Option<u32>,
+    last_request: Option<RenderRequest>,
     walk_alive: bool,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     font_metrics: &mut crate::custom_font::MetricCache,
     background_build: &mut Option<BackgroundBuild>,
 ) -> PlaceOutcome {
+    let reader_page = reader_page_of(last_request, book_id);
     let Some(waiting) = pending_place.as_ref() else {
         return PlaceOutcome::Waiting;
     };
@@ -1573,8 +1574,10 @@ fn resolve_pending_place(
     if waiting.awaiting_landing {
         // A jump may resolve to `landed` before `app_task` folds `Loaded`
         // and `display` processes its `Render`. Ignore stale pre-jump
-        // frames (or `Chapters` overlay) until `last_request` catches up.
-        if reader_page == Some(waiting.hold.landed()) {
+        // frames (`Reading` at another page or `Chapters` overlay), while
+        // letting non-reading shell screens (`Home`, `Library`, `Settings`,
+        // `Wireless`) pause the wait rather than wedging it indefinitely.
+        if jump_landing_settled(waiting, last_request) {
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.awaiting_landing = false;
             }
@@ -1845,10 +1848,21 @@ fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> b
         .is_some_and(|waiting| !waiting.stopped && waiting.hold.book_id() == book_id)
 }
 
+fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
+    let Some(req) = last_request else {
+        return false;
+    };
+    match req.view {
+        AppView::Reading => {
+            req.book_id != waiting.hold.book_id() || req.page == waiting.hold.landed()
+        }
+        AppView::Chapters => false,
+        AppView::Home | AppView::Library | AppView::Settings | AppView::Wireless => true,
+    }
+}
+
 fn pending_place_due(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
-    !waiting.stopped
-        && (!waiting.awaiting_landing
-            || reader_page_of(last_request, waiting.hold.book_id()) == Some(waiting.hold.landed()))
+    !waiting.stopped && (!waiting.awaiting_landing || jump_landing_settled(waiting, last_request))
 }
 
 pub struct PendingPlace {

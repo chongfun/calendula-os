@@ -57,6 +57,7 @@ struct Step {
     chapters: Option<u16>,
     chapter: Option<u16>,
     page: Option<u32>,
+    request_tag: Option<u16>,
     sync: Option<String>,
     ip: Option<[u8; 4]>,
     error: Option<String>,
@@ -649,10 +650,10 @@ fn parse_library_event(
         }),
         "Loaded" | "loaded" => {
             let book_id = step.book_id.unwrap_or(2);
-            let request_tag = match pending_jump {
+            let request_tag = step.request_tag.unwrap_or(match pending_jump {
                 Some((jb, tag)) if jb == book_id => tag,
                 _ => 0,
-            };
+            });
             Ok(LibraryEvent::Loaded {
                 book_id,
                 pages: step.pages.unwrap_or(1),
@@ -933,36 +934,51 @@ mod tests {
             (bounds.x + bounds.w / 2, bounds.y + bounds.h / 2)
         }
 
+        fn run_and_assert(emu: &mut Emulator, toml: &str, label: &str) {
+            let sc = scenario(toml);
+            sc.run(emu)
+                .unwrap_or_else(|e| panic!("{label} run failed: {e}"));
+            sc.assert(emu)
+                .unwrap_or_else(|e| panic!("{label} assert failed: {e}"));
+        }
+
         let mut emu = Emulator::boot_with_options(None, app_core::UiInputModel::TouchFirst, false);
-        scenario(
+        run_and_assert(
+            &mut emu,
             r#"
             [[steps]]
-            home = true
+            home_tap = true
             [[steps]]
             library = "Scanned"
             count = 1
+            [expect]
+            view = "Home"
+            library_count = 1
             "#,
-        )
-        .run(&mut emu)
-        .expect("scan SD book");
+            "scan SD book",
+        );
 
         let (lx, ly) = tap_coords(&emu, app_core::touch::UiAction::OpenView(AppView::Library));
-        scenario(&format!(
-            r#"
-            [[steps]]
-            touch = "down"
-            x = {lx}
-            y = {ly}
-            at_ms = 100
-            [[steps]]
-            touch = "up"
-            x = {lx}
-            y = {ly}
-            at_ms = 130
-            "#
-        ))
-        .run(&mut emu)
-        .expect("open Library");
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                touch = "down"
+                x = {lx}
+                y = {ly}
+                at_ms = 100
+                [[steps]]
+                touch = "up"
+                x = {lx}
+                y = {ly}
+                at_ms = 130
+                [expect]
+                view = "Library"
+                "#
+            ),
+            "open Library",
+        );
 
         let (rx, ry) = tap_coords(
             &emu,
@@ -972,8 +988,9 @@ mod tests {
                 toggle_expand: false,
             },
         );
-        let (hx, hy) = {
-            scenario(&format!(
+        run_and_assert(
+            &mut emu,
+            &format!(
                 r#"
                 [[steps]]
                 touch = "down"
@@ -992,90 +1009,132 @@ mod tests {
                 chapters = 4
                 chapter = 0
                 page = 0
-                [steps.expect]
+                [expect]
                 view = "Reading"
                 book_id = 2
+                chapter = 0
+                page = 0
                 "#
-            ))
-            .run(&mut emu)
-            .expect("open SD book");
-            tap_coords(
-                &emu,
-                app_core::touch::UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
-            )
-        };
-        scenario(&format!(
-            r#"
-            [[steps]]
-            touch = "down"
-            x = {hx}
-            y = {hy}
-            at_ms = 400
-            [[steps]]
-            touch = "up"
-            x = {hx}
-            y = {hy}
-            at_ms = 430
-            [steps.expect]
-            reading_overlay = "TouchHub"
-            "#
-        ))
-        .run(&mut emu)
-        .expect("open TouchHub");
+            ),
+            "open SD book",
+        );
+
+        let (hx, hy) = tap_coords(
+            &emu,
+            app_core::touch::UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                touch = "down"
+                x = {hx}
+                y = {hy}
+                at_ms = 400
+                [[steps]]
+                touch = "up"
+                x = {hx}
+                y = {hy}
+                at_ms = 430
+                [expect]
+                reading_overlay = "touch-hub"
+                "#
+            ),
+            "open TouchHub",
+        );
 
         let hub_before = emu.refresh_count();
         let (nx, ny) = tap_coords(&emu, app_core::touch::UiAction::ChapterNext);
-        scenario(&format!(
-            r#"
-            [[steps]]
-            touch = "down"
-            x = {nx}
-            y = {ny}
-            at_ms = 600
-            [[steps]]
-            touch = "up"
-            x = {nx}
-            y = {ny}
-            at_ms = 630
-            [steps.expect]
-            refresh_count = {hub_before}
-            [[steps]]
-            library = "Loaded"
-            book_id = 2
-            pages = 12
-            chapters = 4
-            chapter = 1
-            page = 3
-            [steps.expect]
-            view = "Reading"
-            chapter = 1
-            page = 3
-            reading_overlay = "None"
-            refresh_count = {after}
-            "#,
-            after = hub_before + 1
-        ))
-        .run(&mut emu)
-        .expect("scripted Loaded must match request_tag and settle TouchHub jump");
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                touch = "down"
+                x = {nx}
+                y = {ny}
+                at_ms = 600
+                [[steps]]
+                touch = "up"
+                x = {nx}
+                y = {ny}
+                at_ms = 630
+                [expect]
+                pending_storage = "JumpChapter"
+                refresh_count = {hub_before}
+                "#
+            ),
+            "dispatch TouchHub ChapterNext",
+        );
+        assert!(emu.touch_open_pending());
+
+        // Explicit request_tag = 0 simulates a stale same-book Loaded reply and must leave the jump pending.
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                library = "Loaded"
+                book_id = 2
+                pages = 12
+                chapters = 4
+                chapter = 0
+                page = 0
+                request_tag = 0
+                [expect]
+                refresh_count = {hub_before}
+                "#
+            ),
+            "stale request_tag=0 Loaded keeps jump pending",
+        );
+        assert!(emu.touch_open_pending());
+
+        // Omitting request_tag infers the active jump's tag and settles cleanly.
+        let after = hub_before + 1;
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                library = "Loaded"
+                book_id = 2
+                pages = 12
+                chapters = 4
+                chapter = 1
+                page = 3
+                [expect]
+                view = "Reading"
+                chapter = 1
+                page = 3
+                reading_overlay = "none"
+                refresh_count = {after}
+                "#
+            ),
+            "scripted Loaded settles TouchHub jump",
+        );
+        assert!(!emu.touch_open_pending());
 
         // Subsequent tap reopens TouchHub cleanly (hold released).
-        scenario(&format!(
-            r#"
-            [[steps]]
-            touch = "down"
-            x = {hx}
-            y = {hy}
-            at_ms = 800
-            [[steps]]
-            touch = "up"
-            x = {hx}
-            y = {hy}
-            at_ms = 830
-            [steps.expect]
-            reading_overlay = "TouchHub"
-            "#
-        ))
-        .run(&mut emu)
-        .expect("subsequent tap must work once hold clears");
+        run_and_assert(
+            &mut emu,
+            &format!(
+                r#"
+                [[steps]]
+                touch = "down"
+                x = {hx}
+                y = {hy}
+                at_ms = 800
+                [[steps]]
+                touch = "up"
+                x = {hx}
+                y = {hy}
+                at_ms = 830
+                [expect]
+                reading_overlay = "touch-hub"
+                "#
+            ),
+            "reopen TouchHub after hold release",
+        );
     }
 }
