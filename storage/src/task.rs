@@ -4240,30 +4240,30 @@ mod tests {
 
         // The same deferred resolver and disposition conversion used by
         // both background Loaded senders. Only page zero is readable.
-        let mut attempts = std::vec::Vec::new();
+        let mut attempts = heapless::Vec::<u32, 3>::new();
         let chosen = resolve_deferred_landing(0, 18, |page| {
-            attempts.push(page);
+            attempts.push(page).unwrap();
             page == 0
         });
-        assert_eq!(attempts, [0]);
+        assert_eq!(attempts.as_slice(), &[0]);
         assert_eq!(chosen, PlaceOutcome::Moved(0));
         assert_eq!(chosen.jump_landing(), JumpLanding::Chosen);
 
         attempts.clear();
         let recovered = resolve_deferred_landing(40, 18, |page| {
-            attempts.push(page);
+            attempts.push(page).unwrap();
             page == 0
         });
-        assert_eq!(attempts, [40, 18, 0]);
+        assert_eq!(attempts.as_slice(), &[40, 18, 0]);
         assert_eq!(recovered, PlaceOutcome::Fallback(0));
         assert_eq!(recovered.jump_landing(), JumpLanding::Fallback);
 
         attempts.clear();
         let waiting = resolve_deferred_landing(40, 18, |page| {
-            attempts.push(page);
+            attempts.push(page).unwrap();
             page == 18
         });
-        assert_eq!(attempts, [40, 18]);
+        assert_eq!(attempts.as_slice(), &[40, 18]);
         assert_eq!(waiting, PlaceOutcome::Waiting);
         assert_eq!(
             resolve_deferred_landing(40, 18, |_| false),
