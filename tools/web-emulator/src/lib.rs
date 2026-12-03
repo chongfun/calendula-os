@@ -265,8 +265,7 @@ impl WebEmulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent, chapter_jump: bool, now: f64) {
-        if self.state.input_model == app_core::UiInputModel::TouchFirst
-            && self.touch_open_pending()
+        if self.state.input_model == app_core::UiInputModel::TouchFirst && self.touch_open_pending()
         {
             return;
         }

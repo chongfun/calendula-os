@@ -4200,6 +4200,15 @@ mod tests {
         tap_center(&mut emu, row0_rect, &mut clock);
         assert_eq!(emu.state().view, AppView::Reading);
         assert_eq!(emu.reader_status_name(), "Loading");
+        let opening = emu.state;
+        let opening_command = emu.last_storage;
+        let opening_refreshes = emu.refresh_count();
+        emu.home_tap();
+        emu.input(Button::PageNext);
+        emu.input(Button::PagePrevious);
+        assert_eq!(emu.state, opening);
+        assert_eq!(emu.last_storage, opening_command);
+        assert_eq!(emu.refresh_count(), opening_refreshes);
         let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
         ch_pages[..4].copy_from_slice(&[0, 3, 6, 8]);
         emu.library_event(LibraryEvent::Loaded {

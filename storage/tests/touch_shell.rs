@@ -259,6 +259,12 @@ fn touch_fenced_library_and_settings_return_preserves_exact_page_zero_and_relayo
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.page, mid_page);
 
+    let chapter_before = device.app.chapter;
+    let anchor_before = device
+        .store
+        .anchor_for_global_page(mid_page)
+        .expect("the original page has a logical anchor");
+
     // Change FontSize::Large & LandscapeButtonsBottom in Settings, then return to Reading -> re-anchors!
     device.touch(UiAction::OpenView(AppView::Settings));
     device.touch(UiAction::SetSetting {
@@ -275,11 +281,55 @@ fn touch_fenced_library_and_settings_return_preserves_exact_page_zero_and_relayo
         device.app.orientation,
         DisplayOrientation::LandscapeButtonsBottom
     );
-    assert!(
-        device.app.page > 0,
-        "re-layout from mid-book should re-anchor past page 0 (got {})",
-        device.app.page
+    assert_eq!(device.app.chapter, chapter_before);
+    let local_page = device.store.local_page_for_global(device.app.page);
+    assert_eq!(
+        device.store.resident_page_containing(anchor_before),
+        Some(local_page),
+        "the reflowed page must contain the pre-relayout content anchor"
     );
+    assert!(device.store.holds_global_page(device.app.page));
+}
+
+#[test]
+fn touch_home_retry_reopens_live_unreadable_book() {
+    let card = Card::blank();
+    card.put("BOOKS/Retry.epub", &epub("Retry", 3, 11));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let book = device.app.book_id;
+    device.touch(UiAction::Home);
+    // A failed relayout retains the identity but marks the page unreadable.
+    device.app.unreadable_book = Some(book);
+    assert_eq!(
+        device.app.touch_home_continue(),
+        TouchHomeContinue::RetryBook
+    );
+    let map = render_and_assert_invariants(&device, "Home retry");
+    let action = UiAction::OpenView(AppView::Reading);
+    let target = map.targets().iter().find(|t| t.tap == Some(action)).unwrap();
+    let point = app_core::touch::TouchPoint::new(
+        target.bounds.x + target.bounds.w / 2,
+        target.bounds.y + target.bounds.h / 2,
+    );
+    let app_core::touch::HitResult::Target(hit) = map.hit_test(point) else {
+        panic!("retry hit target missing");
+    };
+    assert_eq!(hit.tap, Some(action));
+    assert!(
+        map.targets()
+            .iter()
+            .any(|t| t.tap == Some(UiAction::OpenView(AppView::Library)))
+    );
+    device.touch(hit.tap.unwrap());
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.book_id, book);
+    assert!(!device.app.book_unreadable());
 }
 
 #[test]
