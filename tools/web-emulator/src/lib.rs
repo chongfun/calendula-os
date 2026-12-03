@@ -203,6 +203,8 @@ impl WebEmulator {
     /// ask the page to fetch it and leave a poll op behind so the metadata
     /// (and any loading plate) resolves when `x4_book_ready` lands.
     fn open_or_await_book(&mut self, book_index: u16, resume: bool) {
+        self.ops
+            .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         let resume = resume || self.awaiting_resume(book_index);
         if self.hydrate_book_metadata(book_index) {
             self.apply_loaded_metadata(book_index, resume, None);
@@ -214,8 +216,6 @@ impl WebEmulator {
         }
         self.load_status = LoadStatus::Loading;
         self.wanted_book = Some(book_index);
-        self.ops
-            .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         self.ops.push((
             0.0,
             Op::FinishOpen {
@@ -3035,6 +3035,28 @@ mod tests {
         assert_eq!(emu.refresh_count, r_before_jump + 2);
         assert_eq!(emu.state.chapter, ch_before - 1);
         assert!(emu.state.reading_overlay.is_none());
+
+        // Restoring the same warm book while a TouchHub jump FinishOpen is queued must retire it.
+        emu.input(Button::PageNext, now);
+        now += 80.0;
+        let restored_book = emu.state.book_id;
+        let restored_chapter = emu.state.chapter;
+        let restored_page = emu.state.page;
+        emu.refresh_snapshot();
+        let saved_snap = emu.snapshot;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_target(&mut emu, &mut now, UiAction::ChapterNext);
+        assert!(emu.touch_open_pending());
+        emu.restore(saved_snap);
+        assert!(!emu.touch_open_pending());
+        now = settle(&mut emu, now);
+        assert_eq!(emu.state.book_id, restored_book);
+        assert_eq!(emu.state.chapter, restored_chapter);
+        assert_eq!(emu.state.page, restored_page);
 
         // Reopen TouchHub -> swallow inside-card Aa target -> Close dismisses cleanly.
         tap_target(

@@ -912,7 +912,8 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
         "test requires pre-jump page to differ from short landing"
     );
 
-    // Stale pre-jump Reading request and Chapters overlay (None) must not drop or pause PendingPlace.
+    // Stale pre-jump Reading request must keep PendingPlace, and stale Chapters overlay (None)
+    // must keep PendingPlace while still allowing background build slices to advance.
     device.task.background_step(
         &mut device.card,
         &mut device.host,
@@ -921,12 +922,26 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
         pre_jump_req,
     );
     assert!(device.task.pending_place.is_some());
-    device.task.background_step(
-        &mut device.card,
-        &mut device.host,
-        &mut device.store,
-        &mut device.metrics,
-        chapters_req,
+    assert!(device.task.background_owed(&device.store, chapters_req));
+    let pages_before_chapters = device.store.advertised_page_count();
+    for _ in 0..8 {
+        if device.store.advertised_page_count() > pages_before_chapters
+            || device.task.background_build.is_none()
+        {
+            break;
+        }
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            chapters_req,
+        );
+    }
+    assert!(
+        device.store.advertised_page_count() > pages_before_chapters
+            || device.task.background_build.is_none(),
+        "background build must make progress under stale chapters_req"
     );
     assert!(device.task.pending_place.is_some());
 
