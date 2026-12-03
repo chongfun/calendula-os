@@ -905,9 +905,9 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
         device.task.pending_place.is_some(),
         "unbuilt jump must arm pending_place"
     );
-    let landed_req = Some(device.app.render_request(RenderKind::Page));
+    let landed_req = device.app.render_request(RenderKind::Page);
     assert_ne!(
-        landed_req.map(|r| r.page),
+        Some(landed_req.page),
         pre_jump_req.map(|r| r.page),
         "test requires pre-jump page to differ from short landing"
     );
@@ -964,13 +964,13 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
     assert!(!device.task.background_owed(&device.store, pre_jump_req));
 
     // Once display processes Render(landed), background_owed wakes and resolves to the chapter page.
-    assert!(device.task.background_owed(&device.store, landed_req));
+    assert!(device.task.background_owed(&device.store, Some(landed_req)));
     device.step_background();
     device.settle();
     assert!(!device.app.touch_place_pending);
-    assert!(!device.task.background_owed(&device.store, landed_req));
+    assert!(!device.task.background_owed(&device.store, Some(landed_req)));
     assert_eq!(device.app.chapter, target_chapter);
-    assert!(device.app.page > landed_req.unwrap().page);
+    assert!(device.app.page > landed_req.page);
     // Turning a page on the resolved chapter retires the stopped landing hold cleanly.
     device.touch(UiAction::PageNext);
     assert!(device.task.pending_place.is_none());
