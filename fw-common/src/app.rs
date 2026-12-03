@@ -1243,6 +1243,10 @@ async fn handle_library_event(
         && app_core::open_answered_by(event, *opening_book, *opening_request_tag);
     #[cfg(not(feature = "touch-ui"))]
     let matched_jump = false;
+    #[cfg(feature = "touch-ui")]
+    let jump_origin = open_rollback
+        .as_ref()
+        .map(|origin| (origin.book_id, origin.chapter, origin.page));
     let repaint = fold_library_event(
         ctx,
         state,
@@ -1333,9 +1337,18 @@ async fn handle_library_event(
         let seq = crate::note_power_activity(view);
         let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, seq));
     }
-    if !rolled_back
-        && !matched_jump
-        && progress_owed_without_frontlight(&transition_before, state, command.as_ref())
+    // A jump's confirmed landing can equal the speculative target exactly.
+    // It still owes a save, but never a second section load. Compare against
+    // the settled origin and let pending-place resolution own provisional
+    // landings instead.
+    #[cfg(feature = "touch-ui")]
+    let save_jump = matched_jump && app_core::jump_landing_progress_owed(jump_origin, state, event);
+    #[cfg(not(feature = "touch-ui"))]
+    let save_jump = false;
+    if save_jump
+        || (!rolled_back
+            && !matched_jump
+            && progress_owed_without_frontlight(&transition_before, state, command.as_ref()))
     {
         dispatch_storage(parked, app_core::store_progress_command(state));
     }
@@ -3453,6 +3466,27 @@ mod frontlight_progress_tests {
         assert!(open_rollback.is_none());
         assert_eq!(jumped.page, 20);
         assert_eq!(jumped.chapter, 2);
+        let origin = Some((state.book_id, state.chapter, state.page));
+        assert!(app_core::jump_landing_progress_owed(
+            origin,
+            &jumped,
+            &matched_loaded
+        ));
+        let mut provisional = matched_loaded;
+        if let crate::LibraryEvent::Loaded { place_pending, .. } = &mut provisional {
+            *place_pending = true;
+        }
+        assert!(!app_core::jump_landing_progress_owed(
+            origin,
+            &jumped,
+            &provisional
+        ));
+        // A target refusal that restores the origin owes no new save.
+        assert!(!app_core::jump_landing_progress_owed(
+            Some((jumped.book_id, jumped.chapter, jumped.page)),
+            &jumped,
+            &matched_loaded
+        ));
 
         // BookOpenFailed rolls back to the open TouchHub.
         let mut fail_state = next;

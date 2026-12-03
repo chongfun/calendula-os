@@ -6892,6 +6892,35 @@ const fn touch_settings_persist_when_unreadable(
     false
 }
 
+/// A matched chapter-jump reply owns the actual landing, not the app's
+/// optimistic page. Compare it with the settled origin even when the reply
+/// exactly matches the optimistic state. A provisional or refused landing
+/// must not replace the old durable place.
+#[cfg(feature = "touch-ui")]
+pub fn jump_landing_progress_owed(
+    origin: Option<(u32, u16, u32)>,
+    state: &ReaderState,
+    event: &LibraryEvent,
+) -> bool {
+    let LibraryEvent::Loaded {
+        book_id,
+        position: Some(page),
+        place_pending: false,
+        ..
+    } = *event
+    else {
+        return false;
+    };
+    state.view == AppView::Reading
+        && state.book_id == book_id
+        && state.page == page
+        && !state.book_unreadable()
+        && !state.has_stale_touch_sd_book()
+        && origin.is_some_and(|(origin_book, chapter, origin_page)| {
+            origin_book == book_id && (chapter, origin_page) != (state.chapter, state.page)
+        })
+}
+
 /// Whether a state transition requires persisting a progress record to storage.
 ///
 /// Returns `false` for open commands, chapter jumps, book switches, rollbacks,

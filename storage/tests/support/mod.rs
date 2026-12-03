@@ -1324,6 +1324,11 @@ impl Device {
                 && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
             #[cfg(not(feature = "touch-ui"))]
             let matched_jump = false;
+            #[cfg(feature = "touch-ui")]
+            let jump_origin = self
+                .open_rollback
+                .as_ref()
+                .map(|origin| (origin.book_id, origin.chapter, origin.page));
             if let LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch,
@@ -1438,9 +1443,15 @@ impl Device {
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }
-            if !rolled_back
-                && !matched_jump
-                && app_core::progress_owed(&before, &self.app, command.as_ref())
+            #[cfg(feature = "touch-ui")]
+            let save_jump = matched_jump
+                && app_core::jump_landing_progress_owed(jump_origin, &self.app, &event);
+            #[cfg(not(feature = "touch-ui"))]
+            let save_jump = false;
+            if save_jump
+                || (!rolled_back
+                    && !matched_jump
+                    && app_core::progress_owed(&before, &self.app, command.as_ref()))
             {
                 self.queue
                     .push_back(app_core::store_progress_command(&self.app));

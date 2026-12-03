@@ -679,6 +679,43 @@ fn touch_hub_chapter_next_and_prev_subsection_use_jump_chapter_and_past_128_wind
 }
 
 #[test]
+fn touch_hub_confirmed_chapter_landing_survives_immediate_sleep() {
+    let card = Card::blank();
+    card.put("BOOKS/Multi.epub", &epub("Multi", 6, 409));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    assert!(!device.store.book_index_is_partial());
+    let book_id = device.app.book_id;
+    let origin = device.app.page;
+    assert_eq!(device.app.chapter, 0);
+
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch_only(UiAction::ChapterNext);
+    let optimistic = device.app.page;
+    device.run_queued();
+    let landed = device.app.page;
+    assert_eq!(device.app.chapter, 1);
+    assert!(landed > origin);
+    assert_eq!(optimistic, landed, "exercise an exact optimistic landing");
+    assert!(!device.app.touch_place_pending);
+    // No later page turn, book switch or other save-producing action.
+    device.sleep();
+
+    let mut restored = touch_device(&card);
+    assert_eq!(restored.app.book_id, book_id);
+    assert_eq!(restored.app.page, landed);
+    restored.touch(UiAction::OpenView(AppView::Reading));
+    assert_eq!(restored.app.chapter, 1);
+    assert_eq!(restored.app.page, landed);
+}
+
+#[test]
 fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
     let card = Card::blank();
     card.put("BOOKS/Multi.epub", &epub("Multi", 10, 404));
