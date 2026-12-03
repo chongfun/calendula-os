@@ -832,6 +832,16 @@ impl ReadingOverlay {
     pub const fn is_touch_hub(self) -> bool {
         matches!(self, Self::TouchHub)
     }
+
+    /// Keep only a reading overlay that this input model can operate.
+    #[cfg(feature = "touch-ui")]
+    const fn for_input_model(self, model: UiInputModel) -> Self {
+        match (model, self) {
+            (UiInputModel::BezelKeys, Self::BezelSheet)
+            | (UiInputModel::TouchFirst, Self::TouchHub) => self,
+            _ => Self::None,
+        }
+    }
 }
 
 /// Compact 1-byte capability mask describing the touch-first reading hub's
@@ -3972,9 +3982,11 @@ impl ReaderState {
     }
 
     /// Selects the board-fixed [`UiInputModel`] before boot render or restore.
+    /// Emulators may switch models on a live reading page.
     #[cfg(feature = "touch-ui")]
     pub const fn with_input_model(mut self, input_model: UiInputModel) -> Self {
         self.input_model = input_model;
+        self.reading_overlay = self.reading_overlay.for_input_model(input_model);
         self
     }
 
@@ -5590,7 +5602,7 @@ impl ReaderState {
             } else {
                 ReturnOrigin::Home
             };
-            self.reading_overlay = rollback.reading_overlay;
+            self.reading_overlay = rollback.reading_overlay.for_input_model(self.input_model);
             self.touch_place_pending = rollback.touch_place_pending;
             if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library {
                 self.selection = self.selection.min(self.library_count.saturating_sub(1));
@@ -5622,16 +5634,8 @@ impl ReaderState {
         if self.book_id == rollback.book_id && self.page_layout == rollback.page_layout {
             rollback.sd_chapter_pages = self.sd_chapter_pages;
         }
-        // An emulator can change input models while storage is working.
-        // Restore the settled position, but never an unsupported overlay.
-        if !matches!(
-            (self.input_model, rollback.reading_overlay),
-            (_, ReadingOverlay::None)
-                | (UiInputModel::TouchFirst, ReadingOverlay::TouchHub)
-                | (UiInputModel::BezelKeys, ReadingOverlay::BezelSheet)
-        ) {
-            rollback.reading_overlay = ReadingOverlay::None;
-        }
+        // The shared rollback also normalizes the overlay for the current
+        // input model, which an emulator can change while storage works.
         self.restore_after_failed_open(rollback)
     }
 
@@ -15092,6 +15096,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn switching_input_models_dismisses_only_incompatible_reading_overlays() {
+        let mut state = reading(0, 3, 10).with_input_model(UiInputModel::TouchFirst);
+        state.orientation = DisplayOrientation::PortraitButtonsBottom;
+        state.reading_overlay = ReadingOverlay::TouchHub;
+        let page = state.page;
+        assert_eq!(
+            state.with_input_model(UiInputModel::TouchFirst).reading_overlay,
+            ReadingOverlay::TouchHub
+        );
+        let bezel = state.with_input_model(UiInputModel::BezelKeys);
+        assert_eq!(bezel.reading_overlay, ReadingOverlay::None);
+        assert_eq!(bezel.page, page);
+        let sheet = bezel.apply_input(CTX, InputEvent::button(Button::Back));
+        assert_eq!(sheet.view, AppView::Reading);
+        assert_eq!(sheet.reading_overlay, ReadingOverlay::BezelSheet);
+        let touch = sheet.with_input_model(UiInputModel::TouchFirst);
+        assert_eq!(touch.reading_overlay, ReadingOverlay::None);
+        assert_eq!(touch.page, page);
+        assert_eq!(touch.view, AppView::Reading);
     }
 
     #[cfg(feature = "touch-ui")]

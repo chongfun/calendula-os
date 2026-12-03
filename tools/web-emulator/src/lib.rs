@@ -2962,6 +2962,24 @@ mod tests {
         now += 80.0;
         assert_eq!(emu.state.page, 2);
 
+        // A model switch while a settled hub is visible must clear it,
+        // not leave an invisible sheet that consumes the next bezel Back.
+        let settled_page = emu.state.page;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        emu.set_input_model(app_core::UiInputModel::BezelKeys);
+        assert!(emu.state.reading_overlay.is_none());
+        emu.input(Button::Back, now);
+        now += 100.0;
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        emu.set_input_model(app_core::UiInputModel::TouchFirst);
+        assert!(emu.state.reading_overlay.is_none());
+        assert_eq!(emu.state.page, settled_page);
+
         // Center zone tap opens TouchHub -> navigate to Contents -> jump to chapter 1.
         tap_target(
             &mut emu,

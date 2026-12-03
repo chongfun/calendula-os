@@ -1887,6 +1887,32 @@ fn resolve_deferred_landing(
     }
 }
 
+/// Recovery after an already failed chapter target load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JumpRecovery {
+    Origin(u32),
+    Start,
+}
+
+fn recover_jump_landing(
+    target: u32,
+    origin: Option<u32>,
+    mut load: impl FnMut(u32) -> bool,
+) -> Option<JumpRecovery> {
+    if let Some(page) = origin {
+        if load(page) {
+            return Some(JumpRecovery::Origin(page));
+        }
+    }
+    // A failed attempt at a different origin is a new card operation.
+    // Retry zero even when it was the original requested target.
+    if (target != 0 || origin.is_some_and(|page| page != target)) && load(0) {
+        Some(JumpRecovery::Start)
+    } else {
+        None
+    }
+}
+
 /// What a slice's look at a waiting place came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaceOutcome {
@@ -3289,53 +3315,50 @@ pub fn handle_storage_command(
             let mut restored_origin =
                 catalog_epoch.is_some() && (!target_ready || refused_at.is_some());
             #[cfg(feature = "touch-ui")]
-            if catalog_epoch.is_some()
-                && !sd_library.covers_global_page(index as usize, landed)
-                && load_target_page(
-                    card,
-                    host,
-                    sd_library,
-                    index,
-                    origin_page,
-                    book_id,
-                    epub_scratch,
-                    font_metrics,
-                    background_build,
-                )
-            {
-                landed = origin_page;
-                restored_origin = true;
-            }
+            let recover_origin = catalog_epoch.map(|_| origin_page);
+            #[cfg(not(feature = "touch-ui"))]
+            let recover_origin = None;
             if !sd_library.covers_global_page(index as usize, landed) {
-                let fell_back = landed != 0
-                    && load_target_page(
+                match recover_jump_landing(landed, recover_origin, |page| {
+                    load_target_page(
                         card,
                         host,
                         sd_library,
                         index,
-                        0,
+                        page,
                         book_id,
                         epub_scratch,
                         font_metrics,
                         background_build,
-                    );
-                if !fell_back {
-                    slog!("jump: no page of this book would load");
-                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
-                        book_id,
-                        request_tag: app_core::loaded_request_tag(request_id),
-                    });
-                    return;
-                }
-                slog!(
-                    "jump: page {} would not load; falling back to the start of the book",
-                    landed
-                );
-                landed = 0;
-                fell_back_to_start = true;
-                #[cfg(feature = "touch-ui")]
-                {
-                    restored_origin = false;
+                    )
+                }) {
+                    Some(JumpRecovery::Origin(page)) => {
+                        landed = page;
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            restored_origin = true;
+                        }
+                    }
+                    Some(JumpRecovery::Start) => {
+                        slog!(
+                            "jump: page {} would not load; falling back to the start of the book",
+                            landed
+                        );
+                        landed = 0;
+                        fell_back_to_start = true;
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            restored_origin = false;
+                        }
+                    }
+                    None => {
+                        slog!("jump: no page of this book would load");
+                        host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                            book_id,
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
                 }
             }
             page_images_ready(
@@ -4232,6 +4255,33 @@ pub fn flush_pending_settings(
 mod tests {
     use super::*;
     use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
+
+    #[test]
+    fn failed_zero_target_retries_zero_after_distinct_origin_refuses() {
+        let mut attempts = heapless::Vec::<u32, 2>::new();
+        let recovered = recover_jump_landing(0, Some(18), |page| {
+            attempts.push(page).unwrap();
+            page == 0
+        });
+        assert_eq!(attempts.as_slice(), &[18, 0]);
+        assert_eq!(recovered, Some(JumpRecovery::Start));
+
+        attempts.clear();
+        let recovered = recover_jump_landing(0, Some(18), |page| {
+            attempts.push(page).unwrap();
+            true
+        });
+        assert_eq!(attempts.as_slice(), &[18]);
+        assert_eq!(recovered, Some(JumpRecovery::Origin(18)));
+
+        // Bezel policy: zero has already failed and there is no origin retry.
+        assert_eq!(
+            recover_jump_landing(0, None, |_| panic!("unexpected retry")),
+            None
+        );
+        assert_eq!(recover_jump_landing(40, None, |page| page == 0), Some(JumpRecovery::Start));
+        assert_eq!(recover_jump_landing(0, Some(18), |_| false), None);
+    }
 
     #[cfg(feature = "touch-ui")]
     #[test]

@@ -1530,12 +1530,10 @@ fn failed_touch_jump_reloads_readable_origin_before_page_zero() {
     assert!(!hub_dev.app.book_unreadable());
 }
 
-#[test]
-fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
-    let card = Card::blank();
+fn fallback_with_owed_progress(card: &Card) -> (Device, u32) {
     card.put("BOOKS/Fallback.epub", &epub("Fallback", 36, 412));
 
-    let mut device = touch_device(&card);
+    let mut device = touch_device(card);
     device.touch(UiAction::OpenView(AppView::Library));
     device.touch(UiAction::ListRow {
         view: AppView::Library,
@@ -1558,15 +1556,26 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         "test needs >=2 cached section files, got {secs:?}"
     );
     let last_sec = secs.last().unwrap().clone();
-    while device.app.page + 1 < device.app.sd_page_count {
+    while device.app.page + 2 < device.app.sd_page_count {
         let before = device.app.page;
         device.touch_only(UiAction::PageNext);
         device.run_queued();
         assert!(device.app.page > before, "PageNext must advance");
     }
+    let older_page = device.app.page;
+    // The penultimate page is known durable before the final turn is owed.
+    assert!(device.task.flush_pending_progress(&mut device.card, &mut device.store));
+    assert_eq!(
+        card.session(reader_cache::files::read_state_file)
+            .expect("older durable record")
+            .screen,
+        older_page
+    );
+    card.disk.refuse_next_writes(u32::MAX);
+    device.touch_only(UiAction::PageNext);
+    device.run_queued();
     let saved_page = device.app.page;
-    assert!(saved_page > 0);
-    card.disk.refuse_next_writes(1);
+    assert_eq!(saved_page, older_page + 1);
     device.send(app_core::StorageCommand::StoreProgress {
         state: device.app.persisted(),
         catalog_epoch: Some(device.app.catalog_epoch),
@@ -1615,6 +1624,20 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         Some(saved_page)
     );
 
+    assert_eq!(
+        card.session(reader_cache::files::read_state_file)
+            .expect("older durable record")
+            .screen,
+        older_page,
+        "the confirmed page must still be unwritten"
+    );
+    (device, saved_page)
+}
+
+#[test]
+fn fallback_close_out_retries_original_owed_progress() {
+    let card = Card::blank();
+    let (mut device, saved_page) = fallback_with_owed_progress(&card);
     let confirmed = device.task.pending_progress.expect("owed confirmed record");
     let fallback = device.app.persisted();
     // Leaving a recovered page must not treat its held-page close-out as a
@@ -1632,6 +1655,35 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
     assert_eq!(device.task.pending_progress, Some(confirmed));
     assert!(device.task.pending_place.is_some());
 
+    assert_ne!(
+        card.session(reader_cache::files::read_state_file)
+            .expect("older durable record")
+            .screen,
+        saved_page
+    );
+    // Retry the original record, before any other command writes it.
+    assert!(storage::task::close_out_departing_book(
+        &mut device.card,
+        &device.store,
+        &mut device.task.pending_progress,
+        &mut device.task.last_progress_write,
+        &mut device.task.pending_place,
+        fallback,
+    ));
+    assert!(device.task.pending_progress.is_none());
+    assert!(device.task.pending_place.is_some());
+    assert_eq!(
+        card.session(reader_cache::files::read_state_file)
+            .expect("confirmed durable record")
+            .screen,
+        saved_page
+    );
+}
+
+#[test]
+fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
+    let card = Card::blank();
+    let (mut device, saved_page) = fallback_with_owed_progress(&card);
     // Even if a queued RefreshCatalog tries to flush `pending_progress` (and fails its write)
     // before the fallback `StoreProgress(screen: 0)` arrives, the page-0 `fallback_hold` must
     // stay active so `StoreProgress(screen: 0)` still cannot overwrite `saved_page`.
@@ -1663,19 +1715,6 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         catalog_epoch: Some(device.app.catalog_epoch),
     });
     device.run_queued();
-    assert!(device.task.pending_place.is_some());
-    // A successful close-out discharges the confirmed record, not the
-    // emergency page zero; the hold remains in effect until the book changes.
-    device.task.pending_progress = Some(confirmed);
-    assert!(storage::task::close_out_departing_book(
-        &mut device.card,
-        &device.store,
-        &mut device.task.pending_progress,
-        &mut device.task.last_progress_write,
-        &mut device.task.pending_place,
-        fallback,
-    ));
-    assert!(device.task.pending_progress.is_none());
     assert!(device.task.pending_place.is_some());
     let mirror = card
         .session(reader_cache::files::read_state_file)

@@ -440,6 +440,7 @@ impl Emulator {
         }
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
+        self.retire_open_outside_reading();
         if self.state.input_model == UiInputModel::TouchFirst {
             let mut dispatched_any_command = false;
             let mut awaiting_jump_result = false;
@@ -836,6 +837,15 @@ impl Emulator {
         self.sd_reader_status = EmulatedReaderStatus::Loading;
     }
 
+    fn retire_open_outside_reading(&mut self) {
+        if self
+            .sd_open_pending
+            .is_some_and(|(book, _)| self.state.book_id != book || self.state.view != AppView::Reading)
+        {
+            self.cancel_pending_sd_open();
+        }
+    }
+
     fn cancel_pending_sd_open(&mut self) {
         if let Some((_, tag)) = self.sd_open_pending.take() {
             self.canceled_jump_tags.insert(tag);
@@ -856,6 +866,9 @@ impl Emulator {
         if self.sleeping {
             return;
         }
+        // An answer may arrive after input has abandoned the Reading
+        // session. It cannot roll back the user's newer navigation.
+        self.retire_open_outside_reading();
         if let LibraryEvent::Loaded { request_tag, .. }
         | LibraryEvent::BookOpenFailed { request_tag, .. }
         | LibraryEvent::BookOpenUnreadable { request_tag, .. } = event
@@ -963,11 +976,8 @@ impl Emulator {
                     self.state.invalidate_stale_reading_session(self.ctx);
                 }
             }
-        } else if self
-            .sd_open_pending
-            .is_some_and(|(ob, _)| self.state.book_id != ob || self.state.view != AppView::Reading)
-        {
-            self.cancel_pending_sd_open();
+        } else {
+            self.retire_open_outside_reading();
         }
         match event {
             LibraryEvent::Loaded { book_id, .. }
@@ -5305,16 +5315,39 @@ mod tests {
         assert_eq!(emu.refresh_count(), r_home);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
 
-        // Start Continue, switch to the bezel model, and reopen the same
-        // book. Its untagged legacy reply must not be filtered by the
-        // superseded TouchFirst request.
-        let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
-        tap_center(&mut emu, cont, &mut clock);
-        let (reopened_book, retired) = emu.sd_open_pending.expect("Continue pending");
+        // Start an open from Library, then leave its Reading session in
+        // BezelKeys before the refusal arrives. The old rollback would
+        // reopen Library over the user's newer Home navigation.
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row1 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 1,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row1, &mut clock);
+        let (reopened_book, retired) = emu.sd_open_pending.expect("Library open pending");
         emu.set_input_model(UiInputModel::BezelKeys);
         emu.input(Button::Back);
         emu.input(Button::Back);
         assert_eq!(emu.state().view, AppView::Home);
+        assert!(emu.sd_open_pending.is_none());
+        let home = emu.state();
+        let r_home = emu.refresh_count();
+        emu.library_event(LibraryEvent::BookOpenFailed {
+            book_id: reopened_book,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag: retired,
+        });
+        assert_eq!(emu.state(), home);
+        assert_eq!(emu.refresh_count(), r_home);
+
+        // A replacement's untagged bezel reply must not be filtered by the
+        // retired TouchFirst request.
         emu.input(Button::Confirm);
         assert_eq!(emu.state().book_id, reopened_book);
         assert!(emu.sd_open_pending.is_none());
@@ -5336,5 +5369,21 @@ mod tests {
         emu.set_input_model(UiInputModel::TouchFirst);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
         assert!(!emu.touch_open_pending());
+
+        // A settled overlay must also be normalized on model changes.
+        let hub = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub, &mut clock);
+        let page = emu.state().page;
+        emu.set_input_model(UiInputModel::BezelKeys);
+        assert!(emu.state().reading_overlay.is_none());
+        emu.input(Button::Back);
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert!(emu.state().reading_overlay.is_bezel_sheet());
+        emu.set_input_model(UiInputModel::TouchFirst);
+        assert!(emu.state().reading_overlay.is_none());
+        assert_eq!(emu.state().page, page);
     }
 }
