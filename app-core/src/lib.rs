@@ -14532,6 +14532,35 @@ mod tests {
 
     #[cfg(feature = "touch-ui")]
     #[test]
+    fn touch_first_injected_side_keys_turn_in_the_requested_direction() {
+        for orientation in [
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::PortraitButtonsRight,
+        ] {
+            for front in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+                let mut state = reading(2, 0, 10);
+                state.input_model = UiInputModel::TouchFirst;
+                state.orientation = orientation;
+                state.front_buttons = front;
+                for (action, expected) in [(Button::PageNext, 11), (Button::PagePrevious, 9)] {
+                    let key = physical_key_for(
+                        AppView::Reading,
+                        orientation,
+                        FrontButtons::PagesRight,
+                        action,
+                    )
+                    .unwrap();
+                    let turned = state.apply_input(CTX, InputEvent::button(key));
+                    assert_eq!(turned.page, expected, "{orientation:?}/{front:?}/{action:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
     fn touch_first_unchanged_returns_preserve_page_zero() {
         use crate::storage_loop::{OpenAction, OpenSequence};
 

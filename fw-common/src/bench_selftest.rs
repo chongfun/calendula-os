@@ -168,9 +168,10 @@ struct TouchNavigation {
     active: bool,
     viewport: u16,
     library_count: u16,
+    library_books: u16,
     chapter_rows: [Option<u16>; 10],
     hidden_start_parent: Option<u16>,
-    next_chapter: u16,
+    next_chapter: Option<u16>,
 }
 
 #[cfg(feature = "touch-ui")]
@@ -178,9 +179,10 @@ static TOUCH_NAV: Mutex<Cell<TouchNavigation>> = Mutex::new(Cell::new(TouchNavig
     active: false,
     viewport: 0,
     library_count: 0,
+    library_books: 0,
     chapter_rows: [None; 10],
     hidden_start_parent: None,
-    next_chapter: 0,
+    next_chapter: None,
 }));
 
 #[cfg(feature = "touch-ui")]
@@ -189,13 +191,17 @@ pub fn publish_touch_navigation(state: &app_core::ReaderState, ctx: app_core::Re
         active: state.input_model == app_core::UiInputModel::TouchFirst,
         viewport: state.touch_viewport_start,
         library_count: state.library_count,
+        library_books: state.library_books,
         chapter_rows: [None; 10],
         hidden_start_parent: None,
-        next_chapter: 0,
+        next_chapter: None,
     };
     if nav.active {
-        nav.next_chapter = state.next_visible_chapter(state.chapter, ctx);
         if state.view == AppView::Chapters {
+            // Entering Contents can change the expanded parent. Choose the
+            // next visible chapter from this listing, not the Reading state.
+            let next = state.next_visible_chapter(state.chapter, ctx);
+            nav.next_chapter = (next != state.chapter).then_some(next);
             for (row, chapter) in nav.chapter_rows.iter_mut().enumerate() {
                 *chapter = state.resolve_visible_chapter_row(ctx, row as u8);
             }
@@ -245,14 +251,21 @@ fn touch_button_event(view: AppView, button: Button) -> Option<(Button, InputEve
     use app_core::touch::UiAction;
 
     let event = match (view, button) {
-        (AppView::Reading, Button::Next) => {
-            return Some((Button::PageNext, InputEvent::button(Button::PageNext)));
-        }
-        (AppView::Reading, Button::Previous) => {
-            return Some((
-                Button::PagePrevious,
-                InputEvent::button(Button::PagePrevious),
-            ));
+        (AppView::Reading, Button::Next | Button::Previous) => {
+            let action = if button == Button::Next {
+                Button::PageNext
+            } else {
+                Button::PagePrevious
+            };
+            // The side pair is unaffected by the front-button swap, but
+            // still passes through the saved orientation mapping.
+            let key = app_core::physical_key_for(
+                view,
+                current_orientation(),
+                app_core::FrontButtons::PagesRight,
+                action,
+            )?;
+            return Some((key, InputEvent::button(key)));
         }
         (AppView::Home, Button::Confirm) => touch_event(UiAction::OpenView(AppView::Reading))
             .or_else(|| touch_event(UiAction::OpenView(AppView::Library))),
@@ -500,7 +513,7 @@ const FOLDER_ENTRIES: u32 = 20;
 /// walking forever.
 const FOLDER_ATTEMPT_CEILING: u32 = 40;
 
-/// Picks that may come back a book before the scenario calls the card flat
+/// BezelKeys picks that may come back a book before the scenario calls the card flat
 /// and stops. Opening a book costs seconds, so a card with no folders should
 /// say so early rather than spend the whole capture proving it.
 const FOLDER_FLAT_PROBE: u32 = 5;
@@ -894,7 +907,7 @@ const START_CHAPTER: u16 = 3;
 /// Leaves Reading up either way. A scenario that carries on believing it is
 /// in Reading would send its first page turn to the chapter cursor, move no
 /// page, and report the end of the book.
-async fn seek_to_chapter(target: u16) -> bool {
+async fn seek_to_chapter(target: Option<u16>) -> bool {
     if !await_quiet(QUIET_WINDOW_MS, QUIET_BUDGET_MS).await {
         report_invalid_current("not-quiescent");
     }
@@ -913,8 +926,14 @@ async fn seek_to_chapter(target: u16) -> bool {
         if !await_quiet(LEAVE_QUIET_MS, QUIET_BUDGET_MS).await {
             return leave_chapters(false).await;
         }
+        let Some(target) = target.or(touch_nav().next_chapter) else {
+            return leave_chapters(false).await;
+        };
         return seek_touch_chapter(target).await;
     }
+    let Some(target) = target else {
+        return leave_chapters(false).await;
+    };
     let first = current_selection();
     while current_selection() != target {
         let before = current_selection();
@@ -1057,7 +1076,7 @@ async fn leave_chapters(outcome: bool) -> bool {
 /// which is worth capturing; the record is there so a short run is read as
 /// the book running out rather than the device being slow.
 async fn place_at_start_chapter() -> bool {
-    if seek_to_chapter(START_CHAPTER).await {
+    if seek_to_chapter(Some(START_CHAPTER)).await {
         runtime_log!(
             "bench-selftest: {} placed at chapter {} page {}",
             current_scenario(),
@@ -1199,6 +1218,16 @@ async fn turn_pages(count: u32) -> u32 {
                 before
             );
             report_invalid_current("end-of-book");
+            break;
+        }
+        if current_page() < before {
+            runtime_log!(
+                "bench-selftest: turn {} moved backwards from page {} to {}",
+                turn,
+                before,
+                current_page()
+            );
+            report_invalid_current("wrong-turn-direction");
             break;
         }
         turned += 1;
@@ -1406,6 +1435,10 @@ async fn scenario_folder_nav() -> Result_ {
     let mut scroll_stalled = false;
     #[cfg(feature = "touch-ui")]
     let mut touch_index = 0u16;
+    // TouchFirst can inspect the listing's book/folder boundary directly.
+    if is_touch_bench() && !await_quiet(LEAVE_QUIET_MS, QUIET_BUDGET_MS).await {
+        return "pick-stalled";
+    }
     while entered < FOLDER_ENTRIES && attempts < FOLDER_ATTEMPT_CEILING {
         attempts += 1;
         // Scan one row at a time until a folder is found so a fixed stride
@@ -1447,12 +1480,19 @@ async fn scenario_folder_nav() -> Result_ {
         let row = None;
         #[cfg(feature = "touch-ui")]
         let row = if is_touch_bench() {
-            let count = touch_nav().library_count;
-            if count == 0 {
+            let nav = touch_nav();
+            if nav.library_count == 0 {
                 return "pick-stalled";
             }
-            let index = touch_index % count;
-            touch_index = index.saturating_add(1);
+            // Storage orders books before folders. Use that boundary
+            // instead of opening books to guess whether folders exist.
+            let folders = nav.library_count.saturating_sub(nav.library_books);
+            if folders == 0 {
+                runtime_log!("bench-selftest: folder-nav listing contains no folders");
+                return "no-folders";
+            }
+            let index = nav.library_books + touch_index % folders;
+            touch_index = (touch_index % folders).saturating_add(1);
             let Some(row) = seek_touch_library_row(index).await else {
                 report_invalid("folder-nav", "scroll-stalled");
                 return "pick-stalled";
@@ -1495,7 +1535,7 @@ async fn scenario_folder_nav() -> Result_ {
                 return "pick-stalled";
             }
         }
-        if entered == 0 && books >= FOLDER_FLAT_PROBE {
+        if !is_touch_bench() && entered == 0 && books >= FOLDER_FLAT_PROBE {
             runtime_log!(
                 "bench-selftest: folder-nav found no folders in {} picks; this card \
                  has nothing to enter and the suite wants a folder tree",
@@ -1556,7 +1596,7 @@ async fn scenario_reader_soak() -> Result_ {
     let mut jumped = false;
     #[cfg(feature = "touch-ui")]
     if is_touch_bench() {
-        jumped = seek_to_chapter(touch_nav().next_chapter).await;
+        jumped = seek_to_chapter(None).await;
     }
     if !is_touch_bench()
         && act_in_reading(Button::Confirm, NAV_SETTLE_TIMEOUT_MS).await
