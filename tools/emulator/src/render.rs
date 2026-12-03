@@ -333,6 +333,7 @@ mod tests {
                 text_replaced: true,
                 request_tag: 0,
                 place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
             },
         );
         state.view = app_core::AppView::Chapters;
