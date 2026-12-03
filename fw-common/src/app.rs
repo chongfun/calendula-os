@@ -254,7 +254,12 @@ async fn run_inner(
                         .await;
                         rendering = true;
                         render_pending = false;
-                    } else if !boot_render_pending && state.battery_percent != previous_percent {
+                    } else if battery_sample_owes_render(
+                        boot_render_pending,
+                        previous_percent,
+                        &state,
+                        open_hold_kind,
+                    ) {
                         if rendering {
                             render_pending = true;
                         } else {
@@ -769,6 +774,23 @@ async fn run_inner(
             }
         }
     }
+}
+
+/// Battery-only sample repaints only after boot render finishes and never while
+/// a touch-hub `JumpChapter` hold is keeping the overlay steady until `Loaded`.
+fn battery_sample_owes_render(
+    boot_render_pending: bool,
+    previous_percent: u8,
+    state: &ReaderState,
+    #[cfg_attr(not(feature = "touch-ui"), allow(unused_variables))] open_hold_kind: Option<
+        app_core::OpenHoldKind,
+    >,
+) -> bool {
+    #[cfg(feature = "touch-ui")]
+    if open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter) {
+        return false;
+    }
+    !boot_render_pending && state.battery_percent != previous_percent
 }
 
 /// Keep the original sleep image on the panel until the saved reading
@@ -3513,5 +3535,27 @@ mod frontlight_progress_tests {
             false,
             &bare_update,
         ));
+    }
+
+    #[test]
+    fn battery_sample_skips_render_while_jump_chapter_hold_is_active() {
+        let mut state = ReaderState::boot();
+        state.battery_percent = 80;
+        assert!(super::battery_sample_owes_render(false, 81, &state, None));
+        assert!(super::battery_sample_owes_render(
+            false,
+            81,
+            &state,
+            Some(app_core::OpenHoldKind::OpenBook),
+        ));
+        #[cfg(feature = "touch-ui")]
+        assert!(!super::battery_sample_owes_render(
+            false,
+            81,
+            &state,
+            Some(app_core::OpenHoldKind::JumpChapter),
+        ));
+        assert!(!super::battery_sample_owes_render(true, 81, &state, None));
+        assert!(!super::battery_sample_owes_render(false, 80, &state, None));
     }
 }

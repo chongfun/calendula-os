@@ -590,7 +590,7 @@ impl StorageTask {
             || self
                 .pending_place
                 .as_ref()
-                .is_some_and(|waiting| !waiting.stopped)
+                .is_some_and(|waiting| pending_place_due(waiting, last_request))
             || self.pending_evidence.is_some()
             || self.metadata_due(sd_library)
             || book_build::evidence_place(sd_library)
@@ -757,7 +757,7 @@ impl StorageTask {
         if let Some(waiting) = self
             .pending_place
             .as_ref()
-            .filter(|waiting| !waiting.stopped)
+            .filter(|waiting| pending_place_due(waiting, last_request))
         {
             return waiting.refusals;
         }
@@ -1570,6 +1570,21 @@ fn resolve_pending_place(
         // drawn can still be the one this task just moved the reader off.
         return PlaceOutcome::Waiting;
     }
+    if waiting.awaiting_landing {
+        // A jump may resolve to `landed` before `app_task` folds `Loaded`
+        // and `display` processes its `Render`. Ignore stale pre-jump
+        // frames (or `Chapters` overlay) until `last_request` catches up.
+        if reader_page == Some(waiting.hold.landed()) {
+            if let Some(waiting) = pending_place.as_mut() {
+                waiting.awaiting_landing = false;
+            }
+        } else {
+            return PlaceOutcome::Waiting;
+        }
+    }
+    let Some(waiting) = pending_place.as_ref() else {
+        return PlaceOutcome::Waiting;
+    };
     // `None` is nobody reading this book, which is not the same as somebody
     // reading its first page. Collapsing the two lets a place fire into a
     // book the reader has left, because the provisional landing is page 0.
@@ -1830,6 +1845,12 @@ fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> b
         .is_some_and(|waiting| !waiting.stopped && waiting.hold.book_id() == book_id)
 }
 
+fn pending_place_due(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
+    !waiting.stopped
+        && (!waiting.awaiting_landing
+            || reader_page_of(last_request, waiting.hold.book_id()) == Some(waiting.hold.landed()))
+}
+
 pub struct PendingPlace {
     /// The book and page this place is holding the card's copy against.
     hold: app_core::storage_loop::PlaceHold,
@@ -1860,6 +1881,10 @@ pub struct PendingPlace {
     /// card, so the page it reaches is held like the landing. A chosen place
     /// is a new one, and the page it reaches is where the reader now is.
     chosen: bool,
+    /// True after a `JumpChapter` lands short until `last_request` reaches
+    /// `hold.landed()`, preventing pre-jump frames from retiring or pausing
+    /// this wait before `Loaded` paints.
+    awaiting_landing: bool,
 }
 
 /// Whether a progress record may replace its book's stored place, ending the
@@ -2797,6 +2822,7 @@ pub fn handle_storage_command(
                                 stopped: reached,
                                 paused_away: false,
                                 chosen: false,
+                                awaiting_landing: false,
                             });
                         }
                         if exact_return {
@@ -3177,6 +3203,7 @@ pub fn handle_storage_command(
                     stopped: false,
                     paused_away: false,
                     chosen: true,
+                    awaiting_landing: true,
                 });
             }
             // The page came from the on-disk TOC, not from the app, so it

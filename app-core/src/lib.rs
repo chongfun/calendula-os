@@ -3830,6 +3830,8 @@ pub struct ReaderState {
     pub touch_place_pending: bool,
     #[cfg(feature = "touch-ui")]
     pub touch_chapter_jump_seq: u16,
+    #[cfg(feature = "touch-ui")]
+    pub builtin_chapter_count: u8,
 }
 
 impl ReaderState {
@@ -3932,6 +3934,8 @@ impl ReaderState {
             touch_place_pending: false,
             #[cfg(feature = "touch-ui")]
             touch_chapter_jump_seq: 0,
+            #[cfg(feature = "touch-ui")]
+            builtin_chapter_count: 0,
         }
     }
 
@@ -3969,7 +3973,8 @@ impl ReaderState {
     /// the current view. Library picks enter a wait for storage; Back leaves
     /// that wait for Home. The caller dispatches the resulting work.
     pub fn apply_input(self, ctx: ReducerContext, event: InputEvent) -> Self {
-        match event {
+        #[cfg_attr(not(feature = "touch-ui"), allow(unused_mut))]
+        let mut next = match event {
             InputEvent::Sample {
                 button: raw_button,
                 battery_percent,
@@ -3977,21 +3982,31 @@ impl ReaderState {
                 #[cfg(feature = "touch-ui")]
                 if self.input_model == UiInputModel::TouchFirst {
                     let button = orient_button(self.orientation, raw_button);
-                    return self.apply_touch_first_sample(ctx, button, battery_percent);
+                    self.apply_touch_first_sample(ctx, button, battery_percent)
+                } else {
+                    let button = orient_button(
+                        self.orientation,
+                        swap_front_pairs(self.front_buttons, raw_button),
+                    );
+                    // Home is positional, not grammatical: its four actions direct-map
+                    // the physical key column, with the ordering itself ranked (continue
+                    // second from the top). The front-pair swap moves roles to the
+                    // resting thumb, but Home has no roles to move -- riding the swap
+                    // would demote continue to the far end and put wireless and settings
+                    // on the comfortable pair. So Home maps from the un-swapped keys and
+                    // reads the same for every user.
+                    let home_button = orient_button(self.orientation, raw_button);
+                    self.apply_sample(ctx, button, home_button, battery_percent)
                 }
-                let button = orient_button(
-                    self.orientation,
-                    swap_front_pairs(self.front_buttons, raw_button),
-                );
-                // Home is positional, not grammatical: its four actions direct-map
-                // the physical key column, with the ordering itself ranked (continue
-                // second from the top). The front-pair swap moves roles to the
-                // resting thumb, but Home has no roles to move -- riding the swap
-                // would demote continue to the far end and put wireless and settings
-                // on the comfortable pair. So Home maps from the un-swapped keys and
-                // reads the same for every user.
-                let home_button = orient_button(self.orientation, raw_button);
-                self.apply_sample(ctx, button, home_button, battery_percent)
+                #[cfg(not(feature = "touch-ui"))]
+                {
+                    let button = orient_button(
+                        self.orientation,
+                        swap_front_pairs(self.front_buttons, raw_button),
+                    );
+                    let home_button = orient_button(self.orientation, raw_button);
+                    self.apply_sample(ctx, button, home_button, battery_percent)
+                }
             }
             #[cfg(feature = "touch-ui")]
             InputEvent::Touch { action, .. } => self.apply_touch_action(ctx, action),
@@ -4002,7 +4017,17 @@ impl ReaderState {
             }
             #[cfg(feature = "touch-ui")]
             InputEvent::HomeTap { battery_percent } => self.apply_home_tap(ctx, battery_percent),
+        };
+        #[cfg(feature = "touch-ui")]
+        {
+            if !ReaderSource::from_book_id(next.book_id).is_sd() {
+                next.touch_place_pending = false;
+            }
+            if next != self {
+                next.builtin_chapter_count = ctx.builtin_chapter_count;
+            }
         }
+        next
     }
 
     fn apply_frontlight_toggle(mut self) -> Self {
@@ -4637,6 +4662,8 @@ impl ReaderState {
     /// its rescan notice but leaves the pick waiting for its row answer.
     /// The caller handles book-open rollback, storage dispatch, and repainting.
     pub fn apply_library_event(mut self, ctx: ReducerContext, event: LibraryEvent) -> Self {
+        #[cfg(feature = "touch-ui")]
+        let before = self;
         match event {
             LibraryEvent::Scanned {
                 count,
@@ -5221,6 +5248,15 @@ impl ReaderState {
                 ) as u16;
             }
         }
+        #[cfg(feature = "touch-ui")]
+        {
+            if !ReaderSource::from_book_id(self.book_id).is_sd() {
+                self.touch_place_pending = false;
+            }
+            if self != before {
+                self.builtin_chapter_count = ctx.builtin_chapter_count;
+            }
+        }
         self
     }
 
@@ -5589,7 +5625,14 @@ impl ReaderState {
     pub fn touch_reading_hub_caps(&self) -> TouchReadingHubCaps {
         if !ReaderSource::from_book_id(self.book_id).is_sd() {
             let usable = !self.book_unreadable() && !self.read_request_pending;
-            return TouchReadingHubCaps::new(usable && self.chapter > 0, usable, true, false);
+            let has_next = self.builtin_chapter_count == 0
+                || self.chapter + 1 < u16::from(self.builtin_chapter_count);
+            return TouchReadingHubCaps::new(
+                usable && self.chapter > 0,
+                usable && has_next,
+                true,
+                false,
+            );
         }
         let usable = !self.book_unreadable()
             && !self.has_stale_touch_sd_book()
@@ -5621,10 +5664,14 @@ impl ReaderState {
             next.invalidate_stale_reading_session(ctx);
             return next;
         }
-        if self.book_unreadable() || self.read_request_pending || self.touch_place_pending {
+        let is_sd = ReaderSource::from_book_id(self.book_id).is_sd();
+        if self.book_unreadable()
+            || self.read_request_pending
+            || (is_sd && self.touch_place_pending)
+        {
             return self;
         }
-        let target = if ReaderSource::from_book_id(self.book_id).is_sd() {
+        let target = if is_sd {
             if self.sd_page_count == 0
                 || self.sd_chapter_count <= 1
                 || self.chapter >= self.sd_chapter_count
@@ -17103,10 +17150,14 @@ mod tests {
         assert_eq!(turned_away.page, 13);
         assert!(!turned_away.touch_place_pending);
 
-        // Built-in guide chapter step updates chapter without emitting any SD command.
+        // Built-in guide chapter step updates chapter without emitting any SD command,
+        // clears any leftover SD `touch_place_pending`, and disables next on the last chapter.
         let mut guide = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
         guide.view = AppView::Reading;
         guide.reading_overlay = ReadingOverlay::TouchHub;
+        guide.touch_place_pending = true;
+        assert!(guide.touch_reading_hub_caps().can_next_chapter());
+        assert!(!guide.touch_reading_hub_caps().place_pending());
         let guide_next = guide.apply_input(
             CTX,
             InputEvent::Touch {
@@ -17115,11 +17166,18 @@ mod tests {
             },
         );
         assert_eq!(guide_next.chapter, 1);
+        assert_eq!(guide_next.builtin_chapter_count, 3);
+        assert!(!guide_next.touch_place_pending);
         assert_eq!(guide_next.reading_overlay, ReadingOverlay::None);
         assert_eq!(
             storage_command_for_transition(&guide, &guide_next, 99),
             None
         );
+        let mut guide_last = guide_next;
+        guide_last.chapter = 2;
+        guide_last.reading_overlay = ReadingOverlay::TouchHub;
+        assert!(guide_last.touch_reading_hub_caps().can_prev_chapter());
+        assert!(!guide_last.touch_reading_hub_caps().can_next_chapter());
 
         // JumpChapter supersedes a parked ExtendSection for the same book.
         let mut parked = ParkedStorage::new();

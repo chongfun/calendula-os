@@ -2338,51 +2338,8 @@ pub(crate) fn render_reading_hub(
     draw_end_truncated(fb, italic, ch_text, x0 + pad_x, ch_y, inner_w as usize);
 
     let mut prog_buf = [0u8; 96];
-    let mut pc = 0;
-    if hub.place_pending {
-        if let Some(pct) = hub.build_percent {
-            push_str(&mut prog_buf, &mut pc, "Indexing ");
-            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
-            push_str(&mut prog_buf, &mut pc, "% \u{00b7} loading chapter\u{2026}");
-        } else {
-            push_str(&mut prog_buf, &mut pc, "Loading chapter\u{2026}");
-        }
-    } else if let Some(total) = hub.chapter_count.filter(|&t| hub.chapter_index < t) {
-        push_str(&mut prog_buf, &mut pc, "Chapter ");
-        push_usize(&mut prog_buf, &mut pc, usize::from(hub.chapter_index) + 1);
-        push_str(&mut prog_buf, &mut pc, " of ");
-        push_usize(&mut prog_buf, &mut pc, usize::from(total));
-        if let (Some(cur), Some(tot)) = (hub.page_current, hub.page_total) {
-            if tot > 0 {
-                push_str(&mut prog_buf, &mut pc, " \u{00b7} Page ");
-                push_usize(&mut prog_buf, &mut pc, cur.min(tot) as usize);
-                push_str(&mut prog_buf, &mut pc, " of ");
-                push_usize(&mut prog_buf, &mut pc, tot as usize);
-            }
-        } else if let Some(pct) = hub.build_percent {
-            push_str(&mut prog_buf, &mut pc, " \u{00b7} Indexing ");
-            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
-            push_str(&mut prog_buf, &mut pc, "%");
-        }
-    } else {
-        push_str(&mut prog_buf, &mut pc, "Chapter ");
-        push_usize(&mut prog_buf, &mut pc, usize::from(hub.chapter_index) + 1);
-        if let Some(pct) = hub.build_percent {
-            push_str(&mut prog_buf, &mut pc, " \u{00b7} Indexing ");
-            push_usize(&mut prog_buf, &mut pc, usize::from(pct.min(100)));
-            push_str(&mut prog_buf, &mut pc, "%");
-        } else {
-            push_str(&mut prog_buf, &mut pc, " \u{00b7} Progress unknown");
-        }
-    }
-    draw_end_truncated(
-        fb,
-        small,
-        text_in(&prog_buf, pc),
-        x0 + pad_x,
-        prog_y,
-        inner_w as usize,
-    );
+    let prog_text = format_reading_hub_progress(hub, &mut prog_buf);
+    draw_end_truncated(fb, small, prog_text, x0 + pad_x, prog_y, inner_w as usize);
 
     if !hub.place_pending {
         if let (Some(cur), Some(tot)) = (hub.page_current, hub.page_total) {
@@ -2551,6 +2508,40 @@ pub(crate) fn populate_reading_hit_map(
         UiAction::PageNext,
     ));
     hit_map.set_swipe(SwipePolicy::READING_TOUCH);
+}
+
+fn format_reading_hub_progress<'a>(hub: &ReadingHubModel<'_>, out: &'a mut [u8; 96]) -> &'a str {
+    let mut pc = 0;
+    if hub.place_pending {
+        if let Some(pct) = hub.build_percent {
+            push_str(out, &mut pc, "Indexing ");
+            push_usize(out, &mut pc, usize::from(pct.min(100)));
+            push_str(out, &mut pc, "% \u{00b7} loading chapter\u{2026}");
+        } else {
+            push_str(out, &mut pc, "Loading chapter\u{2026}");
+        }
+        return text_in(out, pc);
+    }
+    push_str(out, &mut pc, "Chapter ");
+    push_usize(out, &mut pc, usize::from(hub.chapter_index) + 1);
+    let known_total = hub.chapter_count.filter(|&t| hub.chapter_index < t);
+    if let Some(total) = known_total {
+        push_str(out, &mut pc, " of ");
+        push_usize(out, &mut pc, usize::from(total));
+    }
+    if let Some((cur, tot)) = hub.page_current.zip(hub.page_total).filter(|&(_, t)| t > 0) {
+        push_str(out, &mut pc, " \u{00b7} Page ");
+        push_usize(out, &mut pc, cur.min(tot) as usize);
+        push_str(out, &mut pc, " of ");
+        push_usize(out, &mut pc, tot as usize);
+    } else if let Some(pct) = hub.build_percent {
+        push_str(out, &mut pc, " \u{00b7} Indexing ");
+        push_usize(out, &mut pc, usize::from(pct.min(100)));
+        push_str(out, &mut pc, "%");
+    } else if known_total.is_none() {
+        push_str(out, &mut pc, " \u{00b7} Progress unknown");
+    }
+    text_in(out, pc)
 }
 
 #[cfg(test)]
@@ -3396,5 +3387,54 @@ mod tests {
             .targets()
             .iter()
             .any(|t| t.tap == Some(UiAction::ChapterNext)));
+    }
+
+    #[test]
+    fn reading_hub_progress_shows_known_page_count_even_without_chapter_total() {
+        let mut buf = [0u8; 96];
+        let known_pages_unknown_chapters = ReadingHubModel {
+            book_title: "Book",
+            chapter_title: "",
+            chapter_index: 2,
+            chapter_count: None,
+            page_current: Some(3),
+            page_total: Some(12),
+            can_prev_chapter: true,
+            can_next_chapter: false,
+            place_pending: false,
+            build_percent: Some(40),
+        };
+        assert_eq!(
+            super::format_reading_hub_progress(&known_pages_unknown_chapters, &mut buf),
+            "Chapter 3 \u{00b7} Page 3 of 12"
+        );
+
+        let indexing_only = ReadingHubModel {
+            page_current: None,
+            page_total: None,
+            ..known_pages_unknown_chapters
+        };
+        assert_eq!(
+            super::format_reading_hub_progress(&indexing_only, &mut buf),
+            "Chapter 3 \u{00b7} Indexing 40%"
+        );
+
+        let unknown_all = ReadingHubModel {
+            build_percent: None,
+            ..indexing_only
+        };
+        assert_eq!(
+            super::format_reading_hub_progress(&unknown_all, &mut buf),
+            "Chapter 3 \u{00b7} Progress unknown"
+        );
+
+        let pending = ReadingHubModel {
+            place_pending: true,
+            ..indexing_only
+        };
+        assert_eq!(
+            super::format_reading_hub_progress(&pending, &mut buf),
+            "Indexing 40% \u{00b7} loading chapter\u{2026}"
+        );
     }
 }

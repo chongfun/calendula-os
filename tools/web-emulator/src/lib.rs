@@ -62,6 +62,7 @@ struct WebEmulator {
     store: Option<BookStore>,
     store_book: Option<u16>,
     load_status: LoadStatus,
+    touch_jump_pending: bool,
     /// Shelf index whose body the page should fetch (`x4_book_wanted`);
     /// cleared when `x4_book_ready` delivers it.
     wanted_book: Option<u16>,
@@ -103,6 +104,7 @@ impl WebEmulator {
             store: None,
             store_book: None,
             load_status: LoadStatus::Empty,
+            touch_jump_pending: false,
             wanted_book: None,
             library_path: String::new(),
             places: [None; SHELF.len()],
@@ -153,7 +155,7 @@ impl WebEmulator {
     fn set_input_model(&mut self, input_model: app_core::UiInputModel) {
         if self.state.input_model != input_model {
             self.state = self.state.with_input_model(input_model);
-            if !self.sleeping {
+            if !self.sleeping && !self.touch_jump_pending {
                 self.render(RenderKind::Page);
             }
         }
@@ -162,7 +164,7 @@ impl WebEmulator {
     fn set_frontlight_available(&mut self, available: bool) {
         if self.state.frontlight_available != available {
             self.state.frontlight_available = available;
-            if !self.sleeping {
+            if !self.sleeping && !self.touch_jump_pending {
                 self.render(RenderKind::Page);
             }
         }
@@ -172,7 +174,7 @@ impl WebEmulator {
     fn set_custom_font_available(&mut self, available: bool) {
         if self.state.custom_font_available != available {
             self.state.custom_font_available = available;
-            if !self.sleeping {
+            if !self.sleeping && !self.touch_jump_pending {
                 self.render(RenderKind::Page);
             }
         }
@@ -445,11 +447,13 @@ impl WebEmulator {
             && previous.view == AppView::Reading
             && previous.reading_overlay.is_touch_hub();
         if awaiting_jump_result {
+            self.touch_jump_pending = true;
             self.displayed_hit_map = HitMap::EMPTY;
         }
         if self.state.input_model == app_core::UiInputModel::TouchFirst {
             let frame_usable = !self.displayed_hit_map.overflowed();
             if !awaiting_jump_result
+                && !self.touch_jump_pending
                 && app_core::touch_first_input_owes_render(
                     &previous,
                     &self.state,
@@ -459,7 +463,7 @@ impl WebEmulator {
             {
                 self.render(RenderKind::Page);
             }
-        } else {
+        } else if !self.touch_jump_pending {
             self.render(RenderKind::Page);
         }
     }
@@ -471,6 +475,7 @@ impl WebEmulator {
     /// key sheet or the actions sheet still up, acting on the next press.
     fn wake(&mut self) {
         self.sleeping = false;
+        self.touch_jump_pending = false;
         self.state.view = AppView::Home;
         self.state.selection = 0;
         self.state.touch_viewport_start = 0;
@@ -530,7 +535,9 @@ impl WebEmulator {
                 Op::Sync(event) => {
                     if self.state.view == AppView::Wireless {
                         self.state = self.state.apply_sync_event(event);
-                        self.render(RenderKind::Page);
+                        if !self.touch_jump_pending {
+                            self.render(RenderKind::Page);
+                        }
                     }
                 }
             }
@@ -664,6 +671,7 @@ impl WebEmulator {
         if !resume || saved.is_none() {
             self.note_place();
         }
+        self.touch_jump_pending = false;
         self.render(RenderKind::Page);
     }
 
@@ -774,6 +782,7 @@ impl WebEmulator {
             .sd_index()
             .unwrap_or(0);
         self.open_or_await_book(book_index, true);
+        self.touch_jump_pending = false;
         self.render(RenderKind::Page);
     }
 
@@ -964,14 +973,15 @@ impl WebEmulator {
     }
 
     fn touch_open_pending(&self) -> bool {
-        self.state.view == AppView::Reading
-            && ReaderSource::from_book_id(self.state.book_id)
-                .sd_index()
-                .is_some_and(|current| {
-                    self.ops.iter().any(|(_, op)| {
-                        matches!(op, Op::FinishOpen { book_index, .. } if *book_index == current)
-                    })
-                })
+        self.touch_jump_pending
+            || (self.state.view == AppView::Reading
+                && ReaderSource::from_book_id(self.state.book_id)
+                    .sd_index()
+                    .is_some_and(|current| {
+                        self.ops.iter().any(|(_, op)| {
+                            matches!(op, Op::FinishOpen { book_index, .. } if *book_index == current)
+                        })
+                    }))
     }
 
     fn touch_down(&mut self, x: u32, y: u32, now: f64) {
@@ -3014,12 +3024,15 @@ mod tests {
         );
         let r_before_jump = emu.refresh_count;
         tap_target(&mut emu, &mut now, UiAction::ChapterPrev);
+        // Host property toggles during the hub-jump settle window must not flush an interim frame.
+        emu.set_frontlight_available(false);
         assert_eq!(
             emu.refresh_count, r_before_jump,
             "SD hub JumpChapter must hold pre-jump dismissal render until FinishOpen settles"
         );
         now = settle(&mut emu, now);
-        assert_eq!(emu.refresh_count, r_before_jump + 1);
+        emu.set_frontlight_available(true);
+        assert_eq!(emu.refresh_count, r_before_jump + 2);
         assert_eq!(emu.state.chapter, ch_before - 1);
         assert!(emu.state.reading_overlay.is_none());
 
