@@ -745,6 +745,7 @@ pub enum TouchHomeContinue {
     OpenGuide = 1,
     ChooseFromLibrary = 2,
     Unavailable = 3,
+    RetryBook = 4,
 }
 
 /// Typed identifier for a setting row in Settings / Reading Type sheet.
@@ -5431,11 +5432,7 @@ impl ReaderState {
         let stale = self.has_stale_touch_sd_book();
         if sd_book && !stale {
             if self.book_unreadable() {
-                if self.library_count > 0 {
-                    TouchHomeContinue::ChooseFromLibrary
-                } else {
-                    TouchHomeContinue::Unavailable
-                }
+                TouchHomeContinue::RetryBook
             } else {
                 TouchHomeContinue::ResumeBook
             }
@@ -6231,25 +6228,35 @@ impl ReaderState {
                 next
             }
             touch::UiAction::PagePrev => {
-                if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                if self.view == AppView::Reading
+                    && (self.reading_overlay.is_none()
+                        || (self.input_model == UiInputModel::TouchFirst
+                            && self.reading_overlay == ReadingOverlay::BezelSheet))
+                {
+                    let mut next = self;
                     if self.has_stale_touch_sd_book() {
-                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    self.turn_backward(ctx)
+                    next.reading_overlay = ReadingOverlay::None;
+                    next.turn_backward(ctx)
                 } else {
                     self
                 }
             }
             touch::UiAction::PageNext => {
-                if self.view == AppView::Reading && self.reading_overlay.is_none() {
+                if self.view == AppView::Reading
+                    && (self.reading_overlay.is_none()
+                        || (self.input_model == UiInputModel::TouchFirst
+                            && self.reading_overlay == ReadingOverlay::BezelSheet))
+                {
+                    let mut next = self;
                     if self.has_stale_touch_sd_book() {
-                        let mut next = self;
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    self.turn_forward(ctx)
+                    next.reading_overlay = ReadingOverlay::None;
+                    next.turn_forward(ctx)
                 } else {
                     self
                 }
@@ -16452,11 +16459,10 @@ mod tests {
         sd.view = AppView::Home;
         assert_eq!(sd.touch_home_continue(), TouchHomeContinue::ResumeBook);
         sd.unreadable_book = Some(sd.book_id);
-        assert_eq!(
-            sd.touch_home_continue(),
-            TouchHomeContinue::ChooseFromLibrary
-        );
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::RetryBook);
         sd.library_count = 0;
+        assert_eq!(sd.touch_home_continue(), TouchHomeContinue::RetryBook);
+        sd.active_book_epoch = None;
         assert_eq!(sd.touch_home_continue(), TouchHomeContinue::Unavailable);
         sd.unreadable_book = None;
         sd.active_book_epoch = None;
@@ -16502,6 +16508,20 @@ mod tests {
         let turned = overlay_open.apply_input(CTX, InputEvent::button(Button::PageNext));
         assert_eq!(turned.reading_overlay, ReadingOverlay::None);
         assert_eq!(turned.page, 11);
+        for (action, expected_page) in [
+            (touch::UiAction::PageNext, 11),
+            (touch::UiAction::PagePrev, 9),
+        ] {
+            let turned = overlay_open.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action,
+                    frame_epoch: 1,
+                },
+            );
+            assert_eq!(turned.reading_overlay, ReadingOverlay::None);
+            assert_eq!(turned.page, expected_page);
+        }
 
         // PortraitButtonsRight cannot be selected through SetSetting.
         let settings = reading_sd.open_touch_view(CTX, AppView::Settings);

@@ -841,12 +841,13 @@ pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56`, strict modal
 isolation, and no `LegacyButton` bindings), while transitional Reading keeps
 left/right tap and horizontal swipe page turns plus a center-tap 4-button
 `BezelSheet` strip (`HOME`, `LIBRARY`, `CONTENTS`, `CLOSE`) in both portrait and
-landscape (dismissed cleanly by outside taps, by physical page keys that also
-turn one page, and by capacitive `HomeTap` dismissing the overlay before
+landscape (dismissed cleanly by outside taps, by horizontal swipes or
+physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the overlay before
 returning Home) until the final reader hub lands. Firmware and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
-physical keys owe zero refreshes, and both native (`--input-model touch-first`)
+physical keys owe zero refreshes when the current frame is usable and no
+command was dispatched, and both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
 the `BezelKeys` default. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:

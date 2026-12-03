@@ -265,6 +265,11 @@ impl WebEmulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent, chapter_jump: bool, now: f64) {
+        if self.state.input_model == app_core::UiInputModel::TouchFirst
+            && self.touch_open_pending()
+        {
+            return;
+        }
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         // A Library pick waits for storage to say what the row is. The shelf
@@ -383,11 +388,11 @@ impl WebEmulator {
             );
         }
 
-        if self.state.sync_status != previous.sync_status
-            && matches!(
-                self.state.sync_status,
-                SyncStatus::Starting | SyncStatus::ForgetPending
-            )
+        if (self.state.sync_status == SyncStatus::Starting
+            && previous.sync_status != SyncStatus::Starting)
+            || (previous.sync_status == SyncStatus::ForgetPending
+                && self.state.sync_status == SyncStatus::NotConfigured
+                && self.state.view == AppView::Wireless)
         {
             dispatched_any_command = true;
         }

@@ -463,7 +463,9 @@ fn render_home(
     let action_btn_w = layout.content_width().min(280) as u16;
 
     match shell.touch_home_continue {
-        TouchHomeContinue::ResumeBook | TouchHomeContinue::OpenGuide => {
+        TouchHomeContinue::ResumeBook
+        | TouchHomeContinue::RetryBook
+        | TouchHomeContinue::OpenGuide => {
             let (lines, count, overflow) = wrap_title_lines(
                 title_font,
                 shell.active_book.title,
@@ -504,10 +506,10 @@ fn render_home(
                 title_y + 114,
                 layout.content_width(),
             );
-            let btn_label = if shell.touch_home_continue == TouchHomeContinue::ResumeBook {
-                "CONTINUE \u{2192}"
-            } else {
-                "OPEN GUIDE \u{2192}"
+            let btn_label = match shell.touch_home_continue {
+                TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+                TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
+                _ => "OPEN GUIDE \u{2192}",
             };
             draw_box_button(
                 fb,
@@ -733,6 +735,19 @@ fn render_library(
         if shell.library_rescanning {
             rescan_footer(fb, layout, shell.library_rescan_percent);
         }
+        if shell.library_total == 0 || mode != LibraryTouchMode::Live {
+            return;
+        }
+        let total = usize::from(shell.library_total);
+        let visible_rows = app_core::touch_library_visible_rows(layout.portrait);
+        let start =
+            app_core::clamp_page_start(usize::from(shell.touch_viewport_start), total, visible_rows);
+        draw_pager(fb, layout, start, total, visible_rows, true, hit_map);
+        let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
+        set_swipe(
+            hit_map,
+            SwipePolicy::list_paging(page > 1, page < page_count),
+        );
         return;
     }
 
@@ -2120,7 +2135,7 @@ pub(crate) fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut Hit
             ));
         }
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
-        hit_map.set_swipe(SwipePolicy::NONE);
+        hit_map.set_swipe(SwipePolicy::READING_TOUCH);
         return;
     }
 
@@ -2336,6 +2351,7 @@ mod tests {
             // 1. Home states
             for cont in [
                 TouchHomeContinue::ResumeBook,
+                TouchHomeContinue::RetryBook,
                 TouchHomeContinue::OpenGuide,
                 TouchHomeContinue::ChooseFromLibrary,
                 TouchHomeContinue::Unavailable,
@@ -2353,6 +2369,29 @@ mod tests {
                 };
                 assert_eq!(map.len(), expected_count);
             }
+
+            // A ready listing can temporarily have no resident rows.
+            let mut missing = base_touch_shell(orientation);
+            missing.view = UiView::Library;
+            missing.library_status = UiLibraryStatus::Ready;
+            missing.library_total = 12;
+            crate::render::render_shell_with_hit_map(&mut fb, &missing, &mut map);
+            assert_map_invariants(&map, "Library missing rows");
+            assert_eq!(map.swipe, SwipePolicy::list_paging(false, true));
+            assert!(
+                map.targets()
+                    .iter()
+                    .any(|t| t.tap == Some(UiAction::ListPageNext))
+            );
+            assert!(
+                !map.targets()
+                    .iter()
+                    .any(|t| matches!(t.tap, Some(UiAction::ListRow { .. })))
+            );
+            missing.library_move_pending = true;
+            crate::render::render_shell_with_hit_map(&mut fb, &missing, &mut map);
+            assert_eq!(map.swipe, SwipePolicy::NONE);
+            assert_eq!(map.len(), 1);
 
             // 2. Library live, nested folder, partial last page, sheet, details, busy, rescan
             let mut lib = base_touch_shell(orientation);
@@ -2498,6 +2537,7 @@ mod tests {
             assert_eq!(map.modal, TouchModal::ReadingSheet);
             assert_eq!(map.len(), 4);
             assert_eq!(map.outside_tap, Some(UiAction::DismissReadingOverlay));
+            assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
             // Tapping outside the bottom 64px strip dismisses without turning.
             assert_eq!(
                 map.hit_test(TouchPoint::new(map.frame_width / 2, 100)),

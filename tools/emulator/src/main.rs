@@ -418,6 +418,9 @@ impl Emulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent) {
+        if self.state.input_model == UiInputModel::TouchFirst && self.touch_open_pending() {
+            return;
+        }
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         if self.state.input_model == UiInputModel::TouchFirst {
@@ -431,12 +434,16 @@ impl Emulator {
                 }
                 self.last_storage = Some(command);
             }
-            if self.state.sync_status != previous.sync_status
-                && matches!(
-                    self.state.sync_status,
-                    app_core::SyncStatus::Starting | app_core::SyncStatus::ForgetPending
-                )
+            if self.state.sync_status == app_core::SyncStatus::Starting
+                && previous.sync_status != app_core::SyncStatus::Starting
             {
+                dispatched_any_command = true;
+            }
+            if previous.sync_status == app_core::SyncStatus::ForgetPending
+                && self.state.sync_status == app_core::SyncStatus::NotConfigured
+                && self.state.view == AppView::Wireless
+            {
+                self.last_storage = Some(StorageCommand::ForgetWifiCredentials);
                 dispatched_any_command = true;
             }
             let action_cmd =
@@ -4313,11 +4320,14 @@ mod tests {
         assert_eq!(emu.state().view, AppView::Wireless);
         assert_touch_hit_map_invariants(&emu, "Wireless idle");
         let forget_rect = find_target_rect(&emu, UiAction::ForgetWifi);
+        let storage_before = emu.last_storage;
         tap_center(&mut emu, forget_rect, &mut clock);
         assert_eq!(emu.state().sync_status, app_core::SyncStatus::ForgetPending);
+        assert_eq!(emu.last_storage, storage_before);
         let confirm_rect = find_target_rect(&emu, UiAction::ForgetWifi);
         tap_center(&mut emu, confirm_rect, &mut clock);
         assert_eq!(emu.state().sync_status, app_core::SyncStatus::NotConfigured);
+        assert_eq!(emu.last_storage, Some(StorageCommand::ForgetWifiCredentials));
         assert_touch_hit_map_invariants(&emu, "Wireless not-configured");
 
         // Sleep + wake preserves TouchFirst and frontlight_available.
