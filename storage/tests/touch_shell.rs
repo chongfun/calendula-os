@@ -1615,6 +1615,23 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         Some(saved_page)
     );
 
+    let confirmed = device.task.pending_progress.expect("owed confirmed record");
+    let fallback = device.app.persisted();
+    // Leaving a recovered page must not treat its held-page close-out as a
+    // successful write of the older confirmed record.
+    card.disk.refuse_next_writes(1);
+    assert!(!storage::task::close_out_departing_book(
+        &mut device.card,
+        &device.store,
+        &mut device.task.pending_progress,
+        &mut device.task.last_progress_write,
+        &mut device.task.pending_place,
+        fallback,
+    ));
+    card.disk.refuse_next_writes(0);
+    assert_eq!(device.task.pending_progress, Some(confirmed));
+    assert!(device.task.pending_place.is_some());
+
     // Even if a queued RefreshCatalog tries to flush `pending_progress` (and fails its write)
     // before the fallback `StoreProgress(screen: 0)` arrives, the page-0 `fallback_hold` must
     // stay active so `StoreProgress(screen: 0)` still cannot overwrite `saved_page`.
@@ -1646,6 +1663,19 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
         catalog_epoch: Some(device.app.catalog_epoch),
     });
     device.run_queued();
+    assert!(device.task.pending_place.is_some());
+    // A successful close-out discharges the confirmed record, not the
+    // emergency page zero; the hold remains in effect until the book changes.
+    device.task.pending_progress = Some(confirmed);
+    assert!(storage::task::close_out_departing_book(
+        &mut device.card,
+        &device.store,
+        &mut device.task.pending_progress,
+        &mut device.task.last_progress_write,
+        &mut device.task.pending_place,
+        fallback,
+    ));
+    assert!(device.task.pending_progress.is_none());
     assert!(device.task.pending_place.is_some());
     let mirror = card
         .session(reader_cache::files::read_state_file)
@@ -1799,7 +1829,10 @@ fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
     let resolved_page = resolved.expect("the requested chapter must resolve within 40 slices");
     assert!(resolved_page > landed);
     assert!(device.store.covers_global_page(index, resolved_page));
-    assert!(device.task.background_build.is_some(), "test requires a live build");
+    assert!(
+        device.task.background_build.is_some(),
+        "test requires a live build"
+    );
     assert!(device.task.background_owed(&device.store, landed_req));
     device.task.background_step(
         &mut device.card,

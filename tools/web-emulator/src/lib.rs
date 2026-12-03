@@ -2980,15 +2980,38 @@ mod tests {
                 ..
             })
         )));
+        let settled = emu.state;
+        let settled_anchor = emu.places[shelf_idx];
+        let r_contents = emu.refresh_count;
+        let chapter_row = UiAction::ListRow {
+            view: AppView::Chapters,
+            row: 1,
+            toggle_expand: false,
+        };
+        tap_target(&mut emu, &mut now, chapter_row);
+        assert!(emu.touch_jump_pending.is_some());
+        assert_eq!(emu.refresh_count, r_contents);
+        emu.refresh_snapshot();
+        assert_eq!(emu.snapshot[1], u32::from(settled.chapter));
+        assert_eq!(emu.snapshot[2], settled.page);
+        emu.input(Button::Power, now);
+        now = settle(&mut emu, now);
+        assert!(emu.sleeping);
+        assert!(emu.touch_jump_pending.is_none());
+        assert_eq!(emu.places[shelf_idx], settled_anchor);
+        emu.input(Button::Power, now);
+        now += 100.0;
+        assert_eq!(emu.state.view, AppView::Home);
+        assert_eq!(emu.state.page, settled.page);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        now = settle(&mut emu, now);
         tap_target(
             &mut emu,
             &mut now,
-            UiAction::ListRow {
-                view: AppView::Chapters,
-                row: 1,
-                toggle_expand: false,
-            },
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
+        tap_target(&mut emu, &mut now, chapter_row);
         assert_eq!(emu.state.view, AppView::Reading);
         now = settle(&mut emu, now);
         let ch1_page = u32::from(emu.store.as_ref().unwrap().chapters[1].start_page);
