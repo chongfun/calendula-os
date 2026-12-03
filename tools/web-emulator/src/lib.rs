@@ -474,6 +474,9 @@ impl WebEmulator {
     fn cancel_touch_jump(&mut self) {
         if let Some(rollback) = self.touch_jump_pending.take() {
             self.state = self.state.restore_after_failed_jump(rollback);
+            // Cancellation is a boot or explicit restore, not a refusal
+            // that returns to the open hub.
+            self.state.reading_overlay = app_core::ReadingOverlay::None;
             self.ops
                 .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         }
