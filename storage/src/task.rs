@@ -1042,11 +1042,7 @@ impl StorageTask {
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(&self.pending_place, book_id),
                             #[cfg(feature = "touch-ui")]
-                            jump_landing: if matches!(resolved, PlaceOutcome::Fallback(_)) {
-                                app_core::JumpLanding::Fallback
-                            } else {
-                                app_core::JumpLanding::Chosen
-                            },
+                            jump_landing: resolved.jump_landing(),
                         });
                         return;
                     }
@@ -1502,11 +1498,7 @@ impl StorageTask {
                     #[cfg(feature = "touch-ui")]
                     place_pending: pending_place_active(&self.pending_place, pending.book_id),
                     #[cfg(feature = "touch-ui")]
-                    jump_landing: if matches!(resolved_place, PlaceOutcome::Fallback(_)) {
-                        app_core::JumpLanding::Fallback
-                    } else {
-                        app_core::JumpLanding::Chosen
-                    },
+                    jump_landing: resolved_place.jump_landing(),
                 });
                 return;
             }
@@ -1703,52 +1695,33 @@ fn resolve_pending_place(
     let place = waiting.place;
     match book_build::resolve_place(card, sd_library, index as usize, place) {
         book_build::PlaceTarget::Page(target) => {
-            if load_target_page(
-                card,
-                host,
-                sd_library,
-                index,
-                target,
-                book_id,
-                epub_scratch,
-                font_metrics,
-                background_build,
-            ) {
-                // The app has yet to take this move, and saves it made at the
-                // landing are still on their way here or in the coalescer, so
-                // the hold keeps that page too until a save names this one.
-                // A chosen place keeps only the landing: the page it reaches
-                // is the reader's new place, and its save ends the hold.
+            let outcome = resolve_deferred_landing(target, landed, |page| {
+                load_target_page(
+                    card,
+                    host,
+                    sd_library,
+                    index,
+                    page,
+                    book_id,
+                    epub_scratch,
+                    font_metrics,
+                    background_build,
+                )
+            });
+            if let PlaceOutcome::Moved(page) = outcome {
+                // Keep the provisional page held until the app accepts this
+                // move. A chosen chapter's target, unlike a restored saved
+                // place, can replace the old durable position.
                 if let Some(waiting) = pending_place.as_mut() {
                     if !waiting.chosen {
-                        waiting.hold.settled_on(target);
+                        waiting.hold.settled_on(page);
                     }
-                    waiting.resolved_page = Some(target);
+                    waiting.resolved_page = Some(page);
                     waiting.stopped = true;
                 }
-                return PlaceOutcome::Moved(target);
+                return outcome;
             }
-            // The place resolved and its text would not come off the card,
-            // which is a worse position rather than a different book. The
-            // same ladder the open walks: back to where the reader is, then
-            // the start of the book. The attempt cleared the store on its way
-            // in, so something has to be put back either way.
-            slog!("restore: the place resolved and its section would not load");
-            let settled = settle_on_a_readable_page(
-                card,
-                host,
-                sd_library,
-                index,
-                landed,
-                book_id,
-                epub_scratch,
-                font_metrics,
-                background_build,
-            );
-            // Counted with the refused reads, and for the same reason: a
-            // target that resolves and will not load is a card saying no to a
-            // particular section, and retrying it forever means a cache build
-            // every settle interval for as long as the book stays open.
+            // Count a refused target even when its recovery page loaded.
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.refusals = waiting.refusals.saturating_add(1);
                 if waiting.refusals >= PLACE_READ_REFUSALS {
@@ -1756,32 +1729,20 @@ fn resolve_pending_place(
                     waiting.stopped = true;
                 }
             }
-            match settled {
-                // Back where the reader already was, so there is nothing to
-                // tell the app, and the place keeps its turn: the target it
-                // wants may load on a later slice.
-                Some(page) if page == landed => PlaceOutcome::Waiting,
-                // The ladder went past the reader's own page to the start of
-                // the book, which is the last rung and a decision rather than
-                // a wait. Done asking, so a retry cannot reach for the same
-                // target again and move a reader who has already been moved.
-                // Held rather than dropped, and standing on the page it just
-                // put them on: a page nobody chose is no reason to overwrite
-                // the place on the card, and the reader turning away from it
-                // is.
-                Some(page) => {
+            match outcome {
+                PlaceOutcome::Fallback(page) => {
+                    // Nobody chose this page: keep both the old and the
+                    // recovered page held until the app accepts the move.
                     if let Some(waiting) = pending_place.as_mut() {
                         waiting.hold.settled_on(page);
                         waiting.resolved_page = Some(page);
                         waiting.stopped = true;
                     }
-                    PlaceOutcome::Fallback(page)
                 }
-                None => {
-                    *pending_place = None;
-                    PlaceOutcome::Unreadable
-                }
+                PlaceOutcome::Unreadable => *pending_place = None,
+                PlaceOutcome::Waiting | PlaceOutcome::Moved(_) => {}
             }
+            outcome
         }
         // Still short of it. Worth waiting only while a walk is coming: once
         // it has finished or stopped, no later slice will reach the place.
@@ -1878,8 +1839,8 @@ fn settle_on_a_readable_page(
     font_metrics: &mut crate::custom_font::MetricCache,
     background_build: &mut Option<BackgroundBuild>,
 ) -> Option<u32> {
-    for page in [landing, 0] {
-        if load_target_page(
+    settle_readable_page(landing, |page| {
+        load_target_page(
             card,
             host,
             sd_library,
@@ -1889,7 +1850,14 @@ fn settle_on_a_readable_page(
             epub_scratch,
             font_metrics,
             background_build,
-        ) {
+        )
+    })
+}
+
+/// Shared recovery ladder, with the actual page load supplied by the caller.
+fn settle_readable_page(landing: u32, mut load: impl FnMut(u32) -> bool) -> Option<u32> {
+    for page in [landing, 0] {
+        if load(page) {
             if page != landing {
                 slog!("restore: falling back to the start of the book");
             }
@@ -1898,6 +1866,25 @@ fn settle_on_a_readable_page(
     }
     slog!("restore: no page of this book would load");
     None
+}
+
+/// Resolve the requested page first; page zero is a fallback only when
+/// recovery rather than the requested load selected it. Reuse the open's
+/// recovery ladder so a refusal does not leave the text buffer empty.
+fn resolve_deferred_landing(
+    target: u32,
+    landing: u32,
+    mut load: impl FnMut(u32) -> bool,
+) -> PlaceOutcome {
+    if load(target) {
+        return PlaceOutcome::Moved(target);
+    }
+    slog!("restore: the place resolved and its section would not load");
+    match settle_readable_page(landing, load) {
+        Some(page) if page == landing => PlaceOutcome::Waiting,
+        Some(page) => PlaceOutcome::Fallback(page),
+        None => PlaceOutcome::Unreadable,
+    }
 }
 
 /// What a slice's look at a waiting place came to.
@@ -1913,6 +1900,17 @@ pub enum PlaceOutcome {
     /// The book gave up no page at all. Not a position any more: the text the
     /// reader is looking at is gone with it.
     Unreadable,
+}
+
+#[cfg(feature = "touch-ui")]
+impl PlaceOutcome {
+    fn jump_landing(self) -> app_core::JumpLanding {
+        if matches!(self, Self::Fallback(_)) {
+            app_core::JumpLanding::Fallback
+        } else {
+            app_core::JumpLanding::Chosen
+        }
+    }
 }
 
 /// A stored place the open could not turn into a page yet, or one it did
@@ -4234,6 +4232,44 @@ pub fn flush_pending_settings(
 mod tests {
     use super::*;
     use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn deferred_landing_distinguishes_chosen_zero_from_recovery() {
+        use app_core::JumpLanding;
+
+        // The same deferred resolver and disposition conversion used by
+        // both background Loaded senders. Only page zero is readable.
+        let mut attempts = std::vec::Vec::new();
+        let chosen = resolve_deferred_landing(0, 18, |page| {
+            attempts.push(page);
+            page == 0
+        });
+        assert_eq!(attempts, [0]);
+        assert_eq!(chosen, PlaceOutcome::Moved(0));
+        assert_eq!(chosen.jump_landing(), JumpLanding::Chosen);
+
+        attempts.clear();
+        let recovered = resolve_deferred_landing(40, 18, |page| {
+            attempts.push(page);
+            page == 0
+        });
+        assert_eq!(attempts, [40, 18, 0]);
+        assert_eq!(recovered, PlaceOutcome::Fallback(0));
+        assert_eq!(recovered.jump_landing(), JumpLanding::Fallback);
+
+        attempts.clear();
+        let waiting = resolve_deferred_landing(40, 18, |page| {
+            attempts.push(page);
+            page == 18
+        });
+        assert_eq!(attempts, [40, 18]);
+        assert_eq!(waiting, PlaceOutcome::Waiting);
+        assert_eq!(
+            resolve_deferred_landing(40, 18, |_| false),
+            PlaceOutcome::Unreadable
+        );
+    }
 
     #[derive(Debug)]
     struct DummyError;

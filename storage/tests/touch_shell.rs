@@ -1741,6 +1741,124 @@ fn touch_hub_page_turn_off_provisional_landing_cancels_pending_place_before_exte
 }
 
 #[test]
+fn deferred_chapter_jump_reports_page_zero_as_fallback_after_both_loads_fail() {
+    let card = Card::blank();
+    card.put("BOOKS/Deferred.epub", &epub("Deferred", 48, 423));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+
+    // Advance the partial walk far enough that the provisional landing
+    // cannot share page zero's section, but the target is still unbuilt.
+    for _ in 0..40 {
+        if device.store.book_section_count() > 1 {
+            break;
+        }
+        assert!(device.task.background_build.is_some());
+        device.step_background();
+        device.run_queued();
+    }
+    assert!(device.store.book_section_count() > 1);
+    assert!(device.store.book_index_is_partial());
+    let origin = device.app.render_request(RenderKind::Page);
+    let book_id = device.app.book_id;
+    let index = ReaderSource::from_book_id(book_id).sd_index().unwrap();
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    let target = device.app.sd_chapter_count.saturating_sub(2);
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.app.touch_place_pending);
+    let landing = device.app.render_request(RenderKind::Page);
+    assert!(
+        device
+            .store
+            .section_for_global_page(landing.page)
+            .expect("provisional section")
+            .start_page
+            > 0
+    );
+
+    // Keep the actual app's landing frame unseen while the walk builds
+    // the rest of the book. This leaves a deferred target that resolves
+    // against the complete index without touching the card.
+    for _ in 0..200 {
+        if device.task.background_build.is_none() {
+            break;
+        }
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            Some(origin),
+        );
+    }
+    assert!(device.task.background_build.is_none());
+    assert!(!device.store.book_index_is_partial());
+    assert!(device.task.pending_place.is_some());
+    let target_page = device
+        .store
+        .first_page_at_or_after_spine(target)
+        .expect("target is indexed");
+    assert!(target_page > landing.page);
+
+    // Keep the complete index and first section, but remove the files
+    // needed for both the requested and provisional pages and for rebuild.
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let mut sections = card.list(&format!("{cache}/SECTIONS"));
+    sections.sort();
+    assert!(sections.len() > 1);
+    card.delete("BOOKS/Deferred.epub");
+    card.delete(&format!("{cache}/CONT.BIN"));
+    for section in &sections[1..] {
+        card.delete(&format!("{cache}/SECTIONS/{section}"));
+    }
+    device.store.clear_lines();
+    device.host.events.clear();
+    assert!(device.task.background_owed(&device.store, Some(landing)));
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(landing),
+    );
+    assert!(
+        device.host.events.iter().any(|event| matches!(
+            event,
+            LibraryEvent::Loaded {
+                book_id: id,
+                request_tag: 0,
+                position: Some(0),
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Fallback,
+                ..
+            } if *id == book_id
+        )),
+        "expected deferred fallback, got {:?}",
+        device.host.events
+    );
+    assert!(device.store.covers_global_page(index as usize, 0));
+    assert!(device.task.pending_place.is_some());
+}
+
+#[test]
 fn background_build_preserves_provisional_jump_landing_before_render_arrives() {
     let card = Card::blank();
     card.put("BOOKS/Multi.epub", &epub("Multi", 48, 420));
