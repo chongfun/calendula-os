@@ -15102,11 +15102,13 @@ mod tests {
     #[test]
     fn switching_input_models_dismisses_only_incompatible_reading_overlays() {
         let mut state = reading(0, 3, 10).with_input_model(UiInputModel::TouchFirst);
-        state.orientation = DisplayOrientation::PortraitButtonsBottom;
+        state.orientation = DisplayOrientation::PortraitButtonsLeft;
         state.reading_overlay = ReadingOverlay::TouchHub;
         let page = state.page;
         assert_eq!(
-            state.with_input_model(UiInputModel::TouchFirst).reading_overlay,
+            state
+                .with_input_model(UiInputModel::TouchFirst)
+                .reading_overlay,
             ReadingOverlay::TouchHub
         );
         let bezel = state.with_input_model(UiInputModel::BezelKeys);
