@@ -4770,13 +4770,10 @@ impl ReaderState {
                 chapter_pages,
                 chapter_subsections,
                 position,
-                // Routing only: whether the panel owes a repaint is the app
-                // task's question (see `loaded_repaints`), and every one of
-                // these is folded either way.
-                text_replaced: _,
-                request_tag: _,
                 #[cfg(feature = "touch-ui")]
                 place_pending,
+                // Routing, repaint, and recovery disposition are owned by
+                // the app task, which folds the bounds regardless.
                 ..
             } => {
                 #[cfg(feature = "touch-ui")]
