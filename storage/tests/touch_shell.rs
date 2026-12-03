@@ -654,7 +654,10 @@ fn touch_hub_chapter_next_and_prev_subsection_use_jump_chapter_and_past_128_wind
         }
         let prev = device.app.touch_viewport_start;
         device.touch(UiAction::ListPageNext);
-        assert_ne!(device.app.touch_viewport_start, prev, "TOC index 127 not found");
+        assert_ne!(
+            device.app.touch_viewport_start, prev,
+            "TOC index 127 not found"
+        );
     };
     device.touch(target);
     assert_eq!(device.app.view, AppView::Reading);

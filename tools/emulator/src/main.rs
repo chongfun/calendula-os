@@ -414,6 +414,7 @@ impl Emulator {
                 self.render(app_core::RenderKind::Page);
             } else {
                 self.sleeping = true;
+                self.cancel_touch_jump();
                 self.state.sync_status = self.state.wireless_entry_status();
                 self.sleep_panel();
             }
@@ -4658,6 +4659,9 @@ mod tests {
         });
         emu.sync_event(app_core::SyncEvent::Connected([192, 168, 1, 2]));
         emu.set_input_model(UiInputModel::BezelKeys);
+        let optimistic = emu.state();
+        emu.input(Button::PageNext);
+        assert_eq!(emu.state(), optimistic);
         emu.set_input_model(UiInputModel::TouchFirst);
         assert!(emu.touch_open_pending());
         assert_eq!(emu.refresh_count(), r_before_jump);
@@ -4697,6 +4701,12 @@ mod tests {
             other => panic!("expected JumpChapter(2), got {other:?}"),
         };
         let fail_tag = app_core::loaded_request_tag(fail_req_id);
+        // Same-layout offsets arriving during a held jump survive refusal.
+        emu.library_event(LibraryEvent::ChapterPage {
+            book_id: emu.state().book_id,
+            chapter: 3,
+            page: 9,
+        });
         // Wrong-tag BookOpenFailed must be discarded without clearing the hold.
         emu.library_event(LibraryEvent::BookOpenFailed {
             book_id: emu.state().book_id,
@@ -4717,6 +4727,11 @@ mod tests {
             app_core::ReadingOverlay::TouchHub
         );
         assert_eq!(emu.state().chapter, 1);
+        assert_eq!(emu.state().sd_chapter_pages[3], 9);
+        assert!(matches!(
+            emu.last_storage,
+            Some(StorageCommand::JumpChapter { request_id, .. }) if request_id == fail_req_id
+        ));
         // Fresh tap works after BookOpenFailed rollback.
         let next_sd_ch = find_target_rect(&emu, UiAction::ChapterNext);
         tap_center(&mut emu, next_sd_ch, &mut clock);
@@ -4733,14 +4748,19 @@ mod tests {
             current_chapter: 2,
             chapter_pages: ch_pages,
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
-            position: Some(6),
+            position: Some(7),
             text_replaced: true,
             request_tag: retry_tag,
             place_pending: false,
         });
         assert!(!emu.touch_open_pending());
         assert_eq!(emu.state().chapter, 2);
-        assert_eq!(emu.state().page, 6);
+        assert_eq!(emu.state().page, 7);
+        assert!(matches!(
+            emu.last_storage,
+            Some(StorageCommand::JumpChapter { request_id, .. })
+                if app_core::loaded_request_tag(request_id) == retry_tag
+        ));
         // Reset chapter/page back to 1/3 for subsequent Contents/Library checks below.
         let hub_open = find_target_rect(
             &emu,
@@ -4770,6 +4790,63 @@ mod tests {
             request_tag: prev_tag,
             place_pending: false,
         });
+
+        // Sleep cancels an optimistic jump, and its late reply cannot settle
+        // a new Continue open for the same book.
+        let origin = emu.state();
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
+        let next = find_target_rect(&emu, UiAction::ChapterNext);
+        tap_center(&mut emu, next, &mut clock);
+        let (_, canceled_tag) = emu.pending_touch_jump().expect("pending jump");
+        emu.input(Button::Power);
+        emu.input(Button::Power);
+        assert_eq!(emu.state().view, AppView::Home);
+        assert_eq!(emu.state().page, origin.page);
+        assert_eq!(emu.state().chapter, origin.chapter);
+        emu.apply_input_event(InputEvent::Touch {
+            action: UiAction::OpenView(AppView::Reading),
+            frame_epoch: 0,
+        });
+        let open_tag = app_core::loaded_request_tag(match emu.last_storage {
+            Some(StorageCommand::OpenBook { request_id, .. }) => request_id,
+            other => panic!("expected Continue OpenBook, got {other:?}"),
+        });
+        let late = LibraryEvent::Loaded {
+            book_id: origin.book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 2,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(6),
+            text_replaced: true,
+            request_tag: canceled_tag,
+            place_pending: false,
+        };
+        let r_loading = emu.refresh_count();
+        emu.library_event(late);
+        assert_eq!(emu.refresh_count(), r_loading);
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
+        assert_eq!(emu.state().page, origin.page);
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: origin.book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: origin.chapter,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(origin.page),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+        });
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
 
         // Library & Contents buttons inside TouchHub navigate cleanly.
         let hub_open = find_target_rect(

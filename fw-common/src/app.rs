@@ -3502,7 +3502,10 @@ mod frontlight_progress_tests {
         ));
         assert!(bad_state.book_unreadable());
         assert_eq!(bad_state.reading_overlay, ReadingOverlay::None);
-        assert_eq!((bad_state.chapter, bad_state.page), (state.chapter, state.page));
+        assert_eq!(
+            (bad_state.chapter, bad_state.page),
+            (state.chapter, state.page)
+        );
     }
 
     #[cfg(feature = "touch-ui")]
