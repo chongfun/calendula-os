@@ -6041,8 +6041,9 @@ impl ReaderState {
         false
     }
 
+    /// Map a visible Contents row to its absolute chapter identity.
     #[cfg(feature = "touch-ui")]
-    fn resolve_visible_chapter_row(&self, ctx: ReducerContext, row: u8) -> Option<u16> {
+    pub fn resolve_visible_chapter_row(&self, ctx: ReducerContext, row: u8) -> Option<u16> {
         let touch_first = self.input_model == UiInputModel::TouchFirst;
         let portrait = is_portrait(self.orientation);
         let visible_rows = if touch_first {

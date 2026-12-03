@@ -159,6 +159,129 @@ pub fn publish_view(
     LIBRARY_DEPTH.store(library_depth, Ordering::Relaxed);
 }
 
+// TouchFirst has no list cursor to walk with bezel keys. Publish row
+// identities alongside bench-only view telemetry and inject only actions
+// present in the settled hit map, with its actual action epoch.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy)]
+struct TouchNavigation {
+    active: bool,
+    viewport: u16,
+    library_count: u16,
+    chapter_rows: [Option<u16>; 10],
+    hidden_start_parent: Option<u16>,
+    next_chapter: u16,
+}
+
+#[cfg(feature = "touch-ui")]
+static TOUCH_NAV: Mutex<Cell<TouchNavigation>> = Mutex::new(Cell::new(TouchNavigation {
+    active: false,
+    viewport: 0,
+    library_count: 0,
+    chapter_rows: [None; 10],
+    hidden_start_parent: None,
+    next_chapter: 0,
+}));
+
+#[cfg(feature = "touch-ui")]
+pub fn publish_touch_navigation(state: &app_core::ReaderState, ctx: app_core::ReducerContext) {
+    let mut nav = TouchNavigation {
+        active: state.input_model == app_core::UiInputModel::TouchFirst,
+        viewport: state.touch_viewport_start,
+        library_count: state.library_count,
+        chapter_rows: [None; 10],
+        hidden_start_parent: None,
+        next_chapter: 0,
+    };
+    if nav.active {
+        nav.next_chapter = state.next_visible_chapter(state.chapter, ctx);
+        if state.view == AppView::Chapters {
+            for (row, chapter) in nav.chapter_rows.iter_mut().enumerate() {
+                *chapter = state.resolve_visible_chapter_row(ctx, row as u8);
+            }
+            if !state.is_chapter_visible(START_CHAPTER) {
+                nav.hidden_start_parent = state.find_parent_chapter(START_CHAPTER);
+            }
+        }
+    }
+    critical_section::with(|cs| TOUCH_NAV.borrow(cs).set(nav));
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_nav() -> TouchNavigation {
+    critical_section::with(|cs| TOUCH_NAV.borrow(cs).get())
+}
+
+fn is_touch_bench() -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        touch_nav().active
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        false
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_event(action: app_core::touch::UiAction) -> Option<InputEvent> {
+    let mut map = app_core::touch::HitMap::EMPTY;
+    let meta = crate::snapshot_touch_frame(&mut map)?;
+    if !map.targets().iter().any(|target| target.tap == Some(action)) {
+        return None;
+    }
+    Some(InputEvent::Touch {
+        action,
+        frame_epoch: meta.action_epoch,
+    })
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_button_event(view: AppView, button: Button) -> Option<(Button, InputEvent)> {
+    use app_core::touch::UiAction;
+
+    let event = match (view, button) {
+        (AppView::Reading, Button::Next) => {
+            return Some((Button::PageNext, InputEvent::button(Button::PageNext)));
+        }
+        (AppView::Reading, Button::Previous) => {
+            return Some((
+                Button::PagePrevious,
+                InputEvent::button(Button::PagePrevious),
+            ));
+        }
+        (AppView::Home, Button::Confirm) => touch_event(UiAction::OpenView(AppView::Reading))
+            .or_else(|| touch_event(UiAction::OpenView(AppView::Library))),
+        (AppView::Home, Button::Back) => touch_event(UiAction::OpenView(AppView::Library)),
+        (AppView::Reading, Button::Confirm | Button::Back) => {
+            let target = if button == Button::Confirm {
+                AppView::Chapters
+            } else {
+                AppView::Library
+            };
+            touch_event(UiAction::OpenView(target)).or_else(|| {
+                touch_event(UiAction::OpenReadingOverlay(
+                    app_core::ReadingOverlay::BezelSheet,
+                ))
+            })
+        }
+        (AppView::Library, Button::Confirm) => {
+            let row = current_selection().checked_sub(touch_nav().viewport)?;
+            let row = u8::try_from(row).ok()?;
+            touch_event(UiAction::ListRow {
+                view: AppView::Library,
+                row,
+                toggle_expand: false,
+            })
+        }
+        (_, Button::Back) => touch_event(UiAction::Back),
+        (_, Button::Next) => touch_event(UiAction::ListPageNext),
+        (_, Button::Previous) => touch_event(UiAction::ListPagePrev),
+        _ => None,
+    }?;
+    Some((button, event))
+}
+
 fn current_depth() -> u8 {
     LIBRARY_DEPTH.load(Ordering::Relaxed)
 }
@@ -446,7 +569,7 @@ const PAGE_TURN_BUTTON: Button = Button::Next;
 /// harness pairs a press to a render through that line, so an injected
 /// press that skipped it would leave the capture full of renders and empty
 /// of durations, which is what the first run of this module did.
-async fn press(action: Button) {
+async fn press(action: Button) -> bool {
     // `action` is what the scenario means; the key that reaches it depends
     // on the orientation and front pair the reader last saved. Sending the
     // action itself made the selftest do whatever those settings said: on
@@ -461,9 +584,22 @@ async fn press(action: Button) {
     // every view but Home, and the scenarios only act at Home once they have
     // seen it.
     let view = current_view().unwrap_or(AppView::Library);
+    #[cfg(feature = "touch-ui")]
+    if is_touch_bench() && action != Button::Power {
+        let Some((key, event)) = touch_button_event(view, action) else {
+            return false;
+        };
+        inject_input(key, action, event).await;
+        return true;
+    }
     let key =
         app_core::physical_key_for(view, current_orientation(), current_front_buttons(), action)
             .unwrap_or(action);
+    inject_input(key, action, InputEvent::button(key)).await;
+    true
+}
+
+async fn inject_input(key: Button, action: Button, event: InputEvent) {
     // Both names go on the wire. The physical key is what the reducer sees
     // and what a manual capture has always logged; the action is what the
     // scenario meant, and it is the one the host pairs on. Logging only the
@@ -475,7 +611,7 @@ async fn press(action: Button) {
         log_injected_input(key, action);
     }
     note_button_press();
-    INPUT_EVENTS.send(InputEvent::button(key)).await;
+    INPUT_EVENTS.send(event).await;
 }
 
 /// Press, then wait for the render it caused to settle.
@@ -495,7 +631,27 @@ async fn press(action: Button) {
 /// than a wrong one.
 async fn press_and_settle(button: Button, timeout_ms: u64) -> bool {
     SETTLED.reset();
-    press(button).await;
+    if !press(button).await {
+        return false;
+    }
+    SETTLED
+        .wait()
+        .with_timeout(Duration::from_millis(timeout_ms))
+        .await
+        .is_ok()
+}
+
+#[cfg(feature = "touch-ui")]
+async fn touch_press_and_settle(
+    action: app_core::touch::UiAction,
+    logical: Button,
+    timeout_ms: u64,
+) -> bool {
+    SETTLED.reset();
+    let Some(event) = touch_event(action) else {
+        return false;
+    };
+    inject_input(logical, logical, event).await;
     SETTLED
         .wait()
         .with_timeout(Duration::from_millis(timeout_ms))
@@ -669,12 +825,30 @@ async fn leave_to_depth(depth: u8) -> bool {
 /// would press Back into the child listing's paint, and the leave it then
 /// measured would start a panel flush earlier than a reader's would. The
 /// same drain `leave_to_depth` does after its depth wait runs here.
-async fn pick_row() -> Option<AppView> {
+async fn pick_row(row: Option<u8>) -> Option<AppView> {
     if !await_quiet(QUIET_WINDOW_MS, QUIET_BUDGET_MS).await {
         report_invalid_current("not-quiescent");
     }
     let depth_before = current_depth();
-    if !press_and_settle(Button::Confirm, OPEN_SETTLE_TIMEOUT_MS).await {
+    let picked = match row {
+        None => press_and_settle(Button::Confirm, OPEN_SETTLE_TIMEOUT_MS).await,
+        #[cfg(feature = "touch-ui")]
+        Some(row) => {
+            touch_press_and_settle(
+                app_core::touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row,
+                    toggle_expand: false,
+                },
+                Button::Confirm,
+                OPEN_SETTLE_TIMEOUT_MS,
+            )
+            .await
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        Some(_) => false,
+    };
+    if !picked {
         return None;
     }
     let deadline = Instant::now() + Duration::from_millis(VIEW_SETTLE_MS);
@@ -730,6 +904,13 @@ async fn seek_to_chapter(target: u16) -> bool {
         // so it does nothing when the list really did stay shut.
         return leave_chapters(false).await;
     }
+    #[cfg(feature = "touch-ui")]
+    if is_touch_bench() {
+        if !await_quiet(LEAVE_QUIET_MS, QUIET_BUDGET_MS).await {
+            return leave_chapters(false).await;
+        }
+        return seek_touch_chapter(target).await;
+    }
     let first = current_selection();
     while current_selection() != target {
         let before = current_selection();
@@ -761,6 +942,89 @@ async fn seek_to_chapter(target: u16) -> bool {
         return leave_chapters(false).await;
     }
     true
+}
+
+#[cfg(feature = "touch-ui")]
+async fn seek_touch_chapter(target: u16) -> bool {
+    use app_core::touch::UiAction;
+
+    loop {
+        let nav = touch_nav();
+        let sought = if target == START_CHAPTER {
+            nav.hidden_start_parent.unwrap_or(target)
+        } else {
+            target
+        };
+        if let Some(row) = nav.chapter_rows.iter().position(|id| *id == Some(sought)) {
+            let expanding = sought != target;
+            if !touch_press_and_settle(
+                UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: row as u8,
+                    toggle_expand: expanding,
+                },
+                Button::Confirm,
+                OPEN_SETTLE_TIMEOUT_MS,
+            )
+            .await
+            {
+                return leave_chapters(false).await;
+            }
+            if !expanding {
+                return wait_for_view(AppView::Reading, VIEW_SETTLE_MS).await
+                    && await_quiet(LEAVE_QUIET_MS, QUIET_BUDGET_MS).await
+                    && current_selection() == target;
+            }
+            if touch_nav().hidden_start_parent == nav.hidden_start_parent {
+                return leave_chapters(false).await;
+            }
+            continue;
+        }
+        let Some(first) = nav.chapter_rows.iter().flatten().next().copied() else {
+            return leave_chapters(false).await;
+        };
+        let Some(last) = nav.chapter_rows.iter().flatten().last().copied() else {
+            return leave_chapters(false).await;
+        };
+        let button = if sought < first {
+            Button::Previous
+        } else if sought > last {
+            Button::Next
+        } else {
+            return leave_chapters(false).await;
+        };
+        if !press_and_settle(button, NAV_SETTLE_TIMEOUT_MS).await
+            || touch_nav().viewport == nav.viewport
+        {
+            return leave_chapters(false).await;
+        }
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+async fn seek_touch_library_row(index: u16) -> Option<u8> {
+    let rows = app_core::touch_library_visible_rows(app_core::is_portrait(current_orientation()));
+    loop {
+        let nav = touch_nav();
+        if index >= nav.library_count {
+            return None;
+        }
+        if let Some(row) = index.checked_sub(nav.viewport) {
+            if usize::from(row) < rows {
+                return Some(row as u8);
+            }
+        }
+        let button = if index < nav.viewport {
+            Button::Previous
+        } else {
+            Button::Next
+        };
+        if !press_and_settle(button, NAV_SETTLE_TIMEOUT_MS).await
+            || touch_nav().viewport == nav.viewport
+        {
+            return None;
+        }
+    }
 }
 
 /// Put Reading back up if the chapter list is still there, and pass
@@ -799,6 +1063,9 @@ async fn place_at_start_chapter() -> bool {
         return true;
     }
     report_invalid_current("chapter-seek");
+    if is_touch_bench() {
+        return false;
+    }
     // A placement that failed is worth capturing from wherever the reader
     // already was, and only once that is where the device actually is.
     // `leave_chapters` is best effort, so a panel that stopped answering can
@@ -831,7 +1098,7 @@ async fn reach_reading() -> bool {
     for attempt in 0..NAV_ATTEMPTS {
         match current_view() {
             Some(AppView::Reading) => return true,
-            Some(AppView::Library) => match pick_row().await {
+            Some(AppView::Library) => match pick_row(None).await {
                 Some(AppView::Reading) => return true,
                 // A folder: the walk is one level deeper and the next pick
                 // takes a row inside it.
@@ -982,7 +1249,7 @@ async fn request_sleep() -> bool {
         report_invalid_current("not-quiescent");
     }
     for attempt in 0..SLEEP_ATTEMPTS {
-        press(Button::Power).await;
+        let _ = press(Button::Power).await;
         // Nothing settles for a sleep, so this waits on the transition
         // rather than a render: the panel has its sleep image to draw and
         // progress to write before the SoC goes down.
@@ -1133,11 +1400,19 @@ async fn scenario_folder_nav() -> Result_ {
     let mut books = 0u32;
     let mut attempts = 0u32;
     let mut scroll_stalled = false;
+    #[cfg(feature = "touch-ui")]
+    let mut touch_index = 0u16;
     while entered < FOLDER_ENTRIES && attempts < FOLDER_ATTEMPT_CEILING {
         attempts += 1;
         // Scan one row at a time until a folder is found so a fixed stride
         // cannot cycle over small shelves without hitting the folder row.
-        let steps = if entered == 0 { 1 } else { FOLDER_SCROLL_STEPS };
+        let steps = if is_touch_bench() {
+            0
+        } else if entered == 0 {
+            1
+        } else {
+            FOLDER_SCROLL_STEPS
+        };
         for _ in 0..steps {
             if !press_and_settle(Button::Next, NAV_SETTLE_TIMEOUT_MS).await {
                 runtime_log!("bench-selftest: scroll stalled at attempt {}", attempts);
@@ -1164,7 +1439,25 @@ async fn scenario_folder_nav() -> Result_ {
         // Recorded before the pick, because a folder entry is only visible
         // as a change in depth: the view stays Library either way.
         let depth_before = current_depth();
-        match pick_row().await {
+        #[cfg(not(feature = "touch-ui"))]
+        let row = None;
+        #[cfg(feature = "touch-ui")]
+        let row = if is_touch_bench() {
+            let count = touch_nav().library_count;
+            if count == 0 {
+                return "pick-stalled";
+            }
+            let index = touch_index % count;
+            touch_index = index.saturating_add(1);
+            let Some(row) = seek_touch_library_row(index).await else {
+                report_invalid("folder-nav", "scroll-stalled");
+                return "pick-stalled";
+            };
+            Some(row)
+        } else {
+            None
+        };
+        match pick_row(row).await {
             Some(AppView::Reading) => {
                 books += 1;
                 if !back_to_library().await {
@@ -1257,7 +1550,12 @@ async fn scenario_reader_soak() -> Result_ {
         report_invalid_current("not-quiescent");
     }
     let mut jumped = false;
-    if act_in_reading(Button::Confirm, NAV_SETTLE_TIMEOUT_MS).await
+    #[cfg(feature = "touch-ui")]
+    if is_touch_bench() {
+        jumped = seek_to_chapter(touch_nav().next_chapter).await;
+    }
+    if !is_touch_bench()
+        && act_in_reading(Button::Confirm, NAV_SETTLE_TIMEOUT_MS).await
         // Poll rather than read once: a press is not always answered by one
         // render.
         && wait_for_view(AppView::Chapters, VIEW_SETTLE_MS).await

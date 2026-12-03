@@ -1625,6 +1625,8 @@ async fn send_render(kind: RenderKind, state: &ReaderState, next_page: &mut Next
         state.page,
         state.selection,
     );
+    #[cfg(all(feature = "bench-selftest", feature = "touch-ui"))]
+    crate::bench_selftest::publish_touch_navigation(state, reducer_context());
     let mut request = state.render_request(kind);
     request.requested_at_ms = Instant::now().as_millis();
     DISPLAY_COMMANDS
