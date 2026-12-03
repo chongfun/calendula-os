@@ -1007,7 +1007,52 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
     assert!(!device.task.background_owed(&device.store, pre_jump_req));
 
     // Once display processes Render(landed), background_owed wakes and resolves to the chapter page.
+    // Even if StoreProgress at the temporary landing page runs while the resolving Loaded is still
+    // queued unseen in host.events, the held provisional landing must NOT overwrite the card's
+    // confirmed saved place (`pre_jump_page`), and after sleep drains the queue it saves the
+    // resolved target page (never `landed_req.page`).
     assert!(device.task.background_owed(&device.store, Some(landed_req)));
+    device.step_background_unseen();
+    let unseen_landing_persisted = device.app.persisted();
+    let _ = device.task.handle(
+        app_core::StorageCommand::StoreProgress {
+            state: unseen_landing_persisted,
+            catalog_epoch: Some(device.app.catalog_epoch),
+        },
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        &mut device.sync,
+        app_core::is_portrait(device.app.orientation),
+    );
+    device
+        .task
+        .flush_pending_progress(&mut device.card, &mut device.store);
+    let mut mid_check = touch_device(&card);
+    mid_check.touch(UiAction::OpenView(AppView::Library));
+    mid_check.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    mid_check.run_queued();
+    assert_eq!(
+        mid_check.app.page, pre_jump_page,
+        "saving temporary landing page while resolving Loaded is unseen must keep confirmed place"
+    );
+    assert!(device.power_pressed().is_none());
+    let mut after_sleep = touch_device(&card);
+    after_sleep.touch(UiAction::OpenView(AppView::Library));
+    after_sleep.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    after_sleep.run_queued();
+    assert_ne!(after_sleep.app.page, landed_req.page);
+
+    // Deliver the queued `Loaded` from `step_background_unseen()`, then finish settling.
     device.step_background();
     device.settle();
     assert!(!device.app.touch_place_pending);
@@ -1088,4 +1133,326 @@ fn touch_hub_pending_place_pauses_away_on_library_and_home_before_resolution_run
     assert_eq!(device.app.chapter, target_chapter);
     assert!(device.app.page > landed_page);
     assert!(!device.app.touch_place_pending);
+
+    // Separate run on a fresh partial book: dispatch a Home tap while an unbuilt jump is
+    // PendingPlace (with `paused_away` set on pause), then Continue from Home; the exact
+    // non-start open validates the held provisional landing page, resumes `paused_away`,
+    // and resolves to `target_chapter`.
+    let home_card = Card::blank();
+    home_card.put("BOOKS/Long2.epub", &epub("Long2", 24, 413));
+    let mut home_dev = touch_device(&home_card);
+    home_dev.touch(UiAction::OpenView(AppView::Library));
+    home_dev.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    home_dev.run_queued();
+    let req_id2 = home_dev.host.latest_request.wrapping_add(1).max(1);
+    home_dev.host.latest_request = req_id2;
+    home_dev.send(app_core::StorageCommand::JumpChapter {
+        request_id: req_id2,
+        book_id: home_dev.app.book_id,
+        index,
+        catalog_epoch: Some(home_dev.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: home_dev.app.chapter,
+        origin_page: home_dev.app.page,
+        type_settings: home_dev.app.type_settings(),
+        portrait: app_core::is_portrait(home_dev.app.orientation),
+    });
+    home_dev.run_queued();
+    let landed2 = home_dev.app.page;
+    assert!(landed2 > 0);
+    assert!(home_dev.task.pending_place.is_some());
+    home_dev.touch(UiAction::Home);
+    assert_eq!(home_dev.app.view, AppView::Home);
+    assert!(home_dev.task.pending_place.is_some());
+    home_dev.touch(UiAction::OpenView(AppView::Reading));
+    assert_eq!(home_dev.app.view, AppView::Reading);
+    assert_eq!(home_dev.app.chapter, target_chapter);
+    assert!(home_dev.app.page > landed2);
+    assert!(!home_dev.app.touch_place_pending);
+    assert!(home_dev.task.pending_place.is_none());
+}
+
+#[test]
+fn touch_hub_same_page_overlay_does_not_confirm_awaiting_landing() {
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 409));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    assert!(device.store.book_index_is_partial());
+
+    // Advance to the exact last built page so the provisional short landing matches pre-jump page.
+    let last_built = device.app.sd_page_count.saturating_sub(1);
+    while device.app.page < last_built {
+        device.touch_only(UiAction::PageNext);
+        device.run_queued();
+    }
+    device.touch_only(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    let hub_req = device.app.render_request(RenderKind::Page);
+    assert_eq!(hub_req.page, last_built);
+    assert_eq!(hub_req.reading_overlay, ReadingOverlay::TouchHub);
+    device.app.reading_overlay = ReadingOverlay::None;
+
+    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    let index = match ReaderSource::from_book_id(device.app.book_id) {
+        ReaderSource::Sd { index } => index,
+        _ => panic!("expected SD book"),
+    };
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id: device.app.book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert_eq!(device.app.page, last_built);
+    assert!(device.task.pending_place.is_some());
+
+    // Finish build using the stale TouchHub frame (same book and page, TouchHub overlay):
+    // awaiting_landing must NOT clear or owe PendingPlace work on the TouchHub frame.
+    for _ in 0..200 {
+        if !device.task.background_owed(&device.store, Some(hub_req)) {
+            break;
+        }
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            Some(hub_req),
+        );
+    }
+    assert!(device.task.pending_place.is_some());
+    assert!(!device.task.background_owed(&device.store, Some(hub_req)));
+
+    // Once the landed ReadingOverlay::None frame renders, background_owed wakes and resolves.
+    let landed_req = device.app.render_request(RenderKind::Page);
+    assert!(landed_req.reading_overlay.is_none());
+    assert_eq!(landed_req.page, last_built);
+    assert!(device.task.background_owed(&device.store, Some(landed_req)));
+    device.step_background();
+    device.settle();
+    assert_eq!(device.app.chapter, target_chapter);
+    assert!(device.app.page > last_built);
+}
+
+#[test]
+fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 410));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    let old_book_id = device.app.book_id;
+    let pre_jump_req = Some(device.app.render_request(RenderKind::Page));
+
+    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    let index = match ReaderSource::from_book_id(old_book_id) {
+        ReaderSource::Sd { index } => index,
+        _ => panic!("expected SD book"),
+    };
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id: old_book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.task.pending_place.is_some());
+
+    // Finish background build with stale pre_jump_req so only PendingPlace remains.
+    for _ in 0..200 {
+        if !device.task.background_owed(&device.store, pre_jump_req) {
+            break;
+        }
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            pre_jump_req,
+        );
+    }
+    device.host.events.clear();
+
+    // Replace the SD file with a different book occupying row 0, and drop Scanned so the app still
+    // thinks it holds old_book_id at old epoch.
+    card.delete("BOOKS/Alpha.epub");
+    card.put("BOOKS/AAA_Replaced.epub", &epub("Replaced", 6, 411));
+    let _ = device.task.handle(
+        app_core::StorageCommand::RefreshCatalog,
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        &mut device.sync,
+        app_core::is_portrait(device.app.orientation),
+    );
+    device.host.events.clear();
+
+    let landed_req = Some(device.app.render_request(RenderKind::Page));
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        landed_req,
+    );
+    assert!(device.task.pending_place.is_none());
+    assert!(
+        device.host.events.iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: true,
+                ..
+            } if *book_id == old_book_id
+        )),
+        "row mismatch must emit BookOpenFailed(catalog_mismatch: true), got {:?}",
+        device.host.events
+    );
+    assert!(
+        !device
+            .host
+            .events
+            .iter()
+            .any(|e| matches!(e, LibraryEvent::Loaded { book_id, .. } if *book_id == old_book_id)),
+        "row mismatch must not emit untagged Loaded under old book_id"
+    );
+}
+
+#[test]
+fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
+    let card = Card::blank();
+    card.put("BOOKS/Fallback.epub", &epub("Fallback", 36, 412));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let book_id = device.app.book_id;
+    let index = match ReaderSource::from_book_id(book_id) {
+        ReaderSource::Sd { index } => index,
+        _ => panic!("expected SD book"),
+    };
+
+    // Move to the last page so the active position lives in a later section file (not `S21000.BIN`)
+    // and coalesce `saved_page` into `pending_progress`.
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let mut secs = card.list(&format!("{cache_dir}/SECTIONS"));
+    secs.sort();
+    assert!(
+        secs.len() >= 2,
+        "test needs >=2 cached section files, got {secs:?}"
+    );
+    let last_sec = secs.last().unwrap().clone();
+    while device.app.page + 1 < device.app.sd_page_count {
+        device.touch_only(UiAction::PageNext);
+        device.run_queued();
+    }
+    let saved_page = device.app.page;
+    assert!(saved_page > 0);
+    card.disk.refuse_next_writes(1);
+    device.send(app_core::StorageCommand::StoreProgress {
+        state: device.app.persisted(),
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    card.disk.refuse_next_writes(0);
+    assert_eq!(
+        device.task.pending_progress.map(|r| r.screen),
+        Some(saved_page)
+    );
+
+    // Force `JumpChapter` to fail loading `last_chapter` in deleted `last_sec` (with deleted EPUB +
+    // `CONT.BIN`) while complete `BOOK.BIN` + `S21000.BIN` still loads page 0 as `fell_back_to_start`.
+    card.delete("BOOKS/Fallback.epub");
+    card.delete(&format!("{cache_dir}/CONT.BIN"));
+    card.delete(&format!("{cache_dir}/SECTIONS/{last_sec}"));
+    // Evict `saved_page`'s section from RAM so `JumpChapter` cannot answer from RAM.
+    device.store.clear_lines();
+    // Refuse the write inside the `StoreProgress(screen: 0)` queued when `Loaded(0)` folds.
+    card.disk.refuse_next_writes(1);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: device.app.sd_chapter_count.saturating_sub(1),
+        origin_chapter: device.app.chapter,
+        origin_page: saved_page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    card.disk.refuse_next_writes(0);
+    // Fallback landed on page 0 without overwriting `pending_progress` (`saved_page`).
+    assert_eq!(device.app.page, 0, "log={:?}", device.log);
+    assert!(device.task.pending_place.is_some());
+    assert_eq!(
+        device.task.pending_progress.map(|r| r.screen),
+        Some(saved_page)
+    );
+
+    // Once writes succeed and another `StoreProgress(screen: 0)` arrives, `saved_page` flushes
+    // directly while the fallback page-0 hold stays active so subsequent `screen: 0` saves still
+    // cannot overwrite `saved_page` on disk.
+    device.send(app_core::StorageCommand::StoreProgress {
+        state: device.app.persisted(),
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert!(device.task.pending_progress.is_none());
+    assert!(
+        device.task.pending_place.is_some(),
+        "fallback page-0 hold must remain active after flushing prior pending_progress"
+    );
+    device.send(app_core::StorageCommand::StoreProgress {
+        state: device.app.persisted(),
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert!(device.task.pending_place.is_some());
+    let mirror = card
+        .session(reader_cache::files::read_state_file)
+        .expect("saved state on disk");
+    assert_eq!(
+        mirror.screen, saved_page,
+        "expected confirmed saved_page preserved in STATEA/B rather than fallback screen 0"
+    );
 }

@@ -1004,6 +1004,8 @@ impl StorageTask {
                 let book_id = waiting.hold.book_id();
                 #[cfg(feature = "touch-ui")]
                 let was_place_pending = pending_place_active(&self.pending_place, book_id);
+                #[cfg(feature = "touch-ui")]
+                let pending_row_identity = Some((waiting.index, waiting.source_identity));
                 let resolved = resolve_pending_place(
                     card,
                     host,
@@ -1056,6 +1058,15 @@ impl StorageTask {
                             && !pending_place_active(&self.pending_place, book_id)
                             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
                         {
+                            if !pending_row_matches(sd_library, pending_row_identity) {
+                                host.send_required(&LibraryEvent::BookOpenFailed {
+                                    book_id,
+                                    catalog_mismatch: true,
+                                    catalog_epoch: Some(sd_library.catalog_epoch()),
+                                    request_tag: 0,
+                                });
+                                return;
+                            }
                             host.send_loaded(&LibraryEvent::Loaded {
                                 book_id,
                                 pages: sd_library.advertised_page_count(),
@@ -1412,6 +1423,12 @@ impl StorageTask {
         // at a time and the open cannot hold the executor for it.
         #[cfg(feature = "touch-ui")]
         let was_place_pending = pending_place_active(&self.pending_place, pending.book_id);
+        #[cfg(feature = "touch-ui")]
+        let pending_row_identity = self
+            .pending_place
+            .as_ref()
+            .filter(|w| w.hold.book_id() == pending.book_id)
+            .map(|w| (w.index, w.source_identity));
         let resolved_place = resolve_pending_place(
             card,
             host,
@@ -1462,6 +1479,21 @@ impl StorageTask {
                 return;
             }
             PlaceOutcome::Waiting => {}
+        }
+        #[cfg(feature = "touch-ui")]
+        if was_place_pending
+            && step != book_build::BackgroundStep::Abandoned
+            && !pending_place_active(&self.pending_place, pending.book_id)
+            && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
+            && !pending_row_matches(sd_library, pending_row_identity)
+        {
+            host.send_required(&LibraryEvent::BookOpenFailed {
+                book_id: pending.book_id,
+                catalog_mismatch: true,
+                catalog_epoch: Some(sd_library.catalog_epoch()),
+                request_tag: 0,
+            });
+            return;
         }
         #[cfg(feature = "touch-ui")]
         let announce = announce
@@ -1852,13 +1884,23 @@ fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> b
         .is_some_and(|waiting| !waiting.stopped && waiting.hold.book_id() == book_id)
 }
 
+#[cfg(feature = "touch-ui")]
+fn pending_row_matches(sd_library: &ReaderStore, identity: Option<(u16, (u32, u32))>) -> bool {
+    identity.is_some_and(|(index, source_identity)| {
+        sd_library
+            .catalog_entry(index as usize)
+            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
+    })
+}
+
 fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
     let Some(req) = last_request else {
         return false;
     };
     match req.view {
         AppView::Reading => {
-            req.book_id != waiting.hold.book_id() || req.page == waiting.hold.landed()
+            req.book_id != waiting.hold.book_id()
+                || (req.page == waiting.hold.landed() && req.reading_overlay.is_none())
         }
         AppView::Chapters => false,
         AppView::Home | AppView::Library | AppView::Settings | AppView::Wireless => true,
@@ -2510,9 +2552,11 @@ pub fn handle_storage_command(
                     previous: None,
                     pointer: None,
                     resolve_place: false,
-                    resume_at_start: false,
+                    resume_at_start,
+                    chapter,
+                    target_pages,
                     ..
-                }
+                } if !(resume_at_start && chapter == 0 && target_pages == 0)
             );
             loop {
                 match open.next() {
@@ -3162,6 +3206,7 @@ pub fn handle_storage_command(
             // one-page book. Fall back as an open does: the first page, then
             // the book's error state.
             let mut landed = target_page as u32;
+            let mut fell_back_to_start = false;
             if !sd_library.covers_global_page(index as usize, landed) {
                 let fell_back = landed != 0
                     && load_target_page(
@@ -3188,6 +3233,7 @@ pub fn handle_storage_command(
                     landed
                 );
                 landed = 0;
+                fell_back_to_start = true;
             }
             page_images_ready(
                 card,
@@ -3206,8 +3252,26 @@ pub fn handle_storage_command(
             //
             // A refused jump leaves the reader where they were, so a wait
             // already holding that page still holds it. Only a jump that
-            // went ahead replaces it.
-            if refused_at.is_none() && target_ready {
+            // went ahead replaces it; an emergency fallback to page 0 after
+            // failing to reload the reader's page must also be held so page 0
+            // cannot overwrite a pending or saved position.
+            if fell_back_to_start {
+                *pending_place = Some(PendingPlace {
+                    hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
+                    index,
+                    source_identity: source_identity(sd_library, book_id),
+                    place: book_build::SavedPlace::Place {
+                        anchor: proto::anchor::ContentAnchor::at(0, 0),
+                        exact: false,
+                        progression: None,
+                    },
+                    refusals: 0,
+                    stopped: true,
+                    paused_away: false,
+                    chosen: false,
+                    awaiting_landing: false,
+                });
+            } else if refused_at.is_none() && target_ready {
                 *pending_place = unbuilt_spine.map(|spine| PendingPlace {
                     hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
                     index,
@@ -3562,15 +3626,39 @@ pub fn handle_storage_command(
                 slog!("storage: progress context switch deferred after write failure");
                 return;
             }
+            let may_replace = place_may_be_replaced(pending_place, &record);
+            if !may_replace {
+                if let Some(mut pending) = *pending_progress {
+                    if pending.book_id == record.book_id {
+                        // A pending place holds the stored place against `record.screen`,
+                        // so `record` must not overwrite an earlier refused save of a
+                        // different page in the coalescer; carry global settings only.
+                        book_build::apply_global_settings(&mut pending, persisted);
+                        *pending_progress = Some(pending);
+                        *pending_settings = None;
+                        if context_changed || due {
+                            // Land `pending` (`saved_page`) directly without calling
+                            // `flush_pending_progress`, which would retire the fallback
+                            // page-0 `PendingPlace` hold and leave a subsequent
+                            // `StoreProgress(screen: 0)` able to overwrite it.
+                            if book_build::store_app_state(
+                                card,
+                                sd_library,
+                                pending,
+                                pending.screen != record.screen,
+                            ) {
+                                *pending_progress = None;
+                                *last_progress_write = Some(Instant::now());
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             *pending_settings = None;
             if context_changed || due {
                 let progress_start = Instant::now();
-                let stored = book_build::store_app_state(
-                    card,
-                    sd_library,
-                    record,
-                    place_may_be_replaced(pending_place, &record),
-                );
+                let stored = book_build::store_app_state(card, sd_library, record, may_replace);
                 if stored {
                     *pending_progress = None;
                     *last_progress_write = Some(Instant::now());

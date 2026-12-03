@@ -207,6 +207,7 @@ impl WebEmulator {
             .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         let resume = resume || self.awaiting_resume(book_index);
         if self.hydrate_book_metadata(book_index) {
+            self.wanted_book = None;
             self.apply_loaded_metadata(book_index, resume, None);
             let saved = self.places.get(usize::from(book_index)).copied().flatten();
             if !resume || saved.is_none() {
@@ -3070,8 +3071,10 @@ mod tests {
         );
         tap_target(&mut emu, &mut now, UiAction::ChapterNext);
         assert!(emu.touch_open_pending());
+        emu.wanted_book = Some(5);
         emu.restore(saved_snap);
         assert!(!emu.touch_open_pending());
+        assert_eq!(emu.wanted_book, None);
         now = settle(&mut emu, now);
         assert_eq!(emu.state.book_id, restored_book);
         assert_eq!(emu.state.chapter, restored_chapter);
