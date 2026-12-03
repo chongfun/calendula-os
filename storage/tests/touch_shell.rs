@@ -637,36 +637,28 @@ fn touch_hub_chapter_next_and_prev_subsection_use_jump_chapter_and_past_128_wind
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenView(AppView::Chapters));
     assert!(device.app.sd_chapter_count >= 132);
-    while usize::from(device.app.touch_viewport_start) + 9 < 127 {
-        let prev = device.app.touch_viewport_start;
-        device.touch(UiAction::ListPageNext);
-        if device.app.touch_viewport_start == prev {
-            break;
-        }
-    }
-    let ch_map = render_and_assert_invariants(&device, "Contents page near 128");
-    let last_row_tap = ch_map
-        .targets()
-        .iter()
-        .filter_map(|t| match t.tap {
+    let ctx = app_core::ReducerContext::new(1, 4);
+    let target = loop {
+        let ch_map = render_and_assert_invariants(&device, "Contents page");
+        if let Some(action) = ch_map.targets().iter().find_map(|t| match t.tap {
             Some(
                 action @ UiAction::ListRow {
                     view: AppView::Chapters,
+                    row,
                     toggle_expand: false,
-                    ..
                 },
-            ) => Some(action),
+            ) if device.app.resolve_visible_chapter_row(ctx, row) == Some(127) => Some(action),
             _ => None,
-        })
-        .next_back()
-        .expect("chapter row tap target");
-    device.touch(last_row_tap);
+        }) {
+            break action;
+        }
+        let prev = device.app.touch_viewport_start;
+        device.touch(UiAction::ListPageNext);
+        assert_ne!(device.app.touch_viewport_start, prev, "TOC index 127 not found");
+    };
+    device.touch(target);
     assert_eq!(device.app.view, AppView::Reading);
-    let jumped_ch = device.app.chapter;
-    assert!(
-        jumped_ch >= 126,
-        "expected landing near >=126, got {jumped_ch}"
-    );
+    assert_eq!(device.app.chapter, 127);
 
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     let hub_map_high = render_and_assert_invariants(&device, "Hub past 127 window");
@@ -675,12 +667,12 @@ fn touch_hub_chapter_next_and_prev_subsection_use_jump_chapter_and_past_128_wind
         .iter()
         .any(|t| t.tap == Some(UiAction::ChapterNext)));
     device.touch(UiAction::ChapterNext);
-    assert_eq!(device.app.chapter, jumped_ch + 1);
+    assert_eq!(device.app.chapter, 128);
     assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
 
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::ChapterPrev);
-    assert_eq!(device.app.chapter, jumped_ch);
+    assert_eq!(device.app.chapter, 127);
 }
 
 #[test]
@@ -719,7 +711,13 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
     // While sync holds the reader memory, a TouchHub JumpChapter is refused and rolls back to TouchHub.
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.sync.loan_granted();
+    let log_before = device.log.len();
     device.touch(UiAction::ChapterNext);
+    assert!(device.log[log_before..].iter().any(|evt| matches!(
+        evt,
+        LibraryEvent::BookOpenFailed { book_id: failed, request_tag, .. }
+            if *failed == book_id && *request_tag != 0
+    )));
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.book_id, book_id);
     assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchHub);
@@ -750,18 +748,21 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
         .iter()
         .any(|t| matches!(t.tap, Some(UiAction::ChapterPrev | UiAction::ChapterNext))));
 
-    // A sync-refused Library book switch while place_pending is true emits BookOpenFailed
-    // and preserves touch_place_pending across rollback and return to Reading.
+    // A sync-refused Library row pick never opens a book. It preserves the
+    // pending place when returning to Reading.
     device.touch(UiAction::OpenView(AppView::Library));
     device.sync.loan_granted();
+    let log_before = device.log.len();
     device.touch(UiAction::ListRow {
         view: AppView::Library,
         row: 1,
         toggle_expand: false,
     });
     device.sync = Default::default();
-    assert!(device
-        .log
+    assert!(device.log[log_before..]
+        .iter()
+        .any(|evt| matches!(evt, LibraryEvent::RowFailed { .. })));
+    assert!(!device.log[log_before..]
         .iter()
         .any(|evt| matches!(evt, LibraryEvent::BookOpenFailed { .. })));
     assert_eq!(device.app.book_id, book_id);
@@ -820,6 +821,7 @@ fn touch_hub_unreadable_jump_shows_error_plate_and_recovers() {
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchHub);
 
+    let origin = (device.app.chapter, device.app.page);
     // Delete EPUB + BOOK.BIN so JumpChapter fails with BookOpenUnreadable.
     let keys = card.list("READER/CACHE2");
     assert_eq!(keys.len(), 1, "one book, one cache directory: {keys:?}");
@@ -831,6 +833,7 @@ fn touch_hub_unreadable_jump_shows_error_plate_and_recovers() {
     assert_eq!(device.app.view, AppView::Reading);
     assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
     assert!(device.app.book_unreadable());
+    assert_eq!((device.app.chapter, device.app.page), origin);
 
     let req = device.app.render_request(RenderKind::Page);
     let mut fb = Framebuffer::new();
@@ -840,7 +843,7 @@ fn touch_hub_unreadable_jump_shows_error_plate_and_recovers() {
     assert!(map.is_empty());
 
     // Home retains RetryBook identity while unreadable, then Retry after restore clears it.
-    device.touch(UiAction::Home);
+    device.home_tap();
     assert_eq!(device.app.view, AppView::Home);
     assert_eq!(
         device.app.touch_home_continue(),

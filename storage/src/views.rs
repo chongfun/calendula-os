@@ -1439,17 +1439,6 @@ mod tests {
         let mut fb = Framebuffer::new();
         let mut map = HitMap::EMPTY;
 
-        // Interrupted render returns false and clears hit_map to HitMap::EMPTY.
-        assert!(!render_sd_reading_while_with_hit_map(
-            &mut fb,
-            request,
-            &store,
-            || false,
-            &mut map,
-        ));
-        assert_eq!(map.modal, TouchModal::None);
-        assert!(map.is_empty());
-
         // Ready page renders the hub and populates all 9 hub hit targets.
         assert!(render_sd_reading_while_with_hit_map(
             &mut fb,
@@ -1461,6 +1450,19 @@ mod tests {
         assert_eq!(map.modal, TouchModal::ReadingSheet);
         assert_eq!(map.len(), 9);
         assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+
+        // Interrupted render returns false and clears hit_map to HitMap::EMPTY.
+        assert!(!render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &store,
+            || false,
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::None);
+        assert!(map.is_empty());
+
+        assert_eq!(map.swipe, SwipePolicy::NONE);
 
         let model = sd_reading_hub_model(request, &store);
         assert_eq!(model.chapter_title, "Chapter Two");

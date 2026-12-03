@@ -288,6 +288,7 @@ pub struct Emulator {
     sd_reader_status: EmulatedReaderStatus,
     touch_jump_pending: Option<(u32, u16, Option<app_core::BookOpenRollback>)>,
     next_reader_request_id: u32,
+    canceled_jump_tags: std::collections::HashSet<u16>,
     touch: TouchRecognizer,
     frame_epoch: u32,
     fb_revision: u64,
@@ -302,6 +303,7 @@ enum EmulatedReaderStatus {
     Empty,
     Loading,
     Ready,
+    Error,
 }
 
 impl Emulator {
@@ -335,6 +337,7 @@ impl Emulator {
             sd_reader_status: EmulatedReaderStatus::Empty,
             touch_jump_pending: None,
             next_reader_request_id: 1,
+            canceled_jump_tags: std::collections::HashSet::new(),
             touch: TouchRecognizer::new(),
             frame_epoch: 0,
             fb_revision: 0,
@@ -404,7 +407,7 @@ impl Emulator {
         if button == Button::Power {
             if self.sleeping {
                 self.sleeping = false;
-                self.touch_jump_pending = None;
+                self.cancel_touch_jump();
                 self.panel.init_sequence().expect("panel wake init");
                 self.prev_prestaged = false;
                 self.forget_what_a_boot_loses();
@@ -423,7 +426,9 @@ impl Emulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent) {
-        if self.state.input_model == UiInputModel::TouchFirst && self.touch_open_pending() {
+        if self.touch_jump_pending.is_some()
+            || (self.state.input_model == UiInputModel::TouchFirst && self.touch_open_pending())
+        {
             return;
         }
         let previous = self.state;
@@ -436,6 +441,8 @@ impl Emulator {
                 app_core::storage_command_for_transition(&previous, &self.state, req_id)
             {
                 self.next_reader_request_id = req_id.wrapping_add(1).max(1);
+                self.canceled_jump_tags
+                    .remove(&app_core::loaded_request_tag(req_id));
                 dispatched_any_command = true;
                 if matches!(command, StorageCommand::OpenBook { .. }) {
                     self.sd_reader_status = EmulatedReaderStatus::Loading;
@@ -809,9 +816,26 @@ impl Emulator {
         };
     }
 
+    fn cancel_touch_jump(&mut self) {
+        if let Some((_, tag, rollback)) = self.touch_jump_pending.take() {
+            self.canceled_jump_tags.insert(tag);
+            if let Some(rollback) = rollback {
+                self.state = self.state.restore_after_failed_jump(rollback);
+            }
+        }
+    }
+
     pub fn library_event(&mut self, event: LibraryEvent) {
         if self.sleeping {
             return;
+        }
+        if let LibraryEvent::Loaded { request_tag, .. }
+        | LibraryEvent::BookOpenFailed { request_tag, .. }
+        | LibraryEvent::BookOpenUnreadable { request_tag, .. } = event
+        {
+            if self.canceled_jump_tags.contains(&request_tag) {
+                return;
+            }
         }
         if let Some((jb, tag, _)) = self.touch_jump_pending {
             if app_core::is_stale_open_reply(&event, Some(jb), Some(tag)) {
@@ -829,6 +853,9 @@ impl Emulator {
                 .extend((0..count).map(|index| (format!("SD Book {}", index + 1), false)));
         }
         let before = self.state;
+        let matched_jump = self.touch_jump_pending.is_some_and(|(book_id, tag, _)| {
+            app_core::open_answered_by(&event, Some(book_id), Some(tag))
+        });
         self.state = self.state.apply_library_event(self.ctx, event);
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
@@ -848,13 +875,20 @@ impl Emulator {
                         }
                     }
                     if let Some(rollback) = rollback {
-                        self.state = self.state.restore_after_failed_open(rollback);
+                        self.state = self.state.restore_after_failed_jump(rollback);
                     }
                     if catalog_mismatch || self.state.has_stale_touch_sd_book() {
                         self.state.invalidate_stale_reading_session(self.ctx);
                     }
+                } else if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
+                    if let Some(rollback) = rollback {
+                        self.state = self.state.restore_after_failed_jump(rollback);
+                        self.state = self.state.apply_library_event(self.ctx, event);
+                    }
+                    self.sd_reader_status = EmulatedReaderStatus::Error;
                 }
             } else if self.state.book_id != jb {
+                self.canceled_jump_tags.insert(tag);
                 self.touch_jump_pending = None;
             }
         }
@@ -875,11 +909,15 @@ impl Emulator {
         }
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
-        let command = if self.state.input_model == UiInputModel::TouchFirst {
+        let command = if matched_jump || self.touch_jump_pending.is_some() {
+            None
+        } else if self.state.input_model == UiInputModel::TouchFirst {
             let req_id = self.next_reader_request_id;
             let cmd = app_core::storage_command_for_transition(&before, &self.state, req_id);
             if cmd.is_some() {
                 self.next_reader_request_id = req_id.wrapping_add(1).max(1);
+                self.canceled_jump_tags
+                    .remove(&app_core::loaded_request_tag(req_id));
             }
             cmd
         } else {
@@ -1025,6 +1063,7 @@ impl Emulator {
             EmulatedReaderStatus::Empty => "Empty",
             EmulatedReaderStatus::Loading => "Loading",
             EmulatedReaderStatus::Ready => "Ready",
+            EmulatedReaderStatus::Error => "Error",
         }
     }
 
@@ -1046,7 +1085,12 @@ impl Emulator {
             // the framebuffer now remembers the previous render's frame.
             self.fb.set_frame(display::fb::FbFrame::Native);
             self.fb.clear(true);
-            display::render::draw_ascii(&mut self.fb, "OPENING EPUB", 20, 72, false);
+            let message = if self.sd_reader_status == EmulatedReaderStatus::Error {
+                "EPUB UNREADABLE"
+            } else {
+                "OPENING EPUB"
+            };
+            display::render::draw_ascii(&mut self.fb, message, 20, 72, false);
             self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
         } else {
             crate::render::render_request_with_hit_map(
@@ -4706,7 +4750,11 @@ mod tests {
         let prev_sd_ch = find_target_rect(&emu, UiAction::ChapterPrev);
         tap_center(&mut emu, prev_sd_ch, &mut clock);
         let prev_tag = app_core::loaded_request_tag(match emu.last_storage {
-            Some(StorageCommand::JumpChapter { request_id, .. }) => request_id,
+            Some(StorageCommand::JumpChapter {
+                request_id,
+                chapter: 1,
+                ..
+            }) => request_id,
             other => panic!("expected JumpChapter, got {other:?}"),
         });
         emu.library_event(LibraryEvent::Loaded {

@@ -716,7 +716,7 @@ impl StorageTask {
             && self
                 .pending_place
                 .as_ref()
-                .is_none_or(|place| place.stopped)
+                .is_none_or(|place| !pending_place_due(place, last_request))
             && self.image_step(sd_library, last_request).is_none()
     }
 
@@ -996,7 +996,11 @@ impl StorageTask {
             // a complete cache and a finished walk both leave nothing
             // building, and nothing else would ask again. A stopped
             // place is still held but asks nothing, so this skips it.
-            if let Some(waiting) = self.pending_place.as_ref() {
+            if let Some(waiting) = self
+                .pending_place
+                .as_ref()
+                .filter(|waiting| pending_place_due(waiting, last_request))
+            {
                 let book_id = waiting.hold.book_id();
                 #[cfg(feature = "touch-ui")]
                 let was_place_pending = pending_place_active(&self.pending_place, book_id);
@@ -1125,7 +1129,7 @@ impl StorageTask {
                 && self
                     .pending_place
                     .as_ref()
-                    .is_none_or(|waiting| waiting.stopped)
+                    .is_none_or(|waiting| !pending_place_due(waiting, last_request))
                 && self.metadata_due(sd_library)
             {
                 let epoch = sd_library.catalog_epoch();

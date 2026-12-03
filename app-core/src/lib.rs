@@ -5599,6 +5599,16 @@ impl ReaderState {
         self
     }
 
+    /// Restore a refused same-layout chapter step without losing offsets
+    /// discovered by storage while the step was outstanding.
+    #[cfg(feature = "touch-ui")]
+    pub fn restore_after_failed_jump(self, mut rollback: BookOpenRollback) -> Self {
+        if self.book_id == rollback.book_id && self.page_layout == rollback.page_layout {
+            rollback.sd_chapter_pages = self.sd_chapter_pages;
+        }
+        self.restore_after_failed_open(rollback)
+    }
+
     /// An in-place relayout may have replaced the storage buffer before failing.
     /// Restore the previous settings and place, but retain an unreadable error
     /// frame until the reader explicitly retries from Home or selects a book.
@@ -17025,7 +17035,6 @@ mod tests {
         assert_eq!(next_ch.reading_overlay, ReadingOverlay::None);
         assert_eq!(next_ch.chapter, 2);
         assert_eq!(next_ch.page, 20);
-        assert!(!progress_owed(&hub, &next_ch, None) || true);
         let jump_cmd = storage_command_for_transition(&hub, &next_ch, 55);
         assert!(matches!(
             jump_cmd,

@@ -1055,6 +1055,14 @@ impl Device {
         });
     }
 
+    #[cfg(feature = "touch-ui")]
+    pub fn home_tap(&mut self) {
+        self.apply_event_only(InputEvent::HomeTap {
+            battery_percent: self.app.battery_percent,
+        });
+        self.settle();
+    }
+
     /// Press a button and queue what it owes, running nothing.
     pub fn press_only(&mut self, button: Button) {
         self.apply_event_only(InputEvent::button(button));
@@ -1311,6 +1319,11 @@ impl Device {
         for event in events {
             self.log.push(event);
             let before = self.app;
+            #[cfg(feature = "touch-ui")]
+            let matched_jump = self.open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
+                && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
+            #[cfg(not(feature = "touch-ui"))]
+            let matched_jump = false;
             if let LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch,
@@ -1335,7 +1348,16 @@ impl Device {
                         }
                     }
                     if let Some(rollback) = self.open_rollback.take() {
-                        self.app = self.app.restore_after_failed_open(rollback);
+                        #[cfg(feature = "touch-ui")]
+                        if matched_jump {
+                            self.app = self.app.restore_after_failed_jump(rollback);
+                        } else {
+                            self.app = self.app.restore_after_failed_open(rollback);
+                        }
+                        #[cfg(not(feature = "touch-ui"))]
+                        {
+                            self.app = self.app.restore_after_failed_open(rollback);
+                        }
                     }
                     #[cfg(feature = "touch-ui")]
                     if catalog_mismatch || self.app.has_stale_touch_sd_book() {
@@ -1379,11 +1401,17 @@ impl Device {
                     self.opening_book = None;
                     self.opening_request_tag = None;
                     #[cfg(feature = "touch-ui")]
-                    if matches!(event, LibraryEvent::BookOpenUnreadable { .. })
-                        && kind == Some(app_core::OpenHoldKind::OpenBook)
-                    {
+                    if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
                         if let Some(rollback) = self.open_rollback.take() {
-                            self.app.recover_unreadable_relayout(CTX, rollback);
+                            match kind {
+                                Some(app_core::OpenHoldKind::OpenBook) => {
+                                    self.app.recover_unreadable_relayout(CTX, rollback);
+                                }
+                                Some(app_core::OpenHoldKind::JumpChapter) => {
+                                    self.app = self.app.restore_after_failed_jump(rollback);
+                                }
+                                None => {}
+                            }
                         }
                     }
                     let _ = kind;
@@ -1397,7 +1425,7 @@ impl Device {
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
             );
-            let command = if rolled_back {
+            let command = if rolled_back || matched_jump {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -1410,7 +1438,10 @@ impl Device {
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }
-            if !rolled_back && app_core::progress_owed(&before, &self.app, command.as_ref()) {
+            if !rolled_back
+                && !matched_jump
+                && app_core::progress_owed(&before, &self.app, command.as_ref())
+            {
                 self.queue
                     .push_back(app_core::store_progress_command(&self.app));
             }

@@ -1087,6 +1087,8 @@ fn fold_library_event(
             // that is not going to happen (or waiting on a jump).
             *opening_book = None;
             *opening_request_tag = None;
+            #[cfg(feature = "touch-ui")]
+            let failed_jump = *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter);
             *open_hold_kind = None;
             if catalog_mismatch {
                 if let Some(epoch) = catalog_epoch {
@@ -1098,7 +1100,16 @@ fn fold_library_event(
                     "app: book open failed book_id={book_id}; back to book_id={}",
                     rollback.book_id
                 );
-                *state = state.restore_after_failed_open(rollback);
+                #[cfg(feature = "touch-ui")]
+                if failed_jump {
+                    *state = state.restore_after_failed_jump(rollback);
+                } else {
+                    *state = state.restore_after_failed_open(rollback);
+                }
+                #[cfg(not(feature = "touch-ui"))]
+                {
+                    *state = state.restore_after_failed_open(rollback);
+                }
             }
             #[cfg(feature = "touch-ui")]
             if catalog_mismatch || state.has_stale_touch_sd_book() {
@@ -1138,11 +1149,19 @@ fn fold_library_event(
         *opening_book = None;
         *opening_request_tag = None;
         #[cfg(feature = "touch-ui")]
-        if matches!(event, crate::LibraryEvent::BookOpenUnreadable { .. })
-            && kind == Some(app_core::OpenHoldKind::OpenBook)
-        {
+        if matches!(event, crate::LibraryEvent::BookOpenUnreadable { .. }) {
             if let Some(rollback) = open_rollback.take() {
-                state.recover_unreadable_relayout(ctx, rollback);
+                match kind {
+                    Some(app_core::OpenHoldKind::OpenBook) => {
+                        state.recover_unreadable_relayout(ctx, rollback);
+                    }
+                    Some(app_core::OpenHoldKind::JumpChapter) => {
+                        // Storage is still unreadable; the fold below closes the
+                        // hub and marks the restored origin for an explicit retry.
+                        *state = state.restore_after_failed_jump(rollback);
+                    }
+                    None => {}
+                }
             }
         }
         *open_rollback = None;
@@ -1155,6 +1174,12 @@ fn fold_library_event(
     // bound left stale (see `loaded_repaints`). The repaint is then decided by
     // comparing what the fold actually moved.
     let folded = state.apply_library_event(ctx, *event);
+    #[cfg(feature = "touch-ui")]
+    if *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter) {
+        *state = folded;
+        publish_library_browse(state);
+        return false;
+    }
     let should_render = if boot_render_pending {
         if opening_book.is_some() {
             false
@@ -1213,6 +1238,11 @@ async fn handle_library_event(
     // lands, and the rollback it keeps is what puts the reader back if the
     // command is refused.
     let before = *state;
+    #[cfg(feature = "touch-ui")]
+    let matched_jump = *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
+        && app_core::open_answered_by(event, *opening_book, *opening_request_tag);
+    #[cfg(not(feature = "touch-ui"))]
+    let matched_jump = false;
     let repaint = fold_library_event(
         ctx,
         state,
@@ -1268,7 +1298,7 @@ async fn handle_library_event(
         event,
         crate::LibraryEvent::BookOpenFailed { .. } | crate::LibraryEvent::BookOpenUnreadable { .. }
     );
-    let command = if rolled_back {
+    let command = if rolled_back || matched_jump {
         None
     } else {
         storage_command_for_transition(&transition_before, state, request_id)
@@ -1303,7 +1333,9 @@ async fn handle_library_event(
         let seq = crate::note_power_activity(view);
         let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, seq));
     }
-    if !rolled_back && progress_owed_without_frontlight(&transition_before, state, command.as_ref())
+    if !rolled_back
+        && !matched_jump
+        && progress_owed_without_frontlight(&transition_before, state, command.as_ref())
     {
         dispatch_storage(parked, app_core::store_progress_command(state));
     }
@@ -3377,6 +3409,21 @@ mod frontlight_progress_tests {
         ));
         assert_eq!(opening_book, Some(book_id));
 
+        // An unrelated library failure updates the catalog but cannot paint
+        // the optimistic jump target before the matching reply.
+        assert!(!super::fold_library_event(
+            ctx,
+            &mut jumped,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &crate::LibraryEvent::LibraryUnreadable { browse_epoch: 1 },
+        ));
+        assert_eq!(jumped.library_browse_epoch, 1);
+        assert_eq!(opening_book, Some(book_id));
+
         // Matching Loaded (even with text_replaced: false) repaints and clears hold.
         let matched_loaded = crate::LibraryEvent::Loaded {
             book_id,
@@ -3434,7 +3481,7 @@ mod frontlight_progress_tests {
         assert_eq!(fail_state.reading_overlay, ReadingOverlay::TouchHub);
         assert_eq!(fail_state.chapter, 1);
 
-        // BookOpenUnreadable on JumpChapter does NOT run recover_unreadable_relayout.
+        // Unreadable storage leaves an error plate at the settled origin.
         let mut bad_state = next;
         let mut bad_opening = Some(book_id);
         let mut bad_tag = Some(loaded_request_tag(35));
@@ -3455,6 +3502,7 @@ mod frontlight_progress_tests {
         ));
         assert!(bad_state.book_unreadable());
         assert_eq!(bad_state.reading_overlay, ReadingOverlay::None);
+        assert_eq!((bad_state.chapter, bad_state.page), (state.chapter, state.page));
     }
 
     #[cfg(feature = "touch-ui")]
