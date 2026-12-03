@@ -221,6 +221,50 @@ fn draw_header(
     hline(fb, layout.content_x, HEADER_H, layout.content_width());
 }
 
+fn draw_ls_caps_fitted(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    text: &str,
+    x: i16,
+    baseline: i16,
+    max_w: i16,
+    spacing: i16,
+) {
+    if max_w <= 0 || text.is_empty() {
+        return;
+    }
+    if ls_width(font, text, spacing) <= max_w {
+        ls_caps(fb, font, text, x, baseline, spacing);
+        return;
+    }
+    let ellipsis = "...";
+    let ellipsis_w = ls_width(font, ellipsis, spacing);
+    let mut end = text.len();
+    while end > 0 {
+        if text.is_char_boundary(end) {
+            let prefix = &text[..end];
+            let prefix_w = ls_width(font, prefix, spacing);
+            let total_w = prefix_w + spacing + ellipsis_w;
+            if total_w <= max_w {
+                ls_caps(fb, font, prefix, x, baseline, spacing);
+                ls_caps(
+                    fb,
+                    font,
+                    ellipsis,
+                    x + prefix_w + spacing,
+                    baseline,
+                    spacing,
+                );
+                return;
+            }
+        }
+        end -= 1;
+    }
+    if ellipsis_w <= max_w {
+        ls_caps(fb, font, ellipsis, x, baseline, spacing);
+    }
+}
+
 fn fit_heading_caps<'a>(font: &BitmapFont, text: &'a str, max_w: i16) -> (&'a str, i16) {
     if ls_width(font, text, 4) <= max_w {
         return (text, 4);
@@ -358,12 +402,13 @@ fn draw_left_wrapped(
 }
 
 fn draw_footer_note(fb: &mut Framebuffer, layout: TouchLayout, text: &str) {
+    let offset = if layout.portrait { 22 } else { 10 };
     draw_text_centered(
         fb,
         literata_small(FontStyle::Italic),
         text,
         layout.heading_cx,
-        layout.footer_top - 22,
+        layout.footer_top - offset,
     );
 }
 
@@ -405,12 +450,40 @@ fn draw_box_button(
 // 1. Home
 // ------------------------------------------------------------------
 
+fn format_home_progress(page: u32, page_count: u32, permille: u16, out: &mut [u8; 40]) -> &str {
+    let mut c = 0;
+    if page_count > 0 {
+        let cur = page.saturating_add(1).min(page_count);
+        push_str(out, &mut c, "Page ");
+        push_usize(out, &mut c, cur as usize);
+        push_str(out, &mut c, " of ");
+        push_usize(out, &mut c, page_count as usize);
+        let pct = (u32::from(permille.min(1000)) + 5) / 10;
+        push_str(out, &mut c, " \u{00b7} ");
+        push_usize(out, &mut c, pct as usize);
+        push_str(out, &mut c, "%");
+    } else if permille > 0 {
+        let pct = (u32::from(permille.min(1000)) + 5) / 10;
+        push_usize(out, &mut c, pct as usize);
+        push_str(out, &mut c, "% read");
+    }
+    text_in(out, c)
+}
+
 fn render_home(
     fb: &mut Framebuffer,
     shell: &UiShell<'_>,
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
+    let small = literata_small(FontStyle::Regular);
+    let eyebrow = match shell.touch_home_continue {
+        TouchHomeContinue::ResumeBook | TouchHomeContinue::RetryBook => "now reading",
+        TouchHomeContinue::OpenGuide => "getting started",
+        TouchHomeContinue::ChooseFromLibrary => "library",
+        TouchHomeContinue::Unavailable => "book unavailable",
+    };
+    ls_caps(fb, small, eyebrow, layout.content_x, 35, 2);
     draw_battery(fb, layout, shell.battery_percent, 35);
 
     let dock_top = layout.frame_height - DOCK_H;
@@ -421,7 +494,6 @@ fn render_home(
         ("wireless", AppView::Wireless),
         ("settings", AppView::Settings),
     ];
-    let small = literata_small(FontStyle::Regular);
     let fw = layout.frame_width as u16;
     for (idx, (label, view)) in dock_items.iter().enumerate() {
         let x0 = ((u32::from(fw) * idx as u32) / 3) as u16;
@@ -446,163 +518,376 @@ fn render_home(
     }
 
     let title_font = literata_display();
-    let max_lines = if layout.portrait { 3 } else { 2 };
-    let title_y = if layout.portrait {
-        layout.frame_height * 5 / 16
-    } else {
-        152
-    };
+    let max_lines = 3;
+    let body_top = 64i16;
+    let action_btn_h: i16 = 60;
 
-    let mut block_top = (title_y - 48).max(56) as u16;
-    let action_btn_h: i16 = 56;
-    let action_btn_y = if layout.portrait {
-        title_y + 180
-    } else {
-        title_y + 148
-    };
-    let action_btn_w = layout.content_width().min(280) as u16;
+    if layout.portrait {
+        let title_y = layout.frame_height * 3 / 8;
+        let mut block_top = (title_y - 48).max(56) as u16;
+        let action_btn_y = dock_top - 28 - action_btn_h;
+        let action_btn_w = layout.content_width().max(56) as u16;
 
-    match shell.touch_home_continue {
-        TouchHomeContinue::ResumeBook
-        | TouchHomeContinue::RetryBook
-        | TouchHomeContinue::OpenGuide => {
-            let (lines, count, overflow) = wrap_title_lines(
-                title_font,
-                shell.active_book.title,
-                layout.content_width() as u16,
-                max_lines,
-            );
-            let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
-            block_top = (top_line_y - i16::from(title_font.baseline)).max(56) as u16;
-            for (index, line) in lines[..count].iter().enumerate() {
-                let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
-                let end = draw_text(fb, title_font, line, layout.content_x, y, false);
-                if overflow && index == count - 1 {
-                    draw_text(fb, title_font, "...", end, y, false);
+        match shell.touch_home_continue {
+            TouchHomeContinue::ResumeBook
+            | TouchHomeContinue::RetryBook
+            | TouchHomeContinue::OpenGuide => {
+                let (lines, count, overflow) = wrap_title_lines(
+                    title_font,
+                    shell.active_book.title,
+                    layout.content_width() as u16,
+                    max_lines,
+                );
+                let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
+                block_top = (top_line_y - i16::from(title_font.baseline)).max(56) as u16;
+                for (index, line) in lines[..count].iter().enumerate() {
+                    let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
+                    let end = draw_text(fb, title_font, line, layout.content_x, y, false);
+                    if overflow && index == count - 1 {
+                        draw_text(fb, title_font, "...", end, y, false);
+                    }
                 }
-            }
-            if !shell.active_book.author.is_empty() {
-                ls_caps(
+                if !shell.active_book.author.is_empty() {
+                    draw_ls_caps_fitted(
+                        fb,
+                        small,
+                        shell.active_book.author,
+                        layout.content_x,
+                        title_y + 42,
+                        layout.content_width(),
+                        3,
+                    );
+                }
+                let permille = book_progress_permille(
+                    shell.page,
+                    shell.page_count,
+                    shell.active_book.progress_permille,
+                );
+                progress_rule(
                     fb,
-                    small,
-                    shell.active_book.author,
                     layout.content_x,
-                    title_y + 40,
-                    3,
+                    title_y + 90,
+                    layout.content_width(),
+                    permille,
+                );
+                let mut prog_buf = [0u8; 40];
+                let prog_label =
+                    format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
+                let prog_w = if prog_label.is_empty() {
+                    0
+                } else {
+                    let w = measure_text(small, prog_label) as i16;
+                    draw_text(
+                        fb,
+                        small,
+                        prog_label,
+                        layout.content_right - w,
+                        title_y + 124,
+                        false,
+                    );
+                    w + 16
+                };
+                draw_chapter_colophon(
+                    fb,
+                    shell.chapters,
+                    shell.chapter,
+                    shell.chapter_title,
+                    layout.content_x,
+                    title_y + 124,
+                    (layout.content_width() - prog_w).max(40),
+                );
+                let btn_label = match shell.touch_home_continue {
+                    TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+                    TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
+                    _ => "OPEN GUIDE \u{2192}",
+                };
+                draw_box_button(
+                    fb,
+                    Rect::new(
+                        layout.content_x as u16,
+                        action_btn_y as u16,
+                        action_btn_w,
+                        action_btn_h as u16,
+                    ),
+                    small,
+                    btn_label,
+                    true,
+                    false,
+                );
+                let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
+                push_target(
+                    hit_map,
+                    HitTarget::tap_only(
+                        Rect::new(
+                            layout.content_x as u16,
+                            block_top,
+                            layout.content_width() as u16,
+                            total_h,
+                        ),
+                        UiAction::OpenView(AppView::Reading),
+                    ),
                 );
             }
-            let permille = book_progress_permille(
-                shell.page,
-                shell.page_count,
-                shell.active_book.progress_permille,
-            );
-            progress_rule(fb, layout.content_x, title_y + 82, 240, permille);
-            draw_chapter_colophon(
-                fb,
-                shell.chapters,
-                shell.chapter,
-                shell.chapter_title,
-                layout.content_x,
-                title_y + 114,
-                layout.content_width(),
-            );
-            let btn_label = match shell.touch_home_continue {
-                TouchHomeContinue::RetryBook => "RETRY \u{2192}",
-                TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
-                _ => "OPEN GUIDE \u{2192}",
-            };
-            draw_box_button(
-                fb,
-                Rect::new(
-                    layout.content_x as u16,
-                    action_btn_y as u16,
-                    action_btn_w,
-                    action_btn_h as u16,
-                ),
-                small,
-                btn_label,
-                false,
-                false,
-            );
-            let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
-            push_target(
-                hit_map,
-                HitTarget::tap_only(
+            TouchHomeContinue::ChooseFromLibrary => {
+                let (lines, count, _) = wrap_title_lines(
+                    title_font,
+                    "Choose a book",
+                    layout.content_width() as u16,
+                    1,
+                );
+                block_top = (title_y - i16::from(title_font.baseline)).max(56) as u16;
+                if count > 0 {
+                    draw_text(fb, title_font, lines[0], layout.content_x, title_y, false);
+                }
+                draw_left_wrapped(
+                    fb,
+                    literata(FontStyle::Italic),
+                    "library changed \u{2014} select a book to read",
+                    layout,
+                    title_y + 46,
+                    26,
+                );
+                draw_box_button(
+                    fb,
                     Rect::new(
                         layout.content_x as u16,
-                        block_top,
-                        layout.content_width() as u16,
-                        total_h,
+                        action_btn_y as u16,
+                        action_btn_w,
+                        action_btn_h as u16,
                     ),
-                    UiAction::OpenView(AppView::Reading),
-                ),
-            );
-        }
-        TouchHomeContinue::ChooseFromLibrary => {
-            let (lines, count, _) = wrap_title_lines(
-                title_font,
-                "Choose a book",
-                layout.content_width() as u16,
-                1,
-            );
-            let top_line_y = title_y;
-            block_top = (top_line_y - i16::from(title_font.baseline)).max(56) as u16;
-            if count > 0 {
-                draw_text(fb, title_font, lines[0], layout.content_x, title_y, false);
+                    small,
+                    "OPEN LIBRARY \u{2192}",
+                    true,
+                    false,
+                );
+                let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
+                push_target(
+                    hit_map,
+                    HitTarget::tap_only(
+                        Rect::new(
+                            layout.content_x as u16,
+                            block_top,
+                            layout.content_width() as u16,
+                            total_h,
+                        ),
+                        UiAction::OpenView(AppView::Library),
+                    ),
+                );
             }
-            draw_left_wrapped(
-                fb,
-                literata(FontStyle::Italic),
-                "library changed \u{2014} select a book to read",
-                layout,
-                title_y + 46,
-                26,
-            );
-            draw_box_button(
-                fb,
-                Rect::new(
-                    layout.content_x as u16,
-                    action_btn_y as u16,
-                    action_btn_w,
-                    action_btn_h as u16,
-                ),
-                small,
-                "OPEN LIBRARY \u{2192}",
-                false,
-                false,
-            );
-            let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
-            push_target(
-                hit_map,
-                HitTarget::tap_only(
-                    Rect::new(
-                        layout.content_x as u16,
-                        block_top,
-                        layout.content_width() as u16,
-                        total_h,
-                    ),
-                    UiAction::OpenView(AppView::Library),
-                ),
-            );
+            TouchHomeContinue::Unavailable => {
+                let _ = block_top;
+                draw_text(
+                    fb,
+                    title_font,
+                    "Book unavailable",
+                    layout.content_x,
+                    title_y,
+                    false,
+                );
+                draw_left_wrapped(
+                    fb,
+                    literata(FontStyle::Italic),
+                    "select another book from your library",
+                    layout,
+                    title_y + 46,
+                    26,
+                );
+            }
         }
-        TouchHomeContinue::Unavailable => {
-            let _ = block_top;
-            draw_text(
-                fb,
-                title_font,
-                "Book unavailable",
-                layout.content_x,
-                title_y,
-                false,
-            );
-            draw_left_wrapped(
-                fb,
-                literata(FontStyle::Italic),
-                "select another book from your library",
-                layout,
-                title_y + 46,
-                26,
-            );
+    } else {
+        // Balanced two-column spread across landscape measure.
+        let left_w = (i32::from(layout.content_width()) * 58 / 100) as i16;
+        let div_x = layout.content_x + left_w + 24;
+        let right_x = div_x + 24;
+        let right_w = (layout.content_right - right_x).max(80);
+        let mid_y = (body_top + dock_top) / 2;
+        let title_y = mid_y - 16;
+        let cta_y = mid_y - 12;
+
+        fill_rect(
+            fb,
+            Rect::new(
+                div_x as u16,
+                (body_top + 24) as u16,
+                1,
+                (dock_top - body_top - 48).max(0) as u16,
+            ),
+            false,
+        );
+
+        let mut block_top = (title_y - 48).max(body_top) as u16;
+        match shell.touch_home_continue {
+            TouchHomeContinue::ResumeBook
+            | TouchHomeContinue::RetryBook
+            | TouchHomeContinue::OpenGuide => {
+                let (lines, count, overflow) = wrap_title_lines(
+                    title_font,
+                    shell.active_book.title,
+                    left_w as u16,
+                    max_lines,
+                );
+                let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
+                block_top = (top_line_y - i16::from(title_font.baseline)).max(body_top) as u16;
+                for (index, line) in lines[..count].iter().enumerate() {
+                    let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
+                    let end = draw_text(fb, title_font, line, layout.content_x, y, false);
+                    if overflow && index == count - 1 {
+                        draw_text(fb, title_font, "...", end, y, false);
+                    }
+                }
+                if !shell.active_book.author.is_empty() {
+                    draw_ls_caps_fitted(
+                        fb,
+                        small,
+                        shell.active_book.author,
+                        layout.content_x,
+                        title_y + 38,
+                        left_w,
+                        3,
+                    );
+                }
+                let permille = book_progress_permille(
+                    shell.page,
+                    shell.page_count,
+                    shell.active_book.progress_permille,
+                );
+                progress_rule(fb, layout.content_x, title_y + 78, left_w, permille);
+                draw_chapter_colophon(
+                    fb,
+                    shell.chapters,
+                    shell.chapter,
+                    shell.chapter_title,
+                    layout.content_x,
+                    title_y + 108,
+                    left_w,
+                );
+
+                let mut prog_buf = [0u8; 40];
+                let prog_label =
+                    format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
+                if !prog_label.is_empty() {
+                    let shown = fit_text(small, prog_label, right_w as u16);
+                    let tw = measure_text(small, shown) as i16;
+                    draw_text(
+                        fb,
+                        small,
+                        shown,
+                        right_x + (right_w - tw) / 2,
+                        cta_y - 22,
+                        false,
+                    );
+                }
+                let btn_label = match shell.touch_home_continue {
+                    TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+                    TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
+                    _ => "OPEN GUIDE \u{2192}",
+                };
+                draw_box_button(
+                    fb,
+                    Rect::new(
+                        right_x as u16,
+                        cta_y as u16,
+                        right_w as u16,
+                        action_btn_h as u16,
+                    ),
+                    small,
+                    btn_label,
+                    true,
+                    false,
+                );
+                let top = block_top.min(cta_y as u16);
+                let bottom = ((title_y + 118).max(cta_y + action_btn_h)).min(dock_top - 12) as u16;
+                push_target(
+                    hit_map,
+                    HitTarget::tap_only(
+                        Rect::new(
+                            layout.content_x as u16,
+                            top,
+                            layout.content_width() as u16,
+                            bottom.saturating_sub(top).max(56),
+                        ),
+                        UiAction::OpenView(AppView::Reading),
+                    ),
+                );
+            }
+            TouchHomeContinue::ChooseFromLibrary => {
+                let (lines, count, _) =
+                    wrap_title_lines(title_font, "Choose a book", left_w as u16, 1);
+                block_top = (title_y - i16::from(title_font.baseline)).max(body_top) as u16;
+                if count > 0 {
+                    draw_text(fb, title_font, lines[0], layout.content_x, title_y, false);
+                }
+                let (note_lines, note_count, _) = wrap_title_lines(
+                    literata(FontStyle::Italic),
+                    "library changed \u{2014} select a book to read",
+                    left_w as u16,
+                    2,
+                );
+                for (idx, line) in note_lines.iter().take(note_count).enumerate() {
+                    draw_text(
+                        fb,
+                        literata(FontStyle::Italic),
+                        line,
+                        layout.content_x,
+                        title_y + 46 + (idx as i16) * 26,
+                        false,
+                    );
+                }
+                draw_box_button(
+                    fb,
+                    Rect::new(
+                        right_x as u16,
+                        cta_y as u16,
+                        right_w as u16,
+                        action_btn_h as u16,
+                    ),
+                    small,
+                    "OPEN LIBRARY \u{2192}",
+                    true,
+                    false,
+                );
+                let top = block_top.min(cta_y as u16);
+                let bottom = (cta_y + action_btn_h).min(dock_top - 12) as u16;
+                push_target(
+                    hit_map,
+                    HitTarget::tap_only(
+                        Rect::new(
+                            layout.content_x as u16,
+                            top,
+                            layout.content_width() as u16,
+                            bottom.saturating_sub(top).max(56),
+                        ),
+                        UiAction::OpenView(AppView::Library),
+                    ),
+                );
+            }
+            TouchHomeContinue::Unavailable => {
+                let _ = block_top;
+                draw_text(
+                    fb,
+                    title_font,
+                    "Book unavailable",
+                    layout.content_x,
+                    title_y,
+                    false,
+                );
+                let (note_lines, note_count, _) = wrap_title_lines(
+                    literata(FontStyle::Italic),
+                    "select another book from your library",
+                    left_w as u16,
+                    2,
+                );
+                for (idx, line) in note_lines.iter().take(note_count).enumerate() {
+                    draw_text(
+                        fb,
+                        literata(FontStyle::Italic),
+                        line,
+                        layout.content_x,
+                        title_y + 46 + (idx as i16) * 26,
+                        false,
+                    );
+                }
+            }
         }
     }
     set_swipe(hit_map, SwipePolicy::NONE);
@@ -760,7 +1045,7 @@ fn render_library(
         app_core::clamp_page_start(usize::from(shell.touch_viewport_start), total, visible_rows);
     let window_start = usize::from(shell.library_window_start);
     let body = literata(FontStyle::Regular);
-    let row_y0 = 64i16;
+    let row_y0 = if layout.portrait { 64i16 } else { 58i16 };
     let mut any_visible_book = false;
 
     for row in 0..visible_rows {
@@ -804,6 +1089,14 @@ fn render_library(
                 entry,
                 shell.library_folder,
                 baseline,
+            );
+        }
+        if row + 1 < visible_rows && abs + 1 < total {
+            hline(
+                fb,
+                layout.content_x,
+                row_top + ROW_H - 1,
+                layout.content_width(),
             );
         }
         if mode == LibraryTouchMode::Live {
@@ -1015,6 +1308,11 @@ fn render_library_sheet(
         (card_w - close_w - 28).max(40) as usize,
         false,
     );
+    fill_rect(
+        fb,
+        Rect::new((x1 - close_w) as u16, (top + 10) as u16, 1, 36),
+        false,
+    );
     hline(fb, x0 + 12, top + sheet_hdr_h - 1, card_w - 24);
 
     push_target(
@@ -1033,8 +1331,12 @@ fn render_library_sheet(
 
     let body = literata(FontStyle::Regular);
     let rows_top = top + sheet_hdr_h;
+    let arrow_w = measure_text(body, "\u{2192}") as i16;
     for (index, action) in actions.iter().enumerate() {
         let ry = rows_top + ROW_H * index as i16;
+        if index > 0 {
+            hline(fb, x0 + 16, ry, card_w - 32);
+        }
         draw_text(
             fb,
             body,
@@ -1043,6 +1345,7 @@ fn render_library_sheet(
             ry + 36,
             false,
         );
+        draw_text(fb, body, "\u{2192}", x1 - 24 - arrow_w, ry + 36, false);
         push_target(
             hit_map,
             HitTarget::tap_only(
@@ -1203,7 +1506,8 @@ fn render_chapters(
         max_rows,
     );
 
-    let row_y0 = if layout.portrait { 64i16 } else { 72i16 };
+    let row_y0 = if layout.portrait { 64i16 } else { 60i16 };
+    let row_step = if layout.portrait { 60i16 } else { ROW_H };
     let mut current_visible = 0usize;
     let mut current_parent = None;
     let mut rows_drawn = 0usize;
@@ -1239,8 +1543,8 @@ fn render_chapters(
                 &fallback_item
             };
 
-            let row_top = row_y0 + (rows_drawn as i16) * ROW_H;
-            let baseline = row_top + 36;
+            let row_top = row_y0 + (rows_drawn as i16) * row_step;
+            let baseline = row_top + if layout.portrait { 38 } else { 36 };
             let is_active = c == usize::from(shell.chapter);
             draw_touch_toc_row(fb, layout, item, c, row_top, baseline, is_active);
 
@@ -1254,7 +1558,7 @@ fn render_chapters(
                             layout.content_x as u16,
                             row_top as u16,
                             disc_w,
-                            ROW_H as u16,
+                            row_step as u16,
                         ),
                         UiAction::ListRow {
                             view: AppView::Chapters,
@@ -1270,7 +1574,7 @@ fn render_chapters(
                             (layout.content_x + ROW_H) as u16,
                             row_top as u16,
                             (layout.content_width() - ROW_H).max(0) as u16,
-                            ROW_H as u16,
+                            row_step as u16,
                         ),
                         UiAction::ListRow {
                             view: AppView::Chapters,
@@ -1287,7 +1591,7 @@ fn render_chapters(
                             layout.content_x as u16,
                             row_top as u16,
                             layout.content_width() as u16,
-                            ROW_H as u16,
+                            row_step as u16,
                         ),
                         UiAction::ListRow {
                             view: AppView::Chapters,
@@ -1443,7 +1747,7 @@ fn render_settings(
     let end = (start + visible_rows).min(total_rows);
 
     let row_y0 = 64i16;
-    let row_step = if layout.portrait { 128i16 } else { 68i16 };
+    let row_step = if layout.portrait { 66i16 } else { 68i16 };
 
     for (visible_idx, index) in (start..end).enumerate() {
         let row_index = app_core::settings_row_index(index, true);
@@ -1451,46 +1755,33 @@ fn render_settings(
             continue;
         };
         let row_top = row_y0 + (visible_idx as i16) * row_step;
-        let ctrl_rect = if layout.portrait {
-            let label_y = row_top + 28;
-            draw_text(
+        let label_y = row_top + if layout.portrait { 38 } else { 40 };
+        draw_text(
+            fb,
+            literata(FontStyle::Regular),
+            setting_row_label(key),
+            layout.content_x,
+            label_y,
+            false,
+        );
+        if layout.portrait && visible_idx + 1 < end - start {
+            hline(
                 fb,
-                literata(FontStyle::Regular),
-                setting_row_label(key),
                 layout.content_x,
-                label_y,
-                false,
+                row_top + row_step - 3,
+                layout.content_width(),
             );
-            if visible_idx + 1 < end - start {
-                hline(fb, layout.content_x, row_top + 118, layout.content_width());
-            }
-            Rect::new(
-                layout.content_x as u16,
-                (row_top + 48) as u16,
-                layout.content_width() as u16,
-                ROW_H as u16,
-            )
-        } else {
-            draw_text(
-                fb,
-                literata(FontStyle::Regular),
-                setting_row_label(key),
-                layout.content_x,
-                row_top + 40,
-                false,
-            );
-            let ctrl_w = match key {
-                SettingKey::RefreshPolicy => 436,
-                SettingKey::FontWeight | SettingKey::Alignment => 272,
-                _ => 344,
-            };
-            Rect::new(
-                (layout.content_right - ctrl_w) as u16,
-                (row_top + 6) as u16,
-                ctrl_w as u16,
-                ROW_H as u16,
-            )
+        }
+        let ctrl_w = match key {
+            SettingKey::RefreshPolicy => (layout.content_width() - 96).min(436),
+            _ => (layout.content_width() - 144).min(344),
         };
+        let ctrl_rect = Rect::new(
+            (layout.content_right - ctrl_w) as u16,
+            (row_top + if layout.portrait { 4 } else { 6 }) as u16,
+            ctrl_w as u16,
+            ROW_H as u16,
+        );
         draw_setting_control(fb, shell, key, ctrl_rect, hit_map);
     }
 
@@ -1761,19 +2052,40 @@ fn draw_segments(
     options: &[(&str, SettingValue, bool)],
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    let gap = 8u16;
+    let gap = if rect.w < 360 { 4u16 } else { 8u16 };
     let n = options.len() as u16;
     let total_gap = gap * n.saturating_sub(1);
-    let seg_w = (rect.w.saturating_sub(total_gap)) / n.max(1);
+    let avail = rect.w.saturating_sub(total_gap);
+    let equal_w = avail / n.max(1);
     let font = literata_small(FontStyle::Regular);
+    let max_label_w = options
+        .iter()
+        .map(|&(label, _, _)| measure_text(font, label))
+        .max()
+        .unwrap_or(0);
+
+    let mut widths = [equal_w; 4];
+    if max_label_w + 12 > equal_w && options.len() <= widths.len() {
+        let mut sum_w = 0u16;
+        for (idx, &(label, _, _)) in options.iter().enumerate() {
+            let min_w = (measure_text(font, label) + 16).max(56);
+            widths[idx] = min_w;
+            sum_w = sum_w.saturating_add(min_w);
+        }
+        let extra = avail.saturating_sub(sum_w) / n.max(1);
+        for w in widths.iter_mut().take(options.len()) {
+            *w = (*w + extra).max(56);
+        }
+    }
+
+    let mut sx = rect.x;
     for (idx, &(label, value, active)) in options.iter().enumerate() {
-        let sx = rect.x + (seg_w + gap) * idx as u16;
-        let w = if idx + 1 == options.len() {
+        let seg_w = if idx + 1 == options.len() {
             (rect.x + rect.w).saturating_sub(sx)
         } else {
-            seg_w
+            widths.get(idx).copied().unwrap_or(equal_w)
         };
-        let seg_rect = Rect::new(sx, rect.y, w, rect.h);
+        let seg_rect = Rect::new(sx, rect.y, seg_w, rect.h);
         draw_box_button(fb, seg_rect, font, label, active, false);
         if !active {
             push_target(
@@ -1781,6 +2093,7 @@ fn draw_segments(
                 HitTarget::tap_only(seg_rect, UiAction::SetSetting { key, value }),
             );
         }
+        sx = sx.saturating_add(seg_w + gap);
     }
 }
 
@@ -1793,8 +2106,8 @@ fn draw_stepper(
     next: Option<SettingValue>,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    let btn_w = 64u16;
-    let gap = 8u16;
+    let btn_w = if rect.w < 320 { 56u16 } else { 64u16 };
+    let gap = if rect.w < 320 { 6u16 } else { 8u16 };
     let prev_rect = Rect::new(rect.x, rect.y, btn_w, rect.h);
     let next_rect = Rect::new(
         (rect.x + rect.w).saturating_sub(btn_w),
@@ -2097,7 +2410,8 @@ struct ReadingHubLayout {
 impl ReadingHubLayout {
     const HEADER_H: u16 = 56;
     const CHAPTER_H: u16 = 56;
-    const ACTION_H: u16 = 60;
+    const ACTION_H_PORTRAIT: u16 = 60;
+    const ACTION_H_LANDSCAPE: u16 = 56;
     const CLOSE_W: u16 = 96;
 
     const fn for_frame(fw: u16, fh: u16) -> Self {
@@ -2110,22 +2424,23 @@ impl ReadingHubLayout {
                 496
             }
         } else {
-            let avail = fw.saturating_sub(80);
-            if avail < 720 {
+            let avail = fw.saturating_sub(48);
+            if avail < 752 {
                 avail
             } else {
-                720
+                752
             }
         };
         let x0 = (fw.saturating_sub(card_w)) / 2;
-        let progress_h: u16 = if portrait { 104 } else { 96 };
-        let actions_h: u16 = if portrait {
-            Self::ACTION_H * 2
+        let progress_h: u16 = if portrait { 92 } else { 64 };
+        let action_h = if portrait {
+            Self::ACTION_H_PORTRAIT
         } else {
-            Self::ACTION_H
+            Self::ACTION_H_LANDSCAPE
         };
+        let actions_h: u16 = if portrait { action_h * 2 } else { action_h };
         let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h;
-        let bottom_margin: u16 = if portrait { 28 } else { 24 };
+        let bottom_margin: u16 = if portrait { 28 } else { 16 };
         let top = fh.saturating_sub(bottom_margin + card_h);
 
         let card = Rect::new(x0, top, card_w, card_h);
@@ -2148,14 +2463,14 @@ impl ReadingHubLayout {
         let actions_top = chapter_top + Self::CHAPTER_H;
         let actions = if portrait {
             [
-                Rect::new(x0, actions_top, half_w, Self::ACTION_H),
-                Rect::new(x0 + half_w, actions_top, card_w - half_w, Self::ACTION_H),
-                Rect::new(x0, actions_top + Self::ACTION_H, half_w, Self::ACTION_H),
+                Rect::new(x0, actions_top, half_w, action_h),
+                Rect::new(x0 + half_w, actions_top, card_w - half_w, action_h),
+                Rect::new(x0, actions_top + action_h, half_w, action_h),
                 Rect::new(
                     x0 + half_w,
-                    actions_top + Self::ACTION_H,
+                    actions_top + action_h,
                     card_w - half_w,
-                    Self::ACTION_H,
+                    action_h,
                 ),
             ]
         } else {
@@ -2165,10 +2480,10 @@ impl ReadingHubLayout {
             let c3 = x0 + (card_w * 3) / 4;
             let c4 = x0 + card_w;
             [
-                Rect::new(c0, actions_top, c1 - c0, Self::ACTION_H),
-                Rect::new(c1, actions_top, c2 - c1, Self::ACTION_H),
-                Rect::new(c2, actions_top, c3 - c2, Self::ACTION_H),
-                Rect::new(c3, actions_top, c4 - c3, Self::ACTION_H),
+                Rect::new(c0, actions_top, c1 - c0, action_h),
+                Rect::new(c1, actions_top, c2 - c1, action_h),
+                Rect::new(c2, actions_top, c3 - c2, action_h),
+                Rect::new(c3, actions_top, c4 - c3, action_h),
             ]
         };
 
@@ -2320,9 +2635,6 @@ pub(crate) fn render_reading_hub(
     let prog_top = layout.progress_band.y as i16;
     let pad_x = 20i16;
     let inner_w = (w - pad_x * 2).max(40);
-    let ch_y = prog_top + if layout.portrait { 30 } else { 28 };
-    let prog_y = ch_y + 28;
-    let track_y = prog_y + if layout.portrait { 24 } else { 20 };
 
     let mut ch_buf = [0u8; 32];
     let ch_text = if hub.place_pending {
@@ -2335,11 +2647,26 @@ pub(crate) fn render_reading_hub(
         push_usize(&mut ch_buf, &mut c, usize::from(hub.chapter_index) + 1);
         text_in(&ch_buf, c)
     };
-    draw_end_truncated(fb, italic, ch_text, x0 + pad_x, ch_y, inner_w as usize);
-
     let mut prog_buf = [0u8; 96];
     let prog_text = format_reading_hub_progress(hub, &mut prog_buf);
-    draw_end_truncated(fb, small, prog_text, x0 + pad_x, prog_y, inner_w as usize);
+
+    let track_y = if layout.portrait {
+        let ch_y = prog_top + 26;
+        let prog_y = ch_y + 24;
+        draw_end_truncated(fb, italic, ch_text, x0 + pad_x, ch_y, inner_w as usize);
+        draw_end_truncated(fb, small, prog_text, x0 + pad_x, prog_y, inner_w as usize);
+        prog_y + 20
+    } else {
+        let text_y = prog_top + 26;
+        let prog_max_w = (inner_w / 2).max(120);
+        let prog_shown = fit_text(small, prog_text, prog_max_w as u16);
+        let prog_w = measure_text(small, prog_shown) as i16;
+        let prog_x = x1 - pad_x - prog_w;
+        draw_text(fb, small, prog_shown, prog_x, text_y, false);
+        let ch_max_w = (prog_x - 16 - (x0 + pad_x)).max(40) as usize;
+        draw_end_truncated(fb, italic, ch_text, x0 + pad_x, text_y, ch_max_w);
+        prog_top + 46
+    };
 
     if !hub.place_pending {
         if let (Some(cur), Some(tot)) = (hub.page_current, hub.page_total) {
@@ -2399,7 +2726,7 @@ pub(crate) fn render_reading_hub(
     let aa_font = literata(FontStyle::Regular);
     let aa_w = measure_text(aa_font, "Aa") as i16;
     let aa_x = aa_rect.x as i16 + (aa_rect.w as i16 - aa_w) / 2;
-    let aa_y = aa_rect.y as i16 + 38;
+    let aa_y = aa_rect.y as i16 + (aa_rect.h as i16 + 16) / 2;
     draw_text(fb, aa_font, "Aa", aa_x, aa_y, false);
     mute_rect(
         fb,
@@ -2768,19 +3095,22 @@ mod tests {
             assert_eq!(map.len(), 1);
 
             // 2. Library live, nested folder, partial last page, sheet, details, busy, rescan
+            let layout = TouchLayout::for_orientation(orientation);
             let mut lib = base_touch_shell(orientation);
             lib.view = UiView::Library;
             lib.library_entries = &lib_rows;
             lib.library_total = 12;
-            lib.touch_viewport_start = 10;
+            lib.touch_viewport_start = if layout.portrait { 11 } else { 6 };
             lib.library_window_start = 0;
             lib.touch_library_in_folder = true;
             lib.library_folder = "Long Nested Folder Name";
             crate::render::render_shell_with_hit_map(&mut fb, &lib, &mut map);
             assert_map_invariants(&map, "Library partial");
             max_targets = max_targets.max(map.len());
-            // Page 2 has 2 rows (10, 11) + header Up + Prev = 4 targets, Next disabled.
-            assert_eq!(map.len(), 4);
+            // Last page has 1 row in portrait (row 11) or 6 rows in landscape (rows 6..11)
+            // plus header Up and Prev, with Next disabled.
+            let expected_targets = if layout.portrait { 3 } else { 8 };
+            assert_eq!(map.len(), expected_targets);
             assert!(map
                 .targets()
                 .iter()
@@ -2956,15 +3286,76 @@ mod tests {
     #[test]
     fn settings_button_labels_do_not_clip_and_rescan_redraw_matches_initial_frame() {
         let small = literata_small(FontStyle::Regular);
-        let min_seg_w = 136u16; // portrait 480: (424 - 16) / 3 = 136 px
+        let label_font = literata(FontStyle::Regular);
+
+        // X4 Portrait (content_width = 432) single-row label clearance and pill widths.
+        for (label, min_room) in [
+            ("Refresh", 96u16),
+            ("Type weight", 144u16),
+            ("Line spacing", 144u16),
+        ] {
+            let lw = measure_text(label_font, label);
+            assert!(
+                lw + 12 <= min_room,
+                "label {label:?} width {lw} does not leave 12px clearance in {min_room}px"
+            );
+        }
+
+        let stepper_val_font = literata(FontStyle::Italic);
+        let stepper_val_w = 288u16 - 2 * 56 - 2 * 6; // 164px on X4 Portrait
+        for val in [
+            "merriweather",
+            "buttons down",
+            "buttons right",
+            "placeholder",
+            "suppress",
+        ] {
+            let vw = measure_text(stepper_val_font, val);
+            assert!(
+                vw <= stepper_val_w,
+                "stepper value {val:?} width {vw} exceeds X4 Portrait slot {stepper_val_w}"
+            );
+        }
+
+        // RefreshPolicy on X4 Portrait (ctrl_w = 432 - 96 = 336, gap = 4) distributes
+        // proportional widths so every label fits with >= 12px horizontal padding.
+        let mut fb = Framebuffer::new();
+        fb.set_frame(display::fb::FbFrame::Portrait);
+        let mut refresh_map = HitMap::EMPTY;
+        draw_setting_control(
+            &mut fb,
+            &base_touch_shell(UiOrientation::PortraitButtonsLeft),
+            SettingKey::RefreshPolicy,
+            Rect::new(120, 400, 336, ROW_H as u16),
+            &mut Some(&mut refresh_map),
+        );
+        // Active pill ("Full on wake") is not in refresh_map; active width = 336 - 2*4 - inactive_sum.
+        let inactive_w: u16 = refresh_map.targets().iter().map(|t| t.bounds.w).sum();
+        let active_w = 336u16.saturating_sub(8 + inactive_w);
+        assert!(active_w >= 56);
+        let full_on_wake_w = measure_text(small, "Full on wake");
+        assert!(
+            full_on_wake_w <= active_w.saturating_sub(12),
+            "Full on wake width {full_on_wake_w} exceeds pill room {}",
+            active_w.saturating_sub(12)
+        );
+        for t in refresh_map.targets() {
+            assert!(t.bounds.w >= 56);
+        }
+
+        let two_seg_w = (288u16 - 4) / 2; // FontWeight / Alignment on X4 Portrait: 142px
+        for label in ["Regular", "Heavier", "Justified", "Left"] {
+            let w = measure_text(small, label);
+            assert!(
+                w <= two_seg_w.saturating_sub(12),
+                "label {label:?} width {w} exceeds segment room {}",
+                two_seg_w - 12
+            );
+        }
+        let min_seg_w = 136u16; // Wireless full-width control strip
         for label in [
             "Fast only",
-            "Full on wake",
             "Every ten",
-            "Regular",
-            "Heavier",
-            "Justified",
-            "Left",
             "Set up",
             "Connect",
             "Forget",
@@ -2979,6 +3370,31 @@ mod tests {
                 "label {label:?} width {w} exceeds segment room {}",
                 min_seg_w - 12
             );
+        }
+
+        // Long Home author in Landscape must stay strictly left of the column divider (`div_x`).
+        let mut home_land = base_touch_shell(UiOrientation::LandscapeButtonsBottom);
+        home_land.view = UiView::Home;
+        home_land.active_book.author = "William Wordsworth and Samuel Taylor Coleridge";
+        let mut home_fb = Framebuffer::new();
+        home_fb.set_frame(display::fb::FbFrame::Landscape);
+        let mut home_map = HitMap::EMPTY;
+        crate::render::render_shell_with_hit_map(&mut home_fb, &home_land, &mut home_map);
+        let land_layout = TouchLayout::for_orientation(UiOrientation::LandscapeButtonsBottom);
+        let left_w = (i32::from(land_layout.content_width()) * 58 / 100) as i16;
+        let div_x = land_layout.content_x + left_w + 24;
+        let mid_y = (64 + (land_layout.frame_height - DOCK_H)) / 2;
+        let author_y = (mid_y - 16) + 38;
+        let small_font = literata_small(FontStyle::Regular);
+        let gap_top = (author_y - i16::from(small_font.baseline)) as u16;
+        let gap_bottom = author_y as u16;
+        for y in gap_top..=gap_bottom {
+            for x in (land_layout.content_x + left_w + 1) as u16..div_x as u16 {
+                assert!(
+                    home_fb.pixel(usize::from(x), usize::from(y)),
+                    "Home landscape author leaked into divider gap at ({x}, {y})"
+                );
+            }
         }
 
         // Verify TouchFirst rescan progress redraw matches full render at 50% and hit map matches.

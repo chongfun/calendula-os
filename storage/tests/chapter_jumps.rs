@@ -1354,16 +1354,16 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     device.settle();
     assert_eq!(device.app.view, AppView::Chapters);
 
-    // Keep selection = 2 while TouchFirst viewport moves to 280 in portrait.
+    // Keep selection = 2 while TouchFirst viewport moves to 275 in portrait (25 * 11).
     device.app.orientation = app_core::DisplayOrientation::PortraitButtonsLeft;
     device.app.selection = 2;
-    device.app.touch_viewport_start = 280;
+    device.app.touch_viewport_start = 275;
     let rows = app_core::touch_toc_visible_rows(true);
     assert!(storage::book_build::ensure_toc_viewport(
         &mut device.card,
         &mut device.store,
         0,
-        280,
+        275,
         rows,
         device.app.chapters_expanded,
         true,
@@ -1390,13 +1390,13 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     }; storage::views::MAX_UI_CHAPTERS];
     let model =
         storage::views::ui_model(request, &device.store, &mut library_entries, &mut chapters);
-    let first_idx = 280usize
+    let first_idx = 275usize
         .checked_sub(usize::from(model.chapters_window_start))
-        .expect("window covers chapter 280");
-    assert_eq!(model.chapters[first_idx].chapter, 280);
-    assert_eq!(model.chapters[first_idx].title, "Chapter 281");
+        .expect("window covers chapter 275");
+    assert_eq!(model.chapters[first_idx].chapter, 275);
+    assert_eq!(model.chapters[first_idx].title, "Chapter 276");
 
-    // Independently prove chapter 280's title is rendered: changing only that
+    // Independently prove chapter 275's title is rendered: changing only that
     // resident title must change the framebuffer, not merely the row action.
     // Then tap row 0 to check the reducer independently.
     let mut fb = display::fb::Framebuffer::new();
@@ -1419,7 +1419,7 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
     assert_ne!(
         fb.bytes(),
         changed_frame.bytes(),
-        "chapter 280 must be drawn"
+        "chapter 275 must be drawn"
     );
     let row0 = hit_map
         .targets()
@@ -1437,7 +1437,7 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
         .expect("rendered row 0 touch target");
     device.touch(row0);
     assert_eq!(device.app.view, AppView::Reading);
-    assert_eq!(device.app.chapter, 280);
+    assert_eq!(device.app.chapter, 275);
 }
 
 #[test]

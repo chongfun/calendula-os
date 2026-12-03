@@ -3004,7 +3004,6 @@ mod tests {
             app_core::SettingKey::FontSize,
             app_core::SettingValue::FontSize(display::font::FontSize::Large),
         );
-        tap_target(&mut emu, &mut now, UiAction::ListPageNext);
         tap_setting_target(
             &mut emu,
             &mut now,
@@ -3087,12 +3086,21 @@ mod tests {
             &mut now,
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
+        let home_row_y = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(UiAction::Home) => Some(t.bounds.y),
+                _ => None,
+            })
+            .expect("Home target in hub");
         let swallow = emu
             .displayed_hit_map
             .targets()
             .iter()
-            .find(|t| t.tap.is_none() && t.long_press.is_none())
-            .expect("swallow target in hub")
+            .find(|t| t.bounds.y == home_row_y && t.tap.is_none() && t.long_press.is_none())
+            .expect("Aa swallow target on hub Home row")
             .bounds;
         let r_swallow = emu.refresh_count;
         let sx = u32::from(swallow.x + swallow.w / 2);

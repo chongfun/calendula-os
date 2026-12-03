@@ -6065,13 +6065,13 @@ mod tests {
             file_name: "",
         }; 15];
 
-        // Landscape Library shows 5 rows/page at viewport start 10 (5 rows total on page 3).
+        // Landscape Library shows 6 rows/page at viewport start 6 (6 rows total on page 2).
         let lib_shell = UiShell {
             view: UiView::Library,
             input_model: crate::UiInputModel::TouchFirst,
-            touch_viewport_start: 10,
-            library_entries: &lib_entries[10..],
-            library_window_start: 10,
+            touch_viewport_start: 6,
+            library_entries: &lib_entries[6..],
+            library_window_start: 6,
             library_total: 15,
             library_move_pending: false,
             library_rescanning: false,
@@ -6091,10 +6091,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(lib_rows, vec![0, 1, 2, 3, 4]);
+        assert_eq!(lib_rows, vec![0, 1, 2, 3, 4, 5]);
 
         // Deliver the rendered first-row tap action to ReaderState with inherited
-        // selection = 2 and verify TouchFirst resolves against touch_viewport_start = 10.
+        // selection = 2 and verify TouchFirst resolves against touch_viewport_start = 6.
         let first_action = map
             .targets()
             .iter()
@@ -6116,7 +6116,7 @@ mod tests {
         lib_state.library_count = 15;
         lib_state.library_books = 15;
         lib_state.selection = 2;
-        lib_state.touch_viewport_start = 10;
+        lib_state.touch_viewport_start = 6;
         let chosen = lib_state.apply_input(
             app_core::ReducerContext::new(1, 3),
             app_core::InputEvent::Touch {
@@ -6124,7 +6124,7 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(chosen.selection, 10);
+        assert_eq!(chosen.selection, 6);
         let previous = map
             .targets()
             .iter()
@@ -6141,7 +6141,7 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(paged.touch_viewport_start, 5);
+        assert_eq!(paged.touch_viewport_start, 0);
 
         // With 15 resident entries (window_start = 0) and TouchFirst viewport at 10,
         // rows 10..14 are rendered regardless of stale selection = 2.
@@ -6208,7 +6208,7 @@ mod tests {
         assert_eq!(toc_rows, vec![0, 1, 2, 3, 4, 5]);
 
         // Deep portrait Chapters with collapsed earlier subsection (5) + expanded chapter 128
-        // at touch_viewport_start = 130 aligns rendered row 1 with physical chapter 132.
+        // at touch_viewport_start = 132 aligns rendered row 1 with physical chapter 134.
         let mut deep_subs = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
         deep_subs[0] |= 1 << 5;
         deep_subs[129 / 8] |= 1 << (129 % 8);
@@ -6222,7 +6222,7 @@ mod tests {
             expanded: false,
             is_subsection: false,
             chapter: 0,
-        }; 10];
+        }; 12];
         for (idx, item) in deep_items.iter_mut().enumerate() {
             let phys = 127 + idx;
             item.chapter = phys as u16;
@@ -6235,8 +6235,8 @@ mod tests {
         let deep_toc_shell = UiShell {
             view: UiView::Chapters,
             input_model: crate::UiInputModel::TouchFirst,
-            touch_viewport_start: 130,
-            selection: 132,
+            touch_viewport_start: 132,
+            selection: 134,
             chapters: &deep_items,
             chapters_window_start: 127,
             chapters_total: 150,
@@ -6276,8 +6276,8 @@ mod tests {
         toc_state.sd_chapter_count = 150;
         toc_state.sd_chapter_subsections = deep_subs;
         toc_state.chapters_expanded = Some(128);
-        toc_state.selection = 132;
-        toc_state.touch_viewport_start = 130;
+        toc_state.selection = 134;
+        toc_state.touch_viewport_start = 132;
         let jumped = toc_state.apply_input(
             app_core::ReducerContext::new(1, 3),
             app_core::InputEvent::Touch {
@@ -6285,9 +6285,9 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(jumped.chapter, 132);
+        assert_eq!(jumped.chapter, 134);
 
-        // Settings page 2 shows five semantic controls, skipping Front buttons.
+        // Landscape Settings page 2 shows five semantic controls, skipping Front buttons.
         let settings_shell = UiShell {
             view: UiView::Settings,
             input_model: crate::UiInputModel::TouchFirst,
@@ -6295,9 +6295,9 @@ mod tests {
             frontlight_available: true,
             library_move_pending: false,
             library_rescanning: false,
-            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+            ..rescan_shell(UiOrientation::LandscapeButtonsBottom, None)
         };
-        fb.set_frame(display::fb::FbFrame::Portrait);
+        fb.set_frame(display::fb::FbFrame::Landscape);
         render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
         let mut settings_keys: Vec<app_core::SettingKey> = map
             .targets()
@@ -6319,6 +6319,7 @@ mod tests {
             .expect("touch Settings previous-page footer");
         let mut state = app_core::ReaderState::boot();
         state.input_model = app_core::UiInputModel::TouchFirst;
+        state.orientation = app_core::DisplayOrientation::LandscapeButtonsBottom;
         state.view = app_core::AppView::Settings;
         state.frontlight_available = true;
         state.touch_viewport_start = 5;
@@ -6346,5 +6347,33 @@ mod tests {
                 .any(|t| matches!(t.tap, Some(UiAction::LegacyButton(_)))),
             "TouchFirst Settings must not emit LegacyButton targets"
         );
+
+        // Portrait Settings fits all 10 semantic controls (9 without Frontlight, plus
+        // FrontButtons when Frontlight is off, or 10 with Frontlight on).
+        let portrait_settings = UiShell {
+            view: UiView::Settings,
+            input_model: crate::UiInputModel::TouchFirst,
+            touch_viewport_start: 0,
+            frontlight_available: true,
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+        };
+        fb.set_frame(display::fb::FbFrame::Portrait);
+        render_shell_with_hit_map(&mut fb, &portrait_settings, &mut map);
+        let mut portrait_keys: Vec<app_core::SettingKey> = map
+            .targets()
+            .iter()
+            .filter_map(|t| match t.tap {
+                Some(UiAction::SetSetting { key, .. }) => Some(key),
+                _ => None,
+            })
+            .collect();
+        portrait_keys.dedup();
+        assert_eq!(portrait_keys.len(), 10);
+        assert!(!map
+            .targets()
+            .iter()
+            .any(|t| matches!(t.tap, Some(UiAction::ListPagePrev | UiAction::ListPageNext))));
     }
 }

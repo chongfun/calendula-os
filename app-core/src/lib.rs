@@ -80,24 +80,28 @@ pub const fn list_scroll_start(selection: usize, total: usize, rows: usize) -> u
 /// Number of Library rows shown per aligned page under [`UiInputModel::TouchFirst`].
 pub const fn touch_library_visible_rows(portrait: bool) -> usize {
     if portrait {
-        10
+        11
     } else {
-        5
+        6
     }
 }
 
 /// Number of Contents rows shown per aligned page under [`UiInputModel::TouchFirst`].
 pub const fn touch_toc_visible_rows(portrait: bool) -> usize {
     if portrait {
-        10
+        11
     } else {
         6
     }
 }
 
 /// Number of Settings rows shown per aligned page under [`UiInputModel::TouchFirst`].
-pub const fn touch_settings_visible_rows(_portrait: bool) -> usize {
-    5
+pub const fn touch_settings_visible_rows(portrait: bool) -> usize {
+    if portrait {
+        10
+    } else {
+        5
+    }
 }
 
 /// Number of settings offered by the selected interaction model.
@@ -14521,11 +14525,11 @@ mod tests {
 
     #[test]
     fn touch_viewport_paging_helpers_cover_capacities_and_boundaries() {
-        assert_eq!(touch_library_visible_rows(true), 10);
-        assert_eq!(touch_library_visible_rows(false), 5);
-        assert_eq!(touch_toc_visible_rows(true), 10);
+        assert_eq!(touch_library_visible_rows(true), 11);
+        assert_eq!(touch_library_visible_rows(false), 6);
+        assert_eq!(touch_toc_visible_rows(true), 11);
         assert_eq!(touch_toc_visible_rows(false), 6);
-        assert_eq!(touch_settings_visible_rows(true), 5);
+        assert_eq!(touch_settings_visible_rows(true), 10);
         assert_eq!(touch_settings_visible_rows(false), 5);
 
         // Empty list stays at page 1 of 1 with start 0.
@@ -14559,13 +14563,13 @@ mod tests {
     #[cfg(feature = "touch-ui")]
     #[test]
     fn touch_first_library_pagination_nested_folder_and_reanchor() {
-        let mut state = in_library(0, 23);
+        let mut state = in_library(0, 24);
         state.input_model = UiInputModel::TouchFirst;
         state.library_books = 20;
         state.orientation = DisplayOrientation::PortraitButtonsLeft;
         state.touch_viewport_start = 0;
 
-        // Paging advances 0 -> 10 -> 20 and does not wrap past 20.
+        // Paging advances 0 -> 11 -> 22 and does not wrap past 22.
         let p2 = state.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14573,8 +14577,8 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(p2.touch_viewport_start, 10);
-        assert_eq!(p2.selection, 10);
+        assert_eq!(p2.touch_viewport_start, 11);
+        assert_eq!(p2.selection, 11);
         let p3 = p2.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14582,7 +14586,7 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(p3.touch_viewport_start, 20);
+        assert_eq!(p3.touch_viewport_start, 22);
         let clamped_end = p3.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14590,11 +14594,11 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(clamped_end.touch_viewport_start, 20);
+        assert_eq!(clamped_end.touch_viewport_start, 22);
 
         // A restored folder row is not necessarily the first row on its page.
         let mut anchored = p3;
-        anchored.selection = 21;
+        anchored.selection = 23;
         let unchanged = anchored.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14604,7 +14608,7 @@ mod tests {
         );
         assert_eq!(unchanged, anchored);
 
-        // Tap folder row 1 on page 3 (20 + 1 = index 21, which is a folder).
+        // Tap folder row 1 on page 3 (22 + 1 = index 23, which is a folder).
         let entering = p3.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14616,7 +14620,7 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(entering.selection, 21);
+        assert_eq!(entering.selection, 23);
         let req_id = entering.library_browse.request_id().expect("choosing");
         let in_subfolder = entering.apply_library_event(
             CTX,
@@ -14632,11 +14636,11 @@ mod tests {
         assert_eq!(in_subfolder.library_depth, 1);
         assert_eq!(in_subfolder.selection, 14);
         assert_eq!(
-            in_subfolder.touch_viewport_start, 10,
+            in_subfolder.touch_viewport_start, 11,
             "FolderListed re-anchors TouchFirst viewport to selection"
         );
 
-        // Rotating to landscape (5 rows/page) re-anchors 14 -> 10.
+        // Rotating to landscape (6 rows/page) re-anchors 14 -> 12.
         let mut flipped = in_subfolder;
         flipped.selection = 14;
         let flipped = flipped.apply_input(
@@ -14656,22 +14660,21 @@ mod tests {
         ));
         assert_eq!(leaving.view, AppView::Library);
 
-        // Landscape orientation directly re-anchors Library viewport when toggled via Settings?
-        // Verify reanchor helper when switching portrait <-> landscape in Library.
+        // Verify reanchor helper when switching portrait <-> landscape in Library (6 rows/page).
         let mut lnd = in_subfolder;
         lnd.orientation = DisplayOrientation::LandscapeButtonsBottom;
         lnd.selection = 7;
         lnd.reanchor_touch_viewport(CTX);
-        assert_eq!(lnd.touch_viewport_start, 5);
+        assert_eq!(lnd.touch_viewport_start, 6);
     }
 
     #[cfg(feature = "touch-ui")]
     #[test]
     fn touch_first_library_shrink_and_unreadable_clamp_viewport() {
-        let mut state = in_library(20, 23);
+        let mut state = in_library(22, 24);
         state.input_model = UiInputModel::TouchFirst;
         state.orientation = DisplayOrientation::PortraitButtonsLeft;
-        state.touch_viewport_start = 20;
+        state.touch_viewport_start = 22;
 
         let shrunk = state.apply_library_event(
             CTX,
@@ -14681,7 +14684,7 @@ mod tests {
             },
         );
         assert_eq!(shrunk.selection, 13);
-        assert_eq!(shrunk.touch_viewport_start, 10);
+        assert_eq!(shrunk.touch_viewport_start, 11);
         let next = InputEvent::Touch {
             action: touch::UiAction::ListPageNext,
             frame_epoch: 0,
@@ -14740,25 +14743,25 @@ mod tests {
         );
         assert_eq!(toc.view, AppView::Chapters);
         assert_eq!(toc.selection, 128);
-        // Chapters 129..131 are collapsed, so visible indices before 128 are 0..128 (128 items).
-        assert_eq!(toc.touch_viewport_start, 120);
+        // Chapters 129..131 are collapsed, so visible indices before 128 are 0..128 (128 items -> 121..132).
+        assert_eq!(toc.touch_viewport_start, 121);
 
-        // Tap chevron on row 8 (visible 120 + 8 = physical 128) to expand subsections.
+        // Tap chevron on row 7 (visible 121 + 7 = physical 128) to expand subsections.
         let expanded = toc.apply_input(
             CTX,
             InputEvent::Touch {
                 action: touch::UiAction::ListRow {
                     view: AppView::Chapters,
-                    row: 8,
+                    row: 7,
                     toggle_expand: true,
                 },
                 frame_epoch: 0,
             },
         );
         assert_eq!(expanded.chapters_expanded, Some(128));
-        assert_eq!(expanded.touch_viewport_start, 120);
+        assert_eq!(expanded.touch_viewport_start, 121);
 
-        // Advance to next TOC page (130): row 0 is subsection 130 (visible 128 + 2 = 130).
+        // Advance to next TOC page (132): row 0 is physical 132, row 1 is physical 133.
         let paged = expanded.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14766,7 +14769,7 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(paged.touch_viewport_start, 130);
+        assert_eq!(paged.touch_viewport_start, 132);
         let jumped = paged.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14779,7 +14782,7 @@ mod tests {
             },
         );
         assert_eq!(jumped.view, AppView::Reading);
-        assert_eq!(jumped.chapter, 131);
+        assert_eq!(jumped.chapter, 133);
 
         // Collapsing while anchored past chapter 128 re-anchors cleanly.
         let collapsed = expanded.apply_input(
@@ -14787,14 +14790,14 @@ mod tests {
             InputEvent::Touch {
                 action: touch::UiAction::ListRow {
                     view: AppView::Chapters,
-                    row: 8,
+                    row: 7,
                     toggle_expand: true,
                 },
                 frame_epoch: 0,
             },
         );
         assert_eq!(collapsed.chapters_expanded, None);
-        assert_eq!(collapsed.touch_viewport_start, 120);
+        assert_eq!(collapsed.touch_viewport_start, 121);
     }
 
     #[cfg(feature = "touch-ui")]
@@ -14853,7 +14856,7 @@ mod tests {
             },
         );
         assert_eq!(paged_after_done.library_menu, LibraryMenu::None);
-        assert_eq!(paged_after_done.touch_viewport_start, 10);
+        assert_eq!(paged_after_done.touch_viewport_start, 11);
 
         // Active LibraryBrowse wait blocks row taps & sheet, but HomeTap/Back cancels to Idle in Library.
         let mut browsing = base;
@@ -15258,6 +15261,18 @@ mod tests {
                 settings_item_count_for_model(available, true),
                 if available { 10 } else { 8 }
             );
+            // Portrait fits all 8/10 controls on page 1 without wrapping.
+            assert_eq!(tap(state, touch::UiAction::ListPageNext), state);
+            assert_eq!(
+                tap(
+                    state,
+                    touch::UiAction::ActivateSetting(SettingKey::FrontButtons)
+                ),
+                state
+            );
+
+            // Landscape shows 5 settings/page so page 2 starts at index 5.
+            state.orientation = DisplayOrientation::LandscapeButtonsBottom;
             let paged = tap(state, touch::UiAction::ListPageNext);
             assert_eq!(paged.touch_viewport_start, 5);
             assert_eq!(tap(paged, touch::UiAction::ListPageNext), paged);
@@ -15313,7 +15328,7 @@ mod tests {
                 frame_epoch: 0,
             },
         );
-        assert_eq!(paged.touch_viewport_start, 10);
+        assert_eq!(paged.touch_viewport_start, 11);
         assert_eq!(paged.library_return_origin, ReturnOrigin::Reading);
 
         let rollback = paged.open_rollback();
@@ -15330,7 +15345,7 @@ mod tests {
 
         let restored = returning.restore_after_failed_open(rollback);
         assert_eq!(restored.view, AppView::Library);
-        assert_eq!(restored.touch_viewport_start, 10);
+        assert_eq!(restored.touch_viewport_start, 11);
         assert_eq!(restored.library_return_origin, ReturnOrigin::Reading);
 
         // Retrying Back after rollback still returns to Reading.
@@ -15343,8 +15358,10 @@ mod tests {
         );
         assert_eq!(retried.view, AppView::Reading);
 
-        // Reading -> Settings -> refused reopen restores SettingsReturnOrigin::Reading.
-        let in_settings = reading_state.apply_input(
+        // Reading (Landscape) -> Settings -> page 2 -> refused reopen restores SettingsReturnOrigin::Reading.
+        let mut landscape_reading = reading_state;
+        landscape_reading.orientation = DisplayOrientation::LandscapeButtonsBottom;
+        let in_settings = landscape_reading.apply_input(
             CTX,
             InputEvent::Touch {
                 action: touch::UiAction::OpenView(AppView::Settings),
@@ -15618,13 +15635,13 @@ mod tests {
         );
         lib.library_count = 35;
         lib.library_books = 20;
-        lib.selection = 20;
-        lib.touch_viewport_start = 20;
+        lib.selection = 22;
+        lib.touch_viewport_start = 22;
 
         // Start opening a folder, then cancel via HomeTap so Library stays open and Idle.
         lib.library_request_seq = 10;
         lib.library_browse = LibraryBrowse::Choosing {
-            index: 20,
+            index: 22,
             request_id: 10,
             browse_epoch: 1,
             rescanning: false,
@@ -15632,7 +15649,7 @@ mod tests {
         let cancelled = lib.apply_input(CTX, InputEvent::home_tap(80));
         assert_eq!(cancelled.view, AppView::Library);
         assert!(cancelled.library_browse.is_idle());
-        assert_eq!(cancelled.touch_viewport_start, 20);
+        assert_eq!(cancelled.touch_viewport_start, 22);
 
         // Late FolderListed for the cancelled move lands in a 35-row folder at selection 0.
         let landed = cancelled.apply_library_event(
@@ -15656,7 +15673,7 @@ mod tests {
         // it or overwrite its cursor/viewport.
         let mut newer = landed;
         newer.selection = 15;
-        newer.touch_viewport_start = 10;
+        newer.touch_viewport_start = 11;
         newer.library_browse = LibraryBrowse::Leaving {
             request_id: 11,
             browse_epoch: 2,
@@ -15674,7 +15691,7 @@ mod tests {
         );
         assert!(!ignored.library_browse.is_idle());
         assert_eq!(ignored.selection, 15);
-        assert_eq!(ignored.touch_viewport_start, 10);
+        assert_eq!(ignored.touch_viewport_start, 11);
     }
 
     #[cfg(feature = "touch-ui")]
@@ -15692,7 +15709,7 @@ mod tests {
             },
         );
         assert_eq!(in_chapters.selection, 12);
-        assert_eq!(in_chapters.touch_viewport_start, 10);
+        assert_eq!(in_chapters.touch_viewport_start, 11);
 
         // Matching ChaptersLoaded shrinks chapter count to 4 and corrects chapter to 2.
         let loaded = in_chapters.apply_library_event(
@@ -15807,13 +15824,13 @@ mod tests {
         );
         lib.library_count = 35;
         lib.library_books = 20;
-        lib.selection = 20;
-        lib.touch_viewport_start = 20;
+        lib.selection = 22;
+        lib.touch_viewport_start = 22;
 
         // Open folder (req 10), cancel with HomeTap, then start pick (req 11).
         lib.library_request_seq = 10;
         lib.library_browse = LibraryBrowse::Choosing {
-            index: 20,
+            index: 22,
             request_id: 10,
             browse_epoch: 1,
             rescanning: false,
@@ -15822,7 +15839,7 @@ mod tests {
         assert!(cancelled.library_browse.is_idle());
         let mut picking = cancelled;
         picking.library_browse = LibraryBrowse::Choosing {
-            index: 21,
+            index: 23,
             request_id: 11,
             browse_epoch: 1,
             rescanning: false,
@@ -15841,8 +15858,8 @@ mod tests {
             },
         );
         assert!(!adopted.library_browse.is_idle());
-        assert_eq!(adopted.selection, 20);
-        assert_eq!(adopted.touch_viewport_start, 20);
+        assert_eq!(adopted.selection, 22);
+        assert_eq!(adopted.touch_viewport_start, 22);
 
         // Pick 11 fails: RowFailed adopts the landed folder's cursor 0 and viewport 0.
         let failed = adopted.apply_library_event(CTX, LibraryEvent::RowFailed { request_id: 11 });
@@ -16139,10 +16156,10 @@ mod tests {
         state.sd_chapter_count = 30;
         state.view = AppView::Chapters;
         state.selection = 1;
-        state.touch_viewport_start = 10;
+        state.touch_viewport_start = 11;
 
         // ChaptersLoaded arrives with the same selection/expansion but total rows expanded:
-        // paged viewport at 10 must stay at 10 rather than snapping back to selection 1.
+        // paged viewport at 11 must stay at 11 rather than snapping back to selection 1.
         let updated = state.apply_library_event(
             CTX,
             LibraryEvent::ChaptersLoaded {
@@ -16156,7 +16173,7 @@ mod tests {
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
             },
         );
-        assert_eq!(updated.touch_viewport_start, 10);
+        assert_eq!(updated.touch_viewport_start, 11);
 
         // If the visible chapter list shrinks so viewport start 10 is past the end,
         // clamp_page_start clamps it to the last valid aligned start (0 for 8 chapters).
@@ -16199,7 +16216,7 @@ mod tests {
         assert_eq!(after.library_return_selection, Some(17));
         assert_eq!(after.abandoned_folder_selection, None);
 
-        // Returning to Library consumes library_return_selection and aligns viewport to 10..20.
+        // Returning to Library consumes library_return_selection and aligns viewport to 11..22.
         let lib = after.apply_input(
             CTX,
             InputEvent::Touch {
@@ -16209,7 +16226,7 @@ mod tests {
         );
         assert_eq!(lib.view, AppView::Library);
         assert_eq!(lib.selection, 17);
-        assert_eq!(lib.touch_viewport_start, 10);
+        assert_eq!(lib.touch_viewport_start, 11);
     }
 
     #[cfg(feature = "touch-ui")]
@@ -16221,7 +16238,7 @@ mod tests {
         origin.library_browse_epoch = 3;
         origin.library_count = 30;
         origin.selection = 24;
-        origin.touch_viewport_start = 20;
+        origin.touch_viewport_start = 22;
         let rollback = origin.open_rollback();
 
         // While opening a book, an abandoned FolderListed arrives from outside Library
@@ -16245,7 +16262,7 @@ mod tests {
         let restored = updated.restore_after_failed_open(rollback);
         assert_eq!(restored.view, AppView::Library);
         assert_eq!(restored.selection, 14);
-        assert_eq!(restored.touch_viewport_start, 10);
+        assert_eq!(restored.touch_viewport_start, 11);
         assert_eq!(restored.library_return_selection, None);
     }
 
@@ -16255,7 +16272,7 @@ mod tests {
         let mut origin = in_library(24, 30);
         origin.input_model = UiInputModel::TouchFirst;
         origin.orientation = DisplayOrientation::PortraitButtonsLeft;
-        origin.touch_viewport_start = 20;
+        origin.touch_viewport_start = 22;
         let rollback = origin.open_rollback();
 
         for count in [14, 0] {
@@ -16276,7 +16293,7 @@ mod tests {
             assert_eq!(restored.selection, count.saturating_sub(1));
             assert_eq!(
                 restored.touch_viewport_start,
-                if count == 0 { 0 } else { 10 }
+                if count == 0 { 0 } else { 11 }
             );
             assert_eq!(
                 restored.apply_input(
@@ -16798,7 +16815,7 @@ mod tests {
         base.sd_chapter_count = 30;
         base.active_book_epoch = Some(base.catalog_epoch);
 
-        // Provisional flat TOC places chapter 12 on page 1 (rows 10..20 of 30).
+        // Provisional flat TOC places chapter 12 on page 1 (rows 11..22 of 30).
         let opened = base.apply_input(
             CTX,
             InputEvent::Touch {
@@ -16807,10 +16824,10 @@ mod tests {
             },
         );
         assert_eq!(opened.view, AppView::Chapters);
-        assert_eq!(opened.touch_viewport_start, 10);
+        assert_eq!(opened.touch_viewport_start, 11);
 
         // ChaptersLoaded identifies 1..=5 as collapsed subsections, shifting chapter 12
-        // to visible ordinal 7 on page 0. Because viewport was still at old anchor 10,
+        // to visible ordinal 7 on page 0. Because viewport was still at old anchor 11,
         // it reanchors to 0.
         let mut subs = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
         for c in 1..=5 {
@@ -16840,7 +16857,7 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(paged.touch_viewport_start, 20);
+        assert_eq!(paged.touch_viewport_start, 22);
         let kept_paged = paged.apply_library_event(
             CTX,
             LibraryEvent::ChaptersLoaded {
@@ -16854,7 +16871,7 @@ mod tests {
                 chapter_subsections: subs,
             },
         );
-        assert_eq!(kept_paged.touch_viewport_start, 10);
+        assert_eq!(kept_paged.touch_viewport_start, 11);
     }
 
     #[test]

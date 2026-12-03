@@ -1156,9 +1156,10 @@ fn fold_library_event(
                         state.recover_unreadable_relayout(ctx, rollback);
                     }
                     Some(app_core::OpenHoldKind::JumpChapter) => {
-                        // Storage is still unreadable; the fold below closes the
-                        // hub and marks the restored origin for an explicit retry.
-                        *state = state.restore_after_failed_jump(rollback);
+                        // Storage replaced or cleared its buffer before failing; keep
+                        // Reading active at the origin place so the fold below clears
+                        // the hub and paints the Reading error recovery instructions.
+                        *state = state.recover_jump_origin(rollback);
                     }
                     None => {}
                 }
@@ -3731,5 +3732,49 @@ mod frontlight_progress_tests {
         ));
         assert!(!super::battery_sample_owes_render(true, 81, &state, None));
         assert!(!super::battery_sample_owes_render(false, 80, &state, None));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn unreadable_contents_jump_keeps_reading_view_to_show_error_screen() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let mut state = ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+        state.view = AppView::Chapters;
+        state.book_id = book_id;
+        state.chapter = 1;
+        state.page = 4;
+        state.sd_page_count = 12;
+        state.sd_chapter_count = 4;
+        state.catalog_epoch = 2;
+        state.active_book_epoch = Some(2);
+
+        let rollback = state.open_rollback();
+        state.view = AppView::Reading;
+        state.chapter = 3;
+        state.page = 9;
+
+        let mut opening_book = Some(book_id);
+        let mut opening_request_tag = Some(7u16);
+        let mut open_hold_kind = Some(app_core::OpenHoldKind::JumpChapter);
+        let mut open_rollback = Some(rollback);
+
+        let unreadable = crate::LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag: 7,
+        };
+        assert!(super::fold_library_event(
+            ctx,
+            &mut state,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &unreadable,
+        ));
+        assert_eq!(state.view, AppView::Reading);
+        assert_eq!((state.chapter, state.page), (1, 4));
+        assert!(state.book_unreadable());
     }
 }

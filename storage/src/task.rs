@@ -1314,14 +1314,41 @@ impl StorageTask {
         // the catalog row it is building against the card.
         let advertised_before = sd_library.advertised_page_count();
         // Where the reader is now, which is the page each step must
-        // leave resident. Only a Reading render carries a global page;
-        // from anywhere else fall back to the book's start, which any
-        // later page turn extends from.
-        let reader_page = last_request
-            .filter(|request| {
-                request.book_id == pending.book_id && request.view == AppView::Reading
+        // leave resident. Protect any provisionally landed jump page (before
+        // `display` paints `Render(landed)`) AND any already-resolved target
+        // page (`Moved(target)`) until `display`'s `last_request` catches up
+        // to that page, so a background slice cannot reload an earlier page's
+        // section out from under the first landing paint.
+        let protected_landing_page = self
+            .pending_place
+            .as_ref()
+            .filter(|waiting| {
+                waiting.hold.book_id() == pending.book_id
+                    && !waiting.paused_away
+                    && !waiting.fallback_hold
             })
-            .map_or(0, |request| request.page);
+            .and_then(|waiting| {
+                if waiting.awaiting_landing && !jump_landing_settled(waiting, last_request) {
+                    Some(waiting.hold.landed())
+                } else if let Some(target) = waiting.resolved_page {
+                    last_request
+                        .is_some_and(|request| {
+                            request.book_id == pending.book_id
+                                && request.view == AppView::Reading
+                                && request.page != target
+                        })
+                        .then_some(target)
+                } else {
+                    None
+                }
+            });
+        let reader_page = protected_landing_page.unwrap_or_else(|| {
+            last_request
+                .filter(|request| {
+                    request.book_id == pending.book_id && request.view == AppView::Reading
+                })
+                .map_or(0, |request| request.page)
+        });
         let scratch = host.ensure_scratch(&mut self.epub_scratch);
         let step =
             book_build::continue_book_build(card, sd_library, reader_page, scratch, font_metrics);
@@ -1489,7 +1516,6 @@ impl StorageTask {
         }
         #[cfg(feature = "touch-ui")]
         if was_place_pending
-            && step != book_build::BackgroundStep::Abandoned
             && !pending_place_active(&self.pending_place, pending.book_id)
             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
             && !pending_row_matches(sd_library, pending_row_identity)
@@ -1689,6 +1715,7 @@ fn resolve_pending_place(
                     if !waiting.chosen {
                         waiting.hold.settled_on(target);
                     }
+                    waiting.resolved_page = Some(target);
                     waiting.stopped = true;
                 }
                 return PlaceOutcome::Moved(target);
@@ -1737,6 +1764,7 @@ fn resolve_pending_place(
                 Some(page) => {
                     if let Some(waiting) = pending_place.as_mut() {
                         waiting.hold.settled_on(page);
+                        waiting.resolved_page = Some(page);
                         waiting.stopped = true;
                     }
                     PlaceOutcome::Moved(page)
@@ -1970,6 +1998,9 @@ pub struct PendingPlace {
     /// reload; normal `flush_pending_progress` (e.g. `RefreshCatalog`) must not
     /// retire it on behalf of an older `pending_progress` before `StoreProgress(0)` runs.
     fallback_hold: bool,
+    /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
+    /// keep its section resident until `display`'s `last_request` advances to `page`.
+    resolved_page: Option<u32>,
 }
 
 /// Whether a progress record may replace its book's stored place, ending the
@@ -2911,6 +2942,7 @@ pub fn handle_storage_command(
                                 chosen: false,
                                 awaiting_landing: false,
                                 fallback_hold: false,
+                                resolved_page: None,
                             });
                         }
                         if exact_return || open.is_extend() {
@@ -3333,6 +3365,7 @@ pub fn handle_storage_command(
                     chosen: false,
                     awaiting_landing: false,
                     fallback_hold: true,
+                    resolved_page: None,
                 });
             } else if accepted_target {
                 *pending_place = unbuilt_spine.map(|spine| PendingPlace {
@@ -3350,6 +3383,7 @@ pub fn handle_storage_command(
                     chosen: true,
                     awaiting_landing: true,
                     fallback_hold: false,
+                    resolved_page: None,
                 });
             }
             // The page came from the on-disk TOC, not from the app, so it

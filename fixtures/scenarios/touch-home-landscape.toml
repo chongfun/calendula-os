@@ -39,7 +39,7 @@ chapters = 4
 [[steps]]
 home_tap = true
 
-# Open Settings (400, 768) -> swipe to page 2 -> pick Landscape -> header Home.
+# Open Settings (400, 768) -> pick Landscape (row 6: 444, 492) -> header Home.
 [[steps]]
 touch = "down"
 x = 400
@@ -54,32 +54,14 @@ advance_ms = 40
 
 [[steps]]
 touch = "down"
-x = 380
-y = 400
-advance_ms = 60
-
-[[steps]]
-touch = "move"
-x = 140
-y = 400
-advance_ms = 20
-
-[[steps]]
-touch = "up"
-x = 140
-y = 400
-advance_ms = 20
-
-[[steps]]
-touch = "down"
 x = 444
-y = 268
+y = 492
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 444
-y = 268
+y = 492
 advance_ms = 40
 
 [[steps]]
