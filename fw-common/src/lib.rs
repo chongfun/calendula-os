@@ -178,6 +178,8 @@ mod tests {
                 request_tag: app_core::loaded_request_tag(request_id),
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -346,6 +348,8 @@ mod tests {
                 request_tag: app_core::loaded_request_tag(request_id),
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             })
             .unwrap();
         assert!(matches!(
@@ -520,6 +524,8 @@ mod tests {
                 request_tag: app_core::loaded_request_tag(request_id),
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             })
             .unwrap();
         assert!(matches!(
@@ -708,6 +714,8 @@ mod tests {
                 request_tag: app_core::loaded_request_tag(request_id),
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             })
             .unwrap();
         assert!(matches!(

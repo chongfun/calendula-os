@@ -199,7 +199,7 @@ impl Scenario {
                         library,
                         step,
                         emu.state().library_browse_epoch,
-                        emu.pending_touch_jump(),
+                        emu.pending_reader_reply(),
                     )?
                 };
                 emu.library_event(event);
@@ -639,7 +639,7 @@ fn parse_library_event(
     kind: &str,
     step: &Step,
     browse_epoch: u32,
-    pending_jump: Option<(u32, u16)>,
+    pending_reader: Option<(u32, u16)>,
 ) -> Result<LibraryEvent, String> {
     match kind {
         "Scanned" | "scanned" => Ok(LibraryEvent::Scanned {
@@ -650,7 +650,7 @@ fn parse_library_event(
         }),
         "Loaded" | "loaded" => {
             let book_id = step.book_id.unwrap_or(2);
-            let request_tag = step.request_tag.unwrap_or(match pending_jump {
+            let request_tag = step.request_tag.unwrap_or(match pending_reader {
                 Some((jb, tag)) if jb == book_id => tag,
                 _ => 0,
             });
@@ -672,6 +672,7 @@ fn parse_library_event(
                 text_replaced: true,
                 request_tag,
                 place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
             })
         }
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {

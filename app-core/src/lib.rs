@@ -2746,6 +2746,17 @@ pub enum DisplayEvent {
     SleepFailed,
 }
 
+/// Outcome of a touch-fenced chapter jump that produced readable text.
+/// Recovery pages are not newly chosen reading places.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JumpLanding {
+    Chosen,
+    OriginRestored,
+    Fallback,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryEvent {
@@ -2813,6 +2824,9 @@ pub enum LibraryEvent {
         /// `PendingPlace` waiting on an unbuilt spine for this book.
         #[cfg(feature = "touch-ui")]
         place_pending: bool,
+        /// A readable recovery is not a successful jump to a chosen place.
+        #[cfg(feature = "touch-ui")]
+        jump_landing: JumpLanding,
     },
     /// The full chapter list requested by [`StorageCommand::LoadChapters`] landed.
     ///
@@ -4763,6 +4777,8 @@ impl ReaderState {
                 request_tag: _,
                 #[cfg(feature = "touch-ui")]
                 place_pending,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: _,
             } => {
                 #[cfg(feature = "touch-ui")]
                 if self.book_id == book_id {
@@ -5606,7 +5622,27 @@ impl ReaderState {
         if self.book_id == rollback.book_id && self.page_layout == rollback.page_layout {
             rollback.sd_chapter_pages = self.sd_chapter_pages;
         }
+        // An emulator can change input models while storage is working.
+        // Restore the settled position, but never an unsupported overlay.
+        if !matches!(
+            (self.input_model, rollback.reading_overlay),
+            (_, ReadingOverlay::None)
+                | (UiInputModel::TouchFirst, ReadingOverlay::TouchHub)
+                | (UiInputModel::BezelKeys, ReadingOverlay::BezelSheet)
+        ) {
+            rollback.reading_overlay = ReadingOverlay::None;
+        }
         self.restore_after_failed_open(rollback)
+    }
+
+    /// The origin was reloaded after a jump failed. Unlike a refusal before
+    /// storage touched its buffer, this leaves readable page text resident,
+    /// not the chapter overview. Reopen the hub if that was the origin.
+    #[cfg(feature = "touch-ui")]
+    pub fn recover_jump_origin(self, rollback: BookOpenRollback) -> Self {
+        let mut restored = self.restore_after_failed_jump(rollback);
+        restored.view = AppView::Reading;
+        restored
     }
 
     /// An in-place relayout may have replaced the storage buffer before failing.
@@ -6892,6 +6928,26 @@ const fn touch_settings_persist_when_unreadable(
     false
 }
 
+/// Whether a Loaded event is a readable recovery rather than a new place.
+/// This also fences unsolicited recovery replies from transition dispatch.
+pub const fn jump_recovery_reply(event: &LibraryEvent) -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        matches!(
+            event,
+            LibraryEvent::Loaded {
+                jump_landing: JumpLanding::OriginRestored | JumpLanding::Fallback,
+                ..
+            }
+        )
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = event;
+        false
+    }
+}
+
 /// A matched chapter-jump reply owns the actual landing, not the app's
 /// optimistic page. Compare it with the settled origin even when the reply
 /// exactly matches the optimistic state. A provisional or refused landing
@@ -6906,6 +6962,7 @@ pub fn jump_landing_progress_owed(
         book_id,
         position: Some(page),
         place_pending: false,
+        jump_landing: JumpLanding::Chosen,
         ..
     } = *event
     else {
@@ -7368,6 +7425,8 @@ mod tests {
             request_tag: 0,
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: JumpLanding::Chosen,
         }
     }
 
@@ -7389,6 +7448,8 @@ mod tests {
             request_tag: 0,
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: JumpLanding::Chosen,
         }
     }
 
@@ -7582,6 +7643,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             },
         );
         assert_eq!(state.sd_page_count, 20);
@@ -9044,6 +9107,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             },
             LibraryEvent::Restored {
                 book_id: 2,
@@ -10516,6 +10581,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             },
         );
         assert!(
@@ -10575,6 +10642,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             }),
             Some(book_id)
         );
@@ -10644,6 +10713,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             },
         );
         assert_eq!(as_loaded.page, 0, "the clamp against an empty store");
@@ -12329,6 +12400,8 @@ mod tests {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: JumpLanding::Chosen,
             },
         );
         assert_eq!(state.sd_page_count, 200);
@@ -14377,8 +14450,8 @@ mod tests {
         assert!(event.must_be_delivered());
         assert_eq!(open_answered_for(&event), None);
         // Under `not(touch-ui)` (C3), LibraryEvent stays strictly 408 bytes.
-        // Under `touch-ui` (S3), adding `place_pending: bool` to `Loaded`
-        // widens the 408-byte variant by 1 aligned u32 word (412 bytes).
+        // Under `touch-ui` (S3), place_pending and jump_landing fit in
+        // one additional aligned u32 word (412 bytes).
         #[cfg(not(feature = "touch-ui"))]
         assert_eq!(
             core::mem::size_of::<LibraryEvent>(),
@@ -14389,7 +14462,7 @@ mod tests {
         assert_eq!(
             core::mem::size_of::<LibraryEvent>(),
             412,
-            "touch-ui Loaded::place_pending adds at most 4 bytes over 408 B baseline"
+            "touch-ui Loaded metadata adds at most 4 bytes over 408 B baseline"
         );
 
         let mut reading = ReaderState::boot();
@@ -15820,6 +15893,8 @@ mod tests {
             request_tag: loaded_request_tag(41),
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: JumpLanding::Chosen,
         };
         assert!(is_stale_open_reply(
             &stale_extend,
@@ -15845,6 +15920,8 @@ mod tests {
             request_tag: loaded_request_tag(42),
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: JumpLanding::Chosen,
         };
         assert!(!is_stale_open_reply(
             &matching_open,

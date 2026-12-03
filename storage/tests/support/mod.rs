@@ -1419,6 +1419,20 @@ impl Device {
                             }
                         }
                     }
+                    #[cfg(feature = "touch-ui")]
+                    if kind == Some(app_core::OpenHoldKind::JumpChapter)
+                        && matches!(
+                            event,
+                            LibraryEvent::Loaded {
+                                jump_landing: app_core::JumpLanding::OriginRestored,
+                                ..
+                            }
+                        )
+                    {
+                        if let Some(rollback) = self.open_rollback.take() {
+                            self.app = self.app.recover_jump_origin(rollback);
+                        }
+                    }
                     let _ = kind;
                     self.open_rollback = None;
                 }
@@ -1429,7 +1443,7 @@ impl Device {
             let rolled_back = matches!(
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
-            );
+            ) || app_core::jump_recovery_reply(&event);
             let command = if rolled_back || matched_jump {
                 None
             } else {

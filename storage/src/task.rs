@@ -679,6 +679,8 @@ impl StorageTask {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(&self.pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             });
         }
     }
@@ -1039,6 +1041,8 @@ impl StorageTask {
                             request_tag: 0,
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(&self.pending_place, book_id),
+                            #[cfg(feature = "touch-ui")]
+                            jump_landing: app_core::JumpLanding::Chosen,
                         });
                         return;
                     }
@@ -1082,6 +1086,7 @@ impl StorageTask {
                                 text_replaced: false,
                                 request_tag: 0,
                                 place_pending: false,
+                                jump_landing: app_core::JumpLanding::Chosen,
                             });
                             return;
                         }
@@ -1465,6 +1470,8 @@ impl StorageTask {
                     request_tag: 0,
                     #[cfg(feature = "touch-ui")]
                     place_pending: pending_place_active(&self.pending_place, pending.book_id),
+                    #[cfg(feature = "touch-ui")]
+                    jump_landing: app_core::JumpLanding::Chosen,
                 });
                 return;
             }
@@ -1520,6 +1527,8 @@ impl StorageTask {
                 request_tag: 0,
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(&self.pending_place, pending.book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             });
         }
     }
@@ -3018,6 +3027,8 @@ pub fn handle_storage_command(
                             request_tag: app_core::loaded_request_tag(request_id),
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(pending_place, book_id),
+                            #[cfg(feature = "touch-ui")]
+                            jump_landing: app_core::JumpLanding::Chosen,
                         });
                         open.announced();
                     }
@@ -3208,6 +3219,12 @@ pub fn handle_storage_command(
                     (None, None) => (chapter, sd_library.overview_page_at(chapter as usize)),
                 }
             };
+            #[cfg(feature = "touch-ui")]
+            let (chapter, target_page) = if catalog_epoch.is_some() && refused_at.is_some() {
+                (origin_chapter, origin_page.min(u32::from(u16::MAX)) as u16)
+            } else {
+                (chapter, target_page)
+            };
             let scratch = host.ensure_scratch(epub_scratch);
             let outcome = book_build::build_or_load_book_cache(
                 card,
@@ -3219,11 +3236,32 @@ pub fn handle_storage_command(
                 font_metrics,
             );
             apply_build_outcome(background_build, outcome, book_id);
-            // A failed build leaves the store cleared, which announces as a
-            // one-page book. Fall back as an open does: the first page, then
-            // the book's error state.
+            // A failed build may have cleared the reader buffer. Touch jumps
+            // first try to restore the actual origin, then the first page,
+            // then the unreadable plate. Bezel jumps retain their old policy.
             let mut landed = target_page as u32;
             let mut fell_back_to_start = false;
+            #[cfg(feature = "touch-ui")]
+            let mut restored_origin =
+                catalog_epoch.is_some() && (!target_ready || refused_at.is_some());
+            #[cfg(feature = "touch-ui")]
+            if catalog_epoch.is_some()
+                && !sd_library.covers_global_page(index as usize, landed)
+                && load_target_page(
+                    card,
+                    host,
+                    sd_library,
+                    index,
+                    origin_page,
+                    book_id,
+                    epub_scratch,
+                    font_metrics,
+                    background_build,
+                )
+            {
+                landed = origin_page;
+                restored_origin = true;
+            }
             if !sd_library.covers_global_page(index as usize, landed) {
                 let fell_back = landed != 0
                     && load_target_page(
@@ -3251,6 +3289,10 @@ pub fn handle_storage_command(
                 );
                 landed = 0;
                 fell_back_to_start = true;
+                #[cfg(feature = "touch-ui")]
+                {
+                    restored_origin = false;
+                }
             }
             page_images_ready(
                 card,
@@ -3272,6 +3314,9 @@ pub fn handle_storage_command(
             // went ahead replaces it; an emergency fallback to page 0 after
             // failing to reload the reader's page must also be held so page 0
             // cannot overwrite a pending or saved position.
+            let accepted_target = refused_at.is_none() && target_ready;
+            #[cfg(feature = "touch-ui")]
+            let accepted_target = accepted_target && !restored_origin;
             if fell_back_to_start {
                 *pending_place = Some(PendingPlace {
                     hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
@@ -3289,7 +3334,7 @@ pub fn handle_storage_command(
                     awaiting_landing: false,
                     fallback_hold: true,
                 });
-            } else if refused_at.is_none() && target_ready {
+            } else if accepted_target {
                 *pending_place = unbuilt_spine.map(|spine| PendingPlace {
                     hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
                     index,
@@ -3318,11 +3363,20 @@ pub fn handle_storage_command(
                 chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
                 chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
                 position: Some(landed),
-                // A jump lands the reader on another chapter's text.
+                // The page text is now readable, whether it is the chosen
+                // target or an explicitly reported recovery page.
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: if fell_back_to_start {
+                    app_core::JumpLanding::Fallback
+                } else if restored_origin {
+                    app_core::JumpLanding::OriginRestored
+                } else {
+                    app_core::JumpLanding::Chosen
+                },
             });
         }
         StorageCommand::ReceiveUpload => {

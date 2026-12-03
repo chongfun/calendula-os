@@ -777,6 +777,7 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
         text_replaced: false,
         request_tag: 0,
         place_pending: true,
+        jump_landing: app_core::JumpLanding::Chosen,
     };
     device.app = device
         .app
@@ -831,6 +832,7 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
         text_replaced: true,
         request_tag: 0,
         place_pending: false,
+        jump_landing: app_core::JumpLanding::Chosen,
     };
     device.app = device
         .app
@@ -1023,6 +1025,7 @@ fn touch_hub_pending_place_survives_background_step_with_stale_prejump_request()
                 book_id: id,
                 position: Some(pos),
                 place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
                 ..
             } if id == book_id => Some(pos),
             _ => None,
@@ -1445,7 +1448,7 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
     card.delete(&format!("{cache_dir}/SECTIONS/{last_sec}"));
     // Evict `saved_page`'s section from RAM so `JumpChapter` cannot answer from RAM.
     device.store.clear_lines();
-    // Refuse the write inside the `StoreProgress(screen: 0)` queued when `Loaded(0)` folds.
+    // Keep the older pending progress owed while exercising recovery.
     card.disk.refuse_next_writes(1);
     let request_id = device.host.latest_request.wrapping_add(1).max(1);
     device.host.latest_request = request_id;
@@ -1464,6 +1467,14 @@ fn jump_chapter_refused_flush_and_fallback_zero_preserves_pending_progress() {
     card.disk.refuse_next_writes(0);
     // Fallback landed on page 0 without overwriting `pending_progress` (`saved_page`).
     assert_eq!(device.app.page, 0, "log={:?}", device.log);
+    assert!(device.log.iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            jump_landing: app_core::JumpLanding::Fallback,
+            ..
+        } if *request_tag == app_core::loaded_request_tag(request_id)
+    )));
     assert!(device.task.pending_place.is_some());
     assert_eq!(
         device.task.pending_progress.map(|r| r.screen),

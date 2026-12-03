@@ -745,6 +745,7 @@ impl WebEmulator {
             text_replaced: true,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         self.state = self.state.apply_library_event(self.ctx, event);
     }

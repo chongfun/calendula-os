@@ -856,15 +856,7 @@ impl Emulator {
             }
         }
         if let Some((ob, tag)) = self.sd_open_pending {
-            let event_tag = match event {
-                LibraryEvent::Loaded { request_tag, .. }
-                | LibraryEvent::BookOpenFailed { request_tag, .. }
-                | LibraryEvent::BookOpenUnreadable { request_tag, .. } => Some(request_tag),
-                _ => None,
-            };
-            if event_tag.is_some_and(|t| t != 0)
-                && app_core::is_stale_open_reply(&event, Some(ob), Some(tag))
-            {
+            if app_core::is_stale_open_reply(&event, Some(ob), Some(tag)) {
                 return;
             }
         }
@@ -907,6 +899,17 @@ impl Emulator {
                     if catalog_mismatch || self.state.has_stale_touch_sd_book() {
                         self.state.invalidate_stale_reading_session(self.ctx);
                     }
+                } else if matches!(
+                    event,
+                    LibraryEvent::Loaded {
+                        jump_landing: app_core::JumpLanding::OriginRestored,
+                        ..
+                    }
+                ) {
+                    if let Some(rollback) = rollback {
+                        self.state = self.state.recover_jump_origin(rollback);
+                        self.state = self.state.apply_library_event(self.ctx, event);
+                    }
                 } else if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
                     if let Some(rollback) = rollback {
                         self.state = self.state.restore_after_failed_jump(rollback);
@@ -920,30 +923,14 @@ impl Emulator {
             }
         }
         if let Some((ob, tag)) = self.sd_open_pending {
-            let untagged_match = matches!(
-                event,
-                LibraryEvent::Loaded {
-                    book_id,
-                    request_tag: 0,
-                    ..
-                } | LibraryEvent::BookOpenFailed {
-                    book_id,
-                    request_tag: 0,
-                    ..
-                } | LibraryEvent::BookOpenUnreadable {
-                    book_id,
-                    request_tag: 0,
-                } if book_id == ob
-            );
-            if untagged_match
-                || app_core::open_answered_by(&event, Some(ob), Some(tag))
+            if app_core::open_answered_by(&event, Some(ob), Some(tag))
                 || self.state.book_id != ob
             {
                 self.sd_open_pending = None;
             }
         }
         if let LibraryEvent::Loaded { book_id, .. } = event {
-            if book_id == self.state.book_id {
+            if self.sd_open_pending.is_none() && book_id == self.state.book_id {
                 self.sd_reader_status = EmulatedReaderStatus::Ready;
             }
         }
@@ -959,7 +946,10 @@ impl Emulator {
         }
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
-        let command = if matched_jump || self.touch_jump_pending.is_some() {
+        let command = if matched_jump
+            || self.touch_jump_pending.is_some()
+            || app_core::jump_recovery_reply(&event)
+        {
             None
         } else if self.state.input_model == UiInputModel::TouchFirst {
             let req_id = self.next_reader_request_id;
@@ -1071,6 +1061,11 @@ impl Emulator {
     pub(crate) fn pending_touch_jump(&self) -> Option<(u32, u16)> {
         self.touch_jump_pending
             .map(|(book_id, tag, _)| (book_id, tag))
+    }
+
+    /// The active tagged reader request, for scenario events with no tag.
+    pub(crate) fn pending_reader_reply(&self) -> Option<(u32, u16)> {
+        self.pending_touch_jump().or(self.sd_open_pending)
     }
 
     pub fn set_hold_storage(&mut self, hold: bool) {
@@ -2105,6 +2100,7 @@ mod tests {
             text_replaced: false,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
 
         assert_eq!(
@@ -4043,6 +4039,7 @@ mod tests {
             text_replaced: true,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         one.input(Button::Confirm);
         one.input(Button::Confirm);
@@ -4086,6 +4083,7 @@ mod tests {
             text_replaced: true,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         ten.input(Button::Confirm);
         ten.input(Button::Confirm);
@@ -4394,8 +4392,9 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(1),
             text_replaced: true,
-            request_tag: 0,
+            request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert_touch_hit_map_invariants(&emu, "Reading bare portrait");
 
@@ -4481,8 +4480,9 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(2),
             text_replaced: true,
-            request_tag: 0,
+            request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         let land_hub_btn = find_target_rect(
             &emu,
@@ -4676,8 +4676,9 @@ mod tests {
             chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
             position: Some(0),
             text_replaced: true,
-            request_tag: 0,
+            request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         let hub_open = find_target_rect(
             &emu,
@@ -4714,6 +4715,7 @@ mod tests {
             text_replaced: false,
             request_tag: jump_tag.wrapping_add(1),
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         emu.sync_event(app_core::SyncEvent::Connected([192, 168, 1, 2]));
         emu.set_input_model(UiInputModel::BezelKeys);
@@ -4735,6 +4737,7 @@ mod tests {
             text_replaced: true,
             request_tag: jump_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert!(!emu.touch_open_pending());
         assert_eq!(emu.refresh_count(), r_before_jump + 1);
@@ -4790,6 +4793,28 @@ mod tests {
             emu.last_storage,
             Some(StorageCommand::JumpChapter { request_id, .. }) if request_id == fail_req_id
         ));
+        // A second refusal after changing the input model restores the
+        // same settled page, but cannot resurrect a TouchHub in BezelKeys.
+        let settled_page = emu.state().page;
+        let next_sd_ch = find_target_rect(&emu, UiAction::ChapterNext);
+        tap_center(&mut emu, next_sd_ch, &mut clock);
+        let (_, switched_tag) = emu.pending_touch_jump().expect("pending jump");
+        emu.set_input_model(UiInputModel::BezelKeys);
+        emu.library_event(LibraryEvent::BookOpenFailed {
+            book_id: emu.state().book_id,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag: switched_tag,
+        });
+        assert_eq!(emu.state().reading_overlay, app_core::ReadingOverlay::None);
+        assert_eq!(emu.state().page, settled_page);
+        assert_eq!(emu.state().chapter, 1);
+        emu.set_input_model(UiInputModel::TouchFirst);
+        let hub_open = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu, hub_open, &mut clock);
         // Fresh tap works after BookOpenFailed rollback.
         let next_sd_ch = find_target_rect(&emu, UiAction::ChapterNext);
         tap_center(&mut emu, next_sd_ch, &mut clock);
@@ -4810,6 +4835,7 @@ mod tests {
             text_replaced: true,
             request_tag: retry_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert!(!emu.touch_open_pending());
         assert_eq!(emu.state().chapter, 2);
@@ -4847,6 +4873,7 @@ mod tests {
             text_replaced: true,
             request_tag: prev_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
 
         // Sleep cancels an optimistic jump, and its late reply cannot settle
@@ -4885,12 +4912,24 @@ mod tests {
             text_replaced: true,
             request_tag: canceled_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         let r_loading = emu.refresh_count();
         emu.library_event(late);
         assert_eq!(emu.refresh_count(), r_loading);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
         assert_eq!(emu.state().page, origin.page);
+        // An explicit background announcement cannot answer the tagged Continue.
+        let mut background = late;
+        if let LibraryEvent::Loaded { request_tag, .. } = &mut background {
+            *request_tag = 0;
+        }
+        let waiting = emu.state();
+        emu.library_event(background);
+        assert_eq!(emu.state(), waiting);
+        assert_eq!(emu.refresh_count(), r_loading);
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
+        assert_eq!(emu.sd_open_pending, Some((origin.book_id, open_tag)));
         // Replaying the tag from an earlier *completed* TouchHub jump (`prev_tag`) while Continue
         // is outstanding must also be rejected rather than setting Ready prematurely.
         emu.library_event(LibraryEvent::Loaded {
@@ -4905,6 +4944,7 @@ mod tests {
             text_replaced: true,
             request_tag: prev_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert_eq!(emu.refresh_count(), r_loading);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
@@ -4921,6 +4961,7 @@ mod tests {
             text_replaced: true,
             request_tag: open_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
         let r_settled = emu.refresh_count();
@@ -4938,6 +4979,7 @@ mod tests {
             text_replaced: true,
             request_tag: prev_tag,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         });
         assert_eq!(emu.refresh_count(), r_settled);
         assert_eq!(emu.state().chapter, origin.chapter);

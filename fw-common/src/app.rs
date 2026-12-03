@@ -1164,6 +1164,20 @@ fn fold_library_event(
                 }
             }
         }
+        #[cfg(feature = "touch-ui")]
+        if kind == Some(app_core::OpenHoldKind::JumpChapter)
+            && matches!(
+                event,
+                crate::LibraryEvent::Loaded {
+                    jump_landing: app_core::JumpLanding::OriginRestored,
+                    ..
+                }
+            )
+        {
+            if let Some(rollback) = open_rollback.take() {
+                *state = state.recover_jump_origin(rollback);
+            }
+        }
         *open_rollback = None;
         kind
     } else {
@@ -1301,7 +1315,7 @@ async fn handle_library_event(
     let rolled_back = matches!(
         event,
         crate::LibraryEvent::BookOpenFailed { .. } | crate::LibraryEvent::BookOpenUnreadable { .. }
-    );
+    ) || app_core::jump_recovery_reply(event);
     let command = if rolled_back || matched_jump {
         None
     } else {
@@ -2452,6 +2466,8 @@ mod frontlight_progress_tests {
             request_tag: 0,
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         let mut chapters_state = ReaderState::boot();
         chapters_state.book_id = book_id;
@@ -2683,6 +2699,8 @@ mod frontlight_progress_tests {
             request_tag: 0,
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         assert!(!fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -2804,6 +2822,8 @@ mod frontlight_progress_tests {
             request_tag: loaded_request_tag(49),
             #[cfg(feature = "touch-ui")]
             place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         assert!(!fold_library_event(
             ctx,
@@ -3409,6 +3429,7 @@ mod frontlight_progress_tests {
             text_replaced: false,
             request_tag: loaded_request_tag(32),
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         assert!(!super::fold_library_event(
             ctx,
@@ -3450,6 +3471,7 @@ mod frontlight_progress_tests {
             text_replaced: false,
             request_tag: loaded_request_tag(33),
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         assert!(super::fold_library_event(
             ctx,
@@ -3480,6 +3502,33 @@ mod frontlight_progress_tests {
             origin,
             &jumped,
             &provisional
+        ));
+        // Both readable recovery dispositions refuse a new progress write.
+        for disposition in [
+            app_core::JumpLanding::OriginRestored,
+            app_core::JumpLanding::Fallback,
+        ] {
+            let mut recovery = matched_loaded;
+            if let crate::LibraryEvent::Loaded { jump_landing, .. } = &mut recovery {
+                *jump_landing = disposition;
+            }
+            assert!(!app_core::jump_landing_progress_owed(
+                origin, &jumped, &recovery
+            ));
+        }
+        let mut first_page = matched_loaded;
+        if let crate::LibraryEvent::Loaded {
+            position,
+            current_chapter,
+            ..
+        } = &mut first_page
+        {
+            *position = Some(0);
+            *current_chapter = 0;
+        }
+        let first = jumped.apply_library_event(ctx, first_page);
+        assert!(app_core::jump_landing_progress_owed(
+            origin, &first, &first_page
         ));
         // A target refusal that restores the origin owes no new save.
         assert!(!app_core::jump_landing_progress_owed(
@@ -3576,6 +3625,7 @@ mod frontlight_progress_tests {
             text_replaced: false,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         let mut opening_book = None;
         let mut opening_request_tag = None;
@@ -3609,6 +3659,7 @@ mod frontlight_progress_tests {
             text_replaced: false,
             request_tag: 0,
             place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         assert!(!super::fold_library_event(
             ctx,
