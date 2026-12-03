@@ -1899,8 +1899,20 @@ fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderReque
     };
     match req.view {
         AppView::Reading => {
-            req.book_id != waiting.hold.book_id()
-                || (req.page == waiting.hold.landed() && req.reading_overlay.is_none())
+            if req.book_id != waiting.hold.book_id() {
+                return true;
+            }
+            if req.page != waiting.hold.landed() {
+                return false;
+            }
+            #[cfg(feature = "touch-ui")]
+            {
+                req.reading_overlay.is_none() || req.touch_reading_hub.place_pending()
+            }
+            #[cfg(not(feature = "touch-ui"))]
+            {
+                req.reading_overlay.is_none()
+            }
         }
         AppView::Chapters => false,
         AppView::Home | AppView::Library | AppView::Settings | AppView::Wireless => true,
@@ -2637,7 +2649,7 @@ pub fn handle_storage_command(
                         // the list window. A failure leaves the entry unset and
                         // the open falls through to the usual bad-index error.
                         crate::library_sd::load_active_entry(card, sd_library, index as usize);
-                        if exact_return
+                        if (exact_return || open.is_extend())
                             && pending_place.as_ref().is_some_and(|waiting| {
                                 waiting.index != index
                                     || waiting.source_identity
@@ -2887,7 +2899,7 @@ pub fn handle_storage_command(
                                 awaiting_landing: false,
                             });
                         }
-                        if exact_return {
+                        if exact_return || open.is_extend() {
                             if let Some(waiting) = pending_place.as_mut() {
                                 if landed_nothing {
                                     // No page was recovered. Keep the persistence

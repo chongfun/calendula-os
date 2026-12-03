@@ -203,9 +203,9 @@ impl WebEmulator {
     /// ask the page to fetch it and leave a poll op behind so the metadata
     /// (and any loading plate) resolves when `x4_book_ready` lands.
     fn open_or_await_book(&mut self, book_index: u16, resume: bool) {
+        let resume = resume || self.awaiting_resume(book_index);
         self.ops
             .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
-        let resume = resume || self.awaiting_resume(book_index);
         if self.hydrate_book_metadata(book_index) {
             self.wanted_book = None;
             self.apply_loaded_metadata(book_index, resume, None);

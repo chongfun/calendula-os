@@ -286,6 +286,7 @@ pub struct Emulator {
     /// answered would freeze the list for good.
     hold_storage: bool,
     sd_reader_status: EmulatedReaderStatus,
+    sd_open_pending: Option<(u32, u16)>,
     touch_jump_pending: Option<(u32, u16, Option<app_core::BookOpenRollback>)>,
     next_reader_request_id: u32,
     canceled_jump_tags: std::collections::HashSet<u16>,
@@ -335,6 +336,7 @@ impl Emulator {
             last_storage: None,
             hold_storage: false,
             sd_reader_status: EmulatedReaderStatus::Empty,
+            sd_open_pending: None,
             touch_jump_pending: None,
             next_reader_request_id: 1,
             canceled_jump_tags: std::collections::HashSet::new(),
@@ -407,6 +409,7 @@ impl Emulator {
         if button == Button::Power {
             if self.sleeping {
                 self.sleeping = false;
+                self.sd_open_pending = None;
                 self.cancel_touch_jump();
                 self.panel.init_sequence().expect("panel wake init");
                 self.prev_prestaged = false;
@@ -414,6 +417,7 @@ impl Emulator {
                 self.render(app_core::RenderKind::Page);
             } else {
                 self.sleeping = true;
+                self.sd_open_pending = None;
                 self.cancel_touch_jump();
                 self.state.sync_status = self.state.wireless_entry_status();
                 self.sleep_panel();
@@ -445,11 +449,19 @@ impl Emulator {
                 self.canceled_jump_tags
                     .remove(&app_core::loaded_request_tag(req_id));
                 dispatched_any_command = true;
-                if matches!(command, StorageCommand::OpenBook { .. }) {
+                if let StorageCommand::OpenBook {
+                    request_id,
+                    book_id,
+                    ..
+                } = command
+                {
                     self.sd_reader_status = EmulatedReaderStatus::Loading;
+                    self.sd_open_pending =
+                        Some((book_id, app_core::loaded_request_tag(request_id)));
                 } else if let StorageCommand::JumpChapter { book_id, .. } = command {
                     if previous.view == AppView::Reading && previous.reading_overlay.is_touch_hub()
                     {
+                        self.sd_open_pending = None;
                         awaiting_jump_result = true;
                         let hold = app_core::open_hold(&command, &previous);
                         self.touch_jump_pending =
@@ -843,6 +855,19 @@ impl Emulator {
                 return;
             }
         }
+        if let Some((ob, tag)) = self.sd_open_pending {
+            let event_tag = match event {
+                LibraryEvent::Loaded { request_tag, .. }
+                | LibraryEvent::BookOpenFailed { request_tag, .. }
+                | LibraryEvent::BookOpenUnreadable { request_tag, .. } => Some(request_tag),
+                _ => None,
+            };
+            if event_tag.is_some_and(|t| t != 0)
+                && app_core::is_stale_open_reply(&event, Some(ob), Some(tag))
+            {
+                return;
+            }
+        }
         if let LibraryEvent::Scanned { count, .. } = event {
             // A scan puts the reader at the library root, with every
             // catalogued book as a row: the shape of a card with no folders.
@@ -893,6 +918,29 @@ impl Emulator {
                 self.touch_jump_pending = None;
             }
         }
+        if let Some((ob, tag)) = self.sd_open_pending {
+            let untagged_match = matches!(
+                event,
+                LibraryEvent::Loaded {
+                    book_id,
+                    request_tag: 0,
+                    ..
+                } | LibraryEvent::BookOpenFailed {
+                    book_id,
+                    request_tag: 0,
+                    ..
+                } | LibraryEvent::BookOpenUnreadable {
+                    book_id,
+                    request_tag: 0,
+                } if book_id == ob
+            );
+            if untagged_match
+                || app_core::open_answered_by(&event, Some(ob), Some(tag))
+                || self.state.book_id != ob
+            {
+                self.sd_open_pending = None;
+            }
+        }
         if let LibraryEvent::Loaded { book_id, .. } = event {
             if book_id == self.state.book_id {
                 self.sd_reader_status = EmulatedReaderStatus::Ready;
@@ -925,8 +973,17 @@ impl Emulator {
             storage_command_for_transition(before, self.state)
         };
         if let Some(command) = command {
-            if matches!(command, StorageCommand::OpenBook { .. }) {
+            if let StorageCommand::OpenBook {
+                request_id,
+                book_id,
+                ..
+            } = command
+            {
                 self.sd_reader_status = EmulatedReaderStatus::Loading;
+                if self.state.input_model == UiInputModel::TouchFirst {
+                    self.sd_open_pending =
+                        Some((book_id, app_core::loaded_request_tag(request_id)));
+                }
             }
             self.last_storage = Some(command);
         }
@@ -4830,6 +4887,24 @@ mod tests {
         };
         let r_loading = emu.refresh_count();
         emu.library_event(late);
+        assert_eq!(emu.refresh_count(), r_loading);
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
+        assert_eq!(emu.state().page, origin.page);
+        // Replaying the tag from an earlier *completed* TouchHub jump (`prev_tag`) while Continue
+        // is outstanding must also be rejected rather than setting Ready prematurely.
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: origin.book_id,
+            pages: 10,
+            complete: true,
+            chapters: 4,
+            current_chapter: 2,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(8),
+            text_replaced: true,
+            request_tag: prev_tag,
+            place_pending: false,
+        });
         assert_eq!(emu.refresh_count(), r_loading);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
         assert_eq!(emu.state().page, origin.page);
