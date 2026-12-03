@@ -838,10 +838,9 @@ impl Emulator {
     }
 
     fn retire_open_outside_reading(&mut self) {
-        if self
-            .sd_open_pending
-            .is_some_and(|(book, _)| self.state.book_id != book || self.state.view != AppView::Reading)
-        {
+        if self.sd_open_pending.is_some_and(|(book, _)| {
+            self.state.book_id != book || self.state.view != AppView::Reading
+        }) {
             self.cancel_pending_sd_open();
         }
     }

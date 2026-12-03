@@ -838,7 +838,7 @@ impl ReadingOverlay {
     const fn for_input_model(self, model: UiInputModel) -> Self {
         match (model, self) {
             (UiInputModel::BezelKeys, Self::BezelSheet)
-            | (UiInputModel::TouchFirst, Self::TouchHub) => self,
+            | (UiInputModel::TouchFirst, Self::TouchHub | Self::TouchTypeSheet) => self,
             _ => Self::None,
         }
     }
@@ -15110,6 +15110,20 @@ mod tests {
                 .with_input_model(UiInputModel::TouchFirst)
                 .reading_overlay,
             ReadingOverlay::TouchHub
+        );
+        let mut type_sheet = state;
+        type_sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        assert_eq!(
+            type_sheet
+                .with_input_model(UiInputModel::TouchFirst)
+                .reading_overlay,
+            ReadingOverlay::TouchTypeSheet
+        );
+        assert_eq!(
+            type_sheet
+                .with_input_model(UiInputModel::BezelKeys)
+                .reading_overlay,
+            ReadingOverlay::None
         );
         let bezel = state.with_input_model(UiInputModel::BezelKeys);
         assert_eq!(bezel.reading_overlay, ReadingOverlay::None);

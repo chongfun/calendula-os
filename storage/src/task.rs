@@ -4279,7 +4279,10 @@ mod tests {
             recover_jump_landing(0, None, |_| panic!("unexpected retry")),
             None
         );
-        assert_eq!(recover_jump_landing(40, None, |page| page == 0), Some(JumpRecovery::Start));
+        assert_eq!(
+            recover_jump_landing(40, None, |page| page == 0),
+            Some(JumpRecovery::Start)
+        );
         assert_eq!(recover_jump_landing(0, Some(18), |_| false), None);
     }
 

@@ -1564,7 +1564,9 @@ fn fallback_with_owed_progress(card: &Card) -> (Device, u32) {
     }
     let older_page = device.app.page;
     // The penultimate page is known durable before the final turn is owed.
-    assert!(device.task.flush_pending_progress(&mut device.card, &mut device.store));
+    assert!(device
+        .task
+        .flush_pending_progress(&mut device.card, &mut device.store));
     assert_eq!(
         card.session(reader_cache::files::read_state_file)
             .expect("older durable record")
