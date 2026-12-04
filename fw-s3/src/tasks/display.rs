@@ -402,12 +402,12 @@ pub async fn run(
 
                 let flush_start = Instant::now();
                 let flushed = if skipped {
-                    Ok(())
+                    Ok(mode)
                 } else {
                     display_flush::flush(&mut epd, fb, prev_fb, mode, false, false).await
                 };
 
-                if flushed.is_ok() {
+                if let Ok(effective_mode) = flushed {
                     if is_restore {
                         held_restore.completed();
                     }
@@ -454,9 +454,10 @@ pub async fn run(
                         let _ = POWER_EVENTS.try_send(power_event);
                     }
                     bench_log!(
-                        "bench: render view={:?} mode={:?} page={} chapter={} staged={} stage={} layout_ms={} flush_ms={} req_ms={} deq_ms={} t_ms={} skipped={} pictures={} plate={}",
+                        "bench: render view={:?} mode={:?} effective_mode={:?} page={} chapter={} staged={} stage={} layout_ms={} flush_ms={} req_ms={} deq_ms={} t_ms={} skipped={} pictures={} plate={}",
                         request.view,
                         mode,
+                        effective_mode,
                         request.page,
                         request.chapter,
                         false,
@@ -673,7 +674,7 @@ pub async fn run(
                     )
                     .await
                     {
-                        Ok(()) => {
+                        Ok(_) => {
                             prev_fb.copy_from(fb);
                             true
                         }
