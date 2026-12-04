@@ -1757,6 +1757,8 @@ async fn handle_library_event(
     #[cfg(feature = "touch-ui")]
     let had_relayout_hold = *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout);
     #[cfg(feature = "touch-ui")]
+    let canceled_relayout = had_relayout_hold.then_some((*opening_book, *opening_request_tag));
+    #[cfg(feature = "touch-ui")]
     let jump_origin = open_rollback
         .as_ref()
         .map(|origin| (origin.book_id, origin.chapter, origin.page));
@@ -1778,6 +1780,12 @@ async fn handle_library_event(
         && open_hold_kind.is_none();
     #[cfg(not(feature = "touch-ui"))]
     let scanned_invalidated_relayout = false;
+    #[cfg(feature = "touch-ui")]
+    if scanned_invalidated_relayout {
+        if let Some((Some(book_id), Some(tag))) = canceled_relayout {
+            let _ = parked.cancel_open(book_id, tag);
+        }
+    }
     #[cfg(feature = "touch-ui")]
     if matches!(event, crate::LibraryEvent::FrontlightRestored { .. }) && state.frontlight_available
     {
@@ -4976,6 +4984,53 @@ mod frontlight_progress_tests {
         assert!(!state4.touch_relayout_pending);
         let _ = extend_section_command(&sheet, 0, 1);
         let _ = progress_owed(&sheet, &resized, Some(&cmd));
+
+        // Parked TypeRelayout canceled by Scanned must be removed from ParkedStorage
+        // while preserving unrelated parked commands and queue order.
+        let mut parked_scan = ParkedStorage::new();
+        let unrelated = app_core::store_progress_command(&sheet);
+        assert_eq!(
+            parked_scan.dispatch(unrelated, |_| false),
+            StorageDispatch::Parked
+        );
+        let cancel_cmd = storage_command_for_transition(&sheet, &resized, 45).unwrap();
+        let mut state5 = resized;
+        assert_eq!(
+            parked_scan.dispatch(cancel_cmd, |_| false),
+            StorageDispatch::Parked
+        );
+        let _ = apply_storage_dispatch_outcome(
+            &mut state5,
+            &sheet,
+            cancel_cmd,
+            45,
+            StorageDispatch::Parked,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        assert!(parked_scan.cancel_open(sheet.book_id, loaded_request_tag(45)));
+        let _ = fold_library_event_with_relayout(
+            ctx,
+            &mut state5,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &crate::LibraryEvent::Scanned {
+                count: 3,
+                catalog_epoch: 6,
+            },
+        );
+        assert_eq!(parked_scan.front(), Some(unrelated));
+        parked_scan.pop_front();
+        assert!(parked_scan.is_empty());
         crate::invalidate_touch_frame();
     }
 }

@@ -535,11 +535,17 @@ impl WebEmulator {
                 _ => {}
             }
         }
-        if let Some(StorageCommand::ClearBookCache { request_id, .. }) =
-            app_core::library_action_command_for_transition(&previous, &self.state)
+        if let Some(StorageCommand::ClearBookCache {
+            request_id, index, ..
+        }) = app_core::library_action_command_for_transition(&previous, &self.state)
         {
             dispatched_any_command = true;
-            self.cached_layouts.clear();
+            if let Some(&Row::Book(cleared_book)) =
+                library::listing(&self.library_path).get(usize::from(index))
+            {
+                self.cached_layouts
+                    .retain(|&(book_idx, _, _)| book_idx != cleared_book);
+            }
             // The fake shelf has no on-card cache; the clear settles
             // instantly and always succeeds.
             self.state = self.state.apply_library_event(
@@ -3700,6 +3706,66 @@ mod tests {
         assert_eq!(
             emu.store.as_ref().unwrap().page_for_anchor(original_anchor),
             emu.state.page
+        );
+
+        // Clearing cache for a different shelf book keeps book 0's cached Large layout intact.
+        emu.home_tap(now);
+        emu.home_tap(now);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
+        assert!(emu.cached_layouts.contains(&(
+            0,
+            {
+                let mut large_ts = emu.state.type_settings();
+                large_ts.size = FontSize::Large;
+                large_ts
+            },
+            true
+        )));
+        let row1 = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.long_press,
+                    Some(UiAction::ListRow {
+                        view: AppView::Library,
+                        row: 1,
+                        toggle_expand: true,
+                    })
+                )
+            })
+            .expect("row 1 book long_press target")
+            .bounds;
+        let cx = u32::from(row1.x + row1.w / 2);
+        let cy = u32::from(row1.y + row1.h / 2);
+        emu.touch_down(cx, cy, now);
+        now += 600.0;
+        emu.tick(now);
+        emu.touch_up(cx, cy, now + 20.0);
+        now += 80.0;
+        tap_target(&mut emu, &mut now, UiAction::LibrarySheetAction { row: 0 });
+        assert!(emu.cached_layouts.contains(&(
+            0,
+            {
+                let mut large_ts = emu.state.type_settings();
+                large_ts.size = FontSize::Large;
+                large_ts
+            },
+            true
+        )));
+        tap_target(&mut emu, &mut now, UiAction::Back);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        now = settle(&mut emu, now);
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        );
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
         );
 
         // Pending dismissal via Close while LineSpacing relayout runs settles directly into bare Reading.

@@ -2243,6 +2243,14 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     let large_anchor = device.store.anchor_for_global_page(large_page).unwrap();
     assert_eq!(large_anchor.spine, expected_anchor.spine);
     assert!(large_anchor <= expected_anchor);
+    assert!(
+        large_page + 1 >= device.app.sd_total_pages
+            || device
+                .store
+                .anchor_for_global_page(large_page + 1)
+                .is_some_and(|next| next > expected_anchor),
+        "relayout landing page must contain expected_anchor"
+    );
 
     // Flipping back to Medium finds its complete section cache -> target_layout_cached == true -> OpenPlate::None!
     assert!(storage::book_build::target_layout_cached(
@@ -2319,4 +2327,25 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     assert_eq!(faulty.app.line_spacing, LineSpacing::Normal);
     assert_eq!(faulty.app.reading_overlay, ReadingOverlay::None);
     assert!(!faulty.app.touch_relayout_pending);
+
+    // Truncated header-only BOOK.BIN (without complete sections) must report false cleanly.
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    for sec in card.list(&format!("{cache_dir}/SECTIONS")) {
+        card.delete(&format!("{cache_dir}/SECTIONS/{sec}"));
+    }
+    let book_path = format!("{cache_dir}/BOOK.BIN");
+    let full_book = card.read(&book_path).expect("complete BOOK.BIN");
+    assert!(full_book.len() > proto::cache::BOOK_V2_HEADER_BYTES);
+    card.delete(&book_path);
+    card.put(&book_path, &full_book[..proto::cache::BOOK_V2_HEADER_BYTES]);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut rebooted.card,
+            index,
+            &rebooted.store,
+            rebooted.app.type_settings(),
+            portrait,
+        ),
+        "header-only BOOK.BIN without body or section files must not claim cache hit"
+    );
 }

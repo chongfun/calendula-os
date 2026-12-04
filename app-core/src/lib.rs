@@ -1639,6 +1639,32 @@ impl ParkedStorage {
         self.len -= 1;
         self.queue[self.len] = None;
     }
+
+    /// Remove a queued open/jump matching `(book_id, loaded_request_tag(request_id) == request_tag)`.
+    ///
+    /// Preserves unrelated parked commands, `latest_frontlight`, and queue order.
+    pub fn cancel_open(&mut self, book_id: u32, request_tag: u16) -> bool {
+        let Some(slot) = self.queue[..self.len].iter().position(|parked| {
+            matches!(
+                parked,
+                Some(
+                    StorageCommand::OpenBook {
+                        request_id,
+                        book_id: queued_book,
+                        ..
+                    } | StorageCommand::JumpChapter {
+                        request_id,
+                        book_id: queued_book,
+                        ..
+                    },
+                ) if *queued_book == book_id && loaded_request_tag(*request_id) == request_tag
+            )
+        }) else {
+            return false;
+        };
+        self.remove(slot);
+        true
+    }
 }
 
 /// Holds a Power press until the app has nothing left to hand the storage task.
@@ -17692,8 +17718,71 @@ mod tests {
         );
 
         // touch_relayout_pending sets RELAYOUT_PENDING bit 5 without changing RenderRequest size,
-        // blocks edits/Settings/turns/edge slides/staging, allows dismissal to None,
-        // and blocks a second HomeTap/Back from navigating to Home while still pending.
+        // blocks edits/Settings/turns/edge slides/staging even when each action's hosting surface
+        // would normally accept it, allows dismissal to None, and blocks a second HomeTap/Back
+        // from navigating to Home while still pending.
+        let mut bare_light = resized.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::DismissReadingOverlay,
+                frame_epoch: 1,
+            },
+        );
+        bare_light.frontlight_available = true;
+        let p0 = bare_light.page;
+        assert!(bare_light.touch_edge_slide_eligible());
+        assert!(bare_light.next_page_request(CTX).is_some());
+        assert_eq!(
+            bare_light
+                .apply_input(CTX, InputEvent::button(Button::PageNext))
+                .page,
+            p0 + 1
+        );
+        bare_light.set_touch_relayout_pending(true);
+        assert!(!bare_light.touch_edge_slide_eligible());
+        assert_eq!(bare_light.next_page_request(CTX), None);
+        assert_eq!(
+            bare_light
+                .apply_input(CTX, InputEvent::button(Button::PageNext))
+                .page,
+            p0
+        );
+
+        bare_light.set_touch_relayout_pending(false);
+        let mut hub_open = bare_light.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                frame_epoch: 1,
+            },
+        );
+        let ch0 = hub_open.chapter;
+        assert_eq!(
+            hub_open
+                .apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::ChapterNext,
+                        frame_epoch: 1,
+                    },
+                )
+                .chapter,
+            ch0 + 1
+        );
+        hub_open.set_touch_relayout_pending(true);
+        assert_eq!(
+            hub_open
+                .apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::ChapterNext,
+                        frame_epoch: 1,
+                    },
+                )
+                .chapter,
+            ch0
+        );
+
         let mut pending = resized;
         pending.set_touch_relayout_pending(true);
         let pending_caps = pending.touch_reading_hub_caps();
@@ -17726,8 +17815,6 @@ mod tests {
             },
         );
         assert_eq!(no_settings.view, AppView::Reading);
-        let no_turn = pending.apply_input(CTX, InputEvent::button(Button::PageNext));
-        assert_eq!(no_turn.page, pending.page);
         let no_hub = pending.apply_input(
             CTX,
             InputEvent::Touch {
@@ -17736,14 +17823,6 @@ mod tests {
             },
         );
         assert_eq!(no_hub.reading_overlay, ReadingOverlay::TouchTypeSheet);
-        let no_chapter = pending.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::ChapterNext,
-                frame_epoch: 1,
-            },
-        );
-        assert_eq!(no_chapter.chapter, pending.chapter);
 
         for action in [
             InputEvent::Touch {

@@ -1811,9 +1811,10 @@ mod tests {
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
 
-        // 2. Activate FontSize again, latch dismissal directly (simulating interrupt_task under
-        //    INPUT_EVENTS saturation), adjust Frontlight (#406), defer explicit Power, and verify
-        //    the VERY FIRST final render is bare Reading (None), then deferred SleepNow releases!
+        // 2. Producer-side saturation test: activate FontSize, publish pending TypeSheet plate,
+        //    fill all 8 slots of INPUT_EVENTS so Close cannot enter the queue, route Close via
+        //    record_touch_dismissal_for_frame, drain INPUT_EVENTS, and verify Loaded still settles
+        //    directly to bare Reading (None).
         INPUT_EVENTS
             .try_send(InputEvent::Touch {
                 action: UiAction::ActivateSetting(SettingKey::FontSize),
@@ -1822,11 +1823,123 @@ mod tests {
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         let Ok(StorageCommand::OpenBook {
+            request_id: relayout_id_sat,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("expected saturation TypeRelayout OpenBook");
+        };
+        map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
+        publish_touch_frame_for_type_relayout(&map, relayout_id_sat);
+        let ep_plate_sat = published_touch_frame_meta().epoch;
+        while INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .is_ok()
+        {}
+        assert!(
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::DismissReadingOverlay,
+                    frame_epoch: ep_plate_sat,
+                })
+                .is_err(),
+            "INPUT_EVENTS must be saturated before producer-side Close"
+        );
+        assert!(touch_frame::record_touch_dismissal_for_frame(
+            UiAction::DismissReadingOverlay,
+            ep_plate_sat,
+        ));
+        assert!(is_type_relayout_dismissed(relayout_id_sat));
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 85,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(8),
+                text_replaced: true,
+                request_tag: loaded_request_tag(relayout_id_sat),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let final_sat = next_render();
+        assert_eq!(final_sat.reading_overlay, ReadingOverlay::None);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        // 3. Direct latch-consumer + frontlight + deferred Power sleep test:
+        //    reopen TouchHub -> TouchTypeSheet, activate FontSize, record direct dismissal,
+        //    adjust Frontlight (#406), defer explicit Power, and verify the first final render
+        //    is bare Reading (None), then deferred SleepNow releases after Settled.
+        map.reset(final_sat.orientation, AppView::Reading, TouchModal::None);
+        publish_touch_frame(&map);
+        let ep_bare = published_touch_frame_meta().epoch;
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                frame_epoch: ep_bare,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let _ = next_render();
+        map.reset(
+            final_sat.orientation,
+            AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        publish_touch_frame(&map);
+        let ep_hub = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                frame_epoch: ep_hub,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let _ = next_render();
+        map.reset(
+            final_sat.orientation,
+            AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        publish_touch_frame(&map);
+        let ep_sheet3 = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::ActivateSetting(SettingKey::FontSize),
+                frame_epoch: ep_sheet3,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let Ok(StorageCommand::OpenBook {
             request_id: relayout_id_2,
             ..
         }) = STORAGE_COMMANDS.try_receive()
         else {
-            panic!("expected second TypeRelayout OpenBook");
+            panic!("expected third TypeRelayout OpenBook");
         };
         assert!(latch_type_relayout_dismissal(relayout_id_2));
         // ToggleFrontlight before Power preserves #406 frontlight command.

@@ -358,13 +358,7 @@ fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
     if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
         return;
     }
-    if action == UiAction::DismissReadingOverlay
-        && meta.modal == app_core::touch::TouchModal::TypeSheet
-    {
-        if let Some(req_id) = meta.type_relayout_request_id {
-            let _ = fw_common::latch_type_relayout_dismissal(req_id);
-        }
-    }
+    let _ = fw_common::record_touch_dismissal_for_frame(action, frame_epoch);
     fw_common::note_button_press();
     fw_common::note_physical_input_activity(view);
     send_input_event(InputEvent::Touch {

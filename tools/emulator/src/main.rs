@@ -294,6 +294,13 @@ pub struct Emulator {
     touch_jump_pending: Option<(u32, u16, Option<app_core::BookOpenRollback>)>,
     type_relayout_pending: Option<EmulatedTypeRelayout>,
     cached_layouts: std::collections::HashSet<(u32, display::font::TypeSettings, bool)>,
+    layout_pages: std::collections::HashMap<
+        (u32, display::font::TypeSettings, bool),
+        (u32, [u16; app_core::MAX_SD_CHAPTERS]),
+    >,
+    base_layout_pages: std::collections::HashMap<u32, (u32, [u16; app_core::MAX_SD_CHAPTERS])>,
+    canonical_place: std::collections::HashMap<u32, (u32, u32)>,
+    pending_clear_book: Option<(u32, u32)>,
     next_reader_request_id: u32,
     canceled_jump_tags: std::collections::HashSet<u16>,
     touch: TouchRecognizer,
@@ -365,6 +372,10 @@ impl Emulator {
             touch_jump_pending: None,
             type_relayout_pending: None,
             cached_layouts: std::collections::HashSet::new(),
+            layout_pages: std::collections::HashMap::new(),
+            base_layout_pages: std::collections::HashMap::new(),
+            canonical_place: std::collections::HashMap::new(),
+            pending_clear_book: None,
             next_reader_request_id: 1,
             canceled_jump_tags: std::collections::HashSet::new(),
             touch: TouchRecognizer::new(),
@@ -579,6 +590,20 @@ impl Emulator {
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         self.retire_open_outside_reading();
+        if ReaderSource::from_book_id(self.state.book_id).is_sd()
+            && self.state.view == AppView::Reading
+            && self.state.page != previous.page
+            && self.state.book_id == previous.book_id
+            && self.state.layout_stamp() == previous.layout_stamp()
+        {
+            let total = self
+                .state
+                .sd_total_pages
+                .max(self.state.sd_page_count)
+                .max(1);
+            self.canonical_place
+                .insert(self.state.book_id, (self.state.page, total));
+        }
         if self.state.frontlight_available
             && (previous.frontlight_brightness != self.state.frontlight_brightness
                 || previous.frontlight_warmth != self.state.frontlight_warmth)
@@ -636,6 +661,11 @@ impl Emulator {
                     );
                     let cached = self.cached_layouts.contains(&layout_key);
                     let den = previous.sd_total_pages.max(previous.sd_page_count).max(1);
+                    let (page_ratio_num, page_ratio_den) = self
+                        .canonical_place
+                        .get(&self.state.book_id)
+                        .copied()
+                        .unwrap_or((previous.page, den));
                     let pending = EmulatedTypeRelayout {
                         book_id: hold.opening_book.unwrap_or(self.state.book_id),
                         request_tag: hold
@@ -644,8 +674,8 @@ impl Emulator {
                         rollback: hold.rollback.expect("TypeRelayout hold includes rollback"),
                         dismissed_while_pending: false,
                         cached,
-                        page_ratio_num: previous.page,
-                        page_ratio_den: den,
+                        page_ratio_num,
+                        page_ratio_den,
                         layout_key,
                     };
                     self.type_relayout_pending = Some(pending);
@@ -693,7 +723,12 @@ impl Emulator {
             }
             if let Some(command) = action_cmd {
                 self.last_storage = Some(command);
-                if let StorageCommand::ClearBookCache { request_id, .. } = command {
+                if let StorageCommand::ClearBookCache {
+                    request_id, index, ..
+                } = command
+                {
+                    let book_id = ReaderSource::sd(index).book_id();
+                    self.pending_clear_book = Some((request_id, book_id));
                     if !self.hold_storage {
                         self.library_event(LibraryEvent::CacheCleared {
                             request_id,
@@ -730,7 +765,12 @@ impl Emulator {
             // instantly and always succeeds — unless a scenario is holding
             // storage, which is the only way `Busy` survives long enough to
             // be drawn.
-            if let StorageCommand::ClearBookCache { request_id, .. } = command {
+            if let StorageCommand::ClearBookCache {
+                request_id, index, ..
+            } = command
+            {
+                let book_id = ReaderSource::sd(index).book_id();
+                self.pending_clear_book = Some((request_id, book_id));
                 if !self.hold_storage {
                     self.library_event(LibraryEvent::CacheCleared {
                         request_id,
@@ -1094,12 +1134,7 @@ impl Emulator {
         }
     }
 
-    fn complete_emulated_type_relayout(&mut self) {
-        let Some(pending) = self.type_relayout_pending else {
-            return;
-        };
-        let ts = pending.layout_key.1;
-        let portrait = pending.layout_key.2;
+    fn relayout_scale_num(ts: display::font::TypeSettings, portrait: bool) -> u32 {
         let size_num = match ts.size {
             display::font::FontSize::Small => 8,
             display::font::FontSize::Medium => 10,
@@ -1111,19 +1146,68 @@ impl Emulator {
             display::font::LineSpacing::Relaxed => 12,
         };
         let orient_num = if portrait { 10 } else { 9 };
-        let base_pages = pending.page_ratio_den.max(12);
-        let new_pages = ((base_pages * size_num * space_num * orient_num) / 1000).max(8);
+        (size_num * space_num * orient_num).max(1)
+    }
+
+    fn record_loaded_layout(
+        &mut self,
+        book_id: u32,
+        pages: u32,
+        chapter_pages: [u16; app_core::MAX_SD_CHAPTERS],
+        ts: display::font::TypeSettings,
+        portrait: bool,
+    ) {
+        if !ReaderSource::from_book_id(book_id).is_sd() || pages == 0 {
+            return;
+        }
+        self.layout_pages
+            .insert((book_id, ts, portrait), (pages, chapter_pages));
+        self.base_layout_pages.entry(book_id).or_insert_with(|| {
+            let scale = Self::relayout_scale_num(ts, portrait);
+            let base_pages = ((pages * 1000) / scale).max(8);
+            let mut base_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
+            for (dst, &src) in base_chapters.iter_mut().zip(chapter_pages.iter()) {
+                *dst = ((u32::from(src) * base_pages) / pages)
+                    .min(base_pages.saturating_sub(1))
+                    .min(u16::MAX as u32) as u16;
+            }
+            (base_pages, base_chapters)
+        });
+    }
+
+    fn complete_emulated_type_relayout(&mut self) {
+        let Some(pending) = self.type_relayout_pending else {
+            return;
+        };
+        let ts = pending.layout_key.1;
+        let portrait = pending.layout_key.2;
+        let chapters = self.state.sd_chapter_count.max(1);
+        let (new_pages, chapter_pages) = if let Some(&(cached_pages, cached_chapters)) =
+            self.layout_pages.get(&pending.layout_key)
+        {
+            (cached_pages, cached_chapters)
+        } else {
+            let scale = Self::relayout_scale_num(ts, portrait);
+            let (base_pages, base_chapters) = self
+                .base_layout_pages
+                .get(&pending.book_id)
+                .copied()
+                .unwrap_or((pending.page_ratio_den.max(12), self.state.sd_chapter_pages));
+            let new_pages = ((base_pages * scale) / 1000).max(8);
+            let mut mapped_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
+            for (dst, &src) in mapped_chapters
+                .iter_mut()
+                .zip(base_chapters.iter())
+                .take(usize::from(chapters))
+            {
+                *dst = ((u32::from(src) * new_pages) / base_pages.max(1))
+                    .min(new_pages.saturating_sub(1))
+                    .min(u16::MAX as u32) as u16;
+            }
+            (new_pages, mapped_chapters)
+        };
         let new_page = ((pending.page_ratio_num * new_pages) / pending.page_ratio_den.max(1))
             .min(new_pages.saturating_sub(1));
-        let chapters = self.state.sd_chapter_count.max(1);
-        let mut chapter_pages = [0u16; app_core::MAX_SD_CHAPTERS];
-        for (i, slot) in chapter_pages
-            .iter_mut()
-            .take(usize::from(chapters))
-            .enumerate()
-        {
-            *slot = ((i as u32 * new_pages) / u32::from(chapters)).min(u16::MAX as u32) as u16;
-        }
         let mut current_chapter = 0u16;
         for (i, &start) in chapter_pages.iter().take(usize::from(chapters)).enumerate() {
             if u32::from(start) <= new_page {
@@ -1180,11 +1264,30 @@ impl Emulator {
                 return;
             }
         }
-        if matches!(
-            event,
-            LibraryEvent::CacheCleared { ok: true, .. } | LibraryEvent::Scanned { .. }
-        ) {
-            self.cached_layouts.clear();
+        match event {
+            LibraryEvent::CacheCleared { request_id, ok } => {
+                let cleared = self
+                    .pending_clear_book
+                    .take()
+                    .filter(|&(pending_id, _)| pending_id == request_id)
+                    .map(|(_, book_id)| book_id);
+                if ok {
+                    if let Some(book_id) = cleared {
+                        self.cached_layouts.retain(|&(b, _, _)| b != book_id);
+                        self.layout_pages.retain(|&(b, _, _), _| b != book_id);
+                        self.base_layout_pages.remove(&book_id);
+                        self.canonical_place.remove(&book_id);
+                    }
+                }
+            }
+            LibraryEvent::Scanned { .. } => {
+                self.pending_clear_book = None;
+                self.cached_layouts.clear();
+                self.layout_pages.clear();
+                self.base_layout_pages.clear();
+                self.canonical_place.clear();
+            }
+            _ => {}
         }
         if let LibraryEvent::Scanned { count, .. } = event {
             // A scan puts the reader at the library root, with every
@@ -1276,8 +1379,20 @@ impl Emulator {
                 self.canceled_jump_tags.insert(relayout.request_tag);
                 self.state.set_touch_relayout_pending(false);
                 match event {
-                    LibraryEvent::Loaded { .. } => {
+                    LibraryEvent::Loaded {
+                        book_id,
+                        pages,
+                        chapter_pages,
+                        ..
+                    } => {
                         self.cached_layouts.insert(relayout.layout_key);
+                        self.record_loaded_layout(
+                            book_id,
+                            pages,
+                            chapter_pages,
+                            relayout.layout_key.1,
+                            relayout.layout_key.2,
+                        );
                         self.sd_reader_status = EmulatedReaderStatus::Ready;
                         if relayout.dismissed_while_pending {
                             self.state.reading_overlay = app_core::ReadingOverlay::None;
@@ -1336,16 +1451,23 @@ impl Emulator {
             self.retire_open_outside_reading();
         }
         match event {
-            LibraryEvent::Loaded { book_id, .. }
-                if self.sd_open_pending.is_none() && book_id == self.state.book_id =>
-            {
+            LibraryEvent::Loaded {
+                book_id,
+                pages,
+                chapter_pages,
+                position,
+                ..
+            } if self.sd_open_pending.is_none() && book_id == self.state.book_id => {
                 self.sd_reader_status = EmulatedReaderStatus::Ready;
                 if app_core::ReaderSource::from_book_id(book_id).is_sd() {
-                    self.cached_layouts.insert((
-                        book_id,
-                        self.state.type_settings(),
-                        app_core::is_portrait(self.state.orientation),
-                    ));
+                    let ts = self.state.type_settings();
+                    let portrait = app_core::is_portrait(self.state.orientation);
+                    self.cached_layouts.insert((book_id, ts, portrait));
+                    self.record_loaded_layout(book_id, pages, chapter_pages, ts, portrait);
+                    if !matched_relayout && position.is_some() {
+                        self.canonical_place
+                            .insert(book_id, (self.state.page, pages.max(1)));
+                    }
                 }
             }
             LibraryEvent::BookOpenUnreadable { book_id, .. }
@@ -6047,7 +6169,7 @@ mod tests {
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
             assert!(!emu.state().touch_relayout_pending);
 
-            // Flipping back to cached Medium takes 1 refresh.
+            // Flipping back to cached Medium takes 1 refresh and restores exact cached pagination & page.
             let r_med = emu.refresh_count();
             let small_step_down = find_setting_rect(
                 &emu,
@@ -6057,6 +6179,10 @@ mod tests {
             tap_center(&mut emu, small_step_down, &mut clock);
             assert_eq!(emu.refresh_count(), r_med + 1);
             assert_eq!(emu.state().font_size, FontSize::Medium);
+            assert_eq!(emu.state().sd_total_pages, 18);
+            assert_eq!(emu.state().page, 9);
+            assert_eq!(emu.state().sd_chapter_pages[1], 6);
+            assert_eq!(emu.state().sd_chapter_pages[2], 12);
 
             // Exercise the remaining 4 controls: Custom Font, FontWeight, LineSpacing, Alignment.
             emu.set_custom_font_available(true);

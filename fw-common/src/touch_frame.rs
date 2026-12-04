@@ -245,6 +245,28 @@ pub fn latch_type_relayout_dismissal(request_id: u32) -> bool {
     TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_dismissal(request_id))
 }
 
+/// Producer-side helper called before attempting `INPUT_EVENTS.try_send`: records
+/// a `TypeSheet` `Close` tap against the currently displayed frame epoch even if
+/// `INPUT_EVENTS` is saturated.
+#[cfg(feature = "touch-ui")]
+pub fn record_touch_dismissal_for_frame(
+    action: app_core::touch::UiAction,
+    frame_epoch: u32,
+) -> bool {
+    let meta = published_touch_frame_meta();
+    if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
+        return false;
+    }
+    if action == app_core::touch::UiAction::DismissReadingOverlay
+        && meta.modal == app_core::touch::TouchModal::TypeSheet
+    {
+        if let Some(req_id) = meta.type_relayout_request_id {
+            return latch_type_relayout_dismissal(req_id);
+        }
+    }
+    false
+}
+
 pub fn latch_active_type_relayout_dismissal_from_home() -> bool {
     TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_active_from_home())
 }
