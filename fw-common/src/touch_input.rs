@@ -219,7 +219,8 @@ pub fn take_edge_slide_batch(input_order: Option<u32>) -> Option<EdgeSlideBatch>
     // lock as enqueue/publication. An input arriving after select polled its
     // receiver cannot be overtaken by a subsequently published contact.
     crate::channels::INPUT_ORDER.lock(|order| {
-        let boundary = input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get().enqueued));
+        let boundary =
+            input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get().enqueued));
         EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_before(boundary))
     })
 }

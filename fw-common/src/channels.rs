@@ -576,9 +576,7 @@ pub fn note_physical_input_activity(view: AppView) {
 /// activity arriving after this check is visible to the power handshake.
 #[cfg(feature = "touch-ui")]
 pub(crate) fn power_snapshot_for_input_activity(activity: u32) -> Option<PowerActivitySnapshot> {
-    INPUT_ORDER.lock(|order| {
-        (order.get().activity == activity).then(power_activity_snapshot)
-    })
+    INPUT_ORDER.lock(|order| (order.get().activity == activity).then(power_activity_snapshot))
 }
 
 pub fn note_browser_power_activity() -> u32 {
