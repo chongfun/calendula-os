@@ -937,16 +937,22 @@ fn draw_sd_reader_page_with(
     if request.input_model == app_core::UiInputModel::TouchFirst
         && request.reading_overlay.is_touch_type_sheet()
         && request.touch_reading_hub.relayout_pending()
-        && sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
-        && sd_library.reader_status() == BookLoadStatus::Ready
-        && sd_library.holds_global_page(request.page)
     {
-        let plan = layout::ReaderPagePlan::new(sd_library, request.page);
-        let page_count = plan.page_count().max(1);
-        if !body(fb, plan.page()) {
-            return SdPageOutcome::Interrupted;
+        if sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
+            && sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.holds_global_page(request.page)
+        {
+            let plan = layout::ReaderPagePlan::new(sd_library, request.page);
+            let page_count = plan.page_count().max(1);
+            if !body(fb, plan.page()) {
+                return SdPageOutcome::Interrupted;
+            }
+            draw_reader_footer(fb, request, sd_library, page_count);
+        } else {
+            // No safe departed page to preview. Keep the request's pending
+            // sheet and Close-only map over a truthful loading background.
+            draw_sd_reader_loading(fb, request, sd_library);
         }
-        draw_reader_footer(fb, request, sd_library, page_count);
         app_render::draw_type_relayout_notice(fb, request.orientation);
         return SdPageOutcome::TypeRelayoutPlate;
     }

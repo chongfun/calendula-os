@@ -2216,6 +2216,34 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     assert_eq!(map.len(), 1);
     assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
 
+    // The old page may no longer be resident. The pending transaction must
+    // still expose Close, but an ordinary loading plate must stay fail-closed.
+    let missing_page = app_core::RenderRequest {
+        page: u32::MAX,
+        ..plate_req
+    };
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        missing_page,
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.modal, TouchModal::TypeSheet);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        app_core::RenderRequest {
+            reading_overlay: ReadingOverlay::None,
+            ..missing_page
+        },
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.len(), 0);
+
     // If dismissed before display flushes the plate, OpenPlate::None skips the plate!
     assert_eq!(
         storage::views::open_loading_plate_request_for_touch_display(

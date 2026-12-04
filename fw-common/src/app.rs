@@ -898,11 +898,9 @@ async fn run_inner(
                     // for good lifts it here.
                     let retry = repaint_retry.failed();
                     #[cfg(feature = "touch-ui")]
-                    let retry = reconcile_type_relayout_after_render(
-                        &mut state,
-                        &mut type_relayout,
-                        retry,
-                    ) || retry;
+                    let retry =
+                        reconcile_type_relayout_after_render(&mut state, &mut type_relayout, retry)
+                            || retry;
                     if retry {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
@@ -4879,6 +4877,29 @@ mod frontlight_progress_tests {
             &with_custom,
             &crate::LibraryEvent::CustomFont { available: true }
         ));
+
+        // A queued Home after Loaded must bypass the open gate too. The
+        // already dispatched preview is unchanged until its acknowledgement.
+        assert!(handle_pending_type_dismissal(
+            InputEvent::home_tap(82),
+            &mut finished,
+            open_hold_kind,
+            &mut type_relayout,
+        ));
+        assert_eq!(finished.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert!(super::reconcile_type_relayout_after_render(
+            &mut finished,
+            &mut type_relayout,
+            false,
+        ));
+        assert_eq!(finished.reading_overlay, ReadingOverlay::None);
+        assert!(crate::type_relayout_work_pending());
+        assert!(!super::reconcile_type_relayout_after_render(
+            &mut finished,
+            &mut type_relayout,
+            false,
+        ));
+        assert!(!crate::type_relayout_work_pending());
 
         // 4. Dismissal + BookOpenFailed respects was_dismissed; stale Close rejected;
         // BookOpenUnreadable recovers cleanly; Scanned invalidation rolls back type edits.
