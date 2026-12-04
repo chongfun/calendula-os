@@ -1919,8 +1919,6 @@ fn drain_edge_slide_mailbox(
         );
         let effect = session.apply_batch(state, batch, frame_eligible);
         if let Some((brightness, warmth)) = effect.pwm_changed {
-            *frontlight_changed_since_boot = true;
-            *deferred_frontlight_restore = None;
             crate::publish_frontlight_pwm(brightness, warmth);
             let seq = crate::note_power_activity(state.view);
             let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));

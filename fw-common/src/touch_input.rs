@@ -2405,6 +2405,12 @@ mod tests {
         assert!(mailbox.publish(EdgeSlideEvent {
             contact: c1,
             side: EdgeSide::Left,
+            total_dy: -40,
+            kind: EdgeSlideKind::Update,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
             total_dy: -50,
             kind: EdgeSlideKind::Update,
         }));

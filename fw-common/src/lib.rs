@@ -1238,7 +1238,9 @@ mod tests {
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         while POWER_EVENTS.try_receive().is_ok() {}
 
-        // Start a downward slide at 0% (no change yet -> active session, unchanged).
+        // Start a slide at 0%, temporarily step to 10%, receive FrontlightRestored
+        // while active, then return to 0% before lifting -> unchanged reversal must
+        // preserve and apply the deferred restore (25, 50).
         let c_noop = ContactIdentity {
             id: 90,
             frame_epoch: ep_read,
@@ -1246,11 +1248,18 @@ mod tests {
         assert!(publish_edge_slide_event(EdgeSlideEvent {
             contact: c_noop,
             side: EdgeSide::Left,
-            total_dy: 24,
+            total_dy: -24,
             kind: EdgeSlideKind::Start,
         }));
         assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
-        // Late FrontlightRestored arrives during unchanged session -> deferred, not applied yet.
+        assert_eq!(
+            (
+                latest_frontlight_pwm().brightness,
+                latest_frontlight_pwm().warmth
+            ),
+            (10, 0)
+        );
+        // Late FrontlightRestored arrives during active slide -> deferred, not applied yet.
         LIBRARY_EVENTS
             .try_send(LibraryEvent::FrontlightRestored {
                 brightness: 25,
@@ -1258,64 +1267,115 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(latest_frontlight_pwm().generation, 0);
-
-        // Lifting without accepting a change applies the deferred restore!
-        assert!(publish_edge_slide_event(EdgeSlideEvent {
-            contact: c_noop,
-            side: EdgeSide::Left,
-            total_dy: 24,
-            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
-        }));
-        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
-        let pwm_after_defer = latest_frontlight_pwm();
-        assert_ne!(pwm_after_defer.generation, 0);
-        assert_eq!(
-            (pwm_after_defer.brightness, pwm_after_defer.warmth),
-            (25, 50)
-        );
-
-        // Now start another slide BEFORE a second FrontlightRestored arrives, accept a change,
-        // and verify the deferred restore is discarded instead of overwriting the user's change.
-        let c_edit = ContactIdentity {
-            id: 91,
-            frame_epoch: ep_read,
-        };
-        assert!(publish_edge_slide_event(EdgeSlideEvent {
-            contact: c_edit,
-            side: EdgeSide::Left,
-            total_dy: -24,
-            kind: EdgeSlideKind::Start,
-        }));
-        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
             (
                 latest_frontlight_pwm().brightness,
                 latest_frontlight_pwm().warmth
             ),
-            (50, 50)
+            (10, 0)
         );
+
+        // Returning to 0% on lift emits 0 saves and applies the deferred restore!
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_noop,
+            side: EdgeSide::Left,
+            total_dy: 0,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_change(), None);
+        let pwm_after_defer = latest_frontlight_pwm();
+        assert_eq!(
+            (pwm_after_defer.brightness, pwm_after_defer.warmth),
+            (25, 50)
+        );
+
+        // Fresh task before any boot restore is accepted: start with unchanged motion,
+        // deliver FrontlightRestored into the deferred slot while active, then commit
+        // a higher brightness and verify the deferred restore is discarded.
+        drain_all_fw_common_channels();
+        let mut task_discard = pin!(app::run_with_input_model(
+            None,
+            true,
+            false,
+            UiInputModel::TouchFirst
+        ));
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        let _ = STORAGE_COMMANDS.try_receive().unwrap();
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 80,
+            })
+            .unwrap();
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 1,
+            })
+            .unwrap();
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+        publish_touch_frame(&hmap);
+        let home_ep2 = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenView(AppView::Reading),
+                frame_epoch: home_ep2,
+            })
+            .unwrap();
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+        let ep_read2 = publish_reading_hit_map(true);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        while STORAGE_COMMANDS.try_receive().is_ok() {}
+        while POWER_EVENTS.try_receive().is_ok() {}
+
+        let c_edit = ContactIdentity {
+            id: 91,
+            frame_epoch: ep_read2,
+        };
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_edit,
+            side: EdgeSide::Left,
+            total_dy: 24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
         LIBRARY_EVENTS
             .try_send(LibraryEvent::FrontlightRestored {
                 brightness: 10,
                 warmth: 0,
             })
             .unwrap();
-        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_pwm().generation, 0);
         assert!(publish_edge_slide_event(EdgeSlideEvent {
             contact: c_edit,
             side: EdgeSide::Left,
-            total_dy: -24,
+            total_dy: -80,
             kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
         }));
-        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
             (
                 latest_frontlight_pwm().brightness,
                 latest_frontlight_pwm().warmth
             ),
-            (50, 50)
+            (25, 0)
         );
+        assert_eq!(latest_frontlight_change(), Some((25, 0)));
         drain_all_fw_common_channels();
     }
 }
