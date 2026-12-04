@@ -577,7 +577,11 @@ pub async fn run(mut hw: InputHardware) {
                             }
                         }
                     }
-                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                    // On lift/timeout keep the old veto until any terminal
+                    // has been published. On down, arm it immediately.
+                    if touch_ctrl.contact_veto() {
+                        fw_common::set_touch_contact_veto(true);
+                    }
                     let touch_view = outcome.activity_view.unwrap_or(post_phys_ctx.view);
                     if outcome.record_physical_activity {
                         fw_common::note_physical_input_activity(touch_view);
@@ -599,6 +603,7 @@ pub async fn run(mut hw: InputHardware) {
                             }
                         }
                     }
+                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if let Some((action, frame_epoch)) = outcome.action {
                         if !home_active {
                             if home_key.flush_pending() {
@@ -625,7 +630,6 @@ pub async fn run(mut hw: InputHardware) {
                         emit_home_single_tap(post_phys_ctx, last_battery);
                     }
                     let outcome = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
-                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if !home_active {
                         publish_edge_slide(outcome.edge_slide);
                     } else if let Some(ev) = outcome.edge_slide {
@@ -633,6 +637,7 @@ pub async fn run(mut hw: InputHardware) {
                             publish_edge_slide(Some(ev));
                         }
                     }
+                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if let Some((action, frame_epoch)) = outcome.action {
                         if !home_active {
                             if home_key.flush_pending() {

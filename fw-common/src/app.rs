@@ -1790,6 +1790,12 @@ fn dispatch_storage(parked: &mut ParkedStorage, command: StorageCommand) -> Stor
     let outcome = parked.dispatch(command, |command| {
         STORAGE_COMMANDS.try_send(command).is_ok()
     });
+    #[cfg(feature = "touch-ui")]
+    if matches!(command, StorageCommand::StoreFrontlight { .. }) {
+        // ParkedStorage reserves a dedicated light slot; a finalized edit
+        // remains owed until that slot is accepted by the storage channel.
+        crate::touch_input::set_app_frontlight_parked(outcome == StorageDispatch::Parked);
+    }
     match outcome {
         StorageDispatch::Sent => log_storage_command("send", command),
         StorageDispatch::Parked => log_storage_command("queue", command),
@@ -2083,6 +2089,7 @@ fn drain_edge_slide_mailbox(
             );
         }
     }
+    crate::touch_input::set_app_edge_slide_pending(session.is_active());
 }
 
 #[cfg(feature = "touch-ui")]
@@ -2114,6 +2121,7 @@ fn force_finalize_edge_slide(
             deferred_frontlight_restore,
         );
     }
+    crate::touch_input::set_app_edge_slide_pending(session.is_active());
 }
 
 /// Hands parked commands to the storage task in arrival order, for as long as
@@ -2179,6 +2187,10 @@ fn accept_parked_storage(
     command: StorageCommand,
 ) {
     parked.pop_front();
+    #[cfg(feature = "touch-ui")]
+    if matches!(command, StorageCommand::StoreFrontlight { .. }) {
+        crate::touch_input::set_app_frontlight_parked(false);
+    }
     log_storage_command("send", command);
     if let Some((book_id, tag, kind)) = open_book_id_and_tag(
         command,

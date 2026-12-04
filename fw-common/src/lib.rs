@@ -913,7 +913,11 @@ mod tests {
         assert_eq!(latest_frontlight_change(), None);
 
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
-        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+        assert!(
+            sleep_vetoed_by_touch(SleepTrigger::Idle),
+            "an empty mailbox must not permit idle sleep while a light save is parked"
+        );
+        assert!(!edge_slide_mailbox_pending());
         let pwm = latest_frontlight_pwm();
         assert_eq!((pwm.brightness, pwm.warmth), (75, 50));
         assert_eq!(latest_frontlight_change(), Some((75, 50)));
@@ -931,6 +935,7 @@ mod tests {
             }
         }
         assert_eq!(store_frontlight_count, 1);
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
         while DISPLAY_COMMANDS.try_receive().is_ok() {}
         while POWER_EVENTS.try_receive().is_ok() {}
         channels::clear_frontlight_change_for_test();
@@ -984,8 +989,11 @@ mod tests {
             ),
             (75, 75)
         );
-        // Terminal not reached yet -> 0 finalized saves so far.
+        // Terminal not reached yet -> 0 finalized saves so far. Even an
+        // empty producer mailbox must retain the active app-side veto.
         assert_eq!(latest_frontlight_change(), None);
+        assert!(!edge_slide_mailbox_pending());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
 
         // Late FrontlightRestored during an active slide must NOT clobber state.
         LIBRARY_EVENTS
@@ -1039,6 +1047,7 @@ mod tests {
             saw_sleep_now,
             "SleepGate must release once StoreFrontlight lands"
         );
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
 
         // 4. Two quick contacts buffered before drain + Home double-tap ToggleFrontlight with saturated INPUT_EVENTS/DISPLAY_COMMANDS.
         channels::clear_frontlight_change_for_test();

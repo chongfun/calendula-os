@@ -162,7 +162,7 @@ pub fn touch_contact_veto_active() -> bool {
 
 pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {
     trigger == SleepTrigger::Idle
-        && (touch_contact_veto_active() || crate::touch_input::edge_slide_mailbox_pending())
+        && (touch_contact_veto_active() || crate::touch_input::edge_slide_work_pending())
 }
 
 #[cfg(test)]

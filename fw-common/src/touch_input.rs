@@ -193,6 +193,29 @@ static EDGE_SLIDE_MAILBOX: Mutex<CriticalSectionRawMutex, RefCell<EdgeSlideMailb
     Mutex::new(RefCell::new(EdgeSlideMailbox::new()));
 static EDGE_SLIDE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+// The mailbox is only the producer half of the lifecycle. After the app
+// takes a batch, it still owes the reducer and possibly a parked light save.
+static APP_EDGE_SLIDE_PENDING: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+static APP_FRONTLIGHT_PARKED: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+
+pub(crate) fn set_app_edge_slide_pending(pending: bool) {
+    APP_EDGE_SLIDE_PENDING.store(pending, portable_atomic::Ordering::Release);
+}
+
+pub(crate) fn set_app_frontlight_parked(parked: bool) {
+    APP_FRONTLIGHT_PARKED.store(parked, portable_atomic::Ordering::Release);
+}
+
+/// The idle power task must not outrun a claimed contact or a light-only
+/// save still owned by the app, even after the producer mailbox is empty.
+pub(crate) fn edge_slide_work_pending() -> bool {
+    EDGE_SLIDE_MAILBOX.lock(|cell| {
+        cell.borrow().has_pending()
+            || APP_EDGE_SLIDE_PENDING.load(portable_atomic::Ordering::Acquire)
+            || APP_FRONTLIGHT_PARKED.load(portable_atomic::Ordering::Acquire)
+    })
+}
+
 pub fn publish_edge_slide_event(event: EdgeSlideEvent) -> bool {
     let accepted = crate::channels::INPUT_ORDER.lock(|order| {
         let mut next = order.get();
@@ -221,12 +244,22 @@ pub fn take_edge_slide_batch(input_order: Option<u32>) -> Option<EdgeSlideBatch>
     crate::channels::INPUT_ORDER.lock(|order| {
         let boundary =
             input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get().enqueued));
-        EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_before(boundary))
+        EDGE_SLIDE_MAILBOX.lock(|cell| {
+            let batch = cell.borrow_mut().take_before(boundary);
+            if batch.is_some() {
+                set_app_edge_slide_pending(true);
+            }
+            batch
+        })
     })
 }
 
 pub fn clear_edge_slide_mailbox() {
-    EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().clear());
+    EDGE_SLIDE_MAILBOX.lock(|cell| {
+        cell.borrow_mut().clear();
+        set_app_edge_slide_pending(false);
+        set_app_frontlight_parked(false);
+    });
     EDGE_SLIDE_SIGNAL.try_take();
 }
 

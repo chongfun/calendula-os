@@ -866,7 +866,8 @@ a usable reading surface (`TouchReadingHubCaps::READING_SURFACE_USABLE` and
 must keep brightness at `0`). `TouchPollController` forwards edge-slide start,
 coalesced updates, and terminal release/cancel/8s-timeout markers through the
 bounded two-slot `EdgeSlideMailbox` (`finished` + `active`, keeping the sleep
-touch veto armed until drained). Each batch captures the successful input FIFO
+touch veto armed through app reduction and any parked light save, until the
+storage channel accepts the finalized command). Each batch captures the successful input FIFO
 insertion order under the same critical section as enqueue; the app drains only
 batches preceding the dispatched or next queued input, including battery samples
 before they repaint. The FIFO carries a producer activity generation alongside
