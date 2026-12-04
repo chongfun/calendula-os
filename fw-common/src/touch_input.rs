@@ -172,9 +172,8 @@ impl EdgeSlideMailbox {
     fn take_before(&mut self, input_order: Option<u32>) -> Option<EdgeSlideBatch> {
         // Orders are compared in the bounded outstanding window, including
         // across u32 wrap. Equality means the input was enqueued first.
-        let precedes = |after: u32| {
-            input_order.is_none_or(|input| (input.wrapping_sub(after) as i32) > 0)
-        };
+        let precedes =
+            |after: u32| input_order.is_none_or(|input| (input.wrapping_sub(after) as i32) > 0);
         if self.finished.is_some() {
             return if precedes(self.finished_after_input) {
                 self.finished.take()

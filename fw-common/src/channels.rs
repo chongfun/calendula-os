@@ -17,8 +17,7 @@ pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 8> = Chann
 /// publication. The oldest queued input's order is derived from the queue
 /// length (only the oldest entry can be removed), so InputEvent stays compact.
 #[cfg(feature = "touch-ui")]
-pub(crate) static INPUT_ORDER: Mutex<CriticalSectionRawMutex, Cell<u32>> =
-    Mutex::new(Cell::new(0));
+pub(crate) static INPUT_ORDER: Mutex<CriticalSectionRawMutex, Cell<u32>> = Mutex::new(Cell::new(0));
 
 #[cfg(feature = "touch-ui")]
 pub static INPUT_EVENTS: OrderedInputChannel = OrderedInputChannel {
@@ -34,6 +33,10 @@ pub struct OrderedInputChannel {
 impl OrderedInputChannel {
     pub const fn capacity(&self) -> usize {
         self.queue.capacity()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
     }
 
     pub fn try_send(
@@ -70,9 +73,9 @@ impl OrderedInputChannel {
     pub(crate) async fn receive_ordered(&self) -> (InputEvent, u32) {
         core::future::poll_fn(|cx| {
             INPUT_ORDER.lock(|order| {
-                self.queue.poll_receive(cx).map(|event| {
-                    (event, order.get().wrapping_sub(self.queue.len() as u32))
-                })
+                self.queue
+                    .poll_receive(cx)
+                    .map(|event| (event, order.get().wrapping_sub(self.queue.len() as u32)))
             })
         })
         .await
