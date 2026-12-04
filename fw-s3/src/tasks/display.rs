@@ -14,7 +14,7 @@ use app_core::{
 use core::sync::atomic::Ordering;
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
-use embassy_futures::select::{select5, Either5};
+use embassy_futures::select::{select, select5, Either, Either5};
 use embassy_time::{Duration, Instant};
 pub(crate) use fw_common::send_display_event;
 use fw_common::{
@@ -131,7 +131,7 @@ pub async fn run(
     }
 
     let mut held_restore = HeldSleepRestore::new();
-    let mut current_frontlight: Option<(u8, u8)> = None;
+    let mut frontlight_tracker = fw_common::FrontlightHardwareTracker::new();
     // Sleep interrupted an upload session while this task was its sole
     // DISPLAY_COMMANDS receiver. Preserve the sleep until the queued
     // commands are drained rather than evicting any render acknowledgement.
@@ -139,6 +139,12 @@ pub async fn run(
     let mut shown_has_images = false;
 
     loop {
+        if let Some((brightness, warmth)) =
+            frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
+        {
+            frontlight.set(brightness, warmth);
+            held_restore.update_frontlight(brightness, warmth);
+        }
         let (incoming, is_restore) = if DISPLAY_COMMANDS.is_empty() {
             if let Some(sleep) =
                 fw_common::take_deferred_display_sleep(true, &mut pending_upload_sleep)
@@ -155,7 +161,11 @@ pub async fn run(
                 )
                 .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
-                (
+                match select(
+                    fw_common::wait_frontlight_pwm_change(
+                        frontlight_tracker.applied_generation(),
+                        frontlight_tracker.is_asleep(),
+                    ),
                     select5(
                         DISPLAY_COMMANDS.receive(),
                         storage_command_while_free(owed_rescan.is_some()),
@@ -166,10 +176,21 @@ pub async fn run(
                             storage_task
                                 .background_attempts(sd_library, refresh_planner.last_request()),
                         ),
-                    )
-                    .await,
-                    false,
+                    ),
                 )
+                .await
+                {
+                    Either::First(target) => {
+                        if let Some((brightness, warmth)) =
+                            frontlight_tracker.sync_from_live(target)
+                        {
+                            frontlight.set(brightness, warmth);
+                            held_restore.update_frontlight(brightness, warmth);
+                        }
+                        continue;
+                    }
+                    Either::Second(ev) => (ev, false),
+                }
             }
         } else {
             // An unrelated queued command, such as SetFrontlight, cannot
@@ -183,7 +204,11 @@ pub async fn run(
             )
             .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
-            (
+            match select(
+                fw_common::wait_frontlight_pwm_change(
+                    frontlight_tracker.applied_generation(),
+                    frontlight_tracker.is_asleep(),
+                ),
                 select5(
                     DISPLAY_COMMANDS.receive(),
                     storage_command_while_free(owed_rescan.is_some()),
@@ -194,10 +219,19 @@ pub async fn run(
                         storage_task
                             .background_attempts(sd_library, refresh_planner.last_request()),
                     ),
-                )
-                .await,
-                false,
+                ),
             )
+            .await
+            {
+                Either::First(target) => {
+                    if let Some((brightness, warmth)) = frontlight_tracker.sync_from_live(target) {
+                        frontlight.set(brightness, warmth);
+                        held_restore.update_frontlight(brightness, warmth);
+                    }
+                    continue;
+                }
+                Either::Second(ev) => (ev, false),
+            }
         };
 
         let owed_due_for_fifth = owed_work(
@@ -230,7 +264,7 @@ pub async fn run(
                         );
                     }
                 }
-                Some(OwedWork::BuildSlice) => {
+                Some(OwedWork::BuildSlice) if !fw_common::background_work_deferred_by_touch() => {
                     storage_task.background_step(
                         &mut crate::sd_session::card(&mut sdmmc_bus),
                         &mut FwHost,
@@ -239,17 +273,22 @@ pub async fn run(
                         refresh_planner.last_request(),
                     );
                 }
-                None => {}
+                Some(OwedWork::BuildSlice) | None => {}
             },
             Either5::Third(()) | Either5::Fourth(()) => {}
             Either5::First(DisplayCommand::StageNext { .. }) => {}
             Either5::First(DisplayCommand::SetFrontlight { brightness, warmth }) => {
-                frontlight.set(brightness, warmth);
-                current_frontlight = Some((brightness, warmth));
-                // A held sleep-restore frame was frozen before this toggle.
-                // Keep its PWM fields current so restoring the pixels does
-                // not undo the frontlight change that cancelled sleep.
-                held_restore.update_frontlight(brightness, warmth);
+                if let Some((b, w)) = frontlight_tracker.reconcile_for_command(
+                    brightness,
+                    warmth,
+                    fw_common::latest_frontlight_pwm(),
+                ) {
+                    frontlight.set(b, w);
+                    // A held sleep-restore frame was frozen before this toggle.
+                    // Keep its PWM fields current so restoring the pixels does
+                    // not undo the frontlight change that cancelled sleep.
+                    held_restore.update_frontlight(b, w);
+                }
             }
             Either5::First(DisplayCommand::Render(mut request)) => {
                 let dequeued_at_ms = Instant::now().as_millis();
@@ -260,9 +299,12 @@ pub async fn run(
                 // dispatch actions from either the stale or incoming frame.
                 fw_common::invalidate_touch_frame();
                 crate::input::set_physical_button_context(&request);
-                frontlight.set(request.frontlight_brightness, request.frontlight_warmth);
-                current_frontlight =
-                    Some((request.frontlight_brightness, request.frontlight_warmth));
+                let (b, w) = frontlight_tracker.reconcile_for_render(
+                    request.frontlight_brightness,
+                    request.frontlight_warmth,
+                    fw_common::latest_frontlight_pwm(),
+                );
+                frontlight.set(b, w);
 
                 let content_context_changed = refresh_planner
                     .last_request()
@@ -571,7 +613,7 @@ pub async fn run(
                             }
                             SleepRefusal::ProgressUnwritten => {
                                 esp_println::println!(
-                                    "s3-display: sleep deferred; progress unwritten"
+                                    "s3-display: sleep deferred; progress or frontlight unwritten"
                                 );
                             }
                         }
@@ -607,9 +649,11 @@ pub async fn run(
                     })
                     .map(|mut req| {
                         // Stamp the latest applied frontlight setting (which may
-                        // have arrived via SetFrontlight without a Render) so a
-                        // cancelled or failed sleep restores the current level.
-                        if let Some((brightness, warmth)) = current_frontlight {
+                        // have arrived via SetFrontlight or live PWM without a
+                        // Render) so a cancelled or failed sleep restores it.
+                        if let Some((brightness, warmth)) =
+                            frontlight_tracker.effective_pair(fw_common::latest_frontlight_pwm())
+                        {
                             req.frontlight_brightness = brightness;
                             req.frontlight_warmth = warmth;
                         }
@@ -643,6 +687,7 @@ pub async fn run(
                 // about to replace the list. A cancelled/refused sleep leaves
                 // the original screen available and must not disable touches.
                 fw_common::invalidate_touch_frame();
+                frontlight_tracker.enter_sleep();
                 frontlight.off();
 
                 if let Some(request) = request {
@@ -727,15 +772,26 @@ pub async fn run(
 
                     epd.rst_mut().set_pad_hold(false);
                     sdmmc_bus.power_pin_mut().set_pad_hold(false);
+                    let restored = frontlight_tracker.exit_sleep_and_restore(
+                        request.map(|req| (req.frontlight_brightness, req.frontlight_warmth)),
+                        fw_common::latest_frontlight_pwm(),
+                    );
+                    if let Some((brightness, warmth)) = restored {
+                        frontlight.set(brightness, warmth);
+                    }
 
                     // Do not use !DISPLAY_COMMANDS.is_empty() as evidence of
                     // a replacement frame: frontlight-only commands queue
                     // during a sleep cancellation but paint no pixels.
                     // Hold the restore until an actual queued Render (or
                     // another Sleep) supersedes it, or until the queue drains.
-                    if let Some(req) =
+                    if let Some(mut req) =
                         app_core::sleep_resume_restore_render(resume_reason, request, false)
                     {
+                        if let Some((brightness, warmth)) = restored {
+                            req.frontlight_brightness = brightness;
+                            req.frontlight_warmth = warmth;
+                        }
                         held_restore.hold(req);
                     }
                 } else {
@@ -745,8 +801,18 @@ pub async fn run(
                         Instant::now().as_millis(),
                     );
                     refresh_planner.record_failure();
-                    if let Some(req) = request {
-                        frontlight.set(req.frontlight_brightness, req.frontlight_warmth);
+                    let restored = frontlight_tracker.exit_sleep_and_restore(
+                        request.map(|req| (req.frontlight_brightness, req.frontlight_warmth)),
+                        fw_common::latest_frontlight_pwm(),
+                    );
+                    if let Some((brightness, warmth)) = restored {
+                        frontlight.set(brightness, warmth);
+                    }
+                    if let Some(mut req) = request {
+                        if let Some((brightness, warmth)) = restored {
+                            req.frontlight_brightness = brightness;
+                            req.frontlight_warmth = warmth;
+                        }
                         // Even a failed sleep-frame flush leaves the old
                         // display invalidated (and possibly partially painted).
                         // Reinitialize and repaint before enabling row taps.
@@ -758,10 +824,17 @@ pub async fn run(
             }
             Either5::Second(command) => match loop_arm(&command, sync_session) {
                 LoopArm::UploadSession => {
-                    let new_sleep =
-                        crate::sd_session::upload_session(&mut sdmmc_bus, &mut frontlight).await;
-                    if let Some((brightness, warmth)) = fw_common::latest_frontlight_change() {
-                        current_frontlight = Some((brightness, warmth));
+                    let new_sleep = crate::sd_session::upload_session(
+                        &mut sdmmc_bus,
+                        &mut frontlight,
+                        &mut frontlight_tracker,
+                    )
+                    .await;
+                    let live = fw_common::latest_frontlight_pwm();
+                    if let Some((brightness, warmth)) = frontlight_tracker.sync_from_live(live) {
+                        frontlight.set(brightness, warmth);
+                    }
+                    if let Some((brightness, warmth)) = frontlight_tracker.effective_pair(live) {
                         held_restore.update_frontlight(brightness, warmth);
                     }
                     // A later wireless upload must not overwrite a sleep

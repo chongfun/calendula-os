@@ -558,12 +558,22 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
-        // Settings-only and frontlight persistence are best-effort on sleep so a
-        // missing/faulted card with no owed reading progress cannot permanently
-        // block deep sleep.
+        // Settings-only persistence remains best-effort. On touch boards a
+        // finalized light edit is owed data, like reading progress: refuse
+        // this sleep attempt on write failure and retain it for the next
+        // flush. With no pending light write, flush succeeds even without a
+        // card. C3 retains its existing best-effort light policy.
         let _ = flush_pending_settings(card, &mut self.pending_settings);
-        let _ = self.frontlight.flush(card);
-        progress_ok
+        let light_ok = self.frontlight.flush(card);
+        #[cfg(feature = "touch-ui")]
+        {
+            progress_ok && light_ok
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        {
+            let _ = light_ok;
+            progress_ok
+        }
     }
 
     /// Whether this task owes itself a background slice: a walk, a waiting

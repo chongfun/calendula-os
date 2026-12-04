@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use app_core::buttons::PowerEdge;
-use app_core::touch::UiAction;
+use app_core::touch::{EdgeSlideEvent, EdgeSlideKind, UiAction};
 use app_core::{
     physical_key_for, AppView, Button, DisplayOrientation, FrontButtons, InputEvent, RenderRequest,
 };
@@ -322,6 +322,7 @@ fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u
             "s3-touch: home_key touch_first home_tap view={:?}",
             ctx.view
         );
+        fw_common::note_button_press();
         // The Home press itself was already recorded by the GT911 poll.
         send_input_event(InputEvent::home_tap(soc));
         return;
@@ -362,6 +363,14 @@ fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
         action,
         frame_epoch,
     });
+}
+
+fn publish_edge_slide(event: Option<EdgeSlideEvent>) {
+    if let Some(ev) = event {
+        if fw_common::publish_edge_slide_event(ev) {
+            fw_common::note_button_press();
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -477,7 +486,7 @@ pub async fn run(mut hw: InputHardware) {
             .as_ref()
             .is_some_and(|pins| power_edge.sample(pins.power.is_low()))
         {
-            touch_ctrl.cancel_for_physical_input(true, poll_now_ms);
+            publish_edge_slide(touch_ctrl.cancel_for_physical_input(true, poll_now_ms));
             fw_common::set_touch_contact_veto(false);
             if home_key.flush_pending() {
                 emit_home_single_tap(phys_ctx, last_battery);
@@ -485,7 +494,7 @@ pub async fn run(mut hw: InputHardware) {
             emit_button(Button::Power, last_battery);
         }
         if left_btn.poll(hw.btn_left.is_low()) {
-            touch_ctrl.cancel_for_physical_input(false, poll_now_ms);
+            publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, poll_now_ms));
             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
             if home_key.flush_pending() {
                 emit_home_single_tap(phys_ctx, last_battery);
@@ -493,7 +502,7 @@ pub async fn run(mut hw: InputHardware) {
             emit_button(Button::PagePrevious, last_battery);
         }
         if right_btn.poll(hw.btn_right.is_low()) {
-            touch_ctrl.cancel_for_physical_input(false, poll_now_ms);
+            publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, poll_now_ms));
             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
             if home_key.flush_pending() {
                 emit_home_single_tap(phys_ctx, last_battery);
@@ -523,15 +532,16 @@ pub async fn run(mut hw: InputHardware) {
                         // Record physical interaction at press down, not when
                         // SingleTap/DoubleTap resolves 350ms later, and cancel
                         // any conflicting active touchscreen gesture.
-                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                        publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                        fw_common::note_button_press();
                         fw_common::note_physical_input_activity(post_phys_ctx.view);
                     }
                     let home_event = home_key.update(sample.home_key, now_ms);
                     let home_resolved = !matches!(home_event, HomeKeyEvent::None);
                     let home_active = home_resolved || home_key.is_pressed();
                     if home_active {
-                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                        publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     }
                     match home_event {
@@ -564,17 +574,47 @@ pub async fn run(mut hw: InputHardware) {
                     // resolved) is conflicting too. Keep its physical veto
                     // but suppress its gesture until a clean lift.
                     if home_active {
-                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                        publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
+                        if let Some(ev) = outcome.edge_slide {
+                            if matches!(ev.kind, EdgeSlideKind::End(_)) {
+                                publish_edge_slide(Some(ev));
+                            }
+                        }
                     }
-                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                    // On lift/timeout keep the old veto until any terminal
+                    // has been published. On down, arm it immediately.
+                    if touch_ctrl.contact_veto() {
+                        fw_common::set_touch_contact_veto(true);
+                    }
                     let touch_view = outcome.activity_view.unwrap_or(post_phys_ctx.view);
                     if outcome.record_physical_activity {
+                        fw_common::note_button_press();
                         fw_common::note_physical_input_activity(touch_view);
                     }
+                    if !home_active {
+                        if let Some(ev) = outcome.edge_slide {
+                            if !matches!(
+                                ev.kind,
+                                EdgeSlideKind::End(app_core::touch::EdgeSlideEndReason::Canceled(
+                                    _
+                                ))
+                            ) && home_key.flush_pending()
+                            {
+                                let _ = touch_ctrl.cancel_for_physical_input(false, now_ms);
+                                fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                                emit_home_single_tap(post_phys_ctx, last_battery);
+                            } else {
+                                publish_edge_slide(Some(ev));
+                            }
+                        }
+                    }
+                    fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if let Some((action, frame_epoch)) = outcome.action {
                         if !home_active {
                             if home_key.flush_pending() {
-                                touch_ctrl.cancel_for_physical_input(false, now_ms);
+                                publish_edge_slide(
+                                    touch_ctrl.cancel_for_physical_input(false, now_ms),
+                                );
                                 fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                                 emit_home_single_tap(post_phys_ctx, last_battery);
                             } else {
@@ -588,18 +628,27 @@ pub async fn run(mut hw: InputHardware) {
                     let home_resolved = home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
                     let home_active = home_resolved || home_key.is_pressed();
                     if home_active {
-                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                        publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     }
                     if home_resolved {
                         emit_home_single_tap(post_phys_ctx, last_battery);
                     }
-                    let action = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
+                    let outcome = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
+                    if !home_active {
+                        publish_edge_slide(outcome.edge_slide);
+                    } else if let Some(ev) = outcome.edge_slide {
+                        if matches!(ev.kind, EdgeSlideKind::End(_)) {
+                            publish_edge_slide(Some(ev));
+                        }
+                    }
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
-                    if let Some((action, frame_epoch)) = action {
+                    if let Some((action, frame_epoch)) = outcome.action {
                         if !home_active {
                             if home_key.flush_pending() {
-                                touch_ctrl.cancel_for_physical_input(false, now_ms);
+                                publish_edge_slide(
+                                    touch_ctrl.cancel_for_physical_input(false, now_ms),
+                                );
                                 fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                                 emit_home_single_tap(post_phys_ctx, last_battery);
                             } else {
@@ -614,12 +663,12 @@ pub async fn run(mut hw: InputHardware) {
                     }
                 }
                 Err(_) => {
-                    touch_ctrl.on_transport_error(pre_meta, post_meta);
+                    publish_edge_slide(touch_ctrl.on_transport_error(pre_meta, post_meta));
                     let home_resolved = home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
                     if home_resolved || home_key.is_pressed() {
                         // A retained packet must not survive a conflicting
                         // Home action merely because this poll failed.
-                        touch_ctrl.cancel_for_physical_input(false, now_ms);
+                        publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                     }
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                     if home_resolved {

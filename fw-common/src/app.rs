@@ -12,7 +12,10 @@ use app_core::{
     SyncStatus,
 };
 use core::sync::atomic::Ordering;
+#[cfg(not(feature = "touch-ui"))]
 use embassy_futures::select::{select3, select4, Either3, Either4};
+#[cfg(feature = "touch-ui")]
+use embassy_futures::select::{select4, Either4};
 #[cfg(not(test))]
 use embassy_time::Timer;
 use embassy_time::{Duration, Instant};
@@ -98,6 +101,8 @@ async fn run_inner(
     // A late frontlight restore must not undo settings changed while boot
     // storage was still loading. Only user edits set this one-way guard.
     let mut frontlight_changed_since_boot = false;
+    #[cfg(feature = "touch-ui")]
+    let mut deferred_frontlight_restore: Option<(u8, u8)> = None;
     // Compile-time dev credentials name the network immediately; the
     // display task's boot probe of /READER/WIFI.BIN arrives later and
     // overrides, matching the wifi task's stored-beats-built-in order.
@@ -107,6 +112,8 @@ async fn run_inner(
     let mut rendering = false;
     let mut render_pending = false;
     let mut chapter_touch_fence = ChapterTouchFence::default();
+    #[cfg(feature = "touch-ui")]
+    let mut edge_slide_session = app_core::touch::EdgeSlideSession::new();
     let mut catalog_refresh_requested = true;
     let mut pending_storage = ParkedStorage::new();
     // Type settings changed while away from Reading: the loaded section is
@@ -123,7 +130,7 @@ async fn run_inner(
     // session holds the reader's memory. See `app_core::open_hold`.
     let mut open_rollback: Option<BookOpenRollback> = None;
     // A Power press arriving while the app still owes the storage task work.
-    let mut sleep_gate = SleepGate::new();
+    let mut sleep_gate = AppSleepGate::new();
     // The one repaint a failed panel transition is owed, so the reader is not
     // left looking at the page before the one the app has already moved to.
     let mut repaint_retry = RepaintRetry::new();
@@ -175,65 +182,165 @@ async fn run_inner(
         // capacity opens, and staying inside the select is what keeps the
         // earlier deadlock closed: the library receiver is still live, so the
         // display task's held event can always land.
-        let received = select3(
-            select4(
-                INPUT_EVENTS.receive(),
-                DISPLAY_EVENTS.receive(),
-                LIBRARY_EVENTS.receive(),
-                SYNC_EVENTS.receive(),
-            ),
-            offer_parked_storage(&pending_storage),
-            wait_boot_render_deadline(boot_render_deadline),
-        )
-        .await;
-        let event = match received {
-            Either3::First(event) => event,
-            Either3::Second(command) => {
-                accept_parked_storage(
-                    &mut pending_storage,
-                    &mut opening_book,
-                    &mut opening_request_tag,
-                    &mut open_hold_kind,
-                    &mut suppress_input_until_open_settled,
-                    #[cfg(feature = "touch-ui")]
-                    state.input_model,
-                    command,
-                );
-                // This branch exists because no Settled may come to drain
-                // the queue, and a Power press held back for the parked
-                // commands is waiting on the same drain. Released here, or
-                // it fires at some later frame, after whatever the reader
-                // pressed next.
-                release_deferred_sleep(
-                    &mut sleep_gate,
-                    opening_book,
-                    &pending_storage,
-                    suppress_input_until_open_settled,
-                )
-                .await;
-                continue;
-            }
-            Either3::Third(()) => {
-                boot_render_deadline = None;
-                if boot_render_pending
-                    && !rendering
-                    && !wake_restore_pending(wake_into_reading, &state)
-                {
-                    send_render(
-                        first_render_kind(&mut boot_render_pending),
-                        &state,
-                        &mut next_page,
+        #[cfg(feature = "touch-ui")]
+        let event = {
+            let received = select4(
+                select4(
+                    INPUT_EVENTS.receive_ordered(),
+                    DISPLAY_EVENTS.receive(),
+                    LIBRARY_EVENTS.receive(),
+                    SYNC_EVENTS.receive(),
+                ),
+                offer_parked_storage(&pending_storage),
+                wait_boot_render_deadline(boot_render_deadline),
+                crate::wait_edge_slide_mailbox(),
+            )
+            .await;
+            match received {
+                Either4::First(event) => event,
+                Either4::Second(command) => {
+                    accept_parked_storage(
+                        &mut pending_storage,
+                        &mut opening_book,
+                        &mut opening_request_tag,
+                        &mut open_hold_kind,
+                        &mut suppress_input_until_open_settled,
+                        state.input_model,
+                        command,
+                    );
+                    release_deferred_sleep(
+                        &mut sleep_gate,
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                        edge_slide_session.is_active(),
                     )
                     .await;
-                    rendering = true;
-                    render_pending = false;
+                    continue;
                 }
-                continue;
+                Either4::Third(()) => {
+                    boot_render_deadline = None;
+                    if boot_render_pending
+                        && !rendering
+                        && !wake_restore_pending(wake_into_reading, &state)
+                    {
+                        send_render(
+                            first_render_kind(&mut boot_render_pending),
+                            &state,
+                            &mut next_page,
+                        )
+                        .await;
+                        rendering = true;
+                        render_pending = false;
+                    }
+                    continue;
+                }
+                Either4::Fourth(()) => {
+                    drain_edge_slide_mailbox(
+                        None,
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                        rendering,
+                        render_pending,
+                        chapter_touch_fence.is_active(),
+                        opening_book,
+                        suppress_input_until_open_settled,
+                        wake_input_hold_until.is_some(),
+                    );
+                    release_deferred_sleep(
+                        &mut sleep_gate,
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                        edge_slide_session.is_active(),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        };
+        #[cfg(not(feature = "touch-ui"))]
+        let event = {
+            let received = select3(
+                select4(
+                    INPUT_EVENTS.receive(),
+                    DISPLAY_EVENTS.receive(),
+                    LIBRARY_EVENTS.receive(),
+                    SYNC_EVENTS.receive(),
+                ),
+                offer_parked_storage(&pending_storage),
+                wait_boot_render_deadline(boot_render_deadline),
+            )
+            .await;
+            match received {
+                Either3::First(event) => event,
+                Either3::Second(command) => {
+                    accept_parked_storage(
+                        &mut pending_storage,
+                        &mut opening_book,
+                        &mut opening_request_tag,
+                        &mut open_hold_kind,
+                        &mut suppress_input_until_open_settled,
+                        command,
+                    );
+                    // This branch exists because no Settled may come to drain
+                    // the queue, and a Power press held back for the parked
+                    // commands is waiting on the same drain. Released here, or
+                    // it fires at some later frame, after whatever the reader
+                    // pressed next.
+                    release_deferred_sleep(
+                        &mut sleep_gate,
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                    )
+                    .await;
+                    continue;
+                }
+                Either3::Third(()) => {
+                    boot_render_deadline = None;
+                    if boot_render_pending
+                        && !rendering
+                        && !wake_restore_pending(wake_into_reading, &state)
+                    {
+                        send_render(
+                            first_render_kind(&mut boot_render_pending),
+                            &state,
+                            &mut next_page,
+                        )
+                        .await;
+                        rendering = true;
+                        render_pending = false;
+                    }
+                    continue;
+                }
             }
         };
         match event {
             Either4::First(event) => {
+                #[cfg(feature = "touch-ui")]
+                let (event, input_order, input_activity) = event;
                 if matches!(event, InputEvent::Sample { button: None, .. }) {
+                    #[cfg(feature = "touch-ui")]
+                    drain_edge_slide_mailbox(
+                        Some(input_order),
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                        rendering,
+                        render_pending,
+                        chapter_touch_fence.is_active(),
+                        opening_book,
+                        suppress_input_until_open_settled,
+                        wake_input_hold_until.is_some(),
+                    );
                     // The first real battery reading releases the delayed boot
                     // render. If it arrives after the deadline, repaint an
                     // already visible page when the percentage has changed.
@@ -268,6 +375,15 @@ async fn run_inner(
                             render_pending = false;
                         }
                     }
+                    #[cfg(feature = "touch-ui")]
+                    release_deferred_sleep(
+                        &mut sleep_gate,
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                        edge_slide_session.is_active(),
+                    )
+                    .await;
                     continue;
                 }
                 if suppress_input_during_wake_restore(
@@ -275,9 +391,43 @@ async fn run_inner(
                     state.read_request_pending,
                     Instant::now(),
                 ) {
+                    #[cfg(feature = "touch-ui")]
+                    drain_edge_slide_mailbox(
+                        Some(input_order),
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                        rendering,
+                        render_pending,
+                        chapter_touch_fence.is_active(),
+                        opening_book,
+                        suppress_input_until_open_settled,
+                        true,
+                    );
                     crate::runtime_log!("app: input ignored during wake restore");
                     continue;
                 }
+                #[cfg(feature = "touch-ui")]
+                // Settle earlier motion/terminals only. A contact published
+                // after this input belongs to a later dispatch.
+                drain_edge_slide_mailbox(
+                    Some(input_order),
+                    ctx,
+                    &mut state,
+                    &mut edge_slide_session,
+                    &mut frontlight_changed_since_boot,
+                    &mut deferred_frontlight_restore,
+                    &mut pending_storage,
+                    rendering,
+                    render_pending,
+                    chapter_touch_fence.is_active(),
+                    opening_book,
+                    suppress_input_until_open_settled,
+                    wake_input_hold_until.is_some(),
+                );
                 #[cfg(feature = "touch-ui")]
                 if let InputEvent::Touch {
                     action,
@@ -312,6 +462,17 @@ async fn run_inner(
                 if chapter_touch_fence.blocks_physical_page_input(&state, event) {
                     continue;
                 }
+                #[cfg(feature = "touch-ui")]
+                if edge_slide_session.is_active() {
+                    force_finalize_edge_slide(
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                    );
+                }
                 if matches!(event, InputEvent::ToggleFrontlight { .. }) {
                     state = state.apply_input(ctx, event);
                     let seq = crate::note_power_activity(state.view);
@@ -326,6 +487,14 @@ async fn run_inner(
                         // speculative, or saved reader state may not yet have
                         // been restored from the card after boot.
                         frontlight_changed_since_boot = true;
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            deferred_frontlight_restore = None;
+                            crate::publish_frontlight_pwm(
+                                state.frontlight_brightness,
+                                state.frontlight_warmth,
+                            );
+                        }
                         dispatch_frontlight_change(&mut pending_storage, &state);
                         if state.view == AppView::Settings {
                             if rendering {
@@ -342,6 +511,7 @@ async fn run_inner(
                                 render_pending = false;
                             }
                         } else {
+                            #[cfg(not(feature = "touch-ui"))]
                             DISPLAY_COMMANDS
                                 .send(DisplayCommand::SetFrontlight {
                                     brightness: state.frontlight_brightness,
@@ -371,15 +541,22 @@ async fn run_inner(
                     // flush there cannot see a command parked in this task -- so
                     // a book open in either position would go down with the
                     // reader's place in the book it was leaving.
-                    if sleep_gate.press(sleep_blockers(
+                    let blockers = sleep_blockers(
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
-                    )) {
+                        #[cfg(feature = "touch-ui")]
+                        edge_slide_session.is_active(),
+                    );
+                    #[cfg(feature = "touch-ui")]
+                    let request = sleep_gate.request(blockers, input_activity);
+                    #[cfg(not(feature = "touch-ui"))]
+                    let request = sleep_gate.press(blockers).then(explicit_sleep_event);
+                    if let Some(request) = request {
                         crate::runtime_log!("app: sleep requested");
-                        let _ = POWER_EVENTS.send(explicit_sleep_event()).await;
+                        let _ = POWER_EVENTS.send(request).await;
                     } else {
-                        crate::runtime_log!("app: sleep deferred until book open settles");
+                        crate::runtime_log!("app: sleep deferred or superseded");
                     }
                     continue;
                 }
@@ -457,6 +634,14 @@ async fn run_inner(
                 // default book or page as a side effect.
                 if frontlight_values_changed(&previous, &state) {
                     frontlight_changed_since_boot = true;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        deferred_frontlight_restore = None;
+                        crate::publish_frontlight_pwm(
+                            state.frontlight_brightness,
+                            state.frontlight_warmth,
+                        );
+                    }
                     dispatch_frontlight_change(&mut pending_storage, &state);
                     dispatched_any_command = true;
                 }
@@ -607,6 +792,8 @@ async fn run_inner(
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
+                        #[cfg(feature = "touch-ui")]
+                        edge_slide_session.is_active(),
                     )
                     .await;
                 }
@@ -705,6 +892,8 @@ async fn run_inner(
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
+                        #[cfg(feature = "touch-ui")]
+                        edge_slide_session.is_active(),
                     )
                     .await;
                 }
@@ -722,6 +911,13 @@ async fn run_inner(
                     )
                 {
                     continue;
+                }
+                #[cfg(feature = "touch-ui")]
+                if let crate::LibraryEvent::FrontlightRestored { brightness, warmth } = event {
+                    if edge_slide_session.is_active() {
+                        deferred_frontlight_restore = Some((brightness, warmth));
+                        continue;
+                    }
                 }
                 let rendered = handle_library_event(
                     ctx,
@@ -742,9 +938,24 @@ async fn run_inner(
                     &mut pending_storage,
                     &mut reader_relayout_pending,
                     &mut next_page,
+                    #[cfg(feature = "touch-ui")]
+                    edge_slide_session.is_active(),
                     &event,
                 )
                 .await;
+                #[cfg(feature = "touch-ui")]
+                if edge_slide_session.is_active()
+                    && (rendered || !state.touch_edge_slide_eligible())
+                {
+                    force_finalize_edge_slide(
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                    );
+                }
                 chapter_touch_fence.on_library_event(state.view, state.book_id, &event, rendered);
                 if !state.read_request_pending {
                     wake_input_hold_until = None;
@@ -755,6 +966,17 @@ async fn run_inner(
             }
             Either4::Fourth(event) => {
                 state = state.apply_sync_event(event);
+                #[cfg(feature = "touch-ui")]
+                if edge_slide_session.is_active() && !state.touch_edge_slide_eligible() {
+                    force_finalize_edge_slide(
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                    );
+                }
                 if state.view != AppView::Wireless {
                     continue;
                 }
@@ -1027,6 +1249,25 @@ fn dispatch_frontlight_change(parked: &mut ParkedStorage, state: &ReaderState) {
     }
 }
 
+#[cfg(feature = "touch-ui")]
+fn dispatch_frontlight_values(
+    parked: &mut ParkedStorage,
+    state: &ReaderState,
+    brightness: u8,
+    warmth: u8,
+) {
+    if !state.frontlight_available {
+        return;
+    }
+    let brightness = brightness.min(100);
+    let warmth = warmth.min(100);
+    crate::note_frontlight_change(brightness, warmth);
+    dispatch_storage(
+        parked,
+        StorageCommand::StoreFrontlight { brightness, warmth },
+    );
+}
+
 /// Ignore light differences when deciding whether to write STATEA/B. This
 /// applies to both user Settings edits and FrontlightRestored library events.
 /// Other changes (such as a page turn) still require their regular save.
@@ -1238,10 +1479,11 @@ async fn handle_library_event(
     render_pending: &mut bool,
     suppress_input_until_open_settled: &mut bool,
     block_confirm_until: &mut Option<Instant>,
-    sleep_gate: &mut SleepGate,
+    sleep_gate: &mut AppSleepGate,
     parked: &mut ParkedStorage,
     reader_relayout_pending: &mut bool,
     next_page: &mut NextPageOffer,
+    #[cfg(feature = "touch-ui")] edge_slide_active: bool,
     event: &crate::LibraryEvent,
 ) -> bool {
     // A library event can put the reader on a different book: `RowIsBook`
@@ -1272,6 +1514,11 @@ async fn handle_library_event(
         *boot_render_pending,
         event,
     );
+    #[cfg(feature = "touch-ui")]
+    if matches!(event, crate::LibraryEvent::FrontlightRestored { .. }) && state.frontlight_available
+    {
+        crate::publish_frontlight_pwm(state.frontlight_brightness, state.frontlight_warmth);
+    }
     if let Some(command) = library_browse_command_for_transition(&before, state) {
         if dispatch_storage(parked, command) == StorageDispatch::Rejected {
             *state = state.library_browse_rejected();
@@ -1286,6 +1533,8 @@ async fn handle_library_event(
             block_confirm_until,
             sleep_gate,
             parked,
+            #[cfg(feature = "touch-ui")]
+            edge_slide_active,
         )
         .await;
         return false;
@@ -1469,7 +1718,16 @@ fn library_event_affects_view(
                     .unwrap_or(false)
         }
         crate::LibraryEvent::CustomFont { .. } => state.view == AppView::Settings,
-        crate::LibraryEvent::FrontlightRestored { .. } => state.frontlight_available,
+        crate::LibraryEvent::FrontlightRestored { .. } => {
+            #[cfg(feature = "touch-ui")]
+            {
+                state.frontlight_available && state.view == AppView::Settings
+            }
+            #[cfg(not(feature = "touch-ui"))]
+            {
+                state.frontlight_available
+            }
+        }
         crate::LibraryEvent::Restored { .. } | crate::LibraryEvent::SettingsRestored { .. } => true,
         // The settled note only shows while the user is still waiting in
         // Library on this very request; an abandoned clear's answer changes
@@ -1532,6 +1790,12 @@ fn dispatch_storage(parked: &mut ParkedStorage, command: StorageCommand) -> Stor
     let outcome = parked.dispatch(command, |command| {
         STORAGE_COMMANDS.try_send(command).is_ok()
     });
+    #[cfg(feature = "touch-ui")]
+    if matches!(command, StorageCommand::StoreFrontlight { .. }) {
+        // ParkedStorage reserves a dedicated light slot; a finalized edit
+        // remains owed until that slot is accepted by the storage channel.
+        crate::touch_input::set_app_frontlight_parked(outcome == StorageDispatch::Parked);
+    }
     match outcome {
         StorageDispatch::Sent => log_storage_command("send", command),
         StorageDispatch::Parked => log_storage_command("queue", command),
@@ -1557,8 +1821,9 @@ async fn lift_settled_open_gate(
     opening_book: Option<u32>,
     suppress_input_until_open_settled: &mut bool,
     block_confirm_until: &mut Option<Instant>,
-    sleep_gate: &mut SleepGate,
+    sleep_gate: &mut AppSleepGate,
     parked: &ParkedStorage,
+    #[cfg(feature = "touch-ui")] edge_slide_active: bool,
 ) {
     if !app_core::open_gate_may_lift(
         *suppress_input_until_open_settled,
@@ -1577,6 +1842,8 @@ async fn lift_settled_open_gate(
         opening_book,
         parked,
         *suppress_input_until_open_settled,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_active,
     )
     .await;
 }
@@ -1593,23 +1860,87 @@ async fn lift_settled_open_gate(
 /// Capture the activity boundary at the point of the explicit request,
 /// before waiting for room in the power-event queue. Earlier inputs must
 /// not cancel a later deliberate Power press.
+#[cfg(not(feature = "touch-ui"))]
+type AppSleepGate = SleepGate;
+
+#[cfg(not(feature = "touch-ui"))]
 fn explicit_sleep_event() -> PowerEvent {
-    let (ui_seq, browser_seq) = crate::power_activity_snapshot().sequences();
+    sleep_event_from_snapshot(crate::power_activity_snapshot())
+}
+
+fn sleep_event_from_snapshot(snapshot: crate::PowerActivitySnapshot) -> PowerEvent {
+    let (ui_seq, browser_seq) = snapshot.sequences();
     PowerEvent::SleepNow {
         ui_seq,
         browser_seq,
     }
 }
 
+/// Touch firmware preserves the producer's Power boundary while durability
+/// work settles. App-side notifications from earlier work do not invalidate
+/// it, but subsequent input does, even before that input is dispatched.
+#[cfg(feature = "touch-ui")]
+struct AppSleepGate {
+    gate: SleepGate,
+    activity: u32,
+}
+
+#[cfg(feature = "touch-ui")]
+impl AppSleepGate {
+    const fn new() -> Self {
+        Self {
+            gate: SleepGate::new(),
+            activity: 0,
+        }
+    }
+
+    fn request(&mut self, blockers: SleepBlockers, activity: u32) -> Option<PowerEvent> {
+        self.activity = activity;
+        let Some(snapshot) = crate::channels::power_snapshot_for_input_activity(activity) else {
+            self.gate = SleepGate::new();
+            return None;
+        };
+        self.gate
+            .press(blockers)
+            .then(|| sleep_event_from_snapshot(snapshot))
+    }
+
+    fn release(&mut self, blockers: SleepBlockers) -> Option<PowerEvent> {
+        if !self.gate.is_deferred() {
+            return None;
+        }
+        let Some(snapshot) = crate::channels::power_snapshot_for_input_activity(self.activity)
+        else {
+            self.gate = SleepGate::new();
+            return None;
+        };
+        self.gate
+            .release(blockers)
+            .then(|| sleep_event_from_snapshot(snapshot))
+    }
+}
+
 async fn release_deferred_sleep(
-    gate: &mut SleepGate,
+    gate: &mut AppSleepGate,
     opening_book: Option<u32>,
     parked: &ParkedStorage,
     awaiting_open_frame: bool,
+    #[cfg(feature = "touch-ui")] edge_slide_active: bool,
 ) {
-    if gate.release(sleep_blockers(opening_book, parked, awaiting_open_frame)) {
+    let blockers = sleep_blockers(
+        opening_book,
+        parked,
+        awaiting_open_frame,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_active,
+    );
+    #[cfg(feature = "touch-ui")]
+    let request = gate.release(blockers);
+    #[cfg(not(feature = "touch-ui"))]
+    let request = gate.release(blockers).then(explicit_sleep_event);
+    if let Some(request) = request {
         crate::runtime_log!("app: deferred sleep released");
-        let _ = POWER_EVENTS.send(explicit_sleep_event()).await;
+        let _ = POWER_EVENTS.send(request).await;
     }
 }
 
@@ -1617,12 +1948,180 @@ fn sleep_blockers(
     opening_book: Option<u32>,
     parked: &ParkedStorage,
     awaiting_open_frame: bool,
+    #[cfg(feature = "touch-ui")] edge_slide_active: bool,
 ) -> SleepBlockers {
     SleepBlockers {
         open_unresolved: opening_book.is_some(),
         parked_storage: !parked.is_empty(),
         awaiting_open_frame,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_pending: edge_slide_active || crate::touch_input::edge_slide_mailbox_pending(),
     }
+}
+
+#[cfg(feature = "touch-ui")]
+#[allow(clippy::too_many_arguments)]
+fn edge_slide_frame_eligible(
+    state: &ReaderState,
+    meta: crate::PublishedFrameMeta,
+    rendering: bool,
+    render_pending: bool,
+    awaiting_chapter_list: bool,
+    opening_book: Option<u32>,
+    suppress_input_until_open_settled: bool,
+    wake_restore_held: bool,
+    contact_epoch: u32,
+) -> bool {
+    meta.active
+        && !meta.overflowed
+        && meta.edge_slide_enabled
+        && meta.epoch == contact_epoch
+        && !rendering
+        && !render_pending
+        && !awaiting_chapter_list
+        && opening_book.is_none()
+        && !suppress_input_until_open_settled
+        && !wake_restore_held
+        && state.touch_edge_slide_eligible()
+}
+
+#[cfg(feature = "touch-ui")]
+fn apply_deferred_frontlight_restore(
+    ctx: ReducerContext,
+    state: &mut ReaderState,
+    frontlight_changed_since_boot: bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+) {
+    let Some((brightness, warmth)) = deferred_frontlight_restore.take() else {
+        return;
+    };
+    if frontlight_changed_since_boot || !state.frontlight_available {
+        return;
+    }
+    *state = state.apply_library_event(
+        ctx,
+        crate::LibraryEvent::FrontlightRestored { brightness, warmth },
+    );
+    crate::publish_frontlight_pwm(state.frontlight_brightness, state.frontlight_warmth);
+}
+
+#[cfg(feature = "touch-ui")]
+fn commit_edge_slide_finalization(
+    state: &mut ReaderState,
+    session_active: bool,
+    frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    pending_storage: &mut ParkedStorage,
+    save: (u8, u8),
+    side: Option<app_core::touch::EdgeSide>,
+) {
+    let (mut save_b, mut save_w) = save;
+    if let Some((restored_b, restored_w)) = deferred_frontlight_restore.take() {
+        match side {
+            Some(app_core::touch::EdgeSide::Left) => save_w = restored_w,
+            Some(app_core::touch::EdgeSide::Right) => save_b = restored_b,
+            None => {}
+        }
+        if !session_active {
+            *state = state.set_frontlight(save_b, save_w);
+        }
+        crate::publish_frontlight_pwm(save_b, save_w);
+    }
+    *frontlight_changed_since_boot = true;
+    dispatch_frontlight_values(pending_storage, state, save_b, save_w);
+    let seq = crate::note_power_activity(state.view);
+    let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+}
+
+#[cfg(feature = "touch-ui")]
+#[allow(clippy::too_many_arguments)]
+fn drain_edge_slide_mailbox(
+    input_order: Option<u32>,
+    ctx: ReducerContext,
+    state: &mut ReaderState,
+    session: &mut app_core::touch::EdgeSlideSession,
+    frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    pending_storage: &mut ParkedStorage,
+    rendering: bool,
+    render_pending: bool,
+    awaiting_chapter_list: bool,
+    opening_book: Option<u32>,
+    suppress_input_until_open_settled: bool,
+    wake_restore_held: bool,
+) {
+    while let Some(batch) = crate::touch_input::take_edge_slide_batch(input_order) {
+        let meta = crate::published_touch_frame_meta();
+        let frame_eligible = edge_slide_frame_eligible(
+            state,
+            meta,
+            rendering,
+            render_pending,
+            awaiting_chapter_list,
+            opening_book,
+            suppress_input_until_open_settled,
+            wake_restore_held,
+            batch.contact.frame_epoch,
+        );
+        let effect = session.apply_batch(state, batch, frame_eligible);
+        if let Some((brightness, warmth)) = effect.pwm_changed {
+            crate::publish_frontlight_pwm(brightness, warmth);
+            let seq = crate::note_power_activity(state.view);
+            let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+        }
+        if let Some(save) = effect.finalized_save {
+            commit_edge_slide_finalization(
+                state,
+                session.is_active(),
+                frontlight_changed_since_boot,
+                deferred_frontlight_restore,
+                pending_storage,
+                save,
+                effect.finalized_side,
+            );
+        }
+        if effect.ended && !session.is_active() {
+            apply_deferred_frontlight_restore(
+                ctx,
+                state,
+                *frontlight_changed_since_boot,
+                deferred_frontlight_restore,
+            );
+        }
+    }
+    crate::touch_input::set_app_edge_slide_pending(session.is_active());
+}
+
+#[cfg(feature = "touch-ui")]
+fn force_finalize_edge_slide(
+    ctx: ReducerContext,
+    state: &mut ReaderState,
+    session: &mut app_core::touch::EdgeSlideSession,
+    frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    pending_storage: &mut ParkedStorage,
+) {
+    let effect = session.force_finalize(state);
+    if let Some(save) = effect.finalized_save {
+        commit_edge_slide_finalization(
+            state,
+            session.is_active(),
+            frontlight_changed_since_boot,
+            deferred_frontlight_restore,
+            pending_storage,
+            save,
+            effect.finalized_side,
+        );
+    }
+    if effect.ended {
+        apply_deferred_frontlight_restore(
+            ctx,
+            state,
+            *frontlight_changed_since_boot,
+            deferred_frontlight_restore,
+        );
+    }
+    crate::touch_input::set_app_edge_slide_pending(session.is_active());
 }
 
 /// Hands parked commands to the storage task in arrival order, for as long as
@@ -1688,6 +2187,10 @@ fn accept_parked_storage(
     command: StorageCommand,
 ) {
     parked.pop_front();
+    #[cfg(feature = "touch-ui")]
+    if matches!(command, StorageCommand::StoreFrontlight { .. }) {
+        crate::touch_input::set_app_frontlight_parked(false);
+    }
     log_storage_command("send", command);
     if let Some((book_id, tag, kind)) = open_book_id_and_tag(
         command,
@@ -2247,6 +2750,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
+            edge_slide_enabled: false,
             rescan_request_id: None,
         };
         assert!(allowed(false, false, false, 5, ok));
@@ -2264,6 +2768,7 @@ mod frontlight_progress_tests {
                 action_epoch: 5,
                 active: true,
                 overflowed: false,
+                edge_slide_enabled: false,
                 rescan_request_id: Some(1),
             }
         ));
@@ -2311,6 +2816,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
+            edge_slide_enabled: false,
             rescan_request_id: Some(1),
         };
         let back = UiAction::LegacyButton(Button::Back);
@@ -2428,6 +2934,7 @@ mod frontlight_progress_tests {
             action_epoch: 5,
             active: true,
             overflowed: false,
+            edge_slide_enabled: false,
             rescan_request_id: None,
         };
         let load_cmd = StorageCommand::LoadChapters {
@@ -3028,6 +3535,7 @@ mod frontlight_progress_tests {
             action_epoch: 2,
             active: true,
             overflowed: false,
+            edge_slide_enabled: false,
             rescan_request_id: Some(7),
         };
         assert!(rescan_back_matches_current_frame(

@@ -689,6 +689,7 @@ where
 pub(crate) async fn upload_session(
     bus: &mut SdmmcBus,
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Option<DisplayCommand> {
     fw_common::upload::set_session_state(fw_common::upload::SessionState::Active);
     fw_common::UPLOAD_SESSION_READY.signal(());
@@ -698,15 +699,17 @@ pub(crate) async fn upload_session(
     // A warm cached SDMMC card can disappear or be swapped. Only retry the
     // volume/root acquisition, before any upload or recovery writes begin.
     let was_warm = bus.card.is_some();
-    let mut attempt = open_upload_session(bus, frontlight).await;
+    let mut attempt = open_upload_session(bus, frontlight, frontlight_tracker).await;
     if was_warm && matches!(attempt, UploadSessionAttempt::OpenFailed) {
         esp_println::println!("s3-upload: warm volume/root failed, cold retry");
         bus.forget_card();
-        attempt = open_upload_session(bus, frontlight).await;
+        attempt = open_upload_session(bus, frontlight, frontlight_tracker).await;
     }
     let exit = match attempt {
         UploadSessionAttempt::Opened(exit) => exit,
-        UploadSessionAttempt::OpenFailed => refuse_uploads_until_exit(frontlight).await,
+        UploadSessionAttempt::OpenFailed => {
+            refuse_uploads_until_exit(frontlight, frontlight_tracker).await
+        }
     };
     finish_upload_session(exit, bus).await
 }
@@ -719,6 +722,7 @@ enum UploadSessionAttempt {
 async fn open_upload_session(
     bus: &mut SdmmcBus,
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> UploadSessionAttempt {
     if bus.ensure_card().is_err() {
         esp_println::println!("s3-upload: card init failed");
@@ -752,11 +756,11 @@ async fn open_upload_session(
             }
         };
         match opened {
-            None => refuse_uploads_until_exit(frontlight).await,
+            None => refuse_uploads_until_exit(frontlight, frontlight_tracker).await,
             Some(existing) => match upload_store::reclaim::recover(&root, existing.as_ref()) {
                 Err(err) => {
                     esp_println::println!("s3-upload: reclaim unfinished ({:?})", err);
-                    refuse_uploads_until_exit(frontlight).await
+                    refuse_uploads_until_exit(frontlight, frontlight_tracker).await
                 }
                 Ok(_) => {
                     let books = match existing {
@@ -770,9 +774,16 @@ async fn open_upload_session(
                     };
                     match books {
                         Some(books) => {
-                            serve_uploads(&root, &books, catalog_cleared, frontlight).await
+                            serve_uploads(
+                                &root,
+                                &books,
+                                catalog_cleared,
+                                frontlight,
+                                frontlight_tracker,
+                            )
+                            .await
                         }
-                        None => refuse_uploads_until_exit(frontlight).await,
+                        None => refuse_uploads_until_exit(frontlight, frontlight_tracker).await,
                     }
                 }
             },
@@ -795,6 +806,7 @@ async fn serve_uploads<
     books: &Directory<'_, D, T, MD, MF, MV>,
     catalog_cleared: bool,
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> UploadSessionExit {
     if !catalog_cleared {
         esp_println::println!("s3-upload: catalog not cleared");
@@ -809,22 +821,38 @@ async fn serve_uploads<
     }
 
     loop {
+        if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
+        {
+            frontlight.set(b, w);
+        }
         let begin = match select(
-            UPLOAD_BEGINS.receive(),
-            select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            select(
+                UPLOAD_BEGINS.receive(),
+                select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            ),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {
-            Either::First(begin) => begin,
-            Either::Second(Either::First(())) => {
+            Either::Second(target) => {
+                if let Some((b, w)) = frontlight_tracker.sync_from_live(target) {
+                    frontlight.set(b, w);
+                }
+                continue;
+            }
+            Either::First(Either::First(begin)) => begin,
+            Either::First(Either::Second(Either::First(()))) => {
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
                 fw_common::UPLOAD_SESSION_READY.signal(());
                 return UploadSessionExit::Wireless;
             }
-            Either::Second(Either::Second(DisplayCommand::Sleep {
+            Either::First(Either::Second(Either::Second(DisplayCommand::Sleep {
                 generation,
                 trigger,
-            })) => {
+            }))) => {
                 if trigger == SleepTrigger::Idle {
                     if fw_common::sleep_is_cancelled(generation).is_some() {
                         continue;
@@ -844,26 +872,34 @@ async fn serve_uploads<
                     trigger,
                 };
             }
-            Either::Second(Either::Second(DisplayCommand::SetFrontlight {
+            Either::First(Either::Second(Either::Second(DisplayCommand::SetFrontlight {
                 brightness,
                 warmth,
-            })) => {
-                frontlight.set(brightness, warmth);
+            }))) => {
+                if let Some((b, w)) = frontlight_tracker.reconcile_for_command(
+                    brightness,
+                    warmth,
+                    fw_common::latest_frontlight_pwm(),
+                ) {
+                    frontlight.set(b, w);
+                }
                 continue;
             }
-            Either::Second(Either::Second(DisplayCommand::Render(_))) => {
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
                 crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
                     chapter_cursor: None,
                 });
                 continue;
             }
-            Either::Second(Either::Second(DisplayCommand::StageNext { .. })) => continue,
+            Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {
+                continue;
+            }
         };
 
         let settled = catalog_cleared && storage_settled(root, books);
         let ok = if !settled {
             if !begin.delete {
-                if let Err(exit) = drain_until_end(frontlight).await {
+                if let Err(exit) = drain_until_end(frontlight, frontlight_tracker).await {
                     return exit;
                 }
             }
@@ -882,7 +918,7 @@ async fn serve_uploads<
             }
             removed
         } else {
-            match write_one_book(root, books, &begin, frontlight).await {
+            match write_one_book(root, books, &begin, frontlight, frontlight_tracker).await {
                 UploadWrite::Finished(landed) => landed.is_some(),
                 UploadWrite::Interrupted(exit) => return exit,
             }
@@ -1037,6 +1073,7 @@ async fn write_one_book<
     books: &Directory<'_, D, T, MD, MF, MV>,
     begin: &UploadBegin,
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> UploadWrite {
     let mut staged = match upload_store::install::StagedUpload::begin(
         root,
@@ -1047,7 +1084,7 @@ async fn write_one_book<
         Ok(staged) => staged,
         Err(err) => {
             esp_println::println!("s3-upload: stage err={:?}", err);
-            return match drain_until_end(frontlight).await {
+            return match drain_until_end(frontlight, frontlight_tracker).await {
                 Ok(()) => UploadWrite::Finished(None),
                 Err(exit) => UploadWrite::Interrupted(exit),
             };
@@ -1056,7 +1093,7 @@ async fn write_one_book<
     let mut failed = false;
     let mut aborted = false;
     loop {
-        let chunk = match next_upload_chunk(frontlight).await {
+        let chunk = match next_upload_chunk(frontlight, frontlight_tracker).await {
             Ok(chunk) => chunk,
             Err(exit) => {
                 staged.abandon(root);
@@ -1096,9 +1133,10 @@ async fn write_one_book<
 
 async fn drain_until_end(
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Result<(), UploadSessionExit> {
     loop {
-        let chunk = next_upload_chunk(frontlight).await?;
+        let chunk = next_upload_chunk(frontlight, frontlight_tracker).await?;
         let done = chunk.last || chunk.abort;
         recycle(chunk).await;
         if done {
@@ -1126,24 +1164,40 @@ async fn wait_for_sleep_cancellation(generation: u32) -> bool {
 
 async fn next_upload_chunk(
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Result<UploadChunk, UploadSessionExit> {
     loop {
+        if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
+        {
+            frontlight.set(b, w);
+        }
         match select(
-            UPLOAD_CHUNKS.receive(),
-            select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            select(
+                UPLOAD_CHUNKS.receive(),
+                select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            ),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {
-            Either::First(chunk) => return Ok(chunk),
-            Either::Second(Either::First(())) => {
+            Either::Second(target) => {
+                if let Some((b, w)) = frontlight_tracker.sync_from_live(target) {
+                    frontlight.set(b, w);
+                }
+            }
+            Either::First(Either::First(chunk)) => return Ok(chunk),
+            Either::First(Either::Second(Either::First(()))) => {
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
                 fw_common::UPLOAD_SESSION_READY.signal(());
                 return Err(UploadSessionExit::Wireless);
             }
-            Either::Second(Either::Second(DisplayCommand::Sleep {
+            Either::First(Either::Second(Either::Second(DisplayCommand::Sleep {
                 generation,
                 trigger,
-            })) => {
+            }))) => {
                 if trigger == SleepTrigger::Idle {
                     if fw_common::sleep_is_cancelled(generation).is_some() {
                         continue;
@@ -1161,16 +1215,24 @@ async fn next_upload_chunk(
                     trigger,
                 });
             }
-            Either::Second(Either::Second(DisplayCommand::SetFrontlight {
+            Either::First(Either::Second(Either::Second(DisplayCommand::SetFrontlight {
                 brightness,
                 warmth,
-            })) => frontlight.set(brightness, warmth),
-            Either::Second(Either::Second(DisplayCommand::Render(_))) => {
+            }))) => {
+                if let Some((b, w)) = frontlight_tracker.reconcile_for_command(
+                    brightness,
+                    warmth,
+                    fw_common::latest_frontlight_pwm(),
+                ) {
+                    frontlight.set(b, w);
+                }
+            }
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
                 crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
                     chapter_cursor: None,
                 });
             }
-            Either::Second(Either::Second(DisplayCommand::StageNext { .. })) => {}
+            Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {}
         }
     }
 }
@@ -1183,31 +1245,47 @@ async fn recycle(chunk: UploadChunk) {
 
 async fn refuse_uploads_until_exit(
     frontlight: &mut crate::frontlight::Frontlight,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> UploadSessionExit {
     loop {
+        if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
+        {
+            frontlight.set(b, w);
+        }
         match select(
-            UPLOAD_BEGINS.receive(),
-            select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            select(
+                UPLOAD_BEGINS.receive(),
+                select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            ),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {
-            Either::First(begin) => {
+            Either::Second(target) => {
+                if let Some((b, w)) = frontlight_tracker.sync_from_live(target) {
+                    frontlight.set(b, w);
+                }
+            }
+            Either::First(Either::First(begin)) => {
                 if !begin.delete {
-                    if let Err(exit) = drain_until_end(frontlight).await {
+                    if let Err(exit) = drain_until_end(frontlight, frontlight_tracker).await {
                         return exit;
                     }
                 }
                 UPLOAD_RESULTS.send(false).await;
             }
-            Either::Second(Either::First(())) => {
+            Either::First(Either::Second(Either::First(()))) => {
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
                 fw_common::UPLOAD_SESSION_READY.signal(());
                 return UploadSessionExit::Wireless;
             }
-            Either::Second(Either::Second(DisplayCommand::Sleep {
+            Either::First(Either::Second(Either::Second(DisplayCommand::Sleep {
                 generation,
                 trigger,
-            })) => {
+            }))) => {
                 if trigger == SleepTrigger::Idle
                     && fw_common::sleep_is_cancelled(generation).is_some()
                 {
@@ -1220,18 +1298,24 @@ async fn refuse_uploads_until_exit(
                     trigger,
                 };
             }
-            Either::Second(Either::Second(DisplayCommand::SetFrontlight {
+            Either::First(Either::Second(Either::Second(DisplayCommand::SetFrontlight {
                 brightness,
                 warmth,
-            })) => {
-                frontlight.set(brightness, warmth);
+            }))) => {
+                if let Some((b, w)) = frontlight_tracker.reconcile_for_command(
+                    brightness,
+                    warmth,
+                    fw_common::latest_frontlight_pwm(),
+                ) {
+                    frontlight.set(b, w);
+                }
             }
-            Either::Second(Either::Second(DisplayCommand::Render(_))) => {
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
                 crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
                     chapter_cursor: None,
                 });
             }
-            Either::Second(Either::Second(DisplayCommand::StageNext { .. })) => {}
+            Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {}
         }
     }
 }
