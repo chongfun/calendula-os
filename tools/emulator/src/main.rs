@@ -1153,6 +1153,7 @@ impl Emulator {
         &mut self,
         book_id: u32,
         pages: u32,
+        complete: bool,
         chapter_pages: [u16; app_core::MAX_SD_CHAPTERS],
         ts: display::font::TypeSettings,
         portrait: bool,
@@ -1160,16 +1161,20 @@ impl Emulator {
         if !ReaderSource::from_book_id(book_id).is_sd() || pages == 0 {
             return;
         }
-        self.layout_pages
-            .insert((book_id, ts, portrait), (pages, chapter_pages));
+        if complete {
+            self.layout_pages
+                .insert((book_id, ts, portrait), (pages, chapter_pages));
+        }
         self.base_layout_pages.entry(book_id).or_insert_with(|| {
             let scale = Self::relayout_scale_num(ts, portrait);
-            let base_pages = ((pages * 1000) / scale).max(8);
+            let base_pages = ((u64::from(pages) * 1000) / u64::from(scale))
+                .max(8)
+                .min(u64::from(u32::MAX)) as u32;
             let mut base_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
             for (dst, &src) in base_chapters.iter_mut().zip(chapter_pages.iter()) {
-                *dst = ((u32::from(src) * base_pages) / pages)
-                    .min(base_pages.saturating_sub(1))
-                    .min(u16::MAX as u32) as u16;
+                *dst = ((u64::from(src) * u64::from(base_pages)) / u64::from(pages))
+                    .min(u64::from(base_pages.saturating_sub(1)))
+                    .min(u64::from(u16::MAX)) as u16;
             }
             (base_pages, base_chapters)
         });
@@ -1193,21 +1198,24 @@ impl Emulator {
                 .get(&pending.book_id)
                 .copied()
                 .unwrap_or((pending.page_ratio_den.max(12), self.state.sd_chapter_pages));
-            let new_pages = ((base_pages * scale) / 1000).max(8);
+            let new_pages = ((u64::from(base_pages) * u64::from(scale)) / 1000)
+                .max(8)
+                .min(u64::from(u32::MAX)) as u32;
             let mut mapped_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
             for (dst, &src) in mapped_chapters
                 .iter_mut()
                 .zip(base_chapters.iter())
                 .take(usize::from(chapters))
             {
-                *dst = ((u32::from(src) * new_pages) / base_pages.max(1))
-                    .min(new_pages.saturating_sub(1))
-                    .min(u16::MAX as u32) as u16;
+                *dst = ((u64::from(src) * u64::from(new_pages)) / u64::from(base_pages.max(1)))
+                    .min(u64::from(new_pages.saturating_sub(1)))
+                    .min(u64::from(u16::MAX)) as u16;
             }
             (new_pages, mapped_chapters)
         };
-        let new_page = ((pending.page_ratio_num * new_pages) / pending.page_ratio_den.max(1))
-            .min(new_pages.saturating_sub(1));
+        let new_page = ((u64::from(pending.page_ratio_num) * u64::from(new_pages))
+            / u64::from(pending.page_ratio_den.max(1)))
+        .min(u64::from(new_pages.saturating_sub(1))) as u32;
         let mut current_chapter = 0u16;
         for (i, &start) in chapter_pages.iter().take(usize::from(chapters)).enumerate() {
             if u32::from(start) <= new_page {
@@ -1266,13 +1274,12 @@ impl Emulator {
         }
         match event {
             LibraryEvent::CacheCleared { request_id, ok } => {
-                let cleared = self
+                if self
                     .pending_clear_book
-                    .take()
-                    .filter(|&(pending_id, _)| pending_id == request_id)
-                    .map(|(_, book_id)| book_id);
-                if ok {
-                    if let Some(book_id) = cleared {
+                    .is_some_and(|(pending_id, _)| pending_id == request_id)
+                {
+                    let (_, book_id) = self.pending_clear_book.take().unwrap();
+                    if ok {
                         self.cached_layouts.retain(|&(b, _, _)| b != book_id);
                         self.layout_pages.retain(|&(b, _, _), _| b != book_id);
                         self.base_layout_pages.remove(&book_id);
@@ -1382,13 +1389,17 @@ impl Emulator {
                     LibraryEvent::Loaded {
                         book_id,
                         pages,
+                        complete,
                         chapter_pages,
                         ..
                     } => {
-                        self.cached_layouts.insert(relayout.layout_key);
+                        if complete {
+                            self.cached_layouts.insert(relayout.layout_key);
+                        }
                         self.record_loaded_layout(
                             book_id,
                             pages,
+                            complete,
                             chapter_pages,
                             relayout.layout_key.1,
                             relayout.layout_key.2,
@@ -1454,6 +1465,7 @@ impl Emulator {
             LibraryEvent::Loaded {
                 book_id,
                 pages,
+                complete,
                 chapter_pages,
                 position,
                 ..
@@ -1462,8 +1474,17 @@ impl Emulator {
                 if app_core::ReaderSource::from_book_id(book_id).is_sd() {
                     let ts = self.state.type_settings();
                     let portrait = app_core::is_portrait(self.state.orientation);
-                    self.cached_layouts.insert((book_id, ts, portrait));
-                    self.record_loaded_layout(book_id, pages, chapter_pages, ts, portrait);
+                    if complete {
+                        self.cached_layouts.insert((book_id, ts, portrait));
+                    }
+                    self.record_loaded_layout(
+                        book_id,
+                        pages,
+                        complete,
+                        chapter_pages,
+                        ts,
+                        portrait,
+                    );
                     if !matched_relayout && position.is_some() {
                         self.canonical_place
                             .insert(book_id, (self.state.page, pages.max(1)));

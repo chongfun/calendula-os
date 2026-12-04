@@ -868,10 +868,11 @@ settle directly in one refresh, whereas uncached rebuilds draw a Close-only pend
 over the live reading page) as refresh 1 and settle in refresh 2 (keeping synchronous SD-card
 text/image renders honest without publishing partial plates). During a pending uncached rebuild,
 interrupt-side dismissal latching (`TypeRelayoutTracker`, recording `Close`, physical `Back`, or a
-first capacitive `HomeTap`—swallowing duplicates and ignoring stale `frame_epoch` taps) defers the
+first capacitive `HomeTap`, swallowing duplicates and ignoring stale `frame_epoch` taps) defers the
 dismissal to completion, and `background_work_deferred_by_touch()` vetoes `SleepTrigger::Idle`
-only while active relayout work is pending without blocking explicit Power sleep. Hub-origin
-`ChapterPrev`/`ChapterNext` emits
+only while active relayout work is pending (explicit `Power` sleep is not vetoed by the touch
+rule and passes through `AppSleepGate`, which delays `SleepNow` until the relayout open answers
+and the final display cycle completes). Hub-origin `ChapterPrev`/`ChapterNext` emits
 `StorageCommand::JumpChapter` directly (never `ExtendSection`) armed with
 `OpenHoldKind::JumpChapter`, holds the pre-jump hub frame until `Loaded` /
 `BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and

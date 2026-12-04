@@ -937,6 +937,7 @@ fn draw_sd_reader_page_with(
     if request.input_model == app_core::UiInputModel::TouchFirst
         && request.reading_overlay.is_touch_type_sheet()
         && request.touch_reading_hub.relayout_pending()
+        && sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
         && sd_library.reader_status() == BookLoadStatus::Ready
         && sd_library.holds_global_page(request.page)
     {

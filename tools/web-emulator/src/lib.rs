@@ -3708,19 +3708,36 @@ mod tests {
             emu.state.page
         );
 
-        // Clearing cache for a different shelf book keeps book 0's cached Large layout intact.
+        // Clearing cache for a primed second shelf book removes only that book's key and preserves book 0's cached Large layout.
+        let large_book0_key = {
+            let mut large_ts = emu.state.type_settings();
+            large_ts.size = FontSize::Large;
+            (0u16, large_ts, true)
+        };
+        assert!(emu.cached_layouts.contains(&large_book0_key));
         emu.home_tap(now);
         emu.home_tap(now);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
-        assert!(emu.cached_layouts.contains(&(
-            0,
-            {
-                let mut large_ts = emu.state.type_settings();
-                large_ts.size = FontSize::Large;
-                large_ts
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 1,
+                toggle_expand: false,
             },
-            true
-        )));
+        );
+        now = settle(&mut emu, now);
+        let row1_key = (
+            app_core::ReaderSource::from_book_id(emu.state.book_id)
+                .sd_index()
+                .expect("row 1 SD book"),
+            emu.state.type_settings(),
+            true,
+        );
+        assert!(emu.cached_layouts.contains(&row1_key));
+        emu.home_tap(now);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
         let row1 = emu
             .displayed_hit_map
             .targets()
@@ -3745,15 +3762,8 @@ mod tests {
         emu.touch_up(cx, cy, now + 20.0);
         now += 80.0;
         tap_target(&mut emu, &mut now, UiAction::LibrarySheetAction { row: 0 });
-        assert!(emu.cached_layouts.contains(&(
-            0,
-            {
-                let mut large_ts = emu.state.type_settings();
-                large_ts.size = FontSize::Large;
-                large_ts
-            },
-            true
-        )));
+        assert!(!emu.cached_layouts.contains(&row1_key));
+        assert!(emu.cached_layouts.contains(&large_book0_key));
         tap_target(&mut emu, &mut now, UiAction::Back);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
         now = settle(&mut emu, now);

@@ -2101,7 +2101,7 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
 fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recovery() {
     use app_core::touch::{SwipePolicy, TouchModal};
     use app_core::RefreshPlanner;
-    use display::font::{Alignment, FontSize, LineSpacing};
+    use display::font::{FontSize, LineSpacing};
 
     let card = Card::blank();
     card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 423));
@@ -2145,30 +2145,11 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
 
     let portrait = app_core::is_portrait(device.app.orientation);
     let medium_settings = device.app.type_settings();
-    let mut large_settings = medium_settings;
-    large_settings.size = FontSize::Large;
-    large_settings.alignment = Alignment::Left;
     let index = usize::from(
         ReaderSource::from_book_id(device.app.book_id)
             .sd_index()
             .unwrap(),
     );
-
-    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout produces pending plate + Close-only HitMap.
-    assert!(storage::book_build::target_layout_cached(
-        &mut device.card,
-        index,
-        &device.store,
-        medium_settings,
-        portrait,
-    ));
-    assert!(!storage::book_build::target_layout_cached(
-        &mut device.card,
-        index,
-        &device.store,
-        large_settings,
-        portrait,
-    ));
 
     let mut planner = RefreshPlanner::new();
     let sheet_req = device.app.render_request(RenderKind::Page);
@@ -2185,6 +2166,23 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
         },
     );
     large_app.set_touch_relayout_pending(true);
+    let large_settings = large_app.type_settings();
+
+    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout produces pending plate + Close-only HitMap.
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        medium_settings,
+        portrait,
+    ));
+    assert!(!storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        large_settings,
+        portrait,
+    ));
     let large_cmd = app_core::storage_command_for_transition(&device.app, &large_app, 901).unwrap();
     let plate = storage::views::open_loading_plate_request_for_touch_display(
         &large_cmd,
