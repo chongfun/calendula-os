@@ -253,6 +253,42 @@ fn touch_first_exact_returns_keep_and_resume_the_pending_place() {
     }
 }
 
+/// A coalesced settings save at the provisional page cannot become a
+/// chosen place when the app acknowledges the resolved page.
+#[test]
+fn a_coalesced_provisional_save_cannot_replace_the_resolved_place() {
+    let card = shelf();
+    let (mut device, deep, position, id) = waiting_in_one_session(&card);
+    let PlaceRead::Found(place) = stored_place(&card, id) else {
+        panic!("the saved place must exist");
+    };
+    let provisional = device.app.persisted();
+    assert_ne!(provisional.screen, deep);
+
+    // Model a save coalesced while its hold was live. Force the next
+    // StoreProgress to be due so the held branch must exercise the write path.
+    device.task.pending_progress = Some(storage::task::record_for_persisted(
+        &device.store,
+        provisional,
+    ));
+    device.task.last_progress_write = None;
+    assert_eq!(
+        device.task.pending_progress.map(|record| record.screen),
+        Some(provisional.screen)
+    );
+
+    // The background reply moves the app, and the save at that page must
+    // classify the older record before PlaceHold::saved forgets the left page.
+    device.settle();
+    assert_eq!(device.app.page, deep);
+    device.sleep();
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive");
+    };
+    assert_eq!(after.anchor, place.anchor);
+    assert_eq!(position.page(&card), Some(deep));
+}
+
 /// Waiting on the walk, the reader picks the other book. The close-out is at
 /// the landing page, so it may write neither the place nor the position there.
 #[test]

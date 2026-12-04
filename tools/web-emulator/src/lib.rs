@@ -62,6 +62,7 @@ struct WebEmulator {
     store: Option<BookStore>,
     store_book: Option<u16>,
     load_status: LoadStatus,
+    touch_jump_pending: Option<app_core::BookOpenRollback>,
     /// Shelf index whose body the page should fetch (`x4_book_wanted`);
     /// cleared when `x4_book_ready` delivers it.
     wanted_book: Option<u16>,
@@ -103,6 +104,7 @@ impl WebEmulator {
             store: None,
             store_book: None,
             load_status: LoadStatus::Empty,
+            touch_jump_pending: None,
             wanted_book: None,
             library_path: String::new(),
             places: [None; SHELF.len()],
@@ -153,7 +155,7 @@ impl WebEmulator {
     fn set_input_model(&mut self, input_model: app_core::UiInputModel) {
         if self.state.input_model != input_model {
             self.state = self.state.with_input_model(input_model);
-            if !self.sleeping {
+            if !self.sleeping && self.touch_jump_pending.is_none() {
                 self.render(RenderKind::Page);
             }
         }
@@ -162,7 +164,7 @@ impl WebEmulator {
     fn set_frontlight_available(&mut self, available: bool) {
         if self.state.frontlight_available != available {
             self.state.frontlight_available = available;
-            if !self.sleeping {
+            if !self.sleeping && self.touch_jump_pending.is_none() {
                 self.render(RenderKind::Page);
             }
         }
@@ -172,7 +174,7 @@ impl WebEmulator {
     fn set_custom_font_available(&mut self, available: bool) {
         if self.state.custom_font_available != available {
             self.state.custom_font_available = available;
-            if !self.sleeping {
+            if !self.sleeping && self.touch_jump_pending.is_none() {
                 self.render(RenderKind::Page);
             }
         }
@@ -202,7 +204,10 @@ impl WebEmulator {
     /// (and any loading plate) resolves when `x4_book_ready` lands.
     fn open_or_await_book(&mut self, book_index: u16, resume: bool) {
         let resume = resume || self.awaiting_resume(book_index);
+        self.ops
+            .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         if self.hydrate_book_metadata(book_index) {
+            self.wanted_book = None;
             self.apply_loaded_metadata(book_index, resume, None);
             let saved = self.places.get(usize::from(book_index)).copied().flatten();
             if !resume || saved.is_none() {
@@ -212,8 +217,6 @@ impl WebEmulator {
         }
         self.load_status = LoadStatus::Loading;
         self.wanted_book = Some(book_index);
-        self.ops
-            .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         self.ops.push((
             0.0,
             Op::FinishOpen {
@@ -236,6 +239,7 @@ impl WebEmulator {
                 self.wake();
             } else {
                 self.sleeping = true;
+                self.cancel_touch_jump();
                 // A Wi-Fi session ends with the sleep: its remaining steps
                 // neither play out while asleep nor wait for the next
                 // Wireless screen.
@@ -265,7 +269,9 @@ impl WebEmulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent, chapter_jump: bool, now: f64) {
-        if self.state.input_model == app_core::UiInputModel::TouchFirst && self.touch_open_pending()
+        if self.touch_jump_pending.is_some()
+            || (self.state.input_model == app_core::UiInputModel::TouchFirst
+                && self.touch_open_pending())
         {
             return;
         }
@@ -440,18 +446,41 @@ impl WebEmulator {
         if self.state.page != previous.page {
             self.note_place();
         }
+        let jump_hold = transition_command
+            .as_ref()
+            .map(|command| app_core::open_hold(command, &previous))
+            .filter(|hold| hold.kind == Some(app_core::OpenHoldKind::JumpChapter));
+        let awaiting_jump_result = jump_hold.is_some();
+        if let Some(hold) = jump_hold {
+            self.touch_jump_pending = hold.rollback;
+            self.displayed_hit_map = HitMap::EMPTY;
+        }
         if self.state.input_model == app_core::UiInputModel::TouchFirst {
             let frame_usable = !self.displayed_hit_map.overflowed();
-            if app_core::touch_first_input_owes_render(
-                &previous,
-                &self.state,
-                dispatched_any_command,
-                frame_usable,
-            ) {
+            if !awaiting_jump_result
+                && self.touch_jump_pending.is_none()
+                && app_core::touch_first_input_owes_render(
+                    &previous,
+                    &self.state,
+                    dispatched_any_command,
+                    frame_usable,
+                )
+            {
                 self.render(RenderKind::Page);
             }
-        } else {
+        } else if self.touch_jump_pending.is_none() {
             self.render(RenderKind::Page);
+        }
+    }
+
+    fn cancel_touch_jump(&mut self) {
+        if let Some(rollback) = self.touch_jump_pending.take() {
+            self.state = self.state.restore_after_failed_jump(rollback);
+            // Cancellation is a boot or explicit restore, not a refusal
+            // that returns to the open hub.
+            self.state.reading_overlay = app_core::ReadingOverlay::None;
+            self.ops
+                .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
         }
     }
 
@@ -462,6 +491,7 @@ impl WebEmulator {
     /// key sheet or the actions sheet still up, acting on the next press.
     fn wake(&mut self) {
         self.sleeping = false;
+        self.cancel_touch_jump();
         self.state.view = AppView::Home;
         self.state.selection = 0;
         self.state.touch_viewport_start = 0;
@@ -521,7 +551,9 @@ impl WebEmulator {
                 Op::Sync(event) => {
                     if self.state.view == AppView::Wireless {
                         self.state = self.state.apply_sync_event(event);
-                        self.render(RenderKind::Page);
+                        if self.touch_jump_pending.is_none() {
+                            self.render(RenderKind::Page);
+                        }
                     }
                 }
             }
@@ -655,6 +687,7 @@ impl WebEmulator {
         if !resume || saved.is_none() {
             self.note_place();
         }
+        self.touch_jump_pending = None;
         self.render(RenderKind::Page);
     }
 
@@ -712,11 +745,14 @@ impl WebEmulator {
             // resident; it folds the event directly and always redraws.
             text_replaced: true,
             request_tag: 0,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
         };
         self.state = self.state.apply_library_event(self.ctx, event);
     }
 
     fn restore_active_book(&mut self, book_id: u32, chapter: u32, page: u32) {
+        self.cancel_touch_jump();
         self.state = self.state.apply_library_event(
             self.ctx,
             LibraryEvent::Restored {
@@ -739,6 +775,7 @@ impl WebEmulator {
     }
 
     fn restore(&mut self, snapshot: [u32; 11]) {
+        self.cancel_touch_jump();
         let (alignment, image_mode) =
             proto::nvm::unpack_alignment_and_image_mode(snapshot[10] as u8);
         self.state = self.state.apply_library_event(
@@ -764,6 +801,7 @@ impl WebEmulator {
             .sd_index()
             .unwrap_or(0);
         self.open_or_await_book(book_index, true);
+        self.touch_jump_pending = None;
         self.render(RenderKind::Page);
     }
 
@@ -785,7 +823,10 @@ impl WebEmulator {
     }
 
     fn refresh_snapshot(&mut self) {
-        let persisted = self.state.persisted();
+        let settled = self.touch_jump_pending.map_or(self.state, |rollback| {
+            self.state.restore_after_failed_jump(rollback)
+        });
+        let persisted = settled.persisted();
         self.snapshot = [
             persisted.book_id,
             u32::from(persisted.chapter),
@@ -833,6 +874,48 @@ impl WebEmulator {
             .min(self.state.sd_chapter_count.saturating_sub(1));
     }
 
+    fn sd_reading_hub_model<'a>(
+        state: &app_core::ReaderState,
+        store: Option<&'a BookStore>,
+        request: app_core::RenderRequest,
+    ) -> ui::app_render::ReadingHubModel<'a> {
+        let book_index = ReaderSource::from_book_id(request.book_id)
+            .sd_index()
+            .unwrap_or(0) as usize;
+        let source = &SHELF[book_index % SHELF.len()];
+        let chapter_title = store
+            .and_then(|s| s.chapters.get(usize::from(request.chapter)))
+            .map(|c| c.title.as_str())
+            .unwrap_or("");
+        let chapter_total = store
+            .map(|s| s.chapters.len().max(1).min(u16::MAX as usize) as u16)
+            .unwrap_or_else(|| state.sd_chapter_count.max(1));
+        let caps = request.touch_reading_hub;
+        let place_pending = caps.place_pending();
+        let chapter_count = (!place_pending && caps.chapter_count_known()).then_some(chapter_total);
+        let (page_current, page_total) =
+            if !place_pending && request.page_count > 0 && request.page < request.page_count {
+                (
+                    Some(request.page.saturating_add(1)),
+                    Some(request.page_count),
+                )
+            } else {
+                (None, None)
+            };
+        ui::app_render::ReadingHubModel {
+            book_title: source.title,
+            chapter_title,
+            chapter_index: request.chapter,
+            chapter_count,
+            page_current,
+            page_total,
+            can_prev_chapter: !place_pending && caps.can_prev_chapter(),
+            can_next_chapter: !place_pending && caps.can_next_chapter(),
+            place_pending,
+            build_percent: request.footer_percent,
+        }
+    }
+
     fn render(&mut self, kind: RenderKind) {
         // Async work keeps completing while asleep (a book body arriving for
         // a pending FinishOpen, sync ops); state may hydrate, but nothing
@@ -850,7 +933,19 @@ impl WebEmulator {
             self.fb.clear(true);
             let ready = self.reader_page_ready(request);
             self.draw_reader_page(request);
-            if ready {
+            if request.input_model == app_core::UiInputModel::TouchFirst {
+                if ready {
+                    let hub = Self::sd_reading_hub_model(&self.state, self.store.as_ref(), request);
+                    ui::app_render::render_reading_overlay_with_model_and_hit_map(
+                        &mut self.fb,
+                        request,
+                        &hub,
+                        &mut self.displayed_hit_map,
+                    );
+                } else {
+                    self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
+                }
+            } else if ready {
                 ui::app_render::render_reading_sheet_overlay_with_hit_map(
                     &mut self.fb,
                     request,
@@ -900,14 +995,15 @@ impl WebEmulator {
     }
 
     fn touch_open_pending(&self) -> bool {
-        self.state.view == AppView::Reading
-            && ReaderSource::from_book_id(self.state.book_id)
-                .sd_index()
-                .is_some_and(|current| {
-                    self.ops.iter().any(|(_, op)| {
-                        matches!(op, Op::FinishOpen { book_index, .. } if *book_index == current)
-                    })
-                })
+        self.touch_jump_pending.is_some()
+            || (self.state.view == AppView::Reading
+                && ReaderSource::from_book_id(self.state.book_id)
+                    .sd_index()
+                    .is_some_and(|current| {
+                        self.ops.iter().any(|(_, op)| {
+                            matches!(op, Op::FinishOpen { book_index, .. } if *book_index == current)
+                        })
+                    }))
     }
 
     fn touch_down(&mut self, x: u32, y: u32, now: f64) {
@@ -2866,13 +2962,32 @@ mod tests {
         now += 80.0;
         assert_eq!(emu.state.page, 2);
 
-        // Center zone tap opens BezelSheet -> navigate to Contents -> jump to chapter 1.
+        // A model switch while a settled hub is visible must clear it,
+        // not leave an invisible sheet that consumes the next bezel Back.
+        let settled_page = emu.state.page;
         tap_target(
             &mut emu,
             &mut now,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
+        emu.set_input_model(app_core::UiInputModel::BezelKeys);
+        assert!(emu.state.reading_overlay.is_none());
+        emu.input(Button::Back, now);
+        now += 100.0;
+        assert_eq!(emu.state.view, AppView::Reading);
         assert!(emu.state.reading_overlay.is_bezel_sheet());
+        emu.set_input_model(app_core::UiInputModel::TouchFirst);
+        assert!(emu.state.reading_overlay.is_none());
+        assert_eq!(emu.state.page, settled_page);
+
+        // Center zone tap opens TouchHub -> navigate to Contents -> jump to chapter 1.
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        assert!(emu.state.reading_overlay.is_touch_hub());
+        assert_eq!(emu.displayed_hit_map.len(), 9);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
         assert_eq!(emu.state.view, AppView::Chapters);
         assert!(emu.displayed_hit_map.targets().iter().any(|t| matches!(
@@ -2883,15 +2998,38 @@ mod tests {
                 ..
             })
         )));
+        let settled = emu.state;
+        let settled_anchor = emu.places[shelf_idx];
+        let r_contents = emu.refresh_count;
+        let chapter_row = UiAction::ListRow {
+            view: AppView::Chapters,
+            row: 1,
+            toggle_expand: false,
+        };
+        tap_target(&mut emu, &mut now, chapter_row);
+        assert!(emu.touch_jump_pending.is_some());
+        assert_eq!(emu.refresh_count, r_contents);
+        emu.refresh_snapshot();
+        assert_eq!(emu.snapshot[1], u32::from(settled.chapter));
+        assert_eq!(emu.snapshot[2], settled.page);
+        emu.input(Button::Power, now);
+        now = settle(&mut emu, now);
+        assert!(emu.sleeping);
+        assert!(emu.touch_jump_pending.is_none());
+        assert_eq!(emu.places[shelf_idx], settled_anchor);
+        emu.input(Button::Power, now);
+        now += 100.0;
+        assert_eq!(emu.state.view, AppView::Home);
+        assert_eq!(emu.state.page, settled.page);
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        now = settle(&mut emu, now);
         tap_target(
             &mut emu,
             &mut now,
-            UiAction::ListRow {
-                view: AppView::Chapters,
-                row: 1,
-                toggle_expand: false,
-            },
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
+        tap_target(&mut emu, &mut now, chapter_row);
         assert_eq!(emu.state.view, AppView::Reading);
         now = settle(&mut emu, now);
         let ch1_page = u32::from(emu.store.as_ref().unwrap().chapters[1].start_page);
@@ -2908,7 +3046,6 @@ mod tests {
             app_core::SettingKey::FontSize,
             app_core::SettingValue::FontSize(display::font::FontSize::Large),
         );
-        tap_target(&mut emu, &mut now, UiAction::ListPageNext);
         tap_setting_target(
             &mut emu,
             &mut now,
@@ -2925,27 +3062,142 @@ mod tests {
             DisplayOrientation::LandscapeButtonsBottom
         );
 
-        // Landscape BezelSheet opens on center tap; physical PageNext dismisses AND turns 1 page.
+        // Landscape TouchHub opens on center tap; physical PageNext dismisses AND turns 1 page.
         let p_before = emu.state.page;
         tap_target(
             &mut emu,
             &mut now,
-            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::BezelSheet),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
-        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        assert!(emu.state.reading_overlay.is_touch_hub());
+        assert_eq!(emu.displayed_hit_map.len(), 9);
         emu.input(Button::PageNext, now);
         now += 80.0;
         assert!(emu.state.reading_overlay.is_none());
         assert_eq!(emu.state.page, p_before + 1);
 
-        // Sleep + wake preserves TouchFirst and frontlight_available.
+        // Hub-origin ChapterPrev / ChapterNext holds pre-jump render until FinishOpen settles.
+        let ch_before = emu.state.chapter;
+        assert!(ch_before >= 1);
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        let r_before_jump = emu.refresh_count;
+        tap_target(&mut emu, &mut now, UiAction::ChapterPrev);
+        // Host property toggles during the hub-jump settle window must not flush an interim frame.
+        emu.set_frontlight_available(false);
+        assert_eq!(
+            emu.refresh_count, r_before_jump,
+            "SD hub JumpChapter must hold pre-jump dismissal render until FinishOpen settles"
+        );
+        now = settle(&mut emu, now);
+        emu.set_frontlight_available(true);
+        assert_eq!(emu.refresh_count, r_before_jump + 2);
+        assert_eq!(emu.state.chapter, ch_before - 1);
+        assert!(emu.state.reading_overlay.is_none());
+
+        // Restoring the same warm book while a TouchHub jump FinishOpen is queued must retire it.
+        emu.input(Button::PageNext, now);
+        now += 80.0;
+        let restored_book = emu.state.book_id;
+        let restored_chapter = emu.state.chapter;
+        let restored_page = emu.state.page;
+        emu.refresh_snapshot();
+        let saved_snap = emu.snapshot;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_target(&mut emu, &mut now, UiAction::ChapterNext);
+        assert!(emu.touch_open_pending());
+        emu.wanted_book = Some(5);
+        emu.restore(saved_snap);
+        assert!(!emu.touch_open_pending());
+        assert_eq!(emu.wanted_book, None);
+        now = settle(&mut emu, now);
+        assert_eq!(emu.state.book_id, restored_book);
+        assert_eq!(emu.state.chapter, restored_chapter);
+        assert_eq!(emu.state.page, restored_page);
+
+        // Reopen TouchHub -> swallow inside-card Aa target -> Close dismisses cleanly.
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        let home_row_y = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find_map(|t| match t.tap {
+                Some(UiAction::Home) => Some(t.bounds.y),
+                _ => None,
+            })
+            .expect("Home target in hub");
+        let swallow = emu
+            .displayed_hit_map
+            .targets()
+            .iter()
+            .find(|t| t.bounds.y == home_row_y && t.tap.is_none() && t.long_press.is_none())
+            .expect("Aa swallow target on hub Home row")
+            .bounds;
+        let r_swallow = emu.refresh_count;
+        let sx = u32::from(swallow.x + swallow.w / 2);
+        let sy = u32::from(swallow.y + swallow.h / 2);
+        emu.touch_down(sx, sy, now);
+        emu.touch_up(sx, sy, now + 30.0);
+        now += 60.0;
+        assert!(emu.state.reading_overlay.is_touch_hub());
+        assert_eq!(emu.refresh_count, r_swallow);
+        tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
+        assert!(emu.state.reading_overlay.is_none());
+
+        // Sleep + wake cancels any queued TouchHub jump and preserves TouchFirst and frontlight_available.
+        let pre_sleep_page = emu.state.page;
+        let pre_sleep_chapter = emu.state.chapter;
+        tap_target(
+            &mut emu,
+            &mut now,
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        );
+        tap_target(&mut emu, &mut now, UiAction::ChapterNext);
+        assert!(emu.touch_open_pending());
+        emu.refresh_snapshot();
+        assert_eq!(emu.snapshot[1], u32::from(pre_sleep_chapter));
+        assert_eq!(emu.snapshot[2], pre_sleep_page);
+        emu.set_input_model(app_core::UiInputModel::BezelKeys);
+        let optimistic = emu.state;
+        emu.input(Button::PageNext, now);
+        assert_eq!(emu.state, optimistic);
+        emu.set_input_model(app_core::UiInputModel::TouchFirst);
+        assert!(!emu.ops.is_empty());
         emu.input(Button::Power, now);
         assert!(emu.sleeping);
+        assert!(!emu.touch_open_pending());
+        assert!(emu.ops.is_empty());
+        let r_asleep = emu.refresh_count;
+        now = settle(&mut emu, now);
+        assert_eq!(emu.refresh_count, r_asleep);
+        assert_eq!(emu.state.page, pre_sleep_page);
+        assert_eq!(emu.state.chapter, pre_sleep_chapter);
+        let saved_page = emu
+            .store
+            .as_ref()
+            .unwrap()
+            .page_for_anchor(emu.places[shelf_idx].expect("saved place preserved"));
+        assert_eq!(saved_page, pre_sleep_page);
+        assert_eq!(pre_sleep_chapter, 0);
         emu.input(Button::Power, now + 100.0);
         assert!(!emu.sleeping);
         assert_eq!(emu.state.input_model, app_core::UiInputModel::TouchFirst);
         assert!(emu.state.frontlight_available);
         assert_eq!(emu.state.view, AppView::Home);
+        let r_wake = emu.refresh_count;
+        let _ = settle(&mut emu, now + 100.0);
+        assert_eq!(emu.refresh_count, r_wake);
 
         // Direct ABI export smoke checks (`x4_set_input_model`, `x4_home_tap`).
         x4_boot();

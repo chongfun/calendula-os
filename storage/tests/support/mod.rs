@@ -899,6 +899,7 @@ pub struct Device {
     next_request_id: u32,
     opening_book: Option<u32>,
     opening_request_tag: Option<u16>,
+    open_hold_kind: Option<app_core::OpenHoldKind>,
     open_rollback: Option<app_core::BookOpenRollback>,
     last_render: Option<RenderRequest>,
     /// A pick's rescan the loop owes, as the firmware keeps it between the
@@ -945,6 +946,7 @@ impl Device {
             next_request_id: 1,
             opening_book: None,
             opening_request_tag: None,
+            open_hold_kind: None,
             open_rollback: None,
             last_render: None,
             owed_rescan: None,
@@ -1053,6 +1055,14 @@ impl Device {
         });
     }
 
+    #[cfg(feature = "touch-ui")]
+    pub fn home_tap(&mut self) {
+        self.apply_event_only(InputEvent::HomeTap {
+            battery_percent: self.app.battery_percent,
+        });
+        self.settle();
+    }
+
     /// Press a button and queue what it owes, running nothing.
     pub fn press_only(&mut self, button: Button) {
         self.apply_event_only(InputEvent::button(button));
@@ -1129,6 +1139,7 @@ impl Device {
             if let Some(book_id) = hold.opening_book {
                 self.opening_book = Some(book_id);
                 self.opening_request_tag = hold.opening_request_tag;
+                self.open_hold_kind = hold.kind;
                 self.open_rollback = hold.rollback;
             }
         }
@@ -1308,6 +1319,16 @@ impl Device {
         for event in events {
             self.log.push(event);
             let before = self.app;
+            #[cfg(feature = "touch-ui")]
+            let matched_jump = self.open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
+                && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
+            #[cfg(not(feature = "touch-ui"))]
+            let matched_jump = false;
+            #[cfg(feature = "touch-ui")]
+            let jump_origin = self
+                .open_rollback
+                .as_ref()
+                .map(|origin| (origin.book_id, origin.chapter, origin.page));
             if let LibraryEvent::BookOpenFailed {
                 book_id,
                 catalog_mismatch,
@@ -1325,13 +1346,23 @@ impl Device {
                     }
                     self.opening_book = None;
                     self.opening_request_tag = None;
+                    self.open_hold_kind = None;
                     if catalog_mismatch {
                         if let Some(epoch) = catalog_epoch {
                             self.app.catalog_epoch = epoch;
                         }
                     }
                     if let Some(rollback) = self.open_rollback.take() {
-                        self.app = self.app.restore_after_failed_open(rollback);
+                        #[cfg(feature = "touch-ui")]
+                        if matched_jump {
+                            self.app = self.app.restore_after_failed_jump(rollback);
+                        } else {
+                            self.app = self.app.restore_after_failed_open(rollback);
+                        }
+                        #[cfg(not(feature = "touch-ui"))]
+                        {
+                            self.app = self.app.restore_after_failed_open(rollback);
+                        }
                     }
                     #[cfg(feature = "touch-ui")]
                     if catalog_mismatch || self.app.has_stale_touch_sd_book() {
@@ -1371,14 +1402,38 @@ impl Device {
                 continue;
             } else {
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
+                    let kind = self.open_hold_kind.take();
                     self.opening_book = None;
                     self.opening_request_tag = None;
                     #[cfg(feature = "touch-ui")]
                     if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
                         if let Some(rollback) = self.open_rollback.take() {
-                            self.app.recover_unreadable_relayout(CTX, rollback);
+                            match kind {
+                                Some(app_core::OpenHoldKind::OpenBook) => {
+                                    self.app.recover_unreadable_relayout(CTX, rollback);
+                                }
+                                Some(app_core::OpenHoldKind::JumpChapter) => {
+                                    self.app = self.app.restore_after_failed_jump(rollback);
+                                }
+                                None => {}
+                            }
                         }
                     }
+                    #[cfg(feature = "touch-ui")]
+                    if kind == Some(app_core::OpenHoldKind::JumpChapter)
+                        && matches!(
+                            event,
+                            LibraryEvent::Loaded {
+                                jump_landing: app_core::JumpLanding::OriginRestored,
+                                ..
+                            }
+                        )
+                    {
+                        if let Some(rollback) = self.open_rollback.take() {
+                            self.app = self.app.recover_jump_origin(rollback);
+                        }
+                    }
+                    let _ = kind;
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);
@@ -1388,8 +1443,8 @@ impl Device {
             let rolled_back = matches!(
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
-            );
-            let command = if rolled_back {
+            ) || app_core::jump_recovery_reply(&event);
+            let command = if rolled_back || matched_jump {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -1402,7 +1457,16 @@ impl Device {
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }
-            if !rolled_back && app_core::progress_owed(&before, &self.app, command.as_ref()) {
+            #[cfg(feature = "touch-ui")]
+            let save_jump = matched_jump
+                && app_core::jump_landing_progress_owed(jump_origin, &self.app, &event);
+            #[cfg(not(feature = "touch-ui"))]
+            let save_jump = false;
+            if save_jump
+                || (!rolled_back
+                    && !matched_jump
+                    && app_core::progress_owed(&before, &self.app, command.as_ref()))
+            {
                 self.queue
                     .push_back(app_core::store_progress_command(&self.app));
             }

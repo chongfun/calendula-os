@@ -590,7 +590,7 @@ impl StorageTask {
             || self
                 .pending_place
                 .as_ref()
-                .is_some_and(|waiting| !waiting.stopped)
+                .is_some_and(|waiting| pending_place_due(waiting, last_request))
             || self.pending_evidence.is_some()
             || self.metadata_due(sd_library)
             || book_build::evidence_place(sd_library)
@@ -677,6 +677,10 @@ impl StorageTask {
                 // where its placeholder was.
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             });
         }
     }
@@ -714,7 +718,7 @@ impl StorageTask {
             && self
                 .pending_place
                 .as_ref()
-                .is_none_or(|place| place.stopped)
+                .is_none_or(|place| !pending_place_due(place, last_request))
             && self.image_step(sd_library, last_request).is_none()
     }
 
@@ -755,7 +759,7 @@ impl StorageTask {
         if let Some(waiting) = self
             .pending_place
             .as_ref()
-            .filter(|waiting| !waiting.stopped)
+            .filter(|waiting| pending_place_due(waiting, last_request))
         {
             return waiting.refusals;
         }
@@ -994,22 +998,30 @@ impl StorageTask {
             // a complete cache and a finished walk both leave nothing
             // building, and nothing else would ask again. A stopped
             // place is still held but asks nothing, so this skips it.
-            if let Some(waiting) = self.pending_place.as_ref() {
+            if let Some(waiting) = self
+                .pending_place
+                .as_ref()
+                .filter(|waiting| pending_place_due(waiting, last_request))
+            {
                 let book_id = waiting.hold.book_id();
+                #[cfg(feature = "touch-ui")]
+                let was_place_pending = pending_place_active(&self.pending_place, book_id);
+                #[cfg(feature = "touch-ui")]
+                let pending_row_identity = Some((waiting.index, waiting.source_identity));
                 let resolved = resolve_pending_place(
                     card,
                     host,
                     sd_library,
                     &mut self.pending_place,
                     book_id,
-                    reader_page_of(last_request, book_id),
+                    last_request,
                     false,
                     &mut self.epub_scratch,
                     font_metrics,
                     &mut self.background_build,
                 );
                 match resolved {
-                    PlaceOutcome::Moved(target) => {
+                    PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                         slog!(
                             "restore: the place resolved on a later look, page {}",
                             target
@@ -1027,6 +1039,10 @@ impl StorageTask {
                             position: Some(target),
                             text_replaced: true,
                             request_tag: 0,
+                            #[cfg(feature = "touch-ui")]
+                            place_pending: pending_place_active(&self.pending_place, book_id),
+                            #[cfg(feature = "touch-ui")]
+                            jump_landing: resolved.jump_landing(),
                         });
                         return;
                     }
@@ -1040,7 +1056,41 @@ impl StorageTask {
                         });
                         return;
                     }
-                    PlaceOutcome::Waiting => {}
+                    PlaceOutcome::Waiting => {
+                        #[cfg(feature = "touch-ui")]
+                        if was_place_pending
+                            && !pending_place_active(&self.pending_place, book_id)
+                            && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
+                        {
+                            if !pending_row_matches(sd_library, pending_row_identity) {
+                                host.send_required(&LibraryEvent::BookOpenFailed {
+                                    book_id,
+                                    catalog_mismatch: true,
+                                    catalog_epoch: Some(sd_library.catalog_epoch()),
+                                    request_tag: 0,
+                                });
+                                return;
+                            }
+                            host.send_loaded(&LibraryEvent::Loaded {
+                                book_id,
+                                pages: sd_library.advertised_page_count(),
+                                complete: !sd_library.book_index_is_partial(),
+                                chapters: sd_library.chapter_count_for_ui(),
+                                current_chapter: sd_library.current_chapter(),
+                                chapter_pages: reader_cache::store::chapter_pages_for_event(
+                                    sd_library,
+                                ),
+                                chapter_subsections:
+                                    reader_cache::store::chapter_subsections_for_event(sd_library),
+                                position: None,
+                                text_replaced: false,
+                                request_tag: 0,
+                                place_pending: false,
+                                jump_landing: app_core::JumpLanding::Chosen,
+                            });
+                            return;
+                        }
+                    }
                 }
             }
             // No walk owed, so the slice goes to reading the open
@@ -1095,7 +1145,7 @@ impl StorageTask {
                 && self
                     .pending_place
                     .as_ref()
-                    .is_none_or(|waiting| waiting.stopped)
+                    .is_none_or(|waiting| !pending_place_due(waiting, last_request))
                 && self.metadata_due(sd_library)
             {
                 let epoch = sd_library.catalog_epoch();
@@ -1264,14 +1314,41 @@ impl StorageTask {
         // the catalog row it is building against the card.
         let advertised_before = sd_library.advertised_page_count();
         // Where the reader is now, which is the page each step must
-        // leave resident. Only a Reading render carries a global page;
-        // from anywhere else fall back to the book's start, which any
-        // later page turn extends from.
-        let reader_page = last_request
-            .filter(|request| {
-                request.book_id == pending.book_id && request.view == AppView::Reading
+        // leave resident. Protect any provisionally landed jump page (before
+        // `display` paints `Render(landed)`) AND any already-resolved target
+        // page (`Moved(target)`) until `display`'s `last_request` catches up
+        // to that page, so a background slice cannot reload an earlier page's
+        // section out from under the first landing paint.
+        let protected_landing_page = self
+            .pending_place
+            .as_ref()
+            .filter(|waiting| {
+                waiting.hold.book_id() == pending.book_id
+                    && !waiting.paused_away
+                    && !waiting.fallback_hold
             })
-            .map_or(0, |request| request.page);
+            .and_then(|waiting| {
+                if waiting.awaiting_landing && !jump_landing_settled(waiting, last_request) {
+                    Some(waiting.hold.landed())
+                } else if let Some(target) = waiting.resolved_page {
+                    last_request
+                        .is_some_and(|request| {
+                            request.book_id == pending.book_id
+                                && request.view == AppView::Reading
+                                && request.page != target
+                        })
+                        .then_some(target)
+                } else {
+                    None
+                }
+            });
+        let reader_page = protected_landing_page.unwrap_or_else(|| {
+            last_request
+                .filter(|request| {
+                    request.book_id == pending.book_id && request.view == AppView::Reading
+                })
+                .map_or(0, |request| request.page)
+        });
         let scratch = host.ensure_scratch(&mut self.epub_scratch);
         let step =
             book_build::continue_book_build(card, sd_library, reader_page, scratch, font_metrics);
@@ -1376,13 +1453,21 @@ impl StorageTask {
         // can make a waiting place resolvable. Asked here rather than
         // inside the open, because the walk advances one sliced step
         // at a time and the open cannot hold the executor for it.
+        #[cfg(feature = "touch-ui")]
+        let was_place_pending = pending_place_active(&self.pending_place, pending.book_id);
+        #[cfg(feature = "touch-ui")]
+        let pending_row_identity = self
+            .pending_place
+            .as_ref()
+            .filter(|w| w.hold.book_id() == pending.book_id)
+            .map(|w| (w.index, w.source_identity));
         let resolved_place = resolve_pending_place(
             card,
             host,
             sd_library,
             &mut self.pending_place,
             pending.book_id,
-            reader_page_of(last_request, pending.book_id),
+            last_request,
             matches!(
                 step,
                 book_build::BackgroundStep::Continued | book_build::BackgroundStep::Retry
@@ -1392,7 +1477,7 @@ impl StorageTask {
             &mut self.background_build,
         );
         match resolved_place {
-            PlaceOutcome::Moved(target) => {
+            PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                 slog!(
                     "restore: the place resolved once the book reached it, page {}",
                     target
@@ -1410,6 +1495,10 @@ impl StorageTask {
                     position: Some(target),
                     text_replaced: true,
                     request_tag: 0,
+                    #[cfg(feature = "touch-ui")]
+                    place_pending: pending_place_active(&self.pending_place, pending.book_id),
+                    #[cfg(feature = "touch-ui")]
+                    jump_landing: resolved_place.jump_landing(),
                 });
                 return;
             }
@@ -1425,6 +1514,26 @@ impl StorageTask {
             }
             PlaceOutcome::Waiting => {}
         }
+        #[cfg(feature = "touch-ui")]
+        if was_place_pending
+            && !pending_place_active(&self.pending_place, pending.book_id)
+            && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
+            && !pending_row_matches(sd_library, pending_row_identity)
+        {
+            host.send_required(&LibraryEvent::BookOpenFailed {
+                book_id: pending.book_id,
+                catalog_mismatch: true,
+                catalog_epoch: Some(sd_library.catalog_epoch()),
+                request_tag: 0,
+            });
+            return;
+        }
+        #[cfg(feature = "touch-ui")]
+        let announce = announce
+            || (was_place_pending
+                && step != book_build::BackgroundStep::Abandoned
+                && !pending_place_active(&self.pending_place, pending.book_id)
+                && !self.pending_place.as_ref().is_some_and(|w| w.paused_away));
         if announce {
             // `position: None` — the book grew, the reader did not
             // move, and adopting a page here would yank them.
@@ -1442,6 +1551,10 @@ impl StorageTask {
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
                 request_tag: 0,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, pending.book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
             });
         }
     }
@@ -1507,12 +1620,13 @@ fn resolve_pending_place(
     sd_library: &mut ReaderStore,
     pending_place: &mut Option<PendingPlace>,
     book_id: u32,
-    reader_page: Option<u32>,
+    last_request: Option<RenderRequest>,
     walk_alive: bool,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     font_metrics: &mut crate::custom_font::MetricCache,
     background_build: &mut Option<BackgroundBuild>,
 ) -> PlaceOutcome {
+    let reader_page = reader_page_of(last_request, book_id);
     let Some(waiting) = pending_place.as_ref() else {
         return PlaceOutcome::Waiting;
     };
@@ -1528,6 +1642,23 @@ fn resolve_pending_place(
         // drawn can still be the one this task just moved the reader off.
         return PlaceOutcome::Waiting;
     }
+    if waiting.awaiting_landing {
+        // A jump may resolve to `landed` before `app_task` folds `Loaded`
+        // and `display` processes its `Render`. Ignore stale pre-jump
+        // frames (`Reading` at another page or `Chapters` overlay), while
+        // letting non-reading shell screens (`Home`, `Library`, `Settings`,
+        // `Wireless`) pause the wait rather than wedging it indefinitely.
+        if jump_landing_settled(waiting, last_request) {
+            if let Some(waiting) = pending_place.as_mut() {
+                waiting.awaiting_landing = false;
+            }
+        } else {
+            return PlaceOutcome::Waiting;
+        }
+    }
+    let Some(waiting) = pending_place.as_ref() else {
+        return PlaceOutcome::Waiting;
+    };
     // `None` is nobody reading this book, which is not the same as somebody
     // reading its first page. Collapsing the two lets a place fire into a
     // book the reader has left, because the provisional landing is page 0.
@@ -1564,51 +1695,33 @@ fn resolve_pending_place(
     let place = waiting.place;
     match book_build::resolve_place(card, sd_library, index as usize, place) {
         book_build::PlaceTarget::Page(target) => {
-            if load_target_page(
-                card,
-                host,
-                sd_library,
-                index,
-                target,
-                book_id,
-                epub_scratch,
-                font_metrics,
-                background_build,
-            ) {
-                // The app has yet to take this move, and saves it made at the
-                // landing are still on their way here or in the coalescer, so
-                // the hold keeps that page too until a save names this one.
-                // A chosen place keeps only the landing: the page it reaches
-                // is the reader's new place, and its save ends the hold.
+            let outcome = resolve_deferred_landing(target, landed, |page| {
+                load_target_page(
+                    card,
+                    host,
+                    sd_library,
+                    index,
+                    page,
+                    book_id,
+                    epub_scratch,
+                    font_metrics,
+                    background_build,
+                )
+            });
+            if let PlaceOutcome::Moved(page) = outcome {
+                // Keep the provisional page held until the app accepts this
+                // move. A chosen chapter's target, unlike a restored saved
+                // place, can replace the old durable position.
                 if let Some(waiting) = pending_place.as_mut() {
                     if !waiting.chosen {
-                        waiting.hold.settled_on(target);
+                        waiting.hold.settled_on(page);
                     }
+                    waiting.resolved_page = Some(page);
                     waiting.stopped = true;
                 }
-                return PlaceOutcome::Moved(target);
+                return outcome;
             }
-            // The place resolved and its text would not come off the card,
-            // which is a worse position rather than a different book. The
-            // same ladder the open walks: back to where the reader is, then
-            // the start of the book. The attempt cleared the store on its way
-            // in, so something has to be put back either way.
-            slog!("restore: the place resolved and its section would not load");
-            let settled = settle_on_a_readable_page(
-                card,
-                host,
-                sd_library,
-                index,
-                landed,
-                book_id,
-                epub_scratch,
-                font_metrics,
-                background_build,
-            );
-            // Counted with the refused reads, and for the same reason: a
-            // target that resolves and will not load is a card saying no to a
-            // particular section, and retrying it forever means a cache build
-            // every settle interval for as long as the book stays open.
+            // Count a refused target even when its recovery page loaded.
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.refusals = waiting.refusals.saturating_add(1);
                 if waiting.refusals >= PLACE_READ_REFUSALS {
@@ -1616,31 +1729,20 @@ fn resolve_pending_place(
                     waiting.stopped = true;
                 }
             }
-            match settled {
-                // Back where the reader already was, so there is nothing to
-                // tell the app, and the place keeps its turn: the target it
-                // wants may load on a later slice.
-                Some(page) if page == landed => PlaceOutcome::Waiting,
-                // The ladder went past the reader's own page to the start of
-                // the book, which is the last rung and a decision rather than
-                // a wait. Done asking, so a retry cannot reach for the same
-                // target again and move a reader who has already been moved.
-                // Held rather than dropped, and standing on the page it just
-                // put them on: a page nobody chose is no reason to overwrite
-                // the place on the card, and the reader turning away from it
-                // is.
-                Some(page) => {
+            match outcome {
+                PlaceOutcome::Fallback(page) => {
+                    // Nobody chose this page: keep both the old and the
+                    // recovered page held until the app accepts the move.
                     if let Some(waiting) = pending_place.as_mut() {
                         waiting.hold.settled_on(page);
+                        waiting.resolved_page = Some(page);
                         waiting.stopped = true;
                     }
-                    PlaceOutcome::Moved(page)
                 }
-                None => {
-                    *pending_place = None;
-                    PlaceOutcome::Unreadable
-                }
+                PlaceOutcome::Unreadable => *pending_place = None,
+                PlaceOutcome::Waiting | PlaceOutcome::Moved(_) => {}
             }
+            outcome
         }
         // Still short of it. Worth waiting only while a walk is coming: once
         // it has finished or stopped, no later slice will reach the place.
@@ -1737,8 +1839,8 @@ fn settle_on_a_readable_page(
     font_metrics: &mut crate::custom_font::MetricCache,
     background_build: &mut Option<BackgroundBuild>,
 ) -> Option<u32> {
-    for page in [landing, 0] {
-        if load_target_page(
+    settle_readable_page(landing, |page| {
+        load_target_page(
             card,
             host,
             sd_library,
@@ -1748,7 +1850,14 @@ fn settle_on_a_readable_page(
             epub_scratch,
             font_metrics,
             background_build,
-        ) {
+        )
+    })
+}
+
+/// Shared recovery ladder, with the actual page load supplied by the caller.
+fn settle_readable_page(landing: u32, mut load: impl FnMut(u32) -> bool) -> Option<u32> {
+    for page in [landing, 0] {
+        if load(page) {
             if page != landing {
                 slog!("restore: falling back to the start of the book");
             }
@@ -1759,17 +1868,75 @@ fn settle_on_a_readable_page(
     None
 }
 
+/// Resolve the requested page first; page zero is a fallback only when
+/// recovery rather than the requested load selected it. Reuse the open's
+/// recovery ladder so a refusal does not leave the text buffer empty.
+fn resolve_deferred_landing(
+    target: u32,
+    landing: u32,
+    mut load: impl FnMut(u32) -> bool,
+) -> PlaceOutcome {
+    if load(target) {
+        return PlaceOutcome::Moved(target);
+    }
+    slog!("restore: the place resolved and its section would not load");
+    match settle_readable_page(landing, load) {
+        Some(page) if page == landing => PlaceOutcome::Waiting,
+        Some(page) => PlaceOutcome::Fallback(page),
+        None => PlaceOutcome::Unreadable,
+    }
+}
+
+/// Recovery after an already failed chapter target load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JumpRecovery {
+    Origin(u32),
+    Start,
+}
+
+fn recover_jump_landing(
+    target: u32,
+    origin: Option<u32>,
+    mut load: impl FnMut(u32) -> bool,
+) -> Option<JumpRecovery> {
+    if let Some(page) = origin {
+        if load(page) {
+            return Some(JumpRecovery::Origin(page));
+        }
+    }
+    // A failed attempt at a different origin is a new card operation.
+    // Retry zero even when it was the original requested target.
+    if (target != 0 || origin.is_some_and(|page| page != target)) && load(0) {
+        Some(JumpRecovery::Start)
+    } else {
+        None
+    }
+}
+
 /// What a slice's look at a waiting place came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaceOutcome {
     /// The reader belongs on this page now.
     Moved(u32),
+    /// The requested and provisional pages failed; recovered to page zero.
+    Fallback(u32),
     /// Nothing to tell the app: the place is still waiting, or it is gone, or
     /// the reader is already where it settled.
     Waiting,
     /// The book gave up no page at all. Not a position any more: the text the
     /// reader is looking at is gone with it.
     Unreadable,
+}
+
+#[cfg(feature = "touch-ui")]
+impl PlaceOutcome {
+    fn jump_landing(self) -> app_core::JumpLanding {
+        if matches!(self, Self::Fallback(_)) {
+            app_core::JumpLanding::Fallback
+        } else {
+            app_core::JumpLanding::Chosen
+        }
+    }
 }
 
 /// A stored place the open could not turn into a page yet, or one it did
@@ -1781,6 +1948,52 @@ pub enum PlaceOutcome {
 /// for the walk to come far enough, rather than a second pagination driver
 /// running inside the open and holding the executor through a minute of
 /// building.
+#[cfg(feature = "touch-ui")]
+fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> bool {
+    pending_place
+        .as_ref()
+        .is_some_and(|waiting| !waiting.stopped && waiting.hold.book_id() == book_id)
+}
+
+#[cfg(feature = "touch-ui")]
+fn pending_row_matches(sd_library: &ReaderStore, identity: Option<(u16, (u32, u32))>) -> bool {
+    identity.is_some_and(|(index, source_identity)| {
+        sd_library
+            .catalog_entry(index as usize)
+            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
+    })
+}
+
+fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
+    let Some(req) = last_request else {
+        return false;
+    };
+    match req.view {
+        AppView::Reading => {
+            if req.book_id != waiting.hold.book_id() {
+                return true;
+            }
+            if req.page != waiting.hold.landed() {
+                return false;
+            }
+            #[cfg(feature = "touch-ui")]
+            {
+                req.reading_overlay.is_none() || req.touch_reading_hub.place_pending()
+            }
+            #[cfg(not(feature = "touch-ui"))]
+            {
+                req.reading_overlay.is_none()
+            }
+        }
+        AppView::Chapters => false,
+        AppView::Home | AppView::Library | AppView::Settings | AppView::Wireless => true,
+    }
+}
+
+fn pending_place_due(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
+    !waiting.stopped && (!waiting.awaiting_landing || jump_landing_settled(waiting, last_request))
+}
+
 pub struct PendingPlace {
     /// The book and page this place is holding the card's copy against.
     hold: app_core::storage_loop::PlaceHold,
@@ -1811,6 +2024,17 @@ pub struct PendingPlace {
     /// card, so the page it reaches is held like the landing. A chosen place
     /// is a new one, and the page it reaches is where the reader now is.
     chosen: bool,
+    /// True after a `JumpChapter` lands short until `last_request` reaches
+    /// `hold.landed()`, preventing pre-jump frames from retiring or pausing
+    /// this wait before `Loaded` paints.
+    awaiting_landing: bool,
+    /// True only for an emergency fallback to page 0 after a failed chapter-jump
+    /// reload; normal `flush_pending_progress` (e.g. `RefreshCatalog`) must not
+    /// retire it on behalf of an older `pending_progress` before `StoreProgress(0)` runs.
+    fallback_hold: bool,
+    /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
+    /// keep its section resident until `display`'s `last_request` advances to `page`.
+    resolved_page: Option<u32>,
 }
 
 /// Whether a progress record may replace its book's stored place, ending the
@@ -1829,7 +2053,11 @@ pub fn place_may_be_replaced(
     record: &AppStateRecord,
 ) -> bool {
     retire_superseded_place(pending_place, record);
-    !matches!(
+    !progress_is_held(pending_place, record)
+}
+
+fn progress_is_held(pending_place: &Option<PendingPlace>, record: &AppStateRecord) -> bool {
+    matches!(
         pending_place
             .as_ref()
             .map(|waiting| waiting.hold.verdict(record.book_id, record.screen)),
@@ -2184,6 +2412,11 @@ pub fn handle_storage_command(
                 request_id,
                 book_id,
                 ..
+            }
+            | StorageCommand::JumpChapter {
+                request_id,
+                book_id,
+                ..
             } if request_id == host.latest_reader_request_id() => {
                 host.send_required(&LibraryEvent::BookOpenFailed {
                     book_id,
@@ -2413,9 +2646,11 @@ pub fn handle_storage_command(
                     previous: None,
                     pointer: None,
                     resolve_place: false,
-                    resume_at_start: false,
+                    resume_at_start,
+                    chapter,
+                    target_pages,
                     ..
-                }
+                } if !(resume_at_start && chapter == 0 && target_pages == 0)
             );
             loop {
                 match open.next() {
@@ -2496,7 +2731,7 @@ pub fn handle_storage_command(
                         // the list window. A failure leaves the entry unset and
                         // the open falls through to the usual bad-index error.
                         crate::library_sd::load_active_entry(card, sd_library, index as usize);
-                        if exact_return
+                        if (exact_return || open.is_extend())
                             && pending_place.as_ref().is_some_and(|waiting| {
                                 waiting.index != index
                                     || waiting.source_identity
@@ -2743,9 +2978,12 @@ pub fn handle_storage_command(
                                 stopped: reached,
                                 paused_away: false,
                                 chosen: false,
+                                awaiting_landing: false,
+                                fallback_hold: false,
+                                resolved_page: None,
                             });
                         }
-                        if exact_return {
+                        if exact_return || open.is_extend() {
                             if let Some(waiting) = pending_place.as_mut() {
                                 if landed_nothing {
                                     // No page was recovered. Keep the persistence
@@ -2857,6 +3095,10 @@ pub fn handle_storage_command(
                             position,
                             text_replaced,
                             request_tag: app_core::loaded_request_tag(request_id),
+                            #[cfg(feature = "touch-ui")]
+                            place_pending: pending_place_active(pending_place, book_id),
+                            #[cfg(feature = "touch-ui")]
+                            jump_landing: app_core::JumpLanding::Chosen,
                         });
                         open.announced();
                     }
@@ -3047,6 +3289,12 @@ pub fn handle_storage_command(
                     (None, None) => (chapter, sd_library.overview_page_at(chapter as usize)),
                 }
             };
+            #[cfg(feature = "touch-ui")]
+            let (chapter, target_page) = if catalog_epoch.is_some() && refused_at.is_some() {
+                (origin_chapter, origin_page.min(u32::from(u16::MAX)) as u16)
+            } else {
+                (chapter, target_page)
+            };
             let scratch = host.ensure_scratch(epub_scratch);
             let outcome = book_build::build_or_load_book_cache(
                 card,
@@ -3058,36 +3306,60 @@ pub fn handle_storage_command(
                 font_metrics,
             );
             apply_build_outcome(background_build, outcome, book_id);
-            // A failed build leaves the store cleared, which announces as a
-            // one-page book. Fall back as an open does: the first page, then
-            // the book's error state.
+            // A failed build may have cleared the reader buffer. Touch jumps
+            // first try to restore the actual origin, then the first page,
+            // then the unreadable plate. Bezel jumps retain their old policy.
             let mut landed = target_page as u32;
+            let mut fell_back_to_start = false;
+            #[cfg(feature = "touch-ui")]
+            let mut restored_origin =
+                catalog_epoch.is_some() && (!target_ready || refused_at.is_some());
+            #[cfg(feature = "touch-ui")]
+            let recover_origin = catalog_epoch.map(|_| origin_page);
+            #[cfg(not(feature = "touch-ui"))]
+            let recover_origin = None;
             if !sd_library.covers_global_page(index as usize, landed) {
-                let fell_back = landed != 0
-                    && load_target_page(
+                match recover_jump_landing(landed, recover_origin, |page| {
+                    load_target_page(
                         card,
                         host,
                         sd_library,
                         index,
-                        0,
+                        page,
                         book_id,
                         epub_scratch,
                         font_metrics,
                         background_build,
-                    );
-                if !fell_back {
-                    slog!("jump: no page of this book would load");
-                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
-                        book_id,
-                        request_tag: app_core::loaded_request_tag(request_id),
-                    });
-                    return;
+                    )
+                }) {
+                    Some(JumpRecovery::Origin(page)) => {
+                        landed = page;
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            restored_origin = true;
+                        }
+                    }
+                    Some(JumpRecovery::Start) => {
+                        slog!(
+                            "jump: page {} would not load; falling back to the start of the book",
+                            landed
+                        );
+                        landed = 0;
+                        fell_back_to_start = true;
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            restored_origin = false;
+                        }
+                    }
+                    None => {
+                        slog!("jump: no page of this book would load");
+                        host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                            book_id,
+                            request_tag: app_core::loaded_request_tag(request_id),
+                        });
+                        return;
+                    }
                 }
-                slog!(
-                    "jump: page {} would not load; falling back to the start of the book",
-                    landed
-                );
-                landed = 0;
             }
             page_images_ready(
                 card,
@@ -3098,6 +3370,57 @@ pub fn handle_storage_command(
                 landed,
                 request_id,
             );
+            // Landed short of the chapter: wait for the walk to reach it, and
+            // hold the stored place meanwhile, since the reader did not choose
+            // the page they are on. Inexact with no progression is the
+            // resolver's "top of this spine item", which is where a chapter
+            // starts; an exact anchor would need the item's first offset.
+            //
+            // A refused jump leaves the reader where they were, so a wait
+            // already holding that page still holds it. Only a jump that
+            // went ahead replaces it; an emergency fallback to page 0 after
+            // failing to reload the reader's page must also be held so page 0
+            // cannot overwrite a pending or saved position.
+            let accepted_target = refused_at.is_none() && target_ready;
+            #[cfg(feature = "touch-ui")]
+            let accepted_target = accepted_target && !restored_origin;
+            if fell_back_to_start {
+                *pending_place = Some(PendingPlace {
+                    hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
+                    index,
+                    source_identity: source_identity(sd_library, book_id),
+                    place: book_build::SavedPlace::Place {
+                        anchor: proto::anchor::ContentAnchor::at(0, 0),
+                        exact: false,
+                        progression: None,
+                    },
+                    refusals: 0,
+                    stopped: true,
+                    paused_away: false,
+                    chosen: false,
+                    awaiting_landing: false,
+                    fallback_hold: true,
+                    resolved_page: None,
+                });
+            } else if accepted_target {
+                *pending_place = unbuilt_spine.map(|spine| PendingPlace {
+                    hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
+                    index,
+                    source_identity: source_identity(sd_library, book_id),
+                    place: book_build::SavedPlace::Place {
+                        anchor: proto::anchor::ContentAnchor::at(spine, 0),
+                        exact: false,
+                        progression: None,
+                    },
+                    refusals: 0,
+                    stopped: false,
+                    paused_away: false,
+                    chosen: true,
+                    awaiting_landing: true,
+                    fallback_hold: false,
+                    resolved_page: None,
+                });
+            }
             // The page came from the on-disk TOC, not from the app, so it
             // rides with the load rather than following as a second event.
             host.send_loaded(&LibraryEvent::Loaded {
@@ -3109,35 +3432,20 @@ pub fn handle_storage_command(
                 chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
                 chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
                 position: Some(landed),
-                // A jump lands the reader on another chapter's text.
+                // The page text is now readable, whether it is the chosen
+                // target or an explicitly reported recovery page.
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
-            });
-            // Landed short of the chapter: wait for the walk to reach it, and
-            // hold the stored place meanwhile, since the reader did not choose
-            // the page they are on. Inexact with no progression is the
-            // resolver's "top of this spine item", which is where a chapter
-            // starts; an exact anchor would need the item's first offset.
-            //
-            // A refused jump leaves the reader where they were, so a wait
-            // already holding that page still holds it. Only a jump that
-            // went ahead replaces it.
-            if refused_at.is_some() || !target_ready {
-                return;
-            }
-            *pending_place = unbuilt_spine.map(|spine| PendingPlace {
-                hold: app_core::storage_loop::PlaceHold::new(book_id, landed),
-                index,
-                source_identity: source_identity(sd_library, book_id),
-                place: book_build::SavedPlace::Place {
-                    anchor: proto::anchor::ContentAnchor::at(spine, 0),
-                    exact: false,
-                    progression: None,
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: if fell_back_to_start {
+                    app_core::JumpLanding::Fallback
+                } else if restored_origin {
+                    app_core::JumpLanding::OriginRestored
+                } else {
+                    app_core::JumpLanding::Chosen
                 },
-                refusals: 0,
-                stopped: false,
-                paused_away: false,
-                chosen: true,
             });
         }
         StorageCommand::ReceiveUpload => {
@@ -3416,6 +3724,11 @@ pub fn handle_storage_command(
             // recent frontlight-only edit. Only StoreFrontlight owns LIGHTA/B,
             // so stale progress never rolls the light settings backwards.
             let record = record_for_persisted(sd_library, persisted);
+            // Classify the older record before acknowledging this page:
+            // PlaceHold::saved can forget the previous provisional page.
+            let older_held = pending_progress.is_some_and(|pending| {
+                pending.book_id == record.book_id && progress_is_held(pending_place, &pending)
+            });
             // Clear superseded hold immediately on navigation, before coalescing.
             retire_superseded_place(pending_place, &record);
             // Drop records with no source identity since they cannot be written.
@@ -3460,15 +3773,34 @@ pub fn handle_storage_command(
                 slog!("storage: progress context switch deferred after write failure");
                 return;
             }
+            let may_replace = place_may_be_replaced(pending_place, &record);
+            if !may_replace {
+                if let Some(mut pending) = *pending_progress {
+                    if pending.book_id == record.book_id && !older_held {
+                        // Preserve an earlier confirmed save, not a provisional
+                        // page the hold protects. Carry global settings forward.
+                        book_build::apply_global_settings(&mut pending, persisted);
+                        *pending_progress = Some(pending);
+                        *pending_settings = None;
+                        if context_changed || due {
+                            // This is an older confirmed record, not a new
+                            // navigation. Leave the current hold intact.
+                            if book_build::store_app_state(card, sd_library, pending, true) {
+                                *pending_progress = None;
+                                *last_progress_write = Some(Instant::now());
+                            }
+                        }
+                        return;
+                    }
+                    // A coalesced provisional page is superseded by the
+                    // current held record. The normal path below persists
+                    // settings/mirror only and cannot replace the saved place.
+                }
+            }
             *pending_settings = None;
             if context_changed || due {
                 let progress_start = Instant::now();
-                let stored = book_build::store_app_state(
-                    card,
-                    sd_library,
-                    record,
-                    place_may_be_replaced(pending_place, &record),
-                );
+                let stored = book_build::store_app_state(card, sd_library, record, may_replace);
                 if stored {
                     *pending_progress = None;
                     *last_progress_write = Some(Instant::now());
@@ -3540,8 +3872,23 @@ pub fn close_out_departing_book(
         return true;
     }
     let record = record_for_persisted(sd_library, previous);
+    if progress_is_held(pending_place, &record) {
+        if let Some(pending) = *pending_progress {
+            if !progress_is_held(pending_place, &pending) {
+                // The departing page is only a recovery/restore landing.
+                // Its no-op close-out cannot discharge an older confirmed save.
+                if !book_build::store_app_state(card, sd_library, pending, true) {
+                    return false;
+                }
+                *last_progress_write = Some(Instant::now());
+            }
+            // Held provisional records do not owe a new durable place.
+            *pending_progress = None;
+        }
+        return true;
+    }
     let start = Instant::now();
-    // Preserve a held place; otherwise the departing position may replace it.
+    // The departing position supersedes any older same-book save.
     let stored = book_build::store_book_position(
         card,
         sd_library,
@@ -3860,7 +4207,16 @@ pub fn flush_pending_progress(
 ) -> bool {
     if let Some(record) = *pending_progress {
         let start = Instant::now();
-        let may_replace = place_may_be_replaced(pending_place, &record);
+        let fallback_bypass = pending_place.as_ref().is_some_and(|w| {
+            w.fallback_hold
+                && w.hold.verdict(record.book_id, record.screen)
+                    == app_core::storage_loop::HoldVerdict::Superseded
+        });
+        let may_replace = if fallback_bypass {
+            true
+        } else {
+            place_may_be_replaced(pending_place, &record)
+        };
         let stored = book_build::store_app_state(card, sd_library, record, may_replace);
         if stored {
             *pending_progress = None;
@@ -3899,6 +4255,74 @@ pub fn flush_pending_settings(
 mod tests {
     use super::*;
     use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
+
+    #[test]
+    fn failed_zero_target_retries_zero_after_distinct_origin_refuses() {
+        let mut attempts = heapless::Vec::<u32, 2>::new();
+        let recovered = recover_jump_landing(0, Some(18), |page| {
+            attempts.push(page).unwrap();
+            page == 0
+        });
+        assert_eq!(attempts.as_slice(), &[18, 0]);
+        assert_eq!(recovered, Some(JumpRecovery::Start));
+
+        attempts.clear();
+        let recovered = recover_jump_landing(0, Some(18), |page| {
+            attempts.push(page).unwrap();
+            true
+        });
+        assert_eq!(attempts.as_slice(), &[18]);
+        assert_eq!(recovered, Some(JumpRecovery::Origin(18)));
+
+        // Bezel policy: zero has already failed and there is no origin retry.
+        assert_eq!(
+            recover_jump_landing(0, None, |_| panic!("unexpected retry")),
+            None
+        );
+        assert_eq!(
+            recover_jump_landing(40, None, |page| page == 0),
+            Some(JumpRecovery::Start)
+        );
+        assert_eq!(recover_jump_landing(0, Some(18), |_| false), None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn deferred_landing_distinguishes_chosen_zero_from_recovery() {
+        use app_core::JumpLanding;
+
+        // The same deferred resolver and disposition conversion used by
+        // both background Loaded senders. Only page zero is readable.
+        let mut attempts = heapless::Vec::<u32, 3>::new();
+        let chosen = resolve_deferred_landing(0, 18, |page| {
+            attempts.push(page).unwrap();
+            page == 0
+        });
+        assert_eq!(attempts.as_slice(), &[0]);
+        assert_eq!(chosen, PlaceOutcome::Moved(0));
+        assert_eq!(chosen.jump_landing(), JumpLanding::Chosen);
+
+        attempts.clear();
+        let recovered = resolve_deferred_landing(40, 18, |page| {
+            attempts.push(page).unwrap();
+            page == 0
+        });
+        assert_eq!(attempts.as_slice(), &[40, 18, 0]);
+        assert_eq!(recovered, PlaceOutcome::Fallback(0));
+        assert_eq!(recovered.jump_landing(), JumpLanding::Fallback);
+
+        attempts.clear();
+        let waiting = resolve_deferred_landing(40, 18, |page| {
+            attempts.push(page).unwrap();
+            page == 18
+        });
+        assert_eq!(attempts.as_slice(), &[40, 18]);
+        assert_eq!(waiting, PlaceOutcome::Waiting);
+        assert_eq!(
+            resolve_deferred_landing(40, 18, |_| false),
+            PlaceOutcome::Unreadable
+        );
+    }
 
     #[derive(Debug)]
     struct DummyError;

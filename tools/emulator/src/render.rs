@@ -256,6 +256,16 @@ fn demo_model<'a>(
             &[][..],
         )
     };
+    let chapter_title = if request.view == app_core::AppView::Reading
+        && !app_core::ReaderSource::from_book_id(request.book_id).is_sd()
+    {
+        DEMO_CHAPTERS
+            .get(usize::from(request.chapter))
+            .map(|c| c.title)
+            .unwrap_or("")
+    } else {
+        ""
+    };
     UiRenderModel {
         active_book: UiBook {
             title,
@@ -277,7 +287,7 @@ fn demo_model<'a>(
         chapters_window_start: 0,
         chapters_total,
         chapter_subsections,
-        chapter_title: "",
+        chapter_title,
         custom_font_name: if state.custom_font_available {
             "Custom Sans"
         } else {
@@ -322,6 +332,8 @@ mod tests {
                 position: Some(0),
                 text_replaced: true,
                 request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
             },
         );
         state.view = app_core::AppView::Chapters;

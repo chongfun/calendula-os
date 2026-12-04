@@ -767,6 +767,10 @@ pub enum UiAction {
     PagePrev,
     /// Advance one reading page.
     PageNext,
+    /// Step back one chapter in document order from the touch reading hub.
+    ChapterPrev,
+    /// Advance one chapter in document order from the touch reading hub.
+    ChapterNext,
     /// Step back one paginated list viewport without wrapping.
     ListPagePrev,
     /// Advance one paginated list viewport without wrapping.

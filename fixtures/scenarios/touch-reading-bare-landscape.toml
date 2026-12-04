@@ -1,4 +1,4 @@
-# TouchFirst transitional Reading BezelSheet overlay in landscape.
+# TouchFirst bare Reading screen in landscape (no navigation chrome or key hints).
 input_model = "touch-first"
 frontlight = true
 
@@ -20,32 +20,14 @@ advance_ms = 40
 
 [[steps]]
 touch = "down"
-x = 380
-y = 400
-advance_ms = 60
-
-[[steps]]
-touch = "move"
-x = 140
-y = 400
-advance_ms = 20
-
-[[steps]]
-touch = "up"
-x = 140
-y = 400
-advance_ms = 20
-
-[[steps]]
-touch = "down"
 x = 444
-y = 268
+y = 492
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 444
-y = 268
+y = 492
 advance_ms = 40
 
 [[steps]]
@@ -60,7 +42,7 @@ x = 40
 y = 28
 advance_ms = 40
 
-# In Landscape Home: dock Library slot (x=130, y=445 fits X4 416..480 and X3? Wait: 470 hits X4 416..480 and X3 464..528!)
+# In Landscape Home: dock Library slot (y=470 hits both X4 and X3).
 [[steps]]
 touch = "down"
 x = 130
@@ -91,20 +73,8 @@ book_id = 2
 pages = 5
 chapters = 2
 
-[[steps]]
-touch = "down"
-x = 400
-y = 240
-advance_ms = 60
-
-[[steps]]
-touch = "up"
-x = 400
-y = 240
-advance_ms = 40
-
 [expect]
 view = "Reading"
 orientation = "landscape-bottom"
-reading_sheet = true
+reading_overlay = "none"
 book_id = 2

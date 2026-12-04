@@ -276,7 +276,7 @@ fn touch_button_event(view: AppView, button: Button) -> Option<(Button, InputEve
             };
             touch_event(UiAction::OpenView(target)).or_else(|| {
                 touch_event(UiAction::OpenReadingOverlay(
-                    app_core::ReadingOverlay::BezelSheet,
+                    app_core::ReadingOverlay::TouchHub,
                 ))
             })
         }

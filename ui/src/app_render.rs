@@ -32,6 +32,21 @@ pub struct UiRenderModel<'a> {
     pub custom_font_name: &'a str,
 }
 
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug)]
+pub struct ReadingHubModel<'a> {
+    pub book_title: &'a str,
+    pub chapter_title: &'a str,
+    pub chapter_index: u16,
+    pub chapter_count: Option<u16>,
+    pub page_current: Option<u32>,
+    pub page_total: Option<u32>,
+    pub can_prev_chapter: bool,
+    pub can_next_chapter: bool,
+    pub place_pending: bool,
+    pub build_percent: Option<u8>,
+}
+
 /// The drawing frame for an orientation: where `set_pixel` coordinates put
 /// ink on the panel as held. Every renderer sets this before drawing; the
 /// framebuffer is a long-lived static that remembers the previous frame.
@@ -52,12 +67,7 @@ pub fn fb_frame(orientation: DisplayOrientation) -> FbFrame {
 pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest) {
     #[cfg(feature = "touch-ui")]
     if request.input_model == app_core::UiInputModel::TouchFirst {
-        if request.reading_overlay.is_bezel_sheet() {
-            crate::touch_render::render_reading_nav_overlay(
-                fb,
-                ui_orientation(request.orientation),
-            );
-        }
+        render_reading_overlay_with_model_inner(fb, request, None, None);
         return;
     }
     if !request.reading_overlay.is_bezel_sheet() || !app_core::is_portrait(request.orientation) {
@@ -71,9 +81,29 @@ pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest
 }
 
 #[cfg(feature = "touch-ui")]
+pub fn render_reading_overlay_with_model(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+) {
+    render_reading_overlay_with_model_inner(fb, request, Some(hub), None);
+}
+
+#[cfg(feature = "touch-ui")]
+pub fn render_reading_overlay_with_model_and_hit_map(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+    hit_map: &mut crate::hit_map::HitMap,
+) {
+    render_reading_overlay_with_model_inner(fb, request, Some(hub), Some(hit_map));
+}
+
+#[cfg(feature = "touch-ui")]
 pub fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut crate::hit_map::HitMap) {
     if request.input_model == app_core::UiInputModel::TouchFirst {
-        crate::touch_render::populate_reading_hit_map(request, hit_map);
+        let fallback = fallback_reading_hub_model(request);
+        crate::touch_render::populate_reading_hit_map(request, &fallback, hit_map);
         return;
     }
     if request.reading_overlay.is_bezel_sheet() && app_core::is_portrait(request.orientation) {
@@ -106,24 +136,100 @@ pub fn render_reading_sheet_overlay_with_hit_map(
     request: RenderRequest,
     hit_map: &mut crate::hit_map::HitMap,
 ) {
-    render_reading_sheet_overlay_inner(fb, request, Some(hit_map));
+    render_reading_overlay_with_model_inner(fb, request, None, Some(hit_map));
 }
 
 #[cfg(feature = "touch-ui")]
-fn render_reading_sheet_overlay_inner(
+fn fallback_reading_hub_model(request: RenderRequest) -> ReadingHubModel<'static> {
+    let caps = request.touch_reading_hub;
+    let place_pending = caps.place_pending();
+    ReadingHubModel {
+        book_title: "",
+        chapter_title: "",
+        chapter_index: request.chapter,
+        chapter_count: None,
+        page_current: (!place_pending
+            && request.page_count > 0
+            && request.page < request.page_count)
+            .then_some(request.page.saturating_add(1)),
+        page_total: (!place_pending && request.page_count > 0 && request.page < request.page_count)
+            .then_some(request.page_count),
+        can_prev_chapter: !place_pending && caps.can_prev_chapter(),
+        can_next_chapter: !place_pending && caps.can_next_chapter(),
+        place_pending,
+        build_percent: request.footer_percent,
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+fn reading_hub_model_from_ui_model<'a>(
+    request: RenderRequest,
+    model: &'a UiRenderModel<'a>,
+) -> ReadingHubModel<'a> {
+    let is_sd = app_core::ReaderSource::from_book_id(request.book_id).is_sd();
+    let caps = request.touch_reading_hub;
+    let place_pending = caps.place_pending();
+    let chapters_total = (model.chapters_total > 0).then_some(model.chapters_total);
+    let chapter_count = (!place_pending && caps.chapter_count_known())
+        .then_some(chapters_total)
+        .flatten();
+    let can_prev_chapter = !place_pending && caps.can_prev_chapter();
+    let can_next_chapter = !place_pending
+        && caps.can_next_chapter()
+        && chapter_count.is_some_and(|total| request.chapter.saturating_add(1) < total);
+    let chapter_title = if !model.chapter_title.is_empty() {
+        model.chapter_title
+    } else {
+        model
+            .chapters
+            .iter()
+            .find(|item| item.chapter == request.chapter)
+            .map_or("", |item| item.title)
+    };
+    let (page_current, page_total) =
+        if is_sd && !place_pending && request.page_count > 0 && request.page < request.page_count {
+            (
+                Some(request.page.saturating_add(1)),
+                Some(request.page_count),
+            )
+        } else {
+            (None, None)
+        };
+    ReadingHubModel {
+        book_title: model.active_book.title,
+        chapter_title,
+        chapter_index: request.chapter,
+        chapter_count,
+        page_current,
+        page_total,
+        can_prev_chapter,
+        can_next_chapter,
+        place_pending,
+        build_percent: request.footer_percent,
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+fn render_reading_overlay_with_model_inner(
     fb: &mut Framebuffer,
     request: RenderRequest,
+    hub: Option<&ReadingHubModel<'_>>,
     hit_map: Option<&mut crate::hit_map::HitMap>,
 ) {
     if request.input_model == app_core::UiInputModel::TouchFirst {
-        if request.reading_overlay.is_bezel_sheet() {
-            crate::touch_render::render_reading_nav_overlay(
-                fb,
-                ui_orientation(request.orientation),
-            );
+        let fallback;
+        let hub = match hub {
+            Some(hub) => hub,
+            None => {
+                fallback = fallback_reading_hub_model(request);
+                &fallback
+            }
+        };
+        if request.reading_overlay.is_touch_hub() {
+            crate::touch_render::render_reading_hub(fb, request, hub);
         }
         if let Some(hit_map) = hit_map {
-            crate::touch_render::populate_reading_hit_map(request, hit_map);
+            crate::touch_render::populate_reading_hit_map(request, hub, hit_map);
         }
         return;
     }
@@ -212,6 +318,16 @@ fn render_request_inner(
     fb.set_frame(fb_frame(request.orientation));
     if request.view == AppView::Reading {
         render_builtin_reading(fb, request, model);
+        #[cfg(feature = "touch-ui")]
+        if request.input_model == app_core::UiInputModel::TouchFirst {
+            let hub = reading_hub_model_from_ui_model(request, model);
+            if let Some(hit_map) = hit_map {
+                render_reading_overlay_with_model_and_hit_map(fb, request, &hub, hit_map);
+            } else {
+                render_reading_overlay_with_model(fb, request, &hub);
+            }
+            return;
+        }
         #[cfg(feature = "touch-ui")]
         if let Some(hit_map) = hit_map {
             render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
@@ -457,18 +573,27 @@ fn render_builtin_reading(fb: &mut Framebuffer, request: RenderRequest, model: &
     fb.clear(true);
     draw_ascii(fb, "READ MODE", 64, 96, false);
     draw_ascii(fb, model.active_book.title, 64, 136, false);
-    draw_ascii(fb, "BACK RETURNS HOME", 64, 176, false);
+    #[cfg(feature = "touch-ui")]
+    let touch_first = request.input_model == app_core::UiInputModel::TouchFirst;
+    #[cfg(not(feature = "touch-ui"))]
+    let touch_first = false;
+    if !touch_first {
+        draw_ascii(fb, "BACK RETURNS HOME", 64, 176, false);
+    }
     let mut chapter_buf = [0u8; 10];
-    draw_ascii(fb, "CHAPTER", 64, 232, false);
+    let chapter_y = if touch_first { 192 } else { 232 };
+    draw_ascii(fb, "CHAPTER", 64, chapter_y, false);
     draw_ascii(
         fb,
         fmt_u32(request.chapter as u32 + 1, &mut chapter_buf),
         160,
-        232,
+        chapter_y,
         false,
     );
-    if let Some(button) = request.last_button {
-        draw_ascii(fb, button_label(button), 64, 280, false);
+    if !touch_first {
+        if let Some(button) = request.last_button {
+            draw_ascii(fb, button_label(button), 64, 280, false);
+        }
     }
 }
 

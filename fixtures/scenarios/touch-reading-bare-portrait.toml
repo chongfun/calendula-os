@@ -1,4 +1,4 @@
-# TouchFirst transitional Reading BezelSheet overlay in portrait.
+# TouchFirst bare Reading screen in portrait (no navigation chrome or key hints).
 input_model = "touch-first"
 frontlight = true
 
@@ -36,20 +36,8 @@ book_id = 2
 pages = 5
 chapters = 2
 
-[[steps]]
-touch = "down"
-x = 240
-y = 400
-advance_ms = 60
-
-[[steps]]
-touch = "up"
-x = 240
-y = 400
-advance_ms = 40
-
 [expect]
 view = "Reading"
 orientation = "portrait-left"
-reading_sheet = true
+reading_overlay = "none"
 book_id = 2

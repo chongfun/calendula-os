@@ -14,35 +14,37 @@ x = 400
 y = 768
 advance_ms = 40
 
+# Switch to Landscape right on Portrait Settings page 1 (Orientation row 6: y=464..520, x=444 hits next on X4 & X3).
 [[steps]]
 touch = "down"
-x = 380
-y = 400
+x = 444
+y = 492
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 444
+y = 492
+advance_ms = 40
+
+# Swipe left in Landscape Settings to show page 2 (touch_viewport_start = 5).
+[[steps]]
+touch = "down"
+x = 600
+y = 240
 advance_ms = 60
 
 [[steps]]
 touch = "move"
-x = 140
-y = 400
+x = 200
+y = 240
 advance_ms = 20
 
 [[steps]]
 touch = "up"
-x = 140
-y = 400
+x = 200
+y = 240
 advance_ms = 20
-
-[[steps]]
-touch = "down"
-x = 444
-y = 268
-advance_ms = 60
-
-[[steps]]
-touch = "up"
-x = 444
-y = 268
-advance_ms = 40
 
 [expect]
 view = "Settings"
