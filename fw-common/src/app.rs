@@ -4986,7 +4986,8 @@ mod frontlight_progress_tests {
         let _ = progress_owed(&sheet, &resized, Some(&cmd));
 
         // Parked TypeRelayout canceled by Scanned must be removed from ParkedStorage
-        // while preserving unrelated parked commands and queue order.
+        // via handle_library_event while preserving unrelated parked commands and
+        // clearing the relayout hold.
         let mut parked_scan = ParkedStorage::new();
         let unrelated = app_core::store_progress_command(&sheet);
         assert_eq!(
@@ -5013,21 +5014,52 @@ mod frontlight_progress_tests {
             &mut reader_relayout_pending,
             &mut type_relayout,
         );
-        assert!(parked_scan.cancel_open(sheet.book_id, loaded_request_tag(45)));
-        let _ = fold_library_event_with_relayout(
-            ctx,
-            &mut state5,
-            &mut opening_book,
-            &mut opening_request_tag,
-            &mut open_hold_kind,
-            &mut open_rollback,
-            false,
-            &mut type_relayout,
-            &crate::LibraryEvent::Scanned {
-                count: 3,
-                catalog_epoch: 6,
-            },
-        );
+        let mut boot_render_pending = false;
+        let mut boot_render_deadline = None;
+        let mut rendering = true;
+        let mut render_pending = false;
+        let mut block_confirm_until = None;
+        let mut sleep_gate = super::AppSleepGate::new();
+        let mut next_page = super::NextPageOffer::new();
+        let scanned_event = crate::LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 6,
+        };
+        let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+        {
+            let mut fut = core::pin::pin!(super::handle_library_event(
+                ctx,
+                &mut state5,
+                &mut opening_book,
+                &mut opening_request_tag,
+                &mut open_hold_kind,
+                &mut open_rollback,
+                &mut boot_render_pending,
+                false,
+                false,
+                &mut boot_render_deadline,
+                &mut rendering,
+                &mut render_pending,
+                &mut suppress_input,
+                &mut block_confirm_until,
+                &mut sleep_gate,
+                &mut parked_scan,
+                &mut reader_relayout_pending,
+                &mut next_page,
+                false,
+                &mut type_relayout,
+                &scanned_event,
+            ));
+            assert_eq!(
+                core::future::Future::poll(fut.as_mut(), &mut waker_cx),
+                core::task::Poll::Ready(true)
+            );
+        }
+        assert!(render_pending);
+        assert_eq!(open_hold_kind, None);
+        assert_eq!(opening_book, None);
+        assert!(!crate::type_relayout_work_pending());
+        assert!(!state5.touch_relayout_pending);
         assert_eq!(parked_scan.front(), Some(unrelated));
         parked_scan.pop_front();
         assert!(parked_scan.is_empty());

@@ -857,11 +857,15 @@ settings (`FontFamily` displaying the loaded custom font name when present, `Fon
 `FontWeight`, `LineSpacing`, `Alignment`), plus `CLOSE` and `SETTINGS ->` (setting
 `settings_return_origin = ReturnOrigin::Reading` so Back returns to bare Reading without
 resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
-or boundary options emit no `HitTarget` (0-refresh no-ops). For SD-book typographic edits while reading, `storage_command_for_transition` serializes changes behind `ReaderState::touch_relayout_pending` (`TouchReadingHubCaps::RELAYOUT_PENDING`)
-and dispatches `OpenHoldKind::TypeRelayout` (`OpenBook { previous: Some(old_state),
-pointer: Some(new_settings), resolve_place: true }`), saving the departing anchor under the old
-layout before rebuilding; built-in guide edits update `ReaderState` and render directly without
-an SD reopen. Before starting an uncached relayout, `fw-s3`'s display task probes
+or boundary options emit no `HitTarget` (0-refresh no-ops). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
+pointer: Some(new_settings), resolve_place: true }`, saving the departing anchor under the old
+layout before rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
+When `fw-common`'s `app_task` (`dispatch_transition_storage` / `apply_storage_dispatch_outcome`) accepts
+that command for sending or parking, it sets `ReaderState::touch_relayout_pending`
+(`TouchReadingHubCaps::RELAYOUT_PENDING`) and arms the hold and input fence (`TypeRelayoutState`,
+`arm_type_relayout_request`, gated via `type_relayout_work_pending()` / `app_input_lock()`), owning
+rollback on `StorageDispatch::Rejected`, `BookOpenFailed`, `BookOpenUnreadable`, or catalog-invalidating
+`Scanned`. Built-in guide edits update `ReaderState` and render directly without an SD reopen. Before starting an uncached relayout, `fw-s3`'s display task probes
 `storage::book_build::target_layout_cached` read-only: cached flips skip the pending plate and
 settle directly in one refresh, whereas uncached rebuilds draw a Close-only pending plate
 (`"Repaginating book…"` via `ui::app_render::draw_type_relayout_notice` above the disabled sheet
