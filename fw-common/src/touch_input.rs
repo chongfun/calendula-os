@@ -195,7 +195,8 @@ static EDGE_SLIDE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 // The mailbox is only the producer half of the lifecycle. After the app
 // takes a batch, it still owes the reducer and possibly a parked light save.
-static APP_EDGE_SLIDE_PENDING: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+static APP_EDGE_SLIDE_PENDING: portable_atomic::AtomicBool =
+    portable_atomic::AtomicBool::new(false);
 static APP_FRONTLIGHT_PARKED: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
 
 pub(crate) fn set_app_edge_slide_pending(pending: bool) {
