@@ -66,15 +66,22 @@ pub static LIBRARY_EVENTS: Channel<
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 4> = Channel::new();
 pub static POWER_EVENTS: Channel<CriticalSectionRawMutex, PowerEvent, 4> = Channel::new();
 
-/// Latest frontlight request survives the one-way Wi-Fi memory loan. During an
-/// upload the display task owns the SD session and cannot drain ordinary
-/// STORAGE_COMMANDS; it writes this sidecar before acknowledging session exit.
+/// Latest finalized frontlight request survives the one-way Wi-Fi memory loan.
+/// During an upload the display task owns the SD session and cannot drain
+/// ordinary STORAGE_COMMANDS; it writes this sidecar before acknowledging
+/// session exit.
+///
+/// Only finalized user/restore values may call [`note_frontlight_change`];
+/// live in-flight drag PWM samples use [`publish_frontlight_pwm`] instead so
+/// queued writes and upload teardown can never persist an unfinalized sample.
 const FRONTLIGHT_CHANGE_PRESENT: u32 = 1 << 16;
 static FRONTLIGHT_CHANGE: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
 
 pub fn note_frontlight_change(brightness: u8, warmth: u8) {
     FRONTLIGHT_CHANGE.store(
-        FRONTLIGHT_CHANGE_PRESENT | u32::from(brightness) | (u32::from(warmth) << 8),
+        FRONTLIGHT_CHANGE_PRESENT
+            | u32::from(brightness.min(100))
+            | (u32::from(warmth.min(100)) << 8),
         portable_atomic::Ordering::Release,
     );
 }
@@ -85,6 +92,207 @@ pub fn latest_frontlight_change() -> Option<(u8, u8)> {
         return None;
     }
     Some((packed as u8, (packed >> 8) as u8))
+}
+
+#[cfg(all(test, feature = "touch-ui"))]
+pub(crate) fn clear_frontlight_change_for_test() {
+    FRONTLIGHT_CHANGE.store(0, portable_atomic::Ordering::Release);
+}
+
+/// Coalesced latest accepted frontlight hardware target published by `app_task`
+/// without awaiting `DISPLAY_COMMANDS`.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrontlightPwmTarget {
+    pub generation: u32,
+    pub brightness: u8,
+    pub warmth: u8,
+}
+
+#[cfg(feature = "touch-ui")]
+static FRONTLIGHT_PWM: Mutex<CriticalSectionRawMutex, Cell<FrontlightPwmTarget>> =
+    Mutex::new(Cell::new(FrontlightPwmTarget {
+        generation: 0,
+        brightness: 0,
+        warmth: 0,
+    }));
+
+#[cfg(feature = "touch-ui")]
+static FRONTLIGHT_PWM_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+#[cfg(feature = "touch-ui")]
+pub fn publish_frontlight_pwm(brightness: u8, warmth: u8) -> FrontlightPwmTarget {
+    let target = FRONTLIGHT_PWM.lock(|cell| {
+        let prev = cell.get();
+        let mut generation = prev.generation.wrapping_add(1);
+        if generation == 0 {
+            generation = 1;
+        }
+        let next = FrontlightPwmTarget {
+            generation,
+            brightness: brightness.min(100),
+            warmth: warmth.min(100),
+        };
+        cell.set(next);
+        next
+    });
+    FRONTLIGHT_PWM_SIGNAL.signal(());
+    target
+}
+
+#[cfg(feature = "touch-ui")]
+pub fn latest_frontlight_pwm() -> FrontlightPwmTarget {
+    FRONTLIGHT_PWM.lock(Cell::get)
+}
+
+#[cfg(feature = "touch-ui")]
+pub async fn wait_frontlight_pwm_change(applied_generation: u32) -> FrontlightPwmTarget {
+    loop {
+        let current = latest_frontlight_pwm();
+        if current.generation != 0 && current.generation != applied_generation {
+            return current;
+        }
+        FRONTLIGHT_PWM_SIGNAL.wait().await;
+    }
+}
+
+#[cfg(all(test, feature = "touch-ui"))]
+pub(crate) fn reset_frontlight_pwm_for_test() {
+    FRONTLIGHT_PWM.lock(|cell| {
+        cell.set(FrontlightPwmTarget {
+            generation: 0,
+            brightness: 0,
+            warmth: 0,
+        });
+    });
+    FRONTLIGHT_PWM_SIGNAL.try_take();
+}
+
+/// Display-side hardware PWM reconciliation state keeping LEDC hardware,
+/// sleep restores, upload handoffs, and stale queued commands consistent with
+/// the latest accepted [`FrontlightPwmTarget`].
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrontlightHardwareTracker {
+    applied_generation: u32,
+    applied_pair: Option<(u8, u8)>,
+    hardware_lit: bool,
+    asleep: bool,
+}
+
+#[cfg(feature = "touch-ui")]
+impl FrontlightHardwareTracker {
+    pub const fn new() -> Self {
+        Self {
+            applied_generation: 0,
+            applied_pair: None,
+            hardware_lit: false,
+            asleep: false,
+        }
+    }
+
+    pub const fn applied_generation(&self) -> u32 {
+        self.applied_generation
+    }
+
+    pub const fn applied_pair(&self) -> Option<(u8, u8)> {
+        self.applied_pair
+    }
+
+    pub const fn effective_pair(&self, live: FrontlightPwmTarget) -> Option<(u8, u8)> {
+        if live.generation != 0 {
+            Some((live.brightness, live.warmth))
+        } else {
+            self.applied_pair
+        }
+    }
+
+    pub fn sync_from_live(&mut self, live: FrontlightPwmTarget) -> Option<(u8, u8)> {
+        if self.asleep || live.generation == 0 {
+            return None;
+        }
+        let pair = (live.brightness, live.warmth);
+        if live.generation == self.applied_generation
+            && self.hardware_lit
+            && self.applied_pair == Some(pair)
+        {
+            return None;
+        }
+        self.applied_generation = live.generation;
+        self.applied_pair = Some(pair);
+        self.hardware_lit = true;
+        Some(pair)
+    }
+
+    pub fn reconcile_for_command(
+        &mut self,
+        cmd_brightness: u8,
+        cmd_warmth: u8,
+        live: FrontlightPwmTarget,
+    ) -> Option<(u8, u8)> {
+        let pair = if live.generation != 0 {
+            self.applied_generation = live.generation;
+            (live.brightness, live.warmth)
+        } else {
+            (cmd_brightness.min(100), cmd_warmth.min(100))
+        };
+        self.applied_pair = Some(pair);
+        if self.asleep {
+            None
+        } else {
+            self.hardware_lit = true;
+            Some(pair)
+        }
+    }
+
+    pub fn reconcile_for_render(
+        &mut self,
+        req_brightness: u8,
+        req_warmth: u8,
+        live: FrontlightPwmTarget,
+    ) -> (u8, u8) {
+        let pair = if live.generation != 0 {
+            self.applied_generation = live.generation;
+            (live.brightness, live.warmth)
+        } else {
+            (req_brightness.min(100), req_warmth.min(100))
+        };
+        self.asleep = false;
+        self.hardware_lit = true;
+        self.applied_pair = Some(pair);
+        pair
+    }
+
+    pub fn enter_sleep(&mut self) {
+        self.asleep = true;
+        self.hardware_lit = false;
+    }
+
+    pub fn exit_sleep(&mut self) {
+        self.asleep = false;
+        self.hardware_lit = false;
+    }
+
+    pub fn exit_sleep_and_restore(
+        &mut self,
+        fallback: Option<(u8, u8)>,
+        live: FrontlightPwmTarget,
+    ) -> Option<(u8, u8)> {
+        self.exit_sleep();
+        let pair = if live.generation != 0 {
+            self.applied_generation = live.generation;
+            Some((live.brightness, live.warmth))
+        } else {
+            fallback
+                .map(|(b, w)| (b.min(100), w.min(100)))
+                .or(self.applied_pair)
+        };
+        if let Some(pair) = pair {
+            self.applied_pair = Some(pair);
+            self.hardware_lit = true;
+        }
+        pair
+    }
 }
 
 /// A frontlight command already buffered before a newer edit can survive an
@@ -816,5 +1024,63 @@ mod tests {
         history.record(45, SleepResume::PowerButton);
         assert_eq!(history.check(41), None);
         assert!(history.check(42).is_some());
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn frontlight_hardware_tracker_reconciles_renders_commands_sleep_and_uploads() {
+        let mut tracker = FrontlightHardwareTracker::new();
+        assert_eq!(tracker.applied_generation(), 0);
+        assert_eq!(tracker.applied_pair(), None);
+
+        // Before any live PWM target exists, RenderRequest seeds tracker cleanly.
+        assert_eq!(
+            tracker.reconcile_for_render(25, 50, FrontlightPwmTarget::default()),
+            (25, 50)
+        );
+        assert_eq!(tracker.applied_pair(), Some((25, 50)));
+
+        // Newer live PWM overrides both a stale RenderRequest and a stale SetFrontlight.
+        let live1 = FrontlightPwmTarget {
+            generation: 1,
+            brightness: 75,
+            warmth: 25,
+        };
+        assert_eq!(tracker.reconcile_for_render(10, 0, live1), (75, 25));
+        assert_eq!(tracker.applied_generation(), 1);
+        assert_eq!(tracker.sync_from_live(live1), None);
+
+        let live2 = FrontlightPwmTarget {
+            generation: 2,
+            brightness: 100,
+            warmth: 50,
+        };
+        assert_eq!(tracker.reconcile_for_command(25, 0, live2), Some((100, 50)));
+        assert_eq!(tracker.applied_generation(), 2);
+
+        // Sleep suppresses direct hardware updates while tracking latest accepted values.
+        tracker.enter_sleep();
+        assert_eq!(tracker.sync_from_live(live2), None);
+        let live3 = FrontlightPwmTarget {
+            generation: 3,
+            brightness: 50,
+            warmth: 75,
+        };
+        assert_eq!(tracker.reconcile_for_command(10, 0, live3), None);
+        assert_eq!(tracker.applied_pair(), Some((50, 75)));
+
+        // Failed sleep restores live PWM ahead of stale captured sleep request.
+        assert_eq!(
+            tracker.exit_sleep_and_restore(Some((25, 50)), live3),
+            Some((50, 75))
+        );
+        assert_eq!(tracker.sync_from_live(live3), None);
+
+        // Cancelled/resumed sleep (`exit_sleep`) marks hardware unlit so the next
+        // `sync_from_live` re-drives the current PWM even if generation did not advance.
+        tracker.enter_sleep();
+        tracker.exit_sleep();
+        assert_eq!(tracker.sync_from_live(live3), Some((50, 75)));
+        assert_eq!(tracker.effective_pair(live3), Some((50, 75)));
     }
 }

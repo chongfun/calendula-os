@@ -2835,6 +2835,14 @@ pub(crate) fn populate_reading_hit_map(
         UiAction::PageNext,
     ));
     hit_map.set_swipe(SwipePolicy::READING_TOUCH);
+    hit_map.set_edge_slide_enabled(
+        request.input_model == app_core::UiInputModel::TouchFirst
+            && request.view == AppView::Reading
+            && request.reading_overlay.is_none()
+            && request.frontlight_available
+            && !hub.place_pending
+            && request.touch_reading_hub.reading_surface_usable(),
+    );
 }
 
 fn format_reading_hub_progress<'a>(hub: &ReadingHubModel<'_>, out: &'a mut [u8; 96]) -> &'a str {
@@ -3852,5 +3860,184 @@ mod tests {
             super::format_reading_hub_progress(&pending, &mut buf),
             "Indexing 40% \u{00b7} loading chapter\u{2026}"
         );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn reading_edge_slide_eligibility_gates_views_overlays_plates_and_orientations() {
+        use app_core::{
+            AppView, DisplayOrientation, ReaderState, ReadingOverlay, TouchReadingHubCaps,
+            UiInputModel,
+        };
+
+        let mut map = HitMap::EMPTY;
+        let mut fb = Framebuffer::new();
+        let empty_model = crate::app_render::UiRenderModel {
+            active_book: UiBook {
+                title: "Book",
+                author: "Author",
+                progress_permille: 0,
+                cover: None,
+            },
+            library_status: UiLibraryStatus::Empty,
+            library_entries: &[],
+            library_folder: "",
+            library_window_start: 0,
+            chapters: &[],
+            chapters_window_start: 0,
+            chapters_total: 0,
+            chapter_subsections: &[],
+            chapter_title: "",
+            custom_font_name: "",
+        };
+        let orientations = [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsTop,
+        ];
+
+        // 1. Bare Reading on TouchFirst + light available + usable surface enables edge slides across all 4 orientations;
+        //    frontlight_available = false disables it; TouchHub / TouchTypeSheet / BezelSheet / place_pending / unreadable disable it.
+        for orientation in orientations {
+            let mut state = ReaderState::boot()
+                .with_input_model(UiInputModel::TouchFirst)
+                .with_frontlight_available(true);
+            state.orientation = orientation;
+            state.view = AppView::Reading;
+
+            let bare_req = state.render_request(app_core::RenderKind::Page);
+            fb.set_frame(crate::app_render::fb_frame(bare_req.orientation));
+            crate::app_render::render_request_with_hit_map(
+                &mut fb,
+                bare_req,
+                &empty_model,
+                &mut map,
+            );
+            assert!(
+                map.edge_slide_enabled,
+                "bare Reading with frontlight must enable edge slide in {orientation:?}"
+            );
+
+            // frontlight_available = false disables edge slide.
+            let no_light = state.with_frontlight_available(false);
+            crate::app_render::render_request_with_hit_map(
+                &mut fb,
+                no_light.render_request(app_core::RenderKind::Page),
+                &empty_model,
+                &mut map,
+            );
+            assert!(
+                !map.edge_slide_enabled,
+                "Reading without frontlight must disable edge slide in {orientation:?}"
+            );
+
+            // Overlays disable edge slide.
+            for overlay in [
+                ReadingOverlay::TouchHub,
+                ReadingOverlay::TouchTypeSheet,
+                ReadingOverlay::BezelSheet,
+            ] {
+                let mut over = state;
+                over.reading_overlay = overlay;
+                crate::app_render::render_request_with_hit_map(
+                    &mut fb,
+                    over.render_request(app_core::RenderKind::Page),
+                    &empty_model,
+                    &mut map,
+                );
+                assert!(
+                    !map.edge_slide_enabled,
+                    "{overlay:?} must disable edge slide in {orientation:?}"
+                );
+            }
+
+            // SD book touch_place_pending or unreadable surface disables edge slide.
+            let mut pending = state;
+            pending.book_id = app_core::ReaderSource::sd(0).book_id();
+            pending.touch_place_pending = true;
+            crate::app_render::render_request_with_hit_map(
+                &mut fb,
+                pending.render_request(app_core::RenderKind::Page),
+                &empty_model,
+                &mut map,
+            );
+            assert!(!map.edge_slide_enabled);
+
+            let mut unreadable = state;
+            unreadable.book_id = app_core::ReaderSource::sd(0).book_id();
+            unreadable.unreadable_book = Some(unreadable.book_id);
+            crate::app_render::render_request_with_hit_map(
+                &mut fb,
+                unreadable.render_request(app_core::RenderKind::Page),
+                &empty_model,
+                &mut map,
+            );
+            assert!(!map.edge_slide_enabled);
+
+            let mut req_unusable = bare_req;
+            req_unusable.touch_reading_hub =
+                TouchReadingHubCaps::EMPTY.with_reading_surface_usable(false);
+            let model = ReadingHubModel {
+                book_title: "Book",
+                chapter_title: "",
+                chapter_index: 0,
+                chapter_count: None,
+                page_current: Some(1),
+                page_total: Some(1),
+                can_prev_chapter: false,
+                can_next_chapter: false,
+                place_pending: false,
+                build_percent: None,
+            };
+            super::populate_reading_hit_map(req_unusable, &model, &mut map);
+            assert!(!map.edge_slide_enabled);
+        }
+
+        // 2. Non-Reading views and BezelKeys never enable edge slides, and HitMap overflow clears it.
+        for view in [
+            AppView::Home,
+            AppView::Library,
+            AppView::Chapters,
+            AppView::Settings,
+            AppView::Wireless,
+        ] {
+            let mut state = ReaderState::boot()
+                .with_input_model(UiInputModel::TouchFirst)
+                .with_frontlight_available(true);
+            state.view = view;
+            let req = state.render_request(app_core::RenderKind::Page);
+            fb.set_frame(crate::app_render::fb_frame(req.orientation));
+            crate::app_render::render_request_with_hit_map(&mut fb, req, &empty_model, &mut map);
+            assert!(
+                !map.edge_slide_enabled,
+                "non-Reading view {view:?} must disable edge slide"
+            );
+        }
+
+        let mut bezel = ReaderState::boot().with_frontlight_available(true);
+        bezel.view = AppView::Reading;
+        let req_bezel = bezel.render_request(app_core::RenderKind::Page);
+        fb.set_frame(crate::app_render::fb_frame(req_bezel.orientation));
+        crate::app_render::render_request_with_hit_map(&mut fb, req_bezel, &empty_model, &mut map);
+        assert!(!map.edge_slide_enabled);
+
+        // Overflowed HitMap must force edge_slide_enabled = false.
+        let mut overflow = HitMap::EMPTY;
+        overflow.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Reading,
+            TouchModal::None,
+        );
+        overflow.set_edge_slide_enabled(true);
+        assert!(overflow.edge_slide_enabled);
+        for i in 0..=app_core::touch::MAX_HIT_TARGETS {
+            overflow.push(HitTarget::tap_only(
+                Rect::new(i as u16, 0, 1, 8),
+                UiAction::PageNext,
+            ));
+        }
+        assert!(overflow.overflowed());
+        assert!(!overflow.edge_slide_enabled);
     }
 }

@@ -13,6 +13,7 @@ pub struct PublishedFrameMeta {
     pub action_epoch: u32,
     pub active: bool,
     pub overflowed: bool,
+    pub edge_slide_enabled: bool,
     pub rescan_request_id: Option<u32>,
 }
 
@@ -22,6 +23,7 @@ impl PublishedFrameMeta {
         action_epoch: 0,
         active: false,
         overflowed: false,
+        edge_slide_enabled: false,
         rescan_request_id: None,
     };
 }
@@ -85,11 +87,13 @@ impl TouchFrameStore {
     }
 
     pub const fn meta(&self) -> PublishedFrameMeta {
+        let overflowed = self.map.overflowed();
         PublishedFrameMeta {
             epoch: self.epoch,
             action_epoch: self.action_epoch,
             active: self.active,
-            overflowed: self.map.overflowed(),
+            overflowed,
+            edge_slide_enabled: self.active && !overflowed && self.map.edge_slide_enabled,
             rescan_request_id: self.rescan_request_id,
         }
     }
@@ -157,7 +161,8 @@ pub fn touch_contact_veto_active() -> bool {
 }
 
 pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {
-    trigger == SleepTrigger::Idle && touch_contact_veto_active()
+    trigger == SleepTrigger::Idle
+        && (touch_contact_veto_active() || crate::touch_input::edge_slide_mailbox_pending())
 }
 
 #[cfg(test)]
@@ -207,6 +212,7 @@ mod tests {
                 action_epoch: 2,
                 active: false,
                 overflowed: false,
+                edge_slide_enabled: false,
                 rescan_request_id: None,
             }
         );
@@ -235,6 +241,7 @@ mod tests {
                 action_epoch: 3,
                 active: false,
                 overflowed: true,
+                edge_slide_enabled: false,
                 rescan_request_id: None,
             }
         );

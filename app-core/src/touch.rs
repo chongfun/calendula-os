@@ -275,6 +275,12 @@ impl TouchRecognizer {
         Ok(())
     }
 
+    /// Enables or disables outer-edge vertical slide recognition for subsequent
+    /// contacts while preserving all other thresholds.
+    pub fn set_edge_slide_enabled(&mut self, enabled: bool) {
+        self.config.edge_slide_enabled = enabled;
+    }
+
     /// Disarms any armed long-press on the active contact without canceling
     /// ongoing move/swipe/release tracking.
     pub fn disarm_hold(&mut self) {
@@ -944,6 +950,7 @@ pub struct HitMap {
     targets: [HitTarget; MAX_HIT_TARGETS],
     len: u8,
     overflowed: bool,
+    pub edge_slide_enabled: bool,
     pub frame_width: u16,
     pub frame_height: u16,
     pub orientation: crate::DisplayOrientation,
@@ -966,6 +973,7 @@ impl HitMap {
         targets: [HitTarget::EMPTY; MAX_HIT_TARGETS],
         len: 0,
         overflowed: false,
+        edge_slide_enabled: false,
         frame_width: display::HEIGHT as u16,
         frame_height: display::WIDTH as u16,
         orientation: crate::DisplayOrientation::PortraitButtonsLeft,
@@ -983,6 +991,7 @@ impl HitMap {
             targets: [HitTarget::EMPTY; MAX_HIT_TARGETS],
             len: 0,
             overflowed: false,
+            edge_slide_enabled: false,
             frame_width,
             frame_height,
             orientation,
@@ -1003,6 +1012,7 @@ impl HitMap {
         let (frame_width, frame_height) = frame_dimensions(orientation);
         self.len = 0;
         self.overflowed = false;
+        self.edge_slide_enabled = false;
         self.frame_width = frame_width;
         self.frame_height = frame_height;
         self.orientation = orientation;
@@ -1054,8 +1064,15 @@ impl HitMap {
         }
     }
 
+    pub fn set_edge_slide_enabled(&mut self, enabled: bool) {
+        if !self.overflowed {
+            self.edge_slide_enabled = enabled;
+        }
+    }
+
     fn fail_closed(&mut self) {
         self.overflowed = true;
+        self.edge_slide_enabled = false;
         self.len = 0;
         self.swipe = SwipePolicy::NONE;
         self.outside_tap = None;
@@ -1108,6 +1125,427 @@ impl HitMap {
             | GestureEvent::EdgeSlideEnd { .. }
             | GestureEvent::Canceled { .. } => None,
         }
+    }
+}
+
+/// Minimum vertical displacement in logical pixels before an outer-edge slide
+/// takes its first discrete brightness/warmth step.
+#[cfg(feature = "touch-ui")]
+pub const EDGE_SLIDE_CLAIM_PX: u16 = GestureConfig::DEFAULT.edge_slide_min_px;
+
+/// Additional vertical displacement in logical pixels for each subsequent
+/// discrete brightness/warmth step after the initial claim threshold.
+#[cfg(feature = "touch-ui")]
+pub const EDGE_SLIDE_STEP_PX: u16 = 56;
+
+/// Maps total vertical displacement `total_dy` (`current.y - start.y`) into
+/// signed discrete frontlight steps (`+` for upward slide, `-` for downward).
+#[cfg(feature = "touch-ui")]
+pub const fn edge_slide_steps(total_dy: i16) -> i8 {
+    let mag = (total_dy as i32).unsigned_abs();
+    let claim = EDGE_SLIDE_CLAIM_PX as u32;
+    if mag < claim {
+        return 0;
+    }
+    let steps = 1 + (mag - claim) / (EDGE_SLIDE_STEP_PX as u32);
+    let clamped = if steps > i8::MAX as u32 {
+        i8::MAX as i32
+    } else {
+        steps as i32
+    };
+    if total_dy < 0 {
+        clamped as i8
+    } else {
+        -(clamped as i8)
+    }
+}
+
+/// Steps from `start_value` along ascending `levels` by `steps` discrete
+/// notches without altering `start_value` when `steps == 0` (preserving
+/// non-step restored values on touch-down and dead-zone return).
+#[cfg(feature = "touch-ui")]
+pub fn step_frontlight_value(start_value: u8, steps: i8, levels: &[u8]) -> u8 {
+    let clamped = start_value.min(100);
+    if levels.is_empty() || steps == 0 {
+        return clamped;
+    }
+    if steps > 0 {
+        let Some(first_above) = levels.iter().position(|&v| v > clamped) else {
+            return levels[levels.len() - 1];
+        };
+        let target = (first_above + (steps as usize) - 1).min(levels.len() - 1);
+        levels[target]
+    } else {
+        let Some(last_below) = levels.iter().rposition(|&v| v < clamped) else {
+            return levels[0];
+        };
+        let offset = (steps.unsigned_abs() as usize) - 1;
+        levels[last_below.saturating_sub(offset)]
+    }
+}
+
+/// Computes the target brightness (`Left`) or warmth (`Right`) from the
+/// contact's captured `start_value` and cumulative vertical displacement.
+#[cfg(feature = "touch-ui")]
+pub fn edge_slide_target(side: EdgeSide, start_value: u8, total_dy: i16) -> u8 {
+    let steps = edge_slide_steps(total_dy);
+    match side {
+        EdgeSide::Left => step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_LEVELS),
+        EdgeSide::Right => step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_WARMTHS),
+    }
+}
+
+/// Lifecycle phase of an outer-edge frontlight slide event.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeSlideKind {
+    Start,
+    Update,
+    End(EdgeSlideEndReason),
+}
+
+/// Compact edge-slide lifecycle event emitted by [`TouchRecognizer`] /
+/// [`crate::touch::EdgeSlideSession`] consumers.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeSlideEvent {
+    pub contact: ContactIdentity,
+    pub side: EdgeSide,
+    pub total_dy: i16,
+    pub kind: EdgeSlideKind,
+}
+
+#[cfg(feature = "touch-ui")]
+impl EdgeSlideEvent {
+    pub const fn from_gesture(event: GestureEvent) -> Option<Self> {
+        match event {
+            GestureEvent::EdgeSlideStart {
+                contact,
+                side,
+                total_dy,
+                ..
+            } => Some(Self {
+                contact,
+                side,
+                total_dy,
+                kind: EdgeSlideKind::Start,
+            }),
+            GestureEvent::EdgeSlideUpdate {
+                contact,
+                side,
+                total_dy,
+                ..
+            } => Some(Self {
+                contact,
+                side,
+                total_dy,
+                kind: EdgeSlideKind::Update,
+            }),
+            GestureEvent::EdgeSlideEnd {
+                contact,
+                side,
+                total_dy,
+                reason,
+                ..
+            } => Some(Self {
+                contact,
+                side,
+                total_dy,
+                kind: EdgeSlideKind::End(reason),
+            }),
+            GestureEvent::Tap { .. }
+            | GestureEvent::LongPress { .. }
+            | GestureEvent::Swipe { .. }
+            | GestureEvent::Canceled { .. } => None,
+        }
+    }
+}
+
+/// Coalesced per-contact edge-slide record produced by bounded mailboxes when
+/// multiple motion samples land before the app task drains.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeSlideBatch {
+    pub contact: ContactIdentity,
+    pub side: EdgeSide,
+    pub saw_start: bool,
+    pub latest_update_dy: Option<i16>,
+    pub end: Option<(EdgeSlideEndReason, i16)>,
+}
+
+/// Canonical light-state side effects returned by [`EdgeSlideSession`].
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeSlideEffect {
+    /// New `(brightness, warmth)` pair to push to PWM immediately, if changed.
+    pub pwm_changed: Option<(u8, u8)>,
+    /// Final `(brightness, warmth)` pair to persist once, if the gesture actually
+    /// altered the accepted setting before ending.
+    pub finalized_save: Option<(u8, u8)>,
+    /// Whether the gesture reached a terminal boundary (`End` or forced finalize).
+    pub ended: bool,
+}
+
+#[cfg(feature = "touch-ui")]
+impl EdgeSlideEffect {
+    pub const NONE: Self = Self {
+        pwm_changed: None,
+        finalized_save: None,
+        ended: false,
+    };
+}
+
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveEdgeSlide {
+    contact: ContactIdentity,
+    side: EdgeSide,
+    start_value: u8,
+    changed: bool,
+}
+
+/// Single-owner reducer-side lifecycle for active outer-edge frontlight slides.
+///
+/// Captures the canonical start brightness/warmth from [`crate::ReaderState`]
+/// when the gesture begins, applies relative step updates while the frame
+/// remains eligible, suppresses duplicate/no-op PWM updates, and emits at most
+/// one finalized save when the gesture ends.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeSlideSession {
+    active: Option<ActiveEdgeSlide>,
+    last_finalized: Option<ContactIdentity>,
+}
+
+#[cfg(feature = "touch-ui")]
+impl EdgeSlideSession {
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            last_finalized: None,
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub const fn active_contact(&self) -> Option<ContactIdentity> {
+        match self.active {
+            Some(slide) => Some(slide.contact),
+            None => None,
+        }
+    }
+
+    /// Processes one [`EdgeSlideEvent`] against `state` and `frame_eligible`.
+    ///
+    /// Stale/ineligible `Start`/`Update` events are rejected without mutating
+    /// `state`. A matching `End` for an already-accepted slide always finalizes
+    /// its last accepted setting even if the frame is no longer active.
+    pub fn apply_event(
+        &mut self,
+        state: &mut crate::ReaderState,
+        event: EdgeSlideEvent,
+        frame_eligible: bool,
+    ) -> EdgeSlideEffect {
+        if self.last_finalized == Some(event.contact) {
+            return EdgeSlideEffect::NONE;
+        }
+        let eligible = frame_eligible && state.touch_edge_slide_eligible();
+
+        if let Some(active) = self.active {
+            if active.contact != event.contact {
+                // Only finalize a prior contact here; callers normally drain
+                // one contact at a time, so force-finalize preserves its save.
+                let mut effect = self.force_finalize(state);
+                let next = self.apply_event(state, event, frame_eligible);
+                Self::merge_effect(&mut effect, next);
+                return effect;
+            }
+        }
+
+        match event.kind {
+            EdgeSlideKind::Start => {
+                if !eligible {
+                    return EdgeSlideEffect::NONE;
+                }
+                if self.active.is_none() {
+                    let start_value = match event.side {
+                        EdgeSide::Left => state.frontlight_brightness,
+                        EdgeSide::Right => state.frontlight_warmth,
+                    };
+                    self.active = Some(ActiveEdgeSlide {
+                        contact: event.contact,
+                        side: event.side,
+                        start_value,
+                        changed: false,
+                    });
+                }
+                let pwm_changed = self.apply_motion(state, event.total_dy);
+                EdgeSlideEffect {
+                    pwm_changed,
+                    finalized_save: None,
+                    ended: false,
+                }
+            }
+            EdgeSlideKind::Update => {
+                if !eligible {
+                    return EdgeSlideEffect::NONE;
+                }
+                let Some(_) = self.active else {
+                    return EdgeSlideEffect::NONE;
+                };
+                let pwm_changed = self.apply_motion(state, event.total_dy);
+                EdgeSlideEffect {
+                    pwm_changed,
+                    finalized_save: None,
+                    ended: false,
+                }
+            }
+            EdgeSlideKind::End(reason) => {
+                let mut pwm_changed = None;
+                if self.active.is_none() {
+                    if !eligible || !matches!(reason, EdgeSlideEndReason::Released) {
+                        self.last_finalized = Some(event.contact);
+                        return EdgeSlideEffect {
+                            pwm_changed: None,
+                            finalized_save: None,
+                            ended: true,
+                        };
+                    }
+                    let start_value = match event.side {
+                        EdgeSide::Left => state.frontlight_brightness,
+                        EdgeSide::Right => state.frontlight_warmth,
+                    };
+                    self.active = Some(ActiveEdgeSlide {
+                        contact: event.contact,
+                        side: event.side,
+                        start_value,
+                        changed: false,
+                    });
+                }
+                if eligible && matches!(reason, EdgeSlideEndReason::Released) {
+                    pwm_changed = self.apply_motion(state, event.total_dy);
+                }
+                let slide = self.active.take();
+                self.last_finalized = Some(event.contact);
+                let finalized_save = slide
+                    .filter(|s| s.changed)
+                    .map(|_| (state.frontlight_brightness, state.frontlight_warmth));
+                EdgeSlideEffect {
+                    pwm_changed,
+                    finalized_save,
+                    ended: true,
+                }
+            }
+        }
+    }
+
+    /// Processes a coalesced [`EdgeSlideBatch`] in strict
+    /// `(start / latest valid update) -> end` order.
+    pub fn apply_batch(
+        &mut self,
+        state: &mut crate::ReaderState,
+        batch: EdgeSlideBatch,
+        frame_eligible: bool,
+    ) -> EdgeSlideEffect {
+        if self.last_finalized == Some(batch.contact) {
+            return EdgeSlideEffect::NONE;
+        }
+        let mut combined = EdgeSlideEffect::NONE;
+        if let Some(active) = self.active {
+            if active.contact != batch.contact {
+                let prior = self.force_finalize(state);
+                Self::merge_effect(&mut combined, prior);
+            }
+        }
+        if batch.saw_start {
+            let eff = self.apply_event(
+                state,
+                EdgeSlideEvent {
+                    contact: batch.contact,
+                    side: batch.side,
+                    total_dy: batch.latest_update_dy.unwrap_or(0),
+                    kind: EdgeSlideKind::Start,
+                },
+                frame_eligible,
+            );
+            Self::merge_effect(&mut combined, eff);
+        } else if let Some(dy) = batch.latest_update_dy {
+            let eff = self.apply_event(
+                state,
+                EdgeSlideEvent {
+                    contact: batch.contact,
+                    side: batch.side,
+                    total_dy: dy,
+                    kind: EdgeSlideKind::Update,
+                },
+                frame_eligible,
+            );
+            Self::merge_effect(&mut combined, eff);
+        }
+        if let Some((reason, total_dy)) = batch.end {
+            let eff = self.apply_event(
+                state,
+                EdgeSlideEvent {
+                    contact: batch.contact,
+                    side: batch.side,
+                    total_dy,
+                    kind: EdgeSlideKind::End(reason),
+                },
+                frame_eligible,
+            );
+            Self::merge_effect(&mut combined, eff);
+        }
+        combined
+    }
+
+    /// Finalizes any currently active slide immediately (for example when a
+    /// conflicting physical button or view transition arrives ahead of a
+    /// recognizer terminal).
+    pub fn force_finalize(&mut self, state: &crate::ReaderState) -> EdgeSlideEffect {
+        let Some(slide) = self.active.take() else {
+            return EdgeSlideEffect::NONE;
+        };
+        self.last_finalized = Some(slide.contact);
+        EdgeSlideEffect {
+            pwm_changed: None,
+            finalized_save: slide
+                .changed
+                .then_some((state.frontlight_brightness, state.frontlight_warmth)),
+            ended: true,
+        }
+    }
+
+    fn apply_motion(&mut self, state: &mut crate::ReaderState, total_dy: i16) -> Option<(u8, u8)> {
+        let slide = self.active.as_mut()?;
+        let target = edge_slide_target(slide.side, slide.start_value, total_dy);
+        let before = (state.frontlight_brightness, state.frontlight_warmth);
+        let updated = match slide.side {
+            EdgeSide::Left => state.set_frontlight_brightness(target),
+            EdgeSide::Right => state.set_frontlight_warmth(target),
+        };
+        let after = (updated.frontlight_brightness, updated.frontlight_warmth);
+        if after == before {
+            return None;
+        }
+        *state = updated;
+        let channel_after = match slide.side {
+            EdgeSide::Left => updated.frontlight_brightness,
+            EdgeSide::Right => updated.frontlight_warmth,
+        };
+        slide.changed = channel_after != slide.start_value;
+        Some(after)
+    }
+
+    fn merge_effect(dst: &mut EdgeSlideEffect, src: EdgeSlideEffect) {
+        if let Some(pwm) = src.pwm_changed {
+            dst.pwm_changed = Some(pwm);
+        }
+        if let Some(save) = src.finalized_save {
+            dst.finalized_save = Some(save);
+        }
+        dst.ended |= src.ended;
     }
 }
 
@@ -2000,5 +2438,337 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn edge_slide_geometry_step_thresholds_and_boundaries() {
+        // Strip boundaries: width = 480 -> left is x < 56 (0..=55), right is x >= 424 (424..=479).
+        // Vertical dominance: ady >= 24 && ady > adx * 2.
+        let mut rec = TouchRecognizer::with_config(GestureConfig {
+            edge_slide_enabled: true,
+            ..GestureConfig::DEFAULT
+        })
+        .unwrap();
+
+        // x = 55 claims Left; x = 56 is interior and produces a vertical Swipe.
+        assert_eq!(rec.down(pt(55, 300), 10, 1, 480, None), None);
+        assert!(matches!(
+            rec.move_to(pt(55, 276), 20),
+            Some(GestureEvent::EdgeSlideStart {
+                side: EdgeSide::Left,
+                total_dy: -24,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rec.up(Some(pt(55, 276)), 30),
+            Some(GestureEvent::EdgeSlideEnd {
+                side: EdgeSide::Left,
+                total_dy: -24,
+                reason: EdgeSlideEndReason::Released,
+                ..
+            })
+        ));
+
+        assert_eq!(rec.down(pt(56, 300), 40, 1, 480, None), None);
+        assert_eq!(rec.move_to(pt(56, 276), 50), None);
+        assert_eq!(
+            rec.up(Some(pt(56, 230)), 60),
+            Some(GestureEvent::Swipe {
+                contact: ContactIdentity {
+                    id: 2,
+                    frame_epoch: 1
+                },
+                direction: SwipeDirection::Up,
+                start: pt(56, 300),
+                end: pt(56, 230),
+            })
+        );
+
+        // Portrait width = 800 -> right strip starts at 800 - 56 = 744.
+        assert_eq!(rec.down(pt(743, 300), 70, 2, 800, None), None);
+        assert_eq!(rec.move_to(pt(743, 276), 80), None);
+        assert!(matches!(
+            rec.up(Some(pt(743, 230)), 90),
+            Some(GestureEvent::Swipe {
+                direction: SwipeDirection::Up,
+                ..
+            })
+        ));
+
+        assert_eq!(rec.down(pt(744, 300), 100, 2, 800, None), None);
+        assert!(matches!(
+            rec.move_to(pt(744, 276), 110),
+            Some(GestureEvent::EdgeSlideStart {
+                side: EdgeSide::Right,
+                total_dy: -24,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rec.up(None, 120),
+            Some(GestureEvent::EdgeSlideEnd {
+                side: EdgeSide::Right,
+                ..
+            })
+        ));
+
+        // 16 px drift inside edge strip -> Tap; 23 px -> UnrecognizedMotion; 24 px -> EdgeSlide.
+        assert_eq!(rec.down(pt(20, 300), 200, 2, 480, None), None);
+        assert_eq!(rec.move_to(pt(20, 284), 210), None);
+        assert!(matches!(
+            rec.up(Some(pt(20, 284)), 220),
+            Some(GestureEvent::Tap { .. })
+        ));
+
+        assert_eq!(rec.down(pt(20, 300), 230, 2, 480, None), None);
+        assert_eq!(rec.move_to(pt(20, 277), 240), None);
+        assert!(matches!(
+            rec.up(Some(pt(20, 277)), 250),
+            Some(GestureEvent::Canceled {
+                reason: CancelReason::UnrecognizedMotion,
+                ..
+            })
+        ));
+
+        // Exact vertical dominance boundaries: (adx=11, ady=24) claims; (12, 24) fails; (12, 25) claims.
+        assert_eq!(rec.down(pt(20, 300), 300, 2, 480, None), None);
+        assert!(matches!(
+            rec.move_to(pt(31, 276), 310),
+            Some(GestureEvent::EdgeSlideStart { .. })
+        ));
+        assert!(matches!(
+            rec.up(None, 320),
+            Some(GestureEvent::EdgeSlideEnd { .. })
+        ));
+
+        assert_eq!(rec.down(pt(20, 300), 330, 2, 480, None), None);
+        assert_eq!(rec.move_to(pt(32, 276), 340), None);
+        assert_eq!(rec.phase(), RecognizerPhase::Tracking);
+        assert!(matches!(
+            rec.move_to(pt(32, 275), 350),
+            Some(GestureEvent::EdgeSlideStart { total_dy: -25, .. })
+        ));
+        assert!(matches!(
+            rec.up(None, 360),
+            Some(GestureEvent::EdgeSlideEnd { .. })
+        ));
+
+        // Horizontal 60 px swipe starting inside edge strip stays Swipe::Right.
+        assert_eq!(rec.down(pt(10, 300), 400, 2, 480, None), None);
+        assert_eq!(rec.move_to(pt(70, 300), 410), None);
+        assert!(matches!(
+            rec.up(Some(pt(70, 300)), 420),
+            Some(GestureEvent::Swipe {
+                direction: SwipeDirection::Right,
+                ..
+            })
+        ));
+
+        // Step mapping boundaries: 23->0, 24->1, 79->1, 80->2, 135->2, 136->3.
+        for (dy, expected) in [
+            (0, 0),
+            (-23, 0),
+            (-24, 1),
+            (-79, 1),
+            (-80, 2),
+            (-135, 2),
+            (-136, 3),
+            (23, 0),
+            (24, -1),
+            (79, -1),
+            (80, -2),
+            (135, -2),
+            (136, -3),
+        ] {
+            assert_eq!(edge_slide_steps(dy), expected, "dy={dy}");
+        }
+
+        // Non-step restored values (e.g. 30 brightness, 40 warmth) preserve in dead zone,
+        // advance cleanly to next step above/below, and return to exact start in dead zone.
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, 0), 30);
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, -23), 30);
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, -24), 50);
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, -80), 75);
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, 24), 25);
+        assert_eq!(edge_slide_target(EdgeSide::Left, 30, 80), 10);
+        assert_eq!(edge_slide_target(EdgeSide::Right, 40, -10), 40);
+        assert_eq!(edge_slide_target(EdgeSide::Right, 40, -24), 50);
+        assert_eq!(edge_slide_target(EdgeSide::Right, 40, 24), 25);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn edge_slide_session_reversals_clamps_zero_brightness_and_batch_replay() {
+        let mut state = crate::ReaderState::boot()
+            .with_input_model(crate::UiInputModel::TouchFirst)
+            .with_frontlight_available(true)
+            .set_frontlight(30, 50);
+        state.view = crate::AppView::Reading;
+
+        let mut session = EdgeSlideSession::new();
+        let c1 = ContactIdentity {
+            id: 1,
+            frame_epoch: 10,
+        };
+
+        // Start + up 80 (+2 steps from 30 -> 50 -> 75), then clamp at 100 (duplicates return None),
+        // then reverse into dead zone (-10 -> restores exact 30), then down (-1 step -> 25).
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind: EdgeSlideKind::Start,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((50, 50)));
+        assert_eq!(eff.finalized_save, None);
+
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: -80,
+                kind: EdgeSlideKind::Update,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((75, 50)));
+
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: -300,
+                kind: EdgeSlideKind::Update,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((100, 50)));
+
+        // Further upward motion while clamped must not emit duplicate PWM updates.
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: -400,
+                kind: EdgeSlideKind::Update,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, None);
+
+        // Return to dead zone restores non-step start value (30).
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: -10,
+                kind: EdgeSlideKind::Update,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((30, 50)));
+
+        // Dragging down 24 px steps from 30 -> 25 and release finalizes once.
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c1,
+                side: EdgeSide::Left,
+                total_dy: 24,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((25, 50)));
+        assert_eq!(eff.finalized_save, Some((25, 50)));
+        assert!(eff.ended);
+        assert!(!session.is_active());
+
+        // No-op slide (moves out then returns to start before lift) emits 0 finalized save!
+        let c2 = ContactIdentity {
+            id: 2,
+            frame_epoch: 10,
+        };
+        let eff = session.apply_batch(
+            &mut state,
+            EdgeSlideBatch {
+                contact: c2,
+                side: EdgeSide::Left,
+                saw_start: true,
+                latest_update_dy: Some(-24),
+                end: Some((EdgeSlideEndReason::Released, 0)),
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((25, 50)));
+        assert_eq!(eff.finalized_save, None);
+        assert!(eff.ended);
+        assert_eq!(state.frontlight_brightness, 25);
+
+        // Warming when brightness == 0 updates warmth but keeps brightness == 0 (never turns light on).
+        state = state.set_frontlight(0, 25);
+        assert_eq!(state.frontlight_brightness, 0);
+        let c3 = ContactIdentity {
+            id: 3,
+            frame_epoch: 10,
+        };
+        let eff = session.apply_batch(
+            &mut state,
+            EdgeSlideBatch {
+                contact: c3,
+                side: EdgeSide::Right,
+                saw_start: true,
+                latest_update_dy: Some(-80),
+                end: Some((EdgeSlideEndReason::Released, -80)),
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((0, 75)));
+        assert_eq!(eff.finalized_save, Some((0, 75)));
+        assert_eq!(state.frontlight_brightness, 0);
+        assert_eq!(state.frontlight_warmth, 75);
+
+        // Stale batch with frame_eligible = false does not mutate state even on Start.
+        let c4 = ContactIdentity {
+            id: 4,
+            frame_epoch: 9,
+        };
+        let eff = session.apply_batch(
+            &mut state,
+            EdgeSlideBatch {
+                contact: c4,
+                side: EdgeSide::Right,
+                saw_start: true,
+                latest_update_dy: Some(-24),
+                end: Some((EdgeSlideEndReason::Released, -24)),
+            },
+            false,
+        );
+        assert_eq!(eff.pwm_changed, None);
+        assert_eq!(eff.finalized_save, None);
+        assert!(eff.ended);
+        assert_eq!(state.frontlight_warmth, 75);
+    }
+
+    #[test]
+    fn touch_and_mailbox_type_sizes_stay_within_budget() {
+        assert!(core::mem::size_of::<crate::InputEvent>() <= 8);
+        #[cfg(feature = "touch-ui")]
+        assert!(core::mem::size_of::<UiAction>() <= 4);
+        assert_eq!(core::mem::size_of::<crate::StorageCommand>(), 100);
+        #[cfg(feature = "touch-ui")]
+        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 120);
+        #[cfg(not(feature = "touch-ui"))]
+        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 112);
     }
 }

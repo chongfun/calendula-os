@@ -1,16 +1,36 @@
 //! Host-testable firmware touch polling controller pairing [`TouchRecognizer`]
-//! with coherently snapshotted frame metadata and idle-sleep contact vetoes.
+//! with coherently snapshotted frame metadata, idle-sleep contact vetoes, and
+//! a bounded two-slot [`EdgeSlideMailbox`] for outer-edge frontlight slides.
+//!
+//! ## Ownership & Mailbox Lifecycle
+//! - The input polling task owns [`TouchPollController`] and publishes
+//!   [`EdgeSlideEvent`]s via [`publish_edge_slide_event`], waking the app task
+//!   on [`EDGE_SLIDE_SIGNAL`].
+//! - [`EdgeSlideMailbox`] holds at most two contacts (`finished` and `active`).
+//!   Same-contact `Update` displacements coalesce in place (`latest_update_dy`),
+//!   while `End` sets a sticky terminal marker (`end = Some((reason, total_dy))`).
+//!   A new contact arriving while `active` already holds a sticky terminal
+//!   promotes `active` to `finished` when free, or explicitly rejects the new
+//!   contact without overwriting either unconsumed terminal.
+//! - `app_task` drains [`take_edge_slide_batch`] FIFO (`finished` before `active`)
+//!   ahead of any conflicting input (`Power`, `Home`, `ToggleFrontlight`, or
+//!   touch actions) so terminal light finalization always precedes sleep/toggles.
 
 use crate::touch_frame::PublishedFrameMeta;
 use app_core::touch::{
-    elapsed_ms, CancelReason, EdgeSlideEndReason, GestureConfig, GestureEvent, HitMap, TouchPoint,
-    TouchRecognizer, UiAction,
+    elapsed_ms, CancelReason, ContactIdentity, EdgeSlideBatch, EdgeSlideEndReason, EdgeSlideEvent,
+    EdgeSlideKind, GestureConfig, GestureEvent, HitMap, TouchPoint, TouchRecognizer, UiAction,
 };
 use app_core::{AppView, DisplayOrientation};
+use core::cell::RefCell;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::signal::Signal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchPollOutcome {
     pub action: Option<(UiAction, u32)>,
+    pub edge_slide: Option<EdgeSlideEvent>,
     pub record_physical_activity: bool,
     pub activity_view: Option<AppView>,
 }
@@ -18,9 +38,162 @@ pub struct TouchPollOutcome {
 impl TouchPollOutcome {
     pub const NONE: Self = Self {
         action: None,
+        edge_slide: None,
         record_physical_activity: false,
         activity_view: None,
     };
+}
+
+/// Bounded two-slot mailbox coalescing edge-slide motion while guaranteeing
+/// terminal delivery across contact boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeSlideMailbox {
+    finished: Option<EdgeSlideBatch>,
+    active: Option<EdgeSlideBatch>,
+    rejected_contact: Option<ContactIdentity>,
+}
+
+impl EdgeSlideMailbox {
+    pub const fn new() -> Self {
+        Self {
+            finished: None,
+            active: None,
+            rejected_contact: None,
+        }
+    }
+
+    pub const fn has_pending(&self) -> bool {
+        self.finished.is_some() || self.active.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.finished = None;
+        self.active = None;
+        self.rejected_contact = None;
+    }
+
+    /// Publishes an [`EdgeSlideEvent`]. Returns `false` if a stale/duplicate
+    /// packet was ignored or if both bounded contact slots are already occupied
+    /// by unconsumed contacts.
+    pub fn publish(&mut self, event: EdgeSlideEvent) -> bool {
+        if self.rejected_contact == Some(event.contact)
+            || self
+                .finished
+                .is_some_and(|batch| batch.contact == event.contact)
+        {
+            return false;
+        }
+        if let Some(active) = self.active.as_mut() {
+            if active.contact == event.contact {
+                if active.end.is_some() {
+                    return false;
+                }
+                match event.kind {
+                    EdgeSlideKind::Start => {
+                        active.saw_start = true;
+                        active.latest_update_dy = Some(event.total_dy);
+                    }
+                    EdgeSlideKind::Update => {
+                        active.latest_update_dy = Some(event.total_dy);
+                    }
+                    EdgeSlideKind::End(reason) => {
+                        active.end = Some((reason, event.total_dy));
+                    }
+                }
+                return true;
+            }
+
+            // A new contact arrived before the app drained the prior one.
+            // Never overwrite an unconsumed terminal: promote it to `finished`
+            // if free, or reject the new contact cleanly.
+            if self.finished.is_some() {
+                self.rejected_contact = Some(event.contact);
+                return false;
+            }
+            if active.end.is_none() {
+                active.end = Some((
+                    EdgeSlideEndReason::Canceled(CancelReason::ConflictingContact),
+                    active.latest_update_dy.unwrap_or(0),
+                ));
+            }
+            self.finished = self.active.take();
+        }
+
+        match event.kind {
+            EdgeSlideKind::Start => {
+                self.rejected_contact = None;
+                self.active = Some(EdgeSlideBatch {
+                    contact: event.contact,
+                    side: event.side,
+                    saw_start: true,
+                    latest_update_dy: Some(event.total_dy),
+                    end: None,
+                });
+                true
+            }
+            EdgeSlideKind::Update => {
+                self.active = Some(EdgeSlideBatch {
+                    contact: event.contact,
+                    side: event.side,
+                    saw_start: false,
+                    latest_update_dy: Some(event.total_dy),
+                    end: None,
+                });
+                true
+            }
+            EdgeSlideKind::End(reason) => {
+                self.active = Some(EdgeSlideBatch {
+                    contact: event.contact,
+                    side: event.side,
+                    saw_start: false,
+                    latest_update_dy: None,
+                    end: Some((reason, event.total_dy)),
+                });
+                true
+            }
+        }
+    }
+
+    pub fn take_next(&mut self) -> Option<EdgeSlideBatch> {
+        if let Some(batch) = self.finished.take() {
+            return Some(batch);
+        }
+        self.active.take()
+    }
+}
+
+static EDGE_SLIDE_MAILBOX: Mutex<CriticalSectionRawMutex, RefCell<EdgeSlideMailbox>> =
+    Mutex::new(RefCell::new(EdgeSlideMailbox::new()));
+static EDGE_SLIDE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+pub fn publish_edge_slide_event(event: EdgeSlideEvent) -> bool {
+    let accepted = EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().publish(event));
+    if accepted {
+        EDGE_SLIDE_SIGNAL.signal(());
+    }
+    accepted
+}
+
+pub fn take_edge_slide_batch() -> Option<EdgeSlideBatch> {
+    EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_next())
+}
+
+pub fn clear_edge_slide_mailbox() {
+    EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().clear());
+    EDGE_SLIDE_SIGNAL.try_take();
+}
+
+pub fn edge_slide_mailbox_pending() -> bool {
+    EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow().has_pending())
+}
+
+pub async fn wait_edge_slide_mailbox() {
+    loop {
+        if edge_slide_mailbox_pending() {
+            return;
+        }
+        EDGE_SLIDE_SIGNAL.wait().await;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,10 +242,14 @@ impl TouchPollController {
         self.active_map.view
     }
 
-    fn enter_inactive_hold(&mut self) {
-        let _ = self.recognizer.cancel();
+    fn enter_inactive_hold(&mut self) -> Option<EdgeSlideEvent> {
+        let edge = self
+            .recognizer
+            .cancel()
+            .and_then(EdgeSlideEvent::from_gesture);
         self.active_epoch = None;
         self.stale_until_lift = true;
+        edge
     }
 
     fn expire_contact_veto(&mut self, now_ms: u32) {
@@ -113,23 +290,49 @@ impl TouchPollController {
                 return TouchPollOutcome::NONE;
             };
             if !post_meta.active || post_meta.overflowed || post_meta.epoch != expected_epoch {
-                let _ = self.recognizer.up(None, now_ms);
-                return TouchPollOutcome::NONE;
+                let edge_slide = self
+                    .recognizer
+                    .up(None, now_ms)
+                    .and_then(EdgeSlideEvent::from_gesture)
+                    .map(|ev| EdgeSlideEvent {
+                        kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(
+                            CancelReason::Canceled,
+                        )),
+                        ..ev
+                    });
+                return TouchPollOutcome {
+                    action: None,
+                    edge_slide,
+                    record_physical_activity: false,
+                    activity_view: None,
+                };
             }
             let Some(ev) = self.recognizer.up(None, now_ms) else {
                 return TouchPollOutcome::NONE;
             };
             if ev.contact().frame_epoch != post_meta.epoch {
-                return TouchPollOutcome::NONE;
+                let edge_slide = EdgeSlideEvent::from_gesture(ev).map(|slide| EdgeSlideEvent {
+                    kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+                    ..slide
+                });
+                return TouchPollOutcome {
+                    action: None,
+                    edge_slide,
+                    record_physical_activity: false,
+                    activity_view: None,
+                };
             }
+            let edge_slide = EdgeSlideEvent::from_gesture(ev);
             let action = self
                 .active_map
                 .route_gesture(ev)
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                edge_slide,
                 record_physical_activity: false,
-                activity_view: action.map(|_| self.active_map.view),
+                activity_view: (action.is_some() || edge_slide.is_some())
+                    .then_some(self.active_map.view),
             };
         };
 
@@ -146,8 +349,13 @@ impl TouchPollController {
 
         if let Some(expected_epoch) = self.active_epoch {
             if !post_meta.active || post_meta.overflowed || post_meta.epoch != expected_epoch {
-                self.enter_inactive_hold();
-                return TouchPollOutcome::NONE;
+                let edge_slide = self.enter_inactive_hold();
+                return TouchPollOutcome {
+                    action: None,
+                    edge_slide,
+                    record_physical_activity: false,
+                    activity_view: None,
+                };
             }
             let view = self.active_map.view;
             let mapped = map_raw(self.active_map.orientation, raw);
@@ -170,14 +378,16 @@ impl TouchPollController {
                     self.last_contact_report_ms = None;
                 }
             }
-            let action = ev
-                .filter(|e| e.contact().frame_epoch == expected_epoch)
+            let filtered = ev.filter(|e| e.contact().frame_epoch == expected_epoch);
+            let edge_slide = filtered.and_then(EdgeSlideEvent::from_gesture);
+            let action = filtered
                 .and_then(|e| self.active_map.route_gesture(e))
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                edge_slide,
                 record_physical_activity: false,
-                activity_view: action.map(|_| view),
+                activity_view: (action.is_some() || edge_slide.is_some()).then_some(view),
             };
         }
 
@@ -201,26 +411,29 @@ impl TouchPollController {
             || pre_meta.epoch != post_meta.epoch
             || post_meta.overflowed
         {
-            self.enter_inactive_hold();
+            let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
             };
         }
 
         let Some(snap_meta) = snapshot(&mut self.active_map) else {
-            self.enter_inactive_hold();
+            let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
             };
         };
         if !snap_meta.active || snap_meta.overflowed || snap_meta.epoch != post_meta.epoch {
-            self.enter_inactive_hold();
+            let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
             };
@@ -228,6 +441,8 @@ impl TouchPollController {
 
         let mapped = map_raw(self.active_map.orientation, raw);
         let hold_bounds = self.active_map.hold_target_at(mapped);
+        self.recognizer
+            .set_edge_slide_enabled(self.active_map.edge_slide_enabled);
         let ev = self.recognizer.down(
             mapped,
             now_ms,
@@ -235,10 +450,14 @@ impl TouchPollController {
             self.active_map.frame_width,
             hold_bounds,
         );
+        let mut edge_slide = ev
+            .filter(|e| e.contact().frame_epoch == snap_meta.epoch)
+            .and_then(EdgeSlideEvent::from_gesture);
         if self.recognizer.is_active() {
             self.active_epoch = Some(snap_meta.epoch);
         } else {
-            self.enter_inactive_hold();
+            let cancel_edge = self.enter_inactive_hold();
+            edge_slide = edge_slide.or(cancel_edge);
         }
         let action = ev
             .filter(|e| e.contact().frame_epoch == snap_meta.epoch)
@@ -246,6 +465,7 @@ impl TouchPollController {
             .map(|act| (act, snap_meta.action_epoch));
         TouchPollOutcome {
             action,
+            edge_slide,
             record_physical_activity: true,
             activity_view: self.recognizer.is_active().then_some(self.active_map.view),
         }
@@ -259,7 +479,7 @@ impl TouchPollController {
         now_ms: u32,
         pre_meta: PublishedFrameMeta,
         post_meta: PublishedFrameMeta,
-    ) -> Option<(UiAction, u32)> {
+    ) -> TouchPollOutcome {
         self.expire_contact_veto(now_ms);
         self.retry_origin = None;
         if let Some(expected_epoch) = self.active_epoch {
@@ -269,8 +489,13 @@ impl TouchPollController {
                 || post_meta.overflowed
                 || post_meta.epoch != expected_epoch
             {
-                self.enter_inactive_hold();
-                return None;
+                let edge_slide = self.enter_inactive_hold();
+                return TouchPollOutcome {
+                    action: None,
+                    edge_slide,
+                    record_physical_activity: false,
+                    activity_view: None,
+                };
             }
             if let Some(ev) = self.recognizer.tick(now_ms) {
                 match ev {
@@ -286,26 +511,40 @@ impl TouchPollController {
                         self.last_contact_report_ms = None;
                         self.active_epoch = None;
                         self.stale_until_lift = true;
-                        return self
+                        let edge_slide = EdgeSlideEvent::from_gesture(ev);
+                        let action = self
                             .active_map
                             .route_gesture(ev)
                             .map(|act| (act, post_meta.action_epoch));
+                        return TouchPollOutcome {
+                            action,
+                            edge_slide,
+                            record_physical_activity: false,
+                            activity_view: (action.is_some() || edge_slide.is_some())
+                                .then_some(self.active_map.view),
+                        };
                     }
                     GestureEvent::LongPress { .. } => {
                         self.active_epoch = None;
                         self.stale_until_lift = true;
-                        return self
+                        let action = self
                             .active_map
                             .route_gesture(ev)
                             .map(|act| (act, post_meta.action_epoch));
+                        return TouchPollOutcome {
+                            action,
+                            edge_slide: None,
+                            record_physical_activity: false,
+                            activity_view: action.map(|_| self.active_map.view),
+                        };
                     }
-                    _ => return None,
+                    _ => return TouchPollOutcome::NONE,
                 }
             }
-            return None;
+            return TouchPollOutcome::NONE;
         }
 
-        None
+        TouchPollOutcome::NONE
     }
 
     /// Any failed poll can leave an unacknowledged packet, even if the
@@ -314,15 +553,16 @@ impl TouchPollController {
         &mut self,
         pre_meta: PublishedFrameMeta,
         post_meta: PublishedFrameMeta,
-    ) {
+    ) -> Option<EdgeSlideEvent> {
         let had_contact = self.active_epoch.take().is_some()
             || self.stale_until_lift
             || self.recognizer.is_active()
             || self.recognizer.is_suppressed();
-        if had_contact {
-            let _ = self.recognizer.on_error();
+        let edge_slide = if had_contact {
+            let ev = self.recognizer.on_error();
             self.stale_until_lift = true;
             self.retry_origin = None;
+            ev.and_then(EdgeSlideEvent::from_gesture)
         } else {
             let poll_valid = pre_meta.active
                 && post_meta.active
@@ -346,20 +586,29 @@ impl TouchPollController {
                     RetryOrigin::Suppressed
                 }
             });
-        }
+            None
+        };
         self.contact_veto = false;
         self.last_contact_report_ms = None;
+        edge_slide
     }
 
     /// Cancels an active or pending gesture on physical button press.
     ///
     /// Pass `clear_veto = true` for `Button::Power` so explicit sleep is never
     /// vetoed while suppressing that same finger until lift.
-    pub fn cancel_for_physical_input(&mut self, clear_veto: bool, now_ms: u32) {
+    pub fn cancel_for_physical_input(
+        &mut self,
+        clear_veto: bool,
+        now_ms: u32,
+    ) -> Option<EdgeSlideEvent> {
         self.expire_contact_veto(now_ms);
         let was_active = self.active_epoch.take().is_some() || self.recognizer.is_active();
         let had_pending_retry = self.retry_origin.take().is_some();
-        let _ = self.recognizer.cancel();
+        let edge_slide = self
+            .recognizer
+            .cancel()
+            .and_then(EdgeSlideEvent::from_gesture);
         if clear_veto {
             if self.contact_veto || was_active || had_pending_retry {
                 self.stale_until_lift = true;
@@ -369,6 +618,7 @@ impl TouchPollController {
         } else if self.contact_veto || was_active || had_pending_retry {
             self.stale_until_lift = true;
         }
+        edge_slide
     }
 
     /// Cancels any active or pending gesture when GT911 reports multiple
@@ -383,9 +633,10 @@ impl TouchPollController {
             self.last_contact_report_ms = Some(now_ms);
         }
         self.retry_origin = None;
-        self.enter_inactive_hold();
+        let edge_slide = self.enter_inactive_hold();
         TouchPollOutcome {
             action: None,
+            edge_slide,
             record_physical_activity: was_idle,
             activity_view: None,
         }
@@ -447,6 +698,7 @@ mod tests {
             out,
             TouchPollOutcome {
                 action: None,
+                edge_slide: None,
                 record_physical_activity: true,
                 activity_view: Some(AppView::Reading),
             }
@@ -454,9 +706,9 @@ mod tests {
         assert!(ctrl.contact_veto());
 
         // Stationary GT911 Ok(None) at 450ms triggers LongPress without extending clock.
-        assert_eq!(ctrl.on_no_report(549, meta, meta), None);
+        assert_eq!(ctrl.on_no_report(549, meta, meta), TouchPollOutcome::NONE);
         assert_eq!(
-            ctrl.on_no_report(550, meta, meta),
+            ctrl.on_no_report(550, meta, meta).action,
             Some((UiAction::LegacyButton(Button::Back), meta.epoch))
         );
         assert!(ctrl.contact_veto());
@@ -498,6 +750,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
             }
@@ -538,9 +791,9 @@ mod tests {
         );
 
         // 8s without fresh GT911 report clears contact_veto while suppressing release until lift.
-        assert_eq!(ctrl.on_no_report(9_099, meta, meta), None);
+        assert_eq!(ctrl.on_no_report(9_099, meta, meta), TouchPollOutcome::NONE);
         assert!(ctrl.contact_veto());
-        assert_eq!(ctrl.on_no_report(9_100, meta, meta), None);
+        assert_eq!(ctrl.on_no_report(9_100, meta, meta), TouchPollOutcome::NONE);
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
@@ -575,6 +828,7 @@ mod tests {
             down,
             TouchPollOutcome {
                 action: None,
+                edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
             }
@@ -618,7 +872,7 @@ mod tests {
         );
         store.invalidate();
         let inv = store.meta();
-        assert_eq!(ctrl.on_no_report(220, inv, inv), None);
+        assert_eq!(ctrl.on_no_report(220, inv, inv), TouchPollOutcome::NONE);
         assert!(ctrl.contact_veto());
         assert!(ctrl.is_stale());
         assert_eq!(
@@ -657,6 +911,7 @@ mod tests {
                 down,
                 TouchPollOutcome {
                     action: None,
+                    edge_slide: None,
                     record_physical_activity: true,
                     activity_view: None,
                 }
@@ -707,9 +962,15 @@ mod tests {
             sample(&mut ctrl, point, u32::MAX - 1_000),
             TouchPollOutcome::NONE
         );
-        assert_eq!(ctrl.on_no_report(6_998, inactive, inactive), None);
+        assert_eq!(
+            ctrl.on_no_report(6_998, inactive, inactive),
+            TouchPollOutcome::NONE
+        );
         assert!(ctrl.contact_veto());
-        assert_eq!(ctrl.on_no_report(6_999, inactive, inactive), None);
+        assert_eq!(
+            ctrl.on_no_report(6_999, inactive, inactive),
+            TouchPollOutcome::NONE
+        );
         assert!(!ctrl.contact_veto());
 
         assert_eq!(sample(&mut ctrl, point, 7_020), TouchPollOutcome::NONE);
@@ -848,6 +1109,7 @@ mod tests {
             held,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Back), meta.epoch)),
+                edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
             }
@@ -873,9 +1135,15 @@ mod tests {
             );
             assert!(ctrl.contact_veto());
         }
-        assert_eq!(ctrl.on_no_report(30_999, invalid, invalid), None);
+        assert_eq!(
+            ctrl.on_no_report(30_999, invalid, invalid),
+            TouchPollOutcome::NONE
+        );
         assert!(ctrl.contact_veto());
-        assert_eq!(ctrl.on_no_report(31_000, invalid, invalid), None);
+        assert_eq!(
+            ctrl.on_no_report(31_000, invalid, invalid),
+            TouchPollOutcome::NONE
+        );
         assert!(!ctrl.contact_veto());
     }
 
@@ -926,6 +1194,7 @@ mod tests {
             skewed,
             TouchPollOutcome {
                 action: None,
+                edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
             }
@@ -984,6 +1253,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
             }
@@ -1084,6 +1354,7 @@ mod tests {
             down_stale,
             TouchPollOutcome {
                 action: None,
+                edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
             }
@@ -1212,7 +1483,10 @@ mod tests {
 
         // 5. Ok(None) clears retained-packet retry state so a subsequent tap works.
         ctrl.on_transport_error(epoch1, epoch1);
-        assert_eq!(ctrl.on_no_report(600, epoch3, epoch3), None);
+        assert_eq!(
+            ctrl.on_no_report(600, epoch3, epoch3),
+            TouchPollOutcome::NONE
+        );
         assert_eq!(
             ctrl.on_sample(
                 Some(TouchPoint::new(50, 50)),
@@ -1505,6 +1779,7 @@ mod tests {
             sim_down,
             TouchPollOutcome {
                 action: None,
+                edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
             }
@@ -1589,7 +1864,10 @@ mod tests {
         // A successful no-packet poll establishes that the retry is no
         // longer pending, so an unrelated later tap can proceed normally.
         ctrl.on_transport_error(painting, painting);
-        assert_eq!(ctrl.on_no_report(160, settled, settled), None);
+        assert_eq!(
+            ctrl.on_no_report(160, settled, settled),
+            TouchPollOutcome::NONE
+        );
         let down = ctrl.on_sample(
             Some(TouchPoint::new(50, 50)),
             200,
@@ -1693,5 +1971,546 @@ mod tests {
                 epoch1.action_epoch
             ))
         );
+    }
+
+    fn edge_slide_reading_map(orientation: DisplayOrientation) -> HitMap {
+        let mut map = sample_map(orientation, false);
+        map.set_swipe(app_core::touch::SwipePolicy::READING_TOUCH);
+        map.set_edge_slide_enabled(true);
+        map
+    }
+
+    #[test]
+    fn touch_poll_controller_emits_edge_slide_outcomes_and_handles_conflicts_timeouts_and_stale() {
+        use app_core::touch::EdgeSide;
+
+        let mut store = TouchFrameStore::new();
+        store.publish(&edge_slide_reading_map(
+            DisplayOrientation::PortraitButtonsLeft,
+        ));
+        let meta1 = store.meta();
+        assert!(meta1.edge_slide_enabled);
+        let mut ctrl = TouchPollController::new();
+
+        // 1. Clean release edge slide emits Start, Update, End(Released).
+        let down = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            100,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(down.edge_slide, None);
+        assert_eq!(down.activity_view, Some(AppView::Reading));
+
+        let mv1 = ctrl.on_sample(
+            Some(TouchPoint::new(15, 276)),
+            120,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            mv1.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 1,
+                    frame_epoch: meta1.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind: EdgeSlideKind::Start,
+            })
+        );
+
+        let mv2 = ctrl.on_sample(
+            Some(TouchPoint::new(15, 220)),
+            140,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            mv2.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 1,
+                    frame_epoch: meta1.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -80,
+                kind: EdgeSlideKind::Update,
+            })
+        );
+
+        let up = ctrl.on_sample(
+            None,
+            160,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            up.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 1,
+                    frame_epoch: meta1.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -80,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            })
+        );
+
+        // 2. Stale frame on move, release, and on_no_report ends an active slide cleanly.
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(780, 300)),
+            200,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let start2 = ctrl.on_sample(
+            Some(TouchPoint::new(780, 276)),
+            220,
+            meta1,
+            meta1,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert!(matches!(
+            start2.edge_slide,
+            Some(EdgeSlideEvent {
+                side: EdgeSide::Right,
+                kind: EdgeSlideKind::Start,
+                ..
+            })
+        ));
+        store.invalidate();
+        let inv = store.meta();
+        let no_rep = ctrl.on_no_report(240, inv, inv);
+        assert_eq!(
+            no_rep.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 2,
+                    frame_epoch: meta1.epoch,
+                },
+                side: EdgeSide::Right,
+                total_dy: -24,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            })
+        );
+        assert!(ctrl.is_stale());
+        assert_eq!(
+            ctrl.on_sample(None, 260, inv, inv, |dst| store.snapshot(dst), identity_map),
+            TouchPollOutcome::NONE
+        );
+
+        // Stale frame directly on move and on release while still lifted.
+        store.publish(&edge_slide_reading_map(
+            DisplayOrientation::PortraitButtonsLeft,
+        ));
+        let meta2 = store.meta();
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            300,
+            meta2,
+            meta2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 276)),
+            320,
+            meta2,
+            meta2,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        store.publish(&edge_slide_reading_map(
+            DisplayOrientation::PortraitButtonsLeft,
+        ));
+        let meta3 = store.meta();
+        let stale_mv = ctrl.on_sample(
+            Some(TouchPoint::new(15, 220)),
+            340,
+            meta3,
+            meta3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            stale_mv.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 3,
+                    frame_epoch: meta2.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            })
+        );
+        let _ = ctrl.on_sample(
+            None,
+            360,
+            meta3,
+            meta3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+
+        // Stale frame detected at lift (`on_sample(None)` on frame epoch mismatch).
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            400,
+            meta3,
+            meta3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 276)),
+            420,
+            meta3,
+            meta3,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        store.publish(&edge_slide_reading_map(
+            DisplayOrientation::PortraitButtonsLeft,
+        ));
+        let meta4 = store.meta();
+        let stale_up = ctrl.on_sample(
+            None,
+            440,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            stale_up.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 4,
+                    frame_epoch: meta3.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            })
+        );
+
+        // 3. Physical input (Power / nav / Home), multi-contact, and transport errors cancel with End.
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            500,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 270)),
+            520,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            ctrl.cancel_for_physical_input(true, 530),
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 5,
+                    frame_epoch: meta4.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -30,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            })
+        );
+        assert!(!ctrl.contact_veto());
+        let _ = ctrl.on_sample(
+            None,
+            540,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            600,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 270)),
+            620,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let multi = ctrl.on_multi_contact(630);
+        assert_eq!(
+            multi.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 6,
+                    frame_epoch: meta4.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -30,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            })
+        );
+        assert!(ctrl.contact_veto());
+        let _ = ctrl.on_sample(
+            None,
+            640,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            700,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 270)),
+            720,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert_eq!(
+            ctrl.on_transport_error(meta4, meta4),
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 7,
+                    frame_epoch: meta4.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -30,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(
+                    CancelReason::TransportError
+                )),
+            })
+        );
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                740,
+                meta4,
+                meta4,
+                |dst| store.snapshot(dst),
+                identity_map
+            ),
+            TouchPollOutcome::NONE
+        );
+
+        // 4. 8 s stationary timeout across u32 wraparound clears contact_veto and suppresses lift action.
+        let t0 = u32::MAX - 500;
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 300)),
+            t0,
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        let _ = ctrl.on_sample(
+            Some(TouchPoint::new(15, 260)),
+            t0.wrapping_add(20),
+            meta4,
+            meta4,
+            |dst| store.snapshot(dst),
+            identity_map,
+        );
+        assert!(ctrl.contact_veto());
+        let t_out = ctrl.on_no_report(t0.wrapping_add(8_020), meta4, meta4);
+        assert_eq!(
+            t_out.edge_slide,
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id: 8,
+                    frame_epoch: meta4.epoch,
+                },
+                side: EdgeSide::Left,
+                total_dy: -40,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(
+                    CancelReason::StationaryTimeout
+                )),
+            })
+        );
+        assert!(!ctrl.contact_veto());
+        assert_eq!(
+            ctrl.on_sample(
+                None,
+                t0.wrapping_add(8_100),
+                meta4,
+                meta4,
+                |dst| store.snapshot(dst),
+                identity_map
+            ),
+            TouchPollOutcome::NONE
+        );
+    }
+
+    #[test]
+    fn edge_slide_mailbox_preserves_post_drain_terminals_and_two_contact_slots() {
+        use app_core::touch::EdgeSide;
+
+        let mut mailbox = EdgeSlideMailbox::new();
+        let c1 = ContactIdentity {
+            id: 1,
+            frame_epoch: 10,
+        };
+        let c2 = ContactIdentity {
+            id: 2,
+            frame_epoch: 10,
+        };
+        let c3 = ContactIdentity {
+            id: 3,
+            frame_epoch: 10,
+        };
+
+        // 1. Coalesces a complete Start + multiple Updates + End before app drains.
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -50,
+            kind: EdgeSlideKind::Update,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -80,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        assert_eq!(
+            mailbox.take_next(),
+            Some(EdgeSlideBatch {
+                contact: c1,
+                side: EdgeSide::Left,
+                saw_start: true,
+                latest_update_dy: Some(-50),
+                end: Some((EdgeSlideEndReason::Released, -80)),
+            })
+        );
+        assert!(!mailbox.has_pending());
+
+        // 2. Same contact receiving Update / End(Canceled) after app already drained Start (`active.is_none()`).
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -90,
+            kind: EdgeSlideKind::Update,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -90,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+        }));
+        assert_eq!(
+            mailbox.take_next(),
+            Some(EdgeSlideBatch {
+                contact: c1,
+                side: EdgeSide::Left,
+                saw_start: false,
+                latest_update_dy: Some(-90),
+                end: Some((EdgeSlideEndReason::Canceled(CancelReason::Canceled), -90)),
+            })
+        );
+        assert_eq!(mailbox.take_next(), None);
+
+        // 3. Two-slot preservation across two completed contacts + 3rd contact rejection.
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c1,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c2,
+            side: EdgeSide::Right,
+            total_dy: -80,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(mailbox.publish(EdgeSlideEvent {
+            contact: c2,
+            side: EdgeSide::Right,
+            total_dy: -80,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        // Both slots now hold unconsumed terminals: 3rd contact is cleanly rejected (including later updates).
+        assert!(!mailbox.publish(EdgeSlideEvent {
+            contact: c3,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(!mailbox.publish(EdgeSlideEvent {
+            contact: c3,
+            side: EdgeSide::Left,
+            total_dy: -80,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+
+        // FIFO drain returns finished (c1) then active (c2) untouched!
+        assert_eq!(
+            mailbox.take_next(),
+            Some(EdgeSlideBatch {
+                contact: c1,
+                side: EdgeSide::Left,
+                saw_start: true,
+                latest_update_dy: Some(-24),
+                end: Some((EdgeSlideEndReason::Released, -24)),
+            })
+        );
+        assert_eq!(
+            mailbox.take_next(),
+            Some(EdgeSlideBatch {
+                contact: c2,
+                side: EdgeSide::Right,
+                saw_start: true,
+                latest_update_dy: Some(-80),
+                end: Some((EdgeSlideEndReason::Released, -80)),
+            })
+        );
+        assert_eq!(mailbox.take_next(), None);
     }
 }

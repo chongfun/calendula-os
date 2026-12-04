@@ -8,7 +8,10 @@ mod books;
 mod library;
 
 use app_core::{
-    touch::{GestureEvent, TouchPoint, TouchRecognizer, UiAction},
+    touch::{
+        EdgeSlideEffect, EdgeSlideEvent, EdgeSlideSession, GestureEvent, TouchPoint,
+        TouchRecognizer, UiAction,
+    },
     AppView, Button, DisplayOrientation, InputEvent, LibraryEvent, LibraryMenu, ReaderSource,
     RefreshPlanner, RenderKind, StorageCommand, SyncEvent, SyncStatus, WifiSsid, MAX_SD_CHAPTERS,
 };
@@ -81,6 +84,11 @@ struct WebEmulator {
     refresh_count: u64,
     snapshot: [u32; 11],
     touch: TouchRecognizer,
+    edge_slide: EdgeSlideSession,
+    frontlight_pwm_count: u64,
+    last_frontlight_pwm: Option<(u8, u8)>,
+    frontlight_save_count: u64,
+    last_frontlight_save: Option<(u8, u8)>,
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
@@ -115,6 +123,11 @@ impl WebEmulator {
             refresh_count: 0,
             snapshot: [0; 11],
             touch: TouchRecognizer::new(),
+            edge_slide: EdgeSlideSession::new(),
+            frontlight_pwm_count: 0,
+            last_frontlight_pwm: None,
+            frontlight_save_count: 0,
+            last_frontlight_save: None,
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
             last_gesture: None,
@@ -153,6 +166,7 @@ impl WebEmulator {
     }
 
     fn set_input_model(&mut self, input_model: app_core::UiInputModel) {
+        self.cancel_active_touch_for_conflict(0.0);
         if self.state.input_model != input_model {
             self.state = self.state.with_input_model(input_model);
             if !self.sleeping && self.touch_jump_pending.is_none() {
@@ -162,6 +176,7 @@ impl WebEmulator {
     }
 
     fn set_frontlight_available(&mut self, available: bool) {
+        self.cancel_active_touch_for_conflict(0.0);
         if self.state.frontlight_available != available {
             self.state.frontlight_available = available;
             if !self.sleeping && self.touch_jump_pending.is_none() {
@@ -180,13 +195,62 @@ impl WebEmulator {
         }
     }
 
-    fn home_tap(&mut self, now: f64) {
-        if self.touch.is_active() {
-            if let Some(ev) = self.touch.cancel() {
-                self.last_gesture = Some(ev);
-            }
-            self.down_hit_map = None;
+    fn record_edge_slide_effect(&mut self, eff: EdgeSlideEffect) {
+        if let Some((brightness, warmth)) = eff.pwm_changed {
+            self.frontlight_pwm_count += 1;
+            self.last_frontlight_pwm = Some((brightness, warmth));
         }
+        if let Some((brightness, warmth)) = eff.finalized_save {
+            self.frontlight_save_count += 1;
+            self.last_frontlight_save = Some((brightness, warmth));
+        }
+    }
+
+    fn cancel_active_touch_for_conflict(&mut self, now: f64) {
+        if self.touch.is_active() {
+            let down_map = self.down_hit_map.take();
+            if let Some(ev) = self.touch.cancel() {
+                self.handle_gesture_event(ev, down_map, now);
+            }
+        }
+        if self.edge_slide.is_active() {
+            let eff = self.edge_slide.force_finalize(&self.state);
+            self.record_edge_slide_effect(eff);
+        }
+    }
+
+    fn toggle_frontlight(&mut self) {
+        self.cancel_active_touch_for_conflict(0.0);
+        if self.sleeping {
+            return;
+        }
+        let previous = self.state;
+        self.state = self.state.apply_input(
+            self.ctx,
+            InputEvent::ToggleFrontlight {
+                battery_percent: 87,
+            },
+        );
+        if self.state.frontlight_available
+            && (previous.frontlight_brightness != self.state.frontlight_brightness
+                || previous.frontlight_warmth != self.state.frontlight_warmth)
+        {
+            let pair = (
+                self.state.frontlight_brightness,
+                self.state.frontlight_warmth,
+            );
+            self.frontlight_pwm_count += 1;
+            self.last_frontlight_pwm = Some(pair);
+            self.frontlight_save_count += 1;
+            self.last_frontlight_save = Some(pair);
+            if self.state.view == AppView::Settings && self.touch_jump_pending.is_none() {
+                self.render(RenderKind::Page);
+            }
+        }
+    }
+
+    fn home_tap(&mut self, now: f64) {
+        self.cancel_active_touch_for_conflict(now);
         if self.sleeping {
             return;
         }
@@ -228,12 +292,7 @@ impl WebEmulator {
     }
 
     fn input(&mut self, button: Button, now: f64) {
-        if self.touch.is_active() {
-            if let Some(ev) = self.touch.cancel() {
-                self.last_gesture = Some(ev);
-            }
-            self.down_hit_map = None;
-        }
+        self.cancel_active_touch_for_conflict(now);
         if button == Button::Power {
             if self.sleeping {
                 self.wake();
@@ -277,6 +336,19 @@ impl WebEmulator {
         }
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
+        if self.state.frontlight_available
+            && (previous.frontlight_brightness != self.state.frontlight_brightness
+                || previous.frontlight_warmth != self.state.frontlight_warmth)
+        {
+            let pair = (
+                self.state.frontlight_brightness,
+                self.state.frontlight_warmth,
+            );
+            self.frontlight_pwm_count += 1;
+            self.last_frontlight_pwm = Some(pair);
+            self.frontlight_save_count += 1;
+            self.last_frontlight_save = Some(pair);
+        }
         // A Library pick waits for storage to say what the row is. The shelf
         // answers at once, before the open below is read off the transition:
         // a row that is a book moves the reader into Reading, and that move
@@ -962,12 +1034,7 @@ impl WebEmulator {
     }
 
     fn render_sleep(&mut self) {
-        if self.touch.is_active() {
-            if let Some(ev) = self.touch.cancel() {
-                self.last_gesture = Some(ev);
-            }
-            self.down_hit_map = None;
-        }
+        self.cancel_active_touch_for_conflict(0.0);
         let request = self.state.render_request(RenderKind::Page);
         self.draw_shell(request, true);
         self.displayed_hit_map = HitMap::EMPTY;
@@ -980,12 +1047,7 @@ impl WebEmulator {
     }
 
     fn finish_frame(&mut self, request: app_core::RenderRequest) {
-        if self.touch.is_active() {
-            if let Some(ev) = self.touch.cancel() {
-                self.last_gesture = Some(ev);
-            }
-            self.down_hit_map = None;
-        }
+        self.cancel_active_touch_for_conflict(0.0);
         let mode = self.planner.mode_for(request);
         self.planner.record_render(request, mode);
         self.last_refresh = mode as u32 + 1;
@@ -1018,6 +1080,8 @@ impl WebEmulator {
         let pt = TouchPoint::new(x as u16, y as u16);
         let down_map = self.displayed_hit_map;
         let hold_bounds = down_map.hold_target_at(pt);
+        self.touch
+            .set_edge_slide_enabled(down_map.edge_slide_enabled);
         let ev = self
             .touch
             .down(pt, now_ms_u32(now), self.frame_seq, fw as u16, hold_bounds);
@@ -1079,6 +1143,17 @@ impl WebEmulator {
 
     fn handle_gesture_event(&mut self, event: GestureEvent, down_map: Option<HitMap>, now: f64) {
         self.last_gesture = Some(event);
+        if let Some(edge_ev) = EdgeSlideEvent::from_gesture(event) {
+            let frame_eligible = !self.sleeping
+                && !self.touch_open_pending()
+                && edge_ev.contact.frame_epoch == self.frame_seq
+                && down_map.is_some_and(|map| !map.overflowed() && map.edge_slide_enabled);
+            let eff = self
+                .edge_slide
+                .apply_event(&mut self.state, edge_ev, frame_eligible);
+            self.record_edge_slide_effect(eff);
+            return;
+        }
         if self.sleeping
             || self.touch_open_pending()
             || event.contact().frame_epoch != self.frame_seq
@@ -1471,6 +1546,31 @@ pub extern "C" fn x4_set_input_model(model: u32) {
 #[no_mangle]
 pub extern "C" fn x4_set_frontlight_available(available: u32) {
     emulator().set_frontlight_available(available != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn x4_toggle_frontlight() {
+    emulator().toggle_frontlight();
+}
+
+#[no_mangle]
+pub extern "C" fn x4_frontlight_brightness() -> u32 {
+    u32::from(emulator().state.frontlight_brightness)
+}
+
+#[no_mangle]
+pub extern "C" fn x4_frontlight_warmth() -> u32 {
+    u32::from(emulator().state.frontlight_warmth)
+}
+
+#[no_mangle]
+pub extern "C" fn x4_frontlight_pwm_count() -> u32 {
+    emulator().frontlight_pwm_count as u32
+}
+
+#[no_mangle]
+pub extern "C" fn x4_frontlight_save_count() -> u32 {
+    emulator().frontlight_save_count as u32
 }
 
 #[no_mangle]
@@ -3210,5 +3310,173 @@ mod tests {
         assert!(emulator().state.frontlight_available);
         x4_home_tap(5_000.0);
         assert_eq!(emulator().state.view, AppView::Home);
+    }
+
+    #[test]
+    fn web_touch_frontlight_edge_slides_across_orientations_and_toggles() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let mut emu = WebEmulator::boot_with_options(app_core::UiInputModel::TouchFirst, true);
+            let mut now = 1_000.0;
+            emu.state.orientation = orientation;
+            emu.render(RenderKind::Page);
+
+            // Home disables edge slides.
+            let pwm_home = emu.frontlight_pwm_count;
+            let save_home = emu.frontlight_save_count;
+            emu.touch_down(15, 250, now);
+            emu.touch_move(15, 190, now + 20.0);
+            emu.touch_up(15, 190, now + 40.0);
+            now += 100.0;
+            assert_eq!(emu.frontlight_pwm_count, pwm_home);
+            assert_eq!(emu.frontlight_save_count, save_home);
+
+            // Enter bare Reading and settle async load if cold.
+            tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+            now = settle(&mut emu, now);
+            assert_eq!(emu.state.view, AppView::Reading);
+            assert!(emu.displayed_hit_map.edge_slide_enabled);
+
+            let fw = emu.displayed_hit_map.frame_width as u32;
+            let left_x = 15u32;
+            let right_x = fw - 15;
+            let start_y = 300u32;
+
+            // Right-edge warmth at brightness == 0 must not turn light on.
+            let page_before = emu.state.page;
+            let r_before = emu.refresh_count;
+            emu.touch_down(right_x, start_y, now);
+            emu.touch_move(right_x, start_y - 80, now + 20.0);
+            assert_eq!(emu.state.frontlight_brightness, 0);
+            assert_eq!(emu.state.frontlight_warmth, 50);
+            assert_eq!(emu.refresh_count, r_before);
+            emu.touch_up(right_x, start_y - 80, now + 40.0);
+            now += 100.0;
+            assert_eq!(emu.state.page, page_before);
+            assert_eq!(emu.refresh_count, r_before);
+            assert_eq!(emu.frontlight_save_count, save_home + 1);
+
+            // Left-edge brightness slide updates level + remembered brightness with 0 repaints.
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y - 136, now + 30.0);
+            assert_eq!(emu.state.frontlight_brightness, 50);
+            assert_eq!(emu.refresh_count, r_before);
+            emu.touch_up(left_x, start_y - 136, now + 50.0);
+            now += 100.0;
+            assert_eq!(emu.frontlight_save_count, save_home + 2);
+
+            // Home double-tap toggles OFF -> ON restoring remembered 50.
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, 0);
+            assert_eq!(emu.refresh_count, r_before);
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, 50);
+            assert_eq!(emu.refresh_count, r_before);
+
+            // Unchanged return-to-start owes 0 saves.
+            let saves_before_noop = emu.frontlight_save_count;
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y - 24, now + 20.0);
+            assert_eq!(emu.state.frontlight_brightness, 75);
+            emu.touch_move(left_x, start_y, now + 40.0);
+            assert_eq!(emu.state.frontlight_brightness, 50);
+            emu.touch_up(left_x, start_y, now + 60.0);
+            now += 100.0;
+            assert_eq!(emu.frontlight_save_count, saves_before_noop);
+
+            // TouchHub disables edge slide.
+            tap_target(
+                &mut emu,
+                &mut now,
+                UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+            );
+            assert!(!emu.displayed_hit_map.edge_slide_enabled);
+            let pwm_hub = emu.frontlight_pwm_count;
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y - 80, now + 20.0);
+            emu.touch_up(left_x, start_y - 80, now + 40.0);
+            now += 100.0;
+            assert_eq!(emu.frontlight_pwm_count, pwm_hub);
+            tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
+            assert!(emu.displayed_hit_map.edge_slide_enabled);
+
+            // 8 s stationary timeout finalizes changed slide; Power finalizes active slide.
+            let saves_before_timeout = emu.frontlight_save_count;
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y - 24, now + 20.0);
+            assert_eq!(emu.state.frontlight_brightness, 75);
+            emu.tick(
+                now + 20.0
+                    + f64::from(app_core::touch::GestureConfig::DEFAULT.max_stationary_hold_ms),
+            );
+            assert_eq!(emu.frontlight_save_count, saves_before_timeout + 1);
+            emu.touch_up(left_x, start_y - 24, now + 9_000.0);
+            now += 10_000.0;
+
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y + 24, now + 20.0);
+            assert_eq!(emu.state.frontlight_brightness, 50);
+            emu.input(Button::Power, now + 30.0);
+            assert!(emu.sleeping);
+            assert_eq!(emu.frontlight_save_count, saves_before_timeout + 2);
+            emu.input(Button::Power, now + 100.0);
+            assert!(!emu.sleeping);
+
+            // frontlight_available = false disables edge slides on bare Reading.
+            tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+            now = settle(&mut emu, now);
+            emu.set_frontlight_available(false);
+            assert!(!emu.displayed_hit_map.edge_slide_enabled);
+            let pwm_nolight = emu.frontlight_pwm_count;
+            emu.touch_down(left_x, start_y, now);
+            emu.touch_move(left_x, start_y - 80, now + 20.0);
+            emu.touch_up(left_x, start_y - 80, now + 40.0);
+            now += 100.0;
+            assert_eq!(emu.frontlight_pwm_count, pwm_nolight);
+
+            // Settings + C ABI parity.
+            emu.set_frontlight_available(true);
+            emu.home_tap(now);
+            tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Settings));
+            let want_b = UiAction::SetSetting {
+                key: app_core::SettingKey::FrontlightBrightness,
+                value: app_core::SettingValue::FrontlightBrightness(75),
+            };
+            if emu
+                .displayed_hit_map
+                .targets()
+                .iter()
+                .all(|t| t.tap != Some(want_b))
+            {
+                tap_target(&mut emu, &mut now, UiAction::ListPageNext);
+            }
+            let r_settings = emu.refresh_count;
+            tap_setting_target(
+                &mut emu,
+                &mut now,
+                app_core::SettingKey::FrontlightBrightness,
+                app_core::SettingValue::FrontlightBrightness(75),
+            );
+            assert_eq!(emu.state.frontlight_brightness, 75);
+            assert_eq!(emu.refresh_count, r_settings + 1);
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, 0);
+            assert_eq!(emu.refresh_count, r_settings + 2);
+        }
+
+        // C ABI toggle & counters smoke check.
+        x4_boot();
+        x4_set_input_model(1);
+        x4_set_frontlight_available(1);
+        x4_toggle_frontlight();
+        assert_eq!(x4_frontlight_brightness(), 25);
+        assert_eq!(x4_frontlight_warmth(), 0);
+        assert!(x4_frontlight_pwm_count() >= 1);
+        assert!(x4_frontlight_save_count() >= 1);
     }
 }

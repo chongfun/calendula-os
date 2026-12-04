@@ -857,6 +857,7 @@ impl TouchReadingHubCaps {
     pub const CAN_NEXT_CHAPTER: u8 = 1 << 1;
     pub const CHAPTER_COUNT_KNOWN: u8 = 1 << 2;
     pub const PLACE_PENDING: u8 = 1 << 3;
+    pub const READING_SURFACE_USABLE: u8 = 1 << 4;
 
     pub const EMPTY: Self = Self(0);
 
@@ -882,6 +883,15 @@ impl TouchReadingHubCaps {
         Self(bits)
     }
 
+    pub const fn with_reading_surface_usable(mut self, usable: bool) -> Self {
+        if usable {
+            self.0 |= Self::READING_SURFACE_USABLE;
+        } else {
+            self.0 &= !Self::READING_SURFACE_USABLE;
+        }
+        self
+    }
+
     pub const fn can_prev_chapter(self) -> bool {
         (self.0 & Self::CAN_PREV_CHAPTER) != 0
     }
@@ -896,6 +906,10 @@ impl TouchReadingHubCaps {
 
     pub const fn place_pending(self) -> bool {
         (self.0 & Self::PLACE_PENDING) != 0
+    }
+
+    pub const fn reading_surface_usable(self) -> bool {
+        (self.0 & Self::READING_SURFACE_USABLE) != 0
     }
 }
 
@@ -1621,11 +1635,24 @@ pub struct SleepBlockers {
     pub parked_storage: bool,
     /// An open answered, but the frame resolving it has not settled.
     pub awaiting_open_frame: bool,
+    /// An active or queued touch edge slide has not yet finalized/dispatched.
+    #[cfg(feature = "touch-ui")]
+    pub edge_slide_pending: bool,
 }
 
 impl SleepBlockers {
     pub const fn any(self) -> bool {
-        self.open_unresolved || self.parked_storage || self.awaiting_open_frame
+        #[cfg(feature = "touch-ui")]
+        {
+            self.open_unresolved
+                || self.parked_storage
+                || self.awaiting_open_frame
+                || self.edge_slide_pending
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        {
+            self.open_unresolved || self.parked_storage || self.awaiting_open_frame
+        }
     }
 }
 
@@ -4060,17 +4087,41 @@ impl ReaderState {
         next
     }
 
+    pub const fn set_frontlight_brightness(mut self, brightness: u8) -> Self {
+        if self.frontlight_available {
+            let clamped = if brightness > 100 { 100 } else { brightness };
+            self.frontlight_brightness = clamped;
+            if clamped > 0 {
+                self.frontlight_saved_brightness = clamped;
+            }
+        }
+        self
+    }
+
+    pub const fn set_frontlight_warmth(mut self, warmth: u8) -> Self {
+        if self.frontlight_available {
+            self.frontlight_warmth = if warmth > 100 { 100 } else { warmth };
+        }
+        self
+    }
+
+    pub const fn set_frontlight(self, brightness: u8, warmth: u8) -> Self {
+        self.set_frontlight_brightness(brightness)
+            .set_frontlight_warmth(warmth)
+    }
+
     fn apply_frontlight_toggle(mut self) -> Self {
         if self.frontlight_available {
             if self.frontlight_brightness > 0 {
                 self.frontlight_saved_brightness = self.frontlight_brightness;
                 self.frontlight_brightness = 0;
             } else {
-                self.frontlight_brightness = if self.frontlight_saved_brightness > 0 {
+                let target = if self.frontlight_saved_brightness > 0 {
                     self.frontlight_saved_brightness
                 } else {
                     DEFAULT_FRONTLIGHT_TOGGLE_BRIGHTNESS
                 };
+                self = self.set_frontlight_brightness(target);
             }
         }
         self
@@ -5255,12 +5306,16 @@ impl ReaderState {
                 );
             }
             LibraryEvent::FrontlightRestored { brightness, warmth } => {
-                let clamped = brightness.min(100);
-                self.frontlight_brightness = clamped;
-                if clamped > 0 {
-                    self.frontlight_saved_brightness = clamped;
+                if self.frontlight_available {
+                    self = self.set_frontlight(brightness, warmth);
+                } else {
+                    let clamped = brightness.min(100);
+                    self.frontlight_brightness = clamped;
+                    if clamped > 0 {
+                        self.frontlight_saved_brightness = clamped;
+                    }
+                    self.frontlight_warmth = warmth.min(100);
                 }
-                self.frontlight_warmth = warmth.min(100);
             }
         }
         if self.view == AppView::Library {
@@ -5682,21 +5737,38 @@ impl ReaderState {
                 usable && has_next,
                 true,
                 false,
-            );
+            )
+            .with_reading_surface_usable(usable);
         }
-        let usable = !self.book_unreadable()
+        let surface_usable = !self.book_unreadable()
             && !self.has_stale_touch_sd_book()
             && !self.read_request_pending
             && !self.touch_place_pending
-            && self.sd_page_count > 0
-            && self.sd_chapter_count > 0
-            && self.chapter < self.sd_chapter_count;
+            && self.sd_page_count > 0;
+        let usable =
+            surface_usable && self.sd_chapter_count > 0 && self.chapter < self.sd_chapter_count;
         TouchReadingHubCaps::new(
             usable && self.chapter > 0,
             usable && self.chapter + 1 < self.sd_chapter_count,
             usable,
             self.touch_place_pending,
         )
+        .with_reading_surface_usable(surface_usable)
+    }
+
+    /// Whether `self` currently permits vertical outer-edge frontlight slides
+    /// on a bare `TouchFirst` reading page.
+    #[cfg(feature = "touch-ui")]
+    pub fn touch_edge_slide_eligible(&self) -> bool {
+        self.input_model == UiInputModel::TouchFirst
+            && self.frontlight_available
+            && self.view == AppView::Reading
+            && self.reading_overlay.is_none()
+            && !self.read_request_pending
+            && !self.book_unreadable()
+            && !self.touch_place_pending
+            && (!ReaderSource::from_book_id(self.book_id).is_sd()
+                || (!self.has_stale_touch_sd_book() && self.sd_page_count > 0))
     }
 
     /// Direct previous/next chapter step in document order (including
@@ -6689,16 +6761,7 @@ impl ReaderState {
             }
             touch::UiAction::ToggleFrontlight => self.apply_frontlight_toggle(),
             touch::UiAction::SetFrontlight { brightness, warmth } => {
-                let mut next = self;
-                if next.frontlight_available {
-                    let b = brightness.min(100);
-                    next.frontlight_brightness = b;
-                    if b > 0 {
-                        next.frontlight_saved_brightness = b;
-                    }
-                    next.frontlight_warmth = warmth.min(100);
-                }
-                next
+                self.set_frontlight(brightness, warmth)
             }
             touch::UiAction::StartPortal => {
                 let mut next = self;
@@ -7273,14 +7336,12 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         9 if state.frontlight_available => {
-            state.frontlight_brightness =
-                next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS);
-            if state.frontlight_brightness > 0 {
-                state.frontlight_saved_brightness = state.frontlight_brightness;
-            }
+            let next_brightness = next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS);
+            state = state.set_frontlight_brightness(next_brightness);
         }
         10 if state.frontlight_available => {
-            state.frontlight_warmth = next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS);
+            let next_warmth = next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS);
+            state = state.set_frontlight_warmth(next_warmth);
         }
         _ => {}
     }
@@ -7334,16 +7395,12 @@ fn apply_setting_value(
         (SettingKey::FrontlightBrightness, SettingValue::FrontlightBrightness(b))
             if state.frontlight_available =>
         {
-            let b = b.min(100);
-            state.frontlight_brightness = b;
-            if b > 0 {
-                state.frontlight_saved_brightness = b;
-            }
+            state = state.set_frontlight_brightness(b);
         }
         (SettingKey::FrontlightWarmth, SettingValue::FrontlightWarmth(w))
             if state.frontlight_available =>
         {
-            state.frontlight_warmth = w.min(100);
+            state = state.set_frontlight_warmth(w);
         }
         _ => {}
     }
@@ -7480,6 +7537,8 @@ mod tests {
         open_unresolved: false,
         parked_storage: false,
         awaiting_open_frame: false,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_pending: false,
     };
 
     /// An open is parked or inflight.
@@ -7487,6 +7546,8 @@ mod tests {
         open_unresolved: true,
         parked_storage: false,
         awaiting_open_frame: true,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_pending: false,
     };
 
     /// The open answered, but the frame it produced has not reached the panel.
@@ -7494,6 +7555,8 @@ mod tests {
         open_unresolved: false,
         parked_storage: false,
         awaiting_open_frame: true,
+        #[cfg(feature = "touch-ui")]
+        edge_slide_pending: false,
     };
 
     /// A held press, then one that goes out: the sleep that went out answers
@@ -7565,6 +7628,8 @@ mod tests {
             open_unresolved: false,
             parked_storage: true,
             awaiting_open_frame: true,
+            #[cfg(feature = "touch-ui")]
+            edge_slide_pending: false,
         };
         assert!(!gate.press(parked));
         assert!(!gate.release(parked));

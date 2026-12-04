@@ -856,7 +856,24 @@ returning Home). Hub-origin `ChapterPrev`/`ChapterNext` emits
 `BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and
 skipping `recover_unreadable_relayout`), while `storage::views::SdPageOutcome::Error`
 keeps `BookLoadStatus::Error` on `TouchModal::Plate` without publishing hub
-controls. Firmware and emulators gate
+controls. Outer-edge vertical frontlight slides (`x < 56` for brightness on
+`FRONTLIGHT_LEVELS`, `x >= width - 56` for warmth on `FRONTLIGHT_WARMTHS`,
+with a 24 px claim threshold, `> 2:1` vertical ratio, 56 px step pitch, and
+non-step dead-zone preservation) are enabled only via `HitMap::edge_slide_enabled`
+on settled, non-overflowed, light-capable bare `TouchFirst` reading pages with
+a usable reading surface (`TouchReadingHubCaps::READING_SURFACE_USABLE` and
+`!hub.place_pending`), remaining active even at `0%` brightness (where warming
+must keep brightness at `0`). `TouchPollController` forwards edge-slide start,
+coalesced updates, and terminal release/cancel/8s-timeout markers through the
+bounded two-slot `EdgeSlideMailbox` (`finished` + `active`, keeping the sleep
+touch veto armed until drained) into `app_task`'s single-owner
+`EdgeSlideSession`, which drives immediate live PWM updates over the coalesced
+`FRONTLIGHT_PWM` signal (`FrontlightPwmTarget`, reconciled by `FrontlightHardwareTracker`
+across stale `RenderRequest`s, queued `SetFrontlight` commands, sleep/failed-sleep
+restores, and wireless upload sessions) with zero e-ink refreshes, zero reading
+progress/settings writes, and at most one finalized `FRONTLIGHT_CHANGE` /
+`StoreFrontlight` write on release or interruption (`SleepGate` holds explicit
+sleep until any parked `StoreFrontlight` lands). Firmware and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no
