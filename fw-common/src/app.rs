@@ -788,6 +788,14 @@ async fn run_inner(
                         state.input_model,
                     )
                     .await;
+                    #[cfg(feature = "touch-ui")]
+                    if reconcile_type_relayout_after_render(
+                        &mut state,
+                        &mut type_relayout,
+                        render_pending,
+                    ) {
+                        render_pending = true;
+                    }
                     if render_pending {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
@@ -888,7 +896,14 @@ async fn run_inner(
                     // now leaves the open suppression for that render's own
                     // acknowledgement to lift, and only a cycle that ends here
                     // for good lifts it here.
-                    if repaint_retry.failed() {
+                    let retry = repaint_retry.failed();
+                    #[cfg(feature = "touch-ui")]
+                    let retry = reconcile_type_relayout_after_render(
+                        &mut state,
+                        &mut type_relayout,
+                        retry,
+                    ) || retry;
+                    if retry {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
                             &state,
@@ -1071,6 +1086,12 @@ struct TypeRelayoutState {
 
 #[cfg(feature = "touch-ui")]
 fn sync_dismissed_type_relayout(state: &mut ReaderState, type_relayout: &mut TypeRelayoutState) {
+    // After the result render is selected, only its acknowledgement may
+    // consume a late dismissal: changing state earlier would lose the fact
+    // that the already dispatched frame still shows the sheet.
+    if type_relayout.awaiting_settle {
+        return;
+    }
     if let Some(req_id) = type_relayout.request_id {
         if crate::is_type_relayout_dismissed(req_id) {
             type_relayout.dismissed = true;
@@ -1079,6 +1100,34 @@ fn sync_dismissed_type_relayout(state: &mut ReaderState, type_relayout: &mut Typ
             }
         }
     }
+}
+
+/// Consume a late dismissal before releasing the render/open gate. If the
+/// dispatched frame still showed Type, retain the request until bare Reading
+/// is acknowledged. The finish check and producer latch share one mutex.
+#[cfg(feature = "touch-ui")]
+fn reconcile_type_relayout_after_render(
+    state: &mut ReaderState,
+    type_relayout: &mut TypeRelayoutState,
+    will_render_again: bool,
+) -> bool {
+    if !type_relayout.awaiting_settle {
+        return false;
+    }
+    let Some(request_id) = type_relayout.request_id else {
+        return false;
+    };
+    let sheet_visible = state.reading_overlay.is_touch_type_sheet();
+    let repaint = if will_render_again {
+        sheet_visible && crate::is_type_relayout_dismissed(request_id)
+    } else {
+        crate::finish_type_relayout_request(request_id, sheet_visible)
+    };
+    if repaint {
+        type_relayout.dismissed = true;
+        state.reading_overlay = app_core::ReadingOverlay::None;
+    }
+    repaint
 }
 
 #[cfg(feature = "touch-ui")]
@@ -1106,7 +1155,8 @@ fn pending_type_dismissal_matches_frame(
     };
     state.input_model == app_core::UiInputModel::TouchFirst
         && state.view == AppView::Reading
-        && open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && (open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+            || type_relayout.awaiting_settle)
         && meta.active
         && !meta.overflowed
         && meta.modal == app_core::touch::TouchModal::TypeSheet
@@ -1130,7 +1180,8 @@ fn handle_pending_type_dismissal(
 ) -> bool {
     if state.input_model != app_core::UiInputModel::TouchFirst
         || state.view != AppView::Reading
-        || open_hold_kind != Some(app_core::OpenHoldKind::TypeRelayout)
+        || (open_hold_kind != Some(app_core::OpenHoldKind::TypeRelayout)
+            && !type_relayout.awaiting_settle)
     {
         return false;
     }
@@ -1165,10 +1216,17 @@ fn handle_pending_type_dismissal(
     }
     if !type_relayout.dismissed {
         type_relayout.dismissed = true;
+        let already_latched = crate::is_type_relayout_dismissed(req_id);
         crate::latch_type_relayout_dismissal(req_id);
-        state.reading_overlay = app_core::ReadingOverlay::None;
-        let seq = crate::note_power_activity(state.view);
-        let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+        if !type_relayout.awaiting_settle {
+            state.reading_overlay = app_core::ReadingOverlay::None;
+        }
+        // Interrupt-side dismissals already recorded activity in input order.
+        // Do not supersede a newer Power press when consuming their event.
+        if !already_latched {
+            let seq = crate::note_power_activity(state.view);
+            let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+        }
     }
     true
 }

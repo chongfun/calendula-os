@@ -1802,7 +1802,30 @@ mod tests {
 
         map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
         publish_touch_frame(&map);
-        let ep_sheet2 = published_touch_frame_meta().epoch;
+        let final_epoch = published_touch_frame_meta().epoch;
+        assert_eq!(
+            published_touch_frame_meta().type_relayout_request_id,
+            Some(relayout_id_1)
+        );
+        // Close captured after Loaded and final-frame publication, even with
+        // no queued input event, must survive Settled and owe a bare repaint.
+        assert!(touch_frame::record_touch_dismissal_for_frame(
+            UiAction::DismissReadingOverlay,
+            final_epoch,
+        ));
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let dismissed = next_render();
+        assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
+        assert_eq!(dismissed.page, 15);
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        map.reset(dismissed.orientation, AppView::Reading, TouchModal::None);
+        publish_touch_frame(&map);
         DISPLAY_EVENTS
             .try_send(DisplayEvent::Settled {
                 chapter_cursor: None,
@@ -1810,6 +1833,52 @@ mod tests {
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+
+        // Reenter through Hub after the bare Reading frame settles.
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                frame_epoch: published_touch_frame_meta().epoch,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(next_render().reading_overlay, ReadingOverlay::TouchHub);
+        map.reset(
+            dismissed.orientation,
+            AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        publish_touch_frame(&map);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                frame_epoch: published_touch_frame_meta().epoch,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(
+            next_render().reading_overlay,
+            ReadingOverlay::TouchTypeSheet
+        );
+        map.reset(
+            dismissed.orientation,
+            AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        publish_touch_frame(&map);
+        let ep_sheet2 = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
 
         // 2. Producer-side saturation test: activate FontSize, publish pending TypeSheet plate,
         //    fill all 8 slots of INPUT_EVENTS so Close cannot enter the queue, route Close via

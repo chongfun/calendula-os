@@ -154,8 +154,20 @@ pub fn invalidate_touch_frame_for_rescan_progress() {
 }
 
 pub fn publish_touch_frame(map: &HitMap) {
+    // The final Type preview can reach the panel before the app consumes its
+    // Settled event. Keep Close request-scoped across that publication too.
+    let relayout = if map.modal == TouchModal::TypeSheet {
+        active_type_relayout_request_id()
+    } else {
+        None
+    };
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
-        cell.borrow_mut().publish(map);
+        let mut store = cell.borrow_mut();
+        if let Some(request_id) = relayout {
+            store.publish_type_relayout_plate(map, request_id);
+        } else {
+            store.publish(map);
+        }
     });
 }
 
@@ -269,6 +281,19 @@ pub fn record_touch_dismissal_for_frame(
 
 pub fn latch_active_type_relayout_dismissal_from_home() -> bool {
     TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_active_from_home())
+}
+
+/// Finish the request unless a producer latched a dismissal for a sheet
+/// that still needs a bare-Reading repaint. Returns true in that case.
+pub fn finish_type_relayout_request(request_id: u32, sheet_visible: bool) -> bool {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| {
+        let mut tracker = cell.borrow_mut();
+        if sheet_visible && tracker.is_dismissed(request_id) {
+            return true;
+        }
+        tracker.clear(Some(request_id));
+        false
+    })
 }
 
 pub fn is_type_relayout_dismissed(request_id: u32) -> bool {
