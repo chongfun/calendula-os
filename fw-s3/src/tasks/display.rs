@@ -772,7 +772,13 @@ pub async fn run(
 
                     epd.rst_mut().set_pad_hold(false);
                     sdmmc_bus.power_pin_mut().set_pad_hold(false);
-                    frontlight_tracker.exit_sleep();
+                    let restored = frontlight_tracker.exit_sleep_and_restore(
+                        request.map(|req| (req.frontlight_brightness, req.frontlight_warmth)),
+                        fw_common::latest_frontlight_pwm(),
+                    );
+                    if let Some((brightness, warmth)) = restored {
+                        frontlight.set(brightness, warmth);
+                    }
 
                     // Do not use !DISPLAY_COMMANDS.is_empty() as evidence of
                     // a replacement frame: frontlight-only commands queue
@@ -782,9 +788,7 @@ pub async fn run(
                     if let Some(mut req) =
                         app_core::sleep_resume_restore_render(resume_reason, request, false)
                     {
-                        if let Some((brightness, warmth)) =
-                            frontlight_tracker.effective_pair(fw_common::latest_frontlight_pwm())
-                        {
+                        if let Some((brightness, warmth)) = restored {
                             req.frontlight_brightness = brightness;
                             req.frontlight_warmth = warmth;
                         }

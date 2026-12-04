@@ -1014,10 +1014,12 @@ mod tests {
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         // Finalized ahead of Power, parked in ParkedStorage, SleepGate holds SleepNow.
         assert_eq!(latest_frontlight_change(), Some((75, 75)));
-        assert!(!matches!(
-            POWER_EVENTS.try_receive(),
-            Ok(PowerEvent::SleepNow { .. })
-        ));
+        while let Ok(pev) = POWER_EVENTS.try_receive() {
+            assert!(
+                !matches!(pev, PowerEvent::SleepNow { .. }),
+                "SleepGate must not emit SleepNow before StoreFrontlight lands"
+            );
+        }
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
         assert_eq!(
@@ -1290,92 +1292,105 @@ mod tests {
             (25, 50)
         );
 
-        // Fresh task before any boot restore is accepted: start with unchanged motion,
-        // deliver FrontlightRestored into the deferred slot while active, then commit
-        // a higher brightness and verify the deferred restore is discarded.
-        drain_all_fw_common_channels();
-        let mut task_discard = pin!(app::run_with_input_model(
-            None,
-            true,
-            false,
-            UiInputModel::TouchFirst
-        ));
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        let _ = STORAGE_COMMANDS.try_receive().unwrap();
-        INPUT_EVENTS
-            .try_send(InputEvent::Sample {
-                button: None,
-                battery_percent: 80,
-            })
-            .unwrap();
-        LIBRARY_EVENTS
-            .try_send(LibraryEvent::Scanned {
-                count: 0,
-                catalog_epoch: 1,
-            })
-            .unwrap();
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
-        publish_touch_frame(&hmap);
-        let home_ep2 = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenView(AppView::Reading),
-                frame_epoch: home_ep2,
-            })
-            .unwrap();
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
-        let ep_read2 = publish_reading_hit_map(true);
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        while STORAGE_COMMANDS.try_receive().is_ok() {}
-        while POWER_EVENTS.try_receive().is_ok() {}
+        // Fresh task before any boot restore is accepted:
+        // (a) start with unchanged motion, deliver FrontlightRestored (25, 50) while active,
+        //     then commit Left brightness 10% -> must preserve restored warmth 50% (10, 50).
+        // (b) repeat with Right warmth 75% while (25, 50) deferred -> must preserve brightness 25% (25, 75).
+        for (side, total_dy, expected) in [
+            (EdgeSide::Left, -24i16, (10u8, 50u8)),
+            (EdgeSide::Right, -136i16, (25u8, 75u8)),
+        ] {
+            drain_all_fw_common_channels();
+            let mut task_merge = pin!(app::run_with_input_model(
+                None,
+                true,
+                false,
+                UiInputModel::TouchFirst
+            ));
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            let _ = STORAGE_COMMANDS.try_receive().unwrap();
+            INPUT_EVENTS
+                .try_send(InputEvent::Sample {
+                    button: None,
+                    battery_percent: 80,
+                })
+                .unwrap();
+            LIBRARY_EVENTS
+                .try_send(LibraryEvent::Scanned {
+                    count: 0,
+                    catalog_epoch: 1,
+                })
+                .unwrap();
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+            publish_touch_frame(&hmap);
+            let home_ep2 = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenView(AppView::Reading),
+                    frame_epoch: home_ep2,
+                })
+                .unwrap();
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+            let ep_read2 = publish_reading_hit_map(true);
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            while STORAGE_COMMANDS.try_receive().is_ok() {}
+            while POWER_EVENTS.try_receive().is_ok() {}
 
-        let c_edit = ContactIdentity {
-            id: 91,
-            frame_epoch: ep_read2,
-        };
-        assert!(publish_edge_slide_event(EdgeSlideEvent {
-            contact: c_edit,
-            side: EdgeSide::Left,
-            total_dy: 24,
-            kind: EdgeSlideKind::Start,
-        }));
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        LIBRARY_EVENTS
-            .try_send(LibraryEvent::FrontlightRestored {
-                brightness: 10,
-                warmth: 0,
-            })
-            .unwrap();
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(latest_frontlight_pwm().generation, 0);
-        assert!(publish_edge_slide_event(EdgeSlideEvent {
-            contact: c_edit,
-            side: EdgeSide::Left,
-            total_dy: -80,
-            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
-        }));
-        assert!(matches!(task_discard.as_mut().poll(cx), Poll::Pending));
-        assert_eq!(
-            (
-                latest_frontlight_pwm().brightness,
-                latest_frontlight_pwm().warmth
-            ),
-            (25, 0)
-        );
-        assert_eq!(latest_frontlight_change(), Some((25, 0)));
+            let c_edit = ContactIdentity {
+                id: 91,
+                frame_epoch: ep_read2,
+            };
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c_edit,
+                side,
+                total_dy: 24,
+                kind: EdgeSlideKind::Start,
+            }));
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            LIBRARY_EVENTS
+                .try_send(LibraryEvent::FrontlightRestored {
+                    brightness: 25,
+                    warmth: 50,
+                })
+                .unwrap();
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            assert_eq!(latest_frontlight_pwm().generation, 0);
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: c_edit,
+                side,
+                total_dy,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            }));
+            assert!(matches!(task_merge.as_mut().poll(cx), Poll::Pending));
+            assert_eq!(
+                (
+                    latest_frontlight_pwm().brightness,
+                    latest_frontlight_pwm().warmth
+                ),
+                expected
+            );
+            assert_eq!(latest_frontlight_change(), Some(expected));
+            assert_eq!(
+                STORAGE_COMMANDS.try_receive(),
+                Ok(StorageCommand::StoreFrontlight {
+                    brightness: expected.0,
+                    warmth: expected.1,
+                })
+            );
+        }
         drain_all_fw_common_channels();
     }
 }

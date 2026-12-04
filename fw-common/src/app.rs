@@ -1214,6 +1214,25 @@ fn dispatch_frontlight_change(parked: &mut ParkedStorage, state: &ReaderState) {
     }
 }
 
+#[cfg(feature = "touch-ui")]
+fn dispatch_frontlight_values(
+    parked: &mut ParkedStorage,
+    state: &ReaderState,
+    brightness: u8,
+    warmth: u8,
+) {
+    if !state.frontlight_available {
+        return;
+    }
+    let brightness = brightness.min(100);
+    let warmth = warmth.min(100);
+    crate::note_frontlight_change(brightness, warmth);
+    dispatch_storage(
+        parked,
+        StorageCommand::StoreFrontlight { brightness, warmth },
+    );
+}
+
 /// Ignore light differences when deciding whether to write STATEA/B. This
 /// applies to both user Settings edits and FrontlightRestored library events.
 /// Other changes (such as a page turn) still require their regular save.
@@ -1889,6 +1908,34 @@ fn apply_deferred_frontlight_restore(
 }
 
 #[cfg(feature = "touch-ui")]
+fn commit_edge_slide_finalization(
+    state: &mut ReaderState,
+    session_active: bool,
+    frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    pending_storage: &mut ParkedStorage,
+    save: (u8, u8),
+    side: Option<app_core::touch::EdgeSide>,
+) {
+    let (mut save_b, mut save_w) = save;
+    if let Some((restored_b, restored_w)) = deferred_frontlight_restore.take() {
+        match side {
+            Some(app_core::touch::EdgeSide::Left) => save_w = restored_w,
+            Some(app_core::touch::EdgeSide::Right) => save_b = restored_b,
+            None => {}
+        }
+        if !session_active {
+            *state = state.set_frontlight(save_b, save_w);
+        }
+        crate::publish_frontlight_pwm(save_b, save_w);
+    }
+    *frontlight_changed_since_boot = true;
+    dispatch_frontlight_values(pending_storage, state, save_b, save_w);
+    let seq = crate::note_power_activity(state.view);
+    let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+}
+
+#[cfg(feature = "touch-ui")]
 #[allow(clippy::too_many_arguments)]
 fn drain_edge_slide_mailbox(
     ctx: ReducerContext,
@@ -1923,10 +1970,16 @@ fn drain_edge_slide_mailbox(
             let seq = crate::note_power_activity(state.view);
             let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
         }
-        if effect.finalized_save.is_some() {
-            *frontlight_changed_since_boot = true;
-            *deferred_frontlight_restore = None;
-            dispatch_frontlight_change(pending_storage, state);
+        if let Some(save) = effect.finalized_save {
+            commit_edge_slide_finalization(
+                state,
+                session.is_active(),
+                frontlight_changed_since_boot,
+                deferred_frontlight_restore,
+                pending_storage,
+                save,
+                effect.finalized_side,
+            );
         }
         if effect.ended && !session.is_active() {
             apply_deferred_frontlight_restore(
@@ -1949,10 +2002,16 @@ fn force_finalize_edge_slide(
     pending_storage: &mut ParkedStorage,
 ) {
     let effect = session.force_finalize(state);
-    if effect.finalized_save.is_some() {
-        *frontlight_changed_since_boot = true;
-        *deferred_frontlight_restore = None;
-        dispatch_frontlight_change(pending_storage, state);
+    if let Some(save) = effect.finalized_save {
+        commit_edge_slide_finalization(
+            state,
+            session.is_active(),
+            frontlight_changed_since_boot,
+            deferred_frontlight_restore,
+            pending_storage,
+            save,
+            effect.finalized_side,
+        );
     }
     if effect.ended {
         apply_deferred_frontlight_restore(

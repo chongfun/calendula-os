@@ -1282,6 +1282,8 @@ pub struct EdgeSlideEffect {
     /// Final `(brightness, warmth)` pair to persist once, if the gesture actually
     /// altered the accepted setting before ending.
     pub finalized_save: Option<(u8, u8)>,
+    /// Which edge channel (`Left` = brightness, `Right` = warmth) produced `finalized_save`.
+    pub finalized_side: Option<EdgeSide>,
     /// Whether the gesture reached a terminal boundary (`End` or forced finalize).
     pub ended: bool,
 }
@@ -1291,6 +1293,7 @@ impl EdgeSlideEffect {
     pub const NONE: Self = Self {
         pwm_changed: None,
         finalized_save: None,
+        finalized_side: None,
         ended: false,
     };
 }
@@ -1387,6 +1390,7 @@ impl EdgeSlideSession {
                 EdgeSlideEffect {
                     pwm_changed,
                     finalized_save: None,
+                    finalized_side: None,
                     ended: false,
                 }
             }
@@ -1401,6 +1405,7 @@ impl EdgeSlideSession {
                 EdgeSlideEffect {
                     pwm_changed,
                     finalized_save: None,
+                    finalized_side: None,
                     ended: false,
                 }
             }
@@ -1412,6 +1417,7 @@ impl EdgeSlideSession {
                         return EdgeSlideEffect {
                             pwm_changed: None,
                             finalized_save: None,
+                            finalized_side: None,
                             ended: true,
                         };
                     }
@@ -1432,12 +1438,14 @@ impl EdgeSlideSession {
                 }
                 let slide = self.active.take();
                 self.last_finalized = Some(event.contact);
-                let finalized_save = slide
-                    .filter(|s| s.changed)
-                    .map(|_| (state.frontlight_brightness, state.frontlight_warmth));
+                let finalized_slide = slide.filter(|s| s.changed);
+                let finalized_save =
+                    finalized_slide.map(|_| (state.frontlight_brightness, state.frontlight_warmth));
+                let finalized_side = finalized_slide.map(|s| s.side);
                 EdgeSlideEffect {
                     pwm_changed,
                     finalized_save,
+                    finalized_side,
                     ended: true,
                 }
             }
@@ -1520,6 +1528,7 @@ impl EdgeSlideSession {
             finalized_save: slide
                 .changed
                 .then_some((state.frontlight_brightness, state.frontlight_warmth)),
+            finalized_side: slide.changed.then_some(slide.side),
             ended: true,
         }
     }
@@ -1557,6 +1566,9 @@ impl EdgeSlideSession {
         }
         if let Some(save) = src.finalized_save {
             dst.finalized_save = Some(save);
+        }
+        if let Some(side) = src.finalized_side {
+            dst.finalized_side = Some(side);
         }
         dst.ended |= src.ended;
     }
