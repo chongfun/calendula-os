@@ -322,6 +322,7 @@ fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u
             "s3-touch: home_key touch_first home_tap view={:?}",
             ctx.view
         );
+        fw_common::note_button_press();
         // The Home press itself was already recorded by the GT911 poll.
         send_input_event(InputEvent::home_tap(soc));
         return;
@@ -366,7 +367,9 @@ fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
 
 fn publish_edge_slide(event: Option<EdgeSlideEvent>) {
     if let Some(ev) = event {
-        let _ = fw_common::publish_edge_slide_event(ev);
+        if fw_common::publish_edge_slide_event(ev) {
+            fw_common::note_button_press();
+        }
     }
 }
 
@@ -531,6 +534,7 @@ pub async fn run(mut hw: InputHardware) {
                         // any conflicting active touchscreen gesture.
                         publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                         fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
+                        fw_common::note_button_press();
                         fw_common::note_physical_input_activity(post_phys_ctx.view);
                     }
                     let home_event = home_key.update(sample.home_key, now_ms);
@@ -584,6 +588,7 @@ pub async fn run(mut hw: InputHardware) {
                     }
                     let touch_view = outcome.activity_view.unwrap_or(post_phys_ctx.view);
                     if outcome.record_physical_activity {
+                        fw_common::note_button_press();
                         fw_common::note_physical_input_activity(touch_view);
                     }
                     if !home_active {

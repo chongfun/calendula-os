@@ -883,7 +883,11 @@ progress/settings writes, and at most one finalized `FRONTLIGHT_CHANGE` /
 `StoreFrontlight` write on release or interruption (`SleepGate` holds explicit
 sleep until any parked `StoreFrontlight` lands; a failed on-card light flush
 refuses the touch-board sleep attempt and retains the owed write until it
-succeeds). Firmware and emulators gate
+succeeds). Touch-down, Home presses, and accepted edge-slide events also
+increment `BUTTON_PRESSES` so in-flight background image decodes and EPUB build
+slices yield to the app task immediately, and `fw-s3` defers starting new
+`BuildSlice` work while `background_work_deferred_by_touch()` is true. Firmware
+and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no

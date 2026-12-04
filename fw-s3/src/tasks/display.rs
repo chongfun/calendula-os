@@ -264,7 +264,7 @@ pub async fn run(
                         );
                     }
                 }
-                Some(OwedWork::BuildSlice) => {
+                Some(OwedWork::BuildSlice) if !fw_common::background_work_deferred_by_touch() => {
                     storage_task.background_step(
                         &mut crate::sd_session::card(&mut sdmmc_bus),
                         &mut FwHost,
@@ -273,7 +273,7 @@ pub async fn run(
                         refresh_planner.last_request(),
                     );
                 }
-                None => {}
+                Some(OwedWork::BuildSlice) | None => {}
             },
             Either5::Third(()) | Either5::Fourth(()) => {}
             Either5::First(DisplayCommand::StageNext { .. }) => {}

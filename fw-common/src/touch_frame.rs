@@ -160,9 +160,12 @@ pub fn touch_contact_veto_active() -> bool {
     TOUCH_CONTACT_VETO.load(portable_atomic::Ordering::Acquire)
 }
 
+pub fn background_work_deferred_by_touch() -> bool {
+    touch_contact_veto_active() || crate::touch_input::edge_slide_work_pending()
+}
+
 pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {
-    trigger == SleepTrigger::Idle
-        && (touch_contact_veto_active() || crate::touch_input::edge_slide_work_pending())
+    trigger == SleepTrigger::Idle && background_work_deferred_by_touch()
 }
 
 #[cfg(test)]
@@ -310,10 +313,30 @@ mod tests {
     #[test]
     fn contact_veto_gates_idle_sleep_only() {
         let _guard = crate::channels::test_global_lock();
+        crate::touch_input::clear_edge_slide_mailbox();
         set_touch_contact_veto(true);
+        assert!(background_work_deferred_by_touch());
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Explicit));
         set_touch_contact_veto(false);
+        assert!(!background_work_deferred_by_touch());
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+
+        // Queued edge-slide mailbox work also defers background slices and vetoes idle sleep.
+        let ev = app_core::touch::EdgeSlideEvent {
+            contact: app_core::touch::ContactIdentity {
+                id: 1,
+                frame_epoch: 1,
+            },
+            side: app_core::touch::EdgeSide::Left,
+            total_dy: -24,
+            kind: app_core::touch::EdgeSlideKind::Start,
+        };
+        assert!(crate::touch_input::publish_edge_slide_event(ev));
+        assert!(background_work_deferred_by_touch());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        crate::touch_input::clear_edge_slide_mailbox();
+        assert!(!background_work_deferred_by_touch());
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
     }
 }
