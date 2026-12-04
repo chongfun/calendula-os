@@ -130,7 +130,7 @@ async fn run_inner(
     // session holds the reader's memory. See `app_core::open_hold`.
     let mut open_rollback: Option<BookOpenRollback> = None;
     // A Power press arriving while the app still owes the storage task work.
-    let mut sleep_gate = SleepGate::new();
+    let mut sleep_gate = AppSleepGate::new();
     // The one repaint a failed panel transition is owed, so the reader is not
     // left looking at the page before the one the app has already moved to.
     let mut repaint_retry = RepaintRetry::new();
@@ -323,8 +323,24 @@ async fn run_inner(
         match event {
             Either4::First(event) => {
                 #[cfg(feature = "touch-ui")]
-                let (event, input_order) = event;
+                let (event, input_order, input_activity) = event;
                 if matches!(event, InputEvent::Sample { button: None, .. }) {
+                    #[cfg(feature = "touch-ui")]
+                    drain_edge_slide_mailbox(
+                        Some(input_order),
+                        ctx,
+                        &mut state,
+                        &mut edge_slide_session,
+                        &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
+                        &mut pending_storage,
+                        rendering,
+                        render_pending,
+                        chapter_touch_fence.is_active(),
+                        opening_book,
+                        suppress_input_until_open_settled,
+                        wake_input_hold_until.is_some(),
+                    );
                     // The first real battery reading releases the delayed boot
                     // render. If it arrives after the deadline, repaint an
                     // already visible page when the percentage has changed.
@@ -359,6 +375,15 @@ async fn run_inner(
                             render_pending = false;
                         }
                     }
+                    #[cfg(feature = "touch-ui")]
+                    release_deferred_sleep(
+                        &mut sleep_gate,
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                        edge_slide_session.is_active(),
+                    )
+                    .await;
                     continue;
                 }
                 if suppress_input_during_wake_restore(
@@ -516,17 +541,22 @@ async fn run_inner(
                     // flush there cannot see a command parked in this task -- so
                     // a book open in either position would go down with the
                     // reader's place in the book it was leaving.
-                    if sleep_gate.press(sleep_blockers(
+                    let blockers = sleep_blockers(
                         opening_book,
                         &pending_storage,
                         suppress_input_until_open_settled,
                         #[cfg(feature = "touch-ui")]
                         edge_slide_session.is_active(),
-                    )) {
+                    );
+                    #[cfg(feature = "touch-ui")]
+                    let request = sleep_gate.request(blockers, input_activity);
+                    #[cfg(not(feature = "touch-ui"))]
+                    let request = sleep_gate.press(blockers).then(explicit_sleep_event);
+                    if let Some(request) = request {
                         crate::runtime_log!("app: sleep requested");
-                        let _ = POWER_EVENTS.send(explicit_sleep_event()).await;
+                        let _ = POWER_EVENTS.send(request).await;
                     } else {
-                        crate::runtime_log!("app: sleep deferred until book open settles");
+                        crate::runtime_log!("app: sleep deferred or superseded");
                     }
                     continue;
                 }
@@ -1449,7 +1479,7 @@ async fn handle_library_event(
     render_pending: &mut bool,
     suppress_input_until_open_settled: &mut bool,
     block_confirm_until: &mut Option<Instant>,
-    sleep_gate: &mut SleepGate,
+    sleep_gate: &mut AppSleepGate,
     parked: &mut ParkedStorage,
     reader_relayout_pending: &mut bool,
     next_page: &mut NextPageOffer,
@@ -1785,7 +1815,7 @@ async fn lift_settled_open_gate(
     opening_book: Option<u32>,
     suppress_input_until_open_settled: &mut bool,
     block_confirm_until: &mut Option<Instant>,
-    sleep_gate: &mut SleepGate,
+    sleep_gate: &mut AppSleepGate,
     parked: &ParkedStorage,
     #[cfg(feature = "touch-ui")] edge_slide_active: bool,
 ) {
@@ -1824,30 +1854,87 @@ async fn lift_settled_open_gate(
 /// Capture the activity boundary at the point of the explicit request,
 /// before waiting for room in the power-event queue. Earlier inputs must
 /// not cancel a later deliberate Power press.
+#[cfg(not(feature = "touch-ui"))]
+type AppSleepGate = SleepGate;
+
+#[cfg(not(feature = "touch-ui"))]
 fn explicit_sleep_event() -> PowerEvent {
-    let (ui_seq, browser_seq) = crate::power_activity_snapshot().sequences();
+    sleep_event_from_snapshot(crate::power_activity_snapshot())
+}
+
+fn sleep_event_from_snapshot(snapshot: crate::PowerActivitySnapshot) -> PowerEvent {
+    let (ui_seq, browser_seq) = snapshot.sequences();
     PowerEvent::SleepNow {
         ui_seq,
         browser_seq,
     }
 }
 
+/// Touch firmware preserves the producer's Power boundary while durability
+/// work settles. App-side notifications from earlier work do not invalidate
+/// it, but subsequent input does, even before that input is dispatched.
+#[cfg(feature = "touch-ui")]
+struct AppSleepGate {
+    gate: SleepGate,
+    activity: u32,
+}
+
+#[cfg(feature = "touch-ui")]
+impl AppSleepGate {
+    const fn new() -> Self {
+        Self {
+            gate: SleepGate::new(),
+            activity: 0,
+        }
+    }
+
+    fn request(&mut self, blockers: SleepBlockers, activity: u32) -> Option<PowerEvent> {
+        self.activity = activity;
+        let Some(snapshot) = crate::channels::power_snapshot_for_input_activity(activity) else {
+            self.gate = SleepGate::new();
+            return None;
+        };
+        self.gate
+            .press(blockers)
+            .then(|| sleep_event_from_snapshot(snapshot))
+    }
+
+    fn release(&mut self, blockers: SleepBlockers) -> Option<PowerEvent> {
+        if !self.gate.is_deferred() {
+            return None;
+        }
+        let Some(snapshot) = crate::channels::power_snapshot_for_input_activity(self.activity)
+        else {
+            self.gate = SleepGate::new();
+            return None;
+        };
+        self.gate
+            .release(blockers)
+            .then(|| sleep_event_from_snapshot(snapshot))
+    }
+}
+
 async fn release_deferred_sleep(
-    gate: &mut SleepGate,
+    gate: &mut AppSleepGate,
     opening_book: Option<u32>,
     parked: &ParkedStorage,
     awaiting_open_frame: bool,
     #[cfg(feature = "touch-ui")] edge_slide_active: bool,
 ) {
-    if gate.release(sleep_blockers(
+    let blockers = sleep_blockers(
         opening_book,
         parked,
         awaiting_open_frame,
         #[cfg(feature = "touch-ui")]
         edge_slide_active,
-    )) {
+    );
+    #[cfg(feature = "touch-ui")]
+    let request = gate.release(blockers);
+    #[cfg(not(feature = "touch-ui"))]
+    let request = gate.release(blockers).then(explicit_sleep_event);
+    if let Some(request) = request {
         crate::runtime_log!("app: deferred sleep released");
-        let _ = POWER_EVENTS.send(explicit_sleep_event()).await;
+        let _ = POWER_EVENTS.send(request).await;
     }
 }
 

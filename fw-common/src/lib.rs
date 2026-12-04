@@ -1155,6 +1155,126 @@ mod tests {
         while STORAGE_COMMANDS.try_receive().is_ok() {}
         while POWER_EVENTS.try_receive().is_ok() {}
 
+        // An earlier Power request must not sleep after a new contact that
+        // was published while the app was stalled. The later slide still
+        // finalizes and persists.
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Power))
+            .unwrap();
+        let after_power = ContactIdentity {
+            id: 7,
+            frame_epoch: epoch,
+        };
+        for kind in [
+            EdgeSlideKind::Start,
+            EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        ] {
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: after_power,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind,
+            }));
+        }
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_change(), Some((25, 75)));
+        assert_eq!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::StoreFrontlight {
+                brightness: 25,
+                warmth: 75,
+            })
+        );
+        while let Ok(event) = POWER_EVENTS.try_receive() {
+            assert!(!matches!(event, PowerEvent::SleepNow { .. }));
+        }
+
+        // Also cancel Power already deferred behind a full storage queue,
+        // including a raw later touch-down before a gesture is classified.
+        for _ in 0..STORAGE_COMMANDS.capacity() {
+            STORAGE_COMMANDS
+                .try_send(StorageCommand::RefreshCatalog)
+                .unwrap();
+        }
+        let before_power = ContactIdentity {
+            id: 8,
+            frame_epoch: epoch,
+        };
+        for kind in [
+            EdgeSlideKind::Start,
+            EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        ] {
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: before_power,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind,
+            }));
+        }
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::Power))
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_change(), Some((50, 75)));
+        note_physical_input_activity(AppView::Reading);
+        while STORAGE_COMMANDS.try_receive().is_ok() {}
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::StoreFrontlight {
+                brightness: 50,
+                warmth: 75,
+            })
+        );
+        while let Ok(event) = POWER_EVENTS.try_receive() {
+            assert!(!matches!(event, PowerEvent::SleepNow { .. }));
+        }
+
+        // A battery repaint must not invalidate a completed earlier slide.
+        let before_battery = ContactIdentity {
+            id: 9,
+            frame_epoch: epoch,
+        };
+        for kind in [
+            EdgeSlideKind::Start,
+            EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        ] {
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: before_battery,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind,
+            }));
+        }
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 79,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_change(), Some((75, 75)));
+        assert_eq!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::StoreFrontlight {
+                brightness: 75,
+                warmth: 75,
+            })
+        );
+        let DisplayCommand::Render(battery_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+            panic!("battery sample must repaint");
+        };
+        assert_eq!(battery_req.frontlight_brightness, 75);
+        let epoch = publish_reading_hit_map(true);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        while DISPLAY_COMMANDS.try_receive().is_ok() {}
+        while POWER_EVENTS.try_receive().is_ok() {}
+
         // 5. Settings edit updates live PWM and renders Settings cleanly.
         INPUT_EVENTS
             .try_send(InputEvent::Touch {

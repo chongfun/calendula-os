@@ -868,8 +868,12 @@ coalesced updates, and terminal release/cancel/8s-timeout markers through the
 bounded two-slot `EdgeSlideMailbox` (`finished` + `active`, keeping the sleep
 touch veto armed until drained). Each batch captures the successful input FIFO
 insertion order under the same critical section as enqueue; the app drains only
-batches preceding the dispatched or next queued input. No extra queue entries
-or InputEvent fields are needed. The batches feed `app_task`'s single-owner
+batches preceding the dispatched or next queued input, including battery samples
+before they repaint. The FIFO carries a producer activity generation alongside
+each event, preserving a Power press's cancellation boundary across app stalls
+and deferred persistence. Later physical input or slide claims cancel the
+request; earlier app-side finalization does not. No extra queue entries or
+InputEvent fields are needed. The batches feed `app_task`'s single-owner
 `EdgeSlideSession`, which drives immediate live PWM updates over the coalesced
 `FRONTLIGHT_PWM` signal (`FrontlightPwmTarget`, reconciled by `FrontlightHardwareTracker`
 across stale `RenderRequest`s, queued `SetFrontlight` commands, sleep/failed-sleep

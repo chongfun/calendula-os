@@ -17,7 +17,40 @@ pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 8> = Chann
 /// publication. The oldest queued input's order is derived from the queue
 /// length (only the oldest entry can be removed), so InputEvent stays compact.
 #[cfg(feature = "touch-ui")]
-pub(crate) static INPUT_ORDER: Mutex<CriticalSectionRawMutex, Cell<u32>> = Mutex::new(Cell::new(0));
+pub(crate) static INPUT_ORDER: Mutex<CriticalSectionRawMutex, Cell<InputSequence>> =
+    Mutex::new(Cell::new(InputSequence {
+        enqueued: 0,
+        activity: 0,
+    }));
+
+/// Producer-side activity is independent of the app's activity notifications:
+/// settling a slide preceding Power must not cancel that Power request.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy)]
+pub(crate) struct InputSequence {
+    pub(crate) enqueued: u32,
+    activity: u32,
+}
+
+#[cfg(feature = "touch-ui")]
+impl InputSequence {
+    pub(crate) fn note_activity(&mut self) {
+        self.activity = self.activity.wrapping_add(1);
+    }
+
+    fn enqueue(&mut self, event: InputEvent) {
+        self.enqueued = self.enqueued.wrapping_add(1);
+        if !matches!(
+            event,
+            InputEvent::Sample {
+                button: None | Some(Button::Power),
+                ..
+            }
+        ) {
+            self.note_activity();
+        }
+    }
+}
 
 #[cfg(feature = "touch-ui")]
 pub static INPUT_EVENTS: OrderedInputChannel = OrderedInputChannel {
@@ -26,7 +59,10 @@ pub static INPUT_EVENTS: OrderedInputChannel = OrderedInputChannel {
 
 #[cfg(feature = "touch-ui")]
 pub struct OrderedInputChannel {
-    queue: Channel<CriticalSectionRawMutex, InputEvent, 8>,
+    // The extra word preserves the producer activity boundary of each Power
+    // press, including when several inputs wait in the FIFO. InputEvent
+    // itself and the eight-entry capacity remain unchanged.
+    queue: Channel<CriticalSectionRawMutex, (InputEvent, u32), 8>,
 }
 
 #[cfg(feature = "touch-ui")]
@@ -44,8 +80,12 @@ impl OrderedInputChannel {
         event: InputEvent,
     ) -> Result<(), embassy_sync::channel::TrySendError<InputEvent>> {
         INPUT_ORDER.lock(|order| {
-            self.queue.try_send(event)?;
-            order.set(order.get().wrapping_add(1));
+            let mut next = order.get();
+            next.enqueue(event);
+            self.queue
+                .try_send((event, next.activity))
+                .map_err(|_| embassy_sync::channel::TrySendError::Full(event))?;
+            order.set(next);
             Ok(())
         })
     }
@@ -56,10 +96,12 @@ impl OrderedInputChannel {
                 if self.queue.poll_ready_to_send(cx).is_pending() {
                     return Poll::Pending;
                 }
+                let mut next = order.get();
+                next.enqueue(event);
                 self.queue
-                    .try_send(event)
+                    .try_send((event, next.activity))
                     .expect("input queue has capacity");
-                order.set(order.get().wrapping_add(1));
+                order.set(next);
                 Poll::Ready(())
             })
         })
@@ -67,15 +109,19 @@ impl OrderedInputChannel {
     }
 
     pub fn try_receive(&self) -> Result<InputEvent, embassy_sync::channel::TryReceiveError> {
-        INPUT_ORDER.lock(|_| self.queue.try_receive())
+        INPUT_ORDER.lock(|_| self.queue.try_receive().map(|(event, _)| event))
     }
 
-    pub(crate) async fn receive_ordered(&self) -> (InputEvent, u32) {
+    pub(crate) async fn receive_ordered(&self) -> (InputEvent, u32, u32) {
         core::future::poll_fn(|cx| {
             INPUT_ORDER.lock(|order| {
-                self.queue
-                    .poll_receive(cx)
-                    .map(|event| (event, order.get().wrapping_sub(self.queue.len() as u32)))
+                self.queue.poll_receive(cx).map(|(event, activity)| {
+                    (
+                        event,
+                        order.get().enqueued.wrapping_sub(self.queue.len() as u32),
+                        activity,
+                    )
+                })
             })
         })
         .await
@@ -514,7 +560,25 @@ pub fn note_power_activity(view: AppView) -> u32 {
 /// Record a valid physical input before the app has a chance to handle it.
 /// Sleep cancellation must see input even while the app task is blocked.
 pub fn note_physical_input_activity(view: AppView) {
+    #[cfg(feature = "touch-ui")]
+    INPUT_ORDER.lock(|order| {
+        let mut next = order.get();
+        next.note_activity();
+        order.set(next);
+        let _ = note_power_activity(view);
+    });
+    #[cfg(not(feature = "touch-ui"))]
     let _ = note_power_activity(view);
+}
+
+/// Resolve a Power request only if no later producer activity occurred.
+/// Sample the power-task generation under the same critical section, so
+/// activity arriving after this check is visible to the power handshake.
+#[cfg(feature = "touch-ui")]
+pub(crate) fn power_snapshot_for_input_activity(activity: u32) -> Option<PowerActivitySnapshot> {
+    INPUT_ORDER.lock(|order| {
+        (order.get().activity == activity).then(power_activity_snapshot)
+    })
 }
 
 pub fn note_browser_power_activity() -> u32 {

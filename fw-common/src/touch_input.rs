@@ -195,7 +195,18 @@ static EDGE_SLIDE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn publish_edge_slide_event(event: EdgeSlideEvent) -> bool {
     let accepted = crate::channels::INPUT_ORDER.lock(|order| {
-        EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().publish_ordered(event, order.get()))
+        let mut next = order.get();
+        let accepted =
+            EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().publish_ordered(event, next.enqueued));
+        if accepted && matches!(event.kind, EdgeSlideKind::Start) {
+            // A newly claimed contact is later activity even when no app
+            // dispatch has occurred. The producer boundary, not the app's
+            // eventual PWM/persistence notifications, cancels old Power.
+            next.note_activity();
+            order.set(next);
+            let _ = crate::note_power_activity(AppView::Reading);
+        }
+        accepted
     });
     if accepted {
         EDGE_SLIDE_SIGNAL.signal(());
@@ -208,7 +219,7 @@ pub fn take_edge_slide_batch(input_order: Option<u32>) -> Option<EdgeSlideBatch>
     // lock as enqueue/publication. An input arriving after select polled its
     // receiver cannot be overtaken by a subsequently published contact.
     crate::channels::INPUT_ORDER.lock(|order| {
-        let boundary = input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get()));
+        let boundary = input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get().enqueued));
         EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_before(boundary))
     })
 }
