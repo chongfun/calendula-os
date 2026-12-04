@@ -562,6 +562,10 @@ impl WebEmulator {
     /// and the boot's scan relists the root. Without this the page woke with the reading
     /// key sheet or the actions sheet still up, acting on the next press.
     fn wake(&mut self) {
+        let touch_config = self.touch.config();
+        self.touch = TouchRecognizer::with_config(touch_config).unwrap_or_default();
+        self.down_hit_map = None;
+        self.edge_slide = EdgeSlideSession::new();
         self.sleeping = false;
         self.cancel_touch_jump();
         self.state.view = AppView::Home;
@@ -3430,6 +3434,8 @@ mod tests {
             // frontlight_available = false disables edge slides on bare Reading.
             tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
             now = settle(&mut emu, now);
+            assert_eq!(emu.state.view, AppView::Reading);
+            assert!(emu.displayed_hit_map.edge_slide_enabled);
             emu.set_frontlight_available(false);
             assert!(!emu.displayed_hit_map.edge_slide_enabled);
             let pwm_nolight = emu.frontlight_pwm_count;

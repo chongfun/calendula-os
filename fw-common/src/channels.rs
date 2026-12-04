@@ -94,6 +94,13 @@ pub fn latest_frontlight_change() -> Option<(u8, u8)> {
     Some((packed as u8, (packed >> 8) as u8))
 }
 
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(all(test, feature = "touch-ui"))]
 pub(crate) fn clear_frontlight_change_for_test() {
     FRONTLIGHT_CHANGE.store(0, portable_atomic::Ordering::Release);
@@ -146,7 +153,13 @@ pub fn latest_frontlight_pwm() -> FrontlightPwmTarget {
 }
 
 #[cfg(feature = "touch-ui")]
-pub async fn wait_frontlight_pwm_change(applied_generation: u32) -> FrontlightPwmTarget {
+pub async fn wait_frontlight_pwm_change(
+    applied_generation: u32,
+    asleep: bool,
+) -> FrontlightPwmTarget {
+    if asleep {
+        return core::future::pending().await;
+    }
     loop {
         let current = latest_frontlight_pwm();
         if current.generation != 0 && current.generation != applied_generation {
@@ -197,6 +210,10 @@ impl FrontlightHardwareTracker {
 
     pub const fn applied_pair(&self) -> Option<(u8, u8)> {
         self.applied_pair
+    }
+
+    pub const fn is_asleep(&self) -> bool {
+        self.asleep
     }
 
     pub const fn effective_pair(&self, live: FrontlightPwmTarget) -> Option<(u8, u8)> {
@@ -875,12 +892,14 @@ mod tests {
 
     #[test]
     fn upload_teardown_uses_latest_settings_not_earlier_toggle() {
+        let _guard = test_global_lock();
         // A Home-key toggle is followed by brightness/warmth edits in
         // Settings before the upload session terminates and writes LIGHTA/B.
         note_frontlight_change(25, 0);
         assert_eq!(latest_frontlight_change(), Some((25, 0)));
         note_frontlight_change(75, 50);
         assert_eq!(latest_frontlight_change(), Some((75, 50)));
+        FRONTLIGHT_CHANGE.store(0, portable_atomic::Ordering::Release);
     }
 
     #[test]
@@ -1082,5 +1101,45 @@ mod tests {
         tracker.exit_sleep();
         assert_eq!(tracker.sync_from_live(live3), Some((50, 75)));
         assert_eq!(tracker.effective_pair(live3), Some((50, 75)));
+
+        // Finding #8 sequence: older queued Render(25, 0) preserves edge-slide PWM (50, 0),
+        // then later Settings update publishes live PWM (75, 0) and Render(75, 0) applies (75, 0).
+        let mut t2 = FrontlightHardwareTracker::new();
+        assert_eq!(
+            t2.reconcile_for_render(25, 0, FrontlightPwmTarget::default()),
+            (25, 0)
+        );
+        let after_slide = FrontlightPwmTarget {
+            generation: 1,
+            brightness: 50,
+            warmth: 0,
+        };
+        assert_eq!(t2.sync_from_live(after_slide), Some((50, 0)));
+        // Older queued render with (25, 0) cannot roll back (50, 0).
+        assert_eq!(t2.reconcile_for_render(25, 0, after_slide), (50, 0));
+        // Later Settings change publishes live PWM gen=2 (75, 0) before Render(75, 0).
+        let after_settings = FrontlightPwmTarget {
+            generation: 2,
+            brightness: 75,
+            warmth: 0,
+        };
+        assert_eq!(t2.sync_from_live(after_settings), Some((75, 0)));
+        assert_eq!(t2.reconcile_for_render(75, 0, after_settings), (75, 0));
+
+        // While asleep, wait_frontlight_pwm_change stays Pending even if a new PWM generation exists.
+        t2.enter_sleep();
+        let gen3 = FrontlightPwmTarget {
+            generation: 3,
+            brightness: 100,
+            warmth: 0,
+        };
+        use core::future::Future as _;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut sleep_wait = core::pin::pin!(wait_frontlight_pwm_change(
+            t2.applied_generation(),
+            t2.is_asleep()
+        ));
+        assert!(sleep_wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(t2.sync_from_live(gen3), None);
     }
 }

@@ -309,6 +309,7 @@ mod tests {
 
     #[test]
     fn contact_veto_gates_idle_sleep_only() {
+        let _guard = crate::channels::test_global_lock();
         set_touch_contact_veto(true);
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Explicit));

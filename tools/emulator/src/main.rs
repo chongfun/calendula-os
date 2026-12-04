@@ -906,6 +906,10 @@ impl Emulator {
     /// gone, and the boot's scan relists the root. Applied straight to the state, with no render
     /// of its own: the wake paints once, as the device's boot does.
     fn forget_what_a_boot_loses(&mut self) {
+        let touch_config = self.touch.config();
+        self.touch = TouchRecognizer::with_config(touch_config).unwrap_or_default();
+        self.down_hit_map = None;
+        self.edge_slide = EdgeSlideSession::new();
         self.state.view = app_core::AppView::Home;
         self.state.selection = 0;
         self.state.touch_viewport_start = 0;
@@ -5641,6 +5645,8 @@ mod tests {
             // frontlight_available = false disables edge slides on bare Reading.
             let open_read = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
             tap_center(&mut emu, open_read, &mut clock);
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert!(emu.displayed_hit_map().edge_slide_enabled);
             emu.set_frontlight_available(false);
             assert!(!emu.displayed_hit_map().edge_slide_enabled);
             let pwm_nolight = emu.frontlight_pwm_count();

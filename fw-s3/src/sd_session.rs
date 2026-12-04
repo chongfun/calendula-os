@@ -830,7 +830,10 @@ async fn serve_uploads<
                 UPLOAD_BEGINS.receive(),
                 select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
             ),
-            fw_common::wait_frontlight_pwm_change(frontlight_tracker.applied_generation()),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {
@@ -1173,7 +1176,10 @@ async fn next_upload_chunk(
                 UPLOAD_CHUNKS.receive(),
                 select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
             ),
-            fw_common::wait_frontlight_pwm_change(frontlight_tracker.applied_generation()),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {
@@ -1251,7 +1257,10 @@ async fn refuse_uploads_until_exit(
                 UPLOAD_BEGINS.receive(),
                 select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
             ),
-            fw_common::wait_frontlight_pwm_change(frontlight_tracker.applied_generation()),
+            fw_common::wait_frontlight_pwm_change(
+                frontlight_tracker.applied_generation(),
+                frontlight_tracker.is_asleep(),
+            ),
         )
         .await
         {

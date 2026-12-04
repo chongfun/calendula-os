@@ -1301,6 +1301,7 @@ struct ActiveEdgeSlide {
     contact: ContactIdentity,
     side: EdgeSide,
     start_value: u8,
+    start_remembered_brightness: u8,
     changed: bool,
 }
 
@@ -1378,6 +1379,7 @@ impl EdgeSlideSession {
                         contact: event.contact,
                         side: event.side,
                         start_value,
+                        start_remembered_brightness: state.frontlight_saved_brightness,
                         changed: false,
                     });
                 }
@@ -1421,6 +1423,7 @@ impl EdgeSlideSession {
                         contact: event.contact,
                         side: event.side,
                         start_value,
+                        start_remembered_brightness: state.frontlight_saved_brightness,
                         changed: false,
                     });
                 }
@@ -1452,6 +1455,7 @@ impl EdgeSlideSession {
         if self.last_finalized == Some(batch.contact) {
             return EdgeSlideEffect::NONE;
         }
+        let entry_pair = (state.frontlight_brightness, state.frontlight_warmth);
         let mut combined = EdgeSlideEffect::NONE;
         if let Some(active) = self.active {
             if active.contact != batch.contact {
@@ -1497,6 +1501,9 @@ impl EdgeSlideSession {
             );
             Self::merge_effect(&mut combined, eff);
         }
+        if (state.frontlight_brightness, state.frontlight_warmth) == entry_pair {
+            combined.pwm_changed = None;
+        }
         combined
     }
 
@@ -1521,10 +1528,16 @@ impl EdgeSlideSession {
         let slide = self.active.as_mut()?;
         let target = edge_slide_target(slide.side, slide.start_value, total_dy);
         let before = (state.frontlight_brightness, state.frontlight_warmth);
-        let updated = match slide.side {
+        let mut updated = match slide.side {
             EdgeSide::Left => state.set_frontlight_brightness(target),
             EdgeSide::Right => state.set_frontlight_warmth(target),
         };
+        if slide.side == EdgeSide::Left
+            && slide.start_value == 0
+            && updated.frontlight_brightness == 0
+        {
+            updated.frontlight_saved_brightness = slide.start_remembered_brightness;
+        }
         let after = (updated.frontlight_brightness, updated.frontlight_warmth);
         if after == before {
             return None;
@@ -2694,7 +2707,8 @@ mod tests {
         assert!(eff.ended);
         assert!(!session.is_active());
 
-        // No-op slide (moves out then returns to start before lift) emits 0 finalized save!
+        // No-op slide (moves out then returns to start before lift) emits 0 finalized save
+        // and suppresses redundant PWM publication when entry == exit!
         let c2 = ContactIdentity {
             id: 2,
             frame_epoch: 10,
@@ -2710,10 +2724,47 @@ mod tests {
             },
             true,
         );
-        assert_eq!(eff.pwm_changed, Some((25, 50)));
+        assert_eq!(eff.pwm_changed, None);
         assert_eq!(eff.finalized_save, None);
         assert!(eff.ended);
         assert_eq!(state.frontlight_brightness, 25);
+
+        // Starting from Off (0%) with remembered 75%, stepping up to 10% and returning
+        // to 0% before lift must preserve remembered brightness = 75%.
+        state = state
+            .set_frontlight_brightness(75)
+            .set_frontlight_brightness(0);
+        assert_eq!(state.frontlight_saved_brightness, 75);
+        let c2b = ContactIdentity {
+            id: 12,
+            frame_epoch: 10,
+        };
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c2b,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind: EdgeSlideKind::Start,
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((10, 50)));
+        assert_eq!(state.frontlight_saved_brightness, 10);
+        let eff = session.apply_event(
+            &mut state,
+            EdgeSlideEvent {
+                contact: c2b,
+                side: EdgeSide::Left,
+                total_dy: 0,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((0, 50)));
+        assert_eq!(eff.finalized_save, None);
+        assert_eq!(state.frontlight_brightness, 0);
+        assert_eq!(state.frontlight_saved_brightness, 75);
 
         // Warming when brightness == 0 updates warmth but keeps brightness == 0 (never turns light on).
         state = state.set_frontlight(0, 25);

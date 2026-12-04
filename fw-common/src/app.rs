@@ -101,6 +101,8 @@ async fn run_inner(
     // A late frontlight restore must not undo settings changed while boot
     // storage was still loading. Only user edits set this one-way guard.
     let mut frontlight_changed_since_boot = false;
+    #[cfg(feature = "touch-ui")]
+    let mut deferred_frontlight_restore: Option<(u8, u8)> = None;
     // Compile-time dev credentials name the network immediately; the
     // display task's boot probe of /READER/WIFI.BIN arrives later and
     // overrides, matching the wifi task's stored-beats-built-in order.
@@ -235,9 +237,11 @@ async fn run_inner(
                 }
                 Either4::Fourth(()) => {
                     drain_edge_slide_mailbox(
+                        ctx,
                         &mut state,
                         &mut edge_slide_session,
                         &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
                         &mut pending_storage,
                         rendering,
                         render_pending,
@@ -361,9 +365,11 @@ async fn run_inner(
                 ) {
                     #[cfg(feature = "touch-ui")]
                     drain_edge_slide_mailbox(
+                        ctx,
                         &mut state,
                         &mut edge_slide_session,
                         &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
                         &mut pending_storage,
                         rendering,
                         render_pending,
@@ -379,9 +385,11 @@ async fn run_inner(
                 // Drain and settle any queued edge-slide motion and terminal
                 // before handling Power, Home, ToggleFrontlight, or touch taps.
                 drain_edge_slide_mailbox(
+                    ctx,
                     &mut state,
                     &mut edge_slide_session,
                     &mut frontlight_changed_since_boot,
+                    &mut deferred_frontlight_restore,
                     &mut pending_storage,
                     rendering,
                     render_pending,
@@ -427,9 +435,11 @@ async fn run_inner(
                 #[cfg(feature = "touch-ui")]
                 if edge_slide_session.is_active() {
                     force_finalize_edge_slide(
-                        &state,
+                        ctx,
+                        &mut state,
                         &mut edge_slide_session,
                         &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
                         &mut pending_storage,
                     );
                 }
@@ -448,10 +458,13 @@ async fn run_inner(
                         // been restored from the card after boot.
                         frontlight_changed_since_boot = true;
                         #[cfg(feature = "touch-ui")]
-                        crate::publish_frontlight_pwm(
-                            state.frontlight_brightness,
-                            state.frontlight_warmth,
-                        );
+                        {
+                            deferred_frontlight_restore = None;
+                            crate::publish_frontlight_pwm(
+                                state.frontlight_brightness,
+                                state.frontlight_warmth,
+                            );
+                        }
                         dispatch_frontlight_change(&mut pending_storage, &state);
                         if state.view == AppView::Settings {
                             if rendering {
@@ -587,10 +600,13 @@ async fn run_inner(
                 if frontlight_values_changed(&previous, &state) {
                     frontlight_changed_since_boot = true;
                     #[cfg(feature = "touch-ui")]
-                    crate::publish_frontlight_pwm(
-                        state.frontlight_brightness,
-                        state.frontlight_warmth,
-                    );
+                    {
+                        deferred_frontlight_restore = None;
+                        crate::publish_frontlight_pwm(
+                            state.frontlight_brightness,
+                            state.frontlight_warmth,
+                        );
+                    }
                     dispatch_frontlight_change(&mut pending_storage, &state);
                     dispatched_any_command = true;
                 }
@@ -852,12 +868,7 @@ async fn run_inner(
                 // edit must not reverse that user's frontlight choice.
                 // A stale or abandoned ChaptersLoaded must not overwrite reader
                 // state or draw an outdated chapter list over a newer request.
-                #[cfg(feature = "touch-ui")]
-                let ignore_light_restore =
-                    frontlight_changed_since_boot || edge_slide_session.is_active();
-                #[cfg(not(feature = "touch-ui"))]
-                let ignore_light_restore = frontlight_changed_since_boot;
-                if ignore_stale_frontlight_restore(ignore_light_restore, &event)
+                if ignore_stale_frontlight_restore(frontlight_changed_since_boot, &event)
                     || chapter_touch_fence.ignore_stale_chapters_loaded(
                         state.view,
                         state.book_id,
@@ -865,6 +876,13 @@ async fn run_inner(
                     )
                 {
                     continue;
+                }
+                #[cfg(feature = "touch-ui")]
+                if let crate::LibraryEvent::FrontlightRestored { brightness, warmth } = event {
+                    if edge_slide_session.is_active() {
+                        deferred_frontlight_restore = Some((brightness, warmth));
+                        continue;
+                    }
                 }
                 let rendered = handle_library_event(
                     ctx,
@@ -895,9 +913,11 @@ async fn run_inner(
                     && (rendered || !state.touch_edge_slide_eligible())
                 {
                     force_finalize_edge_slide(
-                        &state,
+                        ctx,
+                        &mut state,
                         &mut edge_slide_session,
                         &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
                         &mut pending_storage,
                     );
                 }
@@ -914,9 +934,11 @@ async fn run_inner(
                 #[cfg(feature = "touch-ui")]
                 if edge_slide_session.is_active() && !state.touch_edge_slide_eligible() {
                     force_finalize_edge_slide(
-                        &state,
+                        ctx,
+                        &mut state,
                         &mut edge_slide_session,
                         &mut frontlight_changed_since_boot,
+                        &mut deferred_frontlight_restore,
                         &mut pending_storage,
                     );
                 }
@@ -1847,11 +1869,33 @@ fn edge_slide_frame_eligible(
 }
 
 #[cfg(feature = "touch-ui")]
+fn apply_deferred_frontlight_restore(
+    ctx: ReducerContext,
+    state: &mut ReaderState,
+    frontlight_changed_since_boot: bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
+) {
+    let Some((brightness, warmth)) = deferred_frontlight_restore.take() else {
+        return;
+    };
+    if frontlight_changed_since_boot || !state.frontlight_available {
+        return;
+    }
+    *state = state.apply_library_event(
+        ctx,
+        crate::LibraryEvent::FrontlightRestored { brightness, warmth },
+    );
+    crate::publish_frontlight_pwm(state.frontlight_brightness, state.frontlight_warmth);
+}
+
+#[cfg(feature = "touch-ui")]
 #[allow(clippy::too_many_arguments)]
 fn drain_edge_slide_mailbox(
+    ctx: ReducerContext,
     state: &mut ReaderState,
     session: &mut app_core::touch::EdgeSlideSession,
     frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
     pending_storage: &mut ParkedStorage,
     rendering: bool,
     render_pending: bool,
@@ -1876,28 +1920,49 @@ fn drain_edge_slide_mailbox(
         let effect = session.apply_batch(state, batch, frame_eligible);
         if let Some((brightness, warmth)) = effect.pwm_changed {
             *frontlight_changed_since_boot = true;
+            *deferred_frontlight_restore = None;
             crate::publish_frontlight_pwm(brightness, warmth);
             let seq = crate::note_power_activity(state.view);
             let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
         }
         if effect.finalized_save.is_some() {
             *frontlight_changed_since_boot = true;
+            *deferred_frontlight_restore = None;
             dispatch_frontlight_change(pending_storage, state);
+        }
+        if effect.ended && !session.is_active() {
+            apply_deferred_frontlight_restore(
+                ctx,
+                state,
+                *frontlight_changed_since_boot,
+                deferred_frontlight_restore,
+            );
         }
     }
 }
 
 #[cfg(feature = "touch-ui")]
 fn force_finalize_edge_slide(
-    state: &ReaderState,
+    ctx: ReducerContext,
+    state: &mut ReaderState,
     session: &mut app_core::touch::EdgeSlideSession,
     frontlight_changed_since_boot: &mut bool,
+    deferred_frontlight_restore: &mut Option<(u8, u8)>,
     pending_storage: &mut ParkedStorage,
 ) {
     let effect = session.force_finalize(state);
     if effect.finalized_save.is_some() {
         *frontlight_changed_since_boot = true;
+        *deferred_frontlight_restore = None;
         dispatch_frontlight_change(pending_storage, state);
+    }
+    if effect.ended {
+        apply_deferred_frontlight_restore(
+            ctx,
+            state,
+            *frontlight_changed_since_boot,
+            deferred_frontlight_restore,
+        );
     }
 }
 

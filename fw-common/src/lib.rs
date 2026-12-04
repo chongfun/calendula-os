@@ -51,6 +51,7 @@ mod tests {
     // exercise local state, so parallel test execution cannot consume these.
     #[test]
     fn boot_waits_for_storage_and_emits_a_home_frame_after_the_answer() {
+        let _global_guard = channels::test_global_lock();
         log::install(|args| {
             use core::fmt::Write;
             writeln!(LOG.lock().unwrap(), "{args}").unwrap();
@@ -1173,6 +1174,147 @@ mod tests {
                 brightness: 100,
                 warmth: 75,
             })
+        );
+        drain_all_fw_common_channels();
+
+        // 6. Boot into built-in guide before FrontlightRestored arrives:
+        //    unchanged slide during restore defers and applies restore on lift;
+        //    changed slide during restore discards restore.
+        let mut task_defer = pin!(app::run_with_input_model(
+            None,
+            true,
+            false,
+            UiInputModel::TouchFirst
+        ));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert!(matches!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::LoadCatalogCache)
+        ));
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 80,
+            })
+            .unwrap();
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 1,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+        let mut hmap = HitMap::EMPTY;
+        hmap.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Home,
+            TouchModal::None,
+        );
+        publish_touch_frame(&hmap);
+        let home_ep = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenView(AppView::Reading),
+                frame_epoch: home_ep,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        let _ = DISPLAY_COMMANDS.try_receive().unwrap();
+        let ep_read = publish_reading_hit_map(true);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        while STORAGE_COMMANDS.try_receive().is_ok() {}
+        while POWER_EVENTS.try_receive().is_ok() {}
+
+        // Start a downward slide at 0% (no change yet -> active session, unchanged).
+        let c_noop = ContactIdentity {
+            id: 90,
+            frame_epoch: ep_read,
+        };
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_noop,
+            side: EdgeSide::Left,
+            total_dy: 24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        // Late FrontlightRestored arrives during unchanged session -> deferred, not applied yet.
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::FrontlightRestored {
+                brightness: 25,
+                warmth: 50,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(latest_frontlight_pwm().generation, 0);
+
+        // Lifting without accepting a change applies the deferred restore!
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_noop,
+            side: EdgeSide::Left,
+            total_dy: 24,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        let pwm_after_defer = latest_frontlight_pwm();
+        assert_ne!(pwm_after_defer.generation, 0);
+        assert_eq!(
+            (pwm_after_defer.brightness, pwm_after_defer.warmth),
+            (25, 50)
+        );
+
+        // Now start another slide BEFORE a second FrontlightRestored arrives, accept a change,
+        // and verify the deferred restore is discarded instead of overwriting the user's change.
+        let c_edit = ContactIdentity {
+            id: 91,
+            frame_epoch: ep_read,
+        };
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_edit,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::Start,
+        }));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(
+            (
+                latest_frontlight_pwm().brightness,
+                latest_frontlight_pwm().warmth
+            ),
+            (50, 50)
+        );
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::FrontlightRestored {
+                brightness: 10,
+                warmth: 0,
+            })
+            .unwrap();
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert!(publish_edge_slide_event(EdgeSlideEvent {
+            contact: c_edit,
+            side: EdgeSide::Left,
+            total_dy: -24,
+            kind: EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        }));
+        assert!(matches!(task_defer.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(
+            (
+                latest_frontlight_pwm().brightness,
+                latest_frontlight_pwm().warmth
+            ),
+            (50, 50)
         );
         drain_all_fw_common_channels();
     }

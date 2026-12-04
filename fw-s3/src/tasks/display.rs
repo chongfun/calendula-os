@@ -162,7 +162,10 @@ pub async fn run(
                 .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
                 match select(
-                    fw_common::wait_frontlight_pwm_change(frontlight_tracker.applied_generation()),
+                    fw_common::wait_frontlight_pwm_change(
+                        frontlight_tracker.applied_generation(),
+                        frontlight_tracker.is_asleep(),
+                    ),
                     select5(
                         DISPLAY_COMMANDS.receive(),
                         storage_command_while_free(owed_rescan.is_some()),
@@ -202,7 +205,10 @@ pub async fn run(
             .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
             match select(
-                fw_common::wait_frontlight_pwm_change(frontlight_tracker.applied_generation()),
+                fw_common::wait_frontlight_pwm_change(
+                    frontlight_tracker.applied_generation(),
+                    frontlight_tracker.is_asleep(),
+                ),
                 select5(
                     DISPLAY_COMMANDS.receive(),
                     storage_command_while_free(owed_rescan.is_some()),
