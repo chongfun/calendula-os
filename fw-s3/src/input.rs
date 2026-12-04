@@ -318,6 +318,7 @@ fn emit_button(button: Button, last_battery: Option<(u16, u8)>) {
 fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u8)>) {
     let (mv, soc) = last_battery.unwrap_or((FALLBACK_BATTERY_MV, FALLBACK_BATTERY_SOC));
     if ctx.input_model == app_core::UiInputModel::TouchFirst {
+        let _ = fw_common::latch_active_type_relayout_dismissal_from_home();
         esp_println::println!(
             "s3-touch: home_key touch_first home_tap view={:?}",
             ctx.view
@@ -356,6 +357,13 @@ fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
     let meta = fw_common::published_touch_frame_meta();
     if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
         return;
+    }
+    if action == UiAction::DismissReadingOverlay
+        && meta.modal == app_core::touch::TouchModal::TypeSheet
+    {
+        if let Some(req_id) = meta.type_relayout_request_id {
+            let _ = fw_common::latch_type_relayout_dismissal(req_id);
+        }
     }
     fw_common::note_button_press();
     fw_common::note_physical_input_activity(view);

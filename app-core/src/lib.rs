@@ -833,6 +833,11 @@ impl ReadingOverlay {
         matches!(self, Self::TouchHub)
     }
 
+    /// Returns `true` when the touch-first reading type sheet is open.
+    pub const fn is_touch_type_sheet(self) -> bool {
+        matches!(self, Self::TouchTypeSheet)
+    }
+
     /// Keep only a reading overlay that this input model can operate.
     #[cfg(feature = "touch-ui")]
     const fn for_input_model(self, model: UiInputModel) -> Self {
@@ -858,6 +863,7 @@ impl TouchReadingHubCaps {
     pub const CHAPTER_COUNT_KNOWN: u8 = 1 << 2;
     pub const PLACE_PENDING: u8 = 1 << 3;
     pub const READING_SURFACE_USABLE: u8 = 1 << 4;
+    pub const RELAYOUT_PENDING: u8 = 1 << 5;
 
     pub const EMPTY: Self = Self(0);
 
@@ -890,6 +896,19 @@ impl TouchReadingHubCaps {
             self.0 &= !Self::READING_SURFACE_USABLE;
         }
         self
+    }
+
+    pub const fn with_relayout_pending(mut self, pending: bool) -> Self {
+        if pending {
+            self.0 |= Self::RELAYOUT_PENDING;
+        } else {
+            self.0 &= !Self::RELAYOUT_PENDING;
+        }
+        self
+    }
+
+    pub const fn relayout_pending(self) -> bool {
+        (self.0 & Self::RELAYOUT_PENDING) != 0
     }
 
     pub const fn can_prev_chapter(self) -> bool {
@@ -1328,6 +1347,8 @@ pub enum OpenHoldKind {
     OpenBook,
     #[cfg(feature = "touch-ui")]
     JumpChapter,
+    #[cfg(feature = "touch-ui")]
+    TypeRelayout,
 }
 
 /// What the app holds while a dispatched command is in flight.
@@ -1358,13 +1379,32 @@ pub fn open_hold(command: &StorageCommand, previous: &ReaderState) -> OpenHold {
         StorageCommand::OpenBook {
             request_id,
             book_id,
+            #[cfg(feature = "touch-ui")]
+            resolve_place,
             ..
-        } => OpenHold {
-            opening_book: Some(*book_id),
-            opening_request_tag: Some(loaded_request_tag(*request_id)),
-            rollback: command.open_may_refuse().then(|| previous.open_rollback()),
-            kind: Some(OpenHoldKind::OpenBook),
-        },
+        } => {
+            #[cfg(feature = "touch-ui")]
+            let kind = Some(
+                if *resolve_place
+                    && previous.input_model == UiInputModel::TouchFirst
+                    && previous.view == AppView::Reading
+                    && previous.reading_overlay == ReadingOverlay::TouchTypeSheet
+                    && previous.book_id == *book_id
+                {
+                    OpenHoldKind::TypeRelayout
+                } else {
+                    OpenHoldKind::OpenBook
+                },
+            );
+            #[cfg(not(feature = "touch-ui"))]
+            let kind = Some(OpenHoldKind::OpenBook);
+            OpenHold {
+                opening_book: Some(*book_id),
+                opening_request_tag: Some(loaded_request_tag(*request_id)),
+                rollback: command.open_may_refuse().then(|| previous.open_rollback()),
+                kind,
+            }
+        }
         #[cfg(feature = "touch-ui")]
         StorageCommand::JumpChapter {
             request_id,
@@ -3884,6 +3924,8 @@ pub struct ReaderState {
     #[cfg(feature = "touch-ui")]
     pub touch_place_pending: bool,
     #[cfg(feature = "touch-ui")]
+    pub touch_relayout_pending: bool,
+    #[cfg(feature = "touch-ui")]
     pub touch_chapter_jump_seq: u16,
     #[cfg(feature = "touch-ui")]
     pub builtin_chapter_count: u8,
@@ -3988,6 +4030,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_place_pending: false,
             #[cfg(feature = "touch-ui")]
+            touch_relayout_pending: false,
+            #[cfg(feature = "touch-ui")]
             touch_chapter_jump_seq: 0,
             #[cfg(feature = "touch-ui")]
             builtin_chapter_count: 0,
@@ -4014,7 +4058,15 @@ impl ReaderState {
     pub const fn with_input_model(mut self, input_model: UiInputModel) -> Self {
         self.input_model = input_model;
         self.reading_overlay = self.reading_overlay.for_input_model(input_model);
+        if !matches!(input_model, UiInputModel::TouchFirst) {
+            self.touch_relayout_pending = false;
+        }
         self
+    }
+
+    #[cfg(feature = "touch-ui")]
+    pub fn set_touch_relayout_pending(&mut self, pending: bool) {
+        self.touch_relayout_pending = pending;
     }
 
     /// The saved network's name; empty when none is saved.
@@ -4077,6 +4129,9 @@ impl ReaderState {
         };
         #[cfg(feature = "touch-ui")]
         {
+            if next.view != AppView::Reading {
+                next.touch_relayout_pending = false;
+            }
             if !ReaderSource::from_book_id(next.book_id).is_sd() {
                 next.touch_place_pending = false;
             }
@@ -4159,7 +4214,10 @@ impl ReaderState {
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    if next.book_unreadable() || next.read_request_pending {
+                    if next.book_unreadable()
+                        || next.read_request_pending
+                        || next.touch_relayout_pending
+                    {
                         return next;
                     }
                     match self.reading_overlay {
@@ -4185,7 +4243,10 @@ impl ReaderState {
                         next.invalidate_stale_reading_session(ctx);
                         return next;
                     }
-                    if next.book_unreadable() || next.read_request_pending {
+                    if next.book_unreadable()
+                        || next.read_request_pending
+                        || next.touch_relayout_pending
+                    {
                         return next;
                     }
                     match self.reading_overlay {
@@ -4228,6 +4289,9 @@ impl ReaderState {
                 next.reading_overlay = ReadingOverlay::None;
                 return next;
             }
+            if next.touch_relayout_pending {
+                return next;
+            }
             next.view = AppView::Home;
             next.selection = 0;
             next.touch_viewport_start = 0;
@@ -4245,13 +4309,15 @@ impl ReaderState {
             AppView::Home => self,
             AppView::Reading => {
                 match self.reading_overlay {
-                    ReadingOverlay::TouchTypeSheet => {
-                        self.reading_overlay = ReadingOverlay::TouchHub;
-                    }
-                    ReadingOverlay::TouchHub | ReadingOverlay::BezelSheet => {
+                    ReadingOverlay::TouchTypeSheet
+                    | ReadingOverlay::TouchHub
+                    | ReadingOverlay::BezelSheet => {
                         self.reading_overlay = ReadingOverlay::None;
                     }
                     ReadingOverlay::None => {
+                        if self.touch_relayout_pending {
+                            return self;
+                        }
                         self.view = AppView::Home;
                         self.selection = 0;
                         self.touch_viewport_start = 0;
@@ -4946,6 +5012,7 @@ impl ReaderState {
                     #[cfg(feature = "touch-ui")]
                     {
                         self.touch_place_pending = false;
+                        self.touch_relayout_pending = false;
                     }
                 }
             }
@@ -5141,6 +5208,7 @@ impl ReaderState {
                         self.active_book_epoch = Some(catalog_epoch);
                         self.library_return_origin = ReturnOrigin::Home;
                         self.touch_place_pending = false;
+                        self.touch_relayout_pending = false;
                     }
                     // What Confirm used to do the moment it was pressed, now
                     // that the row has a catalog number. The transition into
@@ -5244,6 +5312,7 @@ impl ReaderState {
                         .is_sd()
                         .then_some(catalog_epoch);
                     self.touch_place_pending = false;
+                    self.touch_relayout_pending = false;
                 }
                 if self.catalog_epoch == 0 && catalog_epoch != 0 {
                     self.catalog_epoch = catalog_epoch;
@@ -5542,10 +5611,15 @@ impl ReaderState {
     /// `None` outside Reading, for the built-in book, while a turn already
     /// waits for its page, on the last page.
     pub fn next_page_request(self, ctx: ReducerContext) -> Option<RenderRequest> {
+        #[cfg(feature = "touch-ui")]
+        let relayout_pending = self.touch_relayout_pending;
+        #[cfg(not(feature = "touch-ui"))]
+        let relayout_pending = false;
         if self.view != AppView::Reading
             || !self.reading_overlay.is_none()
             || !ReaderSource::from_book_id(self.book_id).is_sd()
             || self.read_request_pending
+            || relayout_pending
         {
             return None;
         }
@@ -5659,6 +5733,7 @@ impl ReaderState {
             };
             self.reading_overlay = rollback.reading_overlay.for_input_model(self.input_model);
             self.touch_place_pending = rollback.touch_place_pending;
+            self.touch_relayout_pending = false;
             if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Library {
                 self.selection = self.selection.min(self.library_count.saturating_sub(1));
                 self.touch_viewport_start = clamp_page_start(
@@ -5720,6 +5795,7 @@ impl ReaderState {
         self.reading_overlay = ReadingOverlay::None;
         self.unreadable_book = Some(self.book_id);
         self.read_request_pending = false;
+        self.touch_relayout_pending = false;
         if self.has_stale_touch_sd_book() {
             self.invalidate_stale_reading_session(ctx);
         }
@@ -5728,8 +5804,11 @@ impl ReaderState {
     /// Authoritative `TouchHub` chapter-navigation and progress capability flags.
     #[cfg(feature = "touch-ui")]
     pub fn touch_reading_hub_caps(&self) -> TouchReadingHubCaps {
+        let relayout_pending = self.view == AppView::Reading && self.touch_relayout_pending;
         if !ReaderSource::from_book_id(self.book_id).is_sd() {
-            let usable = !self.book_unreadable() && !self.read_request_pending;
+            let usable = !self.book_unreadable()
+                && !self.read_request_pending
+                && !self.touch_relayout_pending;
             let has_next = self.builtin_chapter_count == 0
                 || self.chapter + 1 < u16::from(self.builtin_chapter_count);
             return TouchReadingHubCaps::new(
@@ -5738,12 +5817,15 @@ impl ReaderState {
                 true,
                 false,
             )
-            .with_reading_surface_usable(usable);
+            .with_reading_surface_usable(usable)
+            .with_relayout_pending(relayout_pending);
         }
         let surface_usable = !self.book_unreadable()
             && !self.has_stale_touch_sd_book()
+            && self.active_book_epoch.is_some()
             && !self.read_request_pending
             && !self.touch_place_pending
+            && !self.touch_relayout_pending
             && self.sd_page_count > 0;
         let usable =
             surface_usable && self.sd_chapter_count > 0 && self.chapter < self.sd_chapter_count;
@@ -5754,6 +5836,7 @@ impl ReaderState {
             self.touch_place_pending,
         )
         .with_reading_surface_usable(surface_usable)
+        .with_relayout_pending(relayout_pending)
     }
 
     /// Whether `self` currently permits vertical outer-edge frontlight slides
@@ -5767,6 +5850,7 @@ impl ReaderState {
             && !self.read_request_pending
             && !self.book_unreadable()
             && !self.touch_place_pending
+            && !self.touch_relayout_pending
             && (!ReaderSource::from_book_id(self.book_id).is_sd()
                 || (!self.has_stale_touch_sd_book() && self.sd_page_count > 0))
     }
@@ -5789,6 +5873,7 @@ impl ReaderState {
         let is_sd = ReaderSource::from_book_id(self.book_id).is_sd();
         if self.book_unreadable()
             || self.read_request_pending
+            || self.touch_relayout_pending
             || (is_sd && self.touch_place_pending)
         {
             return self;
@@ -5906,6 +5991,7 @@ impl ReaderState {
         self.settings_return_origin = ReturnOrigin::Home;
         self.reading_overlay = ReadingOverlay::None;
         self.touch_place_pending = false;
+        self.touch_relayout_pending = false;
         self.read_request_pending = false;
         if matches!(self.view, AppView::Reading | AppView::Chapters) {
             self.library_menu = LibraryMenu::None;
@@ -6322,6 +6408,24 @@ impl ReaderState {
 
     #[cfg(feature = "touch-ui")]
     fn open_touch_view(self, ctx: ReducerContext, target: AppView) -> Self {
+        if self.view == AppView::Reading && self.input_model == UiInputModel::TouchFirst {
+            if self.touch_relayout_pending {
+                return self;
+            }
+            if self.reading_overlay == ReadingOverlay::TouchTypeSheet {
+                if self.has_stale_touch_sd_book() {
+                    let mut invalidated = self;
+                    invalidated.invalidate_stale_reading_session(ctx);
+                    return invalidated;
+                }
+                if target != AppView::Settings
+                    || self.book_unreadable()
+                    || self.read_request_pending
+                {
+                    return self;
+                }
+            }
+        }
         let mut next = self;
         let from_reading = self.view == AppView::Reading;
         next.reading_overlay = ReadingOverlay::None;
@@ -6426,18 +6530,24 @@ impl ReaderState {
                     || key != SettingKey::FrontButtons);
         }
         if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
-            return matches!(
-                key,
-                SettingKey::FontFamily
-                    | SettingKey::FontSize
-                    | SettingKey::FontWeight
-                    | SettingKey::LineSpacing
-                    | SettingKey::Alignment
-                    | SettingKey::RefreshPolicy
-            ) || (matches!(
-                key,
-                SettingKey::FrontlightBrightness | SettingKey::FrontlightWarmth
-            ) && self.frontlight_available);
+            let sd_ok = !ReaderSource::from_book_id(self.book_id).is_sd()
+                || (!self.has_stale_touch_sd_book()
+                    && self.active_book_epoch.is_some()
+                    && !self.touch_place_pending
+                    && self.sd_page_count > 0);
+            return self.input_model == UiInputModel::TouchFirst
+                && !self.book_unreadable()
+                && !self.read_request_pending
+                && !self.touch_relayout_pending
+                && sd_ok
+                && matches!(
+                    key,
+                    SettingKey::FontFamily
+                        | SettingKey::FontSize
+                        | SettingKey::FontWeight
+                        | SettingKey::LineSpacing
+                        | SettingKey::Alignment
+                );
         }
         false
     }
@@ -6611,6 +6721,14 @@ impl ReaderState {
             }
             touch::UiAction::Home => {
                 let mut next = self;
+                if next.view == AppView::Reading
+                    && (next.reading_overlay.is_touch_type_sheet() || next.touch_relayout_pending)
+                {
+                    if next.reading_overlay.is_touch_type_sheet() {
+                        next.reading_overlay = ReadingOverlay::None;
+                    }
+                    return next;
+                }
                 if next.view == AppView::Wireless && next.sync_status == SyncStatus::ForgetPending {
                     next.sync_status = SyncStatus::Idle;
                     return next;
@@ -6641,6 +6759,7 @@ impl ReaderState {
                             (self.reading_overlay.is_none() || self.reading_overlay.is_touch_hub())
                                 && !self.book_unreadable()
                                 && !self.read_request_pending
+                                && !self.touch_relayout_pending
                         }
                         UiInputModel::BezelKeys => self.reading_overlay.is_none(),
                     };
@@ -6671,6 +6790,7 @@ impl ReaderState {
                             (self.reading_overlay.is_none() || self.reading_overlay.is_touch_hub())
                                 && !self.book_unreadable()
                                 && !self.read_request_pending
+                                && !self.touch_relayout_pending
                         }
                         UiInputModel::BezelKeys => self.reading_overlay.is_none(),
                     };
@@ -6703,11 +6823,18 @@ impl ReaderState {
                 let mut next = self;
                 if self.view == AppView::Reading {
                     let allowed = match self.input_model {
-                        UiInputModel::TouchFirst => {
-                            overlay == ReadingOverlay::TouchHub
-                                && !self.book_unreadable()
-                                && !self.read_request_pending
-                        }
+                        UiInputModel::TouchFirst => match overlay {
+                            ReadingOverlay::TouchHub => {
+                                !self.book_unreadable()
+                                    && !self.read_request_pending
+                                    && !self.touch_relayout_pending
+                            }
+                            ReadingOverlay::TouchTypeSheet => {
+                                self.reading_overlay == ReadingOverlay::TouchHub
+                                    && self.touch_reading_hub_caps().reading_surface_usable()
+                            }
+                            ReadingOverlay::None | ReadingOverlay::BezelSheet => false,
+                        },
                         UiInputModel::BezelKeys => {
                             overlay == ReadingOverlay::BezelSheet && is_portrait(self.orientation)
                         }
@@ -15212,7 +15339,7 @@ mod tests {
         state.input_model = UiInputModel::TouchFirst;
         state.orientation = DisplayOrientation::LandscapeButtonsTop;
 
-        // TouchFirst rejects BezelSheet and unimplemented TouchTypeSheet; TouchHub opens cleanly.
+        // TouchFirst rejects BezelSheet; TouchHub opens cleanly and TouchTypeSheet opens from TouchHub.
         let bezel_rejected = state.apply_input(
             CTX,
             InputEvent::Touch {
@@ -15221,6 +15348,19 @@ mod tests {
             },
         );
         assert_eq!(bezel_rejected.reading_overlay, ReadingOverlay::None);
+        // TouchTypeSheet cannot open directly from bare Reading without TouchHub.
+        assert_eq!(
+            state
+                .apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                        frame_epoch: 0,
+                    },
+                )
+                .reading_overlay,
+            ReadingOverlay::None
+        );
         let hub = state.apply_input(
             CTX,
             InputEvent::Touch {
@@ -15229,42 +15369,39 @@ mod tests {
             },
         );
         assert_eq!(hub.reading_overlay, ReadingOverlay::TouchHub);
-        let sheet_rejected = hub.apply_input(
+        let sheet = hub.apply_input(
             CTX,
             InputEvent::Touch {
                 action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
                 frame_epoch: 0,
             },
         );
-        assert_eq!(sheet_rejected.reading_overlay, ReadingOverlay::TouchHub);
-
-        // Overlay precedence for reserved TouchTypeSheet (tested directly without OpenReadingOverlay):
-        // TypeSheet -> Back -> TouchHub -> Back -> None -> Back -> Home,
-        // whereas HomeTap dismisses TouchTypeSheet straight to None.
-        let mut sheet = hub;
-        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
         assert_eq!(sheet.reading_overlay, ReadingOverlay::TouchTypeSheet);
-        assert_eq!(
-            sheet
-                .apply_input(
-                    CTX,
-                    InputEvent::Touch {
-                        action: touch::UiAction::Back,
-                        frame_epoch: 0,
-                    },
-                )
-                .reading_overlay,
-            ReadingOverlay::TouchHub
-        );
+
+        // Overlay dismissal precedence for TouchTypeSheet:
+        // Back / HomeTap / DismissReadingOverlay all dismiss straight to bare Reading (None).
+        for dismiss in [
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+            InputEvent::Touch {
+                action: touch::UiAction::DismissReadingOverlay,
+                frame_epoch: 0,
+            },
+            InputEvent::home_tap(90),
+        ] {
+            let dismissed = sheet.apply_input(CTX, dismiss);
+            assert_eq!(dismissed.view, AppView::Reading);
+            assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
+        }
         let bare = sheet.apply_input(CTX, InputEvent::home_tap(90));
-        assert_eq!(bare.view, AppView::Reading);
-        assert_eq!(bare.reading_overlay, ReadingOverlay::None);
         assert_eq!(
             bare.apply_input(CTX, InputEvent::home_tap(90)).view,
             AppView::Home
         );
 
-        // In TouchTypeSheet, unavailable Custom font is rejected, valid values apply & frontlight clamps.
+        // In TouchTypeSheet, unavailable Custom font is rejected, while frontlight updates are outside the sheet contract.
         let custom_rejected = sheet.apply_input(
             CTX,
             InputEvent::Touch {
@@ -15276,20 +15413,6 @@ mod tests {
             },
         );
         assert_eq!(custom_rejected.font_family, FontFamily::Literata);
-
-        let lit = sheet.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetFrontlight {
-                    brightness: 140,
-                    warmth: 120,
-                },
-                frame_epoch: 0,
-            },
-        );
-        assert_eq!(lit.frontlight_brightness, 100);
-        assert_eq!(lit.frontlight_warmth, 100);
-        assert_eq!(lit.frontlight_saved_brightness, 100);
 
         // LandscapeButtonsTop rotates PagePrevious -> PageNext.
         let turned = bare.apply_input(CTX, InputEvent::button(Button::PagePrevious));
@@ -15640,6 +15763,30 @@ mod tests {
             },
         );
         assert_eq!(after_images.image_mode, state.image_mode);
+
+        let after_refresh = state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::RefreshPolicy,
+                    value: SettingValue::RefreshPolicy(RefreshPolicy::FullEveryTen),
+                },
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(after_refresh.refresh_policy, state.refresh_policy);
+
+        assert!(!state.can_adjust_touch_setting(SettingKey::FrontlightBrightness));
+        assert!(!state.can_adjust_touch_setting(SettingKey::FrontlightWarmth));
+        for key in [
+            SettingKey::FontFamily,
+            SettingKey::FontSize,
+            SettingKey::FontWeight,
+            SettingKey::LineSpacing,
+            SettingKey::Alignment,
+        ] {
+            assert!(state.can_adjust_touch_setting(key));
+        }
     }
 
     #[cfg(feature = "touch-ui")]
@@ -17121,7 +17268,7 @@ mod tests {
             ReturnOrigin::Home
         );
 
-        // TouchHub opens on both portrait and landscape; BezelSheet & TouchTypeSheet are rejected.
+        // TouchHub opens on both portrait and landscape; BezelSheet is rejected.
         // Physical PageNext/PagePrevious and touch PageNext/PagePrev dismiss TouchHub AND turn one page.
         reading_sd.orientation = DisplayOrientation::LandscapeButtonsBottom;
         assert_eq!(
@@ -17434,5 +17581,288 @@ mod tests {
             .reading_plate_frame(sd.book_id, 12, sd.type_settings())
             .unwrap();
         assert_eq!(plate.reading_overlay, ReadingOverlay::None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_type_sheet_entry_hold_pending_fence_and_recovery_contracts() {
+        // TouchTypeSheet requires TouchHub AND a usable reading surface.
+        let mut sd_hub = reading(0, 2, 12).with_input_model(UiInputModel::TouchFirst);
+        sd_hub.reading_overlay = ReadingOverlay::TouchHub;
+        assert!(sd_hub.touch_reading_hub_caps().reading_surface_usable());
+        assert_eq!(
+            sd_hub
+                .apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                        frame_epoch: 1,
+                    },
+                )
+                .reading_overlay,
+            ReadingOverlay::TouchTypeSheet
+        );
+
+        // Unusable conditions reject TouchTypeSheet entry.
+        let bare = ReaderState {
+            reading_overlay: ReadingOverlay::None,
+            ..sd_hub
+        };
+        assert_eq!(
+            bare.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                    frame_epoch: 1,
+                },
+            )
+            .reading_overlay,
+            ReadingOverlay::None
+        );
+
+        let mut missing_epoch = sd_hub;
+        missing_epoch.active_book_epoch = None;
+        let mut stale_epoch = sd_hub;
+        stale_epoch.catalog_epoch = stale_epoch.catalog_epoch.wrapping_add(1);
+        let mut unreadable = sd_hub;
+        unreadable.unreadable_book = Some(unreadable.book_id);
+        let mut place_pending = sd_hub;
+        place_pending.touch_place_pending = true;
+        let mut read_pending = sd_hub;
+        read_pending.read_request_pending = true;
+        let mut relayout_pending = sd_hub;
+        relayout_pending.touch_relayout_pending = true;
+        for stale in [missing_epoch, stale_epoch] {
+            assert!(!stale.touch_reading_hub_caps().reading_surface_usable());
+            let after = stale.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                    frame_epoch: 1,
+                },
+            );
+            assert_ne!(after.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert_eq!(after.view, AppView::Library);
+        }
+        for blocked in [unreadable, place_pending, read_pending, relayout_pending] {
+            assert!(!blocked.touch_reading_hub_caps().reading_surface_usable());
+            assert_eq!(
+                blocked
+                    .apply_input(
+                        CTX,
+                        InputEvent::Touch {
+                            action: touch::UiAction::OpenReadingOverlay(
+                                ReadingOverlay::TouchTypeSheet
+                            ),
+                            frame_epoch: 1,
+                        },
+                    )
+                    .reading_overlay,
+                ReadingOverlay::TouchHub
+            );
+        }
+
+        // open_hold classifies in-place TouchTypeSheet resolve_place OpenBook as TypeRelayout,
+        // while ordinary OpenBook (from Library/Home/Settings return) remains OpenBook.
+        let mut sheet = sd_hub;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        sheet.stamp_page_layout();
+        let resized = sheet.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: 1,
+            },
+        );
+        let relayout_cmd = storage_command_for_transition(&sheet, &resized, 33).unwrap();
+        let relayout_hold = open_hold(&relayout_cmd, &sheet);
+        assert_eq!(relayout_hold.kind, Some(OpenHoldKind::TypeRelayout));
+
+        let mut from_home = sd_hub;
+        from_home.view = AppView::Home;
+        from_home.reading_overlay = ReadingOverlay::None;
+        let resumed = from_home.open_touch_view(CTX, AppView::Reading);
+        let resume_cmd = storage_command_for_transition(&from_home, &resumed, 34).unwrap();
+        assert_eq!(
+            open_hold(&resume_cmd, &from_home).kind,
+            Some(OpenHoldKind::OpenBook)
+        );
+
+        // touch_relayout_pending sets RELAYOUT_PENDING bit 5 without changing RenderRequest size,
+        // blocks edits/Settings/turns/edge slides/staging, allows dismissal to None,
+        // and blocks a second HomeTap/Back from navigating to Home while still pending.
+        let mut pending = resized;
+        pending.set_touch_relayout_pending(true);
+        let pending_caps = pending.touch_reading_hub_caps();
+        assert!(pending_caps.relayout_pending());
+        assert!(!pending_caps.reading_surface_usable());
+        assert_eq!(
+            pending.render_request(RenderKind::Page).touch_reading_hub,
+            pending_caps
+        );
+        assert!(!pending.touch_edge_slide_eligible());
+        assert_eq!(pending.next_page_request(CTX), None);
+        assert!(!pending.can_adjust_touch_setting(SettingKey::FontSize));
+
+        let no_edit = pending.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::SetSetting {
+                    key: SettingKey::Alignment,
+                    value: SettingValue::Alignment(Alignment::Left),
+                },
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(no_edit.alignment, pending.alignment);
+        let no_settings = pending.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(no_settings.view, AppView::Reading);
+        let no_turn = pending.apply_input(CTX, InputEvent::button(Button::PageNext));
+        assert_eq!(no_turn.page, pending.page);
+        let no_hub = pending.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(no_hub.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        let no_chapter = pending.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::ChapterNext,
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(no_chapter.chapter, pending.chapter);
+
+        for action in [
+            InputEvent::Touch {
+                action: touch::UiAction::DismissReadingOverlay,
+                frame_epoch: 1,
+            },
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 1,
+            },
+            InputEvent::home_tap(50),
+            InputEvent::Touch {
+                action: touch::UiAction::Home,
+                frame_epoch: 1,
+            },
+        ] {
+            let dismissed = pending.apply_input(CTX, action);
+            assert_eq!(dismissed.view, AppView::Reading);
+            assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
+            assert!(dismissed.touch_relayout_pending);
+            // Second Back/HomeTap/Home does NOT leave Reading while pending.
+            assert_eq!(
+                dismissed.apply_input(CTX, InputEvent::home_tap(50)).view,
+                AppView::Reading
+            );
+            assert_eq!(
+                dismissed
+                    .apply_input(
+                        CTX,
+                        InputEvent::Touch {
+                            action: touch::UiAction::Back,
+                            frame_epoch: 1,
+                        },
+                    )
+                    .view,
+                AppView::Reading
+            );
+            assert_eq!(dismissed.next_page_request(CTX), None);
+        }
+
+        // Settings opened from TouchTypeSheet sets settings_return_origin = Reading and returns to bare Reading.
+        let settings = sheet.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::OpenView(AppView::Settings),
+                frame_epoch: 1,
+            },
+        );
+        assert_eq!(settings.view, AppView::Settings);
+        assert_eq!(settings.settings_return_origin, ReturnOrigin::Reading);
+        assert_eq!(settings.reading_overlay, ReadingOverlay::None);
+        let returned_from_settings = settings.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 2,
+            },
+        );
+        assert_eq!(returned_from_settings.view, AppView::Reading);
+        assert_eq!(returned_from_settings.reading_overlay, ReadingOverlay::None);
+
+        // Pending flag clears cleanly across failure, unreadable, stale invalidation, model switch, and restore.
+        let rb = sheet.open_rollback();
+        assert!(!pending.restore_after_failed_open(rb).touch_relayout_pending);
+        let mut unreadable_relayout = pending;
+        unreadable_relayout.recover_unreadable_relayout(CTX, rb);
+        assert!(!unreadable_relayout.touch_relayout_pending);
+        let mut invalidated = pending;
+        invalidated.invalidate_stale_reading_session(CTX);
+        assert!(!invalidated.touch_relayout_pending);
+        assert!(
+            !pending
+                .with_input_model(UiInputModel::BezelKeys)
+                .touch_relayout_pending
+        );
+        let unreadable_ev = pending.apply_library_event(
+            CTX,
+            LibraryEvent::BookOpenUnreadable {
+                book_id: pending.book_id,
+                request_tag: 0,
+            },
+        );
+        assert!(!unreadable_ev.touch_relayout_pending);
+        let mut choosing = pending;
+        choosing.view = AppView::Library;
+        choosing.library_browse = LibraryBrowse::Choosing {
+            index: 0,
+            request_id: 91,
+            browse_epoch: choosing.library_browse_epoch,
+            rescanning: false,
+        };
+        let row_is_book = choosing.apply_library_event(
+            CTX,
+            LibraryEvent::RowIsBook {
+                request_id: 91,
+                index: 0,
+                catalog_epoch: choosing.catalog_epoch,
+            },
+        );
+        assert!(!row_is_book.touch_relayout_pending);
+        let restored = pending.apply_library_event(
+            CTX,
+            LibraryEvent::Restored {
+                book_id: pending.book_id,
+                catalog_epoch: pending.catalog_epoch,
+                chapter: 0,
+                page: 0,
+                page_count: 100,
+                reading_orientation: pending.orientation as u8,
+                refresh_policy: pending.refresh_policy as u8,
+                font_size: pending.font_size as u8,
+                line_spacing: pending.line_spacing as u8,
+                font_weight: pending.font_weight as u8,
+                font_family: pending.font_family as u8,
+                front_buttons: pending.front_buttons as u8,
+                alignment: pending.alignment as u8,
+                image_mode: pending.image_mode as u8,
+            },
+        );
+        assert!(!restored.touch_relayout_pending);
     }
 }

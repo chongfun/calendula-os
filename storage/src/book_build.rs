@@ -2298,6 +2298,43 @@ pub fn restore_book_page_count(card: &mut impl Card, index: usize, library: &Rea
     .unwrap_or(0)
 }
 
+/// Strictly read-only check whether `index`'s target pagination layout is
+/// already cached on the card (matching `BOOK.BIN` or complete section set).
+#[inline(never)]
+pub fn target_layout_cached(
+    card: &mut impl Card,
+    index: usize,
+    library: &ReaderStore,
+    type_settings: TypeSettings,
+    portrait: bool,
+) -> bool {
+    let Some(entry) = library.catalog_entry(index) else {
+        return false;
+    };
+    let source_identity = (entry.source_hash, entry.byte_size);
+    let cache_key = proto::cache::cache_key_from(source_identity.0);
+    let Some((at, path)) = book_locator(library, index) else {
+        return false;
+    };
+    let custom_font_identity = library.custom_font_identity();
+    card.with_root(|root| {
+        let owner = proto::cache::CacheOwner {
+            key: cache_key.as_str(),
+            root: at,
+            locator: path.as_str(),
+        };
+        files::target_layout_is_cached(
+            root,
+            &owner,
+            source_identity,
+            type_settings,
+            portrait,
+            custom_font_identity,
+        )
+    })
+    .unwrap_or(false)
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments)] // Cache identity, the page wanted, the store, and the walk the decision needs
 fn try_load_v2_book_cache<

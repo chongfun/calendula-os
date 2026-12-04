@@ -1,6 +1,6 @@
 //! Coherent frame-fenced touch [`HitMap`] publication and idle-sleep contact veto.
 
-use app_core::touch::HitMap;
+use app_core::touch::{HitMap, TouchModal};
 use app_core::SleepTrigger;
 use core::cell::RefCell;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -14,7 +14,9 @@ pub struct PublishedFrameMeta {
     pub active: bool,
     pub overflowed: bool,
     pub edge_slide_enabled: bool,
+    pub modal: TouchModal,
     pub rescan_request_id: Option<u32>,
+    pub type_relayout_request_id: Option<u32>,
 }
 
 impl PublishedFrameMeta {
@@ -24,7 +26,9 @@ impl PublishedFrameMeta {
         active: false,
         overflowed: false,
         edge_slide_enabled: false,
+        modal: TouchModal::None,
         rescan_request_id: None,
+        type_relayout_request_id: None,
     };
 }
 
@@ -33,6 +37,7 @@ pub struct TouchFrameStore {
     epoch: u32,
     action_epoch: u32,
     rescan_request_id: Option<u32>,
+    type_relayout_request_id: Option<u32>,
     active: bool,
     map: HitMap,
 }
@@ -43,6 +48,7 @@ impl TouchFrameStore {
             epoch: 0,
             action_epoch: 0,
             rescan_request_id: None,
+            type_relayout_request_id: None,
             active: false,
             map: HitMap::EMPTY,
         }
@@ -53,6 +59,7 @@ impl TouchFrameStore {
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
         self.rescan_request_id = None;
+        self.type_relayout_request_id = None;
         self.map = HitMap::EMPTY;
     }
 
@@ -68,6 +75,7 @@ impl TouchFrameStore {
         self.epoch = self.epoch.wrapping_add(1);
         self.action_epoch = self.epoch;
         self.rescan_request_id = None;
+        self.type_relayout_request_id = None;
         self.map = *map;
         self.active = !map.overflowed();
     }
@@ -82,6 +90,18 @@ impl TouchFrameStore {
             self.action_epoch = self.epoch;
         }
         self.rescan_request_id = (!map.overflowed()).then_some(request_id);
+        self.type_relayout_request_id = None;
+        self.map = *map;
+        self.active = !map.overflowed();
+    }
+
+    /// Publishes a pending `TouchTypeSheet` plate whose only interactive target
+    /// is `DismissReadingOverlay` for `request_id`.
+    pub fn publish_type_relayout_plate(&mut self, map: &HitMap, request_id: u32) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_request_id = None;
+        self.type_relayout_request_id = (!map.overflowed()).then_some(request_id);
         self.map = *map;
         self.active = !map.overflowed();
     }
@@ -94,7 +114,9 @@ impl TouchFrameStore {
             active: self.active,
             overflowed,
             edge_slide_enabled: self.active && !overflowed && self.map.edge_slide_enabled,
+            modal: self.map.modal,
             rescan_request_id: self.rescan_request_id,
+            type_relayout_request_id: self.type_relayout_request_id,
         }
     }
 
@@ -137,11 +159,102 @@ pub fn publish_touch_frame(map: &HitMap) {
     });
 }
 
+#[derive(Clone, Copy, Default)]
+struct TypeRelayoutTracker {
+    active_request_id: Option<u32>,
+    dismissed_request_id: Option<u32>,
+}
+
+impl TypeRelayoutTracker {
+    const fn new() -> Self {
+        Self {
+            active_request_id: None,
+            dismissed_request_id: None,
+        }
+    }
+
+    fn arm(&mut self, request_id: u32) {
+        self.active_request_id = Some(request_id);
+        self.dismissed_request_id = None;
+    }
+
+    fn clear(&mut self, request_id: Option<u32>) {
+        if request_id.is_none() || self.active_request_id == request_id {
+            self.active_request_id = None;
+            self.dismissed_request_id = None;
+        }
+    }
+
+    fn latch_dismissal(&mut self, request_id: u32) -> bool {
+        if self.active_request_id == Some(request_id) {
+            self.dismissed_request_id = Some(request_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn latch_active_from_home(&mut self) -> bool {
+        if let Some(req_id) = self.active_request_id {
+            self.dismissed_request_id = Some(req_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_dismissed(&self, request_id: u32) -> bool {
+        self.active_request_id == Some(request_id) && self.dismissed_request_id == Some(request_id)
+    }
+}
+
+static TYPE_RELAYOUT_TRACKER: Mutex<CriticalSectionRawMutex, RefCell<TypeRelayoutTracker>> =
+    Mutex::new(RefCell::new(TypeRelayoutTracker::new()));
+
 pub fn publish_touch_frame_for_rescan_plate(map: &HitMap, request_id: u32, progress_only: bool) {
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
         cell.borrow_mut()
             .publish_rescan_plate(map, request_id, progress_only);
     });
+}
+
+pub fn publish_touch_frame_for_type_relayout(map: &HitMap, request_id: u32) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut()
+            .publish_type_relayout_plate(map, request_id);
+    });
+}
+
+pub fn arm_type_relayout_request(request_id: u32) {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| {
+        cell.borrow_mut().arm(request_id);
+    });
+}
+
+pub fn clear_type_relayout_request(request_id: Option<u32>) {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| {
+        cell.borrow_mut().clear(request_id);
+    });
+}
+
+pub fn active_type_relayout_request_id() -> Option<u32> {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow().active_request_id)
+}
+
+pub fn latch_type_relayout_dismissal(request_id: u32) -> bool {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_dismissal(request_id))
+}
+
+pub fn latch_active_type_relayout_dismissal_from_home() -> bool {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_active_from_home())
+}
+
+pub fn is_type_relayout_dismissed(request_id: u32) -> bool {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow().is_dismissed(request_id))
+}
+
+pub fn type_relayout_work_pending() -> bool {
+    TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow().active_request_id.is_some())
 }
 
 pub fn published_touch_frame_meta() -> PublishedFrameMeta {
@@ -161,7 +274,9 @@ pub fn touch_contact_veto_active() -> bool {
 }
 
 pub fn background_work_deferred_by_touch() -> bool {
-    touch_contact_veto_active() || crate::touch_input::edge_slide_work_pending()
+    touch_contact_veto_active()
+        || crate::touch_input::edge_slide_work_pending()
+        || type_relayout_work_pending()
 }
 
 pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {
@@ -216,7 +331,9 @@ mod tests {
                 active: false,
                 overflowed: false,
                 edge_slide_enabled: false,
+                modal: TouchModal::None,
                 rescan_request_id: None,
+                type_relayout_request_id: None,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -245,7 +362,9 @@ mod tests {
                 active: false,
                 overflowed: true,
                 edge_slide_enabled: false,
+                modal: TouchModal::None,
                 rescan_request_id: None,
+                type_relayout_request_id: None,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -336,7 +455,64 @@ mod tests {
         assert!(background_work_deferred_by_touch());
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
         crate::touch_input::clear_edge_slide_mailbox();
+        clear_type_relayout_request(None);
         assert!(!background_work_deferred_by_touch());
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+    }
+
+    #[test]
+    fn type_relayout_plate_and_tracker_latch_and_veto_idle_sleep() {
+        let _guard = crate::channels::test_global_lock();
+        crate::touch_input::clear_edge_slide_mailbox();
+        set_touch_contact_veto(false);
+        clear_type_relayout_request(None);
+
+        let mut store = TouchFrameStore::new();
+        let mut plate = HitMap::EMPTY;
+        plate.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        plate.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        store.publish_type_relayout_plate(&plate, 42);
+        let meta = store.meta();
+        assert!(meta.active);
+        assert_eq!(meta.modal, TouchModal::TypeSheet);
+        assert_eq!(meta.type_relayout_request_id, Some(42));
+        assert_eq!(meta.rescan_request_id, None);
+
+        store.publish(&plate);
+        assert_eq!(store.meta().type_relayout_request_id, None);
+
+        // Tracker arm/latch/clear and idle sleep veto.
+        arm_type_relayout_request(42);
+        assert_eq!(active_type_relayout_request_id(), Some(42));
+        assert!(type_relayout_work_pending());
+        assert!(background_work_deferred_by_touch());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Explicit));
+        assert!(!is_type_relayout_dismissed(42));
+        assert!(!latch_type_relayout_dismissal(99));
+        assert!(latch_type_relayout_dismissal(42));
+        assert!(is_type_relayout_dismissed(42));
+
+        // Mismatched clear keeps the active request armed; matching clear clears everything.
+        clear_type_relayout_request(Some(99));
+        assert!(type_relayout_work_pending());
+        clear_type_relayout_request(Some(42));
+        assert!(!type_relayout_work_pending());
+        assert!(!background_work_deferred_by_touch());
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+
+        // Home latch targets whatever active request exists.
+        arm_type_relayout_request(55);
+        assert!(latch_active_type_relayout_dismissal_from_home());
+        assert!(is_type_relayout_dismissed(55));
+        clear_type_relayout_request(None);
+        assert!(!latch_active_type_relayout_dismissal_from_home());
     }
 }

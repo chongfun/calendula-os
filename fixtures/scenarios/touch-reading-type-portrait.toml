@@ -1,0 +1,70 @@
+# TouchFirst Imprint Reading Type sheet overlay in portrait.
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+touch = "down"
+x = 80
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 80
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 240
+y = 92
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 92
+advance_ms = 40
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 12
+chapters = 4
+chapter = 1
+page = 3
+
+[[steps]]
+touch = "down"
+x = 240
+y = 400
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 400
+advance_ms = 40
+
+# Tap Aa inside Reading Hub (hits both X4 and X3 portrait).
+[[steps]]
+touch = "down"
+x = 130
+y = 736
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 130
+y = 736
+advance_ms = 40
+
+[expect]
+view = "Reading"
+orientation = "portrait-left"
+reading_overlay = "touch-type-sheet"
+book_id = 2

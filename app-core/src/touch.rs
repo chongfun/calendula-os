@@ -811,6 +811,7 @@ pub enum TouchModal {
     #[default]
     None,
     ReadingSheet,
+    TypeSheet,
     LibrarySheet,
     LibraryDetails,
     LibraryHeld,

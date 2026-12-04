@@ -846,11 +846,32 @@ key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps left/right tap
 and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
 `ReadingOverlay::TouchHub` card (up to 9 hit targets: `HeaderInfo` swallow,
 `Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
-document-order navigation, `Library`, `Contents`, muted/swallowed `Aa`, and
+document-order navigation, `Library`, `Contents`, `Aa` enabled only when
+`TouchReadingHubCaps::READING_SURFACE_USABLE` is set and swallowed otherwise, and
 `Home`) rendered from `ReadingHubModel` in both portrait and landscape
 (dismissed cleanly by `Close`/outside taps, by horizontal swipes or
 physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the hub before
-returning Home). Hub-origin `ChapterPrev`/`ChapterNext` emits
+returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading
+page in all four orientations on both X4 and X3 with direct controls for all five typography
+settings (`FontFamily` displaying the loaded custom font name when present, `FontSize`,
+`FontWeight`, `LineSpacing`, `Alignment`), plus `CLOSE` and `SETTINGS ->` (setting
+`settings_return_origin = ReturnOrigin::Reading` so Back returns to bare Reading without
+resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
+or boundary options emit no `HitTarget` (0-refresh no-ops). Typographic edits while reading are
+serialized behind `ReaderState::touch_relayout_pending` (`TouchReadingHubCaps::RELAYOUT_PENDING`)
+and dispatch `OpenHoldKind::TypeRelayout` (`OpenBook { previous: Some(old_state),
+pointer: Some(new_settings), resolve_place: true }`), saving the departing anchor under the old
+layout before rebuilding. Before starting an uncached relayout, `fw-s3`'s display task probes
+`storage::book_build::target_layout_cached` read-only: cached flips skip the pending plate and
+settle directly in one refresh, whereas uncached rebuilds draw a Close-only pending plate
+(`"Repaginating book…"` via `ui::app_render::draw_type_relayout_notice` above the disabled sheet
+over the live reading page) as refresh 1 and settle in refresh 2 (keeping synchronous SD-card
+text/image renders honest without publishing partial plates). During a pending uncached rebuild,
+interrupt-side dismissal latching (`TypeRelayoutTracker`, recording `Close`, physical `Back`, or a
+first capacitive `HomeTap`—swallowing duplicates and ignoring stale `frame_epoch` taps) defers the
+dismissal to completion, and `background_work_deferred_by_touch()` vetoes `SleepTrigger::Idle`
+only while active relayout work is pending without blocking explicit Power sleep. Hub-origin
+`ChapterPrev`/`ChapterNext` emits
 `StorageCommand::JumpChapter` directly (never `ExtendSection`) armed with
 `OpenHoldKind::JumpChapter`, holds the pre-jump hub frame until `Loaded` /
 `BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and

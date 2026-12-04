@@ -2052,6 +2052,17 @@ fn draw_segments(
     options: &[(&str, SettingValue, bool)],
     hit_map: &mut Option<&mut HitMap>,
 ) {
+    draw_segments_impl(Some(fb), rect, key, options, false, hit_map);
+}
+
+fn draw_segments_impl(
+    mut fb: Option<&mut Framebuffer>,
+    rect: Rect,
+    key: SettingKey,
+    options: &[(&str, SettingValue, bool)],
+    all_disabled: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
     let gap = if rect.w < 360 { 4u16 } else { 8u16 };
     let n = options.len() as u16;
     let total_gap = gap * n.saturating_sub(1);
@@ -2086,8 +2097,10 @@ fn draw_segments(
             widths.get(idx).copied().unwrap_or(equal_w)
         };
         let seg_rect = Rect::new(sx, rect.y, seg_w, rect.h);
-        draw_box_button(fb, seg_rect, font, label, active, false);
-        if !active {
+        if let Some(fb) = fb.as_deref_mut() {
+            draw_box_button(fb, seg_rect, font, label, active, all_disabled);
+        }
+        if !active && !all_disabled {
             push_target(
                 hit_map,
                 HitTarget::tap_only(seg_rect, UiAction::SetSetting { key, value }),
@@ -2106,6 +2119,31 @@ fn draw_stepper(
     next: Option<SettingValue>,
     hit_map: &mut Option<&mut HitMap>,
 ) {
+    draw_stepper_impl(
+        Some(fb),
+        rect,
+        key,
+        value_label,
+        prev,
+        next,
+        false,
+        false,
+        hit_map,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stepper_impl(
+    mut fb: Option<&mut Framebuffer>,
+    rect: Rect,
+    key: SettingKey,
+    value_label: &str,
+    prev: Option<SettingValue>,
+    next: Option<SettingValue>,
+    all_disabled: bool,
+    compact_value: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
     let btn_w = if rect.w < 320 { 56u16 } else { 64u16 };
     let gap = if rect.w < 320 { 6u16 } else { 8u16 };
     let prev_rect = Rect::new(rect.x, rect.y, btn_w, rect.h);
@@ -2117,50 +2155,72 @@ fn draw_stepper(
     );
     let val_x = rect.x + btn_w + gap;
     let val_w = next_rect.x.saturating_sub(val_x + gap);
+    let prev_enabled = !all_disabled && prev.is_some();
+    let next_enabled = !all_disabled && next.is_some();
 
     let small = literata_small(FontStyle::Regular);
-    draw_box_button(
-        fb,
-        prev_rect,
-        small,
-        if prev.is_some() {
-            "\u{2190}"
-        } else {
-            "\u{2013}"
-        },
-        false,
-        prev.is_none(),
-    );
-    if let Some(value) = prev {
-        push_target(
-            hit_map,
-            HitTarget::tap_only(prev_rect, UiAction::SetSetting { key, value }),
+    if let Some(fb) = fb.as_deref_mut() {
+        draw_box_button(
+            fb,
+            prev_rect,
+            small,
+            if prev.is_some() {
+                "\u{2190}"
+            } else {
+                "\u{2013}"
+            },
+            false,
+            !prev_enabled,
         );
     }
+    if prev_enabled {
+        if let Some(value) = prev {
+            push_target(
+                hit_map,
+                HitTarget::tap_only(prev_rect, UiAction::SetSetting { key, value }),
+            );
+        }
+    }
 
-    let val_font = literata(FontStyle::Italic);
-    let shown = fit_text(val_font, value_label, val_w);
-    let tw = measure_text(val_font, shown) as i16;
-    let tx = val_x as i16 + (val_w as i16 - tw) / 2;
-    draw_text(fb, val_font, shown, tx, rect.y as i16 + 36, false);
-
-    draw_box_button(
-        fb,
-        next_rect,
-        small,
-        if next.is_some() {
-            "\u{2192}"
+    if let Some(fb) = fb {
+        let (val_font, ty) = if compact_value {
+            let font = if val_w < 120 {
+                literata_small(FontStyle::Italic)
+            } else {
+                literata(FontStyle::Italic)
+            };
+            (
+                font,
+                rect.y as i16 + (rect.h as i16 + font.baseline as i16) / 2 - 2,
+            )
         } else {
-            "\u{2013}"
-        },
-        false,
-        next.is_none(),
-    );
-    if let Some(value) = next {
-        push_target(
-            hit_map,
-            HitTarget::tap_only(next_rect, UiAction::SetSetting { key, value }),
+            (literata(FontStyle::Italic), rect.y as i16 + 36)
+        };
+        let shown = fit_text(val_font, value_label, val_w);
+        let tw = measure_text(val_font, shown) as i16;
+        let tx = val_x as i16 + (val_w as i16 - tw) / 2;
+        draw_text(fb, val_font, shown, tx, ty, false);
+
+        draw_box_button(
+            fb,
+            next_rect,
+            small,
+            if next.is_some() {
+                "\u{2192}"
+            } else {
+                "\u{2013}"
+            },
+            false,
+            !next_enabled,
         );
+    }
+    if next_enabled {
+        if let Some(value) = next {
+            push_target(
+                hit_map,
+                HitTarget::tap_only(next_rect, UiAction::SetSetting { key, value }),
+            );
+        }
     }
 }
 
@@ -2717,26 +2777,28 @@ pub(crate) fn render_reading_hub(
 
     hline(fb, x0 + 16, layout.actions[0].y as i16, w - 32);
 
-    // 4. Primary navigation actions: Library | Contents | Aa (disabled) | Home
+    // 4. Primary navigation actions: Library | Contents | Aa | Home
     draw_centered_small_caps_control(fb, layout.actions[0], "", "library", "", true);
     draw_centered_small_caps_control(fb, layout.actions[1], "", "contents", "", true);
 
-    // Visibly muted/unavailable Aa control (live Type sheet is #407).
+    let aa_enabled = request.touch_reading_hub.reading_surface_usable();
     let aa_rect = layout.actions[2];
     let aa_font = literata(FontStyle::Regular);
     let aa_w = measure_text(aa_font, "Aa") as i16;
     let aa_x = aa_rect.x as i16 + (aa_rect.w as i16 - aa_w) / 2;
     let aa_y = aa_rect.y as i16 + (aa_rect.h as i16 + 16) / 2;
     draw_text(fb, aa_font, "Aa", aa_x, aa_y, false);
-    mute_rect(
-        fb,
-        Rect::new(
-            (aa_x - 2).max(aa_rect.x as i16 + 2) as u16,
-            aa_rect.y + 10,
-            (aa_w + 4).min(aa_rect.w as i16 - 4).max(0) as u16,
-            aa_rect.h.saturating_sub(20),
-        ),
-    );
+    if !aa_enabled {
+        mute_rect(
+            fb,
+            Rect::new(
+                (aa_x - 2).max(aa_rect.x as i16 + 2) as u16,
+                aa_rect.y + 10,
+                (aa_w + 4).min(aa_rect.w as i16 - 4).max(0) as u16,
+                aa_rect.h.saturating_sub(20),
+            ),
+        );
+    }
 
     draw_centered_small_caps_control(fb, layout.actions[3], "", "home", "", true);
 
@@ -2760,6 +2822,419 @@ pub(crate) fn render_reading_hub(
                 false,
             );
         }
+    }
+}
+
+const TYPE_SHEET_KEYS: [SettingKey; 5] = [
+    SettingKey::FontFamily,
+    SettingKey::FontSize,
+    SettingKey::FontWeight,
+    SettingKey::LineSpacing,
+    SettingKey::Alignment,
+];
+
+#[derive(Clone, Copy)]
+struct ReadingTypeSheetLayout {
+    portrait: bool,
+    card: Rect,
+    close: Rect,
+    rows_top: u16,
+    row_h: u16,
+    controls: [Rect; 5],
+    settings: Rect,
+}
+
+impl ReadingTypeSheetLayout {
+    const HEADER_H: u16 = 56;
+    const CLOSE_W: u16 = 96;
+    const CTRL_H: u16 = 56;
+    const PORTRAIT_ROW_H: u16 = 64;
+    const PORTRAIT_FOOTER_H: u16 = 56;
+    const LANDSCAPE_ROW_H: u16 = 101;
+
+    const fn landscape_cell_rect(rows_top: u16, col_x: u16, col_end: u16, row: u16) -> Rect {
+        let cw = col_end.saturating_sub(col_x);
+        let cy = rows_top + row * Self::LANDSCAPE_ROW_H;
+        Rect::new(col_x + 12, cy + 36, cw.saturating_sub(24), Self::CTRL_H)
+    }
+
+    const fn for_frame(fw: u16, fh: u16) -> Self {
+        let portrait = fw < fh;
+        let card_w = if portrait {
+            let avail = fw.saturating_sub(32);
+            if avail < 496 {
+                avail
+            } else {
+                496
+            }
+        } else {
+            let avail = fw.saturating_sub(48);
+            if avail < 752 {
+                avail
+            } else {
+                752
+            }
+        };
+        let x0 = (fw.saturating_sub(card_w)) / 2;
+        let card_h: u16 = if portrait {
+            Self::HEADER_H + Self::PORTRAIT_ROW_H * 5 + Self::PORTRAIT_FOOTER_H
+        } else {
+            Self::HEADER_H + Self::LANDSCAPE_ROW_H * 2
+        };
+        let bottom_margin: u16 = 16;
+        let top = fh.saturating_sub(bottom_margin + card_h);
+        let card = Rect::new(x0, top, card_w, card_h);
+        let close_w = if Self::CLOSE_W < card_w {
+            Self::CLOSE_W
+        } else {
+            card_w / 2
+        };
+        let close = Rect::new(x0 + card_w - close_w, top, close_w, Self::HEADER_H);
+        let rows_top = top + Self::HEADER_H;
+
+        if portrait {
+            let ctrl_x = x0 + 158;
+            let ctrl_w = card_w.saturating_sub(174);
+            let controls = [
+                Rect::new(ctrl_x, rows_top + 4, ctrl_w, Self::CTRL_H),
+                Rect::new(
+                    ctrl_x,
+                    rows_top + Self::PORTRAIT_ROW_H + 4,
+                    ctrl_w,
+                    Self::CTRL_H,
+                ),
+                Rect::new(
+                    ctrl_x,
+                    rows_top + Self::PORTRAIT_ROW_H * 2 + 4,
+                    ctrl_w,
+                    Self::CTRL_H,
+                ),
+                Rect::new(
+                    ctrl_x,
+                    rows_top + Self::PORTRAIT_ROW_H * 3 + 4,
+                    ctrl_w,
+                    Self::CTRL_H,
+                ),
+                Rect::new(
+                    ctrl_x,
+                    rows_top + Self::PORTRAIT_ROW_H * 4 + 4,
+                    ctrl_w,
+                    Self::CTRL_H,
+                ),
+            ];
+            let settings = Rect::new(
+                x0,
+                rows_top + Self::PORTRAIT_ROW_H * 5,
+                card_w,
+                Self::PORTRAIT_FOOTER_H,
+            );
+            Self {
+                portrait,
+                card,
+                close,
+                rows_top,
+                row_h: Self::PORTRAIT_ROW_H,
+                controls,
+                settings,
+            }
+        } else {
+            let c0 = x0;
+            let c1 = x0 + card_w / 3;
+            let c2 = x0 + (card_w * 2) / 3;
+            let c3 = x0 + card_w;
+            let controls = [
+                Self::landscape_cell_rect(rows_top, c0, c1, 0),
+                Self::landscape_cell_rect(rows_top, c1, c2, 0),
+                Self::landscape_cell_rect(rows_top, c2, c3, 0),
+                Self::landscape_cell_rect(rows_top, c0, c1, 1),
+                Self::landscape_cell_rect(rows_top, c1, c2, 1),
+            ];
+            let settings = Self::landscape_cell_rect(rows_top, c2, c3, 1);
+            Self {
+                portrait,
+                card,
+                close,
+                rows_top,
+                row_h: Self::LANDSCAPE_ROW_H,
+                controls,
+                settings,
+            }
+        }
+    }
+}
+
+/// Top Y coordinate (in logical frame pixels) of the `TouchTypeSheet` card
+/// for `orientation`, leaving the region `0..card_top` visible above the sheet.
+pub fn reading_type_sheet_card_top(orientation: DisplayOrientation) -> u16 {
+    let frame = TouchLayout::for_orientation(crate::app_render::ui_orientation(orientation));
+    ReadingTypeSheetLayout::for_frame(frame.frame_width as u16, frame.frame_height as u16)
+        .card
+        .y
+}
+
+/// Draw the pending repagination pill above `TouchTypeSheet` while an uncached
+/// relayout is rebuilding the book.
+pub fn draw_type_relayout_notice(fb: &mut Framebuffer, orientation: DisplayOrientation) {
+    let card_top = reading_type_sheet_card_top(orientation);
+    let notice = "Repaginating book\u{2026}";
+    let font = literata_small(FontStyle::Italic);
+    let text_w = measure_text(font, notice);
+    let pill_w = (text_w + 28).min((fb.frame_width() as u16).saturating_sub(32));
+    let pill_h = 34u16;
+    let pill_x = ((fb.frame_width() as u16).saturating_sub(pill_w)) / 2;
+    let pill_y = card_top.saturating_sub(pill_h + 8);
+    let rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+    fill_rect(fb, rect, true);
+    fill_rect(fb, Rect::new(pill_x, pill_y, pill_w, 1), false);
+    fill_rect(fb, Rect::new(pill_x, pill_y + pill_h - 1, pill_w, 1), false);
+    fill_rect(fb, Rect::new(pill_x, pill_y, 1, pill_h), false);
+    fill_rect(fb, Rect::new(pill_x + pill_w - 1, pill_y, 1, pill_h), false);
+    let tx = pill_x as i16 + (pill_w as i16 - text_w as i16) / 2;
+    let ty = pill_y as i16 + (pill_h as i16 + font.baseline as i16) / 2 - 2;
+    draw_text(fb, font, notice, tx, ty, false);
+}
+
+fn render_or_map_type_sheet_control(
+    fb: Option<&mut Framebuffer>,
+    request: RenderRequest,
+    custom_font_name: &str,
+    pending: bool,
+    key: SettingKey,
+    rect: Rect,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    match key {
+        SettingKey::FontFamily => {
+            let (prev, next) = family_neighbors(request.font_family, request.custom_font_available);
+            let label = font_family_label(request.font_family, custom_font_name);
+            draw_stepper_impl(
+                fb,
+                rect,
+                key,
+                label,
+                prev.map(SettingValue::FontFamily),
+                next.map(SettingValue::FontFamily),
+                pending,
+                true,
+                hit_map,
+            );
+        }
+        SettingKey::FontSize => {
+            let (prev, next) = slice_neighbors(
+                request.font_size,
+                &[FontSize::Small, FontSize::Medium, FontSize::Large],
+            );
+            draw_stepper_impl(
+                fb,
+                rect,
+                key,
+                font_size_label(request.font_size),
+                prev.map(SettingValue::FontSize),
+                next.map(SettingValue::FontSize),
+                pending,
+                true,
+                hit_map,
+            );
+        }
+        SettingKey::FontWeight => {
+            let options = [
+                (
+                    "Regular",
+                    SettingValue::FontWeight(FontWeight::Normal),
+                    request.font_weight == FontWeight::Normal,
+                ),
+                (
+                    "Heavier",
+                    SettingValue::FontWeight(FontWeight::Heavy),
+                    request.font_weight == FontWeight::Heavy,
+                ),
+            ];
+            draw_segments_impl(fb, rect, key, &options, pending, hit_map);
+        }
+        SettingKey::LineSpacing => {
+            let (prev, next) = slice_neighbors(
+                request.line_spacing,
+                &[
+                    LineSpacing::Compact,
+                    LineSpacing::Normal,
+                    LineSpacing::Relaxed,
+                ],
+            );
+            draw_stepper_impl(
+                fb,
+                rect,
+                key,
+                line_spacing_label(request.line_spacing),
+                prev.map(SettingValue::LineSpacing),
+                next.map(SettingValue::LineSpacing),
+                pending,
+                true,
+                hit_map,
+            );
+        }
+        SettingKey::Alignment => {
+            let options = [
+                (
+                    "Justified",
+                    SettingValue::Alignment(Alignment::Justified),
+                    request.alignment == Alignment::Justified,
+                ),
+                (
+                    "Left",
+                    SettingValue::Alignment(Alignment::Left),
+                    request.alignment == Alignment::Left,
+                ),
+            ];
+            draw_segments_impl(fb, rect, key, &options, pending, hit_map);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn render_reading_type_sheet(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+) {
+    if !request.reading_overlay.is_touch_type_sheet() {
+        return;
+    }
+    let layout =
+        ReadingTypeSheetLayout::for_frame(fb.frame_width() as u16, fb.frame_height() as u16);
+    let card = layout.card;
+    let x0 = card.x as i16;
+    let y0 = card.y as i16;
+    let w = card.w as i16;
+    let h = card.h as i16;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let pending = request.touch_reading_hub.relayout_pending();
+
+    // Opaque white card with 2px Imprint border.
+    fill_rect(fb, card, true);
+    for (bx, by, bw, bh) in [
+        (x0, y0, w, 2),
+        (x0, y1 - 2, w, 2),
+        (x0, y0, 2, h),
+        (x1 - 2, y0, 2, h),
+    ] {
+        fill_rect(
+            fb,
+            Rect::new(bx as u16, by as u16, bw as u16, bh as u16),
+            false,
+        );
+    }
+
+    let header_font = literata(FontStyle::Bold);
+    let label_font = if layout.portrait {
+        literata(FontStyle::Regular)
+    } else {
+        literata_small(FontStyle::Regular)
+    };
+    let title = if pending {
+        "Updating layout\u{2026}"
+    } else {
+        "Type"
+    };
+    let title_max_w = (layout.close.x as i16 - 14 - (x0 + 20)).max(24) as usize;
+    draw_end_truncated(fb, header_font, title, x0 + 20, y0 + 36, title_max_w);
+
+    fill_rect(
+        fb,
+        Rect::new(layout.close.x, (y0 + 10) as u16, 1, 36),
+        false,
+    );
+    draw_centered_small_caps_control(fb, layout.close, "", "close", "", true);
+    hline(fb, x0 + 16, layout.rows_top as i16, w - 32);
+
+    let mut no_map = None;
+    for (idx, key) in TYPE_SHEET_KEYS.iter().copied().enumerate() {
+        let ctrl_rect = layout.controls[idx];
+        let label = setting_row_label(key);
+        if layout.portrait {
+            let row_y = layout.rows_top as i16 + (idx as i16) * (layout.row_h as i16);
+            draw_end_truncated(fb, label_font, label, x0 + 16, row_y + 40, 134);
+        } else {
+            let col = idx % 3;
+            let row = idx / 3;
+            let col_x = match col {
+                0 => x0,
+                1 => x0 + w / 3,
+                _ => x0 + (w * 2) / 3,
+            };
+            let cell_y = layout.rows_top as i16 + (row as i16) * (layout.row_h as i16);
+            draw_text(fb, label_font, label, col_x + 14, cell_y + 24, false);
+        }
+        render_or_map_type_sheet_control(
+            Some(fb),
+            request,
+            hub.custom_font_name,
+            pending,
+            key,
+            ctrl_rect,
+            &mut no_map,
+        );
+    }
+
+    if layout.portrait {
+        hline(fb, x0 + 16, layout.settings.y as i16, w - 32);
+        draw_centered_small_caps_control(
+            fb,
+            layout.settings,
+            "",
+            "settings",
+            " \u{2192}",
+            !pending,
+        );
+    } else {
+        fill_rect(fb, layout.settings, true);
+        hline(
+            fb,
+            layout.settings.x as i16,
+            layout.settings.y as i16,
+            layout.settings.w as i16,
+        );
+        hline(
+            fb,
+            layout.settings.x as i16,
+            (layout.settings.y + layout.settings.h).saturating_sub(1) as i16,
+            layout.settings.w as i16,
+        );
+        fill_rect(
+            fb,
+            Rect::new(layout.settings.x, layout.settings.y, 1, layout.settings.h),
+            false,
+        );
+        fill_rect(
+            fb,
+            Rect::new(
+                (layout.settings.x + layout.settings.w).saturating_sub(1),
+                layout.settings.y,
+                1,
+                layout.settings.h,
+            ),
+            false,
+        );
+        draw_centered_small_caps_control(
+            fb,
+            layout.settings,
+            "",
+            "settings",
+            " \u{2192}",
+            !pending,
+        );
+    }
+
+    if pending {
+        mute_rect(
+            fb,
+            Rect::new(
+                card.x + 2,
+                layout.rows_top + 1,
+                card.w.saturating_sub(4),
+                card.y + card.h - layout.rows_top - 3,
+            ),
+        );
     }
 }
 
@@ -2804,12 +3279,56 @@ pub(crate) fn populate_reading_hit_map(
             hub_layout.actions[1],
             UiAction::OpenView(AppView::Chapters),
         ));
-        // Aa is visibly unavailable until #407: swallow inside the card with no action.
-        hit_map.push(HitTarget::swallow(hub_layout.actions[2]));
+        hit_map.push(if request.touch_reading_hub.reading_surface_usable() {
+            HitTarget::tap_only(
+                hub_layout.actions[2],
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            )
+        } else {
+            HitTarget::swallow(hub_layout.actions[2])
+        });
         hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
 
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
         hit_map.set_swipe(SwipePolicy::READING_TOUCH);
+        return;
+    }
+
+    if request.reading_overlay.is_touch_type_sheet() {
+        let sheet_layout = ReadingTypeSheetLayout::for_frame(fw, fh);
+        let pending = request.touch_reading_hub.relayout_pending();
+        hit_map.reset(request.orientation, AppView::Reading, TouchModal::TypeSheet);
+        hit_map.push(HitTarget::tap_only(
+            sheet_layout.close,
+            UiAction::DismissReadingOverlay,
+        ));
+        if !pending {
+            let mut map_opt = Some(hit_map);
+            for (idx, key) in TYPE_SHEET_KEYS.iter().copied().enumerate() {
+                render_or_map_type_sheet_control(
+                    None,
+                    request,
+                    hub.custom_font_name,
+                    false,
+                    key,
+                    sheet_layout.controls[idx],
+                    &mut map_opt,
+                );
+            }
+            if let Some(map) = map_opt {
+                map.push(HitTarget::tap_only(
+                    sheet_layout.settings,
+                    UiAction::OpenView(AppView::Settings),
+                ));
+                map.set_outside_tap(None);
+                map.set_swipe(SwipePolicy::NONE);
+                map.set_edge_slide_enabled(false);
+            }
+        } else {
+            hit_map.set_outside_tap(None);
+            hit_map.set_swipe(SwipePolicy::NONE);
+            hit_map.set_edge_slide_enabled(false);
+        }
         return;
     }
 
@@ -3233,6 +3752,7 @@ mod tests {
             let mut req_state =
                 app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
             req_state.book_id = app_core::FIRST_SD_BOOK_ID;
+            req_state.active_book_epoch = Some(req_state.catalog_epoch);
             req_state.sd_page_count = 100;
             req_state.sd_total_pages = 100;
             req_state.sd_chapter_count = 10;
@@ -3255,6 +3775,7 @@ mod tests {
             let hub_model = ReadingHubModel {
                 book_title: "Middlemarch",
                 chapter_title: "Miss Brooke",
+                custom_font_name: "",
                 chapter_index: 3,
                 chapter_count: Some(10),
                 page_current: Some(25),
@@ -3596,6 +4117,7 @@ mod tests {
             let mut state =
                 app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
             state.book_id = app_core::FIRST_SD_BOOK_ID;
+            state.active_book_epoch = Some(state.catalog_epoch);
             state.sd_page_count = 40;
             state.sd_total_pages = 0;
             state.sd_chapter_count = 4;
@@ -3609,6 +4131,7 @@ mod tests {
             let first_hub = ReadingHubModel {
                 book_title: "Über die Entwicklung der Naturwissenschaften — Band I: Einführung in die Botanik",
                 chapter_title: "Kapitel 1: Vorwort mit außergewöhnlich langem Titel für den Umbruch",
+                custom_font_name: "",
                 chapter_index: 0,
                 chapter_count: Some(4),
                 page_current: None,
@@ -3646,13 +4169,22 @@ mod tests {
                 .iter()
                 .any(|t| t.tap == Some(UiAction::DismissReadingOverlay)));
 
-            // Modal isolation: tapping Aa, progress band, header info, or disabled ChapterPrev swallows!
+            // Modal isolation: progress band, header info, and disabled ChapterPrev swallow;
+            // Aa is active on a usable SD surface!
             let hub_layout = ReadingHubLayout::for_frame(map.frame_width, map.frame_height);
+            let aa_pt = TouchPoint::new(
+                hub_layout.actions[2].x + hub_layout.actions[2].w / 2,
+                hub_layout.actions[2].y + hub_layout.actions[2].h / 2,
+            );
+            assert!(matches!(
+                map.hit_test(aa_pt),
+                HitResult::Target(t)
+                    if t.tap == Some(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet))
+            ));
             for swallow_rect in [
                 hub_layout.header_info,
                 hub_layout.progress_band,
                 hub_layout.prev_chapter,
-                hub_layout.actions[2],
             ] {
                 let pt = TouchPoint::new(
                     swallow_rect.x + swallow_rect.w / 2,
@@ -3677,13 +4209,14 @@ mod tests {
                 HitResult::Outside(UiAction::DismissReadingOverlay)
             );
 
-            // Boundary 2: Last chapter, missing book/chapter titles, place_pending = true.
+            // Boundary 2: Last chapter, missing book/chapter titles, place_pending = true (Aa swallowed).
             state.chapter = 3;
             state.touch_place_pending = true;
             let req_last = state.render_request(app_core::RenderKind::Page);
             let pending_hub = ReadingHubModel {
                 book_title: "",
                 chapter_title: "",
+                custom_font_name: "",
                 chapter_index: 3,
                 chapter_count: None,
                 page_current: None,
@@ -3706,24 +4239,27 @@ mod tests {
                 .iter()
                 .any(|t| matches!(t.tap, Some(UiAction::ChapterPrev | UiAction::ChapterNext))));
 
+            assert!(matches!(
+                map.hit_test(aa_pt),
+                HitResult::Target(t) if t.tap.is_none() && t.long_press.is_none()
+            ));
+
             // Non-rendered overlays on TouchFirst expose no targets (empty plate).
             state.touch_place_pending = false;
-            for disallowed in [ReadingOverlay::BezelSheet, ReadingOverlay::TouchTypeSheet] {
-                state.reading_overlay = disallowed;
-                let req_disallowed = state.render_request(app_core::RenderKind::Page);
-                fb.clear(true);
-                crate::app_render::render_reading_overlay_with_model_and_hit_map(
-                    &mut fb,
-                    req_disallowed,
-                    &first_hub,
-                    &mut map,
-                );
-                assert!(
-                    map.is_empty(),
-                    "{disallowed:?} must produce empty map on TouchFirst"
-                );
-                assert_eq!(map.modal, TouchModal::Plate);
-            }
+            state.reading_overlay = ReadingOverlay::BezelSheet;
+            let req_disallowed = state.render_request(app_core::RenderKind::Page);
+            fb.clear(true);
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req_disallowed,
+                &first_hub,
+                &mut map,
+            );
+            assert!(
+                map.is_empty(),
+                "BezelSheet must produce empty map on TouchFirst"
+            );
+            assert_eq!(map.modal, TouchModal::Plate);
         }
 
         // Built-in guide suppresses BACK RETURNS HOME and last_button in TouchFirst, preserves in BezelKeys.
@@ -3819,6 +4355,7 @@ mod tests {
         let known_pages_unknown_chapters = ReadingHubModel {
             book_title: "Book",
             chapter_title: "",
+            custom_font_name: "",
             chapter_index: 2,
             chapter_count: None,
             page_current: Some(3),
@@ -3981,6 +4518,7 @@ mod tests {
             let model = ReadingHubModel {
                 book_title: "Book",
                 chapter_title: "",
+                custom_font_name: "",
                 chapter_index: 0,
                 chapter_count: None,
                 page_current: Some(1),
@@ -4039,5 +4577,210 @@ mod tests {
         }
         assert!(overflow.overflowed());
         assert!(!overflow.edge_slide_enabled);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn reading_type_sheet_geometry_custom_font_and_pending_hit_map_invariants() {
+        use app_core::{AppView, ReaderState, ReadingOverlay, UiInputModel};
+        use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing};
+
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+
+        for orientation in ALL_ORIENTATIONS {
+            let mut state = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+            state.book_id = app_core::FIRST_SD_BOOK_ID;
+            state.active_book_epoch = Some(state.catalog_epoch);
+            state.sd_page_count = 120;
+            state.sd_total_pages = 120;
+            state.sd_chapter_count = 10;
+            state.orientation = app_orientation(orientation);
+            state.view = AppView::Reading;
+            state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+
+            let card_top = super::reading_type_sheet_card_top(state.orientation);
+            if app_core::is_portrait(state.orientation) {
+                assert!(
+                    card_top >= 344,
+                    "portrait card_top {card_top} must leave >= 344px preview"
+                );
+            } else {
+                assert!(
+                    card_top >= 206,
+                    "landscape card_top {card_top} must leave >= 206px preview"
+                );
+            }
+
+            // Boundary / default selection:
+            // FontFamily = Literata (no Custom available), FontSize = Medium, FontWeight = Normal,
+            // LineSpacing = Normal, Alignment = Justified.
+            let model_no_custom = ReadingHubModel {
+                book_title: "Middlemarch",
+                chapter_title: "Miss Brooke",
+                custom_font_name: "",
+                chapter_index: 0,
+                chapter_count: Some(10),
+                page_current: Some(1),
+                page_total: Some(120),
+                can_prev_chapter: false,
+                can_next_chapter: true,
+                place_pending: false,
+                build_percent: None,
+            };
+            let req = state.render_request(app_core::RenderKind::Page);
+            fb.set_frame(crate::app_render::fb_frame(req.orientation));
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req,
+                &model_no_custom,
+                &mut map,
+            );
+            assert_map_invariants(&map, "TouchTypeSheet default");
+            assert_eq!(map.modal, TouchModal::TypeSheet);
+            assert_eq!(map.swipe, SwipePolicy::NONE);
+            assert_eq!(map.outside_tap, None);
+            assert!(!map.edge_slide_enabled);
+
+            // Tapping outside card in preview area must be HitResult::Miss (no dismiss, no page turn).
+            assert_eq!(
+                map.hit_test(TouchPoint::new(map.frame_width / 2, card_top / 2)),
+                HitResult::Miss
+            );
+
+            // Check that Close, Settings, and only non-selected / non-boundary options register targets.
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::DismissReadingOverlay)));
+            assert!(map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::OpenView(AppView::Settings))));
+            assert!(!map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FontFamily,
+                    value: SettingValue::FontFamily(FontFamily::Custom),
+                })
+            )));
+            assert!(!map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FontWeight,
+                    value: SettingValue::FontWeight(FontWeight::Normal),
+                })
+            )));
+            assert!(map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FontWeight,
+                    value: SettingValue::FontWeight(FontWeight::Heavy),
+                })
+            )));
+            assert!(!map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::Alignment,
+                    value: SettingValue::Alignment(Alignment::Justified),
+                })
+            )));
+            assert!(map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::Alignment,
+                    value: SettingValue::Alignment(Alignment::Left),
+                })
+            )));
+            // Stepping to Merriweather is valid; no prev on Literata.
+            assert_eq!(
+                map.targets()
+                    .iter()
+                    .filter(|t| matches!(
+                        t.tap,
+                        Some(UiAction::SetSetting {
+                            key: SettingKey::FontFamily,
+                            ..
+                        })
+                    ))
+                    .count(),
+                1
+            );
+
+            // At boundary FontSize::Small and Merriweather with Custom font enabled.
+            let mut at_merriweather = state;
+            at_merriweather.custom_font_available = true;
+            at_merriweather.font_family = FontFamily::Merriweather;
+            at_merriweather.font_size = FontSize::Small;
+            at_merriweather.line_spacing = LineSpacing::Relaxed;
+            let req_custom = at_merriweather.render_request(app_core::RenderKind::Page);
+            let mut model_custom = model_no_custom;
+            model_custom.custom_font_name = "Bitter Pro";
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req_custom,
+                &model_custom,
+                &mut map,
+            );
+            assert_map_invariants(&map, "TouchTypeSheet custom");
+            assert!(map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FontFamily,
+                    value: SettingValue::FontFamily(FontFamily::Custom),
+                })
+            )));
+            assert!(map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FontFamily,
+                    value: SettingValue::FontFamily(FontFamily::Literata),
+                })
+            )));
+            assert_eq!(
+                map.targets()
+                    .iter()
+                    .filter(|t| matches!(
+                        t.tap,
+                        Some(UiAction::SetSetting {
+                            key: SettingKey::FontSize,
+                            ..
+                        })
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                map.targets()
+                    .iter()
+                    .filter(|t| matches!(
+                        t.tap,
+                        Some(UiAction::SetSetting {
+                            key: SettingKey::LineSpacing,
+                            ..
+                        })
+                    ))
+                    .count(),
+                1
+            );
+
+            // Pending relayout exposes ONLY CLOSE and disables swipe/outside/edge-slide.
+            let mut pending = at_merriweather;
+            pending.set_touch_relayout_pending(true);
+            let req_pending = pending.render_request(app_core::RenderKind::Page);
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req_pending,
+                &model_custom,
+                &mut map,
+            );
+            assert_map_invariants(&map, "TouchTypeSheet pending");
+            assert_eq!(map.modal, TouchModal::TypeSheet);
+            assert_eq!(map.swipe, SwipePolicy::NONE);
+            assert_eq!(map.outside_tap, None);
+            assert!(!map.edge_slide_enabled);
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+        }
     }
 }

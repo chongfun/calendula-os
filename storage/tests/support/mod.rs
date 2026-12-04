@@ -1141,6 +1141,10 @@ impl Device {
                 self.opening_request_tag = hold.opening_request_tag;
                 self.open_hold_kind = hold.kind;
                 self.open_rollback = hold.rollback;
+                #[cfg(feature = "touch-ui")]
+                if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                    self.app.set_touch_relayout_pending(true);
+                }
             }
         }
         self.queue.push_back(command);
@@ -1325,6 +1329,12 @@ impl Device {
             #[cfg(not(feature = "touch-ui"))]
             let matched_jump = false;
             #[cfg(feature = "touch-ui")]
+            let matched_relayout = self.open_hold_kind
+                == Some(app_core::OpenHoldKind::TypeRelayout)
+                && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
+            #[cfg(not(feature = "touch-ui"))]
+            let matched_relayout = false;
+            #[cfg(feature = "touch-ui")]
             let jump_origin = self
                 .open_rollback
                 .as_ref()
@@ -1409,7 +1419,10 @@ impl Device {
                     if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
                         if let Some(rollback) = self.open_rollback.take() {
                             match kind {
-                                Some(app_core::OpenHoldKind::OpenBook) => {
+                                Some(
+                                    app_core::OpenHoldKind::OpenBook
+                                    | app_core::OpenHoldKind::TypeRelayout,
+                                ) => {
                                     self.app.recover_unreadable_relayout(CTX, rollback);
                                 }
                                 Some(app_core::OpenHoldKind::JumpChapter) => {
@@ -1437,6 +1450,10 @@ impl Device {
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);
+                #[cfg(feature = "touch-ui")]
+                if matched_relayout {
+                    self.app.set_touch_relayout_pending(false);
+                }
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
@@ -1444,7 +1461,7 @@ impl Device {
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
             ) || app_core::jump_recovery_reply(&event);
-            let command = if rolled_back || matched_jump {
+            let command = if rolled_back || matched_jump || matched_relayout {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -1465,6 +1482,7 @@ impl Device {
             if save_jump
                 || (!rolled_back
                     && !matched_jump
+                    && !matched_relayout
                     && app_core::progress_owed(&before, &self.app, command.as_ref()))
             {
                 self.queue

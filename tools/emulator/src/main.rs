@@ -292,6 +292,8 @@ pub struct Emulator {
     sd_open_pending: Option<(u32, u16)>,
     sd_open_rollback: Option<(app_core::BookOpenRollback, EmulatedReaderStatus)>,
     touch_jump_pending: Option<(u32, u16, Option<app_core::BookOpenRollback>)>,
+    type_relayout_pending: Option<EmulatedTypeRelayout>,
+    cached_layouts: std::collections::HashSet<(u32, display::font::TypeSettings, bool)>,
     next_reader_request_id: u32,
     canceled_jump_tags: std::collections::HashSet<u16>,
     touch: TouchRecognizer,
@@ -307,6 +309,18 @@ pub struct Emulator {
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
     refresh_count: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EmulatedTypeRelayout {
+    book_id: u32,
+    request_tag: u16,
+    rollback: app_core::BookOpenRollback,
+    dismissed_while_pending: bool,
+    cached: bool,
+    page_ratio_num: u32,
+    page_ratio_den: u32,
+    layout_key: (u32, display::font::TypeSettings, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +363,8 @@ impl Emulator {
             sd_open_pending: None,
             sd_open_rollback: None,
             touch_jump_pending: None,
+            type_relayout_pending: None,
+            cached_layouts: std::collections::HashSet::new(),
             next_reader_request_id: 1,
             canceled_jump_tags: std::collections::HashSet::new(),
             touch: TouchRecognizer::new(),
@@ -387,7 +403,10 @@ impl Emulator {
         self.cancel_active_touch_for_conflict();
         if self.state.frontlight_available != available {
             self.state.frontlight_available = available;
-            if !self.sleeping && self.touch_jump_pending.is_none() {
+            if !self.sleeping
+                && self.touch_jump_pending.is_none()
+                && self.type_relayout_pending.is_none()
+            {
                 self.render(app_core::RenderKind::Page);
             }
         }
@@ -398,7 +417,10 @@ impl Emulator {
             self.cancel_active_touch_for_conflict();
             self.state = self.state.with_input_model(input_model);
             self.state.frontlight_available = input_model == UiInputModel::TouchFirst;
-            if !self.sleeping && self.touch_jump_pending.is_none() {
+            if !self.sleeping
+                && self.touch_jump_pending.is_none()
+                && self.type_relayout_pending.is_none()
+            {
                 self.render(app_core::RenderKind::Page);
             }
         }
@@ -481,7 +503,10 @@ impl Emulator {
                 brightness: pair.0,
                 warmth: pair.1,
             });
-            if self.state.view == AppView::Settings && self.touch_jump_pending.is_none() {
+            if self.state.view == AppView::Settings
+                && self.touch_jump_pending.is_none()
+                && self.type_relayout_pending.is_none()
+            {
                 self.render(app_core::RenderKind::Page);
             }
         }
@@ -504,6 +529,7 @@ impl Emulator {
                 self.sleeping = false;
                 self.cancel_pending_sd_open();
                 self.cancel_touch_jump();
+                self.cancel_type_relayout();
                 self.panel.init_sequence().expect("panel wake init");
                 self.prev_prestaged = false;
                 self.forget_what_a_boot_loses();
@@ -512,6 +538,7 @@ impl Emulator {
                 self.sleeping = true;
                 self.cancel_pending_sd_open();
                 self.cancel_touch_jump();
+                self.cancel_type_relayout();
                 self.state.sync_status = self.state.wireless_entry_status();
                 self.sleep_panel();
             }
@@ -524,6 +551,26 @@ impl Emulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent) {
+        if let Some(mut pending) = self.type_relayout_pending {
+            let dismiss_requested = matches!(
+                event,
+                InputEvent::Sample {
+                    button: Some(Button::Back),
+                    ..
+                } | InputEvent::HomeTap { .. }
+            ) || matches!(
+                event,
+                InputEvent::Touch {
+                    action: UiAction::DismissReadingOverlay,
+                    frame_epoch,
+                } if frame_epoch == self.frame_epoch
+            );
+            if dismiss_requested && !pending.dismissed_while_pending {
+                pending.dismissed_while_pending = true;
+                self.type_relayout_pending = Some(pending);
+            }
+            return;
+        }
         if self.touch_jump_pending.is_some()
             || (self.state.input_model == UiInputModel::TouchFirst && self.touch_open_pending())
         {
@@ -552,6 +599,7 @@ impl Emulator {
         if self.state.input_model == UiInputModel::TouchFirst {
             let mut dispatched_any_command = false;
             let mut awaiting_jump_result = false;
+            let mut relayout_started: Option<EmulatedTypeRelayout> = None;
             let req_id = self.next_reader_request_id;
             if let Some(command) =
                 app_core::storage_command_for_transition(&previous, &self.state, req_id)
@@ -572,6 +620,41 @@ impl Emulator {
                         .map(|(book, tag)| (book, tag, hold.rollback));
                     // Invalidate the current hit map while the jump resolves.
                     self.displayed_hit_map = HitMap::EMPTY;
+                } else if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                    self.cancel_pending_sd_open();
+                    if self.sd_reader_status == EmulatedReaderStatus::Ready {
+                        self.cached_layouts.insert((
+                            previous.book_id,
+                            previous.type_settings(),
+                            app_core::is_portrait(previous.orientation),
+                        ));
+                    }
+                    let layout_key = (
+                        self.state.book_id,
+                        self.state.type_settings(),
+                        app_core::is_portrait(self.state.orientation),
+                    );
+                    let cached = self.cached_layouts.contains(&layout_key);
+                    let den = previous.sd_total_pages.max(previous.sd_page_count).max(1);
+                    let pending = EmulatedTypeRelayout {
+                        book_id: hold.opening_book.unwrap_or(self.state.book_id),
+                        request_tag: hold
+                            .opening_request_tag
+                            .unwrap_or_else(|| app_core::loaded_request_tag(req_id)),
+                        rollback: hold.rollback.expect("TypeRelayout hold includes rollback"),
+                        dismissed_while_pending: false,
+                        cached,
+                        page_ratio_num: previous.page,
+                        page_ratio_den: den,
+                        layout_key,
+                    };
+                    self.type_relayout_pending = Some(pending);
+                    self.state.set_touch_relayout_pending(true);
+                    if cached {
+                        awaiting_jump_result = true;
+                        self.displayed_hit_map = HitMap::EMPTY;
+                    }
+                    relayout_started = Some(pending);
                 }
                 self.last_storage = Some(command);
             }
@@ -604,6 +687,9 @@ impl Emulator {
                 )
             {
                 self.render(app_core::RenderKind::Page);
+            }
+            if relayout_started.is_some() && !self.hold_storage {
+                self.complete_emulated_type_relayout();
             }
             if let Some(command) = action_cmd {
                 self.last_storage = Some(command);
@@ -697,7 +783,11 @@ impl Emulator {
 
     fn touch_open_pending(&self) -> bool {
         self.touch_jump_pending.is_some()
-            || (self.state.view == AppView::Reading
+            || self
+                .type_relayout_pending
+                .is_some_and(|pending| pending.cached)
+            || (self.type_relayout_pending.is_none()
+                && self.state.view == AppView::Reading
                 && ReaderSource::from_book_id(self.state.book_id).is_sd()
                 && self.sd_reader_status == EmulatedReaderStatus::Loading)
     }
@@ -916,6 +1006,7 @@ impl Emulator {
         self.state.library_return_origin = app_core::ReturnOrigin::Home;
         self.state.settings_return_origin = app_core::ReturnOrigin::Home;
         self.state.reading_overlay = app_core::ReadingOverlay::None;
+        self.state.set_touch_relayout_pending(false);
         self.state.library_menu = app_core::LibraryMenu::None;
         self.state.sync_status = self.state.wireless_entry_status();
         // A root listing needs no relist below, but an unanswered pick is
@@ -995,6 +1086,66 @@ impl Emulator {
         }
     }
 
+    fn cancel_type_relayout(&mut self) {
+        if let Some(relayout) = self.type_relayout_pending.take() {
+            self.canceled_jump_tags.insert(relayout.request_tag);
+            self.state.set_touch_relayout_pending(false);
+            self.state = self.state.restore_after_failed_open(relayout.rollback);
+        }
+    }
+
+    fn complete_emulated_type_relayout(&mut self) {
+        let Some(pending) = self.type_relayout_pending else {
+            return;
+        };
+        let ts = pending.layout_key.1;
+        let portrait = pending.layout_key.2;
+        let size_num = match ts.size {
+            display::font::FontSize::Small => 8,
+            display::font::FontSize::Medium => 10,
+            display::font::FontSize::Large => 13,
+        };
+        let space_num = match ts.spacing {
+            display::font::LineSpacing::Compact => 9,
+            display::font::LineSpacing::Normal => 10,
+            display::font::LineSpacing::Relaxed => 12,
+        };
+        let orient_num = if portrait { 10 } else { 9 };
+        let base_pages = pending.page_ratio_den.max(12);
+        let new_pages = ((base_pages * size_num * space_num * orient_num) / 1000).max(8);
+        let new_page = ((pending.page_ratio_num * new_pages) / pending.page_ratio_den.max(1))
+            .min(new_pages.saturating_sub(1));
+        let chapters = self.state.sd_chapter_count.max(1);
+        let mut chapter_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        for (i, slot) in chapter_pages
+            .iter_mut()
+            .take(usize::from(chapters))
+            .enumerate()
+        {
+            *slot = ((i as u32 * new_pages) / u32::from(chapters)).min(u16::MAX as u32) as u16;
+        }
+        let mut current_chapter = 0u16;
+        for (i, &start) in chapter_pages.iter().take(usize::from(chapters)).enumerate() {
+            if u32::from(start) <= new_page {
+                current_chapter = i as u16;
+            }
+        }
+        self.library_event(LibraryEvent::Loaded {
+            book_id: pending.book_id,
+            pages: new_pages,
+            complete: true,
+            chapters,
+            current_chapter,
+            chapter_pages,
+            chapter_subsections: self.state.sd_chapter_subsections,
+            position: Some(new_page),
+            text_replaced: true,
+            request_tag: pending.request_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+    }
+
     pub fn library_event(&mut self, event: LibraryEvent) {
         if self.sleeping {
             return;
@@ -1015,10 +1166,25 @@ impl Emulator {
                 return;
             }
         }
+        if let Some(relayout) = self.type_relayout_pending {
+            if app_core::is_stale_open_reply(
+                &event,
+                Some(relayout.book_id),
+                Some(relayout.request_tag),
+            ) {
+                return;
+            }
+        }
         if let Some((ob, tag)) = self.sd_open_pending {
             if app_core::is_stale_open_reply(&event, Some(ob), Some(tag)) {
                 return;
             }
+        }
+        if matches!(
+            event,
+            LibraryEvent::CacheCleared { ok: true, .. } | LibraryEvent::Scanned { .. }
+        ) {
+            self.cached_layouts.clear();
         }
         if let LibraryEvent::Scanned { count, .. } = event {
             // A scan puts the reader at the library root, with every
@@ -1034,9 +1200,27 @@ impl Emulator {
         let matched_jump = self.touch_jump_pending.is_some_and(|(book_id, tag, _)| {
             app_core::open_answered_by(&event, Some(book_id), Some(tag))
         });
+        let matched_relayout = self.type_relayout_pending.is_some_and(|relayout| {
+            app_core::open_answered_by(&event, Some(relayout.book_id), Some(relayout.request_tag))
+        });
         let matched_open = self.sd_open_pending.is_some_and(|(book_id, tag)| {
             app_core::open_answered_by(&event, Some(book_id), Some(tag))
         });
+        if matched_relayout && matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
+            if let Some(relayout) = self.type_relayout_pending.take() {
+                self.canceled_jump_tags.insert(relayout.request_tag);
+                self.state.set_touch_relayout_pending(false);
+                self.state
+                    .recover_unreadable_relayout(self.ctx, relayout.rollback);
+            }
+        }
+        if matches!(event, LibraryEvent::Scanned { .. }) {
+            if let Some(relayout) = self.type_relayout_pending.take() {
+                self.canceled_jump_tags.insert(relayout.request_tag);
+                self.state.set_touch_relayout_pending(false);
+                self.state = self.state.restore_after_failed_open(relayout.rollback);
+            }
+        }
         self.state = self.state.apply_library_event(self.ctx, event);
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
@@ -1087,6 +1271,45 @@ impl Emulator {
                 self.touch_jump_pending = None;
             }
         }
+        if matched_relayout {
+            if let Some(relayout) = self.type_relayout_pending.take() {
+                self.canceled_jump_tags.insert(relayout.request_tag);
+                self.state.set_touch_relayout_pending(false);
+                match event {
+                    LibraryEvent::Loaded { .. } => {
+                        self.cached_layouts.insert(relayout.layout_key);
+                        self.sd_reader_status = EmulatedReaderStatus::Ready;
+                        if relayout.dismissed_while_pending {
+                            self.state.reading_overlay = app_core::ReadingOverlay::None;
+                        }
+                    }
+                    LibraryEvent::BookOpenFailed {
+                        catalog_mismatch,
+                        catalog_epoch,
+                        ..
+                    } => {
+                        if catalog_mismatch {
+                            if let Some(epoch) = catalog_epoch {
+                                self.state.catalog_epoch = epoch;
+                            }
+                        }
+                        self.state = self.state.restore_after_failed_open(relayout.rollback);
+                        if relayout.dismissed_while_pending {
+                            self.state.reading_overlay = app_core::ReadingOverlay::None;
+                        }
+                        if catalog_mismatch || self.state.has_stale_touch_sd_book() {
+                            self.state.invalidate_stale_reading_session(self.ctx);
+                        }
+                    }
+                    LibraryEvent::BookOpenUnreadable { .. } => {
+                        self.sd_reader_status = EmulatedReaderStatus::Error;
+                    }
+                    _ => {}
+                }
+            } else if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
+                self.sd_reader_status = EmulatedReaderStatus::Error;
+            }
+        }
         if matched_open {
             let rollback = self.sd_open_rollback.take();
             self.cancel_pending_sd_open();
@@ -1117,9 +1340,17 @@ impl Emulator {
                 if self.sd_open_pending.is_none() && book_id == self.state.book_id =>
             {
                 self.sd_reader_status = EmulatedReaderStatus::Ready;
+                if app_core::ReaderSource::from_book_id(book_id).is_sd() {
+                    self.cached_layouts.insert((
+                        book_id,
+                        self.state.type_settings(),
+                        app_core::is_portrait(self.state.orientation),
+                    ));
+                }
             }
             LibraryEvent::BookOpenUnreadable { book_id, .. }
                 if !matched_jump
+                    && !matched_relayout
                     && self.sd_open_pending.is_none()
                     && book_id == self.state.book_id =>
             {
@@ -1140,8 +1371,10 @@ impl Emulator {
         // A library event can move the reader onto a different book, which
         // owes an open exactly as a keypress into Reading does.
         let command = if matched_jump
+            || matched_relayout
             || matched_open
             || self.touch_jump_pending.is_some()
+            || self.type_relayout_pending.is_some()
             || app_core::jump_recovery_reply(&event)
         {
             None
@@ -1168,7 +1401,7 @@ impl Emulator {
             }
             self.last_storage = Some(command);
         }
-        if self.touch_jump_pending.is_none() {
+        if self.touch_jump_pending.is_none() && self.type_relayout_pending.is_none() {
             self.render(app_core::RenderKind::Page);
         }
         // A scan says how many books the catalog holds; what the Library
@@ -1233,7 +1466,7 @@ impl Emulator {
             return;
         }
         self.state = self.state.apply_sync_event(event);
-        if self.touch_jump_pending.is_some() {
+        if self.touch_jump_pending.is_some() || self.type_relayout_pending.is_some() {
             return;
         }
         self.render(app_core::RenderKind::Page);
@@ -1255,7 +1488,10 @@ impl Emulator {
 
     /// The active tagged reader request, for scenario events with no tag.
     pub(crate) fn pending_reader_reply(&self) -> Option<(u32, u16)> {
-        self.pending_touch_jump().or(self.sd_open_pending)
+        self.type_relayout_pending
+            .map(|relayout| (relayout.book_id, relayout.request_tag))
+            .or_else(|| self.pending_touch_jump())
+            .or(self.sd_open_pending)
     }
 
     pub fn set_hold_storage(&mut self, hold: bool) {
@@ -1317,7 +1553,8 @@ impl Emulator {
         let request = self.state.render_request(kind);
         let loading_plate = request.view == AppView::Reading
             && ReaderSource::from_book_id(request.book_id).is_sd()
-            && self.sd_reader_status != EmulatedReaderStatus::Ready;
+            && self.sd_reader_status != EmulatedReaderStatus::Ready
+            && self.type_relayout_pending.is_none();
         if loading_plate {
             // This stand-in plate has always been drawn in raw buffer
             // coordinates (the old pipeline never flipped this branch), and
@@ -4779,8 +5016,8 @@ mod tests {
         assert_eq!(emu.displayed_hit_map.len(), 9);
         assert_touch_hit_map_invariants(&emu, "Built-in TouchHub portrait");
 
-        // All inside-card swallow targets (header info, progress band, muted Aa, disabled ChapterPrev at ch 0)
-        // must produce 0 refreshes and keep TouchHub open.
+        // All inside-card swallow targets (header info, progress band, disabled ChapterPrev at ch 0)
+        // must produce 0 refreshes and keep TouchHub open (Aa is now active).
         let swallow_points: Vec<(u16, u16)> = emu
             .displayed_hit_map
             .targets()
@@ -4790,8 +5027,8 @@ mod tests {
             .collect();
         assert_eq!(
             swallow_points.len(),
-            4,
-            "at chapter 0, header + progress + Aa + disabled Prev = 4 swallow targets"
+            3,
+            "at chapter 0, header + progress + disabled Prev = 3 swallow targets"
         );
         let r_swallow = emu.refresh_count();
         for (x, y) in swallow_points {
@@ -5685,5 +5922,418 @@ mod tests {
             assert_eq!(emu.state().frontlight_brightness, 0);
             assert_eq!(emu.refresh_count(), r_settings + 2);
         }
+    }
+
+    #[test]
+    fn touch_type_sheet_four_orientations_controls_cached_vs_uncached_and_recovery() {
+        use app_core::{
+            touch::{SwipePolicy, TouchModal},
+            DisplayOrientation, ReadingOverlay, SettingKey, SettingValue,
+        };
+        use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing};
+
+        let orientations = [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ];
+
+        for orientation in orientations {
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            let mut clock = 10u32;
+            emu.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            emu.apply_input_event(InputEvent::Touch {
+                action: UiAction::SetSetting {
+                    key: SettingKey::Orientation,
+                    value: SettingValue::Orientation(orientation),
+                },
+                frame_epoch: emu.frame_epoch,
+            });
+            let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+            tap_center(&mut emu, lib, &mut clock);
+            let row0 = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, row0, &mut clock);
+            let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+            let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+            ch_pages[0] = 0;
+            ch_pages[1] = 6;
+            ch_pages[2] = 12;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: emu.state().book_id,
+                pages: 18,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: open_tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().view, AppView::Reading);
+
+            // Center tap -> TouchHub -> Aa -> TouchTypeSheet.
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            let aa_rect = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(&mut emu, aa_rect, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert_touch_hit_map_invariants(&emu, &format!("TypeSheet {orientation:?}"));
+            assert_eq!(emu.displayed_hit_map().modal, TouchModal::TypeSheet);
+            assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
+            assert!(emu.displayed_hit_map().outside_tap.is_none());
+
+            // 0-refresh no-ops: active options and unavailable Custom / boundary options have no tap target.
+            assert!(emu.displayed_hit_map().targets().iter().all(|t| {
+                t.tap
+                    != Some(UiAction::SetSetting {
+                        key: SettingKey::FontFamily,
+                        value: SettingValue::FontFamily(FontFamily::Literata),
+                    })
+                    && t.tap
+                        != Some(UiAction::SetSetting {
+                            key: SettingKey::FontFamily,
+                            value: SettingValue::FontFamily(FontFamily::Custom),
+                        })
+                    && t.tap
+                        != Some(UiAction::SetSetting {
+                            key: SettingKey::FontSize,
+                            value: SettingValue::FontSize(FontSize::Medium),
+                        })
+            }));
+            // Tapping non-actionable sheet area (header left of Close) and outside card produces 0 refreshes.
+            let close_b = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            let fw = emu.framebuffer().frame_width() as u16;
+            let r_noop = emu.refresh_count();
+            for (sx, sy) in [
+                (close_b.x.saturating_sub(40), close_b.y + close_b.h / 2),
+                (fw / 2, 40),
+            ] {
+                emu.touch_down(sx, sy, clock, None);
+                clock += 40;
+                emu.touch_up(Some((sx, sy)), clock);
+                clock += 60;
+            }
+            assert_eq!(emu.refresh_count(), r_noop);
+
+            // Uncached FontSize::Large takes 2 refreshes (pending plate + settled result) and keeps sheet open.
+            let r_large = emu.refresh_count();
+            let large_rect = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
+            tap_center(&mut emu, large_rect, &mut clock);
+            assert_eq!(emu.refresh_count(), r_large + 2);
+            assert_eq!(emu.state().font_size, FontSize::Large);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert!(!emu.state().touch_relayout_pending);
+
+            // Flipping back to cached Medium takes 1 refresh.
+            let r_med = emu.refresh_count();
+            let small_step_down = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Medium),
+            );
+            tap_center(&mut emu, small_step_down, &mut clock);
+            assert_eq!(emu.refresh_count(), r_med + 1);
+            assert_eq!(emu.state().font_size, FontSize::Medium);
+
+            // Exercise the remaining 4 controls: Custom Font, FontWeight, LineSpacing, Alignment.
+            emu.set_custom_font_available(true);
+            // Re-render current sheet so Custom hit target appears cleanly.
+            let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close_rect, &mut clock);
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            let aa_rect = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(&mut emu, aa_rect, &mut clock);
+
+            for fam in [FontFamily::Merriweather, FontFamily::Custom] {
+                let fam_rect =
+                    find_setting_rect(&emu, SettingKey::FontFamily, SettingValue::FontFamily(fam));
+                tap_center(&mut emu, fam_rect, &mut clock);
+                assert_eq!(emu.state().font_family, fam);
+            }
+
+            let heavy_rect = find_setting_rect(
+                &emu,
+                SettingKey::FontWeight,
+                SettingValue::FontWeight(FontWeight::Heavy),
+            );
+            tap_center(&mut emu, heavy_rect, &mut clock);
+            assert_eq!(emu.state().font_weight, FontWeight::Heavy);
+
+            let relaxed_rect = find_setting_rect(
+                &emu,
+                SettingKey::LineSpacing,
+                SettingValue::LineSpacing(LineSpacing::Relaxed),
+            );
+            tap_center(&mut emu, relaxed_rect, &mut clock);
+            assert_eq!(emu.state().line_spacing, LineSpacing::Relaxed);
+
+            let left_rect = find_setting_rect(
+                &emu,
+                SettingKey::Alignment,
+                SettingValue::Alignment(Alignment::Left),
+            );
+            tap_center(&mut emu, left_rect, &mut clock);
+            assert_eq!(emu.state().alignment, Alignment::Left);
+
+            // SETTINGS -> opens Settings with Reading return origin, Back returns to bare Reading (no sheet).
+            let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            tap_center(&mut emu, settings_btn, &mut clock);
+            assert_eq!(emu.state().view, AppView::Settings);
+            let back_btn = find_target_rect(&emu, UiAction::Back);
+            tap_center(&mut emu, back_btn, &mut clock);
+            let return_tag = emu.sd_open_pending.expect("pending return open").1;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: emu.state().book_id,
+                pages: 18,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: return_tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        }
+    }
+
+    #[test]
+    fn touch_type_sheet_pending_plate_dismissal_staleness_frontlight_and_recovery() {
+        use app_core::{
+            touch::{SwipePolicy, TouchModal},
+            ReadingOverlay, SettingKey, SettingValue,
+        };
+        use display::font::{FontSize, LineSpacing};
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 10u32;
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let open_tag = emu.sd_open_pending.unwrap().1;
+        let ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 16,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(4),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+
+        // Hold storage so pending plate stays visible.
+        emu.set_hold_storage(true);
+        let r_before = emu.refresh_count();
+        let large_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large_rect, &mut clock);
+        assert_eq!(emu.refresh_count(), r_before + 1);
+        assert!(emu.state().touch_relayout_pending);
+        assert_eq!(emu.displayed_hit_map().modal, TouchModal::TypeSheet);
+        assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
+        assert_eq!(emu.displayed_hit_map().targets().len(), 1);
+        assert_eq!(
+            emu.displayed_hit_map().targets()[0].tap,
+            Some(UiAction::DismissReadingOverlay)
+        );
+        let pending_tag = emu.pending_reader_reply().expect("pending relayout tag").1;
+
+        // Frontlight toggle still updates PWM/save without repainting Reading or breaking relayout.
+        let pwm_before = emu.frontlight_pwm_count();
+        emu.toggle_frontlight();
+        assert_eq!(emu.frontlight_pwm_count(), pwm_before + 1);
+        assert_eq!(emu.refresh_count(), r_before + 1);
+
+        // Stale frame_epoch Close is rejected; live Close latches dismissal cleanly with 0 refreshes.
+        let stale_epoch = emu.frame_epoch.wrapping_sub(1);
+        emu.apply_input_event(InputEvent::Touch {
+            action: UiAction::DismissReadingOverlay,
+            frame_epoch: stale_epoch,
+        });
+        assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+        tap_center(&mut emu, close_rect, &mut clock);
+        assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        assert_eq!(emu.refresh_count(), r_before + 1);
+        // Duplicate HomeTap while already dismissed is swallowed without navigating Home.
+        emu.home_tap();
+        assert_eq!(emu.state().view, AppView::Reading);
+
+        // Completion lands in 1 more refresh and applies latched dismissal (bare Reading).
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 22,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(5),
+            text_replaced: true,
+            request_tag: pending_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        assert_eq!(emu.refresh_count(), r_before + 2);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        assert!(!emu.state().touch_relayout_pending);
+
+        // Next relayout -> dismiss via HomeTap while pending -> BookOpenFailed rolls back & dismisses!
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+        let compact_rect = find_setting_rect(
+            &emu,
+            SettingKey::LineSpacing,
+            SettingValue::LineSpacing(LineSpacing::Compact),
+        );
+        tap_center(&mut emu, compact_rect, &mut clock);
+        let fail_tag = emu.pending_reader_reply().unwrap().1;
+        emu.home_tap();
+        assert_eq!(emu.state().view, AppView::Reading);
+        emu.library_event(LibraryEvent::BookOpenFailed {
+            book_id: emu.state().book_id,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag: fail_tag,
+        });
+        assert_eq!(emu.state().line_spacing, LineSpacing::Normal);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        assert!(!emu.state().touch_relayout_pending);
+
+        // BookOpenUnreadable recovers cleanly, rolling back type edits and clearing overlay.
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+        let compact_rect = find_setting_rect(
+            &emu,
+            SettingKey::LineSpacing,
+            SettingValue::LineSpacing(LineSpacing::Compact),
+        );
+        tap_center(&mut emu, compact_rect, &mut clock);
+        let unread_tag = emu.pending_reader_reply().unwrap().1;
+        emu.library_event(LibraryEvent::BookOpenUnreadable {
+            book_id: emu.state().book_id,
+            request_tag: unread_tag,
+        });
+        assert!(emu.state().book_unreadable());
+        assert_eq!(emu.state().line_spacing, LineSpacing::Normal);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        assert!(!emu.state().touch_relayout_pending);
+
+        // Reopen cleanly -> start relayout -> Power sleep & wake clears pending relayout cleanly.
+        emu.home_tap();
+        let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+        tap_center(&mut emu, cont, &mut clock);
+        let reopen_tag = emu.sd_open_pending.unwrap().1;
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 22,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(5),
+            text_replaced: true,
+            request_tag: reopen_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+        let med_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Medium),
+        );
+        tap_center(&mut emu, med_rect, &mut clock);
+        assert!(emu.state().touch_relayout_pending);
+        emu.input(Button::Power);
+        assert!(emu.sleeping());
+        assert!(emu.type_relayout_pending.is_none());
+        emu.input(Button::Power);
+        assert!(!emu.sleeping());
+        assert!(!emu.state().touch_relayout_pending);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        assert_eq!(emu.state().font_size, FontSize::Large);
     }
 }

@@ -70,6 +70,12 @@ pub fn render_request_with_hit_map(
         .flatten();
     let model = demo_model(state, request, &rows, library_folder, &sd_toc);
     render_shared_request(fb, request, &model, hit_map);
+    if request.view == app_core::AppView::Reading
+        && request.reading_overlay.is_touch_type_sheet()
+        && request.touch_reading_hub.relayout_pending()
+    {
+        ui::app_render::draw_type_relayout_notice(fb, request.orientation);
+    }
 }
 
 /// The scenario's rows in the shape the shell draws them.
