@@ -73,8 +73,8 @@ pub enum SleepRefusal {
     /// apply it through the normal routing rather than this drain's restricted
     /// path.
     UploadLost,
-    /// The coalesced progress record would not land. Sleeping now would lose it
-    /// for good, so stay awake and let the next flush retry.
+    /// Required persistence (reading progress or a finalized touch-board
+    /// frontlight setting) would not land. Stay awake and let the next flush retry.
     ProgressUnwritten,
 }
 

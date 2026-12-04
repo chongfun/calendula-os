@@ -186,7 +186,7 @@ async fn run_inner(
         let event = {
             let received = select4(
                 select4(
-                    INPUT_EVENTS.receive(),
+                    INPUT_EVENTS.receive_ordered(),
                     DISPLAY_EVENTS.receive(),
                     LIBRARY_EVENTS.receive(),
                     SYNC_EVENTS.receive(),
@@ -237,6 +237,7 @@ async fn run_inner(
                 }
                 Either4::Fourth(()) => {
                     drain_edge_slide_mailbox(
+                        None,
                         ctx,
                         &mut state,
                         &mut edge_slide_session,
@@ -321,6 +322,8 @@ async fn run_inner(
         };
         match event {
             Either4::First(event) => {
+                #[cfg(feature = "touch-ui")]
+                let (event, input_order) = event;
                 if matches!(event, InputEvent::Sample { button: None, .. }) {
                     // The first real battery reading releases the delayed boot
                     // render. If it arrives after the deadline, repaint an
@@ -365,6 +368,7 @@ async fn run_inner(
                 ) {
                     #[cfg(feature = "touch-ui")]
                     drain_edge_slide_mailbox(
+                        Some(input_order),
                         ctx,
                         &mut state,
                         &mut edge_slide_session,
@@ -382,9 +386,10 @@ async fn run_inner(
                     continue;
                 }
                 #[cfg(feature = "touch-ui")]
-                // Drain and settle any queued edge-slide motion and terminal
-                // before handling Power, Home, ToggleFrontlight, or touch taps.
+                // Settle earlier motion/terminals only. A contact published
+                // after this input belongs to a later dispatch.
                 drain_edge_slide_mailbox(
+                    Some(input_order),
                     ctx,
                     &mut state,
                     &mut edge_slide_session,
@@ -1938,6 +1943,7 @@ fn commit_edge_slide_finalization(
 #[cfg(feature = "touch-ui")]
 #[allow(clippy::too_many_arguments)]
 fn drain_edge_slide_mailbox(
+    input_order: Option<u32>,
     ctx: ReducerContext,
     state: &mut ReaderState,
     session: &mut app_core::touch::EdgeSlideSession,
@@ -1951,7 +1957,7 @@ fn drain_edge_slide_mailbox(
     suppress_input_until_open_settled: bool,
     wake_restore_held: bool,
 ) {
-    while let Some(batch) = crate::touch_input::take_edge_slide_batch() {
+    while let Some(batch) = crate::touch_input::take_edge_slide_batch(input_order) {
         let meta = crate::published_touch_frame_meta();
         let frame_eligible = edge_slide_frame_eligible(
             state,

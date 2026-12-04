@@ -10,7 +10,81 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
+#[cfg(not(feature = "touch-ui"))]
 pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 8> = Channel::new();
+
+/// Count successful FIFO insertions under the same critical section as slide
+/// publication. The oldest queued input's order is derived from the queue
+/// length (only the oldest entry can be removed), so InputEvent stays compact.
+#[cfg(feature = "touch-ui")]
+pub(crate) static INPUT_ORDER: Mutex<CriticalSectionRawMutex, Cell<u32>> =
+    Mutex::new(Cell::new(0));
+
+#[cfg(feature = "touch-ui")]
+pub static INPUT_EVENTS: OrderedInputChannel = OrderedInputChannel {
+    queue: Channel::new(),
+};
+
+#[cfg(feature = "touch-ui")]
+pub struct OrderedInputChannel {
+    queue: Channel<CriticalSectionRawMutex, InputEvent, 8>,
+}
+
+#[cfg(feature = "touch-ui")]
+impl OrderedInputChannel {
+    pub const fn capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+
+    pub fn try_send(
+        &self,
+        event: InputEvent,
+    ) -> Result<(), embassy_sync::channel::TrySendError<InputEvent>> {
+        INPUT_ORDER.lock(|order| {
+            self.queue.try_send(event)?;
+            order.set(order.get().wrapping_add(1));
+            Ok(())
+        })
+    }
+
+    pub async fn send(&self, event: InputEvent) {
+        core::future::poll_fn(|cx| {
+            INPUT_ORDER.lock(|order| {
+                if self.queue.poll_ready_to_send(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.queue
+                    .try_send(event)
+                    .expect("input queue has capacity");
+                order.set(order.get().wrapping_add(1));
+                Poll::Ready(())
+            })
+        })
+        .await;
+    }
+
+    pub fn try_receive(&self) -> Result<InputEvent, embassy_sync::channel::TryReceiveError> {
+        INPUT_ORDER.lock(|_| self.queue.try_receive())
+    }
+
+    pub(crate) async fn receive_ordered(&self) -> (InputEvent, u32) {
+        core::future::poll_fn(|cx| {
+            INPUT_ORDER.lock(|order| {
+                self.queue.poll_receive(cx).map(|event| {
+                    (event, order.get().wrapping_sub(self.queue.len() as u32))
+                })
+            })
+        })
+        .await
+    }
+
+    /// Caller holds INPUT_ORDER, preventing enqueue/dequeue races.
+    pub(crate) fn first_order(&self, latest: u32) -> Option<u32> {
+        let len = self.queue.len() as u32;
+        (len != 0).then(|| latest.wrapping_sub(len - 1))
+    }
+}
+
 pub static LATEST_READER_REQUEST_ID: AtomicU32 = AtomicU32::new(0);
 /// Moves on every button press queued on `INPUT_EVENTS` (battery samples
 /// carry none), so work running on the display task can see a press the
@@ -1048,6 +1122,8 @@ mod tests {
     #[cfg(feature = "touch-ui")]
     #[test]
     fn frontlight_hardware_tracker_reconciles_renders_commands_sleep_and_uploads() {
+        let _guard = test_global_lock();
+        reset_frontlight_pwm_for_test();
         let mut tracker = FrontlightHardwareTracker::new();
         assert_eq!(tracker.applied_generation(), 0);
         assert_eq!(tracker.applied_pair(), None);
@@ -1128,11 +1204,9 @@ mod tests {
 
         // While asleep, wait_frontlight_pwm_change stays Pending even if a new PWM generation exists.
         t2.enter_sleep();
-        let gen3 = FrontlightPwmTarget {
-            generation: 3,
-            brightness: 100,
-            warmth: 0,
-        };
+        publish_frontlight_pwm(50, 0);
+        publish_frontlight_pwm(75, 0);
+        let gen3 = publish_frontlight_pwm(100, 0);
         use core::future::Future as _;
         let mut cx = Context::from_waker(Waker::noop());
         let mut sleep_wait = core::pin::pin!(wait_frontlight_pwm_change(
@@ -1141,5 +1215,12 @@ mod tests {
         ));
         assert!(sleep_wait.as_mut().poll(&mut cx).is_pending());
         assert_eq!(t2.sync_from_live(gen3), None);
+        t2.exit_sleep();
+        let mut awake_wait = core::pin::pin!(wait_frontlight_pwm_change(
+            t2.applied_generation(),
+            t2.is_asleep()
+        ));
+        assert_eq!(awake_wait.as_mut().poll(&mut cx), Poll::Ready(gen3));
+        reset_frontlight_pwm_for_test();
     }
 }

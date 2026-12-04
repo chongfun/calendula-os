@@ -613,7 +613,7 @@ pub async fn run(
                             }
                             SleepRefusal::ProgressUnwritten => {
                                 esp_println::println!(
-                                    "s3-display: sleep deferred; progress unwritten"
+                                    "s3-display: sleep deferred; progress or frontlight unwritten"
                                 );
                             }
                         }

@@ -866,14 +866,19 @@ a usable reading surface (`TouchReadingHubCaps::READING_SURFACE_USABLE` and
 must keep brightness at `0`). `TouchPollController` forwards edge-slide start,
 coalesced updates, and terminal release/cancel/8s-timeout markers through the
 bounded two-slot `EdgeSlideMailbox` (`finished` + `active`, keeping the sleep
-touch veto armed until drained) into `app_task`'s single-owner
+touch veto armed until drained). Each batch captures the successful input FIFO
+insertion order under the same critical section as enqueue; the app drains only
+batches preceding the dispatched or next queued input. No extra queue entries
+or InputEvent fields are needed. The batches feed `app_task`'s single-owner
 `EdgeSlideSession`, which drives immediate live PWM updates over the coalesced
 `FRONTLIGHT_PWM` signal (`FrontlightPwmTarget`, reconciled by `FrontlightHardwareTracker`
 across stale `RenderRequest`s, queued `SetFrontlight` commands, sleep/failed-sleep
 restores, and wireless upload sessions) with zero e-ink refreshes, zero reading
 progress/settings writes, and at most one finalized `FRONTLIGHT_CHANGE` /
 `StoreFrontlight` write on release or interruption (`SleepGate` holds explicit
-sleep until any parked `StoreFrontlight` lands). Firmware and emulators gate
+sleep until any parked `StoreFrontlight` lands; a failed on-card light flush
+refuses the touch-board sleep attempt and retains the owed write until it
+succeeds). Firmware and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no

@@ -12,9 +12,10 @@
 //!   A new contact arriving while `active` already holds a sticky terminal
 //!   promotes `active` to `finished` when free, or explicitly rejects the new
 //!   contact without overwriting either unconsumed terminal.
-//! - `app_task` drains [`take_edge_slide_batch`] FIFO (`finished` before `active`)
-//!   ahead of any conflicting input (`Power`, `Home`, `ToggleFrontlight`, or
-//!   touch actions) so terminal light finalization always precedes sleep/toggles.
+//! - Each batch captures the latest successfully queued input order. The app
+//!   drains only batches preceding its current (or next queued) input, so a
+//!   later contact cannot overtake an earlier Power, Home, or touch action.
+//!   Physical conflicts publish the earlier contact's terminal before enqueue.
 
 use crate::touch_frame::PublishedFrameMeta;
 use app_core::touch::{
@@ -51,6 +52,8 @@ pub struct EdgeSlideMailbox {
     finished: Option<EdgeSlideBatch>,
     active: Option<EdgeSlideBatch>,
     rejected_contact: Option<ContactIdentity>,
+    finished_after_input: u32,
+    active_after_input: u32,
 }
 
 impl EdgeSlideMailbox {
@@ -59,6 +62,8 @@ impl EdgeSlideMailbox {
             finished: None,
             active: None,
             rejected_contact: None,
+            finished_after_input: 0,
+            active_after_input: 0,
         }
     }
 
@@ -76,6 +81,10 @@ impl EdgeSlideMailbox {
     /// packet was ignored or if both bounded contact slots are already occupied
     /// by unconsumed contacts.
     pub fn publish(&mut self, event: EdgeSlideEvent) -> bool {
+        self.publish_ordered(event, 0)
+    }
+
+    fn publish_ordered(&mut self, event: EdgeSlideEvent, after_input: u32) -> bool {
         if self.rejected_contact == Some(event.contact)
             || self
                 .finished
@@ -117,8 +126,10 @@ impl EdgeSlideMailbox {
                 ));
             }
             self.finished = self.active.take();
+            self.finished_after_input = self.active_after_input;
         }
 
+        self.active_after_input = after_input;
         match event.kind {
             EdgeSlideKind::Start => {
                 self.rejected_contact = None;
@@ -155,10 +166,27 @@ impl EdgeSlideMailbox {
     }
 
     pub fn take_next(&mut self) -> Option<EdgeSlideBatch> {
-        if let Some(batch) = self.finished.take() {
-            return Some(batch);
+        self.take_before(None)
+    }
+
+    fn take_before(&mut self, input_order: Option<u32>) -> Option<EdgeSlideBatch> {
+        // Orders are compared in the bounded outstanding window, including
+        // across u32 wrap. Equality means the input was enqueued first.
+        let precedes = |after: u32| {
+            input_order.is_none_or(|input| (input.wrapping_sub(after) as i32) > 0)
+        };
+        if self.finished.is_some() {
+            return if precedes(self.finished_after_input) {
+                self.finished.take()
+            } else {
+                None
+            };
         }
-        self.active.take()
+        if precedes(self.active_after_input) {
+            self.active.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -167,15 +195,23 @@ static EDGE_SLIDE_MAILBOX: Mutex<CriticalSectionRawMutex, RefCell<EdgeSlideMailb
 static EDGE_SLIDE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn publish_edge_slide_event(event: EdgeSlideEvent) -> bool {
-    let accepted = EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().publish(event));
+    let accepted = crate::channels::INPUT_ORDER.lock(|order| {
+        EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().publish_ordered(event, order.get()))
+    });
     if accepted {
         EDGE_SLIDE_SIGNAL.signal(());
     }
     accepted
 }
 
-pub fn take_edge_slide_batch() -> Option<EdgeSlideBatch> {
-    EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_next())
+pub fn take_edge_slide_batch(input_order: Option<u32>) -> Option<EdgeSlideBatch> {
+    // With no dispatched input, look at the actual FIFO head under the same
+    // lock as enqueue/publication. An input arriving after select polled its
+    // receiver cannot be overtaken by a subsequently published contact.
+    crate::channels::INPUT_ORDER.lock(|order| {
+        let boundary = input_order.or_else(|| crate::INPUT_EVENTS.first_order(order.get()));
+        EDGE_SLIDE_MAILBOX.lock(|cell| cell.borrow_mut().take_before(boundary))
+    })
 }
 
 pub fn clear_edge_slide_mailbox() {
@@ -2375,6 +2411,43 @@ mod tests {
             ),
             TouchPollOutcome::NONE
         );
+    }
+
+    #[test]
+    fn edge_slide_mailbox_respects_input_order_across_wrap() {
+        use app_core::touch::EdgeSide;
+
+        let mut mailbox = EdgeSlideMailbox::new();
+        let earlier = ContactIdentity {
+            id: 1,
+            frame_epoch: 10,
+        };
+        let later = ContactIdentity {
+            id: 2,
+            frame_epoch: 10,
+        };
+        for (contact, order) in [(earlier, u32::MAX), (later, 0)] {
+            for kind in [
+                EdgeSlideKind::Start,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ] {
+                assert!(mailbox.publish_ordered(
+                    EdgeSlideEvent {
+                        contact,
+                        side: EdgeSide::Left,
+                        total_dy: -24,
+                        kind,
+                    },
+                    order,
+                ));
+            }
+        }
+
+        assert_eq!(mailbox.take_before(Some(0)).unwrap().contact, earlier);
+        assert_eq!(mailbox.take_before(Some(0)), None);
+        assert!(mailbox.has_pending());
+        assert_eq!(mailbox.take_before(Some(1)).unwrap().contact, later);
+        assert!(!mailbox.has_pending());
     }
 
     #[test]

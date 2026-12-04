@@ -117,6 +117,20 @@ fn failed_frontlight_write_retains_pending_refuses_sync_loan_suppresses_stale_re
         &device.log[before_events..]
     );
 
+    // Touch-board sleep must refuse a still-failing light-only write even
+    // when no reader position is owed. The same live task retains the pair.
+    #[cfg(feature = "touch-ui")]
+    {
+        assert_eq!(
+            device.power_pressed(),
+            Some(app_core::storage_loop::SleepRefusal::ProgressUnwritten)
+        );
+        assert_eq!(
+            device.power_pressed(),
+            Some(app_core::storage_loop::SleepRefusal::ProgressUnwritten)
+        );
+    }
+
     // Lift write fault and flush on sleep -> pending (50, 75) lands cleanly.
     card.disk.refuse_next_writes(0);
     device.sleep();

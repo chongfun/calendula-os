@@ -1119,6 +1119,42 @@ mod tests {
         while DISPLAY_COMMANDS.try_receive().is_ok() {}
         while STORAGE_COMMANDS.try_receive().is_ok() {}
 
+        // An earlier queued Home double-tap must turn 25% off before a
+        // later contact raises brightness from zero, even when both arrive
+        // while the app executor is stalled.
+        INPUT_EVENTS
+            .try_send(InputEvent::ToggleFrontlight {
+                battery_percent: 80,
+            })
+            .unwrap();
+        let later = ContactIdentity {
+            id: 6,
+            frame_epoch: epoch,
+        };
+        for kind in [
+            EdgeSlideKind::Start,
+            EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        ] {
+            assert!(publish_edge_slide_event(EdgeSlideEvent {
+                contact: later,
+                side: EdgeSide::Left,
+                total_dy: -24,
+                kind,
+            }));
+        }
+        assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+        assert_eq!(
+            (
+                latest_frontlight_pwm().brightness,
+                latest_frontlight_pwm().warmth
+            ),
+            (10, 75)
+        );
+        assert_eq!(latest_frontlight_change(), Some((10, 75)));
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+        while STORAGE_COMMANDS.try_receive().is_ok() {}
+        while POWER_EVENTS.try_receive().is_ok() {}
+
         // 5. Settings edit updates live PWM and renders Settings cleanly.
         INPUT_EVENTS
             .try_send(InputEvent::Touch {
