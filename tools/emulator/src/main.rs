@@ -1572,17 +1572,17 @@ impl Emulator {
                             .get(&(book_id, ts, portrait))
                             .map(|&(total, _)| total.max(1));
                         let keep_ratio = matches!(old_place, Some(EmulatedPlace::Ratio(num, den))
-                            if matched_relayout
-                                || (matched_open && known_total.is_some_and(|total| {
-                                    let projected = ((u64::from(num) * u64::from(total))
-                                        / u64::from(den.max(1)))
-                                    .min(u64::from(total.saturating_sub(1)))
-                                        as u32;
-                                    projected == self.state.page
-                                        || (before.book_id == book_id
-                                            && before.page == self.state.page
-                                            && before.layout_stamp() == self.state.layout_stamp())
-                                })));
+                        if matched_relayout
+                            || (matched_open && known_total.is_some_and(|total| {
+                                let projected = ((u64::from(num) * u64::from(total))
+                                    / u64::from(den.max(1)))
+                                .min(u64::from(total.saturating_sub(1)))
+                                    as u32;
+                                projected == self.state.page
+                                    || (before.book_id == book_id
+                                        && before.page == self.state.page
+                                        && before.layout_stamp() == self.state.layout_stamp())
+                            })));
                         if !keep_ratio {
                             self.canonical_place.insert(
                                 book_id,
