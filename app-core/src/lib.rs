@@ -4292,6 +4292,14 @@ impl ReaderState {
                 }
                 AppView::Home | AppView::Wireless => next,
             },
+            Some(Button::Back)
+                if self.view == AppView::Reading
+                    && self.reading_overlay.is_touch_type_sheet()
+                    && !self.touch_relayout_pending =>
+            {
+                next.reading_overlay = ReadingOverlay::None;
+                next
+            }
             _ => next,
         }
     }

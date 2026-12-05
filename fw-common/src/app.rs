@@ -727,7 +727,15 @@ async fn run_inner(
                     // The panel keeps the previous view (or an interim
                     // loading/settling frame for a parked request) until
                     // the matching ChaptersLoaded or Loaded lands.
-                    crate::invalidate_touch_frame();
+                    if awaiting_relayout_result {
+                        if let Some(request_id) = type_relayout.request_id {
+                            crate::fence_type_relayout_frame(request_id);
+                        } else {
+                            crate::invalidate_touch_frame();
+                        }
+                    } else {
+                        crate::invalidate_touch_frame();
+                    }
                 }
                 if awaiting_chapter_list || awaiting_jump_result || awaiting_relayout_result {
                     render_pending = false;

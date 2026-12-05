@@ -106,6 +106,18 @@ impl TouchFrameStore {
         self.active = !map.overflowed();
     }
 
+    /// Retire old controls/contacts while preserving the visible Close.
+    pub fn fence_type_relayout(&mut self, request_id: u32) {
+        if !self.active || !self.map.retain_type_close() {
+            self.invalidate();
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.action_epoch = self.epoch;
+        self.rescan_request_id = None;
+        self.type_relayout_request_id = Some(request_id);
+    }
+
     pub const fn meta(&self) -> PublishedFrameMeta {
         let overflowed = self.map.overflowed();
         PublishedFrameMeta {
@@ -144,6 +156,12 @@ static TOUCH_CONTACT_VETO: portable_atomic::AtomicBool = portable_atomic::Atomic
 pub fn invalidate_touch_frame() {
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
         cell.borrow_mut().invalidate();
+    });
+}
+
+pub fn fence_type_relayout_frame(request_id: u32) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| {
+        cell.borrow_mut().fence_type_relayout(request_id);
     });
 }
 

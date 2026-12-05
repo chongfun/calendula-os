@@ -4295,6 +4295,14 @@ where
             if file.length() as usize != proto::cache::section_v2_cache_size(header) {
                 return None;
             }
+            let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
+            if file.seek_from_current(skip as i32).is_err() {
+                return None;
+            }
+            let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
+            if read_exact_file(file, &mut anchor).is_err() {
+                return None;
+            }
             Some(header)
         })
         .flatten();

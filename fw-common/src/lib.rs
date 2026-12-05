@@ -1728,6 +1728,14 @@ mod tests {
             AppView::Reading,
             TouchModal::TypeSheet,
         );
+        map.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(32, 400, 96, 56),
+            UiAction::ActivateSetting(SettingKey::FontSize),
+        ));
         publish_touch_frame(&map);
         let ep_sheet = published_touch_frame_meta().epoch;
         DISPLAY_EVENTS
@@ -1746,7 +1754,14 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        assert!(!published_touch_frame_meta().active);
+        let mut fenced_map = HitMap::EMPTY;
+        let fenced_meta = snapshot_touch_frame(&mut fenced_map).expect("visible Close");
+        assert_ne!(fenced_meta.epoch, ep_sheet);
+        assert_eq!(fenced_map.len(), 1);
+        assert_eq!(
+            fenced_map.targets()[0].tap,
+            Some(UiAction::DismissReadingOverlay)
+        );
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
         let Ok(StorageCommand::OpenBook {
