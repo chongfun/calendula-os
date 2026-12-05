@@ -58,7 +58,6 @@ enum Op {
 struct WebTypeRelayout {
     rollback: app_core::BookOpenRollback,
     dismissed_while_pending: bool,
-    cached: bool,
     layout_key: (u16, TypeSettings, bool),
 }
 
@@ -481,12 +480,12 @@ impl WebEmulator {
                                 .and_then(|h| h.rollback)
                                 .expect("TypeRelayout rollback"),
                             dismissed_while_pending: false,
-                            cached,
                             layout_key,
                         });
                         if cached {
                             awaiting_relayout_result = true;
-                            self.displayed_hit_map = HitMap::EMPTY;
+                            self.frame_seq = self.frame_seq.wrapping_add(1);
+                            self.displayed_hit_map.retain_type_close();
                             REOPEN_BOOK_MS
                         } else {
                             OPEN_BOOK_MS
@@ -1190,10 +1189,6 @@ impl WebEmulator {
 
     fn touch_open_pending(&self) -> bool {
         self.touch_jump_pending.is_some()
-            || self
-                .type_relayout_pending
-                .as_ref()
-                .is_some_and(|pending| pending.cached)
             || (self.type_relayout_pending.is_none()
                 && self.state.view == AppView::Reading
                 && ReaderSource::from_book_id(self.state.book_id)
@@ -3700,9 +3695,13 @@ mod tests {
             SettingValue::FontSize(FontSize::Medium),
         );
         assert_eq!(emu.refresh_count, r_med);
+        assert_eq!(emu.displayed_hit_map.len(), 1);
+        tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
+        assert_eq!(emu.refresh_count, r_med);
         now = settle(&mut emu, now);
         assert_eq!(emu.refresh_count, r_med + 1);
         assert_eq!(emu.state.font_size, FontSize::Medium);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
         assert_eq!(
             emu.store.as_ref().unwrap().page_for_anchor(original_anchor),
             emu.state.page
@@ -3715,7 +3714,6 @@ mod tests {
             (0u16, large_ts, true)
         };
         assert!(emu.cached_layouts.contains(&large_book0_key));
-        emu.home_tap(now);
         emu.home_tap(now);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Library));
         tap_target(
