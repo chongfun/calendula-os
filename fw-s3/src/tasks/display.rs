@@ -265,7 +265,14 @@ pub async fn run(
                         );
                     }
                 }
-                Some(OwedWork::BuildSlice) if !fw_common::background_work_deferred_by_touch() => {
+                Some(OwedWork::BuildSlice)
+                    if !fw_common::touch_contact_veto_active()
+                        && !fw_common::touch_input::edge_slide_work_pending()
+                        && (!fw_common::type_relayout_work_pending()
+                            || storage_task.type_relayout_place_pending(
+                                fw_common::active_type_relayout_request_id(),
+                            )) =>
+                {
                     storage_task.background_step(
                         &mut crate::sd_session::card(&mut sdmmc_bus),
                         &mut FwHost,
@@ -1207,6 +1214,10 @@ impl storage::task::Host for FwHost {
 
     fn send_loaded(&mut self, event: &LibraryEvent) {
         send_library_event(event);
+    }
+
+    fn active_type_relayout_request_id(&self) -> Option<u32> {
+        fw_common::active_type_relayout_request_id()
     }
 
     fn latest_reader_request_id(&self) -> u32 {

@@ -1787,6 +1787,32 @@ mod tests {
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(!is_type_relayout_dismissed(relayout_id_1));
 
+        // The matching provisional reply must not release either gate or
+        // paint a page before its anchor resolves.
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 12,
+                complete: false,
+                chapters: 8,
+                current_chapter: 0,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(0),
+                text_replaced: true,
+                request_tag: loaded_request_tag(relayout_id_1),
+                place_pending: true,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        INPUT_EVENTS.try_send(InputEvent::button(Button::PageNext)).unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+
         // Remapped position on a different page must NOT trigger ExtendSection or StoreProgress.
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Loaded {

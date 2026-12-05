@@ -1676,6 +1676,23 @@ fn fold_library_event_with_relayout(
     // initial paint. In particular, a frontlight restore can arrive before
     // the saved book and must not show Home over the retained sleep screen.
     let boot_open_answered = app_core::open_answered_by(event, *opening_book, *opening_request_tag);
+    #[cfg(feature = "touch-ui")]
+    if *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && boot_open_answered
+        && matches!(
+            event,
+            crate::LibraryEvent::Loaded {
+                place_pending: true,
+                ..
+            }
+        )
+    {
+        // Storage still owes the same request's anchor. Keep the rollback,
+        // gate, and modal state; fold the provisional bounds privately so a
+        // final no-move/fallback answer can use them without painting them.
+        *state = state.apply_library_event(ctx, *event);
+        return false;
+    }
     let answered_hold_kind = if boot_open_answered {
         let kind = open_hold_kind.take();
         *opening_book = None;
