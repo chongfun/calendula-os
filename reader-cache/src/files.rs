@@ -4050,6 +4050,56 @@ where
     })
 }
 
+/// Read the validated section header and its first logical page anchor.
+fn read_reindex_section<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source_identity: (u32, u32),
+    want_config: u16,
+    want_font: u64,
+) -> Option<(SectionV2Header, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
+    if read_exact_file(file, &mut bytes).is_err() {
+        return None;
+    }
+    let header = decode_section_v2_header(&bytes).ok()?;
+    if header.source_hash != source_identity.0
+        || header.source_size != source_identity.1
+        || header.font_config != want_config
+        || header.custom_font_identity != want_font
+        || header.page_count == 0
+    {
+        return None;
+    }
+    // The header goes down before the body it describes, `ends_spine`
+    // with it, so a write that tore partway through leaves a section
+    // claiming to finish a chapter it no longer holds. The header says
+    // exactly how long the file should be.
+    if file.length() as usize != proto::cache::section_v2_cache_size(header) {
+        return None;
+    }
+    // Where the section opens in its item's content, which the
+    // index carries for it.
+    let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
+    if file.seek_from_current(skip as i32).is_err() {
+        return None;
+    }
+    let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
+    if read_exact_file(file, &mut anchor).is_err() {
+        return None;
+    }
+    Some((header, u32::from_le_bytes(anchor)))
+}
+
 /// Rebuild a book index from the section files already on the card for one
 /// layout.
 ///
@@ -4094,37 +4144,7 @@ where
     while !library.book_sections.is_full() {
         let ordinal = library.book_sections.len() as u16;
         let read = with_v2_section_file(root, owner, layout, ordinal, Mode::ReadOnly, |file| {
-            let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
-            if read_exact_file(file, &mut bytes).is_err() {
-                return None;
-            }
-            let header = decode_section_v2_header(&bytes).ok()?;
-            if header.source_hash != source_identity.0
-                || header.source_size != source_identity.1
-                || header.font_config != want_config
-                || header.custom_font_identity != want_font
-                || header.page_count == 0
-            {
-                return None;
-            }
-            // The header goes down before the body it describes, `ends_spine`
-            // with it, so a write that tore partway through leaves a section
-            // claiming to finish a chapter it no longer holds. The header says
-            // exactly how long the file should be.
-            if file.length() as usize != proto::cache::section_v2_cache_size(header) {
-                return None;
-            }
-            // Where the section opens in its item's content, which the
-            // index carries for it.
-            let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
-            if file.seek_from_current(skip as i32).is_err() {
-                return None;
-            }
-            let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
-            if read_exact_file(file, &mut anchor).is_err() {
-                return None;
-            }
-            Some((header, u32::from_le_bytes(anchor)))
+            read_reindex_section(file, source_identity, want_config, want_font)
         })
         .flatten();
         let Some((header, logical_offset)) = read else {
@@ -4186,6 +4206,118 @@ where
         return None;
     }
     Some(total_pages)
+}
+
+/// Read-only check whether `type_settings` / `portrait` / `custom_font_identity`
+/// can be served directly from cached SD metadata or complete section files
+/// without re-parsing the EPUB or `CONT.BIN`. Never mutates disk or `ReaderStore`.
+pub fn target_layout_is_cached<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    owner: &proto::cache::CacheOwner<'_>,
+    source_identity: (u32, u32),
+    type_settings: display::font::TypeSettings,
+    portrait: bool,
+    custom_font_identity: u64,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let want_config = layout::reader_layout_config(type_settings, portrait);
+    let book_cached = with_v2_book_file(root, owner, Mode::ReadOnly, |file| {
+        let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
+        if read_exact_file(file, &mut header_bytes).is_err() {
+            return false;
+        }
+        let Ok(header) = decode_book_v2_header(&header_bytes) else {
+            return false;
+        };
+        if header.source_hash != source_identity.0
+            || header.source_size != source_identity.1
+            || header.font_config != want_config
+            || header.custom_font_identity != custom_font_identity
+            || header.section_count == 0
+            || header.section_count as usize > MAX_BOOK_SECTIONS
+            || !v2_toc_label_bounds_ok(&header)
+            || header.total_pages == 0
+            || header.partial
+            || header.resume_spine != 0
+            || file.length() as usize != proto::cache::book_v2_cache_size(header)
+        {
+            return false;
+        }
+        let mut prev_anchor: Option<ContentAnchor> = None;
+        let mut expected_start_page = 0u32;
+        read_records_batched(
+            file,
+            BOOK_V2_SECTION_RECORD_BYTES,
+            header.section_count as usize,
+            |index, bytes| {
+                let Ok(record) = decode_book_v2_section(bytes) else {
+                    return false;
+                };
+                if record.section as usize != index
+                    || record.page_count == 0
+                    || record.start_page != expected_start_page
+                {
+                    return false;
+                }
+                let anchor = ContentAnchor::at(record.spine, record.logical_offset);
+                if prev_anchor.is_some_and(|prev| anchor < prev) {
+                    return false;
+                }
+                prev_anchor = Some(anchor);
+                let Some(next_start) =
+                    expected_start_page.checked_add(u32::from(record.page_count))
+                else {
+                    return false;
+                };
+                expected_start_page = next_start;
+                true
+            },
+        ) && expected_start_page == header.total_pages
+    })
+    .unwrap_or(false);
+    if book_cached {
+        return true;
+    }
+
+    let Some(final_spine) = captured_final_spine(root, owner, source_identity) else {
+        return false;
+    };
+    let layout = ui::reading::layout_key(type_settings, portrait);
+    let mut count = 0usize;
+    let mut total_pages = 0u32;
+    let mut last_spine: Option<u16> = None;
+    let mut ends_spine = false;
+    while count < MAX_BOOK_SECTIONS {
+        let ordinal = count as u16;
+        let read = with_v2_section_file(root, owner, layout, ordinal, Mode::ReadOnly, |file| {
+            read_reindex_section(file, source_identity, want_config, custom_font_identity)
+        })
+        .flatten();
+        let Some((header, _)) = read else {
+            break;
+        };
+        if header.partial {
+            return false;
+        }
+        total_pages = total_pages.saturating_add(u32::from(header.page_count));
+        last_spine = Some(header.spine);
+        ends_spine = header.ends_spine;
+        count += 1;
+    }
+    count > 0
+        && total_pages > 0
+        && last_spine == Some(final_spine)
+        && ends_spine
+        && layout_section_file_count(root, owner, layout) == Some(count)
 }
 
 /// Clear one layout's pagination and the book index, leaving every other

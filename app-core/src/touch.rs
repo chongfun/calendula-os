@@ -811,6 +811,7 @@ pub enum TouchModal {
     #[default]
     None,
     ReadingSheet,
+    TypeSheet,
     LibrarySheet,
     LibraryDetails,
     LibraryHeld,
@@ -1036,6 +1037,33 @@ impl HitMap {
 
     pub fn targets(&self) -> &[HitTarget] {
         &self.targets[..self.len as usize]
+    }
+
+    /// Fence the still-visible Type sheet without inventing a target or
+    /// repainting it. An overflowed or non-Type map stays fail-closed.
+    pub fn retain_type_close(&mut self) -> bool {
+        if self.overflowed
+            || self.view != crate::AppView::Reading
+            || self.modal != TouchModal::TypeSheet
+        {
+            self.fail_closed();
+            return false;
+        }
+        let Some(close) = self
+            .targets()
+            .iter()
+            .find(|target| target.tap == Some(UiAction::DismissReadingOverlay))
+            .copied()
+        else {
+            self.fail_closed();
+            return false;
+        };
+        self.reset(self.orientation, self.view, self.modal);
+        self.push(HitTarget::tap_only(
+            close.bounds,
+            UiAction::DismissReadingOverlay,
+        ));
+        true
     }
 
     /// Registers a non-empty target rectangle. Overflowing [`MAX_HIT_TARGETS`]

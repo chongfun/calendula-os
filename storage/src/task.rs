@@ -29,6 +29,10 @@ pub trait Host {
     fn send_loaded(&mut self, event: &LibraryEvent);
     /// The newest reader request the app has issued.
     fn latest_reader_request_id(&self) -> u32;
+    /// The app-owned Type transaction, if it still owns the input/sleep gate.
+    fn active_type_relayout_request_id(&self) -> Option<u32> {
+        None
+    }
     /// How many button presses the input task has queued so far. Image
     /// decoding reads it before it starts and gives way once it changes,
     /// so a press waits for one decode step, not a whole image.
@@ -732,6 +736,15 @@ impl StorageTask {
             && self.image_step(sd_library, last_request).is_none()
     }
 
+    /// A gated Type relayout may need sliced storage work to resolve its
+    /// saved anchor. Other background work remains subject to the touch veto.
+    pub fn type_relayout_place_pending(&self, request_id: Option<u32>) -> bool {
+        request_id.is_some()
+            && self.pending_place.as_ref().is_some_and(|waiting| {
+                !waiting.stopped && waiting.relayout_request_id == request_id
+            })
+    }
+
     /// Backoff for the *next eligible* background operation, in the same
     /// priority order as background_step. Never let failures belonging to a
     /// suspended task delay another task's successful slices.
@@ -997,10 +1010,12 @@ impl StorageTask {
         // The images around the page on screen come before the walk: they
         // are what the next page turn shows. The rest of the book's wait
         // for the walk to end.
-        if let Some((index, page, step)) = self.image_step(sd_library, last_request) {
-            let book_id = last_request.map_or(0, |request| request.book_id);
-            self.image_slice(card, host, sd_library, book_id, index, page, step);
-            return;
+        if !self.type_relayout_place_pending(host.active_type_relayout_request_id()) {
+            if let Some((index, page, step)) = self.image_step(sd_library, last_request) {
+                let book_id = last_request.map_or(0, |request| request.book_id);
+                self.image_slice(card, host, sd_library, book_id, index, page, step);
+                return;
+            }
         }
         let Some(pending) = self.background_build else {
             // A place waiting on a card that refused a read, with no
@@ -1014,6 +1029,10 @@ impl StorageTask {
                 .filter(|waiting| pending_place_due(waiting, last_request))
             {
                 let book_id = waiting.hold.book_id();
+                let request_tag = waiting
+                    .relayout_request_id
+                    .filter(|&id| Some(id) == host.active_type_relayout_request_id())
+                    .map_or(0, app_core::loaded_request_tag);
                 #[cfg(feature = "touch-ui")]
                 let was_place_pending = pending_place_active(&self.pending_place, book_id);
                 #[cfg(feature = "touch-ui")]
@@ -1048,7 +1067,7 @@ impl StorageTask {
                             ),
                             position: Some(target),
                             text_replaced: true,
-                            request_tag: 0,
+                            request_tag,
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(&self.pending_place, book_id),
                             #[cfg(feature = "touch-ui")]
@@ -1062,7 +1081,7 @@ impl StorageTask {
                     PlaceOutcome::Unreadable => {
                         host.send_loaded(&LibraryEvent::BookOpenUnreadable {
                             book_id,
-                            request_tag: 0,
+                            request_tag,
                         });
                         return;
                     }
@@ -1077,7 +1096,7 @@ impl StorageTask {
                                     book_id,
                                     catalog_mismatch: true,
                                     catalog_epoch: Some(sd_library.catalog_epoch()),
-                                    request_tag: 0,
+                                    request_tag,
                                 });
                                 return;
                             }
@@ -1094,7 +1113,7 @@ impl StorageTask {
                                     reader_cache::store::chapter_subsections_for_event(sd_library),
                                 position: None,
                                 text_replaced: false,
-                                request_tag: 0,
+                                request_tag,
                                 place_pending: false,
                                 jump_landing: app_core::JumpLanding::Chosen,
                             });
@@ -1338,7 +1357,11 @@ impl StorageTask {
                     && !waiting.fallback_hold
             })
             .and_then(|waiting| {
-                if waiting.awaiting_landing && !jump_landing_settled(waiting, last_request) {
+                if (waiting.relayout_request_id.is_some()
+                    && waiting.relayout_request_id == host.active_type_relayout_request_id()
+                    && !waiting.stopped)
+                    || (waiting.awaiting_landing && !jump_landing_settled(waiting, last_request))
+                {
                     Some(waiting.hold.landed())
                 } else if let Some(target) = waiting.resolved_page {
                     last_request
@@ -1471,6 +1494,13 @@ impl StorageTask {
             .as_ref()
             .filter(|w| w.hold.book_id() == pending.book_id)
             .map(|w| (w.index, w.source_identity));
+        let request_tag = self
+            .pending_place
+            .as_ref()
+            .filter(|waiting| waiting.hold.book_id() == pending.book_id && !waiting.stopped)
+            .and_then(|waiting| waiting.relayout_request_id)
+            .filter(|&id| Some(id) == host.active_type_relayout_request_id())
+            .map_or(0, app_core::loaded_request_tag);
         let resolved_place = resolve_pending_place(
             card,
             host,
@@ -1504,7 +1534,7 @@ impl StorageTask {
                     ),
                     position: Some(target),
                     text_replaced: true,
-                    request_tag: 0,
+                    request_tag,
                     #[cfg(feature = "touch-ui")]
                     place_pending: pending_place_active(&self.pending_place, pending.book_id),
                     #[cfg(feature = "touch-ui")]
@@ -1518,7 +1548,7 @@ impl StorageTask {
             PlaceOutcome::Unreadable => {
                 host.send_loaded(&LibraryEvent::BookOpenUnreadable {
                     book_id: pending.book_id,
-                    request_tag: 0,
+                    request_tag,
                 });
                 return;
             }
@@ -1534,14 +1564,31 @@ impl StorageTask {
                 book_id: pending.book_id,
                 catalog_mismatch: true,
                 catalog_epoch: Some(sd_library.catalog_epoch()),
-                request_tag: 0,
+                request_tag,
+            });
+            return;
+        }
+        #[cfg(feature = "touch-ui")]
+        if request_tag != 0
+            && step == book_build::BackgroundStep::Abandoned
+            && !sd_library.covers_global_page(
+                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
+                reader_page,
+            )
+        {
+            if let Some(waiting) = self.pending_place.as_mut() {
+                waiting.stopped = true;
+            }
+            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                book_id: pending.book_id,
+                request_tag,
             });
             return;
         }
         #[cfg(feature = "touch-ui")]
         let announce = announce
             || (was_place_pending
-                && step != book_build::BackgroundStep::Abandoned
+                && (step != book_build::BackgroundStep::Abandoned || request_tag != 0)
                 && !pending_place_active(&self.pending_place, pending.book_id)
                 && !self.pending_place.as_ref().is_some_and(|w| w.paused_away));
         if announce {
@@ -1560,7 +1607,7 @@ impl StorageTask {
                 // out, and this announce is only reached when the
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
-                request_tag: 0,
+                request_tag,
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(&self.pending_place, pending.book_id),
                 #[cfg(feature = "touch-ui")]
@@ -1636,7 +1683,6 @@ fn resolve_pending_place(
     font_metrics: &mut crate::custom_font::MetricCache,
     background_build: &mut Option<BackgroundBuild>,
 ) -> PlaceOutcome {
-    let reader_page = reader_page_of(last_request, book_id);
     let Some(waiting) = pending_place.as_ref() else {
         return PlaceOutcome::Waiting;
     };
@@ -1652,6 +1698,21 @@ fn resolve_pending_place(
         // drawn can still be the one this task just moved the reader off.
         return PlaceOutcome::Waiting;
     }
+    let scoped_relayout = waiting.relayout_request_id.is_some()
+        && waiting.relayout_request_id == host.active_type_relayout_request_id();
+    if waiting.relayout_request_id.is_some() && !scoped_relayout {
+        // The app canceled this request. Keep its persistence guard, but do
+        // not resolve the old request into a newer reading session.
+        if let Some(waiting) = pending_place.as_mut() {
+            waiting.stopped = true;
+        }
+        return PlaceOutcome::Waiting;
+    }
+    let reader_page = if scoped_relayout {
+        Some(waiting.hold.landed())
+    } else {
+        reader_page_of(last_request, book_id)
+    };
     if waiting.awaiting_landing {
         // A jump may resolve to `landed` before `app_task` folds `Loaded`
         // and `display` processes its `Render`. Ignore stale pre-jump
@@ -2042,6 +2103,9 @@ pub struct PendingPlace {
     /// reload; normal `flush_pending_progress` (e.g. `RefreshCatalog`) must not
     /// retire it on behalf of an older `pending_progress` before `StoreProgress(0)` runs.
     fallback_hold: bool,
+    /// An in-flight Type edit owns this place until its final tagged answer.
+    /// While it is active the old panel page is not a navigation decision.
+    relayout_request_id: Option<u32>,
     /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
     /// keep its section resident until `display`'s `last_request` advances to `page`.
     resolved_page: Option<u32>,
@@ -2990,6 +3054,9 @@ pub fn handle_storage_command(
                                 chosen: false,
                                 awaiting_landing: false,
                                 fallback_hold: false,
+                                relayout_request_id: host
+                                    .active_type_relayout_request_id()
+                                    .filter(|&active| active == request_id && !reached),
                                 resolved_page: None,
                             });
                         }
@@ -3410,6 +3477,7 @@ pub fn handle_storage_command(
                     chosen: false,
                     awaiting_landing: false,
                     fallback_hold: true,
+                    relayout_request_id: None,
                     resolved_page: None,
                 });
             } else if accepted_target {
@@ -3428,6 +3496,7 @@ pub fn handle_storage_command(
                     chosen: true,
                     awaiting_landing: true,
                     fallback_hold: false,
+                    relayout_request_id: None,
                     resolved_page: None,
                 });
             }
