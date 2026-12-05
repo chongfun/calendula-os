@@ -667,14 +667,26 @@ impl Emulator {
                     );
                     let cached = self.layout_pages.contains_key(&layout_key);
                     let den = previous.sd_total_pages.max(previous.sd_page_count).max(1);
-                    let (page_ratio_num, page_ratio_den) = self
+                    let known_ratio = self
                         .canonical_place
                         .get(&self.state.book_id)
                         .and_then(|place| match *place {
                             EmulatedPlace::Ratio(num, den) => Some((num, den)),
-                            EmulatedPlace::Partial { .. } => None,
-                        })
-                        .unwrap_or((previous.page, den));
+                            EmulatedPlace::Partial { page, layout } => self
+                                .layout_pages
+                                .get(&(self.state.book_id, layout.0, layout.1))
+                                .map(|&(total, _)| (page, total.max(1))),
+                        });
+                    // A previously completed layout supplies a real total,
+                    // even if this reopen has indexed only a frontier. Keep
+                    // that ratio for subsequent relayouts, including round
+                    // trips through a layout with fewer pages.
+                    if let Some((num, den)) = known_ratio {
+                        self.canonical_place
+                            .insert(self.state.book_id, EmulatedPlace::Ratio(num, den));
+                    }
+                    let (page_ratio_num, page_ratio_den) =
+                        known_ratio.unwrap_or((previous.page, den));
                     let pending = EmulatedTypeRelayout {
                         book_id: hold.opening_book.unwrap_or(self.state.book_id),
                         request_tag: hold
@@ -6634,6 +6646,73 @@ mod tests {
                 assert!(matches!(
                     emu.canonical_place.get(&book_id),
                     Some(EmulatedPlace::Ratio(7, den)) if *den == total
+                ));
+            }
+
+            // Reopen Large at a changed page with only a partial frontier,
+            // but a complete Large layout still in the cache. Relayout before
+            // a complete reply arrives: the source total is 23, not 12.
+            emu.home_tap();
+            let settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            tap_center(&mut emu, settings, &mut clock);
+            emu.apply_input_event(InputEvent::Touch {
+                action: UiAction::SetSetting {
+                    key: SettingKey::FontSize,
+                    value: SettingValue::FontSize(FontSize::Large),
+                },
+                frame_epoch: emu.frame_epoch,
+            });
+            let back = find_target_rect(&emu, UiAction::Back);
+            tap_center(&mut emu, back, &mut clock);
+            let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+            tap_center(&mut emu, cont, &mut clock);
+            let tag = emu.sd_open_pending.expect("pending settings reopen").1;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id,
+                pages: 12,
+                complete: false,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: complete_chapters,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().sd_total_pages, 0);
+            assert!(matches!(
+                emu.canonical_place.get(&book_id),
+                Some(EmulatedPlace::Partial { page: 9, .. })
+            ));
+            let hub =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub, &mut clock);
+            let aa = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(&mut emu, aa, &mut clock);
+            for (size, expected_page, expected_total) in [
+                (FontSize::Medium, 9 * 18 / large_total, 18),
+                (FontSize::Large, 9, large_total),
+            ] {
+                let rect =
+                    find_setting_rect(&emu, SettingKey::FontSize, SettingValue::FontSize(size));
+                tap_center(&mut emu, rect, &mut clock);
+                let pending = emu.type_relayout_pending.expect("pending cached relayout");
+                assert!(pending.cached);
+                assert_eq!(
+                    (pending.page_ratio_num, pending.page_ratio_den),
+                    (9, large_total)
+                );
+                emu.complete_emulated_type_relayout();
+                assert_eq!(emu.state().page, expected_page);
+                assert_eq!(emu.state().sd_total_pages, expected_total);
+                assert!(matches!(
+                    emu.canonical_place.get(&book_id),
+                    Some(EmulatedPlace::Ratio(9, den)) if *den == large_total
                 ));
             }
 
