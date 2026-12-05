@@ -1339,6 +1339,31 @@ impl Emulator {
         let matched_open = self.sd_open_pending.is_some_and(|(book_id, tag)| {
             app_core::open_answered_by(&event, Some(book_id), Some(tag))
         });
+        if matched_relayout {
+            if let LibraryEvent::Loaded {
+                book_id,
+                pages,
+                complete,
+                chapter_pages,
+                place_pending: true,
+                ..
+            } = event
+            {
+                // Storage still owes the anchor for this request. Adopt the
+                // provisional bounds privately, without treating that page
+                // as the reader's canonical place or retiring the reply tag.
+                self.state = self.state.apply_library_event(self.ctx, event);
+                self.record_loaded_layout(
+                    book_id,
+                    pages,
+                    complete,
+                    chapter_pages,
+                    self.state.type_settings(),
+                    app_core::is_portrait(self.state.orientation),
+                );
+                return;
+            }
+        }
         if matched_relayout && matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
             if let Some(relayout) = self.type_relayout_pending.take() {
                 self.canceled_jump_tags.insert(relayout.request_tag);
@@ -1538,11 +1563,27 @@ impl Emulator {
                                 .insert(book_id, EmulatedPlace::Ratio(self.state.page, total));
                         }
                     } else if matched_relayout || position.is_some() {
-                        // A frontier is not a total. Preserve a known ratio
-                        // through a relayout, otherwise track this layout/page
-                        // until a complete report supplies its denominator.
-                        if !matched_relayout || !matches!(old_place, Some(EmulatedPlace::Ratio(..)))
-                        {
+                        // A frontier is not a total. If this is a reopen
+                        // onto the expected page of a known complete layout,
+                        // keep the original ratio rather than quantizing it
+                        // again when the complete report arrives.
+                        let known_total = self
+                            .layout_pages
+                            .get(&(book_id, ts, portrait))
+                            .map(|&(total, _)| total.max(1));
+                        let keep_ratio = matches!(old_place, Some(EmulatedPlace::Ratio(num, den))
+                            if matched_relayout
+                                || (matched_open && known_total.is_some_and(|total| {
+                                    let projected = ((u64::from(num) * u64::from(total))
+                                        / u64::from(den.max(1)))
+                                    .min(u64::from(total.saturating_sub(1)))
+                                        as u32;
+                                    projected == self.state.page
+                                        || (before.book_id == book_id
+                                            && before.page == self.state.page
+                                            && before.layout_stamp() == self.state.layout_stamp())
+                                })));
+                        if !keep_ratio {
                             self.canonical_place.insert(
                                 book_id,
                                 EmulatedPlace::Partial {
@@ -6415,21 +6456,48 @@ mod tests {
             let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
             tap_center(&mut emu, cont, &mut clock);
             let reopen_tag = emu.sd_open_pending.expect("pending continue open").1;
-            emu.library_event(LibraryEvent::Loaded {
-                book_id: emu.state().book_id,
-                pages: large_total,
-                complete: true,
+            let book_id = emu.state().book_id;
+            let complete_chapters = emu.state().sd_chapter_pages;
+            let reopened = LibraryEvent::Loaded {
+                book_id,
+                pages: large_page + 1,
+                complete: false,
                 chapters: 3,
                 current_chapter: 1,
-                chapter_pages: emu.state().sd_chapter_pages,
+                chapter_pages: complete_chapters,
                 chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
                 position: Some(large_page),
                 text_replaced: true,
                 request_tag: reopen_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
-            });
+            };
+            emu.library_event(reopened);
             assert_eq!(emu.state().page, large_page);
+            assert_eq!(emu.state().sd_total_pages, 0);
+            assert!(matches!(
+                emu.canonical_place.get(&book_id),
+                Some(EmulatedPlace::Ratio(9, 18))
+            ));
+            emu.library_event(LibraryEvent::Loaded {
+                book_id,
+                pages: large_total,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: complete_chapters,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: None,
+                text_replaced: false,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().sd_total_pages, large_total);
+            assert!(matches!(
+                emu.canonical_place.get(&book_id),
+                Some(EmulatedPlace::Ratio(9, 18))
+            ));
 
             let hub_btn =
                 find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
@@ -6457,6 +6525,48 @@ mod tests {
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
             assert_eq!(emu.state().sd_total_pages, 18);
             assert_eq!(emu.state().page, 9);
+
+            // A genuinely different reopened page must replace the ratio.
+            emu.home_tap();
+            let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+            tap_center(&mut emu, cont, &mut clock);
+            let tag = emu.sd_open_pending.expect("pending continue open").1;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id,
+                pages: 12,
+                complete: false,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(7),
+                text_replaced: true,
+                request_tag: tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert!(matches!(
+                emu.canonical_place.get(&book_id),
+                Some(EmulatedPlace::Partial { page: 7, .. })
+            ));
+            emu.library_event(LibraryEvent::Loaded {
+                book_id,
+                pages: 18,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: None,
+                text_replaced: false,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert!(matches!(
+                emu.canonical_place.get(&book_id),
+                Some(EmulatedPlace::Ratio(7, 18))
+            ));
 
             // Partial initial load followed by complete load upgrades base_layout_pages and
             // does not treat a partial-only layout as cached.
@@ -6674,6 +6784,35 @@ mod tests {
             Some(UiAction::DismissReadingOverlay)
         );
         let pending_tag = emu.pending_reader_reply().expect("pending relayout tag").1;
+        let book_id = emu.state().book_id;
+        let frame_epoch = emu.frame_epoch;
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 3,
+            complete: false,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(0),
+            text_replaced: true,
+            request_tag: pending_tag,
+            place_pending: true,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        assert_eq!(emu.pending_reader_reply(), Some((book_id, pending_tag)));
+        assert!(emu.state().touch_relayout_pending);
+        assert!(emu.state().touch_place_pending);
+        assert!(!emu.canceled_jump_tags.contains(&pending_tag));
+        assert_eq!(emu.refresh_count(), r_before + 1);
+        assert_eq!(emu.frame_epoch, frame_epoch);
+        assert!(matches!(
+            emu.canonical_place.get(&book_id),
+            Some(EmulatedPlace::Ratio(4, 16))
+        ));
+        emu.input(Button::PageNext);
+        assert_eq!(emu.state().page, 0);
+        assert_eq!(emu.refresh_count(), r_before + 1);
 
         // Frontlight toggle still updates PWM/save without repainting Reading or breaking relayout.
         let pwm_before = emu.frontlight_pwm_count();
@@ -6714,6 +6853,9 @@ mod tests {
         assert_eq!(emu.refresh_count(), r_before + 2);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert!(!emu.state().touch_relayout_pending);
+        assert!(!emu.state().touch_place_pending);
+        assert_eq!(emu.state().page, 5);
+        assert!(emu.canceled_jump_tags.contains(&pending_tag));
 
         // Next relayout -> dismiss via HomeTap while pending -> BookOpenFailed rolls back & dismisses!
         let hub_btn =
