@@ -17701,6 +17701,9 @@ mod tests {
         let mut sheet = sd_hub;
         sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
         sheet.stamp_page_layout();
+        let closed = sheet.apply_input(CTX, InputEvent::button(Button::Back));
+        assert_eq!(closed.view, AppView::Reading);
+        assert_eq!(closed.reading_overlay, ReadingOverlay::None);
         let resized = sheet.apply_input(
             CTX,
             InputEvent::Touch {

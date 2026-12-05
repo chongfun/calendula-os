@@ -559,6 +559,7 @@ mod tests {
         arm_type_relayout_request(42);
         assert_eq!(active_type_relayout_request_id(), Some(42));
         assert!(type_relayout_work_pending());
+        assert!(!background_work_deferred_by_contact());
         assert!(background_work_deferred_by_touch());
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Explicit));

@@ -4050,6 +4050,56 @@ where
     })
 }
 
+/// Read the validated section header and its first logical page anchor.
+fn read_reindex_section<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source_identity: (u32, u32),
+    want_config: u16,
+    want_font: u64,
+) -> Option<(SectionV2Header, u32)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
+    if read_exact_file(file, &mut bytes).is_err() {
+        return None;
+    }
+    let header = decode_section_v2_header(&bytes).ok()?;
+    if header.source_hash != source_identity.0
+        || header.source_size != source_identity.1
+        || header.font_config != want_config
+        || header.custom_font_identity != want_font
+        || header.page_count == 0
+    {
+        return None;
+    }
+    // The header goes down before the body it describes, `ends_spine`
+    // with it, so a write that tore partway through leaves a section
+    // claiming to finish a chapter it no longer holds. The header says
+    // exactly how long the file should be.
+    if file.length() as usize != proto::cache::section_v2_cache_size(header) {
+        return None;
+    }
+    // Where the section opens in its item's content, which the
+    // index carries for it.
+    let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
+    if file.seek_from_current(skip as i32).is_err() {
+        return None;
+    }
+    let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
+    if read_exact_file(file, &mut anchor).is_err() {
+        return None;
+    }
+    Some((header, u32::from_le_bytes(anchor)))
+}
+
 /// Rebuild a book index from the section files already on the card for one
 /// layout.
 ///
@@ -4094,37 +4144,7 @@ where
     while !library.book_sections.is_full() {
         let ordinal = library.book_sections.len() as u16;
         let read = with_v2_section_file(root, owner, layout, ordinal, Mode::ReadOnly, |file| {
-            let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
-            if read_exact_file(file, &mut bytes).is_err() {
-                return None;
-            }
-            let header = decode_section_v2_header(&bytes).ok()?;
-            if header.source_hash != source_identity.0
-                || header.source_size != source_identity.1
-                || header.font_config != want_config
-                || header.custom_font_identity != want_font
-                || header.page_count == 0
-            {
-                return None;
-            }
-            // The header goes down before the body it describes, `ends_spine`
-            // with it, so a write that tore partway through leaves a section
-            // claiming to finish a chapter it no longer holds. The header says
-            // exactly how long the file should be.
-            if file.length() as usize != proto::cache::section_v2_cache_size(header) {
-                return None;
-            }
-            // Where the section opens in its item's content, which the
-            // index carries for it.
-            let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
-            if file.seek_from_current(skip as i32).is_err() {
-                return None;
-            }
-            let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
-            if read_exact_file(file, &mut anchor).is_err() {
-                return None;
-            }
-            Some((header, u32::from_le_bytes(anchor)))
+            read_reindex_section(file, source_identity, want_config, want_font)
         })
         .flatten();
         let Some((header, logical_offset)) = read else {
@@ -4279,34 +4299,10 @@ where
     while count < MAX_BOOK_SECTIONS {
         let ordinal = count as u16;
         let read = with_v2_section_file(root, owner, layout, ordinal, Mode::ReadOnly, |file| {
-            let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
-            if read_exact_file(file, &mut bytes).is_err() {
-                return None;
-            }
-            let header = decode_section_v2_header(&bytes).ok()?;
-            if header.source_hash != source_identity.0
-                || header.source_size != source_identity.1
-                || header.font_config != want_config
-                || header.custom_font_identity != custom_font_identity
-                || header.page_count == 0
-            {
-                return None;
-            }
-            if file.length() as usize != proto::cache::section_v2_cache_size(header) {
-                return None;
-            }
-            let skip = header.page_count as u32 * PAGE_RECORD_BYTES as u32;
-            if file.seek_from_current(skip as i32).is_err() {
-                return None;
-            }
-            let mut anchor = [0u8; PAGE_ANCHOR_BYTES];
-            if read_exact_file(file, &mut anchor).is_err() {
-                return None;
-            }
-            Some(header)
+            read_reindex_section(file, source_identity, want_config, custom_font_identity)
         })
         .flatten();
-        let Some(header) = read else {
+        let Some((header, _)) = read else {
             break;
         };
         if header.partial {
