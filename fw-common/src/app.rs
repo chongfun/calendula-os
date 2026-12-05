@@ -114,6 +114,10 @@ async fn run_inner(
     let mut chapter_touch_fence = ChapterTouchFence::default();
     #[cfg(feature = "touch-ui")]
     let mut edge_slide_session = app_core::touch::EdgeSlideSession::new();
+    #[cfg(feature = "touch-ui")]
+    let mut type_relayout = TypeRelayoutState::default();
+    #[cfg(feature = "touch-ui")]
+    crate::clear_type_relayout_request(None);
     let mut catalog_refresh_requested = true;
     let mut pending_storage = ParkedStorage::new();
     // Type settings changed while away from Reading: the loaded section is
@@ -366,6 +370,8 @@ async fn run_inner(
                         previous_percent,
                         &state,
                         open_hold_kind,
+                        #[cfg(feature = "touch-ui")]
+                        type_relayout.awaiting_settle,
                     ) {
                         if rendering {
                             render_pending = true;
@@ -428,6 +434,15 @@ async fn run_inner(
                     suppress_input_until_open_settled,
                     wake_input_hold_until.is_some(),
                 );
+                #[cfg(feature = "touch-ui")]
+                if handle_pending_type_dismissal(
+                    event,
+                    &mut state,
+                    open_hold_kind,
+                    &mut type_relayout,
+                ) {
+                    continue;
+                }
                 #[cfg(feature = "touch-ui")]
                 if let InputEvent::Touch {
                     action,
@@ -622,6 +637,8 @@ async fn run_inner(
                     &mut suppress_input_until_open_settled,
                     &mut open_rollback,
                     &mut reader_relayout_pending,
+                    #[cfg(feature = "touch-ui")]
+                    &mut type_relayout,
                     None,
                 );
                 let awaiting_chapter_list = dispatched.awaiting_chapter_list;
@@ -629,6 +646,10 @@ async fn run_inner(
                 let awaiting_jump_result = dispatched.awaiting_jump_result;
                 #[cfg(not(feature = "touch-ui"))]
                 let awaiting_jump_result = false;
+                #[cfg(feature = "touch-ui")]
+                let awaiting_relayout_result = dispatched.awaiting_relayout_result.is_some();
+                #[cfg(not(feature = "touch-ui"))]
+                let awaiting_relayout_result = false;
                 // Settings brightness/warmth are light-only writes. They may
                 // arrive before Restored and must never persist a speculative
                 // default book or page as a side effect.
@@ -699,13 +720,24 @@ async fn run_inner(
                 // waits for that Loaded rather than painting a partial frame.
                 chapter_touch_fence.on_transition(state.view, dispatched.pending_chapters_request);
                 #[cfg(feature = "touch-ui")]
-                if dispatched.pending_chapters_request.is_some() || awaiting_jump_result {
+                if dispatched.pending_chapters_request.is_some()
+                    || awaiting_jump_result
+                    || awaiting_relayout_result
+                {
                     // The panel keeps the previous view (or an interim
                     // loading/settling frame for a parked request) until
                     // the matching ChaptersLoaded or Loaded lands.
-                    crate::invalidate_touch_frame();
+                    if awaiting_relayout_result {
+                        if let Some(request_id) = type_relayout.request_id {
+                            crate::fence_type_relayout_frame(request_id);
+                        } else {
+                            crate::invalidate_touch_frame();
+                        }
+                    } else {
+                        crate::invalidate_touch_frame();
+                    }
                 }
-                if awaiting_chapter_list || awaiting_jump_result {
+                if awaiting_chapter_list || awaiting_jump_result || awaiting_relayout_result {
                     render_pending = false;
                 } else if !touch_first_input_owes_render(
                     &previous,
@@ -764,6 +796,14 @@ async fn run_inner(
                         state.input_model,
                     )
                     .await;
+                    #[cfg(feature = "touch-ui")]
+                    if reconcile_type_relayout_after_render(
+                        &mut state,
+                        &mut type_relayout,
+                        render_pending,
+                    ) {
+                        render_pending = true;
+                    }
                     if render_pending {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
@@ -779,9 +819,15 @@ async fn run_inner(
                         false,
                     ) {
                         suppress_input_until_open_settled = false;
+                        #[cfg(feature = "touch-ui")]
+                        clear_settled_type_relayout(&mut type_relayout);
                         block_confirm_until = Some(
                             Instant::now() + Duration::from_millis(POST_OPEN_CONFIRM_BLOCK_MS),
                         );
+                    }
+                    #[cfg(feature = "touch-ui")]
+                    if opening_book.is_none() && !rendering && !render_pending {
+                        clear_settled_type_relayout(&mut type_relayout);
                     }
                     // Last, so a deferred press waits for the frame that
                     // resolves the open: the sleep screen is drawn from
@@ -858,7 +904,12 @@ async fn run_inner(
                     // now leaves the open suppression for that render's own
                     // acknowledgement to lift, and only a cycle that ends here
                     // for good lifts it here.
-                    if repaint_retry.failed() {
+                    let retry = repaint_retry.failed();
+                    #[cfg(feature = "touch-ui")]
+                    let retry =
+                        reconcile_type_relayout_after_render(&mut state, &mut type_relayout, retry)
+                            || retry;
+                    if retry {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
                             &state,
@@ -876,9 +927,15 @@ async fn run_inner(
                         // ever arriving, the suppression flag must be released
                         // here or input stays ignored for good.
                         suppress_input_until_open_settled = false;
+                        #[cfg(feature = "touch-ui")]
+                        clear_settled_type_relayout(&mut type_relayout);
                         block_confirm_until = Some(
                             Instant::now() + Duration::from_millis(POST_OPEN_CONFIRM_BLOCK_MS),
                         );
+                    }
+                    #[cfg(feature = "touch-ui")]
+                    if opening_book.is_none() && !rendering {
+                        clear_settled_type_relayout(&mut type_relayout);
                     }
                     // After the flag, as in Settled. A retry still in flight
                     // holds a deferred press only when an open is riding on it
@@ -919,6 +976,8 @@ async fn run_inner(
                         continue;
                     }
                 }
+                #[cfg(feature = "touch-ui")]
+                sync_dismissed_type_relayout(&mut state, &mut type_relayout);
                 let rendered = handle_library_event(
                     ctx,
                     &mut state,
@@ -940,6 +999,8 @@ async fn run_inner(
                     &mut next_page,
                     #[cfg(feature = "touch-ui")]
                     edge_slide_session.is_active(),
+                    #[cfg(feature = "touch-ui")]
+                    &mut type_relayout,
                     &event,
                 )
                 .await;
@@ -999,7 +1060,8 @@ async fn run_inner(
 }
 
 /// Battery-only sample repaints only after boot render finishes and never while
-/// a touch-hub `JumpChapter` hold is keeping the overlay steady until `Loaded`.
+/// a touch-hub `JumpChapter` or `TypeRelayout` hold is keeping the overlay
+/// steady until its final render settles.
 fn battery_sample_owes_render(
     boot_render_pending: bool,
     previous_percent: u8,
@@ -1007,12 +1069,172 @@ fn battery_sample_owes_render(
     #[cfg_attr(not(feature = "touch-ui"), allow(unused_variables))] open_hold_kind: Option<
         app_core::OpenHoldKind,
     >,
+    #[cfg(feature = "touch-ui")] type_relayout_awaiting_settle: bool,
 ) -> bool {
     #[cfg(feature = "touch-ui")]
-    if open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter) {
+    if matches!(
+        open_hold_kind,
+        Some(app_core::OpenHoldKind::JumpChapter | app_core::OpenHoldKind::TypeRelayout)
+    ) || type_relayout_awaiting_settle
+    {
         return false;
     }
     !boot_render_pending && state.battery_percent != previous_percent
+}
+
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TypeRelayoutState {
+    request_id: Option<u32>,
+    dismissed: bool,
+    awaiting_settle: bool,
+}
+
+#[cfg(feature = "touch-ui")]
+fn sync_dismissed_type_relayout(state: &mut ReaderState, type_relayout: &mut TypeRelayoutState) {
+    // After the result render is selected, only its acknowledgement may
+    // consume a late dismissal: changing state earlier would lose the fact
+    // that the already dispatched frame still shows the sheet.
+    if type_relayout.awaiting_settle {
+        return;
+    }
+    if let Some(req_id) = type_relayout.request_id {
+        if crate::is_type_relayout_dismissed(req_id) {
+            type_relayout.dismissed = true;
+            if state.reading_overlay.is_touch_type_sheet() {
+                state.reading_overlay = app_core::ReadingOverlay::None;
+            }
+        }
+    }
+}
+
+/// Consume a late dismissal before releasing the render/open gate. If the
+/// dispatched frame still showed Type, retain the request until bare Reading
+/// is acknowledged. The finish check and producer latch share one mutex.
+#[cfg(feature = "touch-ui")]
+fn reconcile_type_relayout_after_render(
+    state: &mut ReaderState,
+    type_relayout: &mut TypeRelayoutState,
+    will_render_again: bool,
+) -> bool {
+    if !type_relayout.awaiting_settle {
+        return false;
+    }
+    let Some(request_id) = type_relayout.request_id else {
+        return false;
+    };
+    let sheet_visible = state.reading_overlay.is_touch_type_sheet();
+    let repaint = if will_render_again {
+        sheet_visible && crate::is_type_relayout_dismissed(request_id)
+    } else {
+        crate::finish_type_relayout_request(request_id, sheet_visible)
+    };
+    if repaint {
+        type_relayout.dismissed = true;
+        state.reading_overlay = app_core::ReadingOverlay::None;
+    }
+    repaint
+}
+
+#[cfg(feature = "touch-ui")]
+fn clear_settled_type_relayout(type_relayout: &mut TypeRelayoutState) {
+    if type_relayout.request_id.is_some()
+        || type_relayout.dismissed
+        || type_relayout.awaiting_settle
+    {
+        *type_relayout = TypeRelayoutState::default();
+    }
+    crate::clear_type_relayout_request(None);
+}
+
+#[cfg(feature = "touch-ui")]
+fn pending_type_dismissal_matches_frame(
+    state: &ReaderState,
+    type_relayout: TypeRelayoutState,
+    open_hold_kind: Option<app_core::OpenHoldKind>,
+    action: app_core::touch::UiAction,
+    frame_epoch: u32,
+    meta: crate::PublishedFrameMeta,
+) -> bool {
+    let Some(req_id) = type_relayout.request_id else {
+        return false;
+    };
+    state.input_model == app_core::UiInputModel::TouchFirst
+        && state.view == AppView::Reading
+        && (open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+            || type_relayout.awaiting_settle)
+        && meta.active
+        && !meta.overflowed
+        && meta.modal == app_core::touch::TouchModal::TypeSheet
+        && meta.type_relayout_request_id == Some(req_id)
+        && frame_epoch == meta.action_epoch
+        && matches!(
+            action,
+            app_core::touch::UiAction::DismissReadingOverlay
+                | app_core::touch::UiAction::Back
+                | app_core::touch::UiAction::Home
+                | app_core::touch::UiAction::LegacyButton(Button::Back)
+        )
+}
+
+#[cfg(feature = "touch-ui")]
+fn handle_pending_type_dismissal(
+    event: InputEvent,
+    state: &mut ReaderState,
+    open_hold_kind: Option<app_core::OpenHoldKind>,
+    type_relayout: &mut TypeRelayoutState,
+) -> bool {
+    if state.input_model != app_core::UiInputModel::TouchFirst
+        || state.view != AppView::Reading
+        || (open_hold_kind != Some(app_core::OpenHoldKind::TypeRelayout)
+            && !type_relayout.awaiting_settle)
+    {
+        return false;
+    }
+    sync_dismissed_type_relayout(state, type_relayout);
+    let Some(req_id) = type_relayout.request_id else {
+        return false;
+    };
+    let matches_dismissal = match event {
+        InputEvent::HomeTap { .. }
+        | InputEvent::Sample {
+            button: Some(Button::Back),
+            ..
+        } => true,
+        InputEvent::Touch {
+            action,
+            frame_epoch,
+        } => {
+            let meta = crate::published_touch_frame_meta();
+            pending_type_dismissal_matches_frame(
+                state,
+                *type_relayout,
+                open_hold_kind,
+                action,
+                frame_epoch,
+                meta,
+            )
+        }
+        _ => false,
+    };
+    if !matches_dismissal {
+        return false;
+    }
+    if !type_relayout.dismissed {
+        type_relayout.dismissed = true;
+        let already_latched = crate::is_type_relayout_dismissed(req_id);
+        crate::latch_type_relayout_dismissal(req_id);
+        if !type_relayout.awaiting_settle {
+            state.reading_overlay = app_core::ReadingOverlay::None;
+        }
+        // Interrupt-side dismissals already recorded activity in input order.
+        // Do not supersede a newer Power press when consuming their event.
+        if !already_latched {
+            let seq = crate::note_power_activity(state.view);
+            let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+        }
+    }
+    true
 }
 
 /// Keep the original sleep image on the panel until the saved reading
@@ -1300,6 +1522,7 @@ fn first_render_kind(boot_render_pending: &mut bool) -> RenderKind {
 /// Folds a library event into reader state and reports whether it owes a
 /// render. Called by [`handle_library_event`], which owns the render-or-gate
 /// decision that follows.
+#[cfg_attr(not(test), allow(dead_code))]
 #[expect(clippy::too_many_arguments)] // Context, state, open-hold sinks, boot gate, and incoming event; fires in every X4, X3, and S3 build
 fn fold_library_event(
     ctx: ReducerContext,
@@ -1311,6 +1534,36 @@ fn fold_library_event(
     boot_render_pending: bool,
     event: &crate::LibraryEvent,
 ) -> bool {
+    #[cfg(feature = "touch-ui")]
+    let mut ignored_relayout = TypeRelayoutState::default();
+    fold_library_event_with_relayout(
+        ctx,
+        state,
+        opening_book,
+        opening_request_tag,
+        open_hold_kind,
+        open_rollback,
+        boot_render_pending,
+        #[cfg(feature = "touch-ui")]
+        &mut ignored_relayout,
+        event,
+    )
+}
+
+#[expect(clippy::too_many_arguments)] // Context, state, open-hold sinks, boot gate, relayout state, and incoming event; fires in every X4, X3, and S3 build
+fn fold_library_event_with_relayout(
+    ctx: ReducerContext,
+    state: &mut ReaderState,
+    opening_book: &mut Option<u32>,
+    opening_request_tag: &mut Option<u16>,
+    open_hold_kind: &mut Option<app_core::OpenHoldKind>,
+    open_rollback: &mut Option<BookOpenRollback>,
+    boot_render_pending: bool,
+    #[cfg(feature = "touch-ui")] type_relayout: &mut TypeRelayoutState,
+    event: &crate::LibraryEvent,
+) -> bool {
+    #[cfg(feature = "touch-ui")]
+    sync_dismissed_type_relayout(state, type_relayout);
     if let crate::LibraryEvent::BookOpenFailed {
         book_id,
         catalog_mismatch,
@@ -1325,11 +1578,13 @@ fn fold_library_event(
             // The book was never opened, so the reader has to land back on the
             // one it was reading rather than sit on a title the storage task
             // refused. Always repaints: the screen is currently showing the open
-            // that is not going to happen (or waiting on a jump).
+            // that is not going to happen (or waiting on a jump / relayout).
             *opening_book = None;
             *opening_request_tag = None;
             #[cfg(feature = "touch-ui")]
             let failed_jump = *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter);
+            #[cfg(feature = "touch-ui")]
+            let failed_relayout = *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout);
             *open_hold_kind = None;
             if catalog_mismatch {
                 if let Some(epoch) = catalog_epoch {
@@ -1350,6 +1605,18 @@ fn fold_library_event(
                 #[cfg(not(feature = "touch-ui"))]
                 {
                     *state = state.restore_after_failed_open(rollback);
+                }
+            }
+            #[cfg(feature = "touch-ui")]
+            if failed_relayout {
+                state.set_touch_relayout_pending(false);
+                if type_relayout.dismissed {
+                    state.reading_overlay = app_core::ReadingOverlay::None;
+                }
+                if catalog_mismatch || state.has_stale_touch_sd_book() {
+                    clear_settled_type_relayout(type_relayout);
+                } else {
+                    type_relayout.awaiting_settle = true;
                 }
             }
             #[cfg(feature = "touch-ui")]
@@ -1381,10 +1648,51 @@ fn fold_library_event(
         return false;
     }
 
+    #[cfg(feature = "touch-ui")]
+    if *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && matches!(event, crate::LibraryEvent::Scanned { .. })
+    {
+        let preview = state.apply_library_event(ctx, *event);
+        if preview.view != AppView::Reading || preview.has_stale_touch_sd_book() {
+            let rollback = open_rollback.take();
+            *opening_book = None;
+            *opening_request_tag = None;
+            *open_hold_kind = None;
+            clear_settled_type_relayout(type_relayout);
+            let mut restored = if let Some(rollback) = rollback {
+                state.restore_after_failed_open(rollback)
+            } else {
+                *state
+            };
+            restored.set_touch_relayout_pending(false);
+            let invalidated = restored.apply_library_event(ctx, *event);
+            *state = invalidated;
+            publish_library_browse(state);
+            return true;
+        }
+    }
+
     // Only the completion of the open we are waiting on may release its
     // initial paint. In particular, a frontlight restore can arrive before
     // the saved book and must not show Home over the retained sleep screen.
     let boot_open_answered = app_core::open_answered_by(event, *opening_book, *opening_request_tag);
+    #[cfg(feature = "touch-ui")]
+    if *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && boot_open_answered
+        && matches!(
+            event,
+            crate::LibraryEvent::Loaded {
+                place_pending: true,
+                ..
+            }
+        )
+    {
+        // Storage still owes the same request's anchor. Keep the rollback,
+        // gate, and modal state; fold the provisional bounds privately so a
+        // final no-move/fallback answer can use them without painting them.
+        *state = state.apply_library_event(ctx, *event);
+        return false;
+    }
     let answered_hold_kind = if boot_open_answered {
         let kind = open_hold_kind.take();
         *opening_book = None;
@@ -1393,7 +1701,9 @@ fn fold_library_event(
         if matches!(event, crate::LibraryEvent::BookOpenUnreadable { .. }) {
             if let Some(rollback) = open_rollback.take() {
                 match kind {
-                    Some(app_core::OpenHoldKind::OpenBook) => {
+                    Some(
+                        app_core::OpenHoldKind::OpenBook | app_core::OpenHoldKind::TypeRelayout,
+                    ) => {
                         state.recover_unreadable_relayout(ctx, rollback);
                     }
                     Some(app_core::OpenHoldKind::JumpChapter) => {
@@ -1404,6 +1714,9 @@ fn fold_library_event(
                     }
                     None => {}
                 }
+            }
+            if kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                type_relayout.awaiting_settle = true;
             }
         }
         #[cfg(feature = "touch-ui")]
@@ -1429,9 +1742,23 @@ fn fold_library_event(
     // the reducer clamps against, and a fold skipped to save a refresh is a
     // bound left stale (see `loaded_repaints`). The repaint is then decided by
     // comparing what the fold actually moved.
-    let folded = state.apply_library_event(ctx, *event);
+    #[cfg_attr(not(feature = "touch-ui"), allow(unused_mut))]
+    let mut folded = state.apply_library_event(ctx, *event);
     #[cfg(feature = "touch-ui")]
-    if *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter) {
+    if answered_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && matches!(event, crate::LibraryEvent::Loaded { .. })
+    {
+        folded.set_touch_relayout_pending(false);
+        if type_relayout.dismissed {
+            folded.reading_overlay = app_core::ReadingOverlay::None;
+        }
+        type_relayout.awaiting_settle = true;
+    }
+    #[cfg(feature = "touch-ui")]
+    if matches!(
+        *open_hold_kind,
+        Some(app_core::OpenHoldKind::JumpChapter | app_core::OpenHoldKind::TypeRelayout)
+    ) {
         *state = folded;
         publish_library_browse(state);
         return false;
@@ -1444,12 +1771,14 @@ fn fold_library_event(
         }
     } else {
         #[cfg(feature = "touch-ui")]
-        let jump_repaint = answered_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
-            && matches!(event, crate::LibraryEvent::Loaded { .. });
+        let hold_repaint = matches!(
+            answered_hold_kind,
+            Some(app_core::OpenHoldKind::JumpChapter | app_core::OpenHoldKind::TypeRelayout)
+        ) && matches!(event, crate::LibraryEvent::Loaded { .. });
         #[cfg(not(feature = "touch-ui"))]
-        let jump_repaint = false;
+        let hold_repaint = false;
         let _ = answered_hold_kind;
-        jump_repaint || library_event_affects_view(state, &folded, event)
+        hold_repaint || library_event_affects_view(state, &folded, event)
     };
     *state = folded;
     publish_library_browse(state);
@@ -1484,6 +1813,7 @@ async fn handle_library_event(
     reader_relayout_pending: &mut bool,
     next_page: &mut NextPageOffer,
     #[cfg(feature = "touch-ui")] edge_slide_active: bool,
+    #[cfg(feature = "touch-ui")] type_relayout: &mut TypeRelayoutState,
     event: &crate::LibraryEvent,
 ) -> bool {
     // A library event can put the reader on a different book: `RowIsBook`
@@ -1501,10 +1831,19 @@ async fn handle_library_event(
     #[cfg(not(feature = "touch-ui"))]
     let matched_jump = false;
     #[cfg(feature = "touch-ui")]
+    let matched_relayout = *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+        && app_core::open_answered_by(event, *opening_book, *opening_request_tag);
+    #[cfg(not(feature = "touch-ui"))]
+    let matched_relayout = false;
+    #[cfg(feature = "touch-ui")]
+    let had_relayout_hold = *open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout);
+    #[cfg(feature = "touch-ui")]
+    let canceled_relayout = had_relayout_hold.then_some((*opening_book, *opening_request_tag));
+    #[cfg(feature = "touch-ui")]
     let jump_origin = open_rollback
         .as_ref()
         .map(|origin| (origin.book_id, origin.chapter, origin.page));
-    let repaint = fold_library_event(
+    let repaint = fold_library_event_with_relayout(
         ctx,
         state,
         opening_book,
@@ -1512,8 +1851,22 @@ async fn handle_library_event(
         open_hold_kind,
         open_rollback,
         *boot_render_pending,
+        #[cfg(feature = "touch-ui")]
+        type_relayout,
         event,
     );
+    #[cfg(feature = "touch-ui")]
+    let scanned_invalidated_relayout = had_relayout_hold
+        && matches!(event, crate::LibraryEvent::Scanned { .. })
+        && open_hold_kind.is_none();
+    #[cfg(not(feature = "touch-ui"))]
+    let scanned_invalidated_relayout = false;
+    #[cfg(feature = "touch-ui")]
+    if scanned_invalidated_relayout {
+        if let Some((Some(book_id), Some(tag))) = canceled_relayout {
+            let _ = parked.cancel_open(book_id, tag);
+        }
+    }
     #[cfg(feature = "touch-ui")]
     if matches!(event, crate::LibraryEvent::FrontlightRestored { .. }) && state.frontlight_available
     {
@@ -1537,6 +1890,10 @@ async fn handle_library_event(
             edge_slide_active,
         )
         .await;
+        #[cfg(feature = "touch-ui")]
+        if opening_book.is_none() && !*rendering && !*render_pending {
+            clear_settled_type_relayout(type_relayout);
+        }
         return false;
     }
     // A wake restore that takes Home into Reading behaves like Continue:
@@ -1565,8 +1922,9 @@ async fn handle_library_event(
     let rolled_back = matches!(
         event,
         crate::LibraryEvent::BookOpenFailed { .. } | crate::LibraryEvent::BookOpenUnreadable { .. }
-    ) || app_core::jump_recovery_reply(event);
-    let command = if rolled_back || matched_jump {
+    ) || app_core::jump_recovery_reply(event)
+        || scanned_invalidated_relayout;
+    let command = if rolled_back || matched_jump || matched_relayout {
         None
     } else {
         storage_command_for_transition(&transition_before, state, request_id)
@@ -1589,6 +1947,8 @@ async fn handle_library_event(
         suppress_input_until_open_settled,
         open_rollback,
         reader_relayout_pending,
+        #[cfg(feature = "touch-ui")]
+        type_relayout,
         catalog_fence,
     );
     // A view the storage task's answer moved the reader into gets that view's
@@ -1612,6 +1972,7 @@ async fn handle_library_event(
     if save_jump
         || (!rolled_back
             && !matched_jump
+            && !matched_relayout
             && progress_owed_without_frontlight(&transition_before, state, command.as_ref()))
     {
         dispatch_storage(parked, app_core::store_progress_command(state));
@@ -1717,7 +2078,16 @@ fn library_event_affects_view(
                     .map(|stored| *stored != page.min(u16::MAX as u32) as u16)
                     .unwrap_or(false)
         }
-        crate::LibraryEvent::CustomFont { .. } => state.view == AppView::Settings,
+        crate::LibraryEvent::CustomFont { .. } => {
+            #[cfg(feature = "touch-ui")]
+            let on_type_sheet = state.input_model == app_core::UiInputModel::TouchFirst
+                && state.view == AppView::Reading
+                && state.reading_overlay.is_touch_type_sheet()
+                && !state.touch_relayout_pending;
+            #[cfg(not(feature = "touch-ui"))]
+            let on_type_sheet = false;
+            state.view == AppView::Settings || on_type_sheet
+        }
         crate::LibraryEvent::FrontlightRestored { .. } => {
             #[cfg(feature = "touch-ui")]
             {
@@ -2197,9 +2567,14 @@ fn accept_parked_storage(
         #[cfg(feature = "touch-ui")]
         input_model,
     ) {
+        let preserve_hold = *opening_book == Some(book_id)
+            && *opening_request_tag == Some(tag)
+            && open_hold_kind.is_some();
         *opening_book = Some(book_id);
         *opening_request_tag = Some(tag);
-        *open_hold_kind = Some(kind);
+        if !preserve_hold {
+            *open_hold_kind = Some(kind);
+        }
         *suppress_input_until_open_settled = true;
     }
 }
@@ -2361,6 +2736,10 @@ struct OpenDispatch {
     /// until `Loaded`, `BookOpenFailed`, or `BookOpenUnreadable` lands.
     #[cfg(feature = "touch-ui")]
     awaiting_jump_result: bool,
+    /// A TouchTypeSheet fenced relayout open is in flight, so app keeps the
+    /// touch frame invalidated until the pending plate or final frame paints.
+    #[cfg(feature = "touch-ui")]
+    awaiting_relayout_result: Option<u32>,
 }
 
 fn open_dispatch_for_chapters(
@@ -2375,19 +2754,11 @@ fn open_dispatch_for_chapters(
             .then_some(request_id),
         #[cfg(feature = "touch-ui")]
         awaiting_jump_result: false,
+        #[cfg(feature = "touch-ui")]
+        awaiting_relayout_result: None,
     }
 }
 
-/// Dispatch the storage command a transition owes, with the bookkeeping an
-/// open comes with.
-///
-/// Shared by the two paths that can put the reader on a different book: a
-/// keypress, and a library event that resolves a Library row to one. Both owe
-/// exactly the same things, and the reason this is one function rather than
-/// two is that they drifted apart the moment they were two: the row-open path
-/// sent its command from the storage task instead, which committed no reader
-/// request id (so the open read as stale and was skipped), armed no open gate,
-/// and kept no rollback for a refusal.
 #[expect(clippy::too_many_arguments)] // The parked storage, the state, the transition and the sinks it needs; fires in every X4 and X3 build
 fn dispatch_transition_storage(
     parked: &mut ParkedStorage,
@@ -2401,6 +2772,7 @@ fn dispatch_transition_storage(
     suppress_input_until_open_settled: &mut bool,
     open_rollback: &mut Option<BookOpenRollback>,
     reader_relayout_pending: &mut bool,
+    #[cfg(feature = "touch-ui")] type_relayout: &mut TypeRelayoutState,
     catalog_fence: Option<u32>,
 ) -> OpenDispatch {
     // An open that came from resolving a Library row says which catalog the
@@ -2447,6 +2819,8 @@ fn dispatch_transition_storage(
         pending_chapters_request: None,
         #[cfg(feature = "touch-ui")]
         awaiting_jump_result: false,
+        #[cfg(feature = "touch-ui")]
+        awaiting_relayout_result: None,
     };
     if let Some(command) = storage_command {
         let outcome = dispatch_storage(parked, command);
@@ -2462,6 +2836,8 @@ fn dispatch_transition_storage(
             suppress_input_until_open_settled,
             open_rollback,
             reader_relayout_pending,
+            #[cfg(feature = "touch-ui")]
+            type_relayout,
         );
     }
     dispatch
@@ -2480,6 +2856,7 @@ fn apply_storage_dispatch_outcome(
     suppress_input_until_open_settled: &mut bool,
     open_rollback: &mut Option<BookOpenRollback>,
     reader_relayout_pending: &mut bool,
+    #[cfg(feature = "touch-ui")] type_relayout: &mut TypeRelayoutState,
 ) -> OpenDispatch {
     match outcome {
         StorageDispatch::Rejected => {
@@ -2488,17 +2865,23 @@ fn apply_storage_dispatch_outcome(
             // arrive and ignore every button until the battery is pulled;
             // put the reader back on the book it never actually left
             // instead. The render below then redraws that book.
-            if app_core::open_hold(&command, previous)
-                .opening_book
-                .is_some()
-            {
+            let hold = app_core::open_hold(&command, previous);
+            if hold.opening_book.is_some() {
                 *state = state.restore_after_failed_open(previous.open_rollback());
+                #[cfg(feature = "touch-ui")]
+                if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                    state.set_touch_relayout_pending(false);
+                    *reader_relayout_pending = false;
+                    clear_settled_type_relayout(type_relayout);
+                }
             }
             OpenDispatch {
                 awaiting_chapter_list: false,
                 pending_chapters_request: None,
                 #[cfg(feature = "touch-ui")]
                 awaiting_jump_result: false,
+                #[cfg(feature = "touch-ui")]
+                awaiting_relayout_result: None,
             }
         }
         outcome => {
@@ -2526,6 +2909,17 @@ fn apply_storage_dispatch_outcome(
                 && previous.reading_overlay.is_touch_hub()
             {
                 dispatch.awaiting_jump_result = true;
+            }
+            #[cfg(feature = "touch-ui")]
+            if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                state.set_touch_relayout_pending(true);
+                *type_relayout = TypeRelayoutState {
+                    request_id: Some(request_id),
+                    dismissed: false,
+                    awaiting_settle: false,
+                };
+                crate::arm_type_relayout_request(request_id);
+                dispatch.awaiting_relayout_result = Some(request_id);
             }
             dispatch
         }
@@ -2752,6 +3146,7 @@ mod frontlight_progress_tests {
             overflowed: false,
             edge_slide_enabled: false,
             rescan_request_id: None,
+            ..PublishedFrameMeta::INACTIVE
         };
         assert!(allowed(false, false, false, 5, ok));
         assert!(!allowed(true, false, false, 5, ok));
@@ -2770,6 +3165,7 @@ mod frontlight_progress_tests {
                 overflowed: false,
                 edge_slide_enabled: false,
                 rescan_request_id: Some(1),
+                ..PublishedFrameMeta::INACTIVE
             }
         ));
         // A prior Reading render may publish and settle after Chapters starts
@@ -2818,6 +3214,7 @@ mod frontlight_progress_tests {
             overflowed: false,
             edge_slide_enabled: false,
             rescan_request_id: Some(1),
+            ..crate::PublishedFrameMeta::INACTIVE
         };
         let back = UiAction::LegacyButton(Button::Back);
 
@@ -2936,6 +3333,7 @@ mod frontlight_progress_tests {
             overflowed: false,
             edge_slide_enabled: false,
             rescan_request_id: None,
+            ..PublishedFrameMeta::INACTIVE
         };
         let load_cmd = StorageCommand::LoadChapters {
             request_id: 10,
@@ -3537,6 +3935,7 @@ mod frontlight_progress_tests {
             overflowed: false,
             edge_slide_enabled: false,
             rescan_request_id: Some(7),
+            ..crate::PublishedFrameMeta::INACTIVE
         };
         assert!(rescan_back_matches_current_frame(
             &state,
@@ -3885,6 +4284,7 @@ mod frontlight_progress_tests {
         let mut suppress_input = false;
         let mut open_rollback = None;
         let mut relayout_pending = false;
+        let mut type_relayout = super::TypeRelayoutState::default();
         let mut rejected_next = next;
         let rejected_dispatch = super::apply_storage_dispatch_outcome(
             &mut rejected_next,
@@ -3898,6 +4298,7 @@ mod frontlight_progress_tests {
             &mut suppress_input,
             &mut open_rollback,
             &mut relayout_pending,
+            &mut type_relayout,
         );
         assert!(!rejected_dispatch.awaiting_jump_result);
         assert_eq!(opening_book, None);
@@ -3916,6 +4317,7 @@ mod frontlight_progress_tests {
             &mut suppress_input,
             &mut open_rollback,
             &mut relayout_pending,
+            &mut type_relayout,
         );
         assert!(dispatch.awaiting_jump_result);
         assert_eq!(opening_book, Some(book_id));
@@ -4221,25 +4623,57 @@ mod frontlight_progress_tests {
     }
 
     #[test]
-    fn battery_sample_skips_render_while_jump_chapter_hold_is_active() {
+    fn battery_sample_skips_render_while_jump_chapter_or_type_relayout_hold_is_active() {
         let mut state = ReaderState::boot();
         state.battery_percent = 80;
-        assert!(super::battery_sample_owes_render(false, 81, &state, None));
-        assert!(super::battery_sample_owes_render(
-            false,
-            81,
-            &state,
-            Some(app_core::OpenHoldKind::OpenBook),
-        ));
+        #[cfg(not(feature = "touch-ui"))]
+        {
+            assert!(super::battery_sample_owes_render(false, 81, &state, None));
+            assert!(super::battery_sample_owes_render(
+                false,
+                81,
+                &state,
+                Some(app_core::OpenHoldKind::OpenBook),
+            ));
+            assert!(!super::battery_sample_owes_render(true, 81, &state, None));
+            assert!(!super::battery_sample_owes_render(false, 80, &state, None));
+        }
         #[cfg(feature = "touch-ui")]
-        assert!(!super::battery_sample_owes_render(
-            false,
-            81,
-            &state,
-            Some(app_core::OpenHoldKind::JumpChapter),
-        ));
-        assert!(!super::battery_sample_owes_render(true, 81, &state, None));
-        assert!(!super::battery_sample_owes_render(false, 80, &state, None));
+        {
+            assert!(super::battery_sample_owes_render(
+                false, 81, &state, None, false
+            ));
+            assert!(super::battery_sample_owes_render(
+                false,
+                81,
+                &state,
+                Some(app_core::OpenHoldKind::OpenBook),
+                false,
+            ));
+            assert!(!super::battery_sample_owes_render(
+                false,
+                81,
+                &state,
+                Some(app_core::OpenHoldKind::JumpChapter),
+                false,
+            ));
+            assert!(!super::battery_sample_owes_render(
+                false,
+                81,
+                &state,
+                Some(app_core::OpenHoldKind::TypeRelayout),
+                false,
+            ));
+            assert!(!super::battery_sample_owes_render(
+                false, 81, &state, None, true
+            ));
+            assert!(!super::battery_sample_owes_render(
+                true, 81, &state, None, false
+            ));
+            assert!(!super::battery_sample_owes_render(
+                false, 80, &state, None, false
+            ));
+        }
     }
 
     #[cfg(feature = "touch-ui")]
@@ -4284,5 +4718,455 @@ mod frontlight_progress_tests {
         assert_eq!(state.view, AppView::Reading);
         assert_eq!((state.chapter, state.page), (1, 4));
         assert!(state.book_unreadable());
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn type_relayout_parked_promotion_rejection_unchanged_loaded_fail_unreadable_and_scanned_contracts(
+    ) {
+        use super::{
+            accept_parked_storage, apply_storage_dispatch_outcome,
+            fold_library_event_with_relayout, handle_pending_type_dismissal,
+            library_event_affects_view, TypeRelayoutState,
+        };
+        use app_core::touch::{HitMap, HitTarget, Rect, TouchModal, UiAction};
+        use app_core::{
+            extend_section_command, loaded_request_tag, open_hold, progress_owed,
+            storage_command_for_transition, JumpLanding, OpenHoldKind, ParkedStorage,
+            ReadingOverlay, StorageDispatch, UiInputModel, MAX_SD_CHAPTERS,
+            MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let _guard = crate::channels::test_global_lock();
+        crate::clear_type_relayout_request(None);
+
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let mut sheet = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        sheet.view = AppView::Reading;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        sheet.book_id = book_id;
+        sheet.catalog_epoch = 4;
+        sheet.active_book_epoch = Some(4);
+        sheet.sd_page_count = 60;
+        sheet.sd_total_pages = 60;
+        sheet.sd_chapter_count = 6;
+        sheet.chapter = 2;
+        sheet.page = 14;
+        sheet.stamp_page_layout();
+
+        let resized = sheet.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: UiAction::ActivateSetting(app_core::SettingKey::FontSize),
+                frame_epoch: 1,
+            },
+        );
+        assert_ne!(resized.font_size, sheet.font_size);
+        let cmd = storage_command_for_transition(&sheet, &resized, 41).unwrap();
+        assert_eq!(
+            open_hold(&cmd, &sheet).kind,
+            Some(OpenHoldKind::TypeRelayout)
+        );
+
+        // 1. Rejection clears both touch_relayout_pending AND reader_relayout_pending + tracker.
+        let mut rej_state = resized;
+        let mut opening_book = None;
+        let mut opening_request_tag = None;
+        let mut open_hold_kind = None;
+        let mut suppress_input = false;
+        let mut open_rollback = None;
+        let mut reader_relayout_pending = true;
+        let mut type_relayout = TypeRelayoutState::default();
+        let rej = apply_storage_dispatch_outcome(
+            &mut rej_state,
+            &sheet,
+            cmd,
+            41,
+            StorageDispatch::Rejected,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        assert!(rej.awaiting_relayout_result.is_none());
+        assert!(!rej_state.touch_relayout_pending);
+        assert!(!reader_relayout_pending);
+        assert_eq!(rej_state.font_size, sheet.font_size);
+        assert!(!crate::type_relayout_work_pending());
+
+        // 2. Parked promotion preserves OpenHoldKind::TypeRelayout (never downgrades to OpenBook).
+        let mut parked = ParkedStorage::new();
+        assert_eq!(parked.dispatch(cmd, |_| false), StorageDispatch::Parked);
+        let mut state = resized;
+        let dispatch = apply_storage_dispatch_outcome(
+            &mut state,
+            &sheet,
+            cmd,
+            41,
+            StorageDispatch::Parked,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        assert_eq!(dispatch.awaiting_relayout_result, Some(41));
+        assert_eq!(open_hold_kind, Some(OpenHoldKind::TypeRelayout));
+        assert!(state.touch_relayout_pending);
+        assert_eq!(crate::active_type_relayout_request_id(), Some(41));
+        let popped = parked.front().unwrap();
+        parked.pop_front();
+        // Re-park popped and run accept_parked_storage to mimic ParkedStorage drain.
+        assert_eq!(parked.dispatch(popped, |_| false), StorageDispatch::Parked);
+        accept_parked_storage(
+            &mut parked,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            UiInputModel::TouchFirst,
+            popped,
+        );
+        assert_eq!(open_hold_kind, Some(OpenHoldKind::TypeRelayout));
+
+        // 3. Stale Loaded/Extend while held does not repaint or drop hold;
+        // matching Loaded with identical page and text_replaced == false still forces repaint.
+        let mut stale_loaded = state;
+        assert!(!fold_library_event_with_relayout(
+            ctx,
+            &mut stale_loaded,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &crate::LibraryEvent::Loaded {
+                book_id,
+                pages: 60,
+                complete: true,
+                chapters: 6,
+                current_chapter: 2,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: None,
+                text_replaced: true,
+                request_tag: loaded_request_tag(40),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            },
+        ));
+        assert_eq!(open_hold_kind, Some(OpenHoldKind::TypeRelayout));
+
+        let same_page_loaded = crate::LibraryEvent::Loaded {
+            book_id,
+            pages: 75,
+            complete: true,
+            chapters: 6,
+            current_chapter: 2,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(14),
+            text_replaced: false,
+            request_tag: loaded_request_tag(41),
+            place_pending: false,
+            jump_landing: JumpLanding::Chosen,
+        };
+        let mut finished = state;
+        assert!(fold_library_event_with_relayout(
+            ctx,
+            &mut finished,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &same_page_loaded,
+        ));
+        assert_eq!(open_hold_kind, None);
+        assert!(!finished.touch_relayout_pending);
+        assert!(type_relayout.awaiting_settle);
+        assert_eq!(finished.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        // CustomFont updates while idle in TouchTypeSheet owe a repaint.
+        let mut with_custom = finished;
+        with_custom.custom_font_available = true;
+        assert!(library_event_affects_view(
+            &finished,
+            &with_custom,
+            &crate::LibraryEvent::CustomFont { available: true }
+        ));
+
+        // A queued Home after Loaded must bypass the open gate too. The
+        // already dispatched preview is unchanged until its acknowledgement.
+        assert!(handle_pending_type_dismissal(
+            InputEvent::home_tap(82),
+            &mut finished,
+            open_hold_kind,
+            &mut type_relayout,
+        ));
+        assert_eq!(finished.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert!(super::reconcile_type_relayout_after_render(
+            &mut finished,
+            &mut type_relayout,
+            false,
+        ));
+        assert_eq!(finished.reading_overlay, ReadingOverlay::None);
+        assert!(crate::type_relayout_work_pending());
+        assert!(!super::reconcile_type_relayout_after_render(
+            &mut finished,
+            &mut type_relayout,
+            false,
+        ));
+        assert!(!crate::type_relayout_work_pending());
+
+        // 4. Dismissal + BookOpenFailed respects was_dismissed; stale Close rejected;
+        // BookOpenUnreadable recovers cleanly; Scanned invalidation rolls back type edits.
+        let cmd2 = storage_command_for_transition(&sheet, &resized, 42).unwrap();
+        let mut state2 = resized;
+        let _ = apply_storage_dispatch_outcome(
+            &mut state2,
+            &sheet,
+            cmd2,
+            42,
+            StorageDispatch::Sent,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        let mut plate = HitMap::EMPTY;
+        plate.reset(state2.orientation, AppView::Reading, TouchModal::TypeSheet);
+        plate.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        crate::publish_touch_frame_for_type_relayout(&plate, 42);
+        let plate_epoch = crate::published_touch_frame_meta().action_epoch;
+        // Stale epoch is rejected.
+        assert!(!handle_pending_type_dismissal(
+            InputEvent::Touch {
+                action: UiAction::DismissReadingOverlay,
+                frame_epoch: plate_epoch.wrapping_sub(1),
+            },
+            &mut state2,
+            open_hold_kind,
+            &mut type_relayout,
+        ));
+        assert!(handle_pending_type_dismissal(
+            InputEvent::Touch {
+                action: UiAction::DismissReadingOverlay,
+                frame_epoch: plate_epoch,
+            },
+            &mut state2,
+            open_hold_kind,
+            &mut type_relayout,
+        ));
+        assert!(type_relayout.dismissed);
+        assert_eq!(state2.reading_overlay, ReadingOverlay::None);
+        // BookOpenFailed with dismissed == true lands in bare Reading with rolled-back size.
+        assert!(fold_library_event_with_relayout(
+            ctx,
+            &mut state2,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &crate::LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: false,
+                catalog_epoch: None,
+                request_tag: loaded_request_tag(42),
+            },
+        ));
+        assert_eq!(state2.font_size, sheet.font_size);
+        assert_eq!(state2.reading_overlay, ReadingOverlay::None);
+        assert!(!state2.touch_relayout_pending);
+
+        // BookOpenUnreadable recovers cleanly via recover_unreadable_relayout.
+        crate::clear_type_relayout_request(None);
+        let cmd3 = storage_command_for_transition(&sheet, &resized, 43).unwrap();
+        let mut state3 = resized;
+        let _ = apply_storage_dispatch_outcome(
+            &mut state3,
+            &sheet,
+            cmd3,
+            43,
+            StorageDispatch::Sent,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        assert!(fold_library_event_with_relayout(
+            ctx,
+            &mut state3,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &crate::LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag: loaded_request_tag(43),
+            },
+        ));
+        assert!(state3.book_unreadable());
+        assert_eq!(state3.font_size, sheet.font_size);
+        assert_eq!(state3.reading_overlay, ReadingOverlay::None);
+        assert!(!state3.touch_relayout_pending);
+
+        // Scanned changing catalog epoch during TypeRelayout restores pre-edit type settings,
+        // clears hold and tracker, and invalidates to Library.
+        crate::clear_type_relayout_request(None);
+        let mut sheet_custom = sheet.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: UiAction::ActivateSetting(app_core::SettingKey::FontFamily),
+                frame_epoch: 1,
+            },
+        );
+        sheet_custom.stamp_page_layout();
+        let edited = sheet_custom.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: UiAction::ActivateSetting(app_core::SettingKey::FontSize),
+                frame_epoch: 1,
+            },
+        );
+        let cmd4 = storage_command_for_transition(&sheet_custom, &edited, 44).unwrap();
+        let mut state4 = edited;
+        let _ = apply_storage_dispatch_outcome(
+            &mut state4,
+            &sheet_custom,
+            cmd4,
+            44,
+            StorageDispatch::Sent,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        assert!(fold_library_event_with_relayout(
+            ctx,
+            &mut state4,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut open_rollback,
+            false,
+            &mut type_relayout,
+            &crate::LibraryEvent::Scanned {
+                count: 3,
+                catalog_epoch: 5,
+            },
+        ));
+        assert_eq!(open_hold_kind, None);
+        assert_eq!(opening_book, None);
+        assert!(!crate::type_relayout_work_pending());
+        assert_eq!(state4.font_size, sheet_custom.font_size);
+        assert_eq!(state4.font_family, sheet_custom.font_family);
+        assert_eq!(state4.view, AppView::Library);
+        assert!(!state4.touch_relayout_pending);
+        let _ = extend_section_command(&sheet, 0, 1);
+        let _ = progress_owed(&sheet, &resized, Some(&cmd));
+
+        // Parked TypeRelayout canceled by Scanned must be removed from ParkedStorage
+        // via handle_library_event while preserving unrelated parked commands and
+        // clearing the relayout hold.
+        let mut parked_scan = ParkedStorage::new();
+        let unrelated = app_core::store_progress_command(&sheet);
+        assert_eq!(
+            parked_scan.dispatch(unrelated, |_| false),
+            StorageDispatch::Parked
+        );
+        let cancel_cmd = storage_command_for_transition(&sheet, &resized, 45).unwrap();
+        let mut state5 = resized;
+        assert_eq!(
+            parked_scan.dispatch(cancel_cmd, |_| false),
+            StorageDispatch::Parked
+        );
+        let _ = apply_storage_dispatch_outcome(
+            &mut state5,
+            &sheet,
+            cancel_cmd,
+            45,
+            StorageDispatch::Parked,
+            &mut opening_book,
+            &mut opening_request_tag,
+            &mut open_hold_kind,
+            &mut suppress_input,
+            &mut open_rollback,
+            &mut reader_relayout_pending,
+            &mut type_relayout,
+        );
+        let mut boot_render_pending = false;
+        let mut boot_render_deadline = None;
+        let mut rendering = true;
+        let mut render_pending = false;
+        let mut block_confirm_until = None;
+        let mut sleep_gate = super::AppSleepGate::new();
+        let mut next_page = super::NextPageOffer::new();
+        let scanned_event = crate::LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 6,
+        };
+        let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+        {
+            let mut fut = core::pin::pin!(super::handle_library_event(
+                ctx,
+                &mut state5,
+                &mut opening_book,
+                &mut opening_request_tag,
+                &mut open_hold_kind,
+                &mut open_rollback,
+                &mut boot_render_pending,
+                false,
+                false,
+                &mut boot_render_deadline,
+                &mut rendering,
+                &mut render_pending,
+                &mut suppress_input,
+                &mut block_confirm_until,
+                &mut sleep_gate,
+                &mut parked_scan,
+                &mut reader_relayout_pending,
+                &mut next_page,
+                false,
+                &mut type_relayout,
+                &scanned_event,
+            ));
+            assert_eq!(
+                core::future::Future::poll(fut.as_mut(), &mut waker_cx),
+                core::task::Poll::Ready(true)
+            );
+        }
+        assert!(render_pending);
+        assert_eq!(open_hold_kind, None);
+        assert_eq!(opening_book, None);
+        assert!(!crate::type_relayout_work_pending());
+        assert!(!state5.touch_relayout_pending);
+        assert_eq!(parked_scan.front(), Some(unrelated));
+        parked_scan.pop_front();
+        assert!(parked_scan.is_empty());
+        crate::invalidate_touch_frame();
     }
 }

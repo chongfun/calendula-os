@@ -90,6 +90,11 @@ impl HomeKeyTracker {
             )
     }
 
+    /// Whether the current press starts a new single/double-tap sequence.
+    pub const fn is_first_press(&self) -> bool {
+        matches!(self.phase, HomeKeyPhase::FirstDown)
+    }
+
     /// Whether the capacitive Home key is currently held down (`FirstDown` or
     /// `SecondDown`) and has not yet resolved.
     pub const fn is_pressed(&self) -> bool {

@@ -33,10 +33,14 @@ pub struct UiRenderModel<'a> {
 }
 
 #[cfg(feature = "touch-ui")]
+pub use crate::touch_render::{draw_type_relayout_notice, reading_type_sheet_card_top};
+
+#[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug)]
 pub struct ReadingHubModel<'a> {
     pub book_title: &'a str,
     pub chapter_title: &'a str,
+    pub custom_font_name: &'a str,
     pub chapter_index: u16,
     pub chapter_count: Option<u16>,
     pub page_current: Option<u32>,
@@ -146,6 +150,7 @@ fn fallback_reading_hub_model(request: RenderRequest) -> ReadingHubModel<'static
     ReadingHubModel {
         book_title: "",
         chapter_title: "",
+        custom_font_name: "",
         chapter_index: request.chapter,
         chapter_count: None,
         page_current: (!place_pending
@@ -198,6 +203,7 @@ fn reading_hub_model_from_ui_model<'a>(
     ReadingHubModel {
         book_title: model.active_book.title,
         chapter_title,
+        custom_font_name: model.custom_font_name,
         chapter_index: request.chapter,
         chapter_count,
         page_current,
@@ -227,6 +233,8 @@ fn render_reading_overlay_with_model_inner(
         };
         if request.reading_overlay.is_touch_hub() {
             crate::touch_render::render_reading_hub(fb, request, hub);
+        } else if request.reading_overlay.is_touch_type_sheet() {
+            crate::touch_render::render_reading_type_sheet(fb, request, hub);
         }
         if let Some(hit_map) = hit_map {
             crate::touch_render::populate_reading_hit_map(request, hub, hit_map);

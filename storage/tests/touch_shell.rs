@@ -2096,3 +2096,352 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
         LibraryEvent::Loaded { book_id, .. } if *book_id == old_book_id
     )));
 }
+
+#[test]
+fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 407));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    // A later chapter ensures an uncached progressive layout has to build
+    // beyond its initial section before it can resolve the departing anchor.
+    for _ in 0..12 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    assert!(device.app.chapter >= 12);
+    let old_page = device.app.page;
+    let anchor = device.store.anchor_for_global_page(old_page).unwrap();
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    // Without the content replay cache this edit follows the real progressive
+    // EPUB path, not the synchronous whole-book replay path.
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    let log_start = device.log.len();
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    let id = device.host.type_relayout_request_id.unwrap();
+    let tag = app_core::loaded_request_tag(id);
+    device.run_queued();
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: true,
+            ..
+        } if *request_tag == tag
+    )));
+    assert!(device.app.touch_relayout_pending);
+    assert!(device.task.type_relayout_place_pending(Some(id)));
+    assert!(!device
+        .task
+        .type_relayout_place_pending(Some(id.wrapping_add(1))));
+    device.settle();
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.host.type_relayout_request_id, None);
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: false,
+            ..
+        } if *request_tag == tag
+    )));
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    let remapped = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .unwrap();
+    assert_eq!(remapped.spine, anchor.spine);
+    assert!(remapped <= anchor);
+}
+
+#[test]
+fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recovery() {
+    use app_core::touch::{SwipePolicy, TouchModal};
+    use app_core::RefreshPlanner;
+    use display::font::{FontSize, LineSpacing};
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 423));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+
+    // Turn several pages into the book so anchor resolution has non-zero position to preserve.
+    for _ in 0..4 {
+        device.touch(UiAction::PageNext);
+    }
+    let page_before = device.app.page;
+    let total_medium = device.app.sd_total_pages;
+    assert!(page_before > 0);
+    assert!(total_medium > 5);
+    let expected_anchor = device.store.anchor_for_global_page(page_before).unwrap();
+
+    // Open TouchHub -> Aa -> TouchTypeSheet.
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+    // Refused close-out preserves pre-edit settings without mutating disk pointer.
+    let pre_fail_size = device.app.font_size;
+    card.disk.refuse_next_writes(u32::MAX);
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::LineSpacing,
+        value: SettingValue::LineSpacing(LineSpacing::Relaxed),
+    });
+    card.disk.refuse_next_writes(0);
+    assert_eq!(device.app.font_size, pre_fail_size);
+    assert_eq!(device.app.line_spacing, LineSpacing::Normal);
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+    let portrait = app_core::is_portrait(device.app.orientation);
+    let medium_settings = device.app.type_settings();
+    let index = usize::from(
+        ReaderSource::from_book_id(device.app.book_id)
+            .sd_index()
+            .unwrap(),
+    );
+
+    let mut planner = RefreshPlanner::new();
+    let sheet_req = device.app.render_request(RenderKind::Page);
+    planner.record_render(sheet_req, display::epd::RefreshMode::Fast);
+
+    let mut large_app = device.app.apply_input(
+        app_core::ReducerContext::new(1, 3),
+        InputEvent::Touch {
+            action: UiAction::SetSetting {
+                key: SettingKey::FontSize,
+                value: SettingValue::FontSize(FontSize::Large),
+            },
+            frame_epoch: 1,
+        },
+    );
+    large_app.set_touch_relayout_pending(true);
+    let large_settings = large_app.type_settings();
+
+    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout produces pending plate + Close-only HitMap.
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        medium_settings,
+        portrait,
+    ));
+    assert!(!storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        large_settings,
+        portrait,
+    ));
+    let large_cmd = app_core::storage_command_for_transition(&device.app, &large_app, 901).unwrap();
+    let plate = storage::views::open_loading_plate_request_for_touch_display(
+        &large_cmd,
+        &mut device.card,
+        &device.store,
+        &planner,
+        false,
+    );
+    let plate_req = match plate {
+        storage::views::OpenPlate::TypeRelayout {
+            request,
+            request_id: 901,
+        } => request,
+        other => panic!("expected OpenPlate::TypeRelayout, got {other:?}"),
+    };
+    assert!(plate_req.reading_overlay.is_touch_type_sheet());
+    assert!(plate_req.touch_reading_hub.relayout_pending());
+
+    // Render pending plate and verify Close-only HitMap.
+    let mut fb = Framebuffer::new();
+    let mut map = HitMap::EMPTY;
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        plate_req,
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.modal, TouchModal::TypeSheet);
+    assert_eq!(map.swipe, SwipePolicy::NONE);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+
+    // The old page may no longer be resident. The pending transaction must
+    // still expose Close, but an ordinary loading plate must stay fail-closed.
+    let missing_page = app_core::RenderRequest {
+        page: u32::MAX,
+        ..plate_req
+    };
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        missing_page,
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.modal, TouchModal::TypeSheet);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        app_core::RenderRequest {
+            reading_overlay: ReadingOverlay::None,
+            ..missing_page
+        },
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.len(), 0);
+
+    // If dismissed before display flushes the plate, OpenPlate::None skips the plate!
+    assert_eq!(
+        storage::views::open_loading_plate_request_for_touch_display(
+            &large_cmd,
+            &mut device.card,
+            &device.store,
+            &planner,
+            true,
+        ),
+        storage::views::OpenPlate::None
+    );
+
+    // 1. Perform the real relayout (FontSize::Large -> LineSpacing::Relaxed) on FAT disk and verify anchor preservation.
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    assert!(!device.app.touch_relayout_pending);
+    assert!(device.app.sd_total_pages > total_medium);
+    let large_page = device.app.page;
+    let large_anchor = device.store.anchor_for_global_page(large_page).unwrap();
+    assert_eq!(large_anchor.spine, expected_anchor.spine);
+    assert!(large_anchor <= expected_anchor);
+    assert!(
+        large_page + 1 >= device.app.sd_total_pages
+            || device
+                .store
+                .anchor_for_global_page(large_page + 1)
+                .is_some_and(|next| next > expected_anchor),
+        "relayout landing page must contain expected_anchor"
+    );
+
+    // Flipping back to Medium finds its complete section cache -> target_layout_cached == true -> OpenPlate::None!
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        medium_settings,
+        portrait,
+    ));
+    let mut back_planner = RefreshPlanner::new();
+    back_planner.record_render(
+        device.app.render_request(RenderKind::Page),
+        display::epd::RefreshMode::Fast,
+    );
+    let back_to_medium_cmd = app_core::StorageCommand::OpenBook {
+        request_id: 902,
+        book_id: device.app.book_id,
+        index: index as u16,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: device.app.chapter,
+        target_pages: large_page as u16,
+        type_settings: medium_settings,
+        portrait,
+        previous: Some(device.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(
+            device.app.persisted(),
+        )),
+        resolve_place: true,
+        resume_at_start: true,
+    };
+    assert_eq!(
+        storage::views::open_loading_plate_request_for_touch_display(
+            &back_to_medium_cmd,
+            &mut device.card,
+            &device.store,
+            &back_planner,
+            false,
+        ),
+        storage::views::OpenPlate::None
+    );
+
+    // Valid edit + reboot persistence: remapped position and type settings persist cleanly
+    // with no persisted modal/pending flags.
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Small),
+    });
+    let small_page = device.app.page;
+    assert_eq!(device.app.font_size, FontSize::Small);
+    device.sleep();
+
+    let mut rebooted = touch_device(&card);
+    assert_eq!(rebooted.app.font_size, FontSize::Small);
+    assert_eq!(rebooted.app.reading_overlay, ReadingOverlay::None);
+    assert!(!rebooted.app.touch_relayout_pending);
+    rebooted.touch(UiAction::OpenView(AppView::Reading));
+    assert_eq!(rebooted.app.page, small_page);
+
+    // Unreadable EPUB/content on an uncached layout routes to unreadable recovery and rolls back type settings.
+    let mut faulty = touch_device(&card);
+    faulty.touch(UiAction::OpenView(AppView::Reading));
+    faulty.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    faulty.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let epub_len = card.read("BOOKS/Alpha.epub").expect("epub on card").len();
+    card.delete("BOOKS/Alpha.epub");
+    card.put("BOOKS/Alpha.epub", &vec![0u8; epub_len]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    faulty.touch(UiAction::SetSetting {
+        key: SettingKey::LineSpacing,
+        value: SettingValue::LineSpacing(LineSpacing::Compact),
+    });
+    assert!(faulty.app.book_unreadable());
+    assert_eq!(faulty.app.line_spacing, LineSpacing::Normal);
+    assert_eq!(faulty.app.reading_overlay, ReadingOverlay::None);
+    assert!(!faulty.app.touch_relayout_pending);
+
+    // Truncated header-only BOOK.BIN (without complete sections) must report false cleanly.
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    for sec in card.list(&format!("{cache_dir}/SECTIONS")) {
+        card.delete(&format!("{cache_dir}/SECTIONS/{sec}"));
+    }
+    let book_path = format!("{cache_dir}/BOOK.BIN");
+    let full_book = card.read(&book_path).expect("complete BOOK.BIN");
+    assert!(full_book.len() > proto::cache::BOOK_V2_HEADER_BYTES);
+    card.delete(&book_path);
+    card.put(&book_path, &full_book[..proto::cache::BOOK_V2_HEADER_BYTES]);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut rebooted.card,
+            index,
+            &rebooted.store,
+            rebooted.app.type_settings(),
+            portrait,
+        ),
+        "header-only BOOK.BIN without body or section files must not claim cache hit"
+    );
+}

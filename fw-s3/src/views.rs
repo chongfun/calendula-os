@@ -3,8 +3,8 @@ use fw_common::RenderRequest;
 use reader_cache::store::ReaderStore;
 
 pub(crate) use storage::views::{
-    reader_page_has_images, reader_page_has_pictures, reader_section_loads_quickly,
-    reader_shows_plate, render_sleep, render_sleep_blank,
+    pending_type_plate_reads_card, reader_page_has_images, reader_page_has_pictures,
+    reader_section_loads_quickly, reader_shows_plate, render_sleep, render_sleep_blank,
 };
 
 pub(crate) fn render_with_hit_map(
