@@ -1201,7 +1201,9 @@ impl Emulator {
         let portrait = pending.layout_key.2;
         let chapters = self.state.sd_chapter_count.max(1);
         let (new_pages, chapter_pages, complete) = if let Some(&(cached_pages, cached_chapters)) =
-            self.layout_pages.get(&pending.layout_key).filter(|_| pending.cached)
+            self.layout_pages
+                .get(&pending.layout_key)
+                .filter(|_| pending.cached)
         {
             (cached_pages, cached_chapters, true)
         } else {
@@ -1539,8 +1541,7 @@ impl Emulator {
                         // A frontier is not a total. Preserve a known ratio
                         // through a relayout, otherwise track this layout/page
                         // until a complete report supplies its denominator.
-                        if !matched_relayout
-                            || !matches!(old_place, Some(EmulatedPlace::Ratio(..)))
+                        if !matched_relayout || !matches!(old_place, Some(EmulatedPlace::Ratio(..)))
                         {
                             self.canonical_place.insert(
                                 book_id,

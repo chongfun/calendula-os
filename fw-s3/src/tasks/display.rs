@@ -266,8 +266,7 @@ pub async fn run(
                     }
                 }
                 Some(OwedWork::BuildSlice)
-                    if !fw_common::touch_contact_veto_active()
-                        && !fw_common::touch_input::edge_slide_work_pending()
+                    if !fw_common::background_work_deferred_by_contact()
                         && (!fw_common::type_relayout_work_pending()
                             || storage_task.type_relayout_place_pending(
                                 fw_common::active_type_relayout_request_id(),

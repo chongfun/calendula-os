@@ -338,10 +338,12 @@ pub fn touch_contact_veto_active() -> bool {
     TOUCH_CONTACT_VETO.load(portable_atomic::Ordering::Acquire)
 }
 
+pub fn background_work_deferred_by_contact() -> bool {
+    touch_contact_veto_active() || crate::touch_input::edge_slide_work_pending()
+}
+
 pub fn background_work_deferred_by_touch() -> bool {
-    touch_contact_veto_active()
-        || crate::touch_input::edge_slide_work_pending()
-        || type_relayout_work_pending()
+    background_work_deferred_by_contact() || type_relayout_work_pending()
 }
 
 pub fn sleep_vetoed_by_touch(trigger: SleepTrigger) -> bool {

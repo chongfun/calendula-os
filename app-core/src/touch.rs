@@ -1059,7 +1059,10 @@ impl HitMap {
             return false;
         };
         self.reset(self.orientation, self.view, self.modal);
-        self.push(HitTarget::tap_only(close.bounds, UiAction::DismissReadingOverlay));
+        self.push(HitTarget::tap_only(
+            close.bounds,
+            UiAction::DismissReadingOverlay,
+        ));
         true
     }
 

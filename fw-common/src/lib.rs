@@ -1808,7 +1808,9 @@ mod tests {
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
-        INPUT_EVENTS.try_send(InputEvent::button(Button::PageNext)).unwrap();
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         assert!(STORAGE_COMMANDS.try_receive().is_err());
         assert!(DISPLAY_COMMANDS.try_receive().is_err());
