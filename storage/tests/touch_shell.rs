@@ -2098,6 +2098,71 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
 }
 
 #[test]
+fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 407));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    // A later chapter ensures an uncached progressive layout has to build
+    // beyond its initial section before it can resolve the departing anchor.
+    for _ in 0..12 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    assert!(device.app.chapter >= 12);
+    let old_page = device.app.page;
+    let anchor = device.store.anchor_for_global_page(old_page).unwrap();
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    // Without the content replay cache this edit follows the real progressive
+    // EPUB path, not the synchronous whole-book replay path.
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    let log_start = device.log.len();
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    let id = device.host.type_relayout_request_id.unwrap();
+    let tag = app_core::loaded_request_tag(id);
+    device.run_queued();
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: true,
+            ..
+        } if *request_tag == tag
+    )));
+    assert!(device.app.touch_relayout_pending);
+    assert!(device.task.type_relayout_place_pending(Some(id)));
+    assert!(!device.task.type_relayout_place_pending(Some(id.wrapping_add(1))));
+    device.settle();
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.host.type_relayout_request_id, None);
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: false,
+            ..
+        } if *request_tag == tag
+    )));
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    let remapped = device.store.anchor_for_global_page(device.app.page).unwrap();
+    assert_eq!(remapped.spine, anchor.spine);
+    assert!(remapped <= anchor);
+}
+
+#[test]
 fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recovery() {
     use app_core::touch::{SwipePolicy, TouchModal};
     use app_core::RefreshPlanner;

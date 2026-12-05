@@ -800,6 +800,7 @@ pub struct TestHost {
     /// Every event the storage task sent, in order, since the last take.
     pub events: Vec<LibraryEvent>,
     pub latest_request: u32,
+    pub type_relayout_request_id: Option<u32>,
     /// Button presses so far, as the firmware's input task counts them.
     pub presses: u32,
     pub requeued: VecDeque<StorageCommand>,
@@ -824,6 +825,10 @@ impl Host for TestHost {
 
     fn latest_reader_request_id(&self) -> u32 {
         self.latest_request
+    }
+
+    fn active_type_relayout_request_id(&self) -> Option<u32> {
+        self.type_relayout_request_id
     }
 
     fn button_presses(&self) -> u32 {
@@ -1086,7 +1091,9 @@ impl Device {
         if let Some(command) = library_action_command_for_transition(&previous, &self.app) {
             self.queue.push_back(command);
         }
-        self.render();
+        if self.host.type_relayout_request_id.is_none() {
+            self.render();
+        }
     }
 
     /// The fold an open owes, stamped with the catalog a `RowIsBook` was
@@ -1144,6 +1151,7 @@ impl Device {
                 #[cfg(feature = "touch-ui")]
                 if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
                     self.app.set_touch_relayout_pending(true);
+                    self.host.type_relayout_request_id = Some(request_id);
                 }
             }
         }
@@ -1334,6 +1342,16 @@ impl Device {
                 && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
             #[cfg(not(feature = "touch-ui"))]
             let matched_relayout = false;
+            #[cfg(feature = "touch-ui")]
+            if matched_relayout
+                && matches!(event, LibraryEvent::Loaded { place_pending: true, .. })
+            {
+                self.app = self.app.apply_library_event(CTX, event);
+                continue;
+            }
+            if matched_relayout {
+                self.host.type_relayout_request_id = None;
+            }
             #[cfg(feature = "touch-ui")]
             let jump_origin = self
                 .open_rollback
