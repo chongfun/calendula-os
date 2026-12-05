@@ -1551,8 +1551,9 @@ impl Emulator {
                                 || (((u64::from(num) * u64::from(total)) / u64::from(den.max(1)))
                                     .min(u64::from(total.saturating_sub(1))) as u32)
                                     == self.state.page
-                                || (before.page == self.state.page
-                                    && before.layout_stamp() == self.state.layout_stamp()));
+                                || (before.book_id == book_id
+                                    && before.page == self.state.page
+                                    && before.page_layout == Some(self.state.layout_stamp())));
                         let matching_partial = matches!(old_place,
                             Some(EmulatedPlace::Partial { page, layout: old_layout })
                                 if old_layout == layout && page == self.state.page);
@@ -1581,7 +1582,7 @@ impl Emulator {
                                 projected == self.state.page
                                     || (before.book_id == book_id
                                         && before.page == self.state.page
-                                        && before.layout_stamp() == self.state.layout_stamp())
+                                        && before.page_layout == Some(self.state.layout_stamp()))
                             })));
                         if !keep_ratio {
                             self.canonical_place.insert(
@@ -6567,6 +6568,74 @@ mod tests {
                 emu.canonical_place.get(&book_id),
                 Some(EmulatedPlace::Ratio(7, 18))
             ));
+
+            // A settings edit changes the desired layout, not the layout that
+            // counted the old page. Reopening at the same numeric page under
+            // a different layout must not preserve an unrelated ratio.
+            // Exercise both partial and complete replies against cached layouts.
+            for (size, complete, total, chapters) in [
+                (FontSize::Large, false, large_total, complete_chapters),
+                (FontSize::Medium, true, 18, ch_pages),
+            ] {
+                let old_stamp = emu.state().page_layout;
+                emu.home_tap();
+                let settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+                tap_center(&mut emu, settings, &mut clock);
+                emu.apply_input_event(InputEvent::Touch {
+                    action: UiAction::SetSetting {
+                        key: SettingKey::FontSize,
+                        value: SettingValue::FontSize(size),
+                    },
+                    frame_epoch: emu.frame_epoch,
+                });
+                assert_eq!(emu.state().font_size, size);
+                assert_eq!(emu.state().page_layout, old_stamp);
+                assert_ne!(old_stamp, Some(emu.state().layout_stamp()));
+                let back = find_target_rect(&emu, UiAction::Back);
+                tap_center(&mut emu, back, &mut clock);
+                let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+                tap_center(&mut emu, cont, &mut clock);
+                let tag = emu.sd_open_pending.expect("pending settings reopen").1;
+                assert_eq!(emu.state().page, 7);
+                emu.library_event(LibraryEvent::Loaded {
+                    book_id,
+                    pages: if complete { total } else { 12 },
+                    complete,
+                    chapters: 3,
+                    current_chapter: 1,
+                    chapter_pages: chapters,
+                    chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                    position: Some(7),
+                    text_replaced: true,
+                    request_tag: tag,
+                    place_pending: false,
+                    jump_landing: app_core::JumpLanding::Chosen,
+                });
+                if !complete {
+                    assert!(matches!(
+                        emu.canonical_place.get(&book_id),
+                        Some(EmulatedPlace::Partial { page: 7, .. })
+                    ));
+                    emu.library_event(LibraryEvent::Loaded {
+                        book_id,
+                        pages: total,
+                        complete: true,
+                        chapters: 3,
+                        current_chapter: 1,
+                        chapter_pages: chapters,
+                        chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                        position: None,
+                        text_replaced: false,
+                        request_tag: 0,
+                        place_pending: false,
+                        jump_landing: app_core::JumpLanding::Chosen,
+                    });
+                }
+                assert!(matches!(
+                    emu.canonical_place.get(&book_id),
+                    Some(EmulatedPlace::Ratio(7, den)) if *den == total
+                ));
+            }
 
             // Partial initial load followed by complete load upgrades base_layout_pages and
             // does not treat a partial-only layout as cached.
