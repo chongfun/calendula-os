@@ -508,11 +508,7 @@ pub async fn run(mut hw: InputHardware) {
             publish_edge_slide(touch_ctrl.cancel_for_physical_input(true, poll_now_ms));
             fw_common::set_touch_contact_veto(false);
             if home_key.flush_pending() {
-                emit_home_single_tap(
-                    phys_ctx,
-                    last_battery,
-                    home_relayout_request.take(),
-                );
+                emit_home_single_tap(phys_ctx, last_battery, home_relayout_request.take());
             }
             emit_button(Button::Power, last_battery);
         }
@@ -520,11 +516,7 @@ pub async fn run(mut hw: InputHardware) {
             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, poll_now_ms));
             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
             if home_key.flush_pending() {
-                emit_home_single_tap(
-                    phys_ctx,
-                    last_battery,
-                    home_relayout_request.take(),
-                );
+                emit_home_single_tap(phys_ctx, last_battery, home_relayout_request.take());
             }
             emit_button(Button::PagePrevious, last_battery);
         }
@@ -532,11 +524,7 @@ pub async fn run(mut hw: InputHardware) {
             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, poll_now_ms));
             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
             if home_key.flush_pending() {
-                emit_home_single_tap(
-                    phys_ctx,
-                    last_battery,
-                    home_relayout_request.take(),
-                );
+                emit_home_single_tap(phys_ctx, last_battery, home_relayout_request.take());
             }
             emit_button(Button::PageNext, last_battery);
         }

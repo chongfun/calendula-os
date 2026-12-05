@@ -1344,7 +1344,13 @@ impl Device {
             let matched_relayout = false;
             #[cfg(feature = "touch-ui")]
             if matched_relayout
-                && matches!(event, LibraryEvent::Loaded { place_pending: true, .. })
+                && matches!(
+                    event,
+                    LibraryEvent::Loaded {
+                        place_pending: true,
+                        ..
+                    }
+                )
             {
                 self.app = self.app.apply_library_event(CTX, event);
                 continue;
