@@ -667,16 +667,15 @@ impl Emulator {
                     );
                     let cached = self.layout_pages.contains_key(&layout_key);
                     let den = previous.sd_total_pages.max(previous.sd_page_count).max(1);
-                    let known_ratio = self
-                        .canonical_place
-                        .get(&self.state.book_id)
-                        .and_then(|place| match *place {
+                    let known_ratio = self.canonical_place.get(&self.state.book_id).and_then(
+                        |place| match *place {
                             EmulatedPlace::Ratio(num, den) => Some((num, den)),
                             EmulatedPlace::Partial { page, layout } => self
                                 .layout_pages
                                 .get(&(self.state.book_id, layout.0, layout.1))
                                 .map(|&(total, _)| (page, total.max(1))),
-                        });
+                        },
+                    );
                     // A previously completed layout supplies a real total,
                     // even if this reopen has indexed only a frontier. Keep
                     // that ratio for subsequent relayouts, including round
