@@ -2143,7 +2143,9 @@ fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
     )));
     assert!(device.app.touch_relayout_pending);
     assert!(device.task.type_relayout_place_pending(Some(id)));
-    assert!(!device.task.type_relayout_place_pending(Some(id.wrapping_add(1))));
+    assert!(!device
+        .task
+        .type_relayout_place_pending(Some(id.wrapping_add(1))));
     device.settle();
     assert!(!device.app.touch_relayout_pending);
     assert_eq!(device.host.type_relayout_request_id, None);
@@ -2157,7 +2159,10 @@ fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
     )));
     assert_eq!(device.app.font_size, FontSize::Large);
     assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
-    let remapped = device.store.anchor_for_global_page(device.app.page).unwrap();
+    let remapped = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .unwrap();
     assert_eq!(remapped.spine, anchor.spine);
     assert!(remapped <= anchor);
 }
