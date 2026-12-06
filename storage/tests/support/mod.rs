@@ -1357,6 +1357,7 @@ impl Device {
             }
             if matched_relayout {
                 self.host.type_relayout_request_id = None;
+                #[cfg(feature = "touch-ui")]
                 self.app.set_touch_relayout_pending(false);
             }
             #[cfg(feature = "touch-ui")]
