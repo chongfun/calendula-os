@@ -261,6 +261,15 @@ fn run_gui(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+pub type EmulatedBaseLayout = (
+    u32,
+    [u16; app_core::MAX_SD_CHAPTERS],
+    bool,
+    display::font::TypeSettings,
+    bool,
+    u32,
+);
+
 pub struct Emulator {
     state: app_core::ReaderState,
     ctx: app_core::ReducerContext,
@@ -299,17 +308,7 @@ pub struct Emulator {
         (u32, display::font::TypeSettings, bool),
         (u32, [u16; app_core::MAX_SD_CHAPTERS]),
     >,
-    base_layout_pages: std::collections::HashMap<
-        u32,
-        (
-            u32,
-            [u16; app_core::MAX_SD_CHAPTERS],
-            bool,
-            display::font::TypeSettings,
-            bool,
-            u32,
-        ),
-    >,
+    base_layout_pages: std::collections::HashMap<u32, EmulatedBaseLayout>,
     canonical_place: std::collections::HashMap<u32, EmulatedPlace>,
     pending_clear_book: Option<(u32, u32)>,
     next_reader_request_id: u32,
