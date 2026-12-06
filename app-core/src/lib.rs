@@ -15810,8 +15810,13 @@ mod tests {
         );
         assert_eq!(after_refresh.refresh_policy, state.refresh_policy);
 
+        state.frontlight_available = true;
         assert!(!state.can_adjust_touch_setting(SettingKey::FrontlightBrightness));
         assert!(!state.can_adjust_touch_setting(SettingKey::FrontlightWarmth));
+        let mut settings_view = state;
+        settings_view.view = AppView::Settings;
+        assert!(settings_view.can_adjust_touch_setting(SettingKey::FrontlightBrightness));
+        assert!(settings_view.can_adjust_touch_setting(SettingKey::FrontlightWarmth));
         for key in [
             SettingKey::FontFamily,
             SettingKey::FontSize,

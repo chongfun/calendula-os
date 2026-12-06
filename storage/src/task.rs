@@ -4380,9 +4380,9 @@ fn close_out_departing_book_with_mode(
     let record = record_for_persisted(sd_library, previous);
     if progress_is_held(pending_place, &record) {
         if let Some(pending) = *pending_progress {
-            if !progress_is_held(pending_place, &pending) {
-                // The departing page is only a recovery/restore landing.
-                // Its no-op close-out cannot discharge an older confirmed save.
+            if *pending_progress_global_only || !progress_is_held(pending_place, &pending) {
+                // The departing page is only a recovery/restore landing, whereas a
+                // global-only pointer retry still owes STATEA/STATEB persistence.
                 let stored = if *pending_progress_global_only {
                     book_build::store_global_state(card, pending)
                 } else {
@@ -5241,5 +5241,54 @@ mod tests {
         assert_eq!(card.sessions, 2);
         assert_eq!(task.pending_progress, Some(expected));
         assert!(task.pending_progress_global_only);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn close_out_held_page_flushes_global_only_retry_and_refuses_on_failure() {
+        let mut card = FailingCard { sessions: 0 };
+        let sd_library = ReaderStore::new();
+        let mut state = app_core::ReaderState::boot();
+        state.font_size = display::font::FontSize::Large;
+        state.page = 7;
+        let pointer = state.persisted();
+        let record = record_for_persisted(&sd_library, pointer);
+        let mut pending_progress = Some(record);
+        let mut global_only = true;
+        let mut last_progress_write = None;
+        let mut pending_place = Some(PendingPlace {
+            hold: app_core::storage_loop::PlaceHold::new(pointer.book_id, 7),
+            index: 0,
+            source_identity: (0, 0),
+            place: book_build::SavedPlace::Place {
+                anchor: proto::anchor::ContentAnchor::at(0, 0),
+                exact: false,
+                progression: None,
+            },
+            refusals: 0,
+            stopped: true,
+            paused_away: false,
+            chosen: false,
+            awaiting_landing: false,
+            fallback_hold: false,
+            relayout_request_id: None,
+            resolved_page: None,
+            canceled_relayout: false,
+            deferred_pointer: None,
+        });
+
+        let ok = close_out_departing_book_with_mode(
+            &mut card,
+            &sd_library,
+            &mut pending_progress,
+            &mut global_only,
+            &mut last_progress_write,
+            &mut pending_place,
+            pointer,
+        );
+        assert!(!ok);
+        assert_eq!(card.sessions, 1);
+        assert_eq!(pending_progress, Some(record));
+        assert!(global_only);
     }
 }

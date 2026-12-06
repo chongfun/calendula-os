@@ -2323,12 +2323,18 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_retry.store.set_book_has_images(false);
 
     let log_before = dev_retry.log.len();
-    while dev_retry
-        .task
-        .type_relayout_place_pending(dev_retry.host.type_relayout_request_id)
-    {
+    for _ in 0..64 {
+        if !dev_retry
+            .task
+            .type_relayout_place_pending(dev_retry.host.type_relayout_request_id)
+        {
+            break;
+        }
         dev_retry.step_background();
     }
+    assert!(!dev_retry
+        .task
+        .type_relayout_place_pending(dev_retry.host.type_relayout_request_id));
     assert!(dev_retry.log[log_before..].iter().any(|e| matches!(
         e,
         LibraryEvent::Loaded {
@@ -2429,12 +2435,18 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
             card_keep.delete(&format!("READER/PLACES/{dir}/{name}"));
         }
     }
-    while dev_keep
-        .task
-        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id)
-    {
+    for _ in 0..64 {
+        if !dev_keep
+            .task
+            .type_relayout_place_pending(dev_keep.host.type_relayout_request_id)
+        {
+            break;
+        }
         dev_keep.step_background();
     }
+    assert!(!dev_keep
+        .task
+        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id));
     dev_keep.settle();
     assert_eq!(dev_keep.app.font_size, FontSize::Large);
 
@@ -2561,7 +2573,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
 #[test]
 fn type_sheet_cache_probe_rejects_invalid_utf8_labels_and_bad_toc_offsets() {
     let card = Card::blank();
-    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 423));
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 423));
     let mut device = touch_device(&card);
     device.touch(UiAction::OpenView(AppView::Library));
     device.touch(UiAction::ListRow {
@@ -2636,6 +2648,47 @@ fn type_sheet_cache_probe_rejects_invalid_utf8_labels_and_bad_toc_offsets() {
             "BOOK.BIN with out-of-bounds TOC offset must fail cache probe"
         );
     }
+
+    // Per-section mismatch check (#20): keep header.total_pages intact while shifting
+    // 1 page from section 0 to section 1 in BOOK.BIN so section files disagree 1-to-1.
+    assert!(header.section_count >= 2);
+    let rec0_at = proto::cache::BOOK_V2_HEADER_BYTES;
+    let rec1_at = rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES;
+    let mut rec0 = proto::cache::decode_book_v2_section(
+        &orig_book[rec0_at..rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    let mut rec1 = proto::cache::decode_book_v2_section(
+        &orig_book[rec1_at..rec1_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(rec0.page_count >= 2);
+    rec0.page_count -= 1;
+    rec1.start_page -= 1;
+    rec1.page_count += 1;
+    let mut mismatched_book = orig_book.clone();
+    proto::cache::encode_book_v2_section(
+        rec0,
+        &mut mismatched_book[rec0_at..rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    proto::cache::encode_book_v2_section(
+        rec1,
+        &mut mismatched_book[rec1_at..rec1_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    card.delete(&book_path);
+    card.put_short(&book_path, &mismatched_book);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "BOOK.BIN whose section record page_count disagrees with its section file must fail cache probe"
+    );
 
     // Restore valid BOOK.BIN, then switch to Large so BOOK.BIN now describes Large while
     // Medium's section files + CONT.BIN + valid BOOK.BIN labels/TOC remain on card -> hit!

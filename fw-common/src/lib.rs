@@ -1860,16 +1860,29 @@ mod tests {
         assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
 
         map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
+        map.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(32, 400, 96, 56),
+            UiAction::ActivateSetting(SettingKey::FontSize),
+        ));
         publish_touch_frame(&map);
         let final_epoch = published_touch_frame_meta().epoch;
         assert_eq!(
             published_touch_frame_meta().type_relayout_request_id,
             Some(relayout_id_1)
         );
+        let close_action = match map.hit_test(touch::TouchPoint { x: 400, y: 370 }) {
+            touch::HitResult::Target(target) => target.tap.expect("Close target on final sheet"),
+            other => panic!("expected Close HitResult::Target, got {other:?}"),
+        };
+        assert_eq!(close_action, UiAction::DismissReadingOverlay);
         // Close captured after Loaded and final-frame publication, even with
         // no queued input event, must survive Settled and owe a bare repaint.
         assert!(touch_frame::record_touch_dismissal_for_frame(
-            UiAction::DismissReadingOverlay,
+            close_action,
             final_epoch,
         ));
         DISPLAY_EVENTS
