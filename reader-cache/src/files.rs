@@ -4298,69 +4298,110 @@ where
     T: TimeSource,
 {
     let want_config = layout::reader_layout_config(type_settings, portrait);
-    let book_cached = with_v2_book_file(root, owner, Mode::ReadOnly, |file| {
-        let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
-        if read_exact_file(file, &mut header_bytes).is_err() {
-            return false;
-        }
-        let Ok(header) = decode_book_v2_header(&header_bytes) else {
-            return false;
-        };
-        if header.source_hash != source_identity.0
-            || header.source_size != source_identity.1
-            || header.font_config != want_config
-            || header.custom_font_identity != custom_font_identity
-            || header.section_count == 0
-            || header.section_count as usize > MAX_BOOK_SECTIONS
-            || !v2_toc_label_bounds_ok(&header)
-            || header.total_pages == 0
-            || header.partial
-            || header.resume_spine != 0
-            || file.length() as usize != proto::cache::book_v2_cache_size(header)
-        {
-            return false;
-        }
-        let mut prev_anchor: Option<ContentAnchor> = None;
-        let mut expected_start_page = 0u32;
-        read_records_batched(
-            file,
-            BOOK_V2_SECTION_RECORD_BYTES,
-            header.section_count as usize,
-            |index, bytes| {
-                let Ok(record) = decode_book_v2_section(bytes) else {
+    let (book_matches_layout, book_labels_ok) =
+        with_v2_book_file(root, owner, Mode::ReadOnly, |file| {
+            let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
+            if read_exact_file(file, &mut header_bytes).is_err() {
+                return (None, false);
+            }
+            let Ok(header) = decode_book_v2_header(&header_bytes) else {
+                return (None, false);
+            };
+            if header.source_hash != source_identity.0
+                || header.source_size != source_identity.1
+                || header.section_count as usize > MAX_BOOK_SECTIONS
+                || !v2_toc_label_bounds_ok(&header)
+            {
+                return (None, false);
+            }
+            if header.font_config == want_config
+                && header.custom_font_identity == custom_font_identity
+                && header.section_count > 0
+                && header.total_pages > 0
+                && !header.partial
+                && header.resume_spine == 0
+                && file.length() as usize == proto::cache::book_v2_cache_size(header)
+            {
+                let mut prev_anchor: Option<ContentAnchor> = None;
+                let mut expected_start_page = 0u32;
+                let ok = read_records_batched(
+                    file,
+                    BOOK_V2_SECTION_RECORD_BYTES,
+                    header.section_count as usize,
+                    |index, bytes| {
+                        let Ok(record) = decode_book_v2_section(bytes) else {
+                            return false;
+                        };
+                        if record.section as usize != index
+                            || record.page_count == 0
+                            || record.start_page != expected_start_page
+                        {
+                            return false;
+                        }
+                        let anchor = ContentAnchor::at(record.spine, record.logical_offset);
+                        if prev_anchor.is_some_and(|prev| anchor < prev) {
+                            return false;
+                        }
+                        prev_anchor = Some(anchor);
+                        let Some(next_start) =
+                            expected_start_page.checked_add(u32::from(record.page_count))
+                        else {
+                            return false;
+                        };
+                        expected_start_page = next_start;
+                        true
+                    },
+                ) && expected_start_page == header.total_pages
+                    && validate_v2_toc_and_labels(file, &header);
+                return (ok.then_some((header.section_count, header.total_pages)), ok);
+            }
+            let toc_offset =
+                BOOK_V2_HEADER_BYTES + header.section_count as usize * BOOK_V2_SECTION_RECORD_BYTES;
+            if file.seek_from_start(toc_offset as u32).is_err() {
+                return (None, false);
+            }
+            (None, validate_v2_toc_and_labels(file, &header))
+        })
+        .unwrap_or((None, false));
+
+    let layout = ui::reading::layout_key(type_settings, portrait);
+    if let Some((expected_sections, expected_total_pages)) = book_matches_layout {
+        return with_v2_sections_dir(root, owner, |sections| {
+            let Some(sections) = sections else {
+                return false;
+            };
+            let mut total_pages = 0u32;
+            for ordinal in 0..expected_sections {
+                let mut name = String::<CACHE_SECTION_FILE_BYTES>::new();
+                section_file_name(layout, ordinal, &mut name);
+                let Ok(file) = sections.open_file_in_dir(name.as_str(), Mode::ReadOnly) else {
                     return false;
                 };
-                if record.section as usize != index
-                    || record.page_count == 0
-                    || record.start_page != expected_start_page
-                {
-                    return false;
-                }
-                let anchor = ContentAnchor::at(record.spine, record.logical_offset);
-                if prev_anchor.is_some_and(|prev| anchor < prev) {
-                    return false;
-                }
-                prev_anchor = Some(anchor);
-                let Some(next_start) =
-                    expected_start_page.checked_add(u32::from(record.page_count))
+                let Some((header, _)) =
+                    read_reindex_section(&file, source_identity, want_config, custom_font_identity)
                 else {
                     return false;
                 };
-                expected_start_page = next_start;
-                true
-            },
-        ) && expected_start_page == header.total_pages
-            && validate_v2_toc_and_labels(file, &header)
-    })
-    .unwrap_or(false);
-    if book_cached {
-        return true;
+                if header.partial {
+                    return false;
+                }
+                let Some(next_total) = total_pages.checked_add(u32::from(header.page_count)) else {
+                    return false;
+                };
+                total_pages = next_total;
+            }
+            total_pages == expected_total_pages
+                && count_layout_section_files(sections, layout)
+                    == Some(usize::from(expected_sections))
+        });
+    }
+    if !book_labels_ok {
+        return false;
     }
 
     let Some(final_spine) = captured_final_spine(root, owner, source_identity) else {
         return false;
     };
-    let layout = ui::reading::layout_key(type_settings, portrait);
     with_v2_sections_dir(root, owner, |sections| {
         let Some(sections) = sections else {
             return false;

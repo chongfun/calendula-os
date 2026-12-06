@@ -102,6 +102,10 @@ pub struct PendingRescan {
 pub struct StorageTask {
     pub epub_scratch: Option<&'static mut ReaderCacheScratch<'static>>,
     pub pending_progress: Option<AppStateRecord>,
+    /// True when `pending_progress` originated from `finish_relayout_pointer`
+    /// and owes only `store_global_state`, never per-book `POSA`/`POSB` replacement.
+    #[cfg(feature = "touch-ui")]
+    pub pending_progress_global_only: bool,
     pub pending_settings: Option<PersistedAppState>,
     pub last_progress_write: Option<Instant>,
     pub state_restored: StateRestore,
@@ -414,6 +418,8 @@ impl StorageTask {
             &mut self.epub_scratch,
             sync_session,
             &mut self.pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut self.pending_progress_global_only,
             &mut self.pending_settings,
             &mut self.last_progress_write,
             &mut self.state_restored,
@@ -482,6 +488,8 @@ impl StorageTask {
             card,
             sd_library,
             &mut self.pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut self.pending_progress_global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
             &mut self.catalog_refresh,
@@ -493,6 +501,7 @@ impl StorageTask {
         }
         #[cfg(feature = "touch-ui")]
         retire_relayout_after_scan(
+            host,
             sd_library,
             epoch_before,
             &mut self.pending_place,
@@ -564,10 +573,16 @@ impl StorageTask {
         card: &mut impl Card,
         sd_library: &mut ReaderStore,
     ) -> bool {
-        let progress_ok = flush_pending_progress(
+        #[cfg(not(feature = "touch-ui"))]
+        let mut global_only = false;
+        let progress_ok = flush_pending_progress_with_mode(
             card,
             sd_library,
             &mut self.pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut self.pending_progress_global_only,
+            #[cfg(not(feature = "touch-ui"))]
+            &mut global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
@@ -630,6 +645,14 @@ impl StorageTask {
         last_request: Option<RenderRequest>,
     ) -> Option<(usize, u32, IdleImageStep)> {
         let request = last_request.filter(|request| request.view == AppView::Reading)?;
+        #[cfg(feature = "touch-ui")]
+        if self
+            .pending_place
+            .as_ref()
+            .is_some_and(|waiting| waiting.canceled_relayout)
+        {
+            return None;
+        }
         let index = ReaderStore::selected_book_index(request.book_id)?;
         if request.image_mode != app_core::ImageMode::Display
             || sd_library.loaded_index != Some(index)
@@ -1734,6 +1757,7 @@ impl StorageTask {
         }
         if let Some(waiting) = self.pending_place.as_mut() {
             waiting.stopped = true;
+            waiting.canceled_relayout = true;
             waiting.relayout_request_id = None;
             waiting.deferred_pointer = None;
         }
@@ -1808,34 +1832,55 @@ impl StorageTask {
         self.pending_settings = None;
         if stored {
             self.pending_progress = None;
+            self.pending_progress_global_only = false;
             self.last_progress_write = Some(Instant::now());
         } else {
             self.pending_progress = Some(record);
+            self.pending_progress_global_only = true;
         }
     }
 }
 
 #[cfg(feature = "touch-ui")]
 fn retire_relayout_after_scan(
+    host: &mut impl Host,
     sd_library: &ReaderStore,
     epoch_before: u32,
     pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
 ) {
-    let invalidated = pending_place.as_ref().is_some_and(|waiting| {
-        waiting.relayout_request_id.is_some()
-            && (sd_library.catalog_epoch() != epoch_before
-                || !pending_row_matches(sd_library, Some((waiting.index, waiting.source_identity))))
-    });
-    if !invalidated {
+    let Some(waiting) = pending_place.as_ref() else {
+        return;
+    };
+    let Some(request_id) = waiting.relayout_request_id else {
+        return;
+    };
+    let catalog_changed = sd_library.catalog_epoch() != epoch_before
+        || !pending_row_matches(sd_library, Some((waiting.index, waiting.source_identity)));
+    let custom_lost = !sd_library.custom_font_available()
+        && (sd_library.type_settings().family == display::font::FontFamily::Custom
+            || waiting
+                .deferred_pointer
+                .is_some_and(|p| p.font_family == display::font::FontFamily::Custom as u8));
+    if !catalog_changed && !custom_lost {
         return;
     }
+    let book_id = waiting.hold.book_id();
     if let Some(waiting) = pending_place.as_mut() {
         waiting.stopped = true;
+        waiting.canceled_relayout = true;
         waiting.relayout_request_id = None;
         waiting.deferred_pointer = None;
     }
     *background_build = None;
+    // Required so even if Scanned is dropped under queue pressure, app-task
+    // releases its TypeRelayout hold, input gate, and deferred sleep gate.
+    host.send_required(&LibraryEvent::BookOpenFailed {
+        book_id,
+        catalog_mismatch: catalog_changed,
+        catalog_epoch: catalog_changed.then(|| sd_library.catalog_epoch()),
+        request_tag: app_core::loaded_request_tag(request_id),
+    });
 }
 
 /// The page the reader is on in `book_id`, or `None` when no Reading render
@@ -2335,6 +2380,10 @@ pub struct PendingPlace {
     /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
     /// keep its section resident until `display`'s `last_request` advances to `page`.
     resolved_page: Option<u32>,
+    /// Set when an in-flight Type relayout is retired/canceled so subsequent
+    /// idle image slices never announce the abandoned provisional layout.
+    #[cfg(feature = "touch-ui")]
+    canceled_relayout: bool,
     /// Global state write deferred until an unreached Type relayout settles on a
     /// readable landing page so a failed deferred load never leaves failed
     /// typography in `STATEA`/`STATEB`.
@@ -2691,6 +2740,7 @@ pub fn handle_storage_command(
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     pending_progress: &mut Option<AppStateRecord>,
+    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
     pending_settings: &mut Option<PersistedAppState>,
     last_progress_write: &mut Option<Instant>,
     state_restored: &mut StateRestore,
@@ -2768,10 +2818,14 @@ pub fn handle_storage_command(
             //
             // The session only ends in a reset, so any coalesced position
             // must reach the card before the scratch is dismantled.
-            if !flush_pending_progress(
+            if !flush_pending_progress_with_mode(
                 card,
                 sd_library,
                 pending_progress,
+                #[cfg(feature = "touch-ui")]
+                pending_progress_global_only,
+                #[cfg(not(feature = "touch-ui"))]
+                &mut false,
                 last_progress_write,
                 pending_place,
             ) || !flush_pending_settings(card, pending_settings)
@@ -2820,6 +2874,7 @@ pub fn handle_storage_command(
             if crate::library_sd::load_catalog_cache(card, sd_library) {
                 #[cfg(feature = "touch-ui")]
                 retire_relayout_after_scan(
+                    host,
                     sd_library,
                     epoch_before,
                     pending_place,
@@ -2860,6 +2915,8 @@ pub fn handle_storage_command(
                 card,
                 sd_library,
                 pending_progress,
+                #[cfg(feature = "touch-ui")]
+                pending_progress_global_only,
                 last_progress_write,
                 pending_place,
                 catalog_refresh,
@@ -2869,7 +2926,13 @@ pub fn handle_storage_command(
                 return;
             }
             #[cfg(feature = "touch-ui")]
-            retire_relayout_after_scan(sd_library, epoch_before, pending_place, background_build);
+            retire_relayout_after_scan(
+                host,
+                sd_library,
+                epoch_before,
+                pending_place,
+                background_build,
+            );
             // Past the write, this is an ordinary refresh whatever its scan
             // did, so the refused writes' backoff is spent.
             *catalog_refresh = CatalogRefresh::default();
@@ -2947,6 +3010,26 @@ pub fn handle_storage_command(
                     }
                 }
             }
+            #[cfg(feature = "touch-ui")]
+            if let StorageCommand::OpenBook {
+                type_settings,
+                previous: Some(_),
+                resolve_place: true,
+                ..
+            } = command
+            {
+                if type_settings.family == display::font::FontFamily::Custom
+                    && !sd_library.custom_font_available()
+                {
+                    host.send_required(&LibraryEvent::BookOpenFailed {
+                        book_id,
+                        catalog_mismatch: false,
+                        catalog_epoch: None,
+                        request_tag: app_core::loaded_request_tag(request_id),
+                    });
+                    return;
+                }
+            }
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
             // that did not happen.
@@ -2974,10 +3057,14 @@ pub fn handle_storage_command(
                 match open.next() {
                     OpenAction::CloseOutDeparting(previous) => {
                         sd_library.set_image_mode(previous.image_mode);
-                        let stored = close_out_departing_book(
+                        let stored = close_out_departing_book_with_mode(
                             card,
                             sd_library,
                             pending_progress,
+                            #[cfg(feature = "touch-ui")]
+                            pending_progress_global_only,
+                            #[cfg(not(feature = "touch-ui"))]
+                            &mut false,
                             last_progress_write,
                             pending_place,
                             previous,
@@ -2993,10 +3080,14 @@ pub fn handle_storage_command(
                         open.departing_stored(stored);
                     }
                     OpenAction::FlushPending => {
-                        let flushed = flush_pending_progress(
+                        let flushed = flush_pending_progress_with_mode(
                             card,
                             sd_library,
                             pending_progress,
+                            #[cfg(feature = "touch-ui")]
+                            pending_progress_global_only,
+                            #[cfg(not(feature = "touch-ui"))]
+                            &mut false,
                             last_progress_write,
                             pending_place,
                         ) && flush_pending_settings(card, pending_settings);
@@ -3303,6 +3394,8 @@ pub fn handle_storage_command(
                                     .filter(|&active| active == request_id && !reached),
                                 resolved_page: None,
                                 #[cfg(feature = "touch-ui")]
+                                canceled_relayout: false,
+                                #[cfg(feature = "touch-ui")]
                                 deferred_pointer: None,
                             });
                         }
@@ -3350,6 +3443,10 @@ pub fn handle_storage_command(
                         *pending_settings = None;
                         if stored {
                             *pending_progress = None;
+                            #[cfg(feature = "touch-ui")]
+                            {
+                                *pending_progress_global_only = false;
+                            }
                             *last_progress_write = Some(Instant::now());
                         } else {
                             // Left owed rather than retried here: the book is
@@ -3357,6 +3454,10 @@ pub fn handle_storage_command(
                             // waiting for the next flush is a reboot in that
                             // window landing back on the old book.
                             *pending_progress = Some(record);
+                            #[cfg(feature = "touch-ui")]
+                            {
+                                *pending_progress_global_only = false;
+                            }
                         }
                         let outcome = book_open_outcome(true, stored);
                         debug_assert!(outcome.book_changed());
@@ -3587,10 +3688,14 @@ pub fn handle_storage_command(
             // replaced here, since this book's save waits behind it.
             let mut refused_at = None;
             if unbuilt_spine.is_some()
-                && !flush_pending_progress(
+                && !flush_pending_progress_with_mode(
                     card,
                     sd_library,
                     pending_progress,
+                    #[cfg(feature = "touch-ui")]
+                    pending_progress_global_only,
+                    #[cfg(not(feature = "touch-ui"))]
+                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -3734,6 +3839,8 @@ pub fn handle_storage_command(
                     relayout_request_id: None,
                     resolved_page: None,
                     #[cfg(feature = "touch-ui")]
+                    canceled_relayout: false,
+                    #[cfg(feature = "touch-ui")]
                     deferred_pointer: None,
                 });
             } else if accepted_target {
@@ -3754,6 +3861,8 @@ pub fn handle_storage_command(
                     fallback_hold: false,
                     relayout_request_id: None,
                     resolved_page: None,
+                    #[cfg(feature = "touch-ui")]
+                    canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
                     deferred_pointer: None,
                 });
@@ -3963,10 +4072,14 @@ pub fn handle_storage_command(
                     //
                     // The scan drops the pages the coalesced position is
                     // anchored to, so that goes to the card first.
-                    if !flush_pending_progress(
+                    if !flush_pending_progress_with_mode(
                         card,
                         sd_library,
                         pending_progress,
+                        #[cfg(feature = "touch-ui")]
+                        pending_progress_global_only,
+                        #[cfg(not(feature = "touch-ui"))]
+                        &mut false,
                         last_progress_write,
                         pending_place,
                     ) {
@@ -4028,10 +4141,14 @@ pub fn handle_storage_command(
                 book_build::apply_global_settings(&mut pending, settings);
                 *pending_progress = Some(pending);
                 *pending_settings = None;
-                let _ = flush_pending_progress(
+                let _ = flush_pending_progress_with_mode(
                     card,
                     sd_library,
                     pending_progress,
+                    #[cfg(feature = "touch-ui")]
+                    pending_progress_global_only,
+                    #[cfg(not(feature = "touch-ui"))]
+                    &mut false,
                     last_progress_write,
                     pending_place,
                 );
@@ -4097,10 +4214,14 @@ pub fn handle_storage_command(
             if pending_progress
                 .map(|pending| pending.book_id != record.book_id)
                 .unwrap_or(false)
-                && !flush_pending_progress(
+                && !flush_pending_progress_with_mode(
                     card,
                     sd_library,
                     pending_progress,
+                    #[cfg(feature = "touch-ui")]
+                    pending_progress_global_only,
+                    #[cfg(not(feature = "touch-ui"))]
+                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -4119,11 +4240,24 @@ pub fn handle_storage_command(
                         book_build::apply_global_settings(&mut pending, persisted);
                         *pending_progress = Some(pending);
                         *pending_settings = None;
+                        #[cfg(feature = "touch-ui")]
+                        let global_only = *pending_progress_global_only;
+                        #[cfg(not(feature = "touch-ui"))]
+                        let global_only = false;
                         if context_changed || due {
                             // This is an older confirmed record, not a new
                             // navigation. Leave the current hold intact.
-                            if book_build::store_app_state(card, sd_library, pending, true) {
+                            let stored = if global_only {
+                                book_build::store_global_state(card, pending)
+                            } else {
+                                book_build::store_app_state(card, sd_library, pending, true)
+                            };
+                            if stored {
                                 *pending_progress = None;
+                                #[cfg(feature = "touch-ui")]
+                                {
+                                    *pending_progress_global_only = false;
+                                }
                                 *last_progress_write = Some(Instant::now());
                             }
                         }
@@ -4140,9 +4274,17 @@ pub fn handle_storage_command(
                 let stored = book_build::store_app_state(card, sd_library, record, may_replace);
                 if stored {
                     *pending_progress = None;
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        *pending_progress_global_only = false;
+                    }
                     *last_progress_write = Some(Instant::now());
                 } else {
                     *pending_progress = Some(record);
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        *pending_progress_global_only = false;
+                    }
                 }
                 bench_log!(
                     "bench: storage_progress action=write ok={} book_id={} page={} elapsed_ms={} t_ms={}",
@@ -4154,6 +4296,10 @@ pub fn handle_storage_command(
                 );
             } else {
                 *pending_progress = Some(record);
+                #[cfg(feature = "touch-ui")]
+                {
+                    *pending_progress_global_only = false;
+                }
                 bench_log!(
                     "bench: storage_progress action=coalesce book_id={} page={} t_ms={}",
                     record.book_id,
@@ -4180,14 +4326,36 @@ pub fn close_out_departing_book(
     pending_place: &mut Option<PendingPlace>,
     previous: PersistedAppState,
 ) -> bool {
+    let mut global_only = false;
+    close_out_departing_book_with_mode(
+        card,
+        sd_library,
+        pending_progress,
+        &mut global_only,
+        last_progress_write,
+        pending_place,
+        previous,
+    )
+}
+
+fn close_out_departing_book_with_mode(
+    card: &mut impl Card,
+    sd_library: &ReaderStore,
+    pending_progress: &mut Option<AppStateRecord>,
+    pending_progress_global_only: &mut bool,
+    last_progress_write: &mut Option<Instant>,
+    pending_place: &mut Option<PendingPlace>,
+    previous: PersistedAppState,
+) -> bool {
     // A coalesced record for another book still has to land: it names that
     // book in the global state file, and this transaction is about to point
     // that file somewhere else.
     if pending_progress.is_some_and(|pending| pending.book_id != previous.book_id)
-        && !flush_pending_progress(
+        && !flush_pending_progress_with_mode(
             card,
             sd_library,
             pending_progress,
+            pending_progress_global_only,
             last_progress_write,
             pending_place,
         )
@@ -4206,6 +4374,7 @@ pub fn close_out_departing_book(
             previous.book_id
         );
         *pending_progress = None;
+        *pending_progress_global_only = false;
         return true;
     }
     let record = record_for_persisted(sd_library, previous);
@@ -4214,13 +4383,19 @@ pub fn close_out_departing_book(
             if !progress_is_held(pending_place, &pending) {
                 // The departing page is only a recovery/restore landing.
                 // Its no-op close-out cannot discharge an older confirmed save.
-                if !book_build::store_app_state(card, sd_library, pending, true) {
+                let stored = if *pending_progress_global_only {
+                    book_build::store_global_state(card, pending)
+                } else {
+                    book_build::store_app_state(card, sd_library, pending, true)
+                };
+                if !stored {
                     return false;
                 }
                 *last_progress_write = Some(Instant::now());
             }
             // Held provisional records do not owe a new durable place.
             *pending_progress = None;
+            *pending_progress_global_only = false;
         }
         return true;
     }
@@ -4244,10 +4419,12 @@ pub fn close_out_departing_book(
         // Whatever the coalescer held for this book is now on the card, and
         // the global half of it is about to be rewritten by step three.
         *pending_progress = None;
+        *pending_progress_global_only = false;
     } else {
         // Keep it owed so the next flush retries it; the reader is staying on
         // this book, so the record is still the right one to write.
         *pending_progress = Some(record);
+        *pending_progress_global_only = false;
     }
     stored
 }
@@ -4512,14 +4689,19 @@ fn scan_books_after_flush(
     card: &mut impl Card,
     sd_library: &mut ReaderStore,
     pending_progress: &mut Option<AppStateRecord>,
+    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
 ) -> bool {
-    if !flush_pending_progress(
+    if !flush_pending_progress_with_mode(
         card,
         sd_library,
         pending_progress,
+        #[cfg(feature = "touch-ui")]
+        pending_progress_global_only,
+        #[cfg(not(feature = "touch-ui"))]
+        &mut false,
         last_progress_write,
         pending_place,
     ) {
@@ -4542,21 +4724,45 @@ pub fn flush_pending_progress(
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
 ) -> bool {
+    let mut global_only = false;
+    flush_pending_progress_with_mode(
+        card,
+        sd_library,
+        pending_progress,
+        &mut global_only,
+        last_progress_write,
+        pending_place,
+    )
+}
+
+fn flush_pending_progress_with_mode(
+    card: &mut impl Card,
+    sd_library: &ReaderStore,
+    pending_progress: &mut Option<AppStateRecord>,
+    pending_progress_global_only: &mut bool,
+    last_progress_write: &mut Option<Instant>,
+    pending_place: &mut Option<PendingPlace>,
+) -> bool {
     if let Some(record) = *pending_progress {
         let start = Instant::now();
-        let fallback_bypass = pending_place.as_ref().is_some_and(|w| {
-            w.fallback_hold
-                && w.hold.verdict(record.book_id, record.screen)
-                    == app_core::storage_loop::HoldVerdict::Superseded
-        });
-        let may_replace = if fallback_bypass {
-            true
+        let stored = if *pending_progress_global_only {
+            book_build::store_global_state(card, record)
         } else {
-            place_may_be_replaced(pending_place, &record)
+            let fallback_bypass = pending_place.as_ref().is_some_and(|w| {
+                w.fallback_hold
+                    && w.hold.verdict(record.book_id, record.screen)
+                        == app_core::storage_loop::HoldVerdict::Superseded
+            });
+            let may_replace = if fallback_bypass {
+                true
+            } else {
+                place_may_be_replaced(pending_place, &record)
+            };
+            book_build::store_app_state(card, sd_library, record, may_replace)
         };
-        let stored = book_build::store_app_state(card, sd_library, record, may_replace);
         if stored {
             *pending_progress = None;
+            *pending_progress_global_only = false;
             *last_progress_write = Some(Instant::now());
         }
         bench_log!(
@@ -4569,6 +4775,7 @@ pub fn flush_pending_progress(
         );
         stored
     } else {
+        *pending_progress_global_only = false;
         true
     }
 }
@@ -4890,6 +5097,8 @@ mod tests {
         let mut scratch = None;
         let mut sync_session = SyncSession::Idle;
         let mut pending_progress = None;
+        #[cfg(feature = "touch-ui")]
+        let mut pending_progress_global_only = false;
         let mut pending_settings = None;
         let mut last_progress_write = None;
         let mut state_restored = StateRestore::Pending;
@@ -4914,6 +5123,8 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
@@ -4954,6 +5165,8 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
@@ -4981,6 +5194,8 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
+            #[cfg(feature = "touch-ui")]
+            &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
             &mut state_restored,
@@ -5021,5 +5236,10 @@ mod tests {
         expected_state.screen = 5;
         let expected = record_for_persisted(&sd_library, expected_state);
         assert_eq!(task.pending_progress, Some(expected));
+        assert!(task.pending_progress_global_only);
+        assert!(!task.flush_pending_progress(&mut card, &mut sd_library));
+        assert_eq!(card.sessions, 2);
+        assert_eq!(task.pending_progress, Some(expected));
+        assert!(task.pending_progress_global_only);
     }
 }

@@ -1357,6 +1357,7 @@ impl Device {
             }
             if matched_relayout {
                 self.host.type_relayout_request_id = None;
+                self.app.set_touch_relayout_pending(false);
             }
             #[cfg(feature = "touch-ui")]
             let jump_origin = self
@@ -1435,6 +1436,28 @@ impl Device {
             ) {
                 continue;
             } else {
+                #[cfg(feature = "touch-ui")]
+                if self.open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+                    && matches!(event, LibraryEvent::Scanned { .. })
+                {
+                    let preview = self.app.apply_library_event(CTX, event);
+                    if preview.view != AppView::Reading || preview.has_stale_touch_sd_book() {
+                        let rollback = self.open_rollback.take();
+                        self.opening_book = None;
+                        self.opening_request_tag = None;
+                        self.open_hold_kind = None;
+                        self.host.type_relayout_request_id = None;
+                        let mut restored = if let Some(rollback) = rollback {
+                            self.app.restore_after_failed_open(rollback)
+                        } else {
+                            self.app
+                        };
+                        restored.set_touch_relayout_pending(false);
+                        self.app = restored.apply_library_event(CTX, event);
+                        self.render();
+                        continue;
+                    }
+                }
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
                     let kind = self.open_hold_kind.take();
                     self.opening_book = None;

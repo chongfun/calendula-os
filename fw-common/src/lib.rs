@@ -1690,60 +1690,76 @@ mod tests {
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
 
-        // Open TouchHub -> open TouchTypeSheet.
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
-                frame_epoch: ep_read,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        let hub_req = next_render();
-        assert_eq!(hub_req.reading_overlay, ReadingOverlay::TouchHub);
-        map.reset(
-            read_req.orientation,
-            AppView::Reading,
-            TouchModal::ReadingSheet,
-        );
-        publish_touch_frame(&map);
-        let ep_hub = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let orientation = read_req.orientation;
+        fn open_type_sheet<F: core::future::Future>(
+            task: &mut core::pin::Pin<&mut F>,
+            cx: &mut Context<'_>,
+            map: &mut HitMap,
+            orientation: DisplayOrientation,
+            ep_reading: u32,
+            include_type_targets: bool,
+        ) -> u32 {
+            let next_render = || loop {
+                match DISPLAY_COMMANDS.try_receive().unwrap() {
+                    DisplayCommand::Render(req) => return req,
+                    DisplayCommand::StageNext { .. } => continue,
+                    other => panic!("unexpected display command: {other:?}"),
+                }
+            };
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                    frame_epoch: ep_reading,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            assert_eq!(next_render().reading_overlay, ReadingOverlay::TouchHub);
+            map.reset(orientation, AppView::Reading, TouchModal::ReadingSheet);
+            publish_touch_frame(map);
+            let ep_hub = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
 
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-                frame_epoch: ep_hub,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        let sheet_req = next_render();
-        assert_eq!(sheet_req.reading_overlay, ReadingOverlay::TouchTypeSheet);
-        map.reset(
-            sheet_req.orientation,
-            AppView::Reading,
-            TouchModal::TypeSheet,
-        );
-        map.push(HitTarget::tap_only(
-            Rect::new(368, 352, 96, 56),
-            UiAction::DismissReadingOverlay,
-        ));
-        map.push(HitTarget::tap_only(
-            Rect::new(32, 400, 96, 56),
-            UiAction::ActivateSetting(SettingKey::FontSize),
-        ));
-        publish_touch_frame(&map);
-        let ep_sheet = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                    frame_epoch: ep_hub,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            let sheet_req = next_render();
+            assert_eq!(sheet_req.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            map.reset(
+                sheet_req.orientation,
+                AppView::Reading,
+                TouchModal::TypeSheet,
+            );
+            if include_type_targets {
+                map.push(HitTarget::tap_only(
+                    Rect::new(368, 352, 96, 56),
+                    UiAction::DismissReadingOverlay,
+                ));
+                map.push(HitTarget::tap_only(
+                    Rect::new(32, 400, 96, 56),
+                    UiAction::ActivateSetting(SettingKey::FontSize),
+                ));
+            }
+            publish_touch_frame(map);
+            let ep_sheet = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            ep_sheet
+        }
+
+        let ep_sheet = open_type_sheet(&mut task, &mut cx, &mut map, orientation, ep_read, true);
 
         // 1. Activate FontSize -> dispatches OpenBook(resolve_place: true), invalidates touch
         //    frame, skips immediate render, vetoes Idle sleep, then settles with ZERO duplicate commands!
@@ -1878,50 +1894,14 @@ mod tests {
         assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
 
         // Reenter through Hub after the bare Reading frame settles.
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
-                frame_epoch: published_touch_frame_meta().epoch,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(next_render().reading_overlay, ReadingOverlay::TouchHub);
-        map.reset(
-            dismissed.orientation,
-            AppView::Reading,
-            TouchModal::ReadingSheet,
+        let ep_sheet2 = open_type_sheet(
+            &mut task,
+            &mut cx,
+            &mut map,
+            orientation,
+            published_touch_frame_meta().epoch,
+            false,
         );
-        publish_touch_frame(&map);
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-                frame_epoch: published_touch_frame_meta().epoch,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(
-            next_render().reading_overlay,
-            ReadingOverlay::TouchTypeSheet
-        );
-        map.reset(
-            dismissed.orientation,
-            AppView::Reading,
-            TouchModal::TypeSheet,
-        );
-        publish_touch_frame(&map);
-        let ep_sheet2 = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
 
         // 2. Producer-side saturation test: activate FontSize, publish pending TypeSheet plate,
         //    fill all 8 slots of INPUT_EVENTS so Close cannot enter the queue, route Close via
@@ -2031,49 +2011,14 @@ mod tests {
         //    is bare Reading (None), then deferred SleepNow releases after Settled.
         map.reset(final_sat.orientation, AppView::Reading, TouchModal::None);
         publish_touch_frame(&map);
-        let ep_bare = published_touch_frame_meta().epoch;
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
-                frame_epoch: ep_bare,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        let _ = next_render();
-        map.reset(
-            final_sat.orientation,
-            AppView::Reading,
-            TouchModal::ReadingSheet,
+        let ep_sheet3 = open_type_sheet(
+            &mut task,
+            &mut cx,
+            &mut map,
+            orientation,
+            published_touch_frame_meta().epoch,
+            false,
         );
-        publish_touch_frame(&map);
-        let ep_hub = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        INPUT_EVENTS
-            .try_send(InputEvent::Touch {
-                action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-                frame_epoch: ep_hub,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
-        let _ = next_render();
-        map.reset(
-            final_sat.orientation,
-            AppView::Reading,
-            TouchModal::TypeSheet,
-        );
-        publish_touch_frame(&map);
-        let ep_sheet3 = published_touch_frame_meta().epoch;
-        DISPLAY_EVENTS
-            .try_send(DisplayEvent::Settled {
-                chapter_cursor: None,
-            })
-            .unwrap();
-        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
 
         INPUT_EVENTS
             .try_send(InputEvent::Touch {
