@@ -370,16 +370,9 @@ fn emit_toggle_frontlight(last_battery: Option<(u16, u8)>) {
 }
 
 fn emit_touch_action(view: AppView, action: UiAction, frame_epoch: u32) {
-    let meta = fw_common::published_touch_frame_meta();
-    if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
-        return;
-    }
-    let _ = fw_common::record_touch_dismissal_for_frame(action, frame_epoch);
-    fw_common::note_button_press();
-    fw_common::note_physical_input_activity(view);
-    send_input_event(InputEvent::Touch {
-        action,
-        frame_epoch,
+    let _ = fw_common::dispatch_touch_action(view, action, frame_epoch, |event| {
+        send_input_event(event);
+        true
     });
 }
 

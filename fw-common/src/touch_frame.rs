@@ -297,6 +297,30 @@ pub fn record_touch_dismissal_for_frame(
     false
 }
 
+/// Producer-side touch action dispatcher shared with `fw-s3::input`: gates on
+/// the active published frame epoch, latches pending Type-sheet dismissal even
+/// when `INPUT_EVENTS` is full, notes physical activity, and forwards the
+/// constructed [`app_core::InputEvent::Touch`] to `send`.
+#[cfg(feature = "touch-ui")]
+pub fn dispatch_touch_action(
+    view: app_core::AppView,
+    action: app_core::touch::UiAction,
+    frame_epoch: u32,
+    send: impl FnOnce(app_core::InputEvent) -> bool,
+) -> bool {
+    let meta = published_touch_frame_meta();
+    if !meta.active || meta.overflowed || meta.action_epoch != frame_epoch {
+        return false;
+    }
+    let _ = record_touch_dismissal_for_frame(action, frame_epoch);
+    crate::channels::note_button_press();
+    crate::channels::note_physical_input_activity(view);
+    send(app_core::InputEvent::Touch {
+        action,
+        frame_epoch,
+    })
+}
+
 pub fn latch_active_type_relayout_dismissal_from_home() -> bool {
     TYPE_RELAYOUT_TRACKER.lock(|cell| cell.borrow_mut().latch_active_from_home())
 }

@@ -4015,6 +4015,37 @@ where
 /// `None` when the card would not say. Counted rather than inferred from the
 /// ordinals a scan reached: a scan stops at the first ordinal it cannot open,
 /// and a set with a hole in it stops early while more files sit past the gap.
+fn count_layout_section_files<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    sections: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    layout: u8,
+) -> Option<usize>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use core::fmt::Write;
+    let mut found = 0usize;
+    let listed = sections.iterate_dir(|entry| {
+        if entry.attributes.is_directory() {
+            return ControlFlow::Continue(());
+        }
+        let mut name = String::<SHORT_NAME_BYTES>::new();
+        if write!(name, "{}", entry.name).is_ok()
+            && proto::cache::layout_of_section_file(name.as_str()) == Some(layout)
+        {
+            found += 1;
+        }
+        ControlFlow::Continue(())
+    });
+    listed.ok().map(|()| found)
+}
+
 fn layout_section_file_count<
     D,
     T,
@@ -4030,24 +4061,61 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    use core::fmt::Write;
     with_v2_sections_dir(root, owner, |sections| {
         let sections = sections?;
-        let mut found = 0usize;
-        let listed = sections.iterate_dir(|entry| {
-            if entry.attributes.is_directory() {
-                return ControlFlow::Continue(());
-            }
-            let mut name = String::<SHORT_NAME_BYTES>::new();
-            if write!(name, "{}", entry.name).is_ok()
-                && proto::cache::layout_of_section_file(name.as_str()) == Some(layout)
-            {
-                found += 1;
-            }
-            ControlFlow::Continue(())
-        });
-        listed.ok().map(|()| found)
+        count_layout_section_files(sections, layout)
     })
+}
+
+/// Read-only payload check for `BOOK.BIN`'s TOC records and UTF-8 title/author
+/// labels, matching [`read_v2_toc_into_library`] and [`read_v2_labels_into_library`]
+/// without mutating [`ReaderStore`].
+fn validate_v2_toc_and_labels<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    header: &BookV2Header,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if !read_records_batched(
+        file,
+        TOC_RECORD_BYTES,
+        header.toc_count as usize,
+        |_index, bytes| {
+            let Ok(record) = decode_toc(bytes) else {
+                return false;
+            };
+            toc_record_fits_text(record, header.toc_text_bytes)
+        },
+    ) {
+        return false;
+    }
+    let Ok(skip) = i32::try_from(header.toc_text_bytes) else {
+        return false;
+    };
+    if skip > 0 && file.seek_from_current(skip).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    for len in [header.title_text_bytes, header.author_text_bytes] {
+        let len = len as usize;
+        if len > 0 {
+            if read_exact_file(file, &mut buf[..len]).is_err() {
+                return false;
+            }
+            if core::str::from_utf8(&buf[..len]).is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Read the validated section header and its first logical page anchor.
@@ -4282,6 +4350,7 @@ where
                 true
             },
         ) && expected_start_page == header.total_pages
+            && validate_v2_toc_and_labels(file, &header)
     })
     .unwrap_or(false);
     if book_cached {
@@ -4292,32 +4361,39 @@ where
         return false;
     };
     let layout = ui::reading::layout_key(type_settings, portrait);
-    let mut count = 0usize;
-    let mut total_pages = 0u32;
-    let mut last_spine: Option<u16> = None;
-    let mut ends_spine = false;
-    while count < MAX_BOOK_SECTIONS {
-        let ordinal = count as u16;
-        let read = with_v2_section_file(root, owner, layout, ordinal, Mode::ReadOnly, |file| {
-            read_reindex_section(file, source_identity, want_config, custom_font_identity)
-        })
-        .flatten();
-        let Some((header, _)) = read else {
-            break;
-        };
-        if header.partial {
+    with_v2_sections_dir(root, owner, |sections| {
+        let Some(sections) = sections else {
             return false;
+        };
+        let mut count = 0usize;
+        let mut total_pages = 0u32;
+        let mut last_spine: Option<u16> = None;
+        let mut ends_spine = false;
+        while count < MAX_BOOK_SECTIONS {
+            let mut name = String::<CACHE_SECTION_FILE_BYTES>::new();
+            section_file_name(layout, count as u16, &mut name);
+            let Ok(file) = sections.open_file_in_dir(name.as_str(), Mode::ReadOnly) else {
+                break;
+            };
+            let Some((header, _)) =
+                read_reindex_section(&file, source_identity, want_config, custom_font_identity)
+            else {
+                break;
+            };
+            if header.partial {
+                return false;
+            }
+            total_pages = total_pages.saturating_add(u32::from(header.page_count));
+            last_spine = Some(header.spine);
+            ends_spine = header.ends_spine;
+            count += 1;
         }
-        total_pages = total_pages.saturating_add(u32::from(header.page_count));
-        last_spine = Some(header.spine);
-        ends_spine = header.ends_spine;
-        count += 1;
-    }
-    count > 0
-        && total_pages > 0
-        && last_spine == Some(final_spine)
-        && ends_spine
-        && layout_section_file_count(root, owner, layout) == Some(count)
+        count > 0
+            && total_pages > 0
+            && last_spine == Some(final_spine)
+            && ends_spine
+            && count_layout_section_files(sections, layout) == Some(count)
+    })
 }
 
 /// Clear one layout's pagination and the book index, leaving every other

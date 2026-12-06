@@ -174,8 +174,11 @@ pub async fn run(
                         place_held_display_event(),
                         owed_work_due(
                             due,
-                            storage_task
-                                .background_attempts(sd_library, refresh_planner.last_request()),
+                            storage_task.background_attempts_for(
+                                sd_library,
+                                refresh_planner.last_request(),
+                                fw_common::active_type_relayout_request_id(),
+                            ),
                         ),
                     ),
                 )
