@@ -1250,7 +1250,10 @@ impl Emulator {
         // typography edit into a chapter jump. Stay inside the old chapter.
         let current_chapter = pending.rollback.chapter.min(chapters.saturating_sub(1));
         let chapter_index = usize::from(current_chapter);
-        let start = u32::from(chapter_pages[chapter_index]).min(new_pages.saturating_sub(1));
+        let start = chapter_pages
+            .get(chapter_index)
+            .map_or(0, |&page| u32::from(page))
+            .min(new_pages.saturating_sub(1));
         let end = chapter_pages
             .get(chapter_index + 1)
             .filter(|_| current_chapter + 1 < chapters)
@@ -1383,11 +1386,16 @@ impl Emulator {
                     .recover_unreadable_relayout(self.ctx, relayout.rollback);
             }
         }
+        let mut canceled_relayout_on_scan = false;
         if matches!(event, LibraryEvent::Scanned { .. }) {
             if let Some(relayout) = self.type_relayout_pending.take() {
+                canceled_relayout_on_scan = true;
                 self.canceled_jump_tags.insert(relayout.request_tag);
                 self.state.set_touch_relayout_pending(false);
                 self.state = self.state.restore_after_failed_open(relayout.rollback);
+                if relayout.dismissed_while_pending {
+                    self.state.reading_overlay = app_core::ReadingOverlay::None;
+                }
             }
         }
         self.state = self.state.apply_library_event(self.ctx, event);
@@ -1632,6 +1640,7 @@ impl Emulator {
         let command = if matched_jump
             || matched_relayout
             || matched_open
+            || canceled_relayout_on_scan
             || self.touch_jump_pending.is_some()
             || self.type_relayout_pending.is_some()
             || app_core::jump_recovery_reply(&event)
@@ -7099,5 +7108,169 @@ mod tests {
         assert!(!emu.state().touch_relayout_pending);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert_eq!(emu.state().font_size, FontSize::Large);
+    }
+
+    #[test]
+    fn touch_type_sheet_relayout_handles_more_than_128_chapters_without_panic() {
+        use app_core::{ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 10u32;
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+        let ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 300,
+            complete: true,
+            chapters: 140,
+            current_chapter: 135,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(250),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert_eq!(emu.state().chapter, 135);
+
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+        let large_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large_rect, &mut clock);
+
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert_eq!(emu.state().font_size, FontSize::Large);
+        assert_eq!(emu.state().chapter, 135);
+        assert!(emu.state().page < emu.state().sd_total_pages);
+        assert!(!emu.state().touch_relayout_pending);
+    }
+
+    #[test]
+    fn touch_type_sheet_same_epoch_scan_honors_pending_dismissal() {
+        use app_core::{ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 10u32;
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+        let ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 16,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(4),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+
+        emu.set_hold_storage(true);
+        let large_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large_rect, &mut clock);
+        assert!(emu.state().touch_relayout_pending);
+
+        // Close while held, then same-epoch Scanned clears the dismissed sheet.
+        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+        tap_center(&mut emu, close_rect, &mut clock);
+        assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert_eq!(emu.state().font_size, FontSize::Medium);
+        assert!(!emu.state().touch_relayout_pending);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        assert!(emu.sd_open_pending.is_none());
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
+
+        // Without pending dismissal, same-epoch Scanned keeps TouchTypeSheet restored.
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, &mut clock);
+        let aa_rect = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa_rect, &mut clock);
+        let large_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large_rect, &mut clock);
+        assert!(emu.state().touch_relayout_pending);
+        assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        assert_eq!(emu.state().view, AppView::Reading);
+        assert_eq!(emu.state().font_size, FontSize::Medium);
+        assert!(!emu.state().touch_relayout_pending);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert!(emu.sd_open_pending.is_none());
+        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
     }
 }
