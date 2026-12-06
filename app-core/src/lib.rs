@@ -7413,7 +7413,7 @@ fn arrives_as(
     }
 }
 
-fn orient_button(orientation: DisplayOrientation, button: Option<Button>) -> Option<Button> {
+pub fn orient_button(orientation: DisplayOrientation, button: Option<Button>) -> Option<Button> {
     let button = button?;
     Some(match orientation {
         DisplayOrientation::LandscapeButtonsTop => match button {

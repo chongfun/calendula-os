@@ -1196,11 +1196,12 @@ fn handle_pending_type_dismissal(
         return false;
     };
     let matches_dismissal = match event {
-        InputEvent::HomeTap { .. }
-        | InputEvent::Sample {
-            button: Some(Button::Back),
-            ..
-        } => true,
+        InputEvent::HomeTap { .. } => true,
+        InputEvent::Sample { button, .. }
+            if app_core::orient_button(state.orientation, button) == Some(Button::Back) =>
+        {
+            true
+        }
         InputEvent::Touch {
             action,
             frame_epoch,
@@ -4973,6 +4974,62 @@ mod frontlight_progress_tests {
         ));
         assert!(type_relayout.dismissed);
         assert_eq!(state2.reading_overlay, ReadingOverlay::None);
+
+        // Orientation mapping for physical Back dismissal in both landscape orientations:
+        // idle TypeSheet (via apply_input) AND pending TypeRelayout (via handle_pending_type_dismissal).
+        for (orientation, raw_dismiss, raw_ignore) in [
+            (
+                app_core::DisplayOrientation::LandscapeButtonsBottom,
+                Button::Back,
+                Button::Next,
+            ),
+            (
+                app_core::DisplayOrientation::LandscapeButtonsTop,
+                Button::Next,
+                Button::Back,
+            ),
+        ] {
+            let mut orient_idle = sheet;
+            orient_idle.orientation = orientation;
+            assert_eq!(
+                orient_idle
+                    .apply_input(ctx, InputEvent::button(raw_ignore))
+                    .reading_overlay,
+                ReadingOverlay::TouchTypeSheet
+            );
+            assert_eq!(
+                orient_idle
+                    .apply_input(ctx, InputEvent::button(raw_dismiss))
+                    .reading_overlay,
+                ReadingOverlay::None
+            );
+
+            let mut orient_pending = orient_idle;
+            let mut orient_tr = TypeRelayoutState {
+                request_id: Some(46),
+                dismissed: false,
+                awaiting_settle: false,
+            };
+            crate::arm_type_relayout_request(46);
+            assert!(!handle_pending_type_dismissal(
+                InputEvent::button(raw_ignore),
+                &mut orient_pending,
+                Some(app_core::OpenHoldKind::TypeRelayout),
+                &mut orient_tr,
+            ));
+            assert!(!orient_tr.dismissed);
+            assert!(handle_pending_type_dismissal(
+                InputEvent::button(raw_dismiss),
+                &mut orient_pending,
+                Some(app_core::OpenHoldKind::TypeRelayout),
+                &mut orient_tr,
+            ));
+            assert!(orient_tr.dismissed);
+            assert_eq!(orient_pending.reading_overlay, ReadingOverlay::None);
+            crate::clear_type_relayout_request(Some(46));
+            crate::arm_type_relayout_request(42);
+            crate::latch_type_relayout_dismissal(42);
+        }
         // BookOpenFailed with dismissed == true lands in bare Reading with rolled-back size.
         assert!(fold_library_event_with_relayout(
             ctx,

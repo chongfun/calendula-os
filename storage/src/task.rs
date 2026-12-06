@@ -476,6 +476,8 @@ impl StorageTask {
             host.send_required(&LibraryEvent::RowFailed { request_id });
             return;
         }
+        #[cfg(feature = "touch-ui")]
+        let epoch_before = sd_library.catalog_epoch();
         if !scan_books_after_flush(
             card,
             sd_library,
@@ -489,6 +491,13 @@ impl StorageTask {
             host.send_required(&LibraryEvent::RowFailed { request_id });
             return;
         }
+        #[cfg(feature = "touch-ui")]
+        retire_relayout_after_scan(
+            sd_library,
+            epoch_before,
+            &mut self.pending_place,
+            &mut self.background_build,
+        );
         restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
         host.send(&LibraryEvent::Scanned {
             count: sd_library.catalog_count_u16(),
@@ -626,6 +635,7 @@ impl StorageTask {
             || sd_library.loaded_index != Some(index)
             || sd_library.reader_status() != BookLoadStatus::Ready
             || sd_library.portrait() != app_core::is_portrait(request.orientation)
+            || sd_library.type_settings() != request.type_settings()
             || !sd_library.page_exists(request.page)
         {
             return None;
@@ -1033,14 +1043,17 @@ impl StorageTask {
                 self.images = IdleImageWork::default();
             }
         }
+        let active_relayout_id = host.active_type_relayout_request_id();
+        #[cfg(feature = "touch-ui")]
+        if self.retire_stale_relayout(active_relayout_id) {
+            return;
+        }
         // The images around the page on screen come before the walk: they
         // are what the next page turn shows. The rest of the book's wait
         // for the walk to end.
-        if let Some((index, page, step)) = self.image_step_eligible(
-            sd_library,
-            last_request,
-            host.active_type_relayout_request_id(),
-        ) {
+        if let Some((index, page, step)) =
+            self.image_step_eligible(sd_library, last_request, active_relayout_id)
+        {
             let book_id = last_request.map_or(0, |request| request.book_id);
             self.image_slice(card, host, sd_library, book_id, index, page, step);
             return;
@@ -1051,33 +1064,12 @@ impl StorageTask {
             // a complete cache and a finished walk both leave nothing
             // building, and nothing else would ask again. A stopped
             // place is still held but asks nothing, so this skips it.
-            #[cfg(feature = "touch-ui")]
-            let stale_relayout = self.pending_place.as_ref().is_some_and(|waiting| {
-                !waiting.stopped
-                    && waiting
-                        .relayout_request_id
-                        .is_some_and(|id| host.active_type_relayout_request_id() != Some(id))
-            });
-            #[cfg(not(feature = "touch-ui"))]
-            let stale_relayout = false;
-            if stale_relayout {
-                if let Some(waiting) = self.pending_place.as_mut() {
-                    waiting.stopped = true;
-                    waiting.relayout_request_id = None;
-                    #[cfg(feature = "touch-ui")]
-                    {
-                        waiting.deferred_pointer = None;
-                    }
-                }
-                return;
-            }
             if let Some(waiting) = self
                 .pending_place
                 .as_ref()
                 .filter(|waiting| pending_place_due(waiting, last_request))
             {
                 let book_id = waiting.hold.book_id();
-                let active_relayout_id = host.active_type_relayout_request_id();
                 let request_tag = waiting
                     .relayout_request_id
                     .filter(|&id| Some(id) == active_relayout_id)
@@ -1086,6 +1078,9 @@ impl StorageTask {
                 let was_place_pending = pending_place_active(&self.pending_place, book_id);
                 #[cfg(feature = "touch-ui")]
                 let pending_row_identity = Some((waiting.index, waiting.source_identity));
+                #[cfg(feature = "touch-ui")]
+                let mut salvaged_pointer =
+                    self.take_salvaged_relayout_pointer(active_relayout_id, request_tag);
                 let resolved = resolve_pending_place(
                     card,
                     host,
@@ -1102,10 +1097,11 @@ impl StorageTask {
                     PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                         #[cfg(feature = "touch-ui")]
                         if request_tag != 0 {
-                            self.commit_deferred_relayout_pointer(
+                            self.finish_relayout_pointer(
                                 card,
                                 sd_library,
                                 active_relayout_id,
+                                salvaged_pointer.take(),
                                 Some(target),
                             );
                         }
@@ -1163,10 +1159,11 @@ impl StorageTask {
                                 return;
                             }
                             if request_tag != 0 {
-                                self.commit_deferred_relayout_pointer(
+                                self.finish_relayout_pointer(
                                     card,
                                     sd_library,
                                     active_relayout_id,
+                                    salvaged_pointer.take(),
                                     None,
                                 );
                             }
@@ -1189,6 +1186,11 @@ impl StorageTask {
                             });
                             return;
                         }
+                        #[cfg(feature = "touch-ui")]
+                        self.restore_salvaged_relayout_pointer(
+                            active_relayout_id,
+                            salvaged_pointer,
+                        );
                     }
                 }
             }
@@ -1411,21 +1413,6 @@ impl StorageTask {
         // already passed through `apply_build_outcome`, which is what
         // decides whether the walk survived. The step itself re-checks
         // the catalog row it is building against the card.
-        let active_relayout_id = host.active_type_relayout_request_id();
-        #[cfg(feature = "touch-ui")]
-        if let Some(waiting) = self.pending_place.as_mut().filter(|waiting| {
-            waiting.hold.book_id() == pending.book_id
-                && !waiting.stopped
-                && waiting
-                    .relayout_request_id
-                    .is_some_and(|id| active_relayout_id != Some(id))
-        }) {
-            waiting.stopped = true;
-            waiting.relayout_request_id = None;
-            waiting.deferred_pointer = None;
-            self.background_build = None;
-            return;
-        }
         let advertised_before = sd_library.advertised_page_count();
         // Where the reader is now, which is the page each step must
         // leave resident. Protect any provisionally landed jump page (before
@@ -1586,6 +1573,9 @@ impl StorageTask {
             .and_then(|waiting| waiting.relayout_request_id)
             .filter(|&id| Some(id) == active_relayout_id)
             .map_or(0, app_core::loaded_request_tag);
+        #[cfg(feature = "touch-ui")]
+        let mut salvaged_pointer =
+            self.take_salvaged_relayout_pointer(active_relayout_id, request_tag);
         let resolved_place = resolve_pending_place(
             card,
             host,
@@ -1605,10 +1595,11 @@ impl StorageTask {
             PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                 #[cfg(feature = "touch-ui")]
                 if request_tag != 0 {
-                    self.commit_deferred_relayout_pointer(
+                    self.finish_relayout_pointer(
                         card,
                         sd_library,
                         active_relayout_id,
+                        salvaged_pointer.take(),
                         Some(target),
                     );
                 }
@@ -1692,7 +1683,16 @@ impl StorageTask {
             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away);
         #[cfg(feature = "touch-ui")]
         if relayout_settled && request_tag != 0 {
-            self.commit_deferred_relayout_pointer(card, sd_library, active_relayout_id, None);
+            self.finish_relayout_pointer(
+                card,
+                sd_library,
+                active_relayout_id,
+                salvaged_pointer.take(),
+                None,
+            );
+        } else {
+            #[cfg(feature = "touch-ui")]
+            self.restore_salvaged_relayout_pointer(active_relayout_id, salvaged_pointer);
         }
         #[cfg(feature = "touch-ui")]
         let announce = announce || relayout_settled;
@@ -1722,20 +1722,81 @@ impl StorageTask {
     }
 
     #[cfg(feature = "touch-ui")]
-    fn commit_deferred_relayout_pointer(
+    fn retire_stale_relayout(&mut self, active_relayout_id: Option<u32>) -> bool {
+        let stale = self.pending_place.as_ref().is_some_and(|waiting| {
+            !waiting.stopped
+                && waiting
+                    .relayout_request_id
+                    .is_some_and(|id| active_relayout_id != Some(id))
+        });
+        if !stale {
+            return false;
+        }
+        if let Some(waiting) = self.pending_place.as_mut() {
+            waiting.stopped = true;
+            waiting.relayout_request_id = None;
+            waiting.deferred_pointer = None;
+        }
+        self.background_build = None;
+        self.images = IdleImageWork::default();
+        true
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn take_salvaged_relayout_pointer(
+        &mut self,
+        active_relayout_id: Option<u32>,
+        request_tag: u16,
+    ) -> Option<PersistedAppState> {
+        if request_tag == 0 {
+            return None;
+        }
+        self.pending_place
+            .as_mut()
+            .filter(|w| {
+                w.relayout_request_id.is_some() && w.relayout_request_id == active_relayout_id
+            })
+            .and_then(|w| w.deferred_pointer.take())
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn restore_salvaged_relayout_pointer(
+        &mut self,
+        active_relayout_id: Option<u32>,
+        salvaged: Option<PersistedAppState>,
+    ) {
+        let Some(state) = salvaged else {
+            return;
+        };
+        if let Some(waiting) = self.pending_place.as_mut().filter(|w| {
+            !w.stopped
+                && w.relayout_request_id.is_some()
+                && w.relayout_request_id == active_relayout_id
+        }) {
+            waiting.deferred_pointer = Some(state);
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn finish_relayout_pointer(
         &mut self,
         card: &mut impl Card,
         sd_library: &mut ReaderStore,
         active_relayout_id: Option<u32>,
+        salvaged: Option<PersistedAppState>,
         landed_page: Option<u32>,
     ) {
-        let Some(waiting) = self.pending_place.as_mut().filter(|w| {
-            w.relayout_request_id.is_some() && w.relayout_request_id == active_relayout_id
-        }) else {
-            return;
-        };
-        waiting.relayout_request_id = None;
-        let Some(mut state) = waiting.deferred_pointer.take() else {
+        let from_waiting = self
+            .pending_place
+            .as_mut()
+            .filter(|w| {
+                w.relayout_request_id.is_some() && w.relayout_request_id == active_relayout_id
+            })
+            .and_then(|waiting| {
+                waiting.relayout_request_id = None;
+                waiting.deferred_pointer.take()
+            });
+        let Some(mut state) = from_waiting.or(salvaged) else {
             return;
         };
         if let Some(page) = landed_page {
@@ -1752,6 +1813,29 @@ impl StorageTask {
             self.pending_progress = Some(record);
         }
     }
+}
+
+#[cfg(feature = "touch-ui")]
+fn retire_relayout_after_scan(
+    sd_library: &ReaderStore,
+    epoch_before: u32,
+    pending_place: &mut Option<PendingPlace>,
+    background_build: &mut Option<BackgroundBuild>,
+) {
+    let invalidated = pending_place.as_ref().is_some_and(|waiting| {
+        waiting.relayout_request_id.is_some()
+            && (sd_library.catalog_epoch() != epoch_before
+                || !pending_row_matches(sd_library, Some((waiting.index, waiting.source_identity))))
+    });
+    if !invalidated {
+        return;
+    }
+    if let Some(waiting) = pending_place.as_mut() {
+        waiting.stopped = true;
+        waiting.relayout_request_id = None;
+        waiting.deferred_pointer = None;
+    }
+    *background_build = None;
 }
 
 /// The page the reader is on in `book_id`, or `None` when no Reading render
@@ -2731,7 +2815,16 @@ pub fn handle_storage_command(
                 available: sd_library.custom_font_available(),
             });
             restore_or_flush_frontlight(card, host, frontlight);
+            #[cfg(feature = "touch-ui")]
+            let epoch_before = sd_library.catalog_epoch();
             if crate::library_sd::load_catalog_cache(card, sd_library) {
+                #[cfg(feature = "touch-ui")]
+                retire_relayout_after_scan(
+                    sd_library,
+                    epoch_before,
+                    pending_place,
+                    background_build,
+                );
                 // Restored goes out first so the very next Home repaint
                 // already shows the saved book; the Scanned default then
                 // sees an SD book active and leaves it alone.
@@ -2761,6 +2854,8 @@ pub fn handle_storage_command(
                 available: sd_library.custom_font_available(),
             });
             restore_or_flush_frontlight(card, host, frontlight);
+            #[cfg(feature = "touch-ui")]
+            let epoch_before = sd_library.catalog_epoch();
             if !scan_books_after_flush(
                 card,
                 sd_library,
@@ -2773,6 +2868,8 @@ pub fn handle_storage_command(
                 catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
                 return;
             }
+            #[cfg(feature = "touch-ui")]
+            retire_relayout_after_scan(sd_library, epoch_before, pending_place, background_build);
             // Past the write, this is an ordinary refresh whatever its scan
             // did, so the refused writes' backoff is spent.
             *catalog_refresh = CatalogRefresh::default();
@@ -4903,5 +5000,26 @@ mod tests {
                 ..
             }) if ev_book == book_id
         ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn finish_relayout_pointer_stages_pending_progress_on_write_failure() {
+        let mut task = StorageTask::default();
+        let mut card = FailingCard { sessions: 0 };
+        let mut sd_library = ReaderStore::new();
+        let mut state = app_core::ReaderState::boot();
+        state.font_size = display::font::FontSize::Large;
+        let pointer = state.persisted();
+        task.pending_settings = Some(pointer);
+
+        task.finish_relayout_pointer(&mut card, &mut sd_library, None, Some(pointer), Some(5));
+
+        assert_eq!(card.sessions, 1);
+        assert!(task.pending_settings.is_none());
+        let mut expected_state = pointer;
+        expected_state.screen = 5;
+        let expected = record_for_persisted(&sd_library, expected_state);
+        assert_eq!(task.pending_progress, Some(expected));
     }
 }

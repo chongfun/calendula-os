@@ -1962,29 +1962,6 @@ mod tests {
             ep_plate_sat,
         ));
         assert!(is_type_relayout_dismissed(relayout_id_sat));
-
-        // Exercise production Close dispatch helper against a real Close HitMap target while
-        // INPUT_EVENTS is full and assert dismissal still latches despite queue rejection.
-        let mut close_map = HitMap::EMPTY;
-        close_map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
-        close_map.push(touch::HitTarget {
-            bounds: touch::Rect::new(20, 20, 96, 64),
-            tap: Some(UiAction::DismissReadingOverlay),
-            long_press: None,
-        });
-        publish_touch_frame_for_type_relayout(&close_map, relayout_id_sat);
-        let ep_close = published_touch_frame_meta().epoch;
-        let hit_action = match close_map.hit_test(touch::TouchPoint { x: 40, y: 40 }) {
-            touch::HitResult::Target(target) => target.tap.expect("Close target"),
-            other => panic!("expected Close HitResult::Target, got {other:?}"),
-        };
-        assert!(!touch_frame::dispatch_touch_action(
-            AppView::Reading,
-            hit_action,
-            ep_close,
-            |ev| INPUT_EVENTS.try_send(ev).is_ok(),
-        ));
-        assert!(is_type_relayout_dismissed(relayout_id_sat));
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
         LIBRARY_EVENTS
             .try_send(LibraryEvent::Loaded {
@@ -2011,6 +1988,42 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        // 2b. Verify production dispatch_touch_action on an undismissed relayout request
+        //     under full INPUT_EVENTS saturation.
+        let relayout_id_dispatch = relayout_id_sat + 100;
+        let mut close_map = HitMap::EMPTY;
+        close_map.reset(
+            final_sat.orientation,
+            AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        close_map.push(touch::HitTarget {
+            bounds: touch::Rect::new(20, 20, 96, 64),
+            tap: Some(UiAction::DismissReadingOverlay),
+            long_press: None,
+        });
+        arm_type_relayout_request(relayout_id_dispatch);
+        publish_touch_frame_for_type_relayout(&close_map, relayout_id_dispatch);
+        let ep_close = published_touch_frame_meta().epoch;
+        let hit_action = match close_map.hit_test(touch::TouchPoint { x: 40, y: 40 }) {
+            touch::HitResult::Target(target) => target.tap.expect("Close target"),
+            other => panic!("expected Close HitResult::Target, got {other:?}"),
+        };
+        while INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .is_ok()
+        {}
+        assert!(!is_type_relayout_dismissed(relayout_id_dispatch));
+        assert!(!touch_frame::dispatch_touch_action(
+            AppView::Reading,
+            hit_action,
+            ep_close,
+            |ev| INPUT_EVENTS.try_send(ev).is_ok(),
+        ));
+        assert!(is_type_relayout_dismissed(relayout_id_dispatch));
+        clear_type_relayout_request(Some(relayout_id_dispatch));
+        while INPUT_EVENTS.try_receive().is_ok() {}
 
         // 3. Direct latch-consumer + frontlight + deferred Power sleep test:
         //    reopen TouchHub -> TouchTypeSheet, activate FontSize, record direct dismissal,

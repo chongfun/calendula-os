@@ -2369,17 +2369,113 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     assert!(dev_cancel
         .task
         .type_relayout_place_pending(dev_cancel.host.type_relayout_request_id));
-    // Simulate host ownership loss (e.g. Scanned/Power/cancel).
+    // Simulate host ownership loss (e.g. Scanned/Power/cancel) while page-0 image
+    // work would otherwise look eligible.
+    dev_cancel.store.set_book_has_images(true);
+    let cancel_img_req = app_core::RenderRequest {
+        page: 0,
+        image_mode: app_core::ImageMode::Display,
+        ..dev_cancel.app.render_request(app_core::RenderKind::Page)
+    };
     dev_cancel.host.type_relayout_request_id = None;
-    let cancel_log_start = dev_cancel.log.len();
-    dev_cancel.step_background();
+    let events_before = dev_cancel.host.events.len();
+    dev_cancel.task.background_step(
+        &mut dev_cancel.card,
+        &mut dev_cancel.host,
+        &mut dev_cancel.store,
+        &mut dev_cancel.metrics,
+        Some(cancel_img_req),
+    );
     assert!(
-        dev_cancel.log[cancel_log_start..]
+        dev_cancel.host.events[events_before..]
             .iter()
             .all(|e| !matches!(e, LibraryEvent::Loaded { .. })),
         "canceled relayout must not emit untagged Loaded events"
     );
     assert!(dev_cancel.task.background_build.is_none());
+
+    // 4. Even when resolve_place hits PlaceTarget::Keep (e.g. saved place vanishes mid-relayout),
+    //    TypeRelayout must still commit its deferred pointer settings across sleep/reboot.
+    let card_keep = Card::blank();
+    card_keep.put("BOOKS/Long.epub", &epub("Long", 24, 409));
+    let mut dev_keep = touch_device(&card_keep);
+    dev_keep.touch(UiAction::OpenView(AppView::Library));
+    dev_keep.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_keep.touch(UiAction::ChapterNext);
+    }
+    let cache_keep = format!("READER/CACHE2/{}", card_keep.list("READER/CACHE2")[0]);
+    dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_keep.delete(&format!("{cache_keep}/CONT.BIN"));
+    dev_keep.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_keep.run_queued();
+    assert!(dev_keep
+        .task
+        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id));
+    for dir in card_keep.list("READER/PLACES") {
+        for name in card_keep.list(&format!("READER/PLACES/{dir}")) {
+            card_keep.delete(&format!("READER/PLACES/{dir}/{name}"));
+        }
+    }
+    while dev_keep
+        .task
+        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id)
+    {
+        dev_keep.step_background();
+    }
+    dev_keep.settle();
+    assert_eq!(dev_keep.app.font_size, FontSize::Large);
+    dev_keep.sleep();
+    let keep_rebooted = touch_device(&card_keep);
+    assert_eq!(keep_rebooted.app.font_size, FontSize::Large);
+
+    // 5. A RefreshCatalog scan that bumps catalog_epoch while a deferred TypeRelayout
+    //    is in flight must retire that walk immediately (before step_background).
+    let card_scan = Card::blank();
+    card_scan.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 410));
+    let mut dev_scan = touch_device(&card_scan);
+    dev_scan.touch(UiAction::OpenView(AppView::Library));
+    dev_scan.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_scan.touch(UiAction::ChapterNext);
+    }
+    let cache_scan = format!("READER/CACHE2/{}", card_scan.list("READER/CACHE2")[0]);
+    dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_scan.delete(&format!("{cache_scan}/CONT.BIN"));
+    dev_scan.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_scan.run_queued();
+    assert!(dev_scan
+        .task
+        .type_relayout_place_pending(dev_scan.host.type_relayout_request_id));
+    card_scan.put("BOOKS/Beta.epub", &epub("Beta", 4, 411));
+    dev_scan.send(app_core::StorageCommand::RefreshCatalog);
+    dev_scan.run_queued();
+    assert!(
+        dev_scan.task.background_build.is_none(),
+        "catalog scan bumping epoch must retire pending TypeRelayout walk"
+    );
+    dev_scan.settle();
+    dev_scan.sleep();
+    let scan_rebooted = touch_device(&card_scan);
+    assert_eq!(scan_rebooted.app.font_size, FontSize::Medium);
 }
 
 #[test]

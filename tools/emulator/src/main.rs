@@ -584,19 +584,20 @@ impl Emulator {
 
     fn apply_input_event(&mut self, event: InputEvent) {
         if let Some(mut pending) = self.type_relayout_pending {
-            let dismiss_requested = matches!(
-                event,
-                InputEvent::Sample {
-                    button: Some(Button::Back),
-                    ..
-                } | InputEvent::HomeTap { .. }
-            ) || matches!(
-                event,
+            let dismiss_requested = match event {
+                InputEvent::HomeTap { .. } => true,
+                InputEvent::Sample { button, .. }
+                    if app_core::orient_button(self.state.orientation, button)
+                        == Some(Button::Back) =>
+                {
+                    true
+                }
                 InputEvent::Touch {
                     action: UiAction::DismissReadingOverlay,
                     frame_epoch,
-                } if frame_epoch == self.frame_epoch
-            );
+                } if frame_epoch == self.frame_epoch => true,
+                _ => false,
+            };
             if dismiss_requested && !pending.dismissed_while_pending {
                 pending.dismissed_while_pending = true;
                 self.type_relayout_pending = Some(pending);
@@ -1290,8 +1291,9 @@ impl Emulator {
             .min(new_pages.saturating_sub(1));
         let end = chapter_pages
             .get(chapter_index + 1)
-            .filter(|_| current_chapter + 1 < chapters)
-            .map_or(new_pages, |&page| u32::from(page))
+            .copied()
+            .filter(|&page| current_chapter + 1 < chapters && u32::from(page) > start)
+            .map_or(new_pages, u32::from)
             .saturating_sub(1)
             .max(start);
         let new_page = projected.clamp(start, end);
@@ -1365,12 +1367,14 @@ impl Emulator {
                     }
                 }
             }
-            LibraryEvent::Scanned { .. } => {
+            LibraryEvent::Scanned { catalog_epoch, .. } => {
                 self.pending_clear_book = None;
                 self.layout_pages.clear();
                 self.base_layout_pages.clear();
                 self.active_book_layout = None;
-                self.canonical_place.clear();
+                if catalog_epoch != self.state.catalog_epoch {
+                    self.canonical_place.clear();
+                }
             }
             _ => {}
         }
@@ -6947,9 +6951,69 @@ mod tests {
                 .layout_pages
                 .contains_key(&(book_g, large_g, true)));
             assert!(matches!(
+                emu_partial_grow.canonical_place.get(&book_g),
+                Some(EmulatedPlace::Ratio(2, 90))
+            ));
+            assert!(matches!(
                 emu_partial.canonical_place.get(&book_id),
                 Some(EmulatedPlace::Ratio(2, 100))
             ));
+
+            // Partial book whose next chapter offset is still unknown (0) must not
+            // clamp a projected relayout page to 0.
+            let mut emu_partial_clamp =
+                Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            let mut clock_c = 10u32;
+            emu_partial_clamp.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            let lib_c = find_target_rect(&emu_partial_clamp, UiAction::OpenView(AppView::Library));
+            tap_center(&mut emu_partial_clamp, lib_c, &mut clock_c);
+            let row0_c = find_target_rect(
+                &emu_partial_clamp,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu_partial_clamp, row0_c, &mut clock_c);
+            let open_tag_c = emu_partial_clamp.sd_open_pending.expect("pending open").1;
+            emu_partial_clamp.library_event(LibraryEvent::Loaded {
+                book_id: emu_partial_clamp.state().book_id,
+                pages: 40,
+                complete: false,
+                chapters: 4,
+                current_chapter: 0,
+                chapter_pages: [0u16; app_core::MAX_SD_CHAPTERS],
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(20),
+                text_replaced: true,
+                request_tag: open_tag_c,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            let hub_c = find_target_rect(
+                &emu_partial_clamp,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+            );
+            tap_center(&mut emu_partial_clamp, hub_c, &mut clock_c);
+            let aa_c = find_target_rect(
+                &emu_partial_clamp,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(&mut emu_partial_clamp, aa_c, &mut clock_c);
+            let large_c = find_setting_rect(
+                &emu_partial_clamp,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
+            tap_center(&mut emu_partial_clamp, large_c, &mut clock_c);
+            assert!(
+                emu_partial_clamp.state().page > 0,
+                "unknown next-chapter offset 0 must not clamp partial relayout page to 0"
+            );
             let mut emu_partial_uncached =
                 Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
             let mut clock2 = 10u32;
@@ -7437,5 +7501,84 @@ mod tests {
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
         assert!(emu.sd_open_pending.is_none());
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
+
+        // Same-epoch Scanned preserves canonical_place so returning from a rounded
+        // relayout still restores the original Medium page.
+        let mut emu_scan = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock_s = 10u32;
+        emu_scan.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib_s = find_target_rect(&emu_scan, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu_scan, lib_s, &mut clock_s);
+        let row0_s = find_target_rect(
+            &emu_scan,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu_scan, row0_s, &mut clock_s);
+        let tag_s = emu_scan.sd_open_pending.expect("pending open").1;
+        let mut ch_s = [0u16; app_core::MAX_SD_CHAPTERS];
+        ch_s[1] = 6;
+        ch_s[2] = 12;
+        emu_scan.library_event(LibraryEvent::Loaded {
+            book_id: emu_scan.state().book_id,
+            pages: 18,
+            complete: true,
+            chapters: 3,
+            current_chapter: 1,
+            chapter_pages: ch_s,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(9),
+            text_replaced: true,
+            request_tag: tag_s,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub_s = find_target_rect(
+            &emu_scan,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu_scan, hub_s, &mut clock_s);
+        let aa_s = find_target_rect(
+            &emu_scan,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu_scan, aa_s, &mut clock_s);
+        let large_s = find_setting_rect(
+            &emu_scan,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu_scan, large_s, &mut clock_s);
+        assert_eq!(emu_scan.state().page, 11);
+        // Same-epoch Scanned cancels a held edit without discarding canonical 9/18.
+        emu_scan.set_hold_storage(true);
+        let med_s = find_setting_rect(
+            &emu_scan,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Medium),
+        );
+        tap_center(&mut emu_scan, med_s, &mut clock_s);
+        emu_scan.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        assert!(matches!(
+            emu_scan.canonical_place.get(&emu_scan.state().book_id),
+            Some(EmulatedPlace::Ratio(9, 18))
+        ));
+        emu_scan.set_hold_storage(false);
+        let med_s2 = find_setting_rect(
+            &emu_scan,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Medium),
+        );
+        tap_center(&mut emu_scan, med_s2, &mut clock_s);
+        assert_eq!(emu_scan.state().page, 9);
     }
 }
