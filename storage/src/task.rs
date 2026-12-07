@@ -1122,7 +1122,9 @@ impl StorageTask {
                 if request_tag != 0
                     && matches!(
                         resolved,
-                        PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted
+                        PlaceOutcome::Fallback(_)
+                            | PlaceOutcome::Exhausted
+                            | PlaceOutcome::Unreadable
                     )
                 {
                     let _ = salvaged_pointer.take();
@@ -1661,7 +1663,7 @@ impl StorageTask {
         if request_tag != 0
             && matches!(
                 resolved_place,
-                PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted
+                PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted | PlaceOutcome::Unreadable
             )
         {
             let _ = salvaged_pointer.take();
@@ -1964,13 +1966,20 @@ fn recover_relayout_rollback(
         });
         return;
     };
-    let mut restored_ts = old_ts;
-    if restored_ts.family == display::font::FontFamily::Custom
-        && !sd_library.custom_font_available()
-    {
-        restored_ts.family = display::font::FontFamily::Literata;
+    if old_ts.family == display::font::FontFamily::Custom && !sd_library.custom_font_available() {
+        *background_build = None;
+        if sd_library.reader_status() != BookLoadStatus::Error
+            || sd_library.loaded_index != Some(usize::from(old_index))
+        {
+            sd_library.finish_book_load(usize::from(old_index), 0, BookLoadStatus::Error);
+        }
+        host.send_required(&LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag,
+        });
+        return;
     }
-    sd_library.set_layout(restored_ts, old_portrait);
+    sd_library.set_layout(old_ts, old_portrait);
     let mut bg = None;
     let loaded = sd_library.covers_global_page(usize::from(old_index), old_page)
         || if let Some(metrics) = font_metrics {
@@ -2284,7 +2293,22 @@ fn resolve_pending_place(
                     outcome
                 }
                 PlaceOutcome::Unreadable => {
-                    *pending_place = None;
+                    #[cfg(feature = "touch-ui")]
+                    let is_relayout = pending_place.as_ref().is_some_and(|waiting| {
+                        waiting.hold.book_id() == book_id
+                            && !waiting.stopped
+                            && waiting.relayout_request_id.is_some()
+                            && waiting.relayout_request_id == host.active_type_relayout_request_id()
+                    });
+                    #[cfg(not(feature = "touch-ui"))]
+                    let is_relayout = false;
+                    if is_relayout {
+                        if let Some(waiting) = pending_place.as_mut() {
+                            waiting.stopped = true;
+                        }
+                    } else {
+                        *pending_place = None;
+                    }
                     PlaceOutcome::Unreadable
                 }
                 PlaceOutcome::Waiting | PlaceOutcome::Exhausted => {
@@ -3097,9 +3121,22 @@ pub fn handle_storage_command(
             host.send(&LibraryEvent::CustomFont {
                 available: sd_library.custom_font_available(),
             });
-            restore_or_flush_frontlight(card, host, frontlight);
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
+            // Retire an active Custom TypeRelayout as soon as Custom disappears,
+            // even if the subsequent flush fails before scanning the catalog, so a
+            // later build slice cannot finish as Custom under Literata state.
+            #[cfg(feature = "touch-ui")]
+            retire_relayout_after_scan(
+                card,
+                host,
+                sd_library,
+                epoch_before,
+                pending_place,
+                background_build,
+                Some(epub_scratch),
+            );
+            restore_or_flush_frontlight(card, host, frontlight);
             if crate::library_sd::load_catalog_cache(card, sd_library) {
                 #[cfg(feature = "touch-ui")]
                 retire_relayout_after_scan(
@@ -3139,9 +3176,22 @@ pub fn handle_storage_command(
             host.send(&LibraryEvent::CustomFont {
                 available: sd_library.custom_font_available(),
             });
-            restore_or_flush_frontlight(card, host, frontlight);
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
+            // Retire an active Custom TypeRelayout as soon as Custom disappears,
+            // even if the subsequent flush fails before scanning the catalog, so a
+            // later build slice cannot finish as Custom under Literata state.
+            #[cfg(feature = "touch-ui")]
+            retire_relayout_after_scan(
+                card,
+                host,
+                sd_library,
+                epoch_before,
+                pending_place,
+                background_build,
+                Some(epub_scratch),
+            );
+            restore_or_flush_frontlight(card, host, frontlight);
             if !scan_books_after_flush(
                 card,
                 sd_library,

@@ -1559,6 +1559,15 @@ impl Device {
                 if matched_relayout {
                     self.app.set_touch_relayout_pending(false);
                 }
+                #[cfg(feature = "touch-ui")]
+                if matches!(
+                    self.open_hold_kind,
+                    Some(
+                        app_core::OpenHoldKind::JumpChapter | app_core::OpenHoldKind::TypeRelayout
+                    )
+                ) {
+                    continue;
+                }
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;

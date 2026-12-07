@@ -1356,7 +1356,12 @@ impl Emulator {
             .get(chapter_index + 1)
             .copied()
             .filter(|&page| {
-                current_chapter + 1 < chapters && u32::from(page) >= start && (complete || page > 0)
+                let has_known_next = page > 0
+                    || new_pages <= 1
+                    || chapter_pages[chapter_index + 1..usize::from(chapters)]
+                        .iter()
+                        .any(|&p| p > 0);
+                current_chapter + 1 < chapters && u32::from(page) >= start && has_known_next
             })
             .map_or(new_pages, u32::from)
             .saturating_sub(1)
@@ -1435,8 +1440,8 @@ impl Emulator {
                 count,
                 catalog_epoch,
             } => {
-                self.pending_clear_book = None;
                 if catalog_epoch != self.state.catalog_epoch {
+                    self.pending_clear_book = None;
                     self.layout_pages.clear();
                     self.base_layout_pages.clear();
                     self.active_book_layout = None;
@@ -1447,6 +1452,12 @@ impl Emulator {
                             .sd_index()
                             .is_some_and(|idx| idx < count)
                     };
+                    if self
+                        .pending_clear_book
+                        .is_some_and(|(_, book_id)| !row_present(book_id))
+                    {
+                        self.pending_clear_book = None;
+                    }
                     self.layout_pages.retain(|&(b, _, _), _| row_present(b));
                     self.base_layout_pages.retain(|&b, _| row_present(b));
                     self.canonical_place.retain(|&b, _| row_present(b));
@@ -8139,5 +8150,78 @@ mod tests {
         let base_ch = emu_ch.base_layout_pages.get(&book_ch).unwrap().1;
         assert_eq!(base_ch[1], 10);
         assert_eq!(base_ch[2], 20);
+
+        // 5. Complete book with all-zero unknown chapter offsets must not clamp ch 0 to page 0.
+        let mut emu_unk = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clk_u = 10u32;
+        emu_unk.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib_u = find_target_rect(&emu_unk, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu_unk, lib_u, &mut clk_u);
+        let row0_u = find_target_rect(
+            &emu_unk,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu_unk, row0_u, &mut clk_u);
+        let open_u = emu_unk.sd_open_pending.expect("pending open").1;
+        let book_u = emu_unk.state().book_id;
+        emu_unk.library_event(LibraryEvent::Loaded {
+            book_id: book_u,
+            pages: 100,
+            complete: true,
+            chapters: 4,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(20),
+            text_replaced: true,
+            request_tag: open_u,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub_u = find_target_rect(
+            &emu_unk,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu_unk, hub_u, &mut clk_u);
+        let aa_u = find_target_rect(
+            &emu_unk,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu_unk, aa_u, &mut clk_u);
+        let large_u = find_setting_rect(
+            &emu_unk,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu_unk, large_u, &mut clk_u);
+        assert!(
+            emu_unk.state().page > 0,
+            "all-zero offsets must not clamp chapter 0 to page 0"
+        );
+
+        // 6. Same-epoch Scanned retaining the book preserves pending_clear_book so CacheCleared
+        //    invalidates cached layout_pages.
+        let ts_large = emu_unk.state().type_settings();
+        emu_unk.layout_pages.insert(
+            (book_u, ts_large, true),
+            (130, [0; app_core::MAX_SD_CHAPTERS]),
+        );
+        emu_unk.pending_clear_book = Some((99, book_u));
+        emu_unk.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: emu_unk.state().catalog_epoch,
+        });
+        emu_unk.library_event(LibraryEvent::CacheCleared {
+            request_id: 99,
+            ok: true,
+        });
+        assert!(!emu_unk.layout_pages.contains_key(&(book_u, ts_large, true)));
     }
 }

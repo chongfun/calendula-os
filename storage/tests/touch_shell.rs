@@ -3729,3 +3729,169 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
     }
     panic!("expected PlaceOutcome::Moved(target) to settle even if build step ended Abandoned");
 }
+
+#[test]
+fn relayout_unreadable_place_outcome_tries_outgoing_layout_before_error() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 437));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let old_page = device.app.page;
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    let tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active relayout request"),
+    );
+
+    // Let background build resolve the target page offset on BOOK.BIN / end walk, then
+    // temporarily delete the non-0000 target section? Easier: wipe the sections directory and
+    // finish the build cleanly up to target, wait until PlaceTarget::Page resolves, or corrupt
+    // Large sections by refusing the Large target section magic reads only? No: remove the
+    // non-resident target section before the resolve slice? Actually deleting SECTIONS and
+    // calling step_background once with a finished resume would still read EPUB; refusing writes
+    // causes section rebuilds to fail, making Large unreadable during settle_on_a_readable_page!
+    let log_before = device.log.len();
+    for _ in 0..32 {
+        if !device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id)
+        {
+            break;
+        }
+        // Delete sections and fail card writes during settle_on_a_readable_page once Large walk finishes
+        // or once target section becomes resolvable via missing section files.
+        let mut secs = card.list(&format!("{cache}/SECTIONS"));
+        secs.sort();
+        if secs.len() > 1 {
+            for s in secs {
+                card.delete(&format!("{cache}/SECTIONS/{s}"));
+            }
+            // Refuse only the two Large write attempts inside resolve_pending_place
+            // (target load + page 0 fallback -> PlaceOutcome::Unreadable), leaving
+            // abort_relayout_resolution's outgoing Medium reload able to write and succeed.
+            card.disk.refuse_next_writes(2);
+            device.step_background();
+            card.disk.refuse_next_writes(0);
+            break;
+        }
+        device.step_background();
+    }
+    assert!(
+        device.log[log_before..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                request_tag,
+                ..
+            } if *request_tag == tag
+        )),
+        "PlaceOutcome::Unreadable during TypeRelayout must recover readable Medium layout with BookOpenFailed, got {:?}",
+        &device.log[log_before..]
+    );
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Medium);
+    assert_eq!(device.app.page, old_page);
+    assert!(!device.app.book_unreadable());
+    assert_eq!(device.store.type_settings().size, FontSize::Medium);
+}
+
+#[test]
+fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::{FontFamily, FontSize};
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 438));
+    // Install a valid custom font pack via existing helper or put minimal valid font pack?
+    // Even without a full font pack on disk, we can arm custom_font_available on store + app,
+    // enqueue the deferred Custom size relayout, then trigger RefreshCatalog with write refusal
+    // (where load_custom_font_manifest sees no FONTS/ pack on card -> custom_font_available = false).
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    device.store.set_custom_font(Some("CustomTest"), 1, &[]);
+    device.app.custom_font_available = true;
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontFamily,
+        value: SettingValue::FontFamily(FontFamily::Custom),
+    });
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    let tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active Custom relayout"),
+    );
+    assert!(device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+
+    // Stage pending progress + refuse writes so RefreshCatalog fails scan_books_after_flush!
+    device.task.pending_progress = Some(storage::task::record_for_persisted(
+        &device.store,
+        device.app.persisted(),
+    ));
+    let log_before = device.log.len();
+    card.disk.refuse_next_writes(u32::MAX);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_writes(0);
+
+    assert!(!device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert!(device.task.background_build.is_none());
+    assert!(
+        device.log[log_before..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenUnreadable { request_tag, .. } if *request_tag == tag
+        )),
+        "RefreshCatalog losing custom font must retire Custom relayout even if flush refuses: {:?}",
+        &device.log[log_before..]
+    );
+    device.settle();
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+    assert_eq!(device.app.font_size, FontSize::Medium);
+    assert!(device.app.book_unreadable());
+    let req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+}

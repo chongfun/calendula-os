@@ -892,7 +892,9 @@ fn draw_sd_reader_page(
 fn reader_shows_terminal_error(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     request.book_unreadable()
         && sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
-        && sd_library.reader_status() == BookLoadStatus::Error
+        && (sd_library.reader_status() == BookLoadStatus::Error
+            || (sd_library.type_settings().family == FontFamily::Custom
+                && !sd_library.custom_font_available()))
 }
 
 /// Whether the reading page `request` asks for draws the loading plate:
@@ -970,6 +972,11 @@ fn draw_sd_reader_page_with(
     if loading_plate_due(request, sd_library) {
         draw_sd_reader_loading(fb, request, sd_library);
         return SdPageOutcome::Plate;
+    }
+    #[cfg(feature = "touch-ui")]
+    if reader_shows_terminal_error(request, sd_library) {
+        draw_sd_reader_error(fb, request, sd_library);
+        return SdPageOutcome::Error;
     }
     match sd_library.reader_status() {
         BookLoadStatus::Error => {
@@ -1622,5 +1629,22 @@ mod tests {
             panic!("error frame must not draw page body")
         });
         assert!(matches!(outcome, SdPageOutcome::Error));
+
+        // Also when pre-stage refusal leaves ReaderStore Ready under unavailable Custom font.
+        let mut custom_store = ReaderStore::new();
+        let mut custom_ts = app_core::ReaderState::boot().type_settings();
+        custom_ts.family = FontFamily::Custom;
+        custom_store.set_layout(custom_ts, true);
+        custom_store.set_custom_font(None, 0, &[]);
+        custom_store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        state.font_size = display::font::FontSize::Medium;
+        state.font_family = FontFamily::Literata;
+        let mismatch_req = state.render_request(RenderKind::Page);
+        assert!(!reader_shows_plate(mismatch_req, &custom_store));
+        let mismatch_outcome =
+            draw_sd_reader_page_with(&mut fb, mismatch_req, &custom_store, |_, _| {
+                panic!("mismatched unavailable custom font error must not draw page body")
+            });
+        assert!(matches!(mismatch_outcome, SdPageOutcome::Error));
     }
 }

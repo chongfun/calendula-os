@@ -5813,6 +5813,18 @@ impl ReaderState {
                 };
             self.alignment = rollback.alignment;
             self.image_mode = rollback.image_mode;
+            if rollback.font_family == FontFamily::Custom
+                && !self.custom_font_available
+                && self.view == AppView::Reading
+                && ReaderSource::from_book_id(self.book_id).is_sd()
+            {
+                // The resident SD section was built for Custom and cannot be
+                // drawn under Literata without a reload; latch terminal retry
+                // so usability guards and the renderer do not trust it.
+                self.page_layout = None;
+                self.unreadable_book = Some(self.book_id);
+                self.reading_overlay = ReadingOverlay::None;
+            }
         }
         self
     }
@@ -5881,6 +5893,7 @@ impl ReaderState {
             .with_relayout_pending(relayout_pending);
         }
         let surface_usable = !self.book_unreadable()
+            && !self.has_mismatched_touch_sd_layout()
             && !self.has_stale_touch_sd_book()
             && self.active_book_epoch.is_some()
             && !self.read_request_pending
@@ -5899,6 +5912,18 @@ impl ReaderState {
         .with_relayout_pending(relayout_pending)
     }
 
+    #[cfg(feature = "touch-ui")]
+    fn has_mismatched_touch_sd_layout(&self) -> bool {
+        self.input_model == UiInputModel::TouchFirst
+            && self.view == AppView::Reading
+            && ReaderSource::from_book_id(self.book_id).is_sd()
+            && self.page_layout.is_some_and(|stamp| {
+                let family = stamp & 0x7;
+                family != self.font_family as u16
+                    || (family == FontFamily::Custom as u16 && !self.custom_font_available)
+            })
+    }
+
     /// Whether `self` currently permits vertical outer-edge frontlight slides
     /// on a bare `TouchFirst` reading page.
     #[cfg(feature = "touch-ui")]
@@ -5912,7 +5937,9 @@ impl ReaderState {
             && !self.touch_place_pending
             && !self.touch_relayout_pending
             && (!ReaderSource::from_book_id(self.book_id).is_sd()
-                || (!self.has_stale_touch_sd_book() && self.sd_page_count > 0))
+                || (!self.has_stale_touch_sd_book()
+                    && !self.has_mismatched_touch_sd_layout()
+                    && self.sd_page_count > 0))
     }
 
     /// Direct previous/next chapter step in document order (including
@@ -6592,6 +6619,7 @@ impl ReaderState {
         if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
             let sd_ok = !ReaderSource::from_book_id(self.book_id).is_sd()
                 || (!self.has_stale_touch_sd_book()
+                    && !self.has_mismatched_touch_sd_layout()
                     && self.active_book_epoch.is_some()
                     && !self.touch_place_pending
                     && self.sd_page_count > 0);
@@ -16663,6 +16691,11 @@ mod tests {
             rolled_back.render_request(RenderKind::Page).font_family,
             FontFamily::Literata
         );
+        assert!(rolled_back.book_unreadable());
+        assert!(!rolled_back
+            .touch_reading_hub_caps()
+            .reading_surface_usable());
+        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::None);
     }
 
     #[cfg(feature = "touch-ui")]
