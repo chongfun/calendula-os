@@ -2096,3 +2096,2046 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
         LibraryEvent::Loaded { book_id, .. } if *book_id == old_book_id
     )));
 }
+
+#[test]
+fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 407));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    // A later chapter ensures an uncached progressive layout has to build
+    // beyond its initial section before it can resolve the departing anchor.
+    for _ in 0..12 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    assert!(device.app.chapter >= 12);
+    // Advance into the spine item so the saved anchor is beyond its first page.
+    let start_spine = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .unwrap()
+        .spine;
+    while device.app.page + 1 < device.app.sd_total_pages {
+        let cur = device
+            .store
+            .anchor_for_global_page(device.app.page)
+            .unwrap();
+        if cur.spine != start_spine {
+            break;
+        }
+        if cur.offset > 0 {
+            break;
+        }
+        let next = device
+            .store
+            .anchor_for_global_page(device.app.page + 1)
+            .unwrap();
+        if next.spine != start_spine {
+            break;
+        }
+        device.touch(UiAction::PageNext);
+    }
+    let old_page = device.app.page;
+    let anchor = device.store.anchor_for_global_page(old_page).unwrap();
+    assert!(
+        anchor.offset > 0,
+        "deferred anchor test must start past page 0 of its spine item"
+    );
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    // Without the content replay cache this edit follows the real progressive
+    // EPUB path, not the synchronous whole-book replay path.
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    let log_start = device.log.len();
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    let id = device.host.type_relayout_request_id.unwrap();
+    let tag = app_core::loaded_request_tag(id);
+    device.run_queued();
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: true,
+            ..
+        } if *request_tag == tag
+    )));
+    assert!(device.app.touch_relayout_pending);
+    assert!(device.task.type_relayout_place_pending(Some(id)));
+    assert!(!device
+        .task
+        .type_relayout_place_pending(Some(id.wrapping_add(1))));
+    device.settle();
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.host.type_relayout_request_id, None);
+    assert!(device.log[log_start..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            request_tag,
+            place_pending: false,
+            ..
+        } if *request_tag == tag
+    )));
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    let remapped = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .unwrap();
+    assert_eq!(remapped.spine, anchor.spine);
+    assert!(remapped <= anchor);
+    assert!(
+        device.app.page + 1 >= device.app.sd_total_pages
+            || device
+                .store
+                .anchor_for_global_page(device.app.page + 1)
+                .is_some_and(|next| next > anchor),
+        "deferred relayout landing page must contain saved anchor"
+    );
+}
+
+fn epub_with_image_pages(title: &str, chapters: usize, seed: u32) -> Vec<u8> {
+    const PLATE_PNG: &[u8] = include_bytes!("../../fixtures/images/orientation-small.png");
+    let mut manifest = String::from(
+        r#"    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="plate" href="images/plate.png" media-type="image/png"/>
+"#,
+    );
+    let mut spine = String::new();
+    let mut nav_items = String::new();
+    let mut chapter_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(chapters);
+    for ch in 1..=chapters {
+        let id = format!("ch{ch}");
+        let href = format!("ch{ch}.xhtml");
+        manifest.push_str(&format!(
+            "    <item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
+        ));
+        spine.push_str(&format!("    <itemref idref=\"{id}\"/>\n"));
+        nav_items.push_str(&format!("<li><a href=\"{href}\">Chapter {ch}</a></li>"));
+        let xhtml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Chapter {ch}</title></head><body><h1>Chapter {ch}</h1><p><img src=\"images/plate.png\" alt=\"Plate\"/></p><p>Seed {seed} chapter {ch}.</p></body></html>"
+        );
+        chapter_files.push((format!("OEBPS/{href}"), xhtml.into_bytes()));
+    }
+    let opf = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/opf\" version=\"3.0\" unique-identifier=\"id\">\n  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n    <dc:identifier id=\"id\">urn:test:img-{seed}</dc:identifier><dc:title>{title}</dc:title><dc:language>en</dc:language>\n  </metadata>\n  <manifest>\n{manifest}  </manifest>\n  <spine>\n{spine}  </spine>\n</package>"
+    );
+    let nav = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/ops\"><head><title>{title}</title></head><body><nav epub:type=\"toc\"><ol>{nav_items}</ol></nav></body></html>"
+    );
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#
+                .to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.into_bytes()),
+        ("OEBPS/nav.xhtml", nav.into_bytes()),
+        ("OEBPS/images/plate.png", PLATE_PNG.to_vec()),
+    ];
+    for (path, bytes) in &chapter_files {
+        entries.push((path.as_str(), bytes.clone()));
+    }
+    support::zip(&entries)
+}
+
+#[test]
+fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_is_silent() {
+    use display::font::FontSize;
+
+    // 1. Deferred TypeRelayout fails cleanly via BookOpenUnreadable AFTER provisional
+    //    Loaded(place_pending: true): RAM AND saved STATEA/STATEB stay Medium + old anchor.
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 407));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..12 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let anchor_before = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .unwrap();
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    let relayout_id = device.host.type_relayout_request_id.unwrap();
+    device.run_queued();
+    assert!(device.app.touch_relayout_pending);
+    assert!(device.task.type_relayout_place_pending(Some(relayout_id)));
+
+    // Remove the provisional Large section files (`S{:02X}*`) from card and refuse
+    // the next build flush write so advancing evicts page 0 from RAM without being
+    // able to reload either target or fallback page -> BookOpenUnreadable.
+    let layout_prefix = format!("S{:02X}", device.store.layout_key());
+    let mut deleted = false;
+    for sec in card.list(&format!("{cache}/SECTIONS")) {
+        if sec.starts_with(&layout_prefix) {
+            card.delete(&format!("{cache}/SECTIONS/{sec}"));
+            deleted = true;
+        }
+    }
+    assert!(deleted, "provisional Large section file must exist");
+    card.disk.refuse_next_writes(u32::MAX);
+    device.step_background();
+    card.disk.refuse_next_writes(0);
+    device.settle();
+    assert!(device.app.book_unreadable());
+    assert_eq!(device.app.font_size, FontSize::Medium);
+    assert!(!device.app.touch_relayout_pending);
+
+    // Reboot must restore Medium (not the failed Large relayout) and preserve the old anchor.
+    let rebooted = touch_device(&card);
+    assert_eq!(rebooted.app.font_size, FontSize::Medium);
+    let saved_place =
+        storage::book_build::load_place(&mut touch_device(&card).card, &rebooted.store, 0);
+    assert!(matches!(
+        saved_place,
+        Some(storage::book_build::SavedPlace::Place { anchor, .. }) if anchor == anchor_before
+    ));
+
+    // 2. When deferred TypeRelayout commits and pointer write fails, flush retries before sleep.
+    let card_retry = Card::blank();
+    card_retry.put("BOOKS/Long.epub", &epub("Long", 24, 407));
+    let mut dev_retry = touch_device(&card_retry);
+    dev_retry.touch(UiAction::OpenView(AppView::Library));
+    dev_retry.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..12 {
+        dev_retry.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_retry.touch(UiAction::ChapterNext);
+    }
+    let cache_retry = format!("READER/CACHE2/{}", card_retry.list("READER/CACHE2")[0]);
+    dev_retry.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_retry.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_retry.delete(&format!("{cache_retry}/CONT.BIN"));
+    dev_retry.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_retry.run_queued();
+    // Run one slice under card read refusal so background_build records attempts = 1,
+    // then verify background_attempts_for does not mask that backoff with 0 even when
+    // image work would otherwise be eligible on the resident page.
+    card_retry.disk.refuse_read_in(Some(0));
+    dev_retry.step_background();
+    card_retry.disk.refuse_read_in(None);
+    dev_retry.store.set_book_has_images(true);
+    let img_req = app_core::RenderRequest {
+        page: 0,
+        image_mode: app_core::ImageMode::Display,
+        ..dev_retry.app.render_request(app_core::RenderKind::Page)
+    };
+    assert_eq!(
+        dev_retry
+            .task
+            .background_attempts_for(&dev_retry.store, Some(img_req), None),
+        0
+    );
+    assert_eq!(
+        dev_retry.task.background_attempts_for(
+            &dev_retry.store,
+            Some(img_req),
+            dev_retry.host.type_relayout_request_id,
+        ),
+        1
+    );
+    dev_retry.store.set_book_has_images(false);
+
+    card_retry.disk.refuse_writes_with_magic(Some(*b"MGST"));
+    let log_before = dev_retry.log.len();
+    for _ in 0..64 {
+        if !dev_retry
+            .task
+            .type_relayout_place_pending(dev_retry.host.type_relayout_request_id)
+        {
+            break;
+        }
+        dev_retry.step_background();
+    }
+    assert!(!dev_retry
+        .task
+        .type_relayout_place_pending(dev_retry.host.type_relayout_request_id));
+    assert!(dev_retry.log[log_before..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::Loaded {
+            place_pending: false,
+            ..
+        }
+    )));
+    dev_retry.settle();
+    assert_eq!(dev_retry.app.font_size, FontSize::Large);
+    assert!(dev_retry.task.pending_progress.is_some());
+    assert!(dev_retry.task.pending_progress_global_only);
+    assert_eq!(
+        touch_device(&card_retry).app.font_size,
+        FontSize::Medium,
+        "reboot before lifting global write fault must still see old typography"
+    );
+    card_retry.disk.refuse_writes_with_magic(None);
+    dev_retry.sleep();
+    let after_sleep = touch_device(&card_retry);
+    assert_eq!(after_sleep.app.font_size, FontSize::Large);
+
+    // 3. If TypeRelayout request A loses host ownership before finishing, subsequent slices must
+    //    not decode images or emit Loaded events for the canceled provisional page.
+    let img_epub = epub_with_image_pages("LongImg", 48, 407);
+    let card_ctrl = Card::blank();
+    card_ctrl.put("BOOKS/LongImg.epub", &img_epub);
+    let mut dev_ctrl = touch_device(&card_ctrl);
+    dev_ctrl.app.image_mode = app_core::ImageMode::Placeholder;
+    dev_ctrl.touch(UiAction::OpenView(AppView::Library));
+    dev_ctrl.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..24 {
+        dev_ctrl.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_ctrl.touch(UiAction::ChapterNext);
+    }
+    let cache_ctrl = format!("READER/CACHE2/{}", card_ctrl.list("READER/CACHE2")[0]);
+    let pack_name = proto::image::pack::pack_file(dev_ctrl.store.portrait());
+    dev_ctrl.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_ctrl.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_ctrl.delete(&format!("{cache_ctrl}/CONT.BIN"));
+    dev_ctrl.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_ctrl.run_queued();
+    assert!(dev_ctrl
+        .task
+        .type_relayout_place_pending(dev_ctrl.host.type_relayout_request_id));
+    assert!(card_ctrl
+        .read(&format!("{cache_ctrl}/{pack_name}"))
+        .is_none());
+    dev_ctrl.store.set_book_has_images(true);
+    let ctrl_img_req = app_core::RenderRequest {
+        font_size: FontSize::Large,
+        image_mode: app_core::ImageMode::Display,
+        ..dev_ctrl.app.render_request(app_core::RenderKind::Page)
+    };
+    dev_ctrl.task.pending_place = None;
+    dev_ctrl.host.type_relayout_request_id = None;
+    let ctrl_before = dev_ctrl.host.events.len();
+    dev_ctrl.task.background_step(
+        &mut dev_ctrl.card,
+        &mut dev_ctrl.host,
+        &mut dev_ctrl.store,
+        &mut dev_ctrl.metrics,
+        Some(ctrl_img_req),
+    );
+    assert!(
+        dev_ctrl.host.events[ctrl_before..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::Loaded {
+                position: None,
+                text_replaced: true,
+                ..
+            }
+        )),
+        "control device with uncached provisional-page image must announce decoded image: {:?}",
+        &dev_ctrl.host.events[ctrl_before..]
+    );
+    assert!(card_ctrl
+        .read(&format!("{cache_ctrl}/{pack_name}"))
+        .is_some());
+
+    let card_cancel = Card::blank();
+    card_cancel.put("BOOKS/LongImg.epub", &img_epub);
+    let mut dev_cancel = touch_device(&card_cancel);
+    dev_cancel.app.image_mode = app_core::ImageMode::Placeholder;
+    dev_cancel.touch(UiAction::OpenView(AppView::Library));
+    dev_cancel.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..24 {
+        dev_cancel.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_cancel.touch(UiAction::ChapterNext);
+    }
+    let cache_cancel = format!("READER/CACHE2/{}", card_cancel.list("READER/CACHE2")[0]);
+    let cancel_pack = proto::image::pack::pack_file(dev_cancel.store.portrait());
+    dev_cancel.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_cancel.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_cancel.delete(&format!("{cache_cancel}/CONT.BIN"));
+    dev_cancel.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_cancel.run_queued();
+    assert!(dev_cancel
+        .task
+        .type_relayout_place_pending(dev_cancel.host.type_relayout_request_id));
+    assert!(card_cancel
+        .read(&format!("{cache_cancel}/{cancel_pack}"))
+        .is_none());
+    // Simulate host ownership loss (e.g. Scanned/Power/cancel) while provisional-page uncached
+    // image work matches the provisional Large layout across two consecutive slices.
+    dev_cancel.store.set_book_has_images(true);
+    let cancel_img_req = app_core::RenderRequest {
+        font_size: FontSize::Large,
+        image_mode: app_core::ImageMode::Display,
+        ..dev_cancel.app.render_request(app_core::RenderKind::Page)
+    };
+    dev_cancel.host.type_relayout_request_id = None;
+    let events_before = dev_cancel.host.events.len();
+    for _ in 0..2 {
+        dev_cancel.task.background_step(
+            &mut dev_cancel.card,
+            &mut dev_cancel.host,
+            &mut dev_cancel.store,
+            &mut dev_cancel.metrics,
+            Some(cancel_img_req),
+        );
+    }
+    assert!(
+        dev_cancel.host.events[events_before..]
+            .iter()
+            .all(|e| !matches!(e, LibraryEvent::Loaded { .. })),
+        "canceled relayout must not emit untagged Loaded events across subsequent slices"
+    );
+    assert!(
+        card_cancel
+            .read(&format!("{cache_cancel}/{cancel_pack}"))
+            .is_none(),
+        "canceled relayout must not run idle image decode for provisional page"
+    );
+    assert!(dev_cancel.task.background_build.is_none());
+
+    // 4. Even when resolve_place hits PlaceTarget::Keep (e.g. legacy SavedPlace::Page at page 0),
+    //    TypeRelayout must still commit its deferred pointer settings across sleep/reboot.
+    let card_keep = Card::blank();
+    card_keep.put("BOOKS/Long.epub", &epub("Long", 24, 409));
+    let mut dev_keep = touch_device(&card_keep);
+    dev_keep.touch(UiAction::OpenView(AppView::Library));
+    dev_keep.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_keep.touch(UiAction::ChapterNext);
+    }
+    let cache_keep = format!("READER/CACHE2/{}", card_keep.list("READER/CACHE2")[0]);
+    dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_keep.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_keep.delete(&format!("{cache_keep}/CONT.BIN"));
+    // Force OpenBook's LoadSection (after CloseOutDeparting writes/verifies X4PL) to capture
+    // SavedPlace::Unreadable so resolve_place later rereads POS.BIN as legacy SavedPlace::Page.
+    card_keep
+        .disk
+        .refuse_reads_with_magic_after_write(Some(*b"X4PL"), 1);
+    dev_keep.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_keep.run_queued();
+    assert!(dev_keep
+        .task
+        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id));
+    card_keep.disk.refuse_reads_with_magic(None);
+    for dir in card_keep.list("READER/PLACES") {
+        for name in card_keep.list(&format!("READER/PLACES/{dir}")) {
+            card_keep.delete(&format!("READER/PLACES/{dir}/{name}"));
+        }
+    }
+    let pos_salt = (display::WIDTH as u32 ^ display::HEIGHT as u32) ^ (800 ^ 480);
+    let legacy_pos = proto::nvm::PositionRecord {
+        chapter: 0,
+        screen: 0,
+    }
+    .encode(pos_salt);
+    card_keep.put_short(&format!("{cache_keep}/POS.BIN"), &legacy_pos);
+    for _ in 0..64 {
+        if !dev_keep
+            .task
+            .type_relayout_place_pending(dev_keep.host.type_relayout_request_id)
+        {
+            break;
+        }
+        dev_keep.step_background();
+    }
+    assert!(!dev_keep
+        .task
+        .type_relayout_place_pending(dev_keep.host.type_relayout_request_id));
+    dev_keep.settle();
+    assert_eq!(dev_keep.app.font_size, FontSize::Large);
+    assert!(
+        card_keep
+            .list("READER/PLACES")
+            .iter()
+            .all(|d| card_keep.list(&format!("READER/PLACES/{d}")).is_empty()),
+        "real PlaceTarget::Keep settlement must persist global state without creating per-book place files"
+    );
+    assert_eq!(
+        touch_device(&card_keep).app.font_size,
+        FontSize::Large,
+        "real PlaceTarget::Keep settlement must persist FontSize::Large across reboot"
+    );
+
+    // Stage a global-only retry record (simulating finish_relayout_pointer global write
+    // refusal under PlaceTarget::Keep): refusing sleep write retains pending state;
+    // same-book close_out_departing_book on a non-held page preserves pending_progress_global_only;
+    // lifting refusal allows sleep to flush global state WITHOUT creating a per-book place file.
+    let mut small_state = dev_keep.app;
+    small_state.font_size = FontSize::Small;
+    let small_record =
+        storage::task::record_for_persisted(&dev_keep.store, small_state.persisted());
+    dev_keep.task.pending_progress = Some(small_record);
+    dev_keep.task.pending_progress_global_only = true;
+    card_keep.disk.refuse_next_writes(u32::MAX);
+    assert!(!dev_keep
+        .task
+        .flush_pending_progress(&mut dev_keep.card, &mut dev_keep.store));
+    assert_eq!(dev_keep.task.pending_progress, Some(small_record));
+    assert!(dev_keep.task.pending_progress_global_only);
+    card_keep.disk.refuse_next_writes(0);
+    dev_keep.sleep();
+    assert!(
+        card_keep
+            .list("READER/PLACES")
+            .iter()
+            .all(|d| card_keep.list(&format!("READER/PLACES/{d}")).is_empty()),
+        "global-only retry must not create per-book place files"
+    );
+    let mut keep_rebooted = touch_device(&card_keep);
+    assert_eq!(keep_rebooted.app.font_size, FontSize::Small);
+
+    // Same-book OpenBook whose section load fails after close_out_departing_book must not clear
+    // an owed global-only retry (and must allow the next sleep/flush to persist it).
+    keep_rebooted.touch(UiAction::OpenView(AppView::Reading));
+    keep_rebooted.touch(UiAction::PageNext);
+    let departing_chapter = keep_rebooted.app.chapter;
+    let departing_page = keep_rebooted.app.page;
+    assert!(departing_page > 0);
+    for dir in card_keep.list("READER/PLACES") {
+        for name in card_keep.list(&format!("READER/PLACES/{dir}")) {
+            card_keep.delete(&format!("READER/PLACES/{dir}/{name}"));
+        }
+    }
+    for pos in ["POS.BIN", "POSA.BIN", "POSB.BIN"] {
+        card_keep.delete(&format!("{cache_keep}/{pos}"));
+    }
+    assert_eq!(
+        storage::book_build::load_position(&mut keep_rebooted.card, &keep_rebooted.store, 0),
+        None
+    );
+    let mut large_retry = keep_rebooted.app;
+    large_retry.font_size = FontSize::Large;
+    let large_retry_rec =
+        storage::task::record_for_persisted(&keep_rebooted.store, large_retry.persisted());
+    keep_rebooted.task.pending_progress = Some(large_retry_rec);
+    keep_rebooted.task.pending_progress_global_only = true;
+    card_keep.delete(&format!("{cache_keep}/CONT.BIN"));
+    for sec in card_keep.list(&format!("{cache_keep}/SECTIONS")) {
+        card_keep.delete(&format!("{cache_keep}/SECTIONS/{sec}"));
+    }
+    let long_len = card_keep.read("BOOKS/Long.epub").unwrap().len();
+    card_keep.delete("BOOKS/Long.epub");
+    card_keep.put("BOOKS/Long.epub", &vec![0u8; long_len]);
+    let mut med_ts = keep_rebooted.app.type_settings();
+    med_ts.size = FontSize::Medium;
+    let mut med_ptr = keep_rebooted.app.persisted();
+    med_ptr.font_size = FontSize::Medium as u8;
+    let fail_req = 940u32;
+    let fail_tag = app_core::loaded_request_tag(fail_req);
+    let log_fail = keep_rebooted.log.len();
+    keep_rebooted.host.latest_request = fail_req;
+    keep_rebooted.send(app_core::StorageCommand::OpenBook {
+        request_id: fail_req,
+        book_id: keep_rebooted.app.book_id,
+        index: 0,
+        catalog_epoch: Some(keep_rebooted.app.catalog_epoch),
+        chapter: keep_rebooted.app.chapter,
+        target_pages: keep_rebooted.app.page as u16,
+        type_settings: med_ts,
+        portrait: app_core::is_portrait(keep_rebooted.app.orientation),
+        previous: Some(keep_rebooted.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(med_ptr)),
+        resolve_place: false,
+        resume_at_start: true,
+    });
+    keep_rebooted.run_queued();
+    assert!(
+        keep_rebooted.log[log_fail..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenUnreadable { request_tag, .. }
+                if *request_tag == fail_tag
+        )),
+        "queued OpenBook after close_out_departing_book must emit tagged BookOpenUnreadable: {:?}",
+        &keep_rebooted.log[log_fail..]
+    );
+    assert_eq!(
+        storage::book_build::load_position(&mut keep_rebooted.card, &keep_rebooted.store, 0),
+        Some((departing_chapter, departing_page))
+    );
+    assert_eq!(
+        keep_rebooted.task.pending_progress,
+        Some(large_retry_rec),
+        "close_out_departing_book must not drop an owed global-only retry before StorePointer"
+    );
+    assert!(keep_rebooted.task.pending_progress_global_only);
+    keep_rebooted.sleep();
+    assert_eq!(touch_device(&card_keep).app.font_size, FontSize::Large);
+
+    // 5. A RefreshCatalog scan that bumps catalog_epoch while a deferred TypeRelayout
+    //    is in flight must retire that walk immediately (before step_background).
+    let card_scan = Card::blank();
+    card_scan.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 410));
+    let mut dev_scan = touch_device(&card_scan);
+    dev_scan.touch(UiAction::OpenView(AppView::Library));
+    dev_scan.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_scan.touch(UiAction::ChapterNext);
+    }
+    let cache_scan = format!("READER/CACHE2/{}", card_scan.list("READER/CACHE2")[0]);
+    dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_scan.delete(&format!("{cache_scan}/CONT.BIN"));
+    dev_scan.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_scan.run_queued();
+    assert!(dev_scan
+        .task
+        .type_relayout_place_pending(dev_scan.host.type_relayout_request_id));
+    card_scan.put("BOOKS/Beta.epub", &epub("Beta", 4, 411));
+    let log_before_scan = dev_scan.log.len();
+    dev_scan.run_refresh_dropping_scanned();
+    assert!(
+        dev_scan.task.background_build.is_none(),
+        "catalog scan bumping epoch must retire pending TypeRelayout walk"
+    );
+    assert!(dev_scan.log[log_before_scan..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed {
+            catalog_mismatch: true,
+            ..
+        }
+    )));
+    assert!(!dev_scan.log[log_before_scan..]
+        .iter()
+        .any(|e| matches!(e, LibraryEvent::Scanned { .. })));
+    dev_scan.settle();
+    assert!(dev_scan.host.type_relayout_request_id.is_none());
+    assert!(!dev_scan.app.touch_relayout_pending);
+    assert_eq!(dev_scan.app.font_size, FontSize::Medium);
+    dev_scan.touch(UiAction::OpenView(AppView::Library));
+    assert_eq!(dev_scan.app.view, AppView::Library);
+    dev_scan.sleep();
+    let scan_rebooted = touch_device(&card_scan);
+    assert_eq!(scan_rebooted.app.font_size, FontSize::Medium);
+
+    // 6. TypeRelayout requesting FontFamily::Custom while !custom_font_available must refuse
+    //    cleanly with BookOpenFailed rather than rendering Custom under Literata state.
+    let card_cf = Card::blank();
+    card_cf.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 412));
+    let mut dev_cf = touch_device(&card_cf);
+    dev_cf.touch(UiAction::OpenView(AppView::Library));
+    dev_cf.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let mut custom_pointer = dev_cf.app.persisted();
+    custom_pointer.font_family = display::font::FontFamily::Custom as u8;
+    let mut custom_ts = dev_cf.app.type_settings();
+    custom_ts.family = display::font::FontFamily::Custom;
+    let log_cf = dev_cf.log.len();
+    dev_cf.host.latest_request = 950;
+    dev_cf.send(app_core::StorageCommand::OpenBook {
+        request_id: 950,
+        book_id: dev_cf.app.book_id,
+        index: 0,
+        catalog_epoch: Some(dev_cf.app.catalog_epoch),
+        chapter: dev_cf.app.chapter,
+        target_pages: dev_cf.app.page as u16,
+        type_settings: custom_ts,
+        portrait: app_core::is_portrait(dev_cf.app.orientation),
+        previous: Some(dev_cf.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(custom_pointer)),
+        resolve_place: true,
+        resume_at_start: true,
+    });
+    dev_cf.settle();
+    assert!(dev_cf.log[log_cf..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed {
+            catalog_mismatch: false,
+            request_tag,
+            ..
+        } if *request_tag == app_core::loaded_request_tag(950)
+    )));
+    let log_cf_stale = dev_cf.log.len();
+    dev_cf.host.latest_request = 951;
+    dev_cf.send(app_core::StorageCommand::OpenBook {
+        request_id: 951,
+        book_id: dev_cf.app.book_id,
+        index: 0,
+        catalog_epoch: Some(dev_cf.app.catalog_epoch.wrapping_add(1)),
+        chapter: dev_cf.app.chapter,
+        target_pages: dev_cf.app.page as u16,
+        type_settings: custom_ts,
+        portrait: app_core::is_portrait(dev_cf.app.orientation),
+        previous: Some(dev_cf.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(custom_pointer)),
+        resolve_place: true,
+        resume_at_start: true,
+    });
+    dev_cf.settle();
+    assert!(dev_cf.log[log_cf_stale..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed {
+            catalog_mismatch: true,
+            catalog_epoch: Some(epoch),
+            request_tag,
+            ..
+        } if *request_tag == app_core::loaded_request_tag(951)
+            && *epoch == dev_cf.app.catalog_epoch
+    )));
+
+    // 7. An ordinary Library pick (book A -> book B) carrying FontFamily::Custom while
+    //    !custom_font_available must NOT be rejected by the same-book TypeRelayout guard.
+    let card_pick_cf = Card::blank();
+    card_pick_cf.put("BOOKS/Alpha.epub", &epub("Alpha", 4, 413));
+    card_pick_cf.put("BOOKS/Beta.epub", &epub("Beta", 4, 414));
+    let mut dev_pick_cf = touch_device(&card_pick_cf);
+    dev_pick_cf.touch(UiAction::OpenView(AppView::Library));
+    dev_pick_cf.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let book_a_ptr = dev_pick_cf.app.persisted();
+    let book_b_id = app_core::ReaderSource::sd(1).book_id();
+    let mut pick_custom_ts = dev_pick_cf.app.type_settings();
+    pick_custom_ts.family = display::font::FontFamily::Custom;
+    let mut pick_custom_ptr = book_a_ptr;
+    pick_custom_ptr.book_id = book_b_id;
+    pick_custom_ptr.font_family = display::font::FontFamily::Custom as u8;
+    let log_pick_cf = dev_pick_cf.log.len();
+    dev_pick_cf.host.latest_request = 951;
+    dev_pick_cf.send(app_core::StorageCommand::OpenBook {
+        request_id: 951,
+        book_id: book_b_id,
+        index: 1,
+        catalog_epoch: Some(dev_pick_cf.app.catalog_epoch),
+        chapter: 0,
+        target_pages: 0,
+        type_settings: pick_custom_ts,
+        portrait: app_core::is_portrait(dev_pick_cf.app.orientation),
+        previous: Some(book_a_ptr),
+        pointer: Some(app_core::PointerSettings::from_persisted(pick_custom_ptr)),
+        resolve_place: true,
+        resume_at_start: true,
+    });
+    dev_pick_cf.run_queued();
+    assert!(
+        dev_pick_cf.log[log_pick_cf..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::Loaded {
+                book_id,
+                request_tag,
+                ..
+            } if *book_id == book_b_id && *request_tag == app_core::loaded_request_tag(951)
+        )),
+        "Library pick must not hit the same-book TypeRelayout Custom guard: {:?}",
+        &dev_pick_cf.log[log_pick_cf..]
+    );
+}
+
+#[test]
+fn type_sheet_cache_probe_rejects_invalid_utf8_labels_and_bad_toc_offsets() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 423));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+
+    let portrait = app_core::is_portrait(device.app.orientation);
+    let ts = device.app.type_settings();
+    let index = usize::from(
+        ReaderSource::from_book_id(device.app.book_id)
+            .sd_index()
+            .unwrap(),
+    );
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        ts,
+        portrait,
+    ));
+
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let book_path = format!("{cache_dir}/BOOK.BIN");
+    let orig_book = card.read(&book_path).expect("complete BOOK.BIN");
+
+    // Corrupt title UTF-8 byte in BOOK.BIN while keeping header sizes intact.
+    let header_bytes: &[u8; proto::cache::BOOK_V2_HEADER_BYTES] = orig_book
+        [..proto::cache::BOOK_V2_HEADER_BYTES]
+        .try_into()
+        .unwrap();
+    let header = proto::cache::decode_book_v2_header(header_bytes).unwrap();
+    assert!(header.title_text_bytes > 0);
+    let title_at = proto::cache::BOOK_V2_HEADER_BYTES
+        + usize::from(header.section_count) * proto::cache::BOOK_V2_SECTION_RECORD_BYTES
+        + usize::from(header.toc_count) * proto::cache::TOC_RECORD_BYTES
+        + header.toc_text_bytes as usize;
+    let mut bad_utf8 = orig_book.clone();
+    bad_utf8[title_at] = 0xFF;
+    card.delete(&book_path);
+    card.put_short(&book_path, &bad_utf8);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "BOOK.BIN with invalid UTF-8 label must fail cache probe"
+    );
+
+    // Corrupt first TOC record's title offset (bytes 0..4) while keeping title_len valid.
+    assert!(header.toc_count > 0);
+    let toc_at = proto::cache::BOOK_V2_HEADER_BYTES
+        + usize::from(header.section_count) * proto::cache::BOOK_V2_SECTION_RECORD_BYTES;
+    let orig_toc =
+        proto::cache::decode_toc(&orig_book[toc_at..toc_at + proto::cache::TOC_RECORD_BYTES])
+            .unwrap();
+    assert!(orig_toc.title_len > 0);
+    let mut bad_toc = orig_book.clone();
+    bad_toc[toc_at..toc_at + 4].copy_from_slice(&(header.toc_text_bytes + 1).to_le_bytes());
+    card.delete(&book_path);
+    card.put_short(&book_path, &bad_toc);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "BOOK.BIN with out-of-bounds TOC offset must fail cache probe"
+    );
+
+    // Per-section mismatch check (#20): keep header.total_pages intact while shifting
+    // 1 page from section 0 to section 1 in BOOK.BIN so section files disagree 1-to-1.
+    assert!(header.section_count >= 2);
+    let rec0_at = proto::cache::BOOK_V2_HEADER_BYTES;
+    let rec1_at = rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES;
+    let mut rec0 = proto::cache::decode_book_v2_section(
+        &orig_book[rec0_at..rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    let mut rec1 = proto::cache::decode_book_v2_section(
+        &orig_book[rec1_at..rec1_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(rec0.page_count >= 2);
+    rec0.page_count -= 1;
+    rec1.start_page -= 1;
+    rec1.page_count += 1;
+    let mut mismatched_book = orig_book.clone();
+    proto::cache::encode_book_v2_section(
+        rec0,
+        &mut mismatched_book[rec0_at..rec0_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    proto::cache::encode_book_v2_section(
+        rec1,
+        &mut mismatched_book[rec1_at..rec1_at + proto::cache::BOOK_V2_SECTION_RECORD_BYTES],
+    )
+    .unwrap();
+    card.delete(&book_path);
+    card.put_short(&book_path, &mismatched_book);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "BOOK.BIN whose section record page_count disagrees with its section file must fail cache probe"
+    );
+
+    // Restore valid BOOK.BIN, then switch to Large so BOOK.BIN now describes Large while
+    // Medium's section files + CONT.BIN + valid BOOK.BIN labels/TOC remain on card -> hit!
+    card.delete(&book_path);
+    card.put_short(&book_path, &orig_book);
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        ts,
+        portrait,
+    ));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    device.touch(UiAction::DismissReadingOverlay);
+    let large_ts = device.app.type_settings();
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        ts,
+        portrait,
+    ));
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        large_ts,
+        portrait,
+    ));
+
+    // Delete BOOK.BIN while Medium/Large sections + CONT.BIN remain -> must fail both branches!
+    card.delete(&book_path);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "section-reindex hit must require readable source-matching BOOK.BIN labels/TOC"
+    );
+
+    // Restore Medium BOOK.BIN, then remove all section files -> BOOK.BIN alone without its
+    // section files must report false instead of skipping the open loading plate.
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(display::font::FontSize::Medium),
+    });
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        ts,
+        portrait,
+    ));
+    for sec in card.list(&format!("{cache_dir}/SECTIONS")) {
+        card.delete(&format!("{cache_dir}/SECTIONS/{sec}"));
+    }
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut device.card,
+            index,
+            &device.store,
+            ts,
+            portrait,
+        ),
+        "BOOK.BIN without its section files must not claim cache hit"
+    );
+}
+
+#[test]
+fn type_sheet_aborts_on_anchor_or_build_retry_exhaustion_and_toc_text_read_fault() {
+    use display::font::FontSize;
+
+    // 1. Exhausted anchor resolution (PLACE_READ_REFUSALS) must emit BookOpenFailed and restore
+    //    prior typography rather than committing deferred pointer settings without the saved place.
+    let card_anchor = Card::blank();
+    card_anchor.put("BOOKS/Long.epub", &epub("Long", 24, 430));
+    let mut dev_anchor = touch_device(&card_anchor);
+    dev_anchor.touch(UiAction::OpenView(AppView::Library));
+    dev_anchor.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        dev_anchor.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_anchor.touch(UiAction::ChapterNext);
+    }
+    let cache_anchor = format!("READER/CACHE2/{}", card_anchor.list("READER/CACHE2")[0]);
+    dev_anchor.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_anchor.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_anchor.delete(&format!("{cache_anchor}/CONT.BIN"));
+    card_anchor
+        .disk
+        .refuse_reads_with_magic_after_write(Some(*b"X4PL"), 1);
+    dev_anchor.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_anchor.run_queued();
+    let expected_tag = app_core::loaded_request_tag(
+        dev_anchor
+            .host
+            .type_relayout_request_id
+            .expect("relayout id"),
+    );
+    let log_before_anchor = dev_anchor.log.len();
+    for _ in 0..16 {
+        if !dev_anchor
+            .task
+            .type_relayout_place_pending(dev_anchor.host.type_relayout_request_id)
+        {
+            break;
+        }
+        dev_anchor.step_background();
+    }
+    assert!(!dev_anchor
+        .task
+        .type_relayout_place_pending(dev_anchor.host.type_relayout_request_id));
+    assert!(
+        dev_anchor.log[log_before_anchor..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                request_tag,
+                ..
+            } if *request_tag == expected_tag
+        )),
+        "anchor exhaustion must emit tagged BookOpenFailed, got {:?}",
+        &dev_anchor.log[log_before_anchor..]
+    );
+    assert!(
+        !dev_anchor.log[log_before_anchor..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::Loaded {
+                place_pending: false,
+                ..
+            }
+        ))
+    );
+    dev_anchor.settle();
+    card_anchor.disk.refuse_reads_with_magic(None);
+    assert_eq!(dev_anchor.app.font_size, FontSize::Medium);
+    assert!(!dev_anchor.app.touch_relayout_pending);
+    assert!(dev_anchor.task.pending_progress.is_none());
+    dev_anchor.sleep();
+    assert_eq!(touch_device(&card_anchor).app.font_size, FontSize::Medium);
+
+    // 2. Repeated BackgroundStep::Retry during an active progressive TypeRelayout must hit the
+    //    bounded relayout retry budget and emit BookOpenFailed instead of wedging sleep/relayout.
+    let card_build = Card::blank();
+    card_build.put("BOOKS/Long.epub", &epub("Long", 24, 431));
+    let mut dev_build = touch_device(&card_build);
+    dev_build.touch(UiAction::OpenView(AppView::Library));
+    dev_build.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..12 {
+        dev_build.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_build.touch(UiAction::ChapterNext);
+    }
+    let cache_build = format!("READER/CACHE2/{}", card_build.list("READER/CACHE2")[0]);
+    dev_build.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_build.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_build.delete(&format!("{cache_build}/CONT.BIN"));
+    dev_build.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_build.run_queued();
+    assert!(dev_build
+        .task
+        .type_relayout_place_pending(dev_build.host.type_relayout_request_id));
+    let build_tag = app_core::loaded_request_tag(
+        dev_build
+            .host
+            .type_relayout_request_id
+            .expect("relayout id"),
+    );
+    let log_before_build = dev_build.log.len();
+    for _ in 0..8 {
+        if !dev_build
+            .task
+            .type_relayout_place_pending(dev_build.host.type_relayout_request_id)
+        {
+            break;
+        }
+        card_build.disk.refuse_read_in(Some(0));
+        dev_build.step_background();
+    }
+    card_build.disk.refuse_read_in(None);
+    assert_eq!(dev_build.store.type_settings().size, FontSize::Medium);
+    assert!(!dev_build
+        .task
+        .type_relayout_place_pending(dev_build.host.type_relayout_request_id));
+    assert!(
+        dev_build.log[log_before_build..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                request_tag,
+                ..
+            } if *request_tag == build_tag
+        )),
+        "relayout build retry exhaustion must emit tagged BookOpenFailed, got {:?}",
+        &dev_build.log[log_before_build..]
+    );
+    dev_build.settle();
+    assert!(dev_build.task.background_build.is_none());
+    assert_eq!(dev_build.app.font_size, FontSize::Medium);
+    assert!(!dev_build.app.touch_relayout_pending);
+    dev_build.sleep();
+    assert_eq!(touch_device(&card_build).app.font_size, FontSize::Medium);
+
+    // 3. Read failure inside BOOK.BIN's TOC text table must be rejected by target_layout_cached
+    //    even when title/author label byte counts are zero.
+    let card_toc = Card::blank();
+    card_toc.put("BOOKS/ManyChapters.epub", &epub("A", 120, 432));
+    let mut dev_toc = touch_device(&card_toc);
+    dev_toc.touch(UiAction::OpenView(AppView::Library));
+    dev_toc.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let cache_toc = format!("READER/CACHE2/{}", card_toc.list("READER/CACHE2")[0]);
+    let toc_book_path = format!("{cache_toc}/BOOK.BIN");
+    let orig_toc_book = card_toc.read(&toc_book_path).expect("complete BOOK.BIN");
+    let hdr_bytes: &[u8; proto::cache::BOOK_V2_HEADER_BYTES] = orig_toc_book
+        [..proto::cache::BOOK_V2_HEADER_BYTES]
+        .try_into()
+        .unwrap();
+    let mut toc_hdr = proto::cache::decode_book_v2_header(hdr_bytes).unwrap();
+    assert!(
+        toc_hdr.toc_text_bytes > 512,
+        "test requires TOC text spanning multiple 512-byte sectors"
+    );
+    toc_hdr.title_text_bytes = 0;
+    toc_hdr.author_text_bytes = 0;
+    let mut zero_label_book = orig_toc_book.clone();
+    proto::cache::encode_book_v2_header(
+        toc_hdr,
+        &mut zero_label_book[..proto::cache::BOOK_V2_HEADER_BYTES],
+    )
+    .unwrap();
+    zero_label_book.truncate(proto::cache::book_v2_cache_size(toc_hdr));
+    let toc_text_end = proto::cache::book_v2_title_offset(toc_hdr);
+    let toc_text_start = toc_text_end - toc_hdr.toc_text_bytes as usize;
+    let toc_sector_start = toc_text_start.next_multiple_of(512);
+    assert!(
+        toc_sector_start + 512 <= toc_text_end,
+        "aligned 512-byte sector must lie strictly within TOC text"
+    );
+    assert!(
+        !zero_label_book.windows(4).any(|w| w == b"QQQQ"),
+        "sentinel magic must appear only inside injected TOC text sector"
+    );
+    zero_label_book[toc_sector_start..toc_sector_start + 512].fill(b'Q');
+    card_toc.delete(&toc_book_path);
+    card_toc.put_short(&toc_book_path, &zero_label_book);
+
+    let portrait = app_core::is_portrait(dev_toc.app.orientation);
+    let ts = dev_toc.app.type_settings();
+    let idx_toc = usize::from(
+        ReaderSource::from_book_id(dev_toc.app.book_id)
+            .sd_index()
+            .unwrap(),
+    );
+    assert!(storage::book_build::target_layout_cached(
+        &mut dev_toc.card,
+        idx_toc,
+        &dev_toc.store,
+        ts,
+        portrait,
+    ));
+    card_toc.disk.refuse_reads_with_magic(Some(*b"QQQQ"));
+    let hit = storage::book_build::target_layout_cached(
+        &mut dev_toc.card,
+        idx_toc,
+        &dev_toc.store,
+        ts,
+        portrait,
+    );
+    card_toc.disk.refuse_reads_with_magic(None);
+    assert!(
+        !hit,
+        "target_layout_cached must fail when reading a sector strictly inside TOC text fails"
+    );
+    assert!(storage::book_build::target_layout_cached(
+        &mut dev_toc.card,
+        idx_toc,
+        &dev_toc.store,
+        ts,
+        portrait,
+    ));
+}
+
+#[test]
+fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recovery() {
+    use app_core::touch::{SwipePolicy, TouchModal};
+    use app_core::RefreshPlanner;
+    use display::font::{FontSize, LineSpacing};
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 423));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+
+    // Turn several pages into the book so anchor resolution has non-zero position to preserve.
+    for _ in 0..4 {
+        device.touch(UiAction::PageNext);
+    }
+    let page_before = device.app.page;
+    let total_medium = device.app.sd_total_pages;
+    assert!(page_before > 0);
+    assert!(total_medium > 5);
+    let expected_anchor = device.store.anchor_for_global_page(page_before).unwrap();
+
+    // Open TouchHub -> Aa -> TouchTypeSheet.
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+    // Refused close-out preserves pre-edit settings without mutating disk pointer.
+    let pre_fail_size = device.app.font_size;
+    card.disk.refuse_next_writes(u32::MAX);
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::LineSpacing,
+        value: SettingValue::LineSpacing(LineSpacing::Relaxed),
+    });
+    card.disk.refuse_next_writes(0);
+    assert_eq!(device.app.font_size, pre_fail_size);
+    assert_eq!(device.app.line_spacing, LineSpacing::Normal);
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+    let portrait = app_core::is_portrait(device.app.orientation);
+    let medium_settings = device.app.type_settings();
+    let index = usize::from(
+        ReaderSource::from_book_id(device.app.book_id)
+            .sd_index()
+            .unwrap(),
+    );
+
+    let mut planner = RefreshPlanner::new();
+    let sheet_req = device.app.render_request(RenderKind::Page);
+    planner.record_render(sheet_req, display::epd::RefreshMode::Fast);
+
+    let mut large_app = device.app.apply_input(
+        app_core::ReducerContext::new(1, 3),
+        InputEvent::Touch {
+            action: UiAction::SetSetting {
+                key: SettingKey::FontSize,
+                value: SettingValue::FontSize(FontSize::Large),
+            },
+            frame_epoch: 1,
+        },
+    );
+    large_app.set_touch_relayout_pending(true);
+    let large_settings = large_app.type_settings();
+
+    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout produces pending plate + Close-only HitMap.
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        medium_settings,
+        portrait,
+    ));
+    assert!(!storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        large_settings,
+        portrait,
+    ));
+    let large_cmd = app_core::storage_command_for_transition(&device.app, &large_app, 901).unwrap();
+    let plate = storage::views::open_loading_plate_request_for_touch_display(
+        &large_cmd,
+        &mut device.card,
+        &device.store,
+        &planner,
+        false,
+    );
+    let plate_req = match plate {
+        storage::views::OpenPlate::TypeRelayout {
+            request,
+            request_id: 901,
+        } => request,
+        other => panic!("expected OpenPlate::TypeRelayout, got {other:?}"),
+    };
+    assert!(plate_req.reading_overlay.is_touch_type_sheet());
+    assert!(plate_req.touch_reading_hub.relayout_pending());
+
+    // Render pending plate and verify Close-only HitMap.
+    let mut fb = Framebuffer::new();
+    let mut map = HitMap::EMPTY;
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        plate_req,
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.modal, TouchModal::TypeSheet);
+    assert_eq!(map.swipe, SwipePolicy::NONE);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+
+    // The old page may no longer be resident. The pending transaction must
+    // still expose Close, but an ordinary loading plate must stay fail-closed.
+    let missing_page = app_core::RenderRequest {
+        page: u32::MAX,
+        ..plate_req
+    };
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        missing_page,
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.modal, TouchModal::TypeSheet);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+    assert!(storage::views::render_sd_reading_while_with_hit_map(
+        &mut fb,
+        app_core::RenderRequest {
+            reading_overlay: ReadingOverlay::None,
+            ..missing_page
+        },
+        &device.store,
+        || true,
+        &mut map,
+    ));
+    assert_eq!(map.len(), 0);
+
+    // If dismissed before display flushes the plate, OpenPlate::None skips the plate!
+    assert_eq!(
+        storage::views::open_loading_plate_request_for_touch_display(
+            &large_cmd,
+            &mut device.card,
+            &device.store,
+            &planner,
+            true,
+        ),
+        storage::views::OpenPlate::None
+    );
+
+    // 1. Perform the real relayout (FontSize::Large -> LineSpacing::Relaxed) on FAT disk and verify anchor preservation.
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(display::font::FontSize::Large),
+    });
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    assert!(!device.app.touch_relayout_pending);
+    assert!(device.app.sd_total_pages > total_medium);
+    let large_page = device.app.page;
+    let large_anchor = device.store.anchor_for_global_page(large_page).unwrap();
+    assert_eq!(large_anchor.spine, expected_anchor.spine);
+    assert!(large_anchor <= expected_anchor);
+    assert!(
+        large_page + 1 >= device.app.sd_total_pages
+            || device
+                .store
+                .anchor_for_global_page(large_page + 1)
+                .is_some_and(|next| next > expected_anchor),
+        "relayout landing page must contain expected_anchor"
+    );
+
+    // Flipping back to Medium finds its complete section cache -> target_layout_cached == true -> OpenPlate::None!
+    assert!(storage::book_build::target_layout_cached(
+        &mut device.card,
+        index,
+        &device.store,
+        medium_settings,
+        portrait,
+    ));
+    let mut back_planner = RefreshPlanner::new();
+    back_planner.record_render(
+        device.app.render_request(RenderKind::Page),
+        display::epd::RefreshMode::Fast,
+    );
+    let back_to_medium_cmd = app_core::StorageCommand::OpenBook {
+        request_id: 902,
+        book_id: device.app.book_id,
+        index: index as u16,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: device.app.chapter,
+        target_pages: large_page as u16,
+        type_settings: medium_settings,
+        portrait,
+        previous: Some(device.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(
+            device.app.persisted(),
+        )),
+        resolve_place: true,
+        resume_at_start: true,
+    };
+    assert_eq!(
+        storage::views::open_loading_plate_request_for_touch_display(
+            &back_to_medium_cmd,
+            &mut device.card,
+            &device.store,
+            &back_planner,
+            false,
+        ),
+        storage::views::OpenPlate::None
+    );
+
+    // Valid edit + reboot persistence: remapped position and type settings persist cleanly
+    // with no persisted modal/pending flags.
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Small),
+    });
+    let small_page = device.app.page;
+    assert_eq!(device.app.font_size, FontSize::Small);
+    device.sleep();
+
+    let mut rebooted = touch_device(&card);
+    assert_eq!(rebooted.app.font_size, FontSize::Small);
+    assert_eq!(rebooted.app.reading_overlay, ReadingOverlay::None);
+    assert!(!rebooted.app.touch_relayout_pending);
+    rebooted.touch(UiAction::OpenView(AppView::Reading));
+    assert_eq!(rebooted.app.page, small_page);
+
+    // Unreadable EPUB/content on an uncached layout routes to unreadable recovery and rolls back type settings.
+    let mut faulty = touch_device(&card);
+    faulty.touch(UiAction::OpenView(AppView::Reading));
+    faulty.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    faulty.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    let epub_len = card.read("BOOKS/Alpha.epub").expect("epub on card").len();
+    card.delete("BOOKS/Alpha.epub");
+    card.put("BOOKS/Alpha.epub", &vec![0u8; epub_len]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    faulty.touch(UiAction::SetSetting {
+        key: SettingKey::LineSpacing,
+        value: SettingValue::LineSpacing(LineSpacing::Compact),
+    });
+    assert!(faulty.app.book_unreadable());
+    assert_eq!(faulty.app.line_spacing, LineSpacing::Normal);
+    assert_eq!(faulty.app.reading_overlay, ReadingOverlay::None);
+    assert!(!faulty.app.touch_relayout_pending);
+
+    // Truncated header-only BOOK.BIN (without complete sections) must report false cleanly.
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    for sec in card.list(&format!("{cache_dir}/SECTIONS")) {
+        card.delete(&format!("{cache_dir}/SECTIONS/{sec}"));
+    }
+    let book_path = format!("{cache_dir}/BOOK.BIN");
+    let full_book = card.read(&book_path).expect("complete BOOK.BIN");
+    assert!(full_book.len() > proto::cache::BOOK_V2_HEADER_BYTES);
+    card.delete(&book_path);
+    card.put(&book_path, &full_book[..proto::cache::BOOK_V2_HEADER_BYTES]);
+    assert!(
+        !storage::book_build::target_layout_cached(
+            &mut rebooted.card,
+            index,
+            &rebooted.store,
+            rebooted.app.type_settings(),
+            portrait,
+        ),
+        "header-only BOOK.BIN without body or section files must not claim cache hit"
+    );
+}
+
+#[test]
+fn type_relayout_post_stage_abort_restores_layout_and_handles_unreadable_rollback() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    // 1. Readable rollback: after provisional Large Loaded, build exhaustion must restore
+    //    ReaderStore to Medium + outgoing page so rendering shows Page, not Loading Plate.
+    let card_ok = Card::blank();
+    card_ok.put("BOOKS/Long.epub", &epub("Long", 24, 434));
+    let mut dev_ok = touch_device(&card_ok);
+    dev_ok.touch(UiAction::OpenView(AppView::Library));
+    dev_ok.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        dev_ok.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_ok.touch(UiAction::ChapterNext);
+    }
+    let old_page = dev_ok.app.page;
+    let cache_ok = format!("READER/CACHE2/{}", card_ok.list("READER/CACHE2")[0]);
+    dev_ok.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_ok.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_ok.delete(&format!("{cache_ok}/CONT.BIN"));
+    dev_ok.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_ok.run_queued();
+    let tag_ok = app_core::loaded_request_tag(
+        dev_ok
+            .host
+            .type_relayout_request_id
+            .expect("active relayout request"),
+    );
+    let log_ok = dev_ok.log.len();
+    for _ in 0..8 {
+        if !dev_ok
+            .task
+            .type_relayout_place_pending(dev_ok.host.type_relayout_request_id)
+        {
+            break;
+        }
+        card_ok.disk.refuse_read_in(Some(0));
+        dev_ok.step_background();
+    }
+    card_ok.disk.refuse_read_in(None);
+    assert!(dev_ok.log[log_ok..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed { request_tag, .. } if *request_tag == tag_ok
+    )));
+    dev_ok.settle();
+    assert_eq!(dev_ok.app.font_size, FontSize::Medium);
+    assert_eq!(dev_ok.app.page, old_page);
+    assert!(!dev_ok.app.book_unreadable());
+    assert_eq!(dev_ok.store.type_settings().size, FontSize::Medium);
+    let req_ok = dev_ok.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(req_ok, &dev_ok.store));
+    assert!(old_page > 0);
+    dev_ok.touch(UiAction::DismissReadingOverlay);
+    assert_eq!(dev_ok.app.reading_overlay, ReadingOverlay::None);
+    for _ in 0..old_page {
+        dev_ok.touch(UiAction::PagePrev);
+    }
+    assert_eq!(dev_ok.app.page, 0);
+    dev_ok.sleep();
+    let rebooted_ok = touch_device(&card_ok);
+    assert_eq!(rebooted_ok.app.page, 0);
+
+    // 2. Unreadable rollback: if restoring the outgoing layout also fails after retries exhaust,
+    //    storage must emit BookOpenUnreadable and Error rendering (no loading plate).
+    let card_bad = Card::blank();
+    card_bad.put("BOOKS/Long.epub", &epub("Long", 24, 435));
+    let mut dev_bad = touch_device(&card_bad);
+    dev_bad.touch(UiAction::OpenView(AppView::Library));
+    dev_bad.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        dev_bad.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        dev_bad.touch(UiAction::ChapterNext);
+    }
+    let cache_bad = format!("READER/CACHE2/{}", card_bad.list("READER/CACHE2")[0]);
+    dev_bad.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    dev_bad.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card_bad.delete(&format!("{cache_bad}/CONT.BIN"));
+    dev_bad.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    dev_bad.run_queued();
+    let tag_bad = app_core::loaded_request_tag(
+        dev_bad
+            .host
+            .type_relayout_request_id
+            .expect("active relayout request"),
+    );
+    // Wipe sections and corrupt the EPUB before the final retry so rollback reload also fails.
+    for sec in card_bad.list(&format!("{cache_bad}/SECTIONS")) {
+        card_bad.delete(&format!("{cache_bad}/SECTIONS/{sec}"));
+    }
+    card_bad.delete(&format!("{cache_bad}/BOOK.BIN"));
+    let epub_len = card_bad.read("BOOKS/Long.epub").unwrap().len();
+    card_bad.delete("BOOKS/Long.epub");
+    card_bad.put("BOOKS/Long.epub", &vec![0u8; epub_len]);
+    let log_bad = dev_bad.log.len();
+    for _ in 0..8 {
+        if !dev_bad
+            .task
+            .type_relayout_place_pending(dev_bad.host.type_relayout_request_id)
+        {
+            break;
+        }
+        card_bad.disk.refuse_read_in(Some(0));
+        dev_bad.step_background();
+    }
+    card_bad.disk.refuse_read_in(None);
+    assert!(dev_bad.log[log_bad..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenUnreadable { request_tag, .. } if *request_tag == tag_bad
+    )));
+    dev_bad.settle();
+    assert!(dev_bad.app.book_unreadable());
+    assert_eq!(dev_bad.app.font_size, FontSize::Medium);
+    let err_req = dev_bad.app.render_request(app_core::RenderKind::Page);
+    assert!(err_req.book_unreadable());
+    assert!(!storage::views::reader_shows_plate(err_req, &dev_bad.store));
+}
+
+#[test]
+fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 28, 436));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..27 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    let relayout_id = device
+        .host
+        .type_relayout_request_id
+        .expect("active relayout request");
+    let tag = app_core::loaded_request_tag(relayout_id);
+    assert!(device.task.type_relayout_place_pending(Some(relayout_id)));
+
+    // Probe how many background steps reach the target anchor cleanly so we can
+    // remove the active layout's section 000 (S<layout>000.BIN) right before that step.
+    let probe_card = Card::blank();
+    probe_card.put("BOOKS/Long.epub", &epub("Long", 28, 436));
+    let mut probe = touch_device(&probe_card);
+    probe.touch(UiAction::OpenView(AppView::Library));
+    probe.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..27 {
+        probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        probe.touch(UiAction::ChapterNext);
+    }
+    let probe_cache = format!("READER/CACHE2/{}", probe_card.list("READER/CACHE2")[0]);
+    probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    probe_card.delete(&format!("{probe_cache}/CONT.BIN"));
+    probe.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    probe.run_queued();
+    let probe_tag = app_core::loaded_request_tag(
+        probe
+            .host
+            .type_relayout_request_id
+            .expect("probe relayout request"),
+    );
+    let mut resolve_step = None;
+    for step_idx in 0..32 {
+        let log_before = probe.log.len();
+        probe.step_background();
+        if probe.log[log_before..].iter().any(|e| {
+            matches!(
+                e,
+                LibraryEvent::Loaded {
+                    position: Some(_),
+                    place_pending: false,
+                    request_tag,
+                    ..
+                } if *request_tag == probe_tag
+            )
+        }) {
+            assert_ne!(
+                probe.host.last_background_build_step,
+                Some(storage::book_build::BackgroundStep::Abandoned)
+            );
+            resolve_step = Some(step_idx);
+            break;
+        }
+    }
+    let resolve_step = resolve_step.expect("probe should reach target anchor");
+
+    // Step until resolve_step, deleting the active layout's section 0 right before that step
+    // so reloading provisional reader_page 0 fails and leaves step == Abandoned while Moved settles.
+    let mut sec0 = heapless::String::<16>::new();
+    proto::cache::section_file_name(device.store.layout_key(), 0, &mut sec0);
+    let sec0_name = sec0.as_str().to_string();
+    let mut deleted_sec0 = false;
+    for step_idx in 0..=resolve_step {
+        if step_idx == resolve_step {
+            let secs = card.list(&format!("{cache}/SECTIONS"));
+            assert!(
+                secs.contains(&sec0_name),
+                "expected active section 0 file {sec0_name} in {secs:?}"
+            );
+            card.delete(&format!("{cache}/SECTIONS/{sec0_name}"));
+            deleted_sec0 = true;
+        }
+        let log_before = device.log.len();
+        device.step_background();
+        if let Some(target) = device.log[log_before..].iter().find_map(|e| match e {
+            LibraryEvent::Loaded {
+                position: Some(target),
+                place_pending: false,
+                request_tag,
+                ..
+            } if *request_tag == tag => Some(*target),
+            _ => None,
+        }) {
+            assert!(deleted_sec0);
+            assert_eq!(
+                device.host.last_background_build_step,
+                Some(storage::book_build::BackgroundStep::Abandoned)
+            );
+            assert!(!card.list(&format!("{cache}/SECTIONS")).contains(&sec0_name));
+            assert!(!device.store.covers_global_page(0, 0));
+            assert!(device.task.background_build.is_none());
+            assert!(device.store.covers_global_page(0, target));
+            device.settle();
+            assert!(!device.app.book_unreadable());
+            assert_eq!(device.app.font_size, FontSize::Large);
+            assert_eq!(touch_device(&card).app.font_size, FontSize::Large);
+            return;
+        }
+    }
+    panic!("expected PlaceOutcome::Moved(target) to settle even if build step ended Abandoned");
+}
+
+#[test]
+fn relayout_unreadable_place_outcome_tries_outgoing_layout_before_error() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 437));
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let old_page = device.app.page;
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    let tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active relayout request"),
+    );
+
+    // Let background build resolve the target page offset on BOOK.BIN / end walk, then
+    // temporarily delete the non-0000 target section? Easier: wipe the sections directory and
+    // finish the build cleanly up to target, wait until PlaceTarget::Page resolves, or corrupt
+    // Large sections by refusing the Large target section magic reads only? No: remove the
+    // non-resident target section before the resolve slice? Actually deleting SECTIONS and
+    // calling step_background once with a finished resume would still read EPUB; refusing writes
+    // causes section rebuilds to fail, making Large unreadable during settle_on_a_readable_page!
+    let log_before = device.log.len();
+    for _ in 0..32 {
+        if !device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id)
+        {
+            break;
+        }
+        // Delete sections and fail card writes during settle_on_a_readable_page once Large walk finishes
+        // or once target section becomes resolvable via missing section files.
+        let mut secs = card.list(&format!("{cache}/SECTIONS"));
+        secs.sort();
+        if secs.len() > 1 {
+            for s in secs {
+                card.delete(&format!("{cache}/SECTIONS/{s}"));
+            }
+            // Refuse only the two Large write attempts inside resolve_pending_place
+            // (target load + page 0 fallback -> PlaceOutcome::Unreadable), leaving
+            // abort_relayout_resolution's outgoing Medium reload able to write and succeed.
+            card.disk.refuse_next_writes(2);
+            device.step_background();
+            card.disk.refuse_next_writes(0);
+            break;
+        }
+        device.step_background();
+    }
+    assert!(
+        device.log[log_before..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenFailed {
+                catalog_mismatch: false,
+                request_tag,
+                ..
+            } if *request_tag == tag
+        )),
+        "PlaceOutcome::Unreadable during TypeRelayout must recover readable Medium layout with BookOpenFailed, got {:?}",
+        &device.log[log_before..]
+    );
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Medium);
+    assert_eq!(device.app.page, old_page);
+    assert!(!device.app.book_unreadable());
+    assert_eq!(device.store.type_settings().size, FontSize::Medium);
+}
+
+#[test]
+fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::{FontFamily, FontSize};
+
+    let card = Card::blank();
+    card.put("BOOKS/Long.epub", &epub("Long", 24, 438));
+    // Install a valid custom font pack via existing helper or put minimal valid font pack?
+    // Even without a full font pack on disk, we can arm custom_font_available on store + app,
+    // enqueue the deferred Custom size relayout, then trigger RefreshCatalog with write refusal
+    // (where load_custom_font_manifest sees no FONTS/ pack on card -> custom_font_available = false).
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    device.store.set_custom_font(Some("CustomTest"), 1, &[]);
+    device.app.custom_font_available = true;
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontFamily,
+        value: SettingValue::FontFamily(FontFamily::Custom),
+    });
+    let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    card.delete(&format!("{cache}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    let tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active Custom relayout"),
+    );
+    assert!(device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+
+    // Stage pending progress + refuse writes so RefreshCatalog fails scan_books_after_flush!
+    device.task.pending_progress = Some(storage::task::record_for_persisted(
+        &device.store,
+        device.app.persisted(),
+    ));
+    let log_before = device.log.len();
+    card.disk.refuse_next_writes(u32::MAX);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_writes(0);
+
+    assert!(!device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert!(device.task.background_build.is_none());
+    assert!(
+        device.log[log_before..].iter().any(|e| matches!(
+            e,
+            LibraryEvent::BookOpenUnreadable { request_tag, .. } if *request_tag == tag
+        )),
+        "RefreshCatalog losing custom font must retire Custom relayout even if flush refuses: {:?}",
+        &device.log[log_before..]
+    );
+    device.settle();
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+    assert_eq!(device.app.font_size, FontSize::Medium);
+    assert!(device.app.book_unreadable());
+    let req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+}
+
+#[test]
+fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_rollback() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 20, 438));
+    card.put("BOOKS/Beta.epub", &epub("Beta", 6, 439));
+    let mut device = touch_device(&card);
+
+    // Pre-warm Beta so its ordinary pick later tests ReadOnly + StorePointer refusal cleanly.
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 1,
+        toggle_expand: false,
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+
+    // Open Alpha, move well inside the book, and pre-cache both Large and Medium layouts.
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let alpha_id = device.app.book_id;
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Large);
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Medium),
+    });
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Medium);
+
+    // Fail the global state write (MGST) on a synchronous cached Medium -> Large relayout.
+    card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    card.disk.refuse_writes_with_magic(None);
+    assert_eq!(device.app.book_id, alpha_id);
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert!(device.task.pending_progress.is_some());
+    assert!(device.task.pending_progress_global_only);
+
+    // Trigger a second Type edit from the same held page whose background build exhausts retries
+    // and rolls back to Large: close_out must flush the global-only pointer rather than drop it.
+    let alpha_dir = card
+        .list("READER/CACHE2")
+        .into_iter()
+        .map(|d| format!("READER/CACHE2/{d}"))
+        .find(|d| {
+            card.list(d).contains(&"CONT.BIN".to_string())
+                && card.list(&format!("{d}/SECTIONS")).len() > 8
+        })
+        .expect("Alpha cache directory");
+    card.delete(&format!("{alpha_dir}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Small),
+    });
+    device.run_queued();
+    let rollback_tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active Small relayout"),
+    );
+    let log_rb = device.log.len();
+    for _ in 0..8 {
+        if !device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id)
+        {
+            break;
+        }
+        card.disk.refuse_read_in(Some(0));
+        device.step_background();
+    }
+    card.disk.refuse_read_in(None);
+    assert!(device.log[log_rb..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed { request_tag, .. } if *request_tag == rollback_tag
+    )));
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Large);
+    device.sleep();
+    assert_eq!(touch_device(&card).app.font_size, FontSize::Large);
+
+    // Ordinary Library pick whose StorePointer write fails must stay in normal progress mode.
+    let mut ord = touch_device(&card);
+    ord.touch(UiAction::OpenView(AppView::Library));
+    card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+    ord.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 1,
+        toggle_expand: false,
+    });
+    card.disk.refuse_writes_with_magic(None);
+    assert!(ord.task.pending_progress.is_some());
+    assert!(!ord.task.pending_progress_global_only);
+}

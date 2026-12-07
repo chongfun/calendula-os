@@ -32,7 +32,8 @@ use static_cell::ConstStaticCell;
 use storage::book_build::{self, ReaderCacheScratch};
 use storage::task::OwedRescan;
 use storage::views::{
-    open_loading_plate_request, rescan_plate_request, sleep_request_from_saved_state,
+    open_loading_plate_request_for_touch_display, rescan_plate_request,
+    sleep_request_from_saved_state, OpenPlate,
 };
 
 static EPUB_TAIL: ConstStaticCell<[u8; READER_TAIL_SCRATCH]> =
@@ -173,8 +174,11 @@ pub async fn run(
                         place_held_display_event(),
                         owed_work_due(
                             due,
-                            storage_task
-                                .background_attempts(sd_library, refresh_planner.last_request()),
+                            storage_task.background_attempts_for(
+                                sd_library,
+                                refresh_planner.last_request(),
+                                fw_common::active_type_relayout_request_id(),
+                            ),
                         ),
                     ),
                 )
@@ -264,7 +268,13 @@ pub async fn run(
                         );
                     }
                 }
-                Some(OwedWork::BuildSlice) if !fw_common::background_work_deferred_by_touch() => {
+                Some(OwedWork::BuildSlice)
+                    if !fw_common::background_work_deferred_by_contact()
+                        && (!fw_common::type_relayout_work_pending()
+                            || storage_task.type_relayout_place_pending(
+                                fw_common::active_type_relayout_request_id(),
+                            )) =>
+                {
                     storage_task.background_step(
                         &mut crate::sd_session::card(&mut sdmmc_bus),
                         &mut FwHost,
@@ -793,7 +803,7 @@ pub async fn run(
                             req.frontlight_brightness = brightness;
                             req.frontlight_warmth = warmth;
                         }
-                        held_restore.hold(req);
+                        held_restore.hold(sanitize_held_restore_request(req));
                     }
                 } else {
                     bench_log!(
@@ -817,7 +827,7 @@ pub async fn run(
                         // Even a failed sleep-frame flush leaves the old
                         // display invalidated (and possibly partially painted).
                         // Reinitialize and repaint before enabling row taps.
-                        held_restore.hold(req);
+                        held_restore.hold(sanitize_held_restore_request(req));
                     }
                     send_display_event(&DisplayEvent::SleepFailed);
                     send_required_power_event(PowerEvent::DisplaySleepFailed(generation)).await;
@@ -853,27 +863,78 @@ pub async fn run(
                     )
                     .is_some_and(|open| !matches!(open.next(), OpenAction::Refuse { .. }));
                     if refresh_planner.screen_on() && will_stage {
-                        if let Some(loading_request) =
-                            open_loading_plate_request(&command, sd_library, &refresh_planner)
-                        {
-                            crate::views::render_with_hit_map(
-                                fb,
-                                loading_request,
-                                sd_library,
-                                hit_map,
-                            );
-                            let _ = shown_has_images;
-                            shown_has_images = false;
-                            flush_plate(
-                                &mut epd,
-                                fb,
-                                prev_fb,
-                                &mut refresh_planner,
-                                loading_request,
-                                hit_map,
-                                PlateMode::Standard,
-                            )
-                            .await;
+                        let relayout_dismissed = matches!(
+                            command,
+                            StorageCommand::OpenBook { request_id, .. }
+                                if fw_common::is_type_relayout_dismissed(request_id)
+                        );
+                        match open_loading_plate_request_for_touch_display(
+                            &command,
+                            &mut crate::sd_session::card(&mut sdmmc_bus),
+                            sd_library,
+                            &refresh_planner,
+                            relayout_dismissed,
+                        ) {
+                            OpenPlate::BookOpen(loading_request) => {
+                                crate::views::render_with_hit_map(
+                                    fb,
+                                    loading_request,
+                                    sd_library,
+                                    hit_map,
+                                );
+                                let _ = shown_has_images;
+                                shown_has_images = false;
+                                flush_plate(
+                                    &mut epd,
+                                    fb,
+                                    prev_fb,
+                                    &mut refresh_planner,
+                                    loading_request,
+                                    hit_map,
+                                    PlateMode::Standard,
+                                )
+                                .await;
+                            }
+                            OpenPlate::TypeRelayout {
+                                request: loading_request,
+                                request_id,
+                            } => {
+                                let (_, shows_images) = crate::views::pending_type_plate_reads_card(
+                                    loading_request,
+                                    sd_library,
+                                );
+                                if !render_reader_from_card(
+                                    &mut sdmmc_bus,
+                                    fb,
+                                    loading_request,
+                                    sd_library,
+                                    font_metrics,
+                                    &mut storage_task.epub_scratch,
+                                    shows_images,
+                                    hit_map,
+                                ) {
+                                    crate::views::render_with_hit_map(
+                                        fb,
+                                        loading_request,
+                                        sd_library,
+                                        hit_map,
+                                    );
+                                }
+                                if !fw_common::is_type_relayout_dismissed(request_id) {
+                                    shown_has_images = shows_images;
+                                    flush_plate(
+                                        &mut epd,
+                                        fb,
+                                        prev_fb,
+                                        &mut refresh_planner,
+                                        loading_request,
+                                        hit_map,
+                                        PlateMode::TypeRelayout(request_id),
+                                    )
+                                    .await;
+                                }
+                            }
+                            OpenPlate::None => {}
                         }
                     }
                     let portrait = last_portrait(&refresh_planner);
@@ -940,6 +1001,17 @@ enum PlateMode {
     Standard,
     RescanStart(u32),
     RescanProgress(u32),
+    TypeRelayout(u32),
+}
+
+fn sanitize_held_restore_request(mut req: RenderRequest) -> RenderRequest {
+    if req.touch_reading_hub.relayout_pending() {
+        req.touch_reading_hub = req.touch_reading_hub.with_relayout_pending(false);
+        if req.reading_overlay.is_touch_type_sheet() {
+            req.reading_overlay = app_core::ReadingOverlay::None;
+        }
+    }
+    req
 }
 
 async fn flush_plate(
@@ -958,6 +1030,9 @@ async fn flush_plate(
         }
         PlateMode::RescanProgress(request_id) => {
             fw_common::publish_touch_frame_for_rescan_plate(map, request_id, true)
+        }
+        PlateMode::TypeRelayout(request_id) => {
+            fw_common::publish_touch_frame_for_type_relayout(map, request_id)
         }
     };
     let mode = refresh_planner.mode_for_frame(request, false);
@@ -1078,7 +1153,14 @@ fn render_reader_from_card(
     if request.view != AppView::Reading || !ReaderSource::from_book_id(request.book_id).is_sd() {
         return false;
     }
-    let custom = request.font_family == display::font::FontFamily::Custom
+    let custom_family = if request.reading_overlay.is_touch_type_sheet()
+        && request.touch_reading_hub.relayout_pending()
+    {
+        sd_library.type_settings().family
+    } else {
+        request.font_family
+    };
+    let custom = custom_family == display::font::FontFamily::Custom
         && !display::font::builtin_custom_available()
         && sd_library.custom_font_available();
     let Some(scratch) = epub_scratch.as_deref_mut().filter(|_| shows_images) else {
@@ -1134,7 +1216,11 @@ impl storage::task::Host for FwHost {
     }
 
     fn send_loaded(&mut self, event: &LibraryEvent) {
-        send_library_event(event);
+        send_required_library_event(event);
+    }
+
+    fn active_type_relayout_request_id(&self) -> Option<u32> {
+        fw_common::active_type_relayout_request_id()
     }
 
     fn latest_reader_request_id(&self) -> u32 {

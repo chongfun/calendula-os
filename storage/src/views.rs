@@ -110,16 +110,7 @@ pub fn render_sd_reading_while(
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
     let outcome = draw_sd_reader_page(fb, request, sd_library, go_on);
-    #[cfg(feature = "touch-ui")]
-    if request.input_model == app_core::UiInputModel::TouchFirst {
-        if outcome == SdPageOutcome::Page {
-            let hub = sd_reading_hub_model(request, sd_library);
-            app_render::render_reading_overlay_with_model(fb, request, &hub);
-        }
-        return outcome != SdPageOutcome::Interrupted;
-    }
-    app_render::render_reading_sheet_overlay(fb, request);
-    outcome != SdPageOutcome::Interrupted
+    finish_sd_reading_overlay(fb, request, sd_library, outcome, None)
 }
 
 /// Variant of [`render_sd_reading_while`] that populates `hit_map` when the
@@ -135,40 +126,76 @@ pub fn render_sd_reading_while_with_hit_map(
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
     let outcome = draw_sd_reader_page(fb, request, sd_library, go_on);
-    if request.input_model == app_core::UiInputModel::TouchFirst {
-        return match outcome {
-            SdPageOutcome::Plate | SdPageOutcome::Error => {
-                *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
+    finish_sd_reading_overlay(fb, request, sd_library, outcome, Some(hit_map))
+}
+
+fn finish_sd_reading_overlay(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    outcome: SdPageOutcome,
+    hit_map: HitMapOpt<'_>,
+) -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        if request.input_model == app_core::UiInputModel::TouchFirst {
+            return match outcome {
+                SdPageOutcome::Plate | SdPageOutcome::Error => {
+                    if let Some(hit_map) = hit_map {
+                        *hit_map =
+                            ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
+                    }
+                    true
+                }
+                SdPageOutcome::Page | SdPageOutcome::TypeRelayoutPlate => {
+                    let hub = sd_reading_hub_model(request, sd_library);
+                    if let Some(hit_map) = hit_map {
+                        app_render::render_reading_overlay_with_model_and_hit_map(
+                            fb, request, &hub, hit_map,
+                        );
+                    } else {
+                        app_render::render_reading_overlay_with_model(fb, request, &hub);
+                    }
+                    true
+                }
+                SdPageOutcome::Interrupted => {
+                    if let Some(hit_map) = hit_map {
+                        *hit_map = ui::hit_map::HitMap::EMPTY;
+                    }
+                    false
+                }
+            };
+        }
+        match outcome {
+            SdPageOutcome::Plate | SdPageOutcome::TypeRelayoutPlate => {
+                app_render::render_reading_sheet_overlay(fb, request);
+                if let Some(hit_map) = hit_map {
+                    *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
+                }
                 true
             }
-            SdPageOutcome::Page => {
-                let hub = sd_reading_hub_model(request, sd_library);
-                app_render::render_reading_overlay_with_model_and_hit_map(
-                    fb, request, &hub, hit_map,
-                );
+            SdPageOutcome::Page | SdPageOutcome::Error => {
+                if let Some(hit_map) = hit_map {
+                    app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
+                } else {
+                    app_render::render_reading_sheet_overlay(fb, request);
+                }
                 true
             }
             SdPageOutcome::Interrupted => {
-                *hit_map = ui::hit_map::HitMap::EMPTY;
+                app_render::render_reading_sheet_overlay(fb, request);
+                if let Some(hit_map) = hit_map {
+                    *hit_map = ui::hit_map::HitMap::EMPTY;
+                }
                 false
             }
-        };
+        }
     }
-    match outcome {
-        SdPageOutcome::Plate => {
-            app_render::render_reading_sheet_overlay(fb, request);
-            *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
-            true
-        }
-        SdPageOutcome::Page | SdPageOutcome::Error => {
-            app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
-            true
-        }
-        SdPageOutcome::Interrupted => {
-            app_render::render_reading_sheet_overlay(fb, request);
-            *hit_map = ui::hit_map::HitMap::EMPTY;
-            false
-        }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = (sd_library, hit_map);
+        app_render::render_reading_sheet_overlay(fb, request);
+        outcome != SdPageOutcome::Interrupted
     }
 }
 
@@ -354,59 +381,7 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
         );
         true
     });
-    #[cfg(feature = "touch-ui")]
-    if request.input_model == app_core::UiInputModel::TouchFirst {
-        match outcome {
-            SdPageOutcome::Plate | SdPageOutcome::Error => {
-                if let Some(hit_map) = hit_map {
-                    *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
-                }
-            }
-            SdPageOutcome::Page => {
-                let hub = sd_reading_hub_model(request, sd_library);
-                if let Some(hit_map) = hit_map {
-                    app_render::render_reading_overlay_with_model_and_hit_map(
-                        fb, request, &hub, hit_map,
-                    );
-                } else {
-                    app_render::render_reading_overlay_with_model(fb, request, &hub);
-                }
-            }
-            SdPageOutcome::Interrupted => {
-                if let Some(hit_map) = hit_map {
-                    *hit_map = ui::hit_map::HitMap::EMPTY;
-                }
-            }
-        }
-        return;
-    }
-    #[cfg(feature = "touch-ui")]
-    match outcome {
-        SdPageOutcome::Plate => {
-            app_render::render_reading_sheet_overlay(fb, request);
-            if let Some(hit_map) = hit_map {
-                *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
-            }
-        }
-        SdPageOutcome::Page | SdPageOutcome::Error => {
-            if let Some(hit_map) = hit_map {
-                app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
-            } else {
-                app_render::render_reading_sheet_overlay(fb, request);
-            }
-        }
-        SdPageOutcome::Interrupted => {
-            app_render::render_reading_sheet_overlay(fb, request);
-            if let Some(hit_map) = hit_map {
-                *hit_map = ui::hit_map::HitMap::EMPTY;
-            }
-        }
-    }
-    #[cfg(not(feature = "touch-ui"))]
-    {
-        let _ = (outcome, hit_map);
-        app_render::render_reading_sheet_overlay(fb, request);
-    }
+    let _ = finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map);
 }
 
 pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &ReaderStore) {
@@ -873,6 +848,7 @@ fn sd_reading_hub_model<'a>(
     app_render::ReadingHubModel {
         book_title,
         chapter_title,
+        custom_font_name: sd_library.custom_font_name(),
         chapter_index: request.chapter,
         chapter_count,
         page_current,
@@ -887,6 +863,8 @@ fn sd_reading_hub_model<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SdPageOutcome {
     Plate,
+    #[cfg(feature = "touch-ui")]
+    TypeRelayoutPlate,
     Error,
     Page,
     Interrupted,
@@ -910,10 +888,23 @@ fn draw_sd_reader_page(
     })
 }
 
+#[cfg(feature = "touch-ui")]
+fn reader_shows_terminal_error(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    request.book_unreadable()
+        && sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
+        && (sd_library.reader_status() == BookLoadStatus::Error
+            || (sd_library.type_settings().family == FontFamily::Custom
+                && !sd_library.custom_font_available()))
+}
+
 /// Whether the reading page `request` asks for draws the loading plate:
 /// the store does not yet hold it as the request wants it, and a render of
 /// the page follows once it does.
 fn loading_plate_due(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    #[cfg(feature = "touch-ui")]
+    if reader_shows_terminal_error(request, sd_library) {
+        return false;
+    }
     let status = sd_library.reader_status();
     !reading_layout_ready(request, sd_library)
         || matches!(status, BookLoadStatus::Empty | BookLoadStatus::Loading)
@@ -955,9 +946,37 @@ fn draw_sd_reader_page_with(
     sd_library: &ReaderStore,
     body: impl FnOnce(&mut Framebuffer, proto::cache::PageRecord) -> bool,
 ) -> SdPageOutcome {
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst
+        && request.reading_overlay.is_touch_type_sheet()
+        && request.touch_reading_hub.relayout_pending()
+    {
+        if sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
+            && sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.holds_global_page(request.page)
+        {
+            let plan = layout::ReaderPagePlan::new(sd_library, request.page);
+            let page_count = plan.page_count().max(1);
+            if !body(fb, plan.page()) {
+                return SdPageOutcome::Interrupted;
+            }
+            draw_reader_footer(fb, request, sd_library, page_count);
+        } else {
+            // No safe departed page to preview. Keep the request's pending
+            // sheet and Close-only map over a truthful loading background.
+            draw_sd_reader_loading(fb, request, sd_library);
+        }
+        app_render::draw_type_relayout_notice(fb, request.orientation);
+        return SdPageOutcome::TypeRelayoutPlate;
+    }
     if loading_plate_due(request, sd_library) {
         draw_sd_reader_loading(fb, request, sd_library);
         return SdPageOutcome::Plate;
+    }
+    #[cfg(feature = "touch-ui")]
+    if reader_shows_terminal_error(request, sd_library) {
+        draw_sd_reader_error(fb, request, sd_library);
+        return SdPageOutcome::Error;
     }
     match sd_library.reader_status() {
         BookLoadStatus::Error => {
@@ -1285,6 +1304,106 @@ pub fn open_loading_plate_request(
     refresh_planner.reading_plate_frame(book_id, target_pages as u32, type_settings)
 }
 
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenPlate {
+    None,
+    BookOpen(RenderRequest),
+    TypeRelayout {
+        request: RenderRequest,
+        request_id: u32,
+    },
+}
+
+#[cfg(feature = "touch-ui")]
+pub fn open_loading_plate_request_for_touch_display(
+    command: &StorageCommand,
+    card: &mut impl crate::card::Card,
+    sd_library: &ReaderStore,
+    refresh_planner: &RefreshPlanner,
+    relayout_dismissed: bool,
+) -> OpenPlate {
+    if let StorageCommand::OpenBook {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch,
+        type_settings,
+        portrait,
+        previous: Some(_),
+        resolve_place: true,
+        ..
+    } = *command
+    {
+        if let Some(last) = refresh_planner.last_request() {
+            let is_type_relayout = last.input_model == app_core::UiInputModel::TouchFirst
+                && last.view == AppView::Reading
+                && last.reading_overlay.is_touch_type_sheet()
+                && last.book_id == book_id
+                && ReaderSource::from_book_id(book_id).is_sd()
+                && catalog_epoch.is_none_or(|named| named == sd_library.catalog_epoch());
+            if is_type_relayout {
+                if relayout_dismissed
+                    || (sd_library.type_settings() == type_settings
+                        && sd_library.portrait() == portrait)
+                    || crate::book_build::target_layout_cached(
+                        card,
+                        usize::from(index),
+                        sd_library,
+                        type_settings,
+                        portrait,
+                    )
+                {
+                    return OpenPlate::None;
+                }
+                return OpenPlate::TypeRelayout {
+                    request: RenderRequest {
+                        font_size: type_settings.size,
+                        line_spacing: type_settings.spacing,
+                        font_weight: type_settings.weight,
+                        font_family: type_settings.family,
+                        alignment: type_settings.alignment,
+                        reading_overlay: app_core::ReadingOverlay::TouchTypeSheet,
+                        touch_reading_hub: last
+                            .touch_reading_hub
+                            .with_relayout_pending(true)
+                            .with_book_unreadable(false),
+                        ..last
+                    },
+                    request_id,
+                };
+            }
+        }
+    }
+    match open_loading_plate_request(command, sd_library, refresh_planner) {
+        Some(request) => OpenPlate::BookOpen(request),
+        None => OpenPlate::None,
+    }
+}
+
+/// Whether the active departed section in RAM reads a custom font or image from
+/// card when drawing a pending [`OpenPlate::TypeRelayout`] preview.
+#[cfg(feature = "touch-ui")]
+pub fn pending_type_plate_reads_card(
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+) -> (bool, bool) {
+    let loaded_settings = sd_library.type_settings();
+    let custom = loaded_settings.family == FontFamily::Custom && sd_library.custom_font_available();
+    let loaded_req = RenderRequest {
+        font_size: loaded_settings.size,
+        line_spacing: loaded_settings.spacing,
+        font_weight: loaded_settings.weight,
+        font_family: loaded_settings.family,
+        alignment: loaded_settings.alignment,
+        ..request
+    };
+    (
+        custom,
+        custom || reader_page_has_images(loaded_req, sd_library),
+    )
+}
+
 /// The Library frame to paint before a pick's rescan: the one on the glass,
 /// with the note. None when the screen is off or shows something else.
 pub fn rescan_plate_request(refresh_planner: &RefreshPlanner) -> Option<RenderRequest> {
@@ -1483,5 +1602,49 @@ mod tests {
         assert_eq!(pending_model.page_total, None);
         assert!(!pending_model.can_prev_chapter);
         assert!(!pending_model.can_next_chapter);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn terminal_unreadable_relayout_draws_error_even_when_store_staged_new_layout() {
+        let mut store = ReaderStore::new();
+        let mut staged = app_core::ReaderState::boot().type_settings();
+        staged.size = display::font::FontSize::Large;
+        store.set_layout(staged, true);
+        store.finish_book_load(0, 0, BookLoadStatus::Error);
+
+        let mut state = app_core::ReaderState::boot();
+        state.view = AppView::Reading;
+        state.book_id = app_core::FIRST_SD_BOOK_ID;
+        state.font_size = display::font::FontSize::Medium;
+        let pending_req = state.render_request(RenderKind::Page);
+        assert!(reader_shows_plate(pending_req, &store));
+
+        state.unreadable_book = Some(state.book_id);
+        let err_req = state.render_request(RenderKind::Page);
+        assert!(err_req.book_unreadable());
+        assert!(!reader_shows_plate(err_req, &store));
+        let mut fb = Framebuffer::new();
+        let outcome = draw_sd_reader_page_with(&mut fb, err_req, &store, |_, _| {
+            panic!("error frame must not draw page body")
+        });
+        assert!(matches!(outcome, SdPageOutcome::Error));
+
+        // Also when pre-stage refusal leaves ReaderStore Ready under unavailable Custom font.
+        let mut custom_store = ReaderStore::new();
+        let mut custom_ts = app_core::ReaderState::boot().type_settings();
+        custom_ts.family = FontFamily::Custom;
+        custom_store.set_layout(custom_ts, true);
+        custom_store.set_custom_font(None, 0, &[]);
+        custom_store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        state.font_size = display::font::FontSize::Medium;
+        state.font_family = FontFamily::Literata;
+        let mismatch_req = state.render_request(RenderKind::Page);
+        assert!(!reader_shows_plate(mismatch_req, &custom_store));
+        let mismatch_outcome =
+            draw_sd_reader_page_with(&mut fb, mismatch_req, &custom_store, |_, _| {
+                panic!("mismatched unavailable custom font error must not draw page body")
+            });
+        assert!(matches!(mismatch_outcome, SdPageOutcome::Error));
     }
 }

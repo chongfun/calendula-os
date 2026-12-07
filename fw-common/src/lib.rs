@@ -1558,4 +1558,552 @@ mod tests {
         }
         drain_all_fw_common_channels();
     }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn app_run_touch_type_relayout_loaded_latch_under_saturation_deferred_sleep_and_frontlight() {
+        use app_core::touch::{HitMap, HitTarget, Rect, TouchModal, UiAction};
+        use app_core::{
+            loaded_request_tag, DisplayOrientation, JumpLanding, ReaderSource, ReadingOverlay,
+            SleepTrigger, UiInputModel, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let next_render = || loop {
+            match DISPLAY_COMMANDS.try_receive().unwrap() {
+                DisplayCommand::Render(req) => return req,
+                DisplayCommand::StageNext { .. } => continue,
+                other => panic!("unexpected display command: {other:?}"),
+            }
+        };
+        let _global_guard = channels::test_global_lock();
+        drain_all_fw_common_channels();
+        clear_type_relayout_request(None);
+
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut task = pin!(app::run_with_input_model(
+            None,
+            true,
+            false,
+            UiInputModel::TouchFirst
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Boot into Restored SD book in Reading.
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::LoadCatalogCache)
+        ));
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: None,
+                battery_percent: 82,
+            })
+            .unwrap();
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Restored {
+                book_id,
+                catalog_epoch: 3,
+                chapter: 1,
+                page: 10,
+                page_count: 80,
+                reading_orientation: DisplayOrientation::PortraitButtonsLeft as u8,
+                refresh_policy: RefreshPolicy::FastOnly as u8,
+                font_size: 1,
+                line_spacing: 1,
+                font_weight: 0,
+                font_family: 0,
+                front_buttons: 0,
+                alignment: 0,
+                image_mode: 0,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let DisplayCommand::Render(boot_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+            panic!("expected boot render");
+        };
+        assert_eq!(boot_req.view, AppView::Home);
+        let mut map = HitMap::EMPTY;
+        map.reset(boot_req.orientation, AppView::Home, TouchModal::None);
+        map.push(HitTarget::tap_only(
+            Rect::new(0, 0, 120, 120),
+            UiAction::OpenView(AppView::Reading),
+        ));
+        publish_touch_frame(&map);
+        let ep_home = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Open Reading -> OpenBook -> Loaded -> Settled.
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::OpenView(AppView::Reading),
+                frame_epoch: ep_home,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let Ok(StorageCommand::OpenBook {
+            request_id: open_id,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("expected OpenBook");
+        };
+        let _ = DISPLAY_COMMANDS.try_receive().unwrap(); // loading plate
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 80,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(10),
+                text_replaced: true,
+                request_tag: loaded_request_tag(open_id),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let DisplayCommand::Render(read_req) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+            panic!("expected reading render");
+        };
+        assert_eq!(read_req.reading_overlay, ReadingOverlay::None);
+        map.reset(read_req.orientation, AppView::Reading, TouchModal::None);
+        publish_touch_frame(&map);
+        let ep_read = published_touch_frame_meta().epoch;
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        let orientation = read_req.orientation;
+        fn open_type_sheet<F: core::future::Future>(
+            task: &mut core::pin::Pin<&mut F>,
+            cx: &mut Context<'_>,
+            map: &mut HitMap,
+            orientation: DisplayOrientation,
+            ep_reading: u32,
+            include_type_targets: bool,
+        ) -> u32 {
+            let next_render = || loop {
+                match DISPLAY_COMMANDS.try_receive().unwrap() {
+                    DisplayCommand::Render(req) => return req,
+                    DisplayCommand::StageNext { .. } => continue,
+                    other => panic!("unexpected display command: {other:?}"),
+                }
+            };
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+                    frame_epoch: ep_reading,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            assert_eq!(next_render().reading_overlay, ReadingOverlay::TouchHub);
+            map.reset(orientation, AppView::Reading, TouchModal::ReadingSheet);
+            publish_touch_frame(map);
+            let ep_hub = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                    frame_epoch: ep_hub,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            let sheet_req = next_render();
+            assert_eq!(sheet_req.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            map.reset(
+                sheet_req.orientation,
+                AppView::Reading,
+                TouchModal::TypeSheet,
+            );
+            if include_type_targets {
+                map.push(HitTarget::tap_only(
+                    Rect::new(368, 352, 96, 56),
+                    UiAction::DismissReadingOverlay,
+                ));
+                map.push(HitTarget::tap_only(
+                    Rect::new(32, 400, 96, 56),
+                    UiAction::ActivateSetting(SettingKey::FontSize),
+                ));
+            }
+            publish_touch_frame(map);
+            let ep_sheet = published_touch_frame_meta().epoch;
+            DISPLAY_EVENTS
+                .try_send(DisplayEvent::Settled {
+                    chapter_cursor: None,
+                })
+                .unwrap();
+            assert!(matches!(task.as_mut().poll(cx), Poll::Pending));
+            ep_sheet
+        }
+
+        let ep_sheet = open_type_sheet(&mut task, &mut cx, &mut map, orientation, ep_read, true);
+
+        // 1. Activate FontSize -> dispatches OpenBook(resolve_place: true), invalidates touch
+        //    frame, skips immediate render, vetoes Idle sleep, then settles with ZERO duplicate commands!
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::ActivateSetting(SettingKey::FontSize),
+                frame_epoch: ep_sheet,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let mut fenced_map = HitMap::EMPTY;
+        let fenced_meta = snapshot_touch_frame(&mut fenced_map).expect("visible Close");
+        assert_ne!(fenced_meta.epoch, ep_sheet);
+        assert_eq!(fenced_map.len(), 1);
+        assert_eq!(
+            fenced_map.targets()[0].tap,
+            Some(UiAction::DismissReadingOverlay)
+        );
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        let Ok(StorageCommand::OpenBook {
+            request_id: relayout_id_1,
+            resolve_place,
+            previous,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("expected fenced TypeRelayout OpenBook");
+        };
+        assert!(resolve_place);
+        assert!(previous.is_some());
+        assert_eq!(active_type_relayout_request_id(), Some(relayout_id_1));
+
+        // Stale Close against old epoch does NOT dismiss.
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::DismissReadingOverlay,
+                frame_epoch: ep_sheet,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!is_type_relayout_dismissed(relayout_id_1));
+
+        // The matching provisional reply must not release either gate or
+        // paint a page before its anchor resolves.
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 12,
+                complete: false,
+                chapters: 8,
+                current_chapter: 0,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(0),
+                text_replaced: true,
+                request_tag: loaded_request_tag(relayout_id_1),
+                place_pending: true,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        assert!(DISPLAY_COMMANDS.try_receive().is_err());
+
+        // Remapped position on a different page must NOT trigger ExtendSection or StoreProgress.
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 72,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(15),
+                text_replaced: false,
+                request_tag: loaded_request_tag(relayout_id_1),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        let DisplayCommand::Render(final_1) = DISPLAY_COMMANDS.try_receive().unwrap() else {
+            panic!("expected forced final render even with text_replaced=false");
+        };
+        assert_eq!(final_1.page, 15);
+        assert_eq!(final_1.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert!(!final_1.touch_reading_hub.relayout_pending());
+        // Still vetoes idle sleep until Settled completes.
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+
+        map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
+        map.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(32, 400, 96, 56),
+            UiAction::ActivateSetting(SettingKey::FontSize),
+        ));
+        publish_touch_frame(&map);
+        let final_epoch = published_touch_frame_meta().epoch;
+        assert_eq!(
+            published_touch_frame_meta().type_relayout_request_id,
+            Some(relayout_id_1)
+        );
+        let close_action = match map.hit_test(touch::TouchPoint { x: 400, y: 370 }) {
+            touch::HitResult::Target(target) => target.tap.expect("Close target on final sheet"),
+            other => panic!("expected Close HitResult::Target, got {other:?}"),
+        };
+        assert_eq!(close_action, UiAction::DismissReadingOverlay);
+        // Close captured after Loaded and final-frame publication, even with
+        // no queued input event, must survive Settled and owe a bare repaint.
+        assert!(touch_frame::record_touch_dismissal_for_frame(
+            close_action,
+            final_epoch,
+        ));
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let dismissed = next_render();
+        assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
+        assert_eq!(dismissed.page, 15);
+        assert!(sleep_vetoed_by_touch(SleepTrigger::Idle));
+        assert!(STORAGE_COMMANDS.try_receive().is_err());
+        map.reset(dismissed.orientation, AppView::Reading, TouchModal::None);
+        publish_touch_frame(&map);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+
+        // Reenter through Hub after the bare Reading frame settles.
+        let ep_sheet2 = open_type_sheet(
+            &mut task,
+            &mut cx,
+            &mut map,
+            orientation,
+            published_touch_frame_meta().epoch,
+            false,
+        );
+
+        // 2. Producer-side saturation test: activate FontSize, publish pending TypeSheet plate,
+        //    fill all 8 slots of INPUT_EVENTS so Close cannot enter the queue, route Close via
+        //    record_touch_dismissal_for_frame, drain INPUT_EVENTS, and verify Loaded still settles
+        //    directly to bare Reading (None).
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::ActivateSetting(SettingKey::FontSize),
+                frame_epoch: ep_sheet2,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let Ok(StorageCommand::OpenBook {
+            request_id: relayout_id_sat,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("expected saturation TypeRelayout OpenBook");
+        };
+        map.reset(final_1.orientation, AppView::Reading, TouchModal::TypeSheet);
+        publish_touch_frame_for_type_relayout(&map, relayout_id_sat);
+        let ep_plate_sat = published_touch_frame_meta().epoch;
+        while INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .is_ok()
+        {}
+        assert!(
+            INPUT_EVENTS
+                .try_send(InputEvent::Touch {
+                    action: UiAction::DismissReadingOverlay,
+                    frame_epoch: ep_plate_sat,
+                })
+                .is_err(),
+            "INPUT_EVENTS must be saturated before producer-side Close"
+        );
+        assert!(touch_frame::record_touch_dismissal_for_frame(
+            UiAction::DismissReadingOverlay,
+            ep_plate_sat,
+        ));
+        assert!(is_type_relayout_dismissed(relayout_id_sat));
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 85,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(8),
+                text_replaced: true,
+                request_tag: loaded_request_tag(relayout_id_sat),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let final_sat = next_render();
+        assert_eq!(final_sat.reading_overlay, ReadingOverlay::None);
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+
+        // 2b. Verify production dispatch_touch_action on an undismissed relayout request
+        //     under full INPUT_EVENTS saturation.
+        let relayout_id_dispatch = relayout_id_sat + 100;
+        let mut close_map = HitMap::EMPTY;
+        close_map.reset(
+            final_sat.orientation,
+            AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        close_map.push(touch::HitTarget {
+            bounds: touch::Rect::new(20, 20, 96, 64),
+            tap: Some(UiAction::DismissReadingOverlay),
+            long_press: None,
+        });
+        arm_type_relayout_request(relayout_id_dispatch);
+        publish_touch_frame_for_type_relayout(&close_map, relayout_id_dispatch);
+        let ep_close = published_touch_frame_meta().epoch;
+        let hit_action = match close_map.hit_test(touch::TouchPoint { x: 40, y: 40 }) {
+            touch::HitResult::Target(target) => target.tap.expect("Close target"),
+            other => panic!("expected Close HitResult::Target, got {other:?}"),
+        };
+        while INPUT_EVENTS
+            .try_send(InputEvent::button(Button::PageNext))
+            .is_ok()
+        {}
+        assert!(!is_type_relayout_dismissed(relayout_id_dispatch));
+        assert!(!touch_frame::dispatch_touch_action(
+            AppView::Reading,
+            hit_action,
+            ep_close,
+            |ev| INPUT_EVENTS.try_send(ev).is_ok(),
+        ));
+        assert!(is_type_relayout_dismissed(relayout_id_dispatch));
+        clear_type_relayout_request(Some(relayout_id_dispatch));
+        while INPUT_EVENTS.try_receive().is_ok() {}
+
+        // 3. Direct latch-consumer + frontlight + deferred Power sleep test:
+        //    reopen TouchHub -> TouchTypeSheet, activate FontSize, record direct dismissal,
+        //    adjust Frontlight (#406), defer explicit Power, and verify the first final render
+        //    is bare Reading (None), then deferred SleepNow releases after Settled.
+        map.reset(final_sat.orientation, AppView::Reading, TouchModal::None);
+        publish_touch_frame(&map);
+        let ep_sheet3 = open_type_sheet(
+            &mut task,
+            &mut cx,
+            &mut map,
+            orientation,
+            published_touch_frame_meta().epoch,
+            false,
+        );
+
+        INPUT_EVENTS
+            .try_send(InputEvent::Touch {
+                action: UiAction::ActivateSetting(SettingKey::FontSize),
+                frame_epoch: ep_sheet3,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let Ok(StorageCommand::OpenBook {
+            request_id: relayout_id_2,
+            ..
+        }) = STORAGE_COMMANDS.try_receive()
+        else {
+            panic!("expected third TypeRelayout OpenBook");
+        };
+        assert!(latch_type_relayout_dismissal(relayout_id_2));
+        // ToggleFrontlight before Power preserves #406 frontlight command.
+        INPUT_EVENTS
+            .try_send(InputEvent::ToggleFrontlight {
+                battery_percent: 82,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            STORAGE_COMMANDS.try_receive(),
+            Ok(StorageCommand::StoreFrontlight { .. })
+        ));
+        // Power press during pending TypeRelayout defers SleepNow (without losing earlier latch!).
+        while POWER_EVENTS.try_receive().is_ok() {}
+        INPUT_EVENTS
+            .try_send(InputEvent::Sample {
+                button: Some(Button::Power),
+                battery_percent: 82,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(POWER_EVENTS.try_receive().is_err());
+
+        LIBRARY_EVENTS
+            .try_send(LibraryEvent::Loaded {
+                book_id,
+                pages: 90,
+                complete: true,
+                chapters: 8,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: loaded_request_tag(relayout_id_2),
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        let final_2 = next_render();
+        assert_eq!(final_2.reading_overlay, ReadingOverlay::None);
+        assert!(POWER_EVENTS.try_receive().is_err());
+
+        DISPLAY_EVENTS
+            .try_send(DisplayEvent::Settled {
+                chapter_cursor: None,
+            })
+            .unwrap();
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!type_relayout_work_pending());
+        assert!(matches!(
+            POWER_EVENTS.try_receive(),
+            Ok(PowerEvent::SleepNow { .. })
+        ));
+
+        clear_type_relayout_request(None);
+        drain_all_fw_common_channels();
+    }
 }

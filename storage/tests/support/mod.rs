@@ -48,6 +48,8 @@ impl core::fmt::Display for DiskError {
 
 impl std::error::Error for DiskError {}
 
+type MagicReadArm = Option<([u8; 4], u32)>;
+
 /// An SD card's blocks in RAM, shared between the device and the computer
 /// that edits it while the device is off.
 #[derive(Clone)]
@@ -61,6 +63,10 @@ pub struct Disk {
     read_fault: Rc<Cell<Option<u32>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
+    refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
+    refuse_read_magic: Rc<Cell<Option<[u8; 4]>>>,
+    refuse_read_magic_skip: Rc<Cell<u32>>,
+    arm_read_magic_after_write: Rc<Cell<MagicReadArm>>,
 }
 
 impl Disk {
@@ -121,6 +127,27 @@ impl Disk {
     pub fn read_refusal_armed(&self) -> bool {
         self.refuse_read_in.get().is_some()
     }
+
+    /// Refuse any write whose block payload begins with `magic`.
+    pub fn refuse_writes_with_magic(&self, magic: Option<[u8; 4]>) {
+        self.refuse_write_magic.set(magic);
+    }
+
+    /// Refuse any read whose block payload begins with `magic`.
+    pub fn refuse_reads_with_magic(&self, magic: Option<[u8; 4]>) {
+        self.refuse_read_magic.set(magic);
+        self.refuse_read_magic_skip.set(0);
+        self.arm_read_magic_after_write.set(None);
+    }
+
+    /// Arm [`Self::refuse_reads_with_magic`] after the next write matching `magic`,
+    /// skipping `skip_reads` matching reads (e.g. a write-verification read) before refusing.
+    pub fn refuse_reads_with_magic_after_write(&self, magic: Option<[u8; 4]>, skip_reads: u32) {
+        self.refuse_read_magic.set(None);
+        self.refuse_read_magic_skip.set(0);
+        self.arm_read_magic_after_write
+            .set(magic.map(|m| (m, skip_reads)));
+    }
 }
 
 impl BlockDevice for Disk {
@@ -150,10 +177,29 @@ impl BlockDevice for Disk {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             block.copy_from_slice(&bytes[at..at + BLOCK_BYTES]);
         }
+        if self
+            .refuse_read_magic
+            .get()
+            .is_some_and(|magic| blocks.iter().any(|b| b.contents.starts_with(&magic)))
+        {
+            let skip = self.refuse_read_magic_skip.get();
+            if skip > 0 {
+                self.refuse_read_magic_skip.set(skip - 1);
+            } else {
+                return Err(DiskError);
+            }
+        }
         Ok(())
     }
 
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), DiskError> {
+        if self
+            .refuse_write_magic
+            .get()
+            .is_some_and(|magic| blocks.iter().any(|b| b.contents.starts_with(&magic)))
+        {
+            return Err(DiskError);
+        }
         if self.refuse_writes.get() > 0 {
             self.refuse_writes.set(self.refuse_writes.get() - 1);
             return Err(DiskError);
@@ -180,6 +226,13 @@ impl BlockDevice for Disk {
             return Err(DiskError);
         }
         self.writes.set(self.writes.get() + blocks.len() as u64);
+        if let Some((magic, skip)) = self.arm_read_magic_after_write.get() {
+            if blocks.iter().any(|b| b.contents.starts_with(&magic)) {
+                self.arm_read_magic_after_write.set(None);
+                self.refuse_read_magic.set(Some(magic));
+                self.refuse_read_magic_skip.set(skip);
+            }
+        }
         Ok(())
     }
 
@@ -222,6 +275,10 @@ impl Card {
                 read_fault: Rc::new(Cell::new(None)),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
+                refuse_write_magic: Rc::new(Cell::new(None)),
+                refuse_read_magic: Rc::new(Cell::new(None)),
+                refuse_read_magic_skip: Rc::new(Cell::new(0)),
+                arm_read_magic_after_write: Rc::new(Cell::new(None)),
             },
         }
     }
@@ -800,6 +857,7 @@ pub struct TestHost {
     /// Every event the storage task sent, in order, since the last take.
     pub events: Vec<LibraryEvent>,
     pub latest_request: u32,
+    pub type_relayout_request_id: Option<u32>,
     /// Button presses so far, as the firmware's input task counts them.
     pub presses: u32,
     pub requeued: VecDeque<StorageCommand>,
@@ -807,6 +865,7 @@ pub struct TestHost {
     /// before each yield: `Device` copies it from the reducer before a
     /// rescan, after whatever the reader did while the note painted.
     pub library_browse_request: Option<u32>,
+    pub last_background_build_step: Option<storage::book_build::BackgroundStep>,
 }
 
 impl Host for TestHost {
@@ -826,6 +885,10 @@ impl Host for TestHost {
         self.latest_request
     }
 
+    fn active_type_relayout_request_id(&self) -> Option<u32> {
+        self.type_relayout_request_id
+    }
+
     fn button_presses(&self) -> u32 {
         self.presses
     }
@@ -836,6 +899,10 @@ impl Host for TestHost {
 
     fn requeue(&mut self, command: StorageCommand) {
         self.requeued.push_back(command);
+    }
+
+    fn note_background_build_step(&mut self, step: storage::book_build::BackgroundStep) {
+        self.last_background_build_step = Some(step);
     }
 
     fn ensure_scratch<'s>(
@@ -1086,7 +1153,9 @@ impl Device {
         if let Some(command) = library_action_command_for_transition(&previous, &self.app) {
             self.queue.push_back(command);
         }
-        self.render();
+        if self.host.type_relayout_request_id.is_none() {
+            self.render();
+        }
     }
 
     /// The fold an open owes, stamped with the catalog a `RowIsBook` was
@@ -1141,6 +1210,11 @@ impl Device {
                 self.opening_request_tag = hold.opening_request_tag;
                 self.open_hold_kind = hold.kind;
                 self.open_rollback = hold.rollback;
+                #[cfg(feature = "touch-ui")]
+                if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+                    self.app.set_touch_relayout_pending(true);
+                    self.host.type_relayout_request_id = Some(request_id);
+                }
             }
         }
         self.queue.push_back(command);
@@ -1217,6 +1291,7 @@ impl Device {
 
     /// Run one background slice, as the firmware does after its wait.
     pub fn step_background(&mut self) {
+        self.host.last_background_build_step = None;
         self.task.background_step(
             &mut self.card,
             &mut self.host,
@@ -1234,6 +1309,7 @@ impl Device {
     /// when a sleep reaches the storage task before the app task has taken
     /// the slice's events. They stay in `host.events`.
     pub fn step_background_unseen(&mut self) {
+        self.host.last_background_build_step = None;
         self.task.background_step(
             &mut self.card,
             &mut self.host,
@@ -1325,6 +1401,30 @@ impl Device {
             #[cfg(not(feature = "touch-ui"))]
             let matched_jump = false;
             #[cfg(feature = "touch-ui")]
+            let matched_relayout = self.open_hold_kind
+                == Some(app_core::OpenHoldKind::TypeRelayout)
+                && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
+            #[cfg(not(feature = "touch-ui"))]
+            let matched_relayout = false;
+            #[cfg(feature = "touch-ui")]
+            if matched_relayout
+                && matches!(
+                    event,
+                    LibraryEvent::Loaded {
+                        place_pending: true,
+                        ..
+                    }
+                )
+            {
+                self.app = self.app.apply_library_event(CTX, event);
+                continue;
+            }
+            if matched_relayout {
+                self.host.type_relayout_request_id = None;
+                #[cfg(feature = "touch-ui")]
+                self.app.set_touch_relayout_pending(false);
+            }
+            #[cfg(feature = "touch-ui")]
             let jump_origin = self
                 .open_rollback
                 .as_ref()
@@ -1401,6 +1501,28 @@ impl Device {
             ) {
                 continue;
             } else {
+                #[cfg(feature = "touch-ui")]
+                if self.open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
+                    && matches!(event, LibraryEvent::Scanned { .. })
+                {
+                    let preview = self.app.apply_library_event(CTX, event);
+                    if preview.view != AppView::Reading || preview.has_stale_touch_sd_book() {
+                        let rollback = self.open_rollback.take();
+                        self.opening_book = None;
+                        self.opening_request_tag = None;
+                        self.open_hold_kind = None;
+                        self.host.type_relayout_request_id = None;
+                        let mut restored = if let Some(rollback) = rollback {
+                            self.app.restore_after_failed_open(rollback)
+                        } else {
+                            self.app
+                        };
+                        restored.set_touch_relayout_pending(false);
+                        self.app = restored.apply_library_event(CTX, event);
+                        self.render();
+                        continue;
+                    }
+                }
                 if app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag) {
                     let kind = self.open_hold_kind.take();
                     self.opening_book = None;
@@ -1409,7 +1531,10 @@ impl Device {
                     if matches!(event, LibraryEvent::BookOpenUnreadable { .. }) {
                         if let Some(rollback) = self.open_rollback.take() {
                             match kind {
-                                Some(app_core::OpenHoldKind::OpenBook) => {
+                                Some(
+                                    app_core::OpenHoldKind::OpenBook
+                                    | app_core::OpenHoldKind::TypeRelayout,
+                                ) => {
                                     self.app.recover_unreadable_relayout(CTX, rollback);
                                 }
                                 Some(app_core::OpenHoldKind::JumpChapter) => {
@@ -1437,6 +1562,19 @@ impl Device {
                     self.open_rollback = None;
                 }
                 self.app = self.app.apply_library_event(CTX, event);
+                #[cfg(feature = "touch-ui")]
+                if matched_relayout {
+                    self.app.set_touch_relayout_pending(false);
+                }
+                #[cfg(feature = "touch-ui")]
+                if matches!(
+                    self.open_hold_kind,
+                    Some(
+                        app_core::OpenHoldKind::JumpChapter | app_core::OpenHoldKind::TypeRelayout
+                    )
+                ) {
+                    continue;
+                }
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
@@ -1444,7 +1582,7 @@ impl Device {
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
             ) || app_core::jump_recovery_reply(&event);
-            let command = if rolled_back || matched_jump {
+            let command = if rolled_back || matched_jump || matched_relayout {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -1465,6 +1603,7 @@ impl Device {
             if save_jump
                 || (!rolled_back
                     && !matched_jump
+                    && !matched_relayout
                     && app_core::progress_owed(&before, &self.app, command.as_ref()))
             {
                 self.queue
