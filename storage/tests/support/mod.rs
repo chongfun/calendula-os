@@ -865,6 +865,7 @@ pub struct TestHost {
     /// before each yield: `Device` copies it from the reducer before a
     /// rescan, after whatever the reader did while the note painted.
     pub library_browse_request: Option<u32>,
+    pub last_background_build_step: Option<storage::book_build::BackgroundStep>,
 }
 
 impl Host for TestHost {
@@ -898,6 +899,10 @@ impl Host for TestHost {
 
     fn requeue(&mut self, command: StorageCommand) {
         self.requeued.push_back(command);
+    }
+
+    fn note_background_build_step(&mut self, step: storage::book_build::BackgroundStep) {
+        self.last_background_build_step = Some(step);
     }
 
     fn ensure_scratch<'s>(
@@ -1286,6 +1291,7 @@ impl Device {
 
     /// Run one background slice, as the firmware does after its wait.
     pub fn step_background(&mut self) {
+        self.host.last_background_build_step = None;
         self.task.background_step(
             &mut self.card,
             &mut self.host,
@@ -1303,6 +1309,7 @@ impl Device {
     /// when a sleep reaches the storage task before the app task has taken
     /// the slice's events. They stay in `host.events`.
     pub fn step_background_unseen(&mut self) {
+        self.host.last_background_build_step = None;
         self.task.background_step(
             &mut self.card,
             &mut self.host,

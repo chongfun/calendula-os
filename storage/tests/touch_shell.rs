@@ -3784,6 +3784,10 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
                 } if *request_tag == probe_tag
             )
         }) {
+            assert_ne!(
+                probe.host.last_background_build_step,
+                Some(storage::book_build::BackgroundStep::Abandoned)
+            );
             resolve_step = Some(step_idx);
             break;
         }
@@ -3818,6 +3822,10 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
             _ => None,
         }) {
             assert!(deleted_sec0);
+            assert_eq!(
+                device.host.last_background_build_step,
+                Some(storage::book_build::BackgroundStep::Abandoned)
+            );
             assert!(!card.list(&format!("{cache}/SECTIONS")).contains(&sec0_name));
             assert!(!device.store.covers_global_page(0, 0));
             assert!(device.task.background_build.is_none());

@@ -65,6 +65,10 @@ pub trait Host {
     );
     /// Tell the sync session its loan was refused.
     fn refuse_sync_loan(&mut self);
+    /// Observe the outcome of a progressive background-build slice before place
+    /// resolution runs. Firmware leaves this a no-op; host tests use it to
+    /// verify exact [`book_build::BackgroundStep`] transitions.
+    fn note_background_build_step(&mut self, _step: book_build::BackgroundStep) {}
 }
 
 /// A pick of a book the catalog does not know yet, announced and waiting on
@@ -1511,6 +1515,7 @@ impl StorageTask {
         let scratch = host.ensure_scratch(&mut self.epub_scratch);
         let step =
             book_build::continue_book_build(card, sd_library, reader_page, scratch, font_metrics);
+        host.note_background_build_step(step);
         let finished = step == book_build::BackgroundStep::Finished;
         match step {
             book_build::BackgroundStep::Continued => {
