@@ -2638,6 +2638,21 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     // an owed global-only retry (and must allow the next sleep/flush to persist it).
     keep_rebooted.touch(UiAction::OpenView(AppView::Reading));
     keep_rebooted.touch(UiAction::PageNext);
+    let departing_chapter = keep_rebooted.app.chapter;
+    let departing_page = keep_rebooted.app.page;
+    assert!(departing_page > 0);
+    for dir in card_keep.list("READER/PLACES") {
+        for name in card_keep.list(&format!("READER/PLACES/{dir}")) {
+            card_keep.delete(&format!("READER/PLACES/{dir}/{name}"));
+        }
+    }
+    for pos in ["POS.BIN", "POSA.BIN", "POSB.BIN"] {
+        card_keep.delete(&format!("{cache_keep}/{pos}"));
+    }
+    assert_eq!(
+        storage::book_build::load_position(&mut keep_rebooted.card, &keep_rebooted.store, 0),
+        None
+    );
     let mut large_retry = keep_rebooted.app;
     large_retry.font_size = FontSize::Large;
     let large_retry_rec =
@@ -2677,12 +2692,15 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     assert!(
         keep_rebooted.log[log_fail..].iter().any(|e| matches!(
             e,
-            LibraryEvent::BookOpenFailed { request_tag, .. }
-                | LibraryEvent::BookOpenUnreadable { request_tag, .. }
+            LibraryEvent::BookOpenUnreadable { request_tag, .. }
                 if *request_tag == fail_tag
         )),
-        "queued OpenBook after close_out_departing_book must emit tagged terminal event: {:?}",
+        "queued OpenBook after close_out_departing_book must emit tagged BookOpenUnreadable: {:?}",
         &keep_rebooted.log[log_fail..]
+    );
+    assert_eq!(
+        storage::book_build::load_position(&mut keep_rebooted.card, &keep_rebooted.store, 0),
+        Some((departing_chapter, departing_page))
     );
     assert_eq!(
         keep_rebooted.task.pending_progress,
@@ -4004,4 +4022,120 @@ fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() 
     assert!(device.app.book_unreadable());
     let req = device.app.render_request(app_core::RenderKind::Page);
     assert!(!storage::views::reader_shows_plate(req, &device.store));
+}
+
+#[test]
+fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_rollback() {
+    use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 20, 438));
+    card.put("BOOKS/Beta.epub", &epub("Beta", 6, 439));
+    let mut device = touch_device(&card);
+
+    // Pre-warm Beta so its ordinary pick later tests ReadOnly + StorePointer refusal cleanly.
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 1,
+        toggle_expand: false,
+    });
+    assert_eq!(device.app.view, AppView::Reading);
+
+    // Open Alpha, move well inside the book, and pre-cache both Large and Medium layouts.
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let alpha_id = device.app.book_id;
+    for _ in 0..10 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Large);
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Medium),
+    });
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Medium);
+
+    // Fail the global state write (MGST) on a synchronous cached Medium -> Large relayout.
+    card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+    device.touch(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    card.disk.refuse_writes_with_magic(None);
+    assert_eq!(device.app.book_id, alpha_id);
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert!(device.task.pending_progress.is_some());
+    assert!(device.task.pending_progress_global_only);
+
+    // Trigger a second Type edit from the same held page whose background build exhausts retries
+    // and rolls back to Large: close_out must flush the global-only pointer rather than drop it.
+    let alpha_dir = card
+        .list("READER/CACHE2")
+        .into_iter()
+        .map(|d| format!("READER/CACHE2/{d}"))
+        .find(|d| {
+            card.list(d).contains(&"CONT.BIN".to_string())
+                && card.list(&format!("{d}/SECTIONS")).len() > 8
+        })
+        .expect("Alpha cache directory");
+    card.delete(&format!("{alpha_dir}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Small),
+    });
+    device.run_queued();
+    let rollback_tag = app_core::loaded_request_tag(
+        device
+            .host
+            .type_relayout_request_id
+            .expect("active Small relayout"),
+    );
+    let log_rb = device.log.len();
+    for _ in 0..8 {
+        if !device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id)
+        {
+            break;
+        }
+        card.disk.refuse_read_in(Some(0));
+        device.step_background();
+    }
+    card.disk.refuse_read_in(None);
+    assert!(device.log[log_rb..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed { request_tag, .. } if *request_tag == rollback_tag
+    )));
+    device.settle();
+    assert_eq!(device.app.font_size, FontSize::Large);
+    device.sleep();
+    assert_eq!(touch_device(&card).app.font_size, FontSize::Large);
+
+    // Ordinary Library pick whose StorePointer write fails must stay in normal progress mode.
+    let mut ord = touch_device(&card);
+    ord.touch(UiAction::OpenView(AppView::Library));
+    card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+    ord.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 1,
+        toggle_expand: false,
+    });
+    card.disk.refuse_writes_with_magic(None);
+    assert!(ord.task.pending_progress.is_some());
+    assert!(!ord.task.pending_progress_global_only);
 }

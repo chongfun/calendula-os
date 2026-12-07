@@ -3794,7 +3794,9 @@ pub fn handle_storage_command(
                             *pending_progress = Some(record);
                             #[cfg(feature = "touch-ui")]
                             {
-                                *pending_progress_global_only = false;
+                                *pending_progress_global_only = host
+                                    .active_type_relayout_request_id()
+                                    .is_some_and(|active| active == request_id);
                             }
                         }
                         let outcome = book_open_outcome(true, stored);
