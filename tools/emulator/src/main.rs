@@ -696,9 +696,13 @@ impl Emulator {
                         self.canonical_place
                             .insert(self.state.book_id, EmulatedPlace::Ratio(num, den));
                     }
+                    let keep_partial = matches!(
+                        self.canonical_place.get(&self.state.book_id),
+                        Some(EmulatedPlace::Partial { .. })
+                    );
                     let (page_ratio_num, page_ratio_den) = match known_ratio {
                         Some((num, den)) => (num, den),
-                        None if previous.sd_total_pages > 0 => {
+                        None if previous.sd_total_pages > 0 && !keep_partial => {
                             (previous.page, previous.sd_total_pages)
                         }
                         None => {
@@ -1356,11 +1360,12 @@ impl Emulator {
             .get(chapter_index + 1)
             .copied()
             .filter(|&page| {
+                let tail_end = usize::from(chapters).min(chapter_pages.len());
                 let has_known_next = page > 0
                     || new_pages <= 1
-                    || chapter_pages[chapter_index + 1..usize::from(chapters)]
-                        .iter()
-                        .any(|&p| p > 0);
+                    || chapter_pages
+                        .get(chapter_index + 1..tail_end)
+                        .is_some_and(|tail| tail.iter().any(|&p| p > 0));
                 current_chapter + 1 < chapters && u32::from(page) >= start && has_known_next
             })
             .map_or(new_pages, u32::from)
@@ -8223,5 +8228,136 @@ mod tests {
             ok: true,
         });
         assert!(!emu_unk.layout_pages.contains_key(&(book_u, ts_large, true)));
+
+        // 7. Complete book with >128 chapters and all-zero offsets at chapter 0 must not panic
+        //    or clamp to page 0.
+        let mut emu_many = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clk_m = 10u32;
+        emu_many.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib_m = find_target_rect(&emu_many, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu_many, lib_m, &mut clk_m);
+        let row0_m = find_target_rect(
+            &emu_many,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu_many, row0_m, &mut clk_m);
+        let open_m = emu_many.sd_open_pending.expect("pending open").1;
+        let book_m = emu_many.state().book_id;
+        emu_many.library_event(LibraryEvent::Loaded {
+            book_id: book_m,
+            pages: 200,
+            complete: true,
+            chapters: 140,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(30),
+            text_replaced: true,
+            request_tag: open_m,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub_m = find_target_rect(
+            &emu_many,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu_many, hub_m, &mut clk_m);
+        let aa_m = find_target_rect(
+            &emu_many,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu_many, aa_m, &mut clk_m);
+        let large_m = find_setting_rect(
+            &emu_many,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu_many, large_m, &mut clk_m);
+        assert!(emu_many.state().page > 0);
+
+        // 8. Canonical Partial anchor stays authoritative even if an intermediate layout sends
+        //    an untagged complete report before returning to the origin layout.
+        let mut emu_rt = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clk_r = 10u32;
+        emu_rt.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib_r = find_target_rect(&emu_rt, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu_rt, lib_r, &mut clk_r);
+        let row0_r = find_target_rect(
+            &emu_rt,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu_rt, row0_r, &mut clk_r);
+        let open_r = emu_rt.sd_open_pending.expect("pending open").1;
+        let book_r = emu_rt.state().book_id;
+        emu_rt.library_event(LibraryEvent::Loaded {
+            book_id: book_r,
+            pages: 40,
+            complete: false,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(21),
+            text_replaced: true,
+            request_tag: open_r,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub_r = find_target_rect(
+            &emu_rt,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        );
+        tap_center(&mut emu_rt, hub_r, &mut clk_r);
+        let aa_r = find_target_rect(
+            &emu_rt,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu_rt, aa_r, &mut clk_r);
+        let small_r = find_setting_rect(
+            &emu_rt,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Small),
+        );
+        tap_center(&mut emu_rt, small_r, &mut clk_r);
+        assert_eq!(emu_rt.state().page, 16);
+        emu_rt.library_event(LibraryEvent::Loaded {
+            book_id: book_r,
+            pages: 32,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: false,
+            request_tag: 0,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let med_r = find_setting_rect(
+            &emu_rt,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Medium),
+        );
+        tap_center(&mut emu_rt, med_r, &mut clk_r);
+        assert_eq!(
+            emu_rt.state().page,
+            21,
+            "canonical Partial anchor must survive intermediate untagged completion"
+        );
     }
 }

@@ -904,11 +904,15 @@ async fn run_inner(
                     // now leaves the open suppression for that render's own
                     // acknowledgement to lift, and only a cycle that ends here
                     // for good lifts it here.
-                    let retry = repaint_retry.failed();
                     #[cfg(feature = "touch-ui")]
-                    let retry =
-                        reconcile_type_relayout_after_render(&mut state, &mut type_relayout, retry)
-                            || retry;
+                    let retry = failed_display_should_retry(
+                        &mut state,
+                        open_hold_kind,
+                        &mut repaint_retry,
+                        &mut type_relayout,
+                    );
+                    #[cfg(not(feature = "touch-ui"))]
+                    let retry = repaint_retry.failed();
                     if retry {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
@@ -1111,6 +1115,20 @@ fn sync_dismissed_type_relayout(state: &mut ReaderState, type_relayout: &mut Typ
 /// Consume a late dismissal before releasing the render/open gate. If the
 /// dispatched frame still showed Type, retain the request until bare Reading
 /// is acknowledged. The finish check and producer latch share one mutex.
+#[cfg(feature = "touch-ui")]
+fn failed_display_should_retry(
+    state: &mut ReaderState,
+    open_hold_kind: Option<app_core::OpenHoldKind>,
+    repaint_retry: &mut RepaintRetry,
+    type_relayout: &mut TypeRelayoutState,
+) -> bool {
+    if open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout) {
+        return false;
+    }
+    let failed_retry = repaint_retry.failed();
+    reconcile_type_relayout_after_render(state, type_relayout, failed_retry) || failed_retry
+}
+
 #[cfg(feature = "touch-ui")]
 fn reconcile_type_relayout_after_render(
     state: &mut ReaderState,
@@ -5568,5 +5586,44 @@ mod frontlight_progress_tests {
             assert!(!blockers.any());
             crate::invalidate_touch_frame();
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn failed_display_skips_retry_while_type_relayout_hold_is_unresolved() {
+        use super::{failed_display_should_retry, TypeRelayoutState};
+        use app_core::{OpenHoldKind, ReadingOverlay, RepaintRetry, UiInputModel};
+
+        let _guard = crate::channels::test_global_lock();
+        crate::clear_type_relayout_request(None);
+        let mut state = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        state.view = AppView::Reading;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        let mut retry = RepaintRetry::new();
+        let mut tracker = TypeRelayoutState {
+            request_id: Some(88),
+            dismissed: false,
+            awaiting_settle: false,
+        };
+        assert!(!failed_display_should_retry(
+            &mut state,
+            Some(OpenHoldKind::TypeRelayout),
+            &mut retry,
+            &mut tracker,
+        ));
+        // Retry budget was not spent during the unresolved TypeRelayout hold.
+        assert!(failed_display_should_retry(
+            &mut state,
+            None,
+            &mut retry,
+            &mut tracker,
+        ));
+        assert!(!failed_display_should_retry(
+            &mut state,
+            None,
+            &mut retry,
+            &mut tracker,
+        ));
+        crate::clear_type_relayout_request(None);
     }
 }

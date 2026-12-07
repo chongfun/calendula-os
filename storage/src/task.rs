@@ -2294,19 +2294,9 @@ fn resolve_pending_place(
                 }
                 PlaceOutcome::Unreadable => {
                     #[cfg(feature = "touch-ui")]
-                    let is_relayout = pending_place.as_ref().is_some_and(|waiting| {
-                        waiting.hold.book_id() == book_id
-                            && !waiting.stopped
-                            && waiting.relayout_request_id.is_some()
-                            && waiting.relayout_request_id == host.active_type_relayout_request_id()
-                    });
+                    preserve_relayout_after_unreadable_place(pending_place, scoped_relayout);
                     #[cfg(not(feature = "touch-ui"))]
-                    let is_relayout = false;
-                    if is_relayout {
-                        if let Some(waiting) = pending_place.as_mut() {
-                            waiting.stopped = true;
-                        }
-                    } else {
+                    {
                         *pending_place = None;
                     }
                     PlaceOutcome::Unreadable
@@ -2397,6 +2387,26 @@ fn load_target_page(
     );
     apply_build_outcome(background_build, outcome, book_id);
     sd_library.covers_global_page(index as usize, target)
+}
+
+/// Keep the rollback snapshot when `PlaceOutcome::Unreadable` strikes on the
+/// same slice whose final refusal flipped `waiting.stopped = true`.
+#[cfg(feature = "touch-ui")]
+fn preserve_relayout_after_unreadable_place(
+    pending_place: &mut Option<PendingPlace>,
+    scoped_relayout: bool,
+) {
+    if scoped_relayout
+        && pending_place
+            .as_ref()
+            .is_some_and(|waiting| waiting.rollback_layout.is_some())
+    {
+        if let Some(waiting) = pending_place.as_mut() {
+            waiting.stopped = true;
+        }
+    } else {
+        *pending_place = None;
+    }
 }
 
 /// Put some page of this book under the reader, weakening the position until
@@ -5612,5 +5622,46 @@ mod tests {
         assert_eq!(card.sessions, 1);
         assert_eq!(pending_progress, Some(record));
         assert!(global_only);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn unreadable_place_on_final_read_refusal_keeps_relayout_rollback_snapshot() {
+        let mut ts = app_core::ReaderState::boot().type_settings();
+        ts.size = display::font::FontSize::Medium;
+        let rollback = (0, ts, true, 12);
+        let mut pending = Some(PendingPlace {
+            hold: app_core::storage_loop::PlaceHold::new(
+                app_core::ReaderSource::sd(0).book_id(),
+                0,
+            ),
+            index: 0,
+            source_identity: (1, 100),
+            place: book_build::SavedPlace::Place {
+                anchor: proto::anchor::ContentAnchor::at(0, 0),
+                exact: false,
+                progression: None,
+            },
+            refusals: PLACE_READ_REFUSALS,
+            stopped: true,
+            paused_away: false,
+            chosen: false,
+            awaiting_landing: false,
+            fallback_hold: false,
+            relayout_request_id: Some(77),
+            resolved_page: None,
+            canceled_relayout: false,
+            deferred_pointer: None,
+            rollback_layout: Some(rollback),
+        });
+        preserve_relayout_after_unreadable_place(&mut pending, true);
+        assert_eq!(
+            pending.as_ref().and_then(|w| w.rollback_layout),
+            Some(rollback)
+        );
+
+        // Ordinary (non-relayout) unreadable place clears pending_place as before.
+        preserve_relayout_after_unreadable_place(&mut pending, false);
+        assert!(pending.is_none());
     }
 }
