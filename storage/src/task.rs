@@ -1116,6 +1116,17 @@ impl StorageTask {
                     font_metrics,
                     &mut self.background_build,
                 );
+                #[cfg(feature = "touch-ui")]
+                if request_tag != 0
+                    && matches!(
+                        resolved,
+                        PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted
+                    )
+                {
+                    let _ = salvaged_pointer.take();
+                    self.abort_relayout_resolution(host, book_id, request_tag);
+                    return;
+                }
                 match resolved {
                     PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                         #[cfg(feature = "touch-ui")]
@@ -1162,7 +1173,7 @@ impl StorageTask {
                         });
                         return;
                     }
-                    PlaceOutcome::Waiting => {
+                    PlaceOutcome::Waiting | PlaceOutcome::Exhausted => {
                         #[cfg(feature = "touch-ui")]
                         if was_place_pending
                             && !pending_place_active(&self.pending_place, book_id)
@@ -1477,6 +1488,15 @@ impl StorageTask {
                 })
                 .map_or(0, |request| request.page)
         });
+        #[cfg(feature = "touch-ui")]
+        let active_relayout_build = {
+            let active_relayout_id = host.active_type_relayout_request_id();
+            self.pending_place
+                .as_ref()
+                .filter(|waiting| waiting.hold.book_id() == pending.book_id && !waiting.stopped)
+                .and_then(|waiting| waiting.relayout_request_id)
+                .filter(|&id| Some(id) == active_relayout_id)
+        };
         let scratch = host.ensure_scratch(&mut self.epub_scratch);
         let step =
             book_build::continue_book_build(card, sd_library, reader_page, scratch, font_metrics);
@@ -1502,6 +1522,17 @@ impl StorageTask {
             // changes or its cache is cleared.
             book_build::BackgroundStep::Retry => {
                 let attempts = pending.attempts.saturating_add(1);
+                #[cfg(feature = "touch-ui")]
+                if let Some(relayout_id) = active_relayout_build {
+                    if attempts >= RELAYOUT_BUILD_RETRIES {
+                        self.abort_relayout_resolution(
+                            host,
+                            pending.book_id,
+                            app_core::loaded_request_tag(relayout_id),
+                        );
+                        return;
+                    }
+                }
                 slog!(
                     "storage: background build retry {} in {} ms book_id={}",
                     attempts,
@@ -1614,6 +1645,38 @@ impl StorageTask {
             font_metrics,
             &mut self.background_build,
         );
+        #[cfg(feature = "touch-ui")]
+        if request_tag != 0
+            && step == book_build::BackgroundStep::Abandoned
+            && !sd_library.covers_global_page(
+                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
+                reader_page,
+            )
+        {
+            let _ = salvaged_pointer.take();
+            if let Some(waiting) = self.pending_place.as_mut() {
+                waiting.stopped = true;
+                waiting.canceled_relayout = true;
+                waiting.relayout_request_id = None;
+                waiting.deferred_pointer = None;
+            }
+            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                book_id: pending.book_id,
+                request_tag,
+            });
+            return;
+        }
+        #[cfg(feature = "touch-ui")]
+        if request_tag != 0
+            && matches!(
+                resolved_place,
+                PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted
+            )
+        {
+            let _ = salvaged_pointer.take();
+            self.abort_relayout_resolution(host, pending.book_id, request_tag);
+            return;
+        }
         match resolved_place {
             PlaceOutcome::Moved(target) | PlaceOutcome::Fallback(target) => {
                 #[cfg(feature = "touch-ui")]
@@ -1660,7 +1723,7 @@ impl StorageTask {
                 });
                 return;
             }
-            PlaceOutcome::Waiting => {}
+            PlaceOutcome::Waiting | PlaceOutcome::Exhausted => {}
         }
         #[cfg(feature = "touch-ui")]
         if was_place_pending
@@ -1676,25 +1739,6 @@ impl StorageTask {
                 book_id: pending.book_id,
                 catalog_mismatch: true,
                 catalog_epoch: Some(sd_library.catalog_epoch()),
-                request_tag,
-            });
-            return;
-        }
-        #[cfg(feature = "touch-ui")]
-        if request_tag != 0
-            && step == book_build::BackgroundStep::Abandoned
-            && !sd_library.covers_global_page(
-                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
-                reader_page,
-            )
-        {
-            if let Some(waiting) = self.pending_place.as_mut() {
-                waiting.stopped = true;
-                waiting.relayout_request_id = None;
-                waiting.deferred_pointer = None;
-            }
-            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
-                book_id: pending.book_id,
                 request_tag,
             });
             return;
@@ -1742,6 +1786,23 @@ impl StorageTask {
                 jump_landing: app_core::JumpLanding::Chosen,
             });
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn abort_relayout_resolution(&mut self, host: &mut impl Host, book_id: u32, request_tag: u16) {
+        self.background_build = None;
+        if let Some(waiting) = self.pending_place.as_mut() {
+            waiting.stopped = true;
+            waiting.canceled_relayout = true;
+            waiting.relayout_request_id = None;
+            waiting.deferred_pointer = None;
+        }
+        host.send_required(&LibraryEvent::BookOpenFailed {
+            book_id,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag,
+        });
     }
 
     #[cfg(feature = "touch-ui")]
@@ -2064,11 +2125,13 @@ fn resolve_pending_place(
                 return outcome;
             }
             // Count a refused target even when its recovery page loaded.
+            let mut exhausted = false;
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.refusals = waiting.refusals.saturating_add(1);
                 if waiting.refusals >= PLACE_READ_REFUSALS {
                     slog!("restore: the place's section kept refusing; leaving the reader put");
                     waiting.stopped = true;
+                    exhausted = true;
                 }
             }
             match outcome {
@@ -2080,11 +2143,21 @@ fn resolve_pending_place(
                         waiting.resolved_page = Some(page);
                         waiting.stopped = true;
                     }
+                    outcome
                 }
-                PlaceOutcome::Unreadable => *pending_place = None,
-                PlaceOutcome::Waiting | PlaceOutcome::Moved(_) => {}
+                PlaceOutcome::Unreadable => {
+                    *pending_place = None;
+                    PlaceOutcome::Unreadable
+                }
+                PlaceOutcome::Waiting | PlaceOutcome::Exhausted => {
+                    if exhausted {
+                        PlaceOutcome::Exhausted
+                    } else {
+                        PlaceOutcome::Waiting
+                    }
+                }
+                PlaceOutcome::Moved(_) => outcome,
             }
-            outcome
         }
         // Still short of it. Worth waiting only while a walk is coming: once
         // it has finished or stopped, no later slice will reach the place.
@@ -2099,7 +2172,7 @@ fn resolve_pending_place(
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.stopped = true;
             }
-            PlaceOutcome::Waiting
+            PlaceOutcome::Exhausted
         }
         // The card refused a read, which says nothing about the place, so the
         // remedy is to ask again. Counted, because a card that keeps refusing
@@ -2107,14 +2180,20 @@ fn resolve_pending_place(
         // resume and nothing else, since the place itself is on the card and
         // the next open reads it again.
         book_build::PlaceTarget::Unavailable => {
+            let mut exhausted = false;
             if let Some(waiting) = pending_place.as_mut() {
                 waiting.refusals = waiting.refusals.saturating_add(1);
                 if waiting.refusals >= PLACE_READ_REFUSALS {
                     slog!("restore: the card kept refusing the place; leaving the reader put");
                     waiting.stopped = true;
+                    exhausted = true;
                 }
             }
-            PlaceOutcome::Waiting
+            if exhausted {
+                PlaceOutcome::Exhausted
+            } else {
+                PlaceOutcome::Waiting
+            }
         }
         // Nothing to reach, so nothing to hold.
         book_build::PlaceTarget::Keep => {
@@ -2265,6 +2344,9 @@ pub enum PlaceOutcome {
     /// Nothing to tell the app: the place is still waiting, or it is gone, or
     /// the reader is already where it settled.
     Waiting,
+    /// Anchor resolution gave up after exhausting refusals or reaching the end
+    /// of a non-extending build without locating the place.
+    Exhausted,
     /// The book gave up no page at all. Not a position any more: the text the
     /// reader is looking at is gone with it.
     Unreadable,
@@ -2444,6 +2526,11 @@ fn retire_superseded_place(pending_place: &mut Option<PendingPlace>, record: &Ap
 /// place is durable on the card either way, so the cost of giving up is this
 /// session's resume, and the next open asks again.
 const PLACE_READ_REFUSALS: u8 = 8;
+
+/// Consecutive background-build read refusals an active TypeRelayout tolerates
+/// before failing back to the previous typography.
+#[cfg(feature = "touch-ui")]
+const RELAYOUT_BUILD_RETRIES: u8 = 4;
 
 /// List the library root again after a scan, and tell the app.
 ///
@@ -4373,8 +4460,9 @@ fn close_out_departing_book_with_mode(
             "storage: nothing held for departing book_id={}; nothing to close out",
             previous.book_id
         );
-        *pending_progress = None;
-        *pending_progress_global_only = false;
+        if !*pending_progress_global_only {
+            *pending_progress = None;
+        }
         return true;
     }
     let record = record_for_persisted(sd_library, previous);
@@ -4417,9 +4505,11 @@ fn close_out_departing_book_with_mode(
     );
     if stored {
         // Whatever the coalescer held for this book is now on the card, and
-        // the global half of it is about to be rewritten by step three.
-        *pending_progress = None;
-        *pending_progress_global_only = false;
+        // the global half of it is about to be rewritten by step three —
+        // unless an earlier TypeRelayout global-only retry is still owed.
+        if !*pending_progress_global_only {
+            *pending_progress = None;
+        }
     } else {
         // Keep it owed so the next flush retries it; the reader is staying on
         // this book, so the record is still the right one to write.

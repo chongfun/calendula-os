@@ -4097,13 +4097,15 @@ where
     ) {
         return false;
     }
-    let Ok(skip) = i32::try_from(header.toc_text_bytes) else {
-        return false;
-    };
-    if skip > 0 && file.seek_from_current(skip).is_err() {
-        return false;
-    }
     let mut buf = [0u8; 64];
+    let mut remaining = header.toc_text_bytes as usize;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        if read_exact_file(file, &mut buf[..chunk]).is_err() {
+            return false;
+        }
+        remaining -= chunk;
+    }
     for len in [header.title_text_bytes, header.author_text_bytes] {
         let len = len as usize;
         if len > 0 {

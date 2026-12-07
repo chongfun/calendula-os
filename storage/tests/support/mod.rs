@@ -61,6 +61,10 @@ pub struct Disk {
     read_fault: Rc<Cell<Option<u32>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
+    refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
+    refuse_read_magic: Rc<Cell<Option<[u8; 4]>>>,
+    refuse_read_magic_skip: Rc<Cell<u32>>,
+    arm_read_magic_after_write: Rc<Cell<Option<([u8; 4], u32)>>>,
 }
 
 impl Disk {
@@ -121,6 +125,27 @@ impl Disk {
     pub fn read_refusal_armed(&self) -> bool {
         self.refuse_read_in.get().is_some()
     }
+
+    /// Refuse any write whose block payload begins with `magic`.
+    pub fn refuse_writes_with_magic(&self, magic: Option<[u8; 4]>) {
+        self.refuse_write_magic.set(magic);
+    }
+
+    /// Refuse any read whose block payload begins with `magic`.
+    pub fn refuse_reads_with_magic(&self, magic: Option<[u8; 4]>) {
+        self.refuse_read_magic.set(magic);
+        self.refuse_read_magic_skip.set(0);
+        self.arm_read_magic_after_write.set(None);
+    }
+
+    /// Arm [`Self::refuse_reads_with_magic`] after the next write matching `magic`,
+    /// skipping `skip_reads` matching reads (e.g. a write-verification read) before refusing.
+    pub fn refuse_reads_with_magic_after_write(&self, magic: Option<[u8; 4]>, skip_reads: u32) {
+        self.refuse_read_magic.set(None);
+        self.refuse_read_magic_skip.set(0);
+        self.arm_read_magic_after_write
+            .set(magic.map(|m| (m, skip_reads)));
+    }
 }
 
 impl BlockDevice for Disk {
@@ -150,10 +175,29 @@ impl BlockDevice for Disk {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             block.copy_from_slice(&bytes[at..at + BLOCK_BYTES]);
         }
+        if self
+            .refuse_read_magic
+            .get()
+            .is_some_and(|magic| blocks.iter().any(|b| b.contents.starts_with(&magic)))
+        {
+            let skip = self.refuse_read_magic_skip.get();
+            if skip > 0 {
+                self.refuse_read_magic_skip.set(skip - 1);
+            } else {
+                return Err(DiskError);
+            }
+        }
         Ok(())
     }
 
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), DiskError> {
+        if self
+            .refuse_write_magic
+            .get()
+            .is_some_and(|magic| blocks.iter().any(|b| b.contents.starts_with(&magic)))
+        {
+            return Err(DiskError);
+        }
         if self.refuse_writes.get() > 0 {
             self.refuse_writes.set(self.refuse_writes.get() - 1);
             return Err(DiskError);
@@ -180,6 +224,13 @@ impl BlockDevice for Disk {
             return Err(DiskError);
         }
         self.writes.set(self.writes.get() + blocks.len() as u64);
+        if let Some((magic, skip)) = self.arm_read_magic_after_write.get() {
+            if blocks.iter().any(|b| b.contents.starts_with(&magic)) {
+                self.arm_read_magic_after_write.set(None);
+                self.refuse_read_magic.set(Some(magic));
+                self.refuse_read_magic_skip.set(skip);
+            }
+        }
         Ok(())
     }
 
@@ -222,6 +273,10 @@ impl Card {
                 read_fault: Rc::new(Cell::new(None)),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
+                refuse_write_magic: Rc::new(Cell::new(None)),
+                refuse_read_magic: Rc::new(Cell::new(None)),
+                refuse_read_magic_skip: Rc::new(Cell::new(0)),
+                arm_read_magic_after_write: Rc::new(Cell::new(None)),
             },
         }
     }
