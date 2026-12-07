@@ -8100,8 +8100,14 @@ mod tests {
             4,
             "shared next-chapter boundary page 4 must clamp chapter 1 landing"
         );
+    }
 
-        // 4. An equally sized partial Loaded update with populated chapter offsets must refresh base_chapters.
+    #[test]
+    fn touch_type_sheet_equal_partial_chapters_and_unknown_zero_offsets() {
+        use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        // Equal-sized partial Loaded update with populated chapter offsets must refresh base_chapters.
         let mut emu_ch = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
         let mut clk_ch = 10u32;
         emu_ch.library_event(LibraryEvent::Scanned {
@@ -8228,9 +8234,15 @@ mod tests {
             ok: true,
         });
         assert!(!emu_unk.layout_pages.contains_key(&(book_u, ts_large, true)));
+    }
 
-        // 7. Complete book with >128 chapters and all-zero offsets at chapter 0 must not panic
-        //    or clamp to page 0.
+    #[test]
+    fn touch_type_sheet_over_128_chapters_and_intermediate_untagged_complete_round_trip() {
+        use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        // Complete book with >128 chapters and all-zero offsets at chapter 0 must not panic
+        // or clamp to page 0.
         let mut emu_many = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
         let mut clk_m = 10u32;
         emu_many.library_event(LibraryEvent::Scanned {
