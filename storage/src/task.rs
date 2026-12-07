@@ -1839,6 +1839,7 @@ impl StorageTask {
             sd_library,
             &mut self.epub_scratch,
             Some(font_metrics),
+            &mut self.pending_place,
             &mut self.background_build,
             rollback,
             book_id,
@@ -1952,6 +1953,7 @@ fn recover_relayout_rollback(
     sd_library: &mut ReaderStore,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     font_metrics: Option<&mut crate::custom_font::MetricCache>,
+    pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
     rollback: Option<(u16, display::font::TypeSettings, bool, u32)>,
     book_id: u32,
@@ -2002,6 +2004,10 @@ fn recover_relayout_rollback(
         && sd_library.reader_status() == BookLoadStatus::Ready
     {
         *background_build = bg;
+        if let Some(waiting) = pending_place.as_mut() {
+            waiting.hold = app_core::storage_loop::PlaceHold::new(book_id, old_page);
+            waiting.resolved_page = None;
+        }
         host.send_required(&LibraryEvent::BookOpenFailed {
             book_id,
             catalog_mismatch: false,
@@ -2073,6 +2079,7 @@ fn retire_relayout_after_scan(
                 sd_library,
                 scratch,
                 Some(&mut empty_metrics),
+                pending_place,
                 background_build,
                 rollback,
                 book_id,
@@ -3305,6 +3312,7 @@ pub fn handle_storage_command(
             }
             #[cfg(feature = "touch-ui")]
             if let StorageCommand::OpenBook {
+                catalog_epoch,
                 type_settings,
                 previous: Some(prev),
                 resolve_place: true,
@@ -3312,6 +3320,7 @@ pub fn handle_storage_command(
             } = command
             {
                 if prev.book_id == book_id
+                    && catalog_epoch.is_none_or(|named| named == sd_library.catalog_epoch())
                     && type_settings.family == display::font::FontFamily::Custom
                     && !sd_library.custom_font_available()
                 {

@@ -308,6 +308,7 @@ pub struct Emulator {
         (u32, display::font::TypeSettings, bool),
         (u32, [u16; app_core::MAX_SD_CHAPTERS]),
     >,
+    partial_frontiers: std::collections::HashMap<(u32, display::font::TypeSettings, bool), u32>,
     base_layout_pages: std::collections::HashMap<u32, EmulatedBaseLayout>,
     canonical_place: std::collections::HashMap<u32, EmulatedPlace>,
     pending_clear_book: Option<(u32, u32)>,
@@ -393,6 +394,7 @@ impl Emulator {
             touch_jump_pending: None,
             type_relayout_pending: None,
             layout_pages: std::collections::HashMap::new(),
+            partial_frontiers: std::collections::HashMap::new(),
             base_layout_pages: std::collections::HashMap::new(),
             canonical_place: std::collections::HashMap::new(),
             pending_clear_book: None,
@@ -1242,6 +1244,12 @@ impl Emulator {
         if complete {
             self.layout_pages
                 .insert((book_id, ts, portrait), (pages, chapter_pages));
+            self.partial_frontiers.remove(&(book_id, ts, portrait));
+        } else {
+            self.partial_frontiers
+                .entry((book_id, ts, portrait))
+                .and_modify(|frontier| *frontier = (*frontier).max(pages))
+                .or_insert(pages);
         }
         let scale = Self::relayout_scale_num(ts, portrait);
         let base_pages = ((u64::from(pages) * 1000) / u64::from(scale))
@@ -1327,7 +1335,12 @@ impl Emulator {
                 } else {
                     0
                 };
-                scaled_base.max(active_frontier)
+                let remembered_frontier = self
+                    .partial_frontiers
+                    .get(&(pending.book_id, ts, portrait))
+                    .copied()
+                    .unwrap_or(0);
+                scaled_base.max(active_frontier).max(remembered_frontier)
             };
             let mut mapped_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
             for (dst, &src) in mapped_chapters
@@ -1360,13 +1373,9 @@ impl Emulator {
             .get(chapter_index + 1)
             .copied()
             .filter(|&page| {
-                let tail_end = usize::from(chapters).min(chapter_pages.len());
-                let has_known_next = page > 0
-                    || new_pages <= 1
-                    || chapter_pages
-                        .get(chapter_index + 1..tail_end)
-                        .is_some_and(|tail| tail.iter().any(|&p| p > 0));
-                current_chapter + 1 < chapters && u32::from(page) >= start && has_known_next
+                current_chapter + 1 < chapters
+                    && u32::from(page) >= start
+                    && (page > 0 || new_pages <= 1)
             })
             .map_or(new_pages, u32::from)
             .saturating_sub(1)
@@ -1431,6 +1440,7 @@ impl Emulator {
                     let (_, book_id) = self.pending_clear_book.take().unwrap();
                     if ok {
                         self.layout_pages.retain(|&(b, _, _), _| b != book_id);
+                        self.partial_frontiers.retain(|&(b, _, _), _| b != book_id);
                         self.base_layout_pages.remove(&book_id);
                         if self
                             .active_book_layout
@@ -1448,6 +1458,7 @@ impl Emulator {
                 if catalog_epoch != self.state.catalog_epoch {
                     self.pending_clear_book = None;
                     self.layout_pages.clear();
+                    self.partial_frontiers.clear();
                     self.base_layout_pages.clear();
                     self.active_book_layout = None;
                     self.canonical_place.clear();
@@ -1464,6 +1475,8 @@ impl Emulator {
                         self.pending_clear_book = None;
                     }
                     self.layout_pages.retain(|&(b, _, _), _| row_present(b));
+                    self.partial_frontiers
+                        .retain(|&(b, _, _), _| row_present(b));
                     self.base_layout_pages.retain(|&b, _| row_present(b));
                     self.canonical_place.retain(|&b, _| row_present(b));
                     if self
@@ -1530,6 +1543,7 @@ impl Emulator {
             }
         }
         let mut canceled_relayout_on_scan = false;
+        let mut removed_relayout_row = false;
         if let LibraryEvent::Scanned { count, .. } = event {
             if let Some(relayout) = self.type_relayout_pending {
                 let preview = self.state.apply_library_event(self.ctx, event);
@@ -1542,6 +1556,7 @@ impl Emulator {
                 {
                     if let Some(relayout) = self.type_relayout_pending.take() {
                         canceled_relayout_on_scan = true;
+                        removed_relayout_row = removed_row;
                         self.canceled_jump_tags.insert(relayout.request_tag);
                         self.state.set_touch_relayout_pending(false);
                         self.state = self.state.restore_after_failed_open(relayout.rollback);
@@ -1553,6 +1568,9 @@ impl Emulator {
             }
         }
         self.state = self.state.apply_library_event(self.ctx, event);
+        if removed_relayout_row {
+            self.state.invalidate_stale_reading_session(self.ctx);
+        }
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
         // the emulated reader as ready for the one still loading.
@@ -1570,6 +1588,7 @@ impl Emulator {
                         if let Some(epoch) = catalog_epoch {
                             if epoch != self.state.catalog_epoch {
                                 self.layout_pages.clear();
+                                self.partial_frontiers.clear();
                                 self.base_layout_pages.clear();
                                 self.active_book_layout = None;
                                 self.canonical_place.clear();
@@ -1644,6 +1663,7 @@ impl Emulator {
                             if let Some(epoch) = catalog_epoch {
                                 if epoch != self.state.catalog_epoch {
                                     self.layout_pages.clear();
+                                    self.partial_frontiers.clear();
                                     self.base_layout_pages.clear();
                                     self.canonical_place.clear();
                                 }
@@ -1691,6 +1711,7 @@ impl Emulator {
                     if let Some(epoch) = catalog_epoch {
                         if epoch != self.state.catalog_epoch {
                             self.layout_pages.clear();
+                            self.partial_frontiers.clear();
                             self.base_layout_pages.clear();
                             self.canonical_place.clear();
                         }
@@ -7832,6 +7853,12 @@ mod tests {
         });
         assert!(emu_scan.type_relayout_pending.is_none());
         assert_eq!(emu_scan.state().font_size, FontSize::Medium);
+        assert_eq!(emu_scan.state().view, AppView::Home);
+        assert_eq!(
+            emu_scan.state().reading_overlay,
+            app_core::ReadingOverlay::None
+        );
+        assert_eq!(emu_scan.state().active_book_epoch, None);
         emu_scan.library_event(LibraryEvent::Loaded {
             book_id: stale_book,
             pages: 14,
@@ -7848,14 +7875,16 @@ mod tests {
         });
         assert_eq!(emu_scan.state().font_size, FontSize::Medium);
         assert_eq!(emu_scan.state().page, 9);
-        // First Home dismisses the restored Type sheet; second Home navigates to Home.
-        emu_scan.home_tap();
-        assert_eq!(emu_scan.state().view, AppView::Reading);
-        assert_eq!(
-            emu_scan.state().reading_overlay,
-            app_core::ReadingOverlay::None
-        );
-        emu_scan.home_tap();
+        assert_eq!(emu_scan.state().view, AppView::Home);
+        emu_scan.apply_input_event(InputEvent::Touch {
+            action: UiAction::SetSetting {
+                key: SettingKey::FontSize,
+                value: SettingValue::FontSize(FontSize::Large),
+            },
+            frame_epoch: emu_scan.frame_epoch,
+        });
+        assert!(emu_scan.type_relayout_pending.is_none());
+        assert!(emu_scan.sd_open_pending.is_none());
         assert_eq!(emu_scan.state().view, AppView::Home);
     }
 
@@ -8370,6 +8399,154 @@ mod tests {
             emu_rt.state().page,
             21,
             "canonical Partial anchor must survive intermediate untagged completion"
+        );
+    }
+
+    #[test]
+    fn touch_type_sheet_preserves_observed_partial_frontier_on_return() {
+        use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 10u32;
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let open_tag = emu.sd_open_pending.expect("pending open").1;
+        let book_id = emu.state().book_id;
+        // Start on Medium so TypeSheet opens in Medium, switch to Large and observe 21 partial pages.
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 16,
+            complete: false,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(15),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub, &mut clock);
+        let aa = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa, &mut clock);
+        let large = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large, &mut clock);
+        // Simulate progressive Large frontier reaching 21 pages with user on page 20.
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 21,
+            complete: false,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(20),
+            text_replaced: false,
+            request_tag: 0,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        assert_eq!(emu.state().page, 20);
+        // Switch back to Medium (16 pages), then return to Large:
+        // observed 21-page Large frontier must prevent truncation down to 20 pages / page 19.
+        let med = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Medium),
+        );
+        tap_center(&mut emu, med, &mut clock);
+        assert_eq!(emu.state().sd_page_count, 16);
+        let large_again = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large_again, &mut clock);
+        assert!(emu.state().sd_page_count >= 21);
+        assert_eq!(emu.state().page, 20);
+    }
+
+    #[test]
+    fn touch_type_sheet_does_not_clamp_zero_next_chapter_when_later_chapter_is_known() {
+        use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
+        use display::font::FontSize;
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 10u32;
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, &mut clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu, row0, &mut clock);
+        let open_tag = emu.sd_open_pending.expect("pending open").1;
+        let book_id = emu.state().book_id;
+        let mut ch = [0u16; app_core::MAX_SD_CHAPTERS];
+        ch[0] = 0;
+        ch[1] = 0;
+        ch[2] = 10;
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 40,
+            complete: false,
+            chapters: 3,
+            current_chapter: 0,
+            chapter_pages: ch,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(20),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub, &mut clock);
+        let aa = find_target_rect(
+            &emu,
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+        );
+        tap_center(&mut emu, aa, &mut clock);
+        let large = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        );
+        tap_center(&mut emu, large, &mut clock);
+        assert!(
+            emu.state().page >= 20,
+            "unresolved ch[1]==0 must not clamp ch 0 down to page 0 even when ch[2]==10"
         );
     }
 }

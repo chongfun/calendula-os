@@ -2781,8 +2781,38 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_cf.settle();
     assert!(dev_cf.log[log_cf..].iter().any(|e| matches!(
         e,
-        LibraryEvent::BookOpenFailed { request_tag, .. }
-            if *request_tag == app_core::loaded_request_tag(950)
+        LibraryEvent::BookOpenFailed {
+            catalog_mismatch: false,
+            request_tag,
+            ..
+        } if *request_tag == app_core::loaded_request_tag(950)
+    )));
+    let log_cf_stale = dev_cf.log.len();
+    dev_cf.host.latest_request = 951;
+    dev_cf.send(app_core::StorageCommand::OpenBook {
+        request_id: 951,
+        book_id: dev_cf.app.book_id,
+        index: 0,
+        catalog_epoch: Some(dev_cf.app.catalog_epoch.wrapping_add(1)),
+        chapter: dev_cf.app.chapter,
+        target_pages: dev_cf.app.page as u16,
+        type_settings: custom_ts,
+        portrait: app_core::is_portrait(dev_cf.app.orientation),
+        previous: Some(dev_cf.app.persisted()),
+        pointer: Some(app_core::PointerSettings::from_persisted(custom_pointer)),
+        resolve_place: true,
+        resume_at_start: true,
+    });
+    dev_cf.settle();
+    assert!(dev_cf.log[log_cf_stale..].iter().any(|e| matches!(
+        e,
+        LibraryEvent::BookOpenFailed {
+            catalog_mismatch: true,
+            catalog_epoch: Some(epoch),
+            request_tag,
+            ..
+        } if *request_tag == app_core::loaded_request_tag(951)
+            && *epoch == dev_cf.app.catalog_epoch
     )));
 
     // 7. An ordinary Library pick (book A -> book B) carrying FontFamily::Custom while
@@ -3602,6 +3632,16 @@ fn type_relayout_post_stage_abort_restores_layout_and_handles_unreadable_rollbac
     assert_eq!(dev_ok.store.type_settings().size, FontSize::Medium);
     let req_ok = dev_ok.app.render_request(app_core::RenderKind::Page);
     assert!(!storage::views::reader_shows_plate(req_ok, &dev_ok.store));
+    assert!(old_page > 0);
+    dev_ok.touch(UiAction::DismissReadingOverlay);
+    assert_eq!(dev_ok.app.reading_overlay, ReadingOverlay::None);
+    for _ in 0..old_page {
+        dev_ok.touch(UiAction::PagePrev);
+    }
+    assert_eq!(dev_ok.app.page, 0);
+    dev_ok.sleep();
+    let rebooted_ok = touch_device(&card_ok);
+    assert_eq!(rebooted_ok.app.page, 0);
 
     // 2. Unreadable rollback: if restoring the outgoing layout also fails after retries exhaust,
     //    storage must emit BookOpenUnreadable and Error rendering (no loading plate).
@@ -3679,7 +3719,7 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
         row: 0,
         toggle_expand: false,
     });
-    for _ in 0..16 {
+    for _ in 0..27 {
         device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
         device.touch(UiAction::ChapterNext);
     }
@@ -3699,17 +3739,41 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
     let tag = app_core::loaded_request_tag(relayout_id);
     assert!(device.task.type_relayout_place_pending(Some(relayout_id)));
 
-    // Step until the last slice finishes creating the later section containing the target anchor,
-    // after removing section 0000 so reload of provisional reader_page 0 leaves step == Abandoned.
+    // Probe how many background steps reach the target anchor cleanly so we can
+    // remove the active layout's section 000 (S<layout>000.BIN) right before that step.
+    let probe_card = Card::blank();
+    probe_card.put("BOOKS/Long.epub", &epub("Long", 28, 436));
+    let mut probe = touch_device(&probe_card);
+    probe.touch(UiAction::OpenView(AppView::Library));
+    probe.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..27 {
+        probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        probe.touch(UiAction::ChapterNext);
+    }
+    let probe_cache = format!("READER/CACHE2/{}", probe_card.list("READER/CACHE2")[0]);
+    probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    probe_card.delete(&format!("{probe_cache}/CONT.BIN"));
+    probe.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    probe.run_queued();
+    let probe_tag = app_core::loaded_request_tag(
+        probe
+            .host
+            .type_relayout_request_id
+            .expect("probe relayout request"),
+    );
+    let mut resolve_step = None;
     for step_idx in 0..32 {
-        let mut secs = card.list(&format!("{cache}/SECTIONS"));
-        secs.sort();
-        if step_idx > 0 && secs.contains(&"0000.BIN".to_string()) {
-            card.delete(&format!("{cache}/SECTIONS/0000.BIN"));
-        }
-        let log_before = device.log.len();
-        device.step_background();
-        if device.log[log_before..].iter().any(|e| {
+        let log_before = probe.log.len();
+        probe.step_background();
+        if probe.log[log_before..].iter().any(|e| {
             matches!(
                 e,
                 LibraryEvent::Loaded {
@@ -3717,9 +3781,47 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
                     place_pending: false,
                     request_tag,
                     ..
-                } if *request_tag == tag
+                } if *request_tag == probe_tag
             )
         }) {
+            resolve_step = Some(step_idx);
+            break;
+        }
+    }
+    let resolve_step = resolve_step.expect("probe should reach target anchor");
+
+    // Step until resolve_step, deleting the active layout's section 0 right before that step
+    // so reloading provisional reader_page 0 fails and leaves step == Abandoned while Moved settles.
+    let mut sec0 = heapless::String::<16>::new();
+    proto::cache::section_file_name(device.store.layout_key(), 0, &mut sec0);
+    let sec0_name = sec0.as_str().to_string();
+    let mut deleted_sec0 = false;
+    for step_idx in 0..=resolve_step {
+        if step_idx == resolve_step {
+            let secs = card.list(&format!("{cache}/SECTIONS"));
+            assert!(
+                secs.contains(&sec0_name),
+                "expected active section 0 file {sec0_name} in {secs:?}"
+            );
+            card.delete(&format!("{cache}/SECTIONS/{sec0_name}"));
+            deleted_sec0 = true;
+        }
+        let log_before = device.log.len();
+        device.step_background();
+        if let Some(target) = device.log[log_before..].iter().find_map(|e| match e {
+            LibraryEvent::Loaded {
+                position: Some(target),
+                place_pending: false,
+                request_tag,
+                ..
+            } if *request_tag == tag => Some(*target),
+            _ => None,
+        }) {
+            assert!(deleted_sec0);
+            assert!(!card.list(&format!("{cache}/SECTIONS")).contains(&sec0_name));
+            assert!(!device.store.covers_global_page(0, 0));
+            assert!(device.task.background_build.is_none());
+            assert!(device.store.covers_global_page(0, target));
             device.settle();
             assert!(!device.app.book_unreadable());
             assert_eq!(device.app.font_size, FontSize::Large);
