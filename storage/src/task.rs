@@ -501,11 +501,13 @@ impl StorageTask {
         }
         #[cfg(feature = "touch-ui")]
         retire_relayout_after_scan(
+            card,
             host,
             sd_library,
             epoch_before,
             &mut self.pending_place,
             &mut self.background_build,
+            Some(&mut self.epub_scratch),
         );
         restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
         host.send(&LibraryEvent::Scanned {
@@ -1124,7 +1126,14 @@ impl StorageTask {
                     )
                 {
                     let _ = salvaged_pointer.take();
-                    self.abort_relayout_resolution(host, book_id, request_tag);
+                    self.abort_relayout_resolution(
+                        card,
+                        host,
+                        sd_library,
+                        font_metrics,
+                        book_id,
+                        request_tag,
+                    );
                     return;
                 }
                 match resolved {
@@ -1167,7 +1176,7 @@ impl StorageTask {
                     // nothing back. A `Loaded` here would say it has a
                     // page, which is the one thing it does not have.
                     PlaceOutcome::Unreadable => {
-                        host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                        host.send_required(&LibraryEvent::BookOpenUnreadable {
                             book_id,
                             request_tag,
                         });
@@ -1526,7 +1535,10 @@ impl StorageTask {
                 if let Some(relayout_id) = active_relayout_build {
                     if attempts >= RELAYOUT_BUILD_RETRIES {
                         self.abort_relayout_resolution(
+                            card,
                             host,
+                            sd_library,
+                            font_metrics,
                             pending.book_id,
                             app_core::loaded_request_tag(relayout_id),
                         );
@@ -1647,34 +1659,43 @@ impl StorageTask {
         );
         #[cfg(feature = "touch-ui")]
         if request_tag != 0
-            && step == book_build::BackgroundStep::Abandoned
-            && !sd_library.covers_global_page(
-                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
-                reader_page,
-            )
-        {
-            let _ = salvaged_pointer.take();
-            if let Some(waiting) = self.pending_place.as_mut() {
-                waiting.stopped = true;
-                waiting.canceled_relayout = true;
-                waiting.relayout_request_id = None;
-                waiting.deferred_pointer = None;
-            }
-            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
-                book_id: pending.book_id,
-                request_tag,
-            });
-            return;
-        }
-        #[cfg(feature = "touch-ui")]
-        if request_tag != 0
             && matches!(
                 resolved_place,
                 PlaceOutcome::Fallback(_) | PlaceOutcome::Exhausted
             )
         {
             let _ = salvaged_pointer.take();
-            self.abort_relayout_resolution(host, pending.book_id, request_tag);
+            self.abort_relayout_resolution(
+                card,
+                host,
+                sd_library,
+                font_metrics,
+                pending.book_id,
+                request_tag,
+            );
+            return;
+        }
+        #[cfg(feature = "touch-ui")]
+        if request_tag != 0
+            && step == book_build::BackgroundStep::Abandoned
+            && !matches!(
+                resolved_place,
+                PlaceOutcome::Moved(_) | PlaceOutcome::Unreadable
+            )
+            && !sd_library.covers_global_page(
+                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
+                reader_page,
+            )
+        {
+            let _ = salvaged_pointer.take();
+            self.abort_relayout_resolution(
+                card,
+                host,
+                sd_library,
+                font_metrics,
+                pending.book_id,
+                request_tag,
+            );
             return;
         }
         match resolved_place {
@@ -1717,7 +1738,7 @@ impl StorageTask {
             // announcement the walk was about to make would report an
             // empty store as a book with a page in it.
             PlaceOutcome::Unreadable => {
-                host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                host.send_required(&LibraryEvent::BookOpenUnreadable {
                     book_id: pending.book_id,
                     request_tag,
                 });
@@ -1789,20 +1810,38 @@ impl StorageTask {
     }
 
     #[cfg(feature = "touch-ui")]
-    fn abort_relayout_resolution(&mut self, host: &mut impl Host, book_id: u32, request_tag: u16) {
+    #[inline(never)]
+    fn abort_relayout_resolution(
+        &mut self,
+        card: &mut impl Card,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+        font_metrics: &mut crate::custom_font::MetricCache,
+        book_id: u32,
+        request_tag: u16,
+    ) {
         self.background_build = None;
+        let rollback = self
+            .pending_place
+            .as_mut()
+            .and_then(|w| w.rollback_layout.take());
         if let Some(waiting) = self.pending_place.as_mut() {
             waiting.stopped = true;
             waiting.canceled_relayout = true;
             waiting.relayout_request_id = None;
             waiting.deferred_pointer = None;
         }
-        host.send_required(&LibraryEvent::BookOpenFailed {
+        recover_relayout_rollback(
+            card,
+            host,
+            sd_library,
+            &mut self.epub_scratch,
+            Some(font_metrics),
+            &mut self.background_build,
+            rollback,
             book_id,
-            catalog_mismatch: false,
-            catalog_epoch: None,
             request_tag,
-        });
+        );
     }
 
     #[cfg(feature = "touch-ui")]
@@ -1903,12 +1942,86 @@ impl StorageTask {
 }
 
 #[cfg(feature = "touch-ui")]
-fn retire_relayout_after_scan(
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn recover_relayout_rollback(
+    card: &mut impl Card,
     host: &mut impl Host,
-    sd_library: &ReaderStore,
+    sd_library: &mut ReaderStore,
+    epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
+    font_metrics: Option<&mut crate::custom_font::MetricCache>,
+    background_build: &mut Option<BackgroundBuild>,
+    rollback: Option<(u16, display::font::TypeSettings, bool, u32)>,
+    book_id: u32,
+    request_tag: u16,
+) {
+    let Some((old_index, old_ts, old_portrait, old_page)) = rollback else {
+        host.send_required(&LibraryEvent::BookOpenFailed {
+            book_id,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag,
+        });
+        return;
+    };
+    let mut restored_ts = old_ts;
+    if restored_ts.family == display::font::FontFamily::Custom
+        && !sd_library.custom_font_available()
+    {
+        restored_ts.family = display::font::FontFamily::Literata;
+    }
+    sd_library.set_layout(restored_ts, old_portrait);
+    let mut bg = None;
+    let loaded = sd_library.covers_global_page(usize::from(old_index), old_page)
+        || if let Some(metrics) = font_metrics {
+            load_target_page(
+                card,
+                host,
+                sd_library,
+                old_index,
+                old_page,
+                book_id,
+                epub_scratch,
+                metrics,
+                &mut bg,
+            )
+        } else {
+            false
+        };
+    if loaded
+        && sd_library.covers_global_page(usize::from(old_index), old_page)
+        && sd_library.reader_status() == BookLoadStatus::Ready
+    {
+        *background_build = bg;
+        host.send_required(&LibraryEvent::BookOpenFailed {
+            book_id,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag,
+        });
+    } else {
+        *background_build = None;
+        if sd_library.reader_status() != BookLoadStatus::Error
+            || sd_library.loaded_index != Some(usize::from(old_index))
+        {
+            sd_library.finish_book_load(usize::from(old_index), 0, BookLoadStatus::Error);
+        }
+        host.send_required(&LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag,
+        });
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+fn retire_relayout_after_scan(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    sd_library: &mut ReaderStore,
     epoch_before: u32,
     pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
+    epub_scratch: Option<&mut Option<&'static mut ReaderCacheScratch<'static>>>,
 ) {
     let Some(waiting) = pending_place.as_ref() else {
         return;
@@ -1927,13 +2040,38 @@ fn retire_relayout_after_scan(
         return;
     }
     let book_id = waiting.hold.book_id();
+    let rollback = if !catalog_changed {
+        pending_place
+            .as_mut()
+            .and_then(|w| w.rollback_layout.take())
+    } else {
+        None
+    };
     if let Some(waiting) = pending_place.as_mut() {
         waiting.stopped = true;
         waiting.canceled_relayout = true;
         waiting.relayout_request_id = None;
         waiting.deferred_pointer = None;
+        waiting.rollback_layout = None;
     }
     *background_build = None;
+    if !catalog_changed {
+        if let Some(scratch) = epub_scratch {
+            let mut empty_metrics = crate::custom_font::MetricCache::new();
+            recover_relayout_rollback(
+                card,
+                host,
+                sd_library,
+                scratch,
+                Some(&mut empty_metrics),
+                background_build,
+                rollback,
+                book_id,
+                app_core::loaded_request_tag(request_id),
+            );
+            return;
+        }
+    }
     // Required so even if Scanned is dropped under queue pressure, app-task
     // releases its TypeRelayout hold, input gate, and deferred sleep gate.
     host.send_required(&LibraryEvent::BookOpenFailed {
@@ -2471,6 +2609,10 @@ pub struct PendingPlace {
     /// typography in `STATEA`/`STATEB`.
     #[cfg(feature = "touch-ui")]
     deferred_pointer: Option<PersistedAppState>,
+    /// Outgoing `(index, type_settings, portrait, screen)` captured before a
+    /// deferred Type relayout stages the new layout so aborting restores it.
+    #[cfg(feature = "touch-ui")]
+    rollback_layout: Option<(u16, display::font::TypeSettings, bool, u32)>,
 }
 
 /// Whether a progress record may replace its book's stored place, ending the
@@ -2961,11 +3103,13 @@ pub fn handle_storage_command(
             if crate::library_sd::load_catalog_cache(card, sd_library) {
                 #[cfg(feature = "touch-ui")]
                 retire_relayout_after_scan(
+                    card,
                     host,
                     sd_library,
                     epoch_before,
                     pending_place,
                     background_build,
+                    None,
                 );
                 // Restored goes out first so the very next Home repaint
                 // already shows the saved book; the Scanned default then
@@ -3014,11 +3158,13 @@ pub fn handle_storage_command(
             }
             #[cfg(feature = "touch-ui")]
             retire_relayout_after_scan(
+                card,
                 host,
                 sd_library,
                 epoch_before,
                 pending_place,
                 background_build,
+                Some(epub_scratch),
             );
             // Past the write, this is an ordinary refresh whatever its scan
             // did, so the refused writes' backoff is spent.
@@ -3100,12 +3246,13 @@ pub fn handle_storage_command(
             #[cfg(feature = "touch-ui")]
             if let StorageCommand::OpenBook {
                 type_settings,
-                previous: Some(_),
+                previous: Some(prev),
                 resolve_place: true,
                 ..
             } = command
             {
-                if type_settings.family == display::font::FontFamily::Custom
+                if prev.book_id == book_id
+                    && type_settings.family == display::font::FontFamily::Custom
                     && !sd_library.custom_font_available()
                 {
                     host.send_required(&LibraryEvent::BookOpenFailed {
@@ -3117,6 +3264,13 @@ pub fn handle_storage_command(
                     return;
                 }
             }
+            #[cfg(feature = "touch-ui")]
+            let mut relayout_rollback_layout: Option<(
+                u16,
+                display::font::TypeSettings,
+                bool,
+                u32,
+            )> = None;
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
             // that did not happen.
@@ -3242,6 +3396,24 @@ pub fn handle_storage_command(
                         // path: a settings change drops the loaded page
                         // coverage, so the request falls through to the cache
                         // load/rebuild below.
+                        #[cfg(feature = "touch-ui")]
+                        if let StorageCommand::OpenBook {
+                            previous: Some(prev),
+                            ..
+                        } = command
+                        {
+                            if prev.book_id == book_id
+                                && sd_library.loaded_index == Some(usize::from(index))
+                                && sd_library.reader_status() == BookLoadStatus::Ready
+                            {
+                                relayout_rollback_layout = Some((
+                                    index,
+                                    sd_library.type_settings(),
+                                    sd_library.portrait(),
+                                    prev.screen,
+                                ));
+                            }
+                        }
                         sd_library.set_layout(type_settings, portrait);
                         open.staged();
                     }
@@ -3484,6 +3656,11 @@ pub fn handle_storage_command(
                                 canceled_relayout: false,
                                 #[cfg(feature = "touch-ui")]
                                 deferred_pointer: None,
+                                #[cfg(feature = "touch-ui")]
+                                rollback_layout: relayout_rollback_layout.filter(|_| {
+                                    host.active_type_relayout_request_id()
+                                        .is_some_and(|active| active == request_id && !reached)
+                                }),
                             });
                         }
                         if exact_return || open.is_extend() {
@@ -3578,7 +3755,7 @@ pub fn handle_storage_command(
                         // Notify the app that the book could not be read,
                         // avoiding invalid page clamp and save operations.
                         if landed_nothing {
-                            host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                            host.send_required(&LibraryEvent::BookOpenUnreadable {
                                 book_id,
                                 request_tag: app_core::loaded_request_tag(request_id),
                             });
@@ -3929,6 +4106,8 @@ pub fn handle_storage_command(
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
                     deferred_pointer: None,
+                    #[cfg(feature = "touch-ui")]
+                    rollback_layout: None,
                 });
             } else if accepted_target {
                 *pending_place = unbuilt_spine.map(|spine| PendingPlace {
@@ -3952,6 +4131,8 @@ pub fn handle_storage_command(
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
                     deferred_pointer: None,
+                    #[cfg(feature = "touch-ui")]
+                    rollback_layout: None,
                 });
             }
             // The page came from the on-disk TOC, not from the app, so it
@@ -5365,6 +5546,7 @@ mod tests {
             resolved_page: None,
             canceled_relayout: false,
             deferred_pointer: None,
+            rollback_layout: None,
         });
 
         let ok = close_out_departing_book_with_mode(

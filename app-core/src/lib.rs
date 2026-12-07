@@ -559,6 +559,8 @@ impl RefreshPlanner {
             font_family: type_settings.family,
             alignment: type_settings.alignment,
             footer_percent,
+            #[cfg(feature = "touch-ui")]
+            touch_reading_hub: last.touch_reading_hub.with_book_unreadable(false),
             ..last
         })
     }
@@ -864,6 +866,8 @@ impl TouchReadingHubCaps {
     pub const PLACE_PENDING: u8 = 1 << 3;
     pub const READING_SURFACE_USABLE: u8 = 1 << 4;
     pub const RELAYOUT_PENDING: u8 = 1 << 5;
+    /// Terminal unreadable failure latched on the current reading book.
+    pub const BOOK_UNREADABLE: u8 = 1 << 6;
 
     pub const EMPTY: Self = Self(0);
 
@@ -909,6 +913,19 @@ impl TouchReadingHubCaps {
 
     pub const fn relayout_pending(self) -> bool {
         (self.0 & Self::RELAYOUT_PENDING) != 0
+    }
+
+    pub const fn with_book_unreadable(mut self, unreadable: bool) -> Self {
+        if unreadable {
+            self.0 |= Self::BOOK_UNREADABLE;
+        } else {
+            self.0 &= !Self::BOOK_UNREADABLE;
+        }
+        self
+    }
+
+    pub const fn book_unreadable(self) -> bool {
+        (self.0 & Self::BOOK_UNREADABLE) != 0
     }
 
     pub const fn can_prev_chapter(self) -> bool {
@@ -1023,6 +1040,12 @@ pub struct RenderRequest {
 }
 
 impl RenderRequest {
+    /// Whether the active reading book hit a terminal unreadable failure.
+    #[cfg(feature = "touch-ui")]
+    pub const fn book_unreadable(&self) -> bool {
+        self.touch_reading_hub.book_unreadable()
+    }
+
     /// The reader type settings this frame was requested under.
     pub fn type_settings(&self) -> TypeSettings {
         TypeSettings {
@@ -5574,12 +5597,15 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: self.library_depth > 0,
             #[cfg(feature = "touch-ui")]
-            touch_reading_hub: if self.view == AppView::Reading
-                && self.input_model == UiInputModel::TouchFirst
-            {
-                self.touch_reading_hub_caps()
-            } else {
-                TouchReadingHubCaps::EMPTY
+            touch_reading_hub: {
+                let caps = if self.view == AppView::Reading
+                    && self.input_model == UiInputModel::TouchFirst
+                {
+                    self.touch_reading_hub_caps()
+                } else {
+                    TouchReadingHubCaps::EMPTY
+                };
+                caps.with_book_unreadable(self.book_unreadable())
             },
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,

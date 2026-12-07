@@ -866,11 +866,14 @@ that command for sending or parking, it sets `ReaderState::touch_relayout_pendin
 `arm_type_relayout_request`, gated via `type_relayout_work_pending()` / `app_input_lock()`), owning
 rollback on `StorageDispatch::Rejected`, `BookOpenFailed`, `BookOpenUnreadable`, or catalog-invalidating
 `Scanned`. Built-in guide edits update `ReaderState` and render directly without an SD reopen. Before starting an uncached relayout, `fw-s3`'s display task probes
-`storage::book_build::target_layout_cached` read-only: when no dismissal intervenes, cached flips
-skip the pending plate and settle directly in one refresh, whereas uncached rebuilds draw a
-Close-only pending plate (`"Repaginating book…"` via `ui::app_render::draw_type_relayout_notice`
-above the disabled sheet over the live reading page) as refresh 1 and settle in refresh 2 (keeping
-synchronous SD-card text/image renders honest without publishing partial plates). Dismissing the sheet
+`storage::book_build::target_layout_cached` read-only as an advisory check (validating section
+metadata and file lengths, not every page anchor inside section bodies): when no dismissal
+intervenes and the subsequent cache load succeeds, cached flips skip the pending plate and settle
+directly in one refresh, whereas uncached rebuilds (or probes whose actual load falls back to
+rebuilding) draw a Close-only pending plate (`"Repaginating book…"` via
+`ui::app_render::draw_type_relayout_notice` above the disabled sheet over the live reading page) as
+refresh 1 and settle in refresh 2 (keeping synchronous SD-card text/image renders honest without
+publishing partial plates). Dismissing the sheet
 before an uncached plate is drawn skips that plate, while dismissing after a cache-hit result frame
 has been queued with the sheet open queues another frame to remove the sheet. During a pending uncached rebuild,
 interrupt-side dismissal latching (`TypeRelayoutTracker`, recording `Close`, physical `Back`, or a

@@ -1936,7 +1936,7 @@ async fn handle_library_event(
         crate::LibraryEvent::RowIsBook { catalog_epoch, .. } => Some(*catalog_epoch),
         _ => None,
     };
-    dispatch_transition_storage(
+    let dispatched = dispatch_transition_storage(
         parked,
         state,
         &transition_before,
@@ -1952,6 +1952,8 @@ async fn handle_library_event(
         type_relayout,
         catalog_fence,
     );
+    #[cfg(not(feature = "touch-ui"))]
+    let _ = dispatched;
     // A view the storage task's answer moved the reader into gets that view's
     // idle leash, as a press into it does. A Library pick reaches Reading
     // this way, by `RowIsBook`, and kept the Library's short timeout. Checked
@@ -1983,6 +1985,17 @@ async fn handle_library_event(
     // Restored starts OpenBook, retain the same gate through its Loaded
     // answer. Empty catalogs and SettingsRestored clear read_request_pending,
     // allowing the existing Home fallback.
+    #[cfg(feature = "touch-ui")]
+    if dispatched.awaiting_relayout_result.is_some() {
+        if let Some(request_id) = type_relayout.request_id {
+            crate::fence_type_relayout_frame(request_id);
+        } else {
+            crate::invalidate_touch_frame();
+        }
+        *boot_render_deadline = None;
+        *render_pending = false;
+        return false;
+    }
     if *boot_render_pending
         && (opening_book.is_some() || wake_restore_pending(wake_into_reading, state))
     {
@@ -5225,5 +5238,335 @@ mod frontlight_progress_tests {
         parked_scan.pop_front();
         assert!(parked_scan.is_empty());
         crate::invalidate_touch_frame();
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn custom_font_unavailable_relayout_fences_frame_and_defers_render() {
+        use super::TypeRelayoutState;
+        use crate::touch::UiAction;
+        use app_core::{ParkedStorage, ReadingOverlay, SettingKey, UiInputModel};
+
+        let _guard = crate::channels::test_global_lock();
+        while crate::STORAGE_COMMANDS.try_receive().is_ok() {}
+        crate::clear_type_relayout_request(None);
+        crate::invalidate_touch_frame();
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let mut sheet = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        let literata_family = sheet.font_family;
+        sheet.view = AppView::Reading;
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        sheet.book_id = book_id;
+        sheet.catalog_epoch = 4;
+        sheet.active_book_epoch = Some(4);
+        sheet.sd_page_count = 60;
+        sheet.sd_total_pages = 60;
+        sheet.page = 10;
+        sheet.custom_font_available = true;
+        // Cycle Literata -> Merriweather -> Custom.
+        for _ in 0..2 {
+            sheet = sheet.apply_input(
+                ctx,
+                InputEvent::Touch {
+                    action: UiAction::ActivateSetting(SettingKey::FontFamily),
+                    frame_epoch: 1,
+                },
+            );
+        }
+        assert_ne!(sheet.font_family, literata_family);
+        sheet.stamp_page_layout();
+
+        let mut opening_book = None;
+        let mut opening_request_tag = None;
+        let mut open_hold_kind = None;
+        let mut open_rollback = None;
+        let mut boot_render_pending = false;
+        let mut boot_render_deadline = None;
+        let mut rendering = false;
+        let mut render_pending = false;
+        let mut suppress_input = false;
+        let mut block_confirm_until = None;
+        let mut sleep_gate = super::AppSleepGate::new();
+        let mut parked = ParkedStorage::new();
+        let mut reader_relayout_pending = false;
+        let mut next_page = super::NextPageOffer::new();
+        let mut type_relayout = TypeRelayoutState::default();
+        let event = crate::LibraryEvent::CustomFont { available: false };
+        let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+        {
+            let mut fut = core::pin::pin!(super::handle_library_event(
+                ctx,
+                &mut sheet,
+                &mut opening_book,
+                &mut opening_request_tag,
+                &mut open_hold_kind,
+                &mut open_rollback,
+                &mut boot_render_pending,
+                false,
+                false,
+                &mut boot_render_deadline,
+                &mut rendering,
+                &mut render_pending,
+                &mut suppress_input,
+                &mut block_confirm_until,
+                &mut sleep_gate,
+                &mut parked,
+                &mut reader_relayout_pending,
+                &mut next_page,
+                false,
+                &mut type_relayout,
+                &event,
+            ));
+            assert_eq!(
+                core::future::Future::poll(fut.as_mut(), &mut waker_cx),
+                core::task::Poll::Ready(false)
+            );
+        }
+        assert_eq!(sheet.font_family, literata_family);
+        assert!(sheet.touch_relayout_pending);
+        assert!(type_relayout.request_id.is_some());
+        assert!(!rendering);
+        assert!(!render_pending);
+        assert!(crate::type_relayout_work_pending());
+        assert_eq!(
+            crate::active_type_relayout_request_id(),
+            type_relayout.request_id
+        );
+
+        // Changing font availability when not on Custom must still repaint cleanly.
+        crate::invalidate_touch_frame();
+        let mut no_change = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        no_change.view = AppView::Reading;
+        no_change.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        no_change.book_id = book_id;
+        no_change.catalog_epoch = 4;
+        no_change.active_book_epoch = Some(4);
+        no_change.sd_page_count = 60;
+        no_change.custom_font_available = false;
+        no_change.font_family = literata_family;
+        no_change.stamp_page_layout();
+        let mut opening2 = None;
+        let mut tag2 = None;
+        let mut kind2 = None;
+        let mut rollback2 = None;
+        let mut boot2 = false;
+        let mut deadline2 = None;
+        let mut rendering2 = true;
+        let mut render_pending2 = false;
+        let mut suppress2 = false;
+        let mut confirm2 = None;
+        let mut sleep2 = super::AppSleepGate::new();
+        let mut parked2 = ParkedStorage::new();
+        let mut relayout2 = false;
+        let mut next2 = super::NextPageOffer::new();
+        let mut tracker2 = TypeRelayoutState::default();
+        let avail_event = crate::LibraryEvent::CustomFont { available: true };
+        {
+            let mut fut2 = core::pin::pin!(super::handle_library_event(
+                ctx,
+                &mut no_change,
+                &mut opening2,
+                &mut tag2,
+                &mut kind2,
+                &mut rollback2,
+                &mut boot2,
+                false,
+                false,
+                &mut deadline2,
+                &mut rendering2,
+                &mut render_pending2,
+                &mut suppress2,
+                &mut confirm2,
+                &mut sleep2,
+                &mut parked2,
+                &mut relayout2,
+                &mut next2,
+                false,
+                &mut tracker2,
+                &avail_event,
+            ));
+            assert_eq!(
+                core::future::Future::poll(fut2.as_mut(), &mut waker_cx),
+                core::task::Poll::Ready(true)
+            );
+        }
+        assert!(render_pending2);
+        assert_eq!(tracker2.request_id, None);
+        while crate::STORAGE_COMMANDS.try_receive().is_ok() {}
+        crate::clear_type_relayout_request(None);
+        crate::invalidate_touch_frame();
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn provisional_type_relayout_recovers_tracker_and_sleep_on_failed_or_unreadable_final_reply() {
+        use super::{apply_storage_dispatch_outcome, sleep_blockers, TypeRelayoutState};
+        use crate::touch::UiAction;
+        use app_core::{
+            storage_command_for_transition, JumpLanding, ParkedStorage, ReadingOverlay, SettingKey,
+            StorageDispatch, UiInputModel, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS,
+        };
+
+        let _guard = crate::channels::test_global_lock();
+        for terminal_unreadable in [false, true] {
+            crate::invalidate_touch_frame();
+            let ctx = ReducerContext::new(1, 3);
+            let mut before = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+            let original_size = before.font_size;
+            before.view = AppView::Reading;
+            before.reading_overlay = ReadingOverlay::TouchTypeSheet;
+            before.book_id = app_core::ReaderSource::sd(0).book_id();
+            before.catalog_epoch = 4;
+            before.active_book_epoch = Some(4);
+            before.sd_page_count = 60;
+            before.sd_total_pages = 60;
+            before.page = 10;
+            before.stamp_page_layout();
+            let mut state = before.apply_input(
+                ctx,
+                InputEvent::Touch {
+                    action: UiAction::ActivateSetting(SettingKey::FontSize),
+                    frame_epoch: 1,
+                },
+            );
+            assert_ne!(state.font_size, original_size);
+            let req_id = 77u32;
+            let cmd = storage_command_for_transition(&before, &state, req_id).unwrap();
+            let mut opening_book = None;
+            let mut opening_request_tag = None;
+            let mut open_hold_kind = None;
+            let mut open_rollback = None;
+            let mut reader_relayout_pending = false;
+            let mut suppress_input = false;
+            let mut type_relayout = TypeRelayoutState::default();
+            let _ = apply_storage_dispatch_outcome(
+                &mut state,
+                &before,
+                cmd,
+                req_id,
+                StorageDispatch::Sent,
+                &mut opening_book,
+                &mut opening_request_tag,
+                &mut open_hold_kind,
+                &mut suppress_input,
+                &mut open_rollback,
+                &mut reader_relayout_pending,
+                &mut type_relayout,
+            );
+            let tag = opening_request_tag.expect("relayout tag");
+            let provisional = crate::LibraryEvent::Loaded {
+                book_id: state.book_id,
+                pages: 14,
+                complete: false,
+                chapters: 4,
+                current_chapter: 0,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(0),
+                text_replaced: true,
+                request_tag: tag,
+                place_pending: true,
+                jump_landing: JumpLanding::Chosen,
+            };
+            let terminal = if terminal_unreadable {
+                crate::LibraryEvent::BookOpenUnreadable {
+                    book_id: state.book_id,
+                    request_tag: tag,
+                }
+            } else {
+                crate::LibraryEvent::BookOpenFailed {
+                    book_id: state.book_id,
+                    catalog_mismatch: false,
+                    catalog_epoch: None,
+                    request_tag: tag,
+                }
+            };
+            let mut boot_render_pending = false;
+            let mut boot_render_deadline = None;
+            let mut rendering = true;
+            let mut render_pending = false;
+            let mut block_confirm_until = None;
+            let mut sleep_gate = super::AppSleepGate::new();
+            let mut parked = ParkedStorage::new();
+            let mut next_page = super::NextPageOffer::new();
+            let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+            {
+                let mut fut1 = core::pin::pin!(super::handle_library_event(
+                    ctx,
+                    &mut state,
+                    &mut opening_book,
+                    &mut opening_request_tag,
+                    &mut open_hold_kind,
+                    &mut open_rollback,
+                    &mut boot_render_pending,
+                    false,
+                    false,
+                    &mut boot_render_deadline,
+                    &mut rendering,
+                    &mut render_pending,
+                    &mut suppress_input,
+                    &mut block_confirm_until,
+                    &mut sleep_gate,
+                    &mut parked,
+                    &mut reader_relayout_pending,
+                    &mut next_page,
+                    false,
+                    &mut type_relayout,
+                    &provisional,
+                ));
+                assert_eq!(
+                    core::future::Future::poll(fut1.as_mut(), &mut waker_cx),
+                    core::task::Poll::Ready(false)
+                );
+            }
+            assert!(type_relayout.request_id.is_some());
+            assert!(suppress_input);
+            {
+                let mut fut2 = core::pin::pin!(super::handle_library_event(
+                    ctx,
+                    &mut state,
+                    &mut opening_book,
+                    &mut opening_request_tag,
+                    &mut open_hold_kind,
+                    &mut open_rollback,
+                    &mut boot_render_pending,
+                    false,
+                    false,
+                    &mut boot_render_deadline,
+                    &mut rendering,
+                    &mut render_pending,
+                    &mut suppress_input,
+                    &mut block_confirm_until,
+                    &mut sleep_gate,
+                    &mut parked,
+                    &mut reader_relayout_pending,
+                    &mut next_page,
+                    false,
+                    &mut type_relayout,
+                    &terminal,
+                ));
+                assert_eq!(
+                    core::future::Future::poll(fut2.as_mut(), &mut waker_cx),
+                    core::task::Poll::Ready(true)
+                );
+            }
+            assert_eq!(state.font_size, original_size);
+            assert_eq!(state.book_unreadable(), terminal_unreadable);
+            assert!(!state.touch_relayout_pending);
+            assert_eq!(opening_book, None);
+            assert!(render_pending);
+            assert!(type_relayout.awaiting_settle);
+            // Once display finishes rendering recovery, clear tracker + confirm sleep blocker drops.
+            assert!(!super::reconcile_type_relayout_after_render(
+                &mut state,
+                &mut type_relayout,
+                false,
+            ));
+            assert!(!crate::type_relayout_work_pending());
+            let blockers = sleep_blockers(opening_book, &parked, false, false);
+            assert!(!blockers.any());
+            crate::invalidate_touch_frame();
+        }
     }
 }

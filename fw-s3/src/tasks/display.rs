@@ -1215,7 +1215,7 @@ impl storage::task::Host for FwHost {
     }
 
     fn send_loaded(&mut self, event: &LibraryEvent) {
-        send_library_event(event);
+        send_required_library_event(event);
     }
 
     fn active_type_relayout_request_id(&self) -> Option<u32> {

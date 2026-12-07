@@ -1243,23 +1243,26 @@ impl Emulator {
         let base_pages = ((u64::from(pages) * 1000) / u64::from(scale))
             .max(8)
             .min(u64::from(u32::MAX)) as u32;
+        let mut base_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
+        for (dst, &src) in base_chapters.iter_mut().zip(chapter_pages.iter()) {
+            *dst = ((u64::from(src) * u64::from(base_pages)) / u64::from(pages))
+                .min(u64::from(base_pages.saturating_sub(1)))
+                .min(u64::from(u16::MAX)) as u16;
+        }
         let should_update_base = match self.base_layout_pages.get(&book_id) {
             None => true,
-            Some(&(prev_base, _, was_complete, prev_ts, prev_portrait, prev_pages)) => {
+            Some(&(prev_base, prev_chapters, was_complete, prev_ts, prev_portrait, prev_pages)) => {
                 (complete && !was_complete)
                     || (!was_complete
                         && !complete
                         && (base_pages > prev_base
-                            || (prev_ts == ts && prev_portrait == portrait && pages > prev_pages)))
+                            || (prev_ts == ts
+                                && prev_portrait == portrait
+                                && (pages > prev_pages
+                                    || (pages == prev_pages && base_chapters != prev_chapters)))))
             }
         };
         if should_update_base {
-            let mut base_chapters = [0u16; app_core::MAX_SD_CHAPTERS];
-            for (dst, &src) in base_chapters.iter_mut().zip(chapter_pages.iter()) {
-                *dst = ((u64::from(src) * u64::from(base_pages)) / u64::from(pages))
-                    .min(u64::from(base_pages.saturating_sub(1)))
-                    .min(u64::from(u16::MAX)) as u16;
-            }
             self.base_layout_pages.insert(
                 book_id,
                 (base_pages, base_chapters, complete, ts, portrait, pages),
@@ -8081,5 +8084,60 @@ mod tests {
             4,
             "shared next-chapter boundary page 4 must clamp chapter 1 landing"
         );
+
+        // 4. An equally sized partial Loaded update with populated chapter offsets must refresh base_chapters.
+        let mut emu_ch = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clk_ch = 10u32;
+        emu_ch.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        let lib_ch = find_target_rect(&emu_ch, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu_ch, lib_ch, &mut clk_ch);
+        let row0_ch = find_target_rect(
+            &emu_ch,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
+            },
+        );
+        tap_center(&mut emu_ch, row0_ch, &mut clk_ch);
+        let open_ch = emu_ch.sd_open_pending.expect("pending open").1;
+        let book_ch = emu_ch.state().book_id;
+        emu_ch.library_event(LibraryEvent::Loaded {
+            book_id: book_ch,
+            pages: 40,
+            complete: false,
+            chapters: 3,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(0),
+            text_replaced: true,
+            request_tag: open_ch,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let mut updated_ch = [0u16; app_core::MAX_SD_CHAPTERS];
+        updated_ch[1] = 10;
+        updated_ch[2] = 20;
+        emu_ch.library_event(LibraryEvent::Loaded {
+            book_id: book_ch,
+            pages: 40,
+            complete: false,
+            chapters: 3,
+            current_chapter: 0,
+            chapter_pages: updated_ch,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: None,
+            text_replaced: false,
+            request_tag: 0,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+        });
+        let base_ch = emu_ch.base_layout_pages.get(&book_ch).unwrap().1;
+        assert_eq!(base_ch[1], 10);
+        assert_eq!(base_ch[2], 20);
     }
 }

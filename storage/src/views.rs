@@ -888,10 +888,21 @@ fn draw_sd_reader_page(
     })
 }
 
+#[cfg(feature = "touch-ui")]
+fn reader_shows_terminal_error(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    request.book_unreadable()
+        && sd_library.loaded_index == ReaderStore::selected_book_index(request.book_id)
+        && sd_library.reader_status() == BookLoadStatus::Error
+}
+
 /// Whether the reading page `request` asks for draws the loading plate:
 /// the store does not yet hold it as the request wants it, and a render of
 /// the page follows once it does.
 fn loading_plate_due(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    #[cfg(feature = "touch-ui")]
+    if reader_shows_terminal_error(request, sd_library) {
+        return false;
+    }
     let status = sd_library.reader_status();
     !reading_layout_ready(request, sd_library)
         || matches!(status, BookLoadStatus::Empty | BookLoadStatus::Loading)
@@ -1346,7 +1357,10 @@ pub fn open_loading_plate_request_for_touch_display(
                         font_family: type_settings.family,
                         alignment: type_settings.alignment,
                         reading_overlay: app_core::ReadingOverlay::TouchTypeSheet,
-                        touch_reading_hub: last.touch_reading_hub.with_relayout_pending(true),
+                        touch_reading_hub: last
+                            .touch_reading_hub
+                            .with_relayout_pending(true)
+                            .with_book_unreadable(false),
                         ..last
                     },
                     request_id,
@@ -1581,5 +1595,32 @@ mod tests {
         assert_eq!(pending_model.page_total, None);
         assert!(!pending_model.can_prev_chapter);
         assert!(!pending_model.can_next_chapter);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn terminal_unreadable_relayout_draws_error_even_when_store_staged_new_layout() {
+        let mut store = ReaderStore::new();
+        let mut staged = app_core::ReaderState::boot().type_settings();
+        staged.size = display::font::FontSize::Large;
+        store.set_layout(staged, true);
+        store.finish_book_load(0, 0, BookLoadStatus::Error);
+
+        let mut state = app_core::ReaderState::boot();
+        state.view = AppView::Reading;
+        state.book_id = app_core::FIRST_SD_BOOK_ID;
+        state.font_size = display::font::FontSize::Medium;
+        let pending_req = state.render_request(RenderKind::Page);
+        assert!(reader_shows_plate(pending_req, &store));
+
+        state.unreadable_book = Some(state.book_id);
+        let err_req = state.render_request(RenderKind::Page);
+        assert!(err_req.book_unreadable());
+        assert!(!reader_shows_plate(err_req, &store));
+        let mut fb = Framebuffer::new();
+        let outcome = draw_sd_reader_page_with(&mut fb, err_req, &store, |_, _| {
+            panic!("error frame must not draw page body")
+        });
+        assert!(matches!(outcome, SdPageOutcome::Error));
     }
 }

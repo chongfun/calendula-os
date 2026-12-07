@@ -1463,7 +1463,7 @@ impl storage::task::Host for FwHost {
     }
 
     fn send_loaded(&mut self, event: &LibraryEvent) {
-        send_library_event(event);
+        send_required_library_event(event);
     }
 
     fn latest_reader_request_id(&self) -> u32 {
