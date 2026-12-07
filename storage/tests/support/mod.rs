@@ -48,6 +48,8 @@ impl core::fmt::Display for DiskError {
 
 impl std::error::Error for DiskError {}
 
+type MagicReadArm = Option<([u8; 4], u32)>;
+
 /// An SD card's blocks in RAM, shared between the device and the computer
 /// that edits it while the device is off.
 #[derive(Clone)]
@@ -64,7 +66,7 @@ pub struct Disk {
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic_skip: Rc<Cell<u32>>,
-    arm_read_magic_after_write: Rc<Cell<Option<([u8; 4], u32)>>>,
+    arm_read_magic_after_write: Rc<Cell<MagicReadArm>>,
 }
 
 impl Disk {
