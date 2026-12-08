@@ -17,7 +17,7 @@ use app_core::{
 };
 use embassy_time::Instant;
 use proto::nvm::AppStateRecord;
-use reader_cache::store::{BookLoadStatus, LibraryScanStatus, ReaderStore};
+use reader_cache::store::{BookLoadStatus, LibraryScanStatus, ReaderFault, ReaderStore};
 
 /// What the storage task needs from the firmware, beyond the card.
 pub trait Host {
@@ -659,9 +659,8 @@ impl StorageTask {
         {
             return None;
         }
-        let index = ReaderStore::selected_book_index(request.book_id)?;
+        let index = sd_library.loaded_reader_row(request.book_id)?;
         if request.image_mode != app_core::ImageMode::Display
-            || sd_library.loaded_index != Some(index)
             || sd_library.reader_status() != BookLoadStatus::Ready
             || sd_library.portrait() != app_core::is_portrait(request.orientation)
             || sd_library.type_settings() != request.type_settings()
@@ -1194,7 +1193,7 @@ impl StorageTask {
                             && !pending_place_active(&self.pending_place, book_id)
                             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
                         {
-                            if !pending_row_matches(sd_library, pending_row_identity) {
+                            if !pending_row_matches(sd_library, book_id, pending_row_identity) {
                                 if let Some(waiting) = self.pending_place.as_mut() {
                                     waiting.relayout_request_id = None;
                                     waiting.deferred_pointer = None;
@@ -1690,7 +1689,9 @@ impl StorageTask {
                 PlaceOutcome::Moved(_) | PlaceOutcome::Unreadable
             )
             && !sd_library.covers_global_page(
-                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
+                sd_library
+                    .loaded_reader_row(pending.book_id)
+                    .unwrap_or(usize::MAX),
                 reader_page,
             )
         {
@@ -1757,7 +1758,7 @@ impl StorageTask {
         if was_place_pending
             && !pending_place_active(&self.pending_place, pending.book_id)
             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
-            && !pending_row_matches(sd_library, pending_row_identity)
+            && !pending_row_matches(sd_library, pending.book_id, pending_row_identity)
         {
             if let Some(waiting) = self.pending_place.as_mut() {
                 waiting.relayout_request_id = None;
@@ -2050,7 +2051,11 @@ fn retire_relayout_after_scan(
         return;
     };
     let catalog_changed = sd_library.catalog_epoch() != epoch_before
-        || !pending_row_matches(sd_library, Some((waiting.index, waiting.source_identity)));
+        || !pending_row_matches(
+            sd_library,
+            waiting.hold.book_id(),
+            Some((waiting.index, waiting.source_identity)),
+        );
     let custom_lost = !sd_library.custom_font_available()
         && (sd_library.type_settings().family == display::font::FontFamily::Custom
             || waiting
@@ -2244,9 +2249,10 @@ fn resolve_pending_place(
     }
     // The row is about to be dereferenced, so it has to still be the book this
     // place was read from.
-    let row_holds_it = sd_library
-        .catalog_entry(waiting.index as usize)
-        .is_some_and(|entry| (entry.source_hash, entry.byte_size) == waiting.source_identity);
+    let row_holds_it = sd_library.loaded_reader_row(book_id) == Some(waiting.index as usize)
+        && sd_library
+            .catalog_entry(waiting.index as usize)
+            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == waiting.source_identity);
     if !row_holds_it {
         slog!("restore: the row this place was waiting on holds another book");
         *pending_place = None;
@@ -2564,11 +2570,16 @@ fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> b
 }
 
 #[cfg(feature = "touch-ui")]
-fn pending_row_matches(sd_library: &ReaderStore, identity: Option<(u16, (u32, u32))>) -> bool {
+fn pending_row_matches(
+    sd_library: &ReaderStore,
+    book_id: u32,
+    identity: Option<(u16, (u32, u32))>,
+) -> bool {
     identity.is_some_and(|(index, source_identity)| {
-        sd_library
-            .catalog_entry(index as usize)
-            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
+        sd_library.loaded_reader_row(book_id) == Some(index as usize)
+            && sd_library
+                .catalog_entry(index as usize)
+                .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
     })
 }
 
@@ -3214,6 +3225,7 @@ pub fn handle_storage_command(
                 Some(epub_scratch),
             );
             restore_or_flush_frontlight(card, host, frontlight);
+            let toc_window = book_build::CatalogTocWindow::capture(sd_library);
             if !scan_books_after_flush(
                 card,
                 sd_library,
@@ -3227,6 +3239,11 @@ pub fn handle_storage_command(
                 catalog_refresh.owed = true;
                 catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
                 return;
+            }
+            // Restore the TOC before any app or synthetic shell render can
+            // read it. Even a fast scan borrows the text arena.
+            if let Some(window) = toc_window {
+                window.restore(card, sd_library);
             }
             #[cfg(feature = "touch-ui")]
             retire_relayout_after_scan(
@@ -3345,6 +3362,16 @@ pub fn handle_storage_command(
                 bool,
                 u32,
             )> = None;
+            // Keep OpenSequence's app handle unchanged. Its card-facing actions
+            // use the physical row resolved at StageBook, after close-out.
+            let mut row = index;
+            let row_open = matches!(
+                command,
+                StorageCommand::OpenBook {
+                    catalog_epoch: Some(_),
+                    ..
+                }
+            );
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
             // that did not happen.
@@ -3452,20 +3479,22 @@ pub fn handle_storage_command(
                         // Read this book's catalog record into the active-entry
                         // slot so the reader pipeline (load_position,
                         // build_or_load) resolves it from the card rather than
-                        // the list window. A failure leaves the entry unset and
-                        // the open falls through to the usual bad-index error.
-                        crate::library_sd::load_active_entry(card, sd_library, index as usize);
-                        if (exact_return || open.is_extend())
-                            && pending_place.as_ref().is_some_and(|waiting| {
-                                waiting.index != index
-                                    || waiting.source_identity
-                                        != source_identity(sd_library, book_id)
-                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
-                                        != app_core::storage_loop::HoldVerdict::Held
-                            })
-                        {
-                            *pending_place = None;
-                        }
+                        // the list window. An unfenced open names a reader
+                        // handle, not a row; resolve it only after close-out.
+                        let resolved = if row_open {
+                            if crate::library_sd::load_active_entry(
+                                card,
+                                sd_library,
+                                index as usize,
+                            ) {
+                                sd_library.bind_reader_handle(index as usize, index as usize);
+                                Some(index as usize)
+                            } else {
+                                None
+                            }
+                        } else {
+                            crate::library_sd::load_reader_entry(card, sd_library, index as usize)
+                        };
                         // Adopt the command's type settings before the RAM fast
                         // path: a settings change drops the loaded page
                         // coverage, so the request falls through to the cache
@@ -3476,22 +3505,53 @@ pub fn handle_storage_command(
                             ..
                         } = command
                         {
-                            if prev.book_id == book_id
-                                && sd_library.loaded_index == Some(usize::from(index))
-                                && sd_library.reader_status() == BookLoadStatus::Ready
-                            {
-                                relayout_rollback_layout = Some((
-                                    index,
-                                    sd_library.type_settings(),
-                                    sd_library.portrait(),
-                                    prev.screen,
-                                ));
+                            if let Some(resolved_row) = resolved {
+                                if prev.book_id == book_id
+                                    && sd_library.loaded_reader_row(book_id) == Some(resolved_row)
+                                    && sd_library.reader_status() == BookLoadStatus::Ready
+                                {
+                                    relayout_rollback_layout = Some((
+                                        resolved_row as u16,
+                                        sd_library.type_settings(),
+                                        sd_library.portrait(),
+                                        prev.screen,
+                                    ));
+                                }
                             }
                         }
+                        // Adopt the requested layout even when resolution fails,
+                        // so the matching reader error replaces the loading plate.
+                        // On success this also invalidates old page coverage
+                        // before the RAM fast path.
                         sd_library.set_layout(type_settings, portrait);
+                        let Some(resolved) = resolved else {
+                            sd_library.reader_resolution_failed(index as usize);
+                            // A fenced pick just proved this row's live file.
+                            // Failure to stage its record is a card fault,
+                            // not evidence that the book has disappeared.
+                            if row_open {
+                                sd_library.set_reader_fault(ReaderFault::Card);
+                            }
+                            landed_nothing = true;
+                            open.section_failed();
+                            continue;
+                        };
+                        row = resolved as u16;
+                        if (exact_return || open.is_extend())
+                            && pending_place.as_ref().is_some_and(|waiting| {
+                                waiting.index != row
+                                    || waiting.source_identity
+                                        != source_identity(sd_library, book_id)
+                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
+                                        != app_core::storage_loop::HoldVerdict::Held
+                            })
+                        {
+                            *pending_place = None;
+                        }
                         open.staged();
                     }
-                    OpenAction::LoadSavedPosition { index } => {
+                    OpenAction::LoadSavedPosition { .. } => {
+                        let index = row;
                         // The place is read here and resolved after the load:
                         // it names content, and which page that content falls
                         // on is decided by the pagination this open is about
@@ -3512,16 +3572,14 @@ pub fn handle_storage_command(
                             );
                         }
                     }
-                    OpenAction::LoadSection {
-                        index,
-                        chapter,
-                        page,
-                    } => {
+                    OpenAction::LoadSection { chapter, page, .. } => {
+                        let index = row;
                         // The requested page is usually inside the section
                         // window that is already loaded; answering from RAM
                         // keeps ordinary page turns free of card init, FAT, and
                         // cache-file traffic.
-                        let ram_hit = sd_library.covers_global_page(index as usize, page as u32);
+                        let ram_hit = sd_library.loaded_reader_row(book_id) == Some(index as usize)
+                            && sd_library.covers_global_page(index as usize, page as u32);
                         section_loaded = Some(ram_hit);
                         if ram_hit {
                             slog!(
@@ -3849,7 +3907,7 @@ pub fn handle_storage_command(
                             host,
                             sd_library,
                             epub_scratch,
-                            index as usize,
+                            row as usize,
                             shown,
                             request_id,
                         );
@@ -3878,6 +3936,7 @@ pub fn handle_storage_command(
                 }
             }
             if sd_library.title_reland_owed() {
+                let index = row;
                 let place = sd_library
                     .book_location(index as usize)
                     .and_then(|(at, path)| {
@@ -3954,13 +4013,25 @@ pub fn handle_storage_command(
                 });
                 return;
             }
-            crate::library_sd::load_active_entry(card, sd_library, index as usize);
+            let Some(index) =
+                crate::library_sd::load_reader_entry(card, sd_library, index as usize)
+            else {
+                // A TOC read is not a book open. Keep any same-book metadata
+                // on a refused read, but never report another book's chapters.
+                if sd_library.loaded_reader_handle() != Some(index as usize) {
+                    sd_library.reader_resolution_failed(index as usize);
+                }
+                // Even on failure the admitted request must settle the app's
+                // chapter touch fence. Back or a jump can retry the reader.
+                emit_chapters_loaded(host, sd_library, request_id, book_id);
+                return;
+            };
             // The overview opens with the cursor on the current chapter, so
             // center the first TOC window there.
             let ok = book_build::ensure_toc_window(
                 card,
                 sd_library,
-                index as usize,
+                index,
                 sd_library.current_chapter() as usize,
                 None,
                 true,
@@ -3999,8 +4070,17 @@ pub fn handle_storage_command(
                 });
                 return;
             }
-            crate::library_sd::load_active_entry(card, sd_library, index as usize);
             sd_library.set_layout(type_settings, portrait);
+            let Some(row) = crate::library_sd::load_reader_entry(card, sd_library, index as usize)
+            else {
+                sd_library.reader_resolution_failed(index as usize);
+                host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                    book_id,
+                    request_tag: app_core::loaded_request_tag(request_id),
+                });
+                return;
+            };
+            let index = row as u16;
             // Do not load the collapsed viewport here: it can be far from
             // the selected subsection. Keep the selected on-disk record in
             // the text arena before resolving its spine or page.
@@ -4777,7 +4857,7 @@ fn close_out_departing_book_with_mode(
 }
 
 pub fn source_identity(library: &ReaderStore, book_id: u32) -> (u32, u32) {
-    library.current_catalog_identity(book_id)
+    library.persisted_identity(book_id)
 }
 
 pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> AppStateRecord {
@@ -4785,7 +4865,7 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
     // the catalog may have been rebuilt under that row since it opened.
     let (source_hash, source_size) = library.persisted_identity(state.book_id);
     let chapter = if ReaderSource::from_book_id(state.book_id).is_sd()
-        && library.loaded_index == ReaderStore::selected_book_index(state.book_id)
+        && library.loaded_reader_handle() == ReaderStore::selected_book_index(state.book_id)
     {
         library.current_chapter()
     } else {
@@ -5058,8 +5138,24 @@ fn scan_books_after_flush(
     // A scan that lands is the refresh any refused one was owed. One that
     // fails leaves it as it was: still owed after a pick's scan, and settled
     // by the RefreshCatalog arm after the refresh's own.
+    let epoch = sd_library.catalog_epoch();
     if crate::library_sd::scan_books(card, sd_library) {
         *catalog_refresh = CatalogRefresh::default();
+    }
+    if sd_library.catalog_epoch() != epoch {
+        if let Some(handle) = sd_library.reader_handle() {
+            let row = crate::library_sd::load_reader_entry(card, sd_library, handle);
+            if let Some(waiting) = pending_place.as_mut() {
+                let book_id = ReaderSource::sd(handle as u16).book_id();
+                if waiting.hold.book_id() == book_id {
+                    if let Some(row) = row.filter(|_| {
+                        waiting.source_identity == sd_library.persisted_identity(book_id)
+                    }) {
+                        waiting.index = row as u16;
+                    }
+                }
+            }
+        }
     }
     true
 }
