@@ -1139,16 +1139,19 @@ pub async fn run(
                         if progress.attempted() {
                             next_page.forget();
                         }
+                        let catalog_changed = sd_library.catalog_epoch() != epoch_before;
                         if progress.boot_scan() && progress.attempted() {
                             refresh_planner.mark_loading_plate();
-                        } else if let Some(original) = progress.restore_request(
-                            initial_request,
-                            sd_library.catalog_epoch() != epoch_before,
-                        ) {
+                        } else if let Some(original) =
+                            progress.restore_request(initial_request, catalog_changed)
+                        {
                             // Reuse the normal render path for touch activation,
                             // panel re-init and bounded retries. A queued app
                             // render or sleep can supersede this restore.
                             held_restore.hold(original);
+                            if catalog_changed {
+                                embassy_futures::yield_now().await;
+                            }
                         }
                         owed
                     } else {

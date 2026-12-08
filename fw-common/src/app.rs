@@ -2058,7 +2058,18 @@ fn library_event_affects_view(
             count,
             catalog_epoch,
         } => {
+            #[cfg(feature = "touch-ui")]
+            let touch_changed = state.input_model == app_core::UiInputModel::TouchFirst
+                && ((state.view == AppView::Home
+                    && (folded.touch_home_continue() != state.touch_home_continue()
+                        || folded.book_id != state.book_id))
+                    || (state.view == AppView::Settings
+                        && folded.touch_effective_return_origin()
+                            != state.touch_effective_return_origin()));
+            #[cfg(not(feature = "touch-ui"))]
+            let touch_changed = false;
             folded.view != state.view
+                || touch_changed
                 || (state.view == AppView::Library
                     && (state.library_count != count || state.catalog_epoch != catalog_epoch))
         }
@@ -5625,5 +5636,69 @@ mod frontlight_progress_tests {
             &mut tracker,
         ));
         crate::clear_type_relayout_request(None);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn scanned_repaints_touch_first_home_and_settings_when_capabilities_change() {
+        use super::library_event_affects_view;
+        use app_core::{ReaderSource, ReturnOrigin, TouchHomeContinue, UiInputModel};
+
+        let ctx = ReducerContext {
+            builtin_book_count: 1,
+            builtin_chapter_count: 1,
+        };
+        let mut home = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        home.view = AppView::Home;
+        home.book_id = ReaderSource::sd(0).book_id();
+        home.library_count = 3;
+        home.catalog_epoch = 1;
+        home.active_book_epoch = Some(1);
+        assert_eq!(home.touch_home_continue(), TouchHomeContinue::ResumeBook);
+
+        // Same epoch leaves Home unchanged and needs no repaint.
+        let same_epoch = crate::LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        };
+        let home_same = home.apply_library_event(ctx, same_epoch);
+        assert!(!library_event_affects_view(&home, &home_same, &same_epoch));
+
+        // New epoch invalidates the SD book CTA (ResumeBook -> ChooseFromLibrary).
+        let new_epoch = crate::LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 2,
+        };
+        let home_changed = home.apply_library_event(ctx, new_epoch);
+        assert_eq!(
+            home_changed.touch_home_continue(),
+            TouchHomeContinue::ChooseFromLibrary
+        );
+        assert!(library_event_affects_view(&home, &home_changed, &new_epoch));
+
+        // Settings back label switches from "back" (Reading) to "home" when stale.
+        let mut settings = home;
+        settings.view = AppView::Settings;
+        settings.settings_return_origin = ReturnOrigin::Reading;
+        assert_eq!(
+            settings.touch_effective_return_origin(),
+            ReturnOrigin::Reading
+        );
+        let settings_same = settings.apply_library_event(ctx, same_epoch);
+        assert!(!library_event_affects_view(
+            &settings,
+            &settings_same,
+            &same_epoch
+        ));
+        let settings_changed = settings.apply_library_event(ctx, new_epoch);
+        assert_eq!(
+            settings_changed.touch_effective_return_origin(),
+            ReturnOrigin::Home
+        );
+        assert!(library_event_affects_view(
+            &settings,
+            &settings_changed,
+            &new_epoch
+        ));
     }
 }

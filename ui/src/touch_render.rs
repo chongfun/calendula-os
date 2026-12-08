@@ -1246,22 +1246,6 @@ pub(crate) fn redraw_catalog_refresh_footer(
     let font = literata_small(FontStyle::Italic);
     let permille = percent.map_or(0, |p| u16::from(p) * 10);
     match view {
-        AppView::Library => {
-            let (note_y, _) = rescan_lines(layout);
-            let y = note_y - font.baseline as i16 - 2;
-            let h = layout.footer_top - y;
-            fill_rect(
-                fb,
-                Rect::new(
-                    layout.content_x as u16,
-                    y as u16,
-                    layout.content_width() as u16,
-                    h as u16,
-                ),
-                true,
-            );
-            rescan_footer(fb, layout, percent);
-        }
         AppView::Home => {
             let dock_top = layout.frame_height - DOCK_H;
             fill_rect(
@@ -4863,25 +4847,19 @@ mod tests {
     #[test]
     fn touch_catalog_refresh_footer_replaces_library_footer_cleanly() {
         for orientation in ALL_ORIENTATIONS {
-            let mut state =
-                app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
-            state.orientation = app_orientation(orientation);
-            state.view = AppView::Library;
-            state.library_count = 3;
-            state.library_books = 3;
-
+            let layout = TouchLayout::for_orientation(orientation);
             let rows = [crate::UiLibraryRow {
-                name: "Book",
+                name: "Agpy Book",
                 is_folder: false,
                 series: "",
                 title_suffix: "",
                 title_len: 0,
                 volume: "",
                 file_name: "",
-            }; 3];
+            }; 12];
             let model = crate::app_render::UiRenderModel {
                 active_book: UiBook {
-                    title: "Book",
+                    title: "Agpy Book",
                     author: "",
                     progress_permille: 0,
                     cover: None,
@@ -4898,53 +4876,73 @@ mod tests {
                 custom_font_name: "",
             };
 
-            let mut overlaid = Framebuffer::new();
-            let base_req = state.render_request(app_core::RenderKind::Page);
-            crate::app_render::render_request(&mut overlaid, base_req, &model);
-            let mut req_25 = base_req;
-            req_25.library_rescanning = true;
-            req_25.footer_percent = Some(25);
-            crate::app_render::render_catalog_refresh_footer(&mut overlaid, req_25);
+            for menu in [
+                app_core::LibraryMenu::None,
+                app_core::LibraryMenu::Sheet { row: 0 },
+            ] {
+                let mut state =
+                    app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+                state.orientation = app_orientation(orientation);
+                state.view = AppView::Library;
+                state.library_count = 15;
+                state.library_books = 15;
+                state.library_menu = menu;
 
-            let mut updated = Framebuffer::new();
-            updated.set_frame(overlaid.frame());
-            updated.copy_from(&overlaid);
-            let mut req_75 = req_25;
-            req_75.footer_percent = Some(75);
-            crate::app_render::render_catalog_refresh_footer(&mut updated, req_75);
+                let mut base = Framebuffer::new();
+                let base_req = state.render_request(app_core::RenderKind::Page);
+                crate::app_render::render_request(&mut base, base_req, &model);
 
-            let mut expected = Framebuffer::new();
-            crate::app_render::render_request(&mut expected, base_req, &model);
-            crate::app_render::render_catalog_refresh_footer(&mut expected, req_75);
-            assert_eq!(
-                updated.bytes(),
-                expected.bytes(),
-                "TouchFirst Library catalog refresh footer update mismatch for {orientation:?}"
-            );
+                let mut overlaid = Framebuffer::new();
+                overlaid.set_frame(base.frame());
+                overlaid.copy_from(&base);
+                let mut req_25 = base_req;
+                req_25.library_rescanning = true;
+                req_25.footer_percent = Some(25);
+                crate::app_render::render_catalog_refresh_footer(&mut overlaid, req_25);
 
-            // Resting footer ("Hold a book for actions") should be erased cleanly
-            // while the pager hairline at layout.footer_top remains intact.
-            let layout = TouchLayout::for_orientation(orientation);
-            let y_top = layout.footer_top as usize;
-            assert!(
-                (layout.content_x as usize..layout.content_right as usize)
-                    .all(|x| !overlaid.pixel(x, y_top)),
-                "pager hairline at footer_top must stay intact for {orientation:?}"
-            );
-            let mut footer_only = Framebuffer::new();
-            footer_only.set_frame(overlaid.frame());
-            footer_only.clear(true);
-            crate::app_render::render_catalog_refresh_footer(&mut footer_only, req_25);
-            let (note_y, _) = rescan_lines(layout);
-            let band_top =
-                (note_y - literata_small(FontStyle::Italic).baseline as i16 - 2) as usize;
-            for y in band_top..y_top {
-                for x in layout.content_x as usize..layout.content_right as usize {
-                    assert_eq!(
-                        overlaid.pixel(x, y),
-                        footer_only.pixel(x, y),
-                        "leftover footer pixel at ({x}, {y}) for {orientation:?}"
-                    );
+                let mut updated = Framebuffer::new();
+                updated.set_frame(overlaid.frame());
+                updated.copy_from(&overlaid);
+                let mut req_75 = req_25;
+                req_75.footer_percent = Some(75);
+                crate::app_render::render_catalog_refresh_footer(&mut updated, req_75);
+
+                let mut expected = Framebuffer::new();
+                crate::app_render::render_request(&mut expected, base_req, &model);
+                crate::app_render::render_catalog_refresh_footer(&mut expected, req_75);
+                assert_eq!(
+                    updated.bytes(),
+                    expected.bytes(),
+                    "TouchFirst Library catalog refresh footer update mismatch for {orientation:?} {menu:?}"
+                );
+
+                // Everything at or above footer_top (6th-row descenders, open
+                // actions sheet, and pager hairline) must stay untouched.
+                let y_top = layout.footer_top as usize;
+                for y in 0..=y_top {
+                    for x in 0..layout.frame_width as usize {
+                        assert_eq!(
+                            overlaid.pixel(x, y),
+                            base.pixel(x, y),
+                            "content/hairline pixel modified at ({x}, {y}) for {orientation:?} {menu:?}"
+                        );
+                    }
+                }
+
+                // Everything below footer_top must match a clean footer overlay
+                // with no leftover pager arrows or page number.
+                let mut footer_only = Framebuffer::new();
+                footer_only.set_frame(overlaid.frame());
+                footer_only.clear(true);
+                crate::app_render::render_catalog_refresh_footer(&mut footer_only, req_25);
+                for y in (y_top + 1)..layout.frame_height as usize {
+                    for x in 0..layout.frame_width as usize {
+                        assert_eq!(
+                            overlaid.pixel(x, y),
+                            footer_only.pixel(x, y),
+                            "leftover pager pixel at ({x}, {y}) for {orientation:?} {menu:?}"
+                        );
+                    }
                 }
             }
         }
@@ -4993,8 +4991,12 @@ mod tests {
                 state.view = view;
                 let base_req = state.render_request(app_core::RenderKind::Page);
 
+                let mut base = Framebuffer::new();
+                crate::app_render::render_request(&mut base, base_req, &model);
+
                 let mut overlaid = Framebuffer::new();
-                crate::app_render::render_request(&mut overlaid, base_req, &model);
+                overlaid.set_frame(base.frame());
+                overlaid.copy_from(&base);
                 let mut req_25 = base_req;
                 req_25.library_rescanning = true;
                 req_25.footer_percent = Some(25);
@@ -5016,7 +5018,7 @@ mod tests {
                     "TouchFirst {view:?} catalog refresh footer update mismatch for {orientation:?}"
                 );
 
-                // Verify the hairline above the cleared footer/dock stays intact on views that draw one.
+                // Verify the hairline and everything above it stay intact on views that draw one.
                 if matches!(view, AppView::Home | AppView::Chapters | AppView::Settings) {
                     let y_line = if view == AppView::Home {
                         (layout.frame_height - DOCK_H) as usize
@@ -5028,6 +5030,15 @@ mod tests {
                             .all(|x| !overlaid.pixel(x, y_line)),
                         "hairline above footer/dock must stay intact for {view:?} {orientation:?}"
                     );
+                    for y in 0..=y_line {
+                        for x in 0..layout.frame_width as usize {
+                            assert_eq!(
+                                overlaid.pixel(x, y),
+                                base.pixel(x, y),
+                                "content/hairline pixel modified at ({x}, {y}) for {view:?} {orientation:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
