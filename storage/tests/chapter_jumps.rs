@@ -304,6 +304,10 @@ fn catalog_refresh_does_not_jump_into_the_replacement_row() {
     )));
     assert_eq!(device.store.persisted_identity(book_id), identity);
     assert!(device.app.book_unreadable());
+    assert_eq!(
+        device.store.reader_fault(),
+        reader_cache::store::ReaderFault::Missing
+    );
 }
 
 /// Crossing a section boundary in the same book preserves resident chapter
@@ -1639,4 +1643,26 @@ fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
     assert_eq!(woken.app.book_id, app_core::FIRST_SD_BOOK_ID);
     assert_eq!(woken.app.chapter, 2);
     assert_eq!(woken.app.page, 7);
+}
+
+/// The same unresolved handle reports Card when its catalog cannot be read.
+#[test]
+fn reader_jump_reports_a_catalog_read_failure() {
+    let (card, mut device) = on_the_chapter_list();
+    card.delete(HOME);
+    card.put("BOOKS/A.epub", &epub("Replacement", 2, 9));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+
+    device.press_only(Button::Previous);
+    device.run_queued();
+    device.press_only(Button::Confirm);
+    device.card.refuse_one_read_after_mount();
+    device.run_queued();
+
+    assert!(device.app.book_unreadable());
+    assert_eq!(
+        device.store.reader_fault(),
+        reader_cache::store::ReaderFault::Card
+    );
 }

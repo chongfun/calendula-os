@@ -173,3 +173,41 @@ fn a_failed_reader_resolution_after_relayout_shows_the_error() {
     assert!(!device.store.portrait());
     assert!(!storage::views::reader_shows_plate(request, &device.store));
 }
+
+/// A retained handle must distinguish a refused session or record read from a
+/// completed lookup that proves no matching owner. A successful retry stages
+/// the owner again, not the replacement row.
+#[test]
+fn reader_resolution_preserves_catalog_read_faults() {
+    let card = Card::blank();
+    card.put("BOOKS/Good.epub", &epub("Good", 3, 1));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Good.epub");
+    let handle = app_core::ReaderSource::from_book_id(device.app.book_id)
+        .sd_index()
+        .expect("SD book") as usize;
+    let identity = device.store.persisted_identity(device.app.book_id);
+
+    // Invalidate the staged row without losing the retained owner.
+    device.store.clear_catalog();
+    card.disk.refuse_read_in(Some(0));
+    assert_eq!(
+        storage::library_sd::load_reader_entry_checked(&mut device.card, &mut device.store, handle),
+        Err(ReaderFault::Card)
+    );
+    card.disk.refuse_read_in(None);
+    device.card.refuse_one_read_after_mount();
+    assert_eq!(
+        storage::library_sd::load_reader_entry_checked(&mut device.card, &mut device.store, handle),
+        Err(ReaderFault::Card)
+    );
+    card.disk.refuse_read_in(None);
+    assert!(storage::library_sd::load_reader_entry_checked(
+        &mut device.card,
+        &mut device.store,
+        handle,
+    )
+    .is_ok());
+    assert_eq!(device.store.persisted_identity(device.app.book_id), identity);
+}

@@ -3488,12 +3488,17 @@ pub fn handle_storage_command(
                                 index as usize,
                             ) {
                                 sd_library.bind_reader_handle(index as usize, index as usize);
-                                Some(index as usize)
+                                Ok(index as usize)
                             } else {
-                                None
+                                // The fenced pick already proved the live file.
+                                Err(ReaderFault::Card)
                             }
                         } else {
-                            crate::library_sd::load_reader_entry(card, sd_library, index as usize)
+                            crate::library_sd::load_reader_entry_checked(
+                                card,
+                                sd_library,
+                                index as usize,
+                            )
                         };
                         // Adopt the command's type settings before the RAM fast
                         // path: a settings change drops the loaded page
@@ -3505,7 +3510,7 @@ pub fn handle_storage_command(
                             ..
                         } = command
                         {
-                            if let Some(resolved_row) = resolved {
+                            if let Ok(resolved_row) = resolved {
                                 if prev.book_id == book_id
                                     && sd_library.loaded_reader_row(book_id) == Some(resolved_row)
                                     && sd_library.reader_status() == BookLoadStatus::Ready
@@ -3524,17 +3529,15 @@ pub fn handle_storage_command(
                         // On success this also invalidates old page coverage
                         // before the RAM fast path.
                         sd_library.set_layout(type_settings, portrait);
-                        let Some(resolved) = resolved else {
-                            sd_library.reader_resolution_failed(index as usize);
-                            // A fenced pick just proved this row's live file.
-                            // Failure to stage its record is a card fault,
-                            // not evidence that the book has disappeared.
-                            if row_open {
-                                sd_library.set_reader_fault(ReaderFault::Card);
+                        let resolved = match resolved {
+                            Ok(row) => row,
+                            Err(fault) => {
+                                sd_library.reader_resolution_failed(index as usize);
+                                sd_library.set_reader_fault(fault);
+                                landed_nothing = true;
+                                open.section_failed();
+                                continue;
                             }
-                            landed_nothing = true;
-                            open.section_failed();
-                            continue;
                         };
                         row = resolved as u16;
                         if (exact_return || open.is_extend())
@@ -4071,14 +4074,21 @@ pub fn handle_storage_command(
                 return;
             }
             sd_library.set_layout(type_settings, portrait);
-            let Some(row) = crate::library_sd::load_reader_entry(card, sd_library, index as usize)
-            else {
-                sd_library.reader_resolution_failed(index as usize);
-                host.send_loaded(&LibraryEvent::BookOpenUnreadable {
-                    book_id,
-                    request_tag: app_core::loaded_request_tag(request_id),
-                });
-                return;
+            let row = match crate::library_sd::load_reader_entry_checked(
+                card,
+                sd_library,
+                index as usize,
+            ) {
+                Ok(row) => row,
+                Err(fault) => {
+                    sd_library.reader_resolution_failed(index as usize);
+                    sd_library.set_reader_fault(fault);
+                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                        book_id,
+                        request_tag: app_core::loaded_request_tag(request_id),
+                    });
+                    return;
+                }
             };
             let index = row as u16;
             // Do not load the collapsed viewport here: it can be far from
@@ -5139,6 +5149,12 @@ fn scan_books_after_flush(
     // fails leaves it as it was: still owed after a pick's scan, and settled
     // by the RefreshCatalog arm after the refresh's own.
     let epoch = sd_library.catalog_epoch();
+    // Snapshot the hold's owner before the scan can change its locator
+    // identity. Only the retained loaded owner, not a catalog row, proves
+    // that follow_move is changing this hold's copy.
+    let held_owner = pending_place.as_ref().is_some_and(|waiting| {
+        sd_library.loaded_book_identity(waiting.hold.book_id()) == Some(waiting.source_identity)
+    });
     if crate::library_sd::scan_books(card, sd_library) {
         *catalog_refresh = CatalogRefresh::default();
     }
@@ -5147,11 +5163,29 @@ fn scan_books_after_flush(
             let row = crate::library_sd::load_reader_entry(card, sd_library, handle);
             if let Some(waiting) = pending_place.as_mut() {
                 let book_id = ReaderSource::sd(handle as u16).book_id();
-                if waiting.hold.book_id() == book_id {
-                    if let Some(row) = row.filter(|_| {
-                        waiting.source_identity == sd_library.persisted_identity(book_id)
-                    }) {
+                if held_owner && waiting.hold.book_id() == book_id {
+                    // Only follow_move can change this retained identity
+                    // during the scan. Rebind to the verified loaded row,
+                    // never to whatever took the old catalog index.
+                    let identity = sd_library.loaded_book_identity(book_id);
+                    let moved = identity.is_some_and(|id| id != waiting.source_identity);
+                    let rebound = row.filter(|&row| {
+                        sd_library.loaded_reader_row(book_id) == Some(row)
+                    });
+                    if let Some(identity) = identity {
+                        waiting.source_identity = identity;
+                    }
+                    if let Some(row) = rebound {
                         waiting.index = row as u16;
+                    }
+                    if moved || rebound.is_none() {
+                        // A move retires the old locator's pagination; a
+                        // refused rebind likewise cannot resolve the anchor.
+                        // Stop asking, but do not release the persistence hold
+                        // on a page the reader never chose.
+                        waiting.stopped = true;
+                        waiting.paused_away = false;
+                        waiting.resolved_page = None;
                     }
                 }
             }
