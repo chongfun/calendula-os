@@ -4,7 +4,9 @@ use core::ops::ControlFlow;
 use embassy_time::Instant;
 use embedded_sdmmc::{Directory, File, LfnBuffer, Mode, TimeSource};
 use heapless::String;
-use reader_cache::store::{derive_catalog_label, LibraryScanStatus, ReaderStore, LIBRARY_WINDOW};
+use reader_cache::store::{
+    derive_catalog_label, LibraryScanStatus, ReaderFault, ReaderStore, LIBRARY_WINDOW,
+};
 
 /// Every file this firmware owns on the card lives here, catalog and
 /// diagnostics alike (see `crate::probe_report`). One definition, shared with
@@ -2088,6 +2090,124 @@ pub fn load_active_entry(card: &mut impl Card, library: &mut ReaderStore, index:
         }
         None => false,
     }
+}
+
+/// Stage the book a reader command names, for best-effort rendering and TOC
+/// refreshes. Reader commands that report a fault use the checked variant.
+pub fn load_reader_entry(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    handle: usize,
+) -> Option<usize> {
+    load_reader_entry_checked(card, library, handle).ok()
+}
+
+/// Translate the stable reader handle to a verified physical catalog row.
+/// A fenced Library pick instead uses its raw row. An unreadable catalog
+/// cannot prove that a book is missing.
+#[inline(never)]
+pub fn load_reader_entry_checked(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    handle: usize,
+) -> Result<usize, ReaderFault> {
+    if let Some(row) = library.active_reader_row(handle) {
+        return Ok(row);
+    }
+    let book_id =
+        app_core::ReaderSource::sd(u16::try_from(handle).map_err(|_| ReaderFault::Missing)?)
+            .book_id();
+    let snapshot = library.retained_reader_snapshot(handle);
+    let identity = library
+        .loaded_book_identity(book_id)
+        .or_else(|| library.reading_book_identity(book_id))
+        .or_else(|| snapshot.map(|book| book.identity));
+    if identity.is_none() && library.active_index() == Some(handle) {
+        library.bind_reader_handle(handle, handle);
+        return Ok(handle);
+    }
+    let (row, record) = card
+        .with_root(|root| {
+            with_catalog_file(root, |file, count| {
+                let mut bytes = [0u8; CATALOG_RECORD_BYTES];
+                let row = if let Some(identity) = identity {
+                    if let Some(book) = snapshot {
+                        let matches = |record: &CatalogRecord| {
+                            record.root == Some(book.root)
+                                && record.path.as_str() == book.path
+                                && (record.source_hash, record.byte_size) == identity
+                                && (book.copy_id.is_none() || record.book_id == book.copy_id)
+                        };
+                        // A shortened catalog can legitimately lose the hint.
+                        // An I/O failure at an in-range hint is not a miss.
+                        let hint = library.loaded_index.unwrap_or(handle);
+                        if hint < usize::from(count) {
+                            seek_to_record(file, hint)?;
+                            read_exact_file(file, &mut bytes)?;
+                            let record = decode_catalog_record(&bytes);
+                            if matches(&record) {
+                                return Ok(Some((hint, record)));
+                            }
+                        }
+                        seek_to_record(file, 0)?;
+                        let mut scan =
+                            proto::catalog::LocatorScan::new(book.root, book.path, identity.1);
+                        for index in 0..count {
+                            read_exact_file(file, &mut bytes)?;
+                            scan.offer(index, &bytes);
+                        }
+                        let Some(row) = scan.finish().map(usize::from) else {
+                            return Ok(None);
+                        };
+                        seek_to_record(file, row)?;
+                        read_exact_file(file, &mut bytes)?;
+                        let record = decode_catalog_record(&bytes);
+                        return Ok(matches(&record).then_some((row, record)));
+                    }
+                    // A restored identity without a locator must be unique;
+                    // a hint cannot distinguish two hash twins.
+                    if identity == (0, 0) {
+                        return Ok(None);
+                    }
+                    seek_to_record(file, 0)?;
+                    let mut scan = proto::catalog::IdentityScan::new(identity.0, identity.1);
+                    for index in 0..count {
+                        read_exact_file(file, &mut bytes)?;
+                        scan.offer(index, &bytes);
+                    }
+                    let Some(row) = scan.finish().map(usize::from) else {
+                        return Ok(None);
+                    };
+                    row
+                } else if handle < usize::from(count) {
+                    handle
+                } else {
+                    return Ok(None);
+                };
+                seek_to_record(file, row)?;
+                read_exact_file(file, &mut bytes)?;
+                let record = decode_catalog_record(&bytes);
+                if identity.is_some_and(|id| id != (record.source_hash, record.byte_size)) {
+                    return Ok(None);
+                }
+                Ok(Some((row, record)))
+            })
+        })
+        .map_err(|_| ReaderFault::Card)?
+        .map_err(|_| ReaderFault::Card)?
+        .ok_or(ReaderFault::Missing)?;
+    library.set_active_entry(
+        row,
+        record.display_name.as_str(),
+        record.root,
+        record.path.as_str(),
+        record.byte_size,
+        record.source_hash,
+        (!record.title.is_empty()).then_some(record.title.as_str()),
+        record.book_id,
+    );
+    library.bind_reader_handle(row, handle);
+    Ok(row)
 }
 
 /// What stands on the card at a staged row's locator, against the length its

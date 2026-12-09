@@ -642,3 +642,38 @@ fn a_refused_jump_while_the_place_waits_keeps_it() {
     device.settle();
     assert_eq!(device.app.page, deep, "{:?}", device.log);
 }
+
+/// Moving the copy during a deferred restore retires its old pagination,
+/// but the provisional landing is still not a choice to replace its place.
+#[test]
+fn a_moved_copy_keeps_its_saved_place_hold() {
+    let card = shelf();
+    let (mut device, deep, _, id) = waiting_in_one_session(&card);
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist");
+    };
+    let book_id = device.app.book_id;
+    let old_identity = device.store.persisted_identity(book_id);
+    let provisional = device.app.persisted();
+    assert_ne!(provisional.screen, deep);
+
+    card.rename("BOOKS/Shelf/Alpha.epub", "BOOKS/Shelf/Zeta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_ne!(device.store.persisted_identity(book_id), old_identity);
+    assert_eq!(copy_id(&device), id);
+    assert!(device.store.loaded_reader_row(book_id).is_some());
+    // The next due slice used to drop the hold on its stale identity.
+    device.step_background();
+    let record = storage::task::record_for_persisted(&device.store, provisional);
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &record,
+    ));
+    device.task.pending_progress = Some(record);
+    device.sleep();
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive the move");
+    };
+    assert_eq!(after.anchor, before.anchor);
+}
