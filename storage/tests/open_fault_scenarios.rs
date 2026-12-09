@@ -209,5 +209,8 @@ fn reader_resolution_preserves_catalog_read_faults() {
         handle,
     )
     .is_ok());
-    assert_eq!(device.store.persisted_identity(device.app.book_id), identity);
+    assert_eq!(
+        device.store.persisted_identity(device.app.book_id),
+        identity
+    );
 }

@@ -2114,10 +2114,9 @@ pub fn load_reader_entry_checked(
     if let Some(row) = library.active_reader_row(handle) {
         return Ok(row);
     }
-    let book_id = app_core::ReaderSource::sd(
-        u16::try_from(handle).map_err(|_| ReaderFault::Missing)?,
-    )
-    .book_id();
+    let book_id =
+        app_core::ReaderSource::sd(u16::try_from(handle).map_err(|_| ReaderFault::Missing)?)
+            .book_id();
     let snapshot = library.retained_reader_snapshot(handle);
     let identity = library
         .loaded_book_identity(book_id)
