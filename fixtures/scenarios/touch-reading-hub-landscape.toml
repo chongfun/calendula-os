@@ -20,13 +20,13 @@ advance_ms = 40
 
 [[steps]]
 touch = "down"
-x = 444
+x = 320
 y = 492
 advance_ms = 60
 
 [[steps]]
 touch = "up"
-x = 444
+x = 320
 y = 492
 advance_ms = 40
 

@@ -809,6 +809,41 @@ pub const fn setting_key_for_row(row: usize, frontlight_available: bool) -> Opti
     }
 }
 
+/// Find the 0-based displayed row index of `target` in `TouchFirst` Settings.
+#[cfg(feature = "touch-ui")]
+pub const fn touch_settings_row_for_key(
+    target: SettingKey,
+    frontlight_available: bool,
+) -> Option<usize> {
+    let total = settings_item_count_for_model(frontlight_available, true) as usize;
+    let mut row = 0;
+    while row < total {
+        if let Some(key) = setting_key_for_row(settings_row_index(row, true), frontlight_available)
+        {
+            if key as u8 == target as u8 {
+                return Some(row);
+            }
+        }
+        row += 1;
+    }
+    None
+}
+
+/// Derive the aligned `TouchFirst` Settings viewport start showing `target`.
+#[cfg(feature = "touch-ui")]
+pub const fn touch_settings_page_start_for_key(
+    target: SettingKey,
+    frontlight_available: bool,
+    portrait: bool,
+) -> usize {
+    let total = settings_item_count_for_model(frontlight_available, true) as usize;
+    let rows = touch_settings_visible_rows(portrait);
+    match touch_settings_row_for_key(target, frontlight_available) {
+        Some(row) => aligned_page_start(row, total, rows),
+        None => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReadingOverlay {
@@ -6407,6 +6442,30 @@ impl ReaderState {
     }
 
     #[cfg(feature = "touch-ui")]
+    fn reanchor_after_touch_setting(
+        &mut self,
+        ctx: ReducerContext,
+        key: SettingKey,
+        prev_orientation: DisplayOrientation,
+    ) {
+        if self.input_model != UiInputModel::TouchFirst {
+            return;
+        }
+        if self.view == AppView::Settings
+            && key == SettingKey::Orientation
+            && self.orientation != prev_orientation
+        {
+            self.touch_viewport_start = touch_settings_page_start_for_key(
+                SettingKey::Orientation,
+                self.frontlight_available,
+                is_portrait(self.orientation),
+            ) as u16;
+        } else if is_portrait(self.orientation) != is_portrait(prev_orientation) {
+            self.reanchor_touch_viewport(ctx);
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
     fn step_touch_list_page(mut self, ctx: ReducerContext, forward: bool) -> Self {
         let portrait = is_portrait(self.orientation);
         match self.view {
@@ -6515,6 +6574,9 @@ impl ReaderState {
         }
         let mut next = self;
         let from_reading = self.view == AppView::Reading;
+        let from_type_sheet = from_reading
+            && self.input_model == UiInputModel::TouchFirst
+            && self.reading_overlay == ReadingOverlay::TouchTypeSheet;
         next.reading_overlay = ReadingOverlay::None;
         next.library_menu = LibraryMenu::None;
         next.library_browse = LibraryBrowse::Idle;
@@ -6592,7 +6654,15 @@ impl ReaderState {
                 };
                 next.view = AppView::Settings;
                 next.selection = 0;
-                next.touch_viewport_start = 0;
+                next.touch_viewport_start = if from_type_sheet {
+                    touch_settings_page_start_for_key(
+                        SettingKey::RefreshPolicy,
+                        next.frontlight_available,
+                        is_portrait(next.orientation),
+                    ) as u16
+                } else {
+                    0
+                };
                 next
             }
             AppView::Wireless => {
@@ -6947,13 +7017,9 @@ impl ReaderState {
                     return next;
                 }
                 if next.can_adjust_touch_setting(key) {
-                    let was_portrait = is_portrait(next.orientation);
+                    let prev_orientation = next.orientation;
                     next = apply_setting_key(next, key);
-                    if next.input_model == UiInputModel::TouchFirst
-                        && is_portrait(next.orientation) != was_portrait
-                    {
-                        next.reanchor_touch_viewport(ctx);
-                    }
+                    next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
             }
@@ -6964,13 +7030,9 @@ impl ReaderState {
                     return next;
                 }
                 if next.can_adjust_touch_setting(key) {
-                    let was_portrait = is_portrait(next.orientation);
+                    let prev_orientation = next.orientation;
                     next = apply_setting_value(next, key, value);
-                    if next.input_model == UiInputModel::TouchFirst
-                        && is_portrait(next.orientation) != was_portrait
-                    {
-                        next.reanchor_touch_viewport(ctx);
-                    }
+                    next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
             }
@@ -18018,5 +18080,239 @@ mod tests {
             },
         );
         assert!(!restored.touch_relayout_pending);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_settings_from_type_sheet_lands_on_refresh_page() {
+        assert_eq!(
+            touch_settings_row_for_key(SettingKey::RefreshPolicy, false),
+            Some(5)
+        );
+        assert_eq!(
+            touch_settings_row_for_key(SettingKey::RefreshPolicy, true),
+            Some(5)
+        );
+        assert_eq!(
+            touch_settings_row_for_key(SettingKey::FrontButtons, true),
+            None
+        );
+        assert_eq!(
+            touch_settings_row_for_key(SettingKey::FrontlightBrightness, false),
+            None
+        );
+        assert_eq!(
+            touch_settings_row_for_key(SettingKey::FrontlightBrightness, true),
+            Some(8)
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, false, false),
+            5
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, true, false),
+            5
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, true, true),
+            0
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::FrontButtons, true, false),
+            0
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, false, false),
+            0
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, true, false),
+            5
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, true, true),
+            0
+        );
+
+        for orientation in [
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+            DisplayOrientation::PortraitButtonsLeft,
+        ] {
+            for frontlight_available in [false, true] {
+                let mut home = ReaderState::boot()
+                    .with_input_model(UiInputModel::TouchFirst)
+                    .with_frontlight_available(frontlight_available);
+                home.orientation = orientation;
+                let from_home = home.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::OpenView(AppView::Settings),
+                        frame_epoch: 1,
+                    },
+                );
+                assert_eq!(from_home.view, AppView::Settings);
+                assert_eq!(from_home.touch_viewport_start, 0);
+                assert_eq!(from_home.settings_return_origin, ReturnOrigin::Home);
+
+                let mut reading = home;
+                reading.view = AppView::Reading;
+                reading.book_id = FIRST_SD_BOOK_ID;
+                reading.active_book_epoch = Some(reading.catalog_epoch);
+                reading.sd_page_count = 20;
+                reading.sd_total_pages = 20;
+                reading.sd_chapter_count = 3;
+                reading.chapter = 1;
+                reading.page = 7;
+                reading.reading_overlay = ReadingOverlay::TouchTypeSheet;
+
+                let from_type = reading.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::OpenView(AppView::Settings),
+                        frame_epoch: 1,
+                    },
+                );
+                let expected_start = if is_portrait(orientation) { 0 } else { 5 };
+                assert_eq!(from_type.view, AppView::Settings);
+                assert_eq!(from_type.settings_return_origin, ReturnOrigin::Reading);
+                assert_eq!(from_type.reading_overlay, ReadingOverlay::None);
+                assert_eq!(from_type.touch_viewport_start, expected_start);
+
+                if !is_portrait(orientation) {
+                    let page_one = from_type.apply_input(
+                        CTX,
+                        InputEvent::Touch {
+                            action: touch::UiAction::ListPagePrev,
+                            frame_epoch: 2,
+                        },
+                    );
+                    assert_eq!(page_one.touch_viewport_start, 0);
+                    let page_two = page_one.apply_input(
+                        CTX,
+                        InputEvent::Touch {
+                            action: touch::UiAction::ListPageNext,
+                            frame_epoch: 3,
+                        },
+                    );
+                    assert_eq!(page_two.touch_viewport_start, 5);
+                }
+
+                let back_to_book = from_type.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::Back,
+                        frame_epoch: 4,
+                    },
+                );
+                assert_eq!(back_to_book.view, AppView::Reading);
+                assert_eq!(back_to_book.reading_overlay, ReadingOverlay::None);
+                assert_eq!(back_to_book.chapter, 1);
+                assert_eq!(back_to_book.page, 7);
+            }
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_settings_orientation_keeps_orientation_row_visible() {
+        for frontlight_available in [false, true] {
+            let mut settings = ReaderState::boot()
+                .with_input_model(UiInputModel::TouchFirst)
+                .with_frontlight_available(frontlight_available);
+            settings.view = AppView::Settings;
+            assert_eq!(settings.touch_viewport_start, 0);
+
+            // PortraitButtonsLeft -> LandscapeButtonsTop in one step lands on Orientation's page (5).
+            let landscape_top = settings.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
+                    },
+                    frame_epoch: 1,
+                },
+            );
+            assert_eq!(
+                landscape_top.orientation,
+                DisplayOrientation::LandscapeButtonsTop
+            );
+            assert_eq!(landscape_top.touch_viewport_start, 5);
+
+            // LandscapeButtonsTop -> LandscapeButtonsBottom stays on page 2 (5).
+            let landscape_bottom = landscape_top.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(
+                            DisplayOrientation::LandscapeButtonsBottom,
+                        ),
+                    },
+                    frame_epoch: 2,
+                },
+            );
+            assert_eq!(
+                landscape_bottom.orientation,
+                DisplayOrientation::LandscapeButtonsBottom
+            );
+            assert_eq!(landscape_bottom.touch_viewport_start, 5);
+
+            // LandscapeButtonsBottom -> PortraitButtonsLeft returns to page 1 (0).
+            let portrait = landscape_bottom.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(DisplayOrientation::PortraitButtonsLeft),
+                    },
+                    frame_epoch: 3,
+                },
+            );
+            assert_eq!(
+                portrait.orientation,
+                DisplayOrientation::PortraitButtonsLeft
+            );
+            assert_eq!(portrait.touch_viewport_start, 0);
+
+            // Restored 4th hold (PortraitButtonsRight) cannot be selected, and rotates cleanly
+            // in one tap to either landscape hold while keeping Orientation visible on page 2.
+            let mut fourth = settings;
+            fourth.orientation = DisplayOrientation::PortraitButtonsRight;
+            let unchanged = fourth.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(DisplayOrientation::PortraitButtonsRight),
+                    },
+                    frame_epoch: 4,
+                },
+            );
+            assert_eq!(
+                unchanged.orientation,
+                DisplayOrientation::PortraitButtonsRight
+            );
+            assert_eq!(unchanged.touch_viewport_start, 0);
+
+            for target in [
+                DisplayOrientation::LandscapeButtonsBottom,
+                DisplayOrientation::LandscapeButtonsTop,
+            ] {
+                let rotated = fourth.apply_input(
+                    CTX,
+                    InputEvent::Touch {
+                        action: touch::UiAction::SetSetting {
+                            key: SettingKey::Orientation,
+                            value: SettingValue::Orientation(target),
+                        },
+                        frame_epoch: 5,
+                    },
+                );
+                assert_eq!(rotated.orientation, target);
+                assert_eq!(rotated.touch_viewport_start, 5);
+            }
+        }
     }
 }

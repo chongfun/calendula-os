@@ -5357,9 +5357,12 @@ mod tests {
             emu.state().orientation,
             app_core::DisplayOrientation::LandscapeButtonsBottom
         );
-        let next_page = find_target_rect(&emu, UiAction::ListPageNext);
-        tap_center(&mut emu, next_page, &mut clock);
+        assert_eq!(emu.state().touch_viewport_start, 5);
         assert_touch_hit_map_invariants(&emu, "Settings p2 Landscape");
+        let prev_page = find_target_rect(&emu, UiAction::ListPagePrev);
+        tap_center(&mut emu, prev_page, &mut clock);
+        assert_eq!(emu.state().touch_viewport_start, 0);
+        assert_touch_hit_map_invariants(&emu, "Settings p1 Landscape");
         // Footer Home -> Continue opens Reading in Landscape -> center tap opens TouchHub!
         let back_rect = find_target_rect(&emu, UiAction::Back);
         tap_center(&mut emu, back_rect, &mut clock);
@@ -6636,6 +6639,14 @@ mod tests {
             let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
             tap_center(&mut emu, settings_btn, &mut clock);
             assert_eq!(emu.state().view, AppView::Settings);
+            assert_eq!(
+                emu.state().touch_viewport_start,
+                if app_core::is_portrait(orientation) {
+                    0
+                } else {
+                    5
+                }
+            );
             let back_btn = find_target_rect(&emu, UiAction::Back);
             tap_center(&mut emu, back_btn, &mut clock);
             let return_tag = emu.sd_open_pending.expect("pending return open").1;
@@ -6655,6 +6666,457 @@ mod tests {
             });
             assert_eq!(emu.state().view, AppView::Reading);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+        }
+    }
+
+    #[test]
+    fn touch_type_sheet_settings_opens_at_refresh_page_and_returns_to_book() {
+        use app_core::{
+            settings_item_count_for_model, touch::UiAction, touch_settings_visible_rows,
+            viewport_page_info, DisplayOrientation, ReadingOverlay, ReturnOrigin, SettingKey,
+            SettingValue,
+        };
+
+        let has_key = |emu: &Emulator, target: SettingKey| {
+            emu.displayed_hit_map().targets().iter().any(|t| {
+                matches!(
+                    t.tap,
+                    Some(UiAction::SetSetting { key, .. }) if key == target
+                )
+            })
+        };
+        let has_action = |emu: &Emulator, target: UiAction| {
+            emu.displayed_hit_map()
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(target))
+        };
+
+        for orientation in [
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+            DisplayOrientation::PortraitButtonsLeft,
+        ] {
+            for frontlight_available in [false, true] {
+                let mut emu = Emulator::boot_with_options(
+                    None,
+                    UiInputModel::TouchFirst,
+                    frontlight_available,
+                );
+                let mut clock = 10u32;
+                emu.library_event(LibraryEvent::Scanned {
+                    count: 1,
+                    catalog_epoch: 1,
+                });
+                if !app_core::is_portrait(orientation) {
+                    let settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+                    tap_center(&mut emu, settings, &mut clock);
+                    emu.apply_input_event(InputEvent::Touch {
+                        action: UiAction::SetSetting {
+                            key: SettingKey::Orientation,
+                            value: SettingValue::Orientation(orientation),
+                        },
+                        frame_epoch: emu.frame_epoch,
+                    });
+                    let back = find_target_rect(&emu, UiAction::Back);
+                    tap_center(&mut emu, back, &mut clock);
+                }
+                assert_eq!(emu.state().view, AppView::Home);
+                assert_eq!(emu.state().orientation, orientation);
+
+                // Home -> Settings still opens at page 1.
+                let portrait = app_core::is_portrait(orientation);
+                let total = usize::from(settings_item_count_for_model(frontlight_available, true));
+                let visible_rows = touch_settings_visible_rows(portrait);
+                let home_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+                tap_center(&mut emu, home_settings, &mut clock);
+                assert_eq!(emu.state().view, AppView::Settings);
+                assert_eq!(emu.state().settings_return_origin, ReturnOrigin::Home);
+                assert_eq!(emu.state().touch_viewport_start, 0);
+                assert_eq!(
+                    viewport_page_info(
+                        usize::from(emu.state().touch_viewport_start),
+                        total,
+                        visible_rows,
+                    ),
+                    if portrait { (1, 1) } else { (1, 2) }
+                );
+                assert!(has_key(&emu, SettingKey::FontSize));
+                let back_home = find_target_rect(&emu, UiAction::Back);
+                tap_center(&mut emu, back_home, &mut clock);
+                assert_eq!(emu.state().view, AppView::Home);
+
+                // Open an SD book at chapter 1, page 9, then open TouchHub -> Aa -> Settings.
+                let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+                tap_center(&mut emu, lib, &mut clock);
+                let row0 = find_target_rect(
+                    &emu,
+                    UiAction::ListRow {
+                        view: AppView::Library,
+                        row: 0,
+                        toggle_expand: false,
+                    },
+                );
+                tap_center(&mut emu, row0, &mut clock);
+                let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+                let book_id = emu.state().book_id;
+                let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+                ch_pages[0] = 0;
+                ch_pages[1] = 6;
+                ch_pages[2] = 12;
+                emu.library_event(LibraryEvent::Loaded {
+                    book_id,
+                    pages: 18,
+                    complete: true,
+                    chapters: 3,
+                    current_chapter: 1,
+                    chapter_pages: ch_pages,
+                    chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                    position: Some(9),
+                    text_replaced: true,
+                    request_tag: open_tag,
+                    place_pending: false,
+                    jump_landing: app_core::JumpLanding::Chosen,
+                });
+                assert_eq!(emu.state().view, AppView::Reading);
+                assert_eq!(emu.state().chapter, 1);
+                assert_eq!(emu.state().page, 9);
+
+                let hub_btn =
+                    find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+                tap_center(&mut emu, hub_btn, &mut clock);
+                let aa_rect = find_target_rect(
+                    &emu,
+                    UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+                );
+                tap_center(&mut emu, aa_rect, &mut clock);
+                let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+                tap_center(&mut emu, settings_btn, &mut clock);
+
+                assert_eq!(emu.state().view, AppView::Settings);
+                assert_eq!(emu.state().settings_return_origin, ReturnOrigin::Reading);
+                assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+                assert_touch_hit_map_invariants(&emu, &format!("Type->Settings {orientation:?}"));
+
+                let expected_start = if portrait { 0 } else { 5 };
+                assert_eq!(emu.state().touch_viewport_start, expected_start);
+                assert_eq!(
+                    viewport_page_info(
+                        usize::from(emu.state().touch_viewport_start),
+                        total,
+                        visible_rows,
+                    ),
+                    if portrait { (1, 1) } else { (2, 2) }
+                );
+                assert!(has_key(&emu, SettingKey::RefreshPolicy));
+                assert!(has_key(&emu, SettingKey::Orientation));
+                assert!(has_key(&emu, SettingKey::ImageMode));
+                assert_eq!(
+                    has_key(&emu, SettingKey::FrontlightBrightness),
+                    frontlight_available
+                );
+                assert_eq!(
+                    has_key(&emu, SettingKey::FrontlightWarmth),
+                    frontlight_available
+                );
+
+                if !portrait {
+                    assert!(!has_key(&emu, SettingKey::FontSize));
+                    assert!(!has_key(&emu, SettingKey::LineSpacing));
+                    assert!(has_action(&emu, UiAction::ListPagePrev));
+                    assert!(!has_action(&emu, UiAction::ListPageNext));
+
+                    // Prev reaches page 1; Next returns to page 2.
+                    let prev_btn = find_target_rect(&emu, UiAction::ListPagePrev);
+                    tap_center(&mut emu, prev_btn, &mut clock);
+                    assert_eq!(emu.state().touch_viewport_start, 0);
+                    assert_eq!(
+                        viewport_page_info(
+                            usize::from(emu.state().touch_viewport_start),
+                            total,
+                            visible_rows,
+                        ),
+                        (1, 2)
+                    );
+                    assert!(has_key(&emu, SettingKey::FontSize));
+                    assert!(has_key(&emu, SettingKey::LineSpacing));
+                    assert!(has_key(&emu, SettingKey::Alignment));
+                    assert!(!has_action(&emu, UiAction::ListPagePrev));
+                    assert!(has_action(&emu, UiAction::ListPageNext));
+
+                    let next_btn = find_target_rect(&emu, UiAction::ListPageNext);
+                    tap_center(&mut emu, next_btn, &mut clock);
+                    assert_eq!(emu.state().touch_viewport_start, 5);
+                } else {
+                    assert!(!has_action(&emu, UiAction::ListPagePrev));
+                    assert!(!has_action(&emu, UiAction::ListPageNext));
+                    assert!(has_key(&emu, SettingKey::FontSize));
+                    assert!(has_key(&emu, SettingKey::LineSpacing));
+                }
+
+                // TO BOOK returns directly to Reading at the same position without reopening Type.
+                let to_book = find_target_rect(&emu, UiAction::Back);
+                tap_center(&mut emu, to_book, &mut clock);
+                assert_eq!(emu.state().view, AppView::Reading);
+                assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+                assert_eq!(emu.state().book_id, book_id);
+                assert_eq!(emu.state().chapter, 1);
+                assert_eq!(emu.state().page, 9);
+                let (pending_book, return_tag) = emu.sd_open_pending.expect("pending return open");
+                assert_eq!(pending_book, book_id);
+                emu.library_event(LibraryEvent::Loaded {
+                    book_id,
+                    pages: 18,
+                    complete: true,
+                    chapters: 3,
+                    current_chapter: 1,
+                    chapter_pages: ch_pages,
+                    chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                    position: Some(9),
+                    text_replaced: true,
+                    request_tag: return_tag,
+                    place_pending: false,
+                    jump_landing: app_core::JumpLanding::Chosen,
+                });
+                assert_eq!(emu.state().view, AppView::Reading);
+                assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+                assert_eq!(emu.state().book_id, book_id);
+                assert_eq!(emu.state().chapter, 1);
+                assert_eq!(emu.state().page, 9);
+            }
+        }
+    }
+
+    #[test]
+    fn touch_settings_orientation_direct_picker_keeps_row_visible_and_cancels_pre_rotation_touch() {
+        use app_core::{touch::UiAction, DisplayOrientation, SettingKey, SettingValue};
+
+        let orientation_targets = |emu: &Emulator| -> Vec<(DisplayOrientation, display::Rect)> {
+            emu.displayed_hit_map()
+                .targets()
+                .iter()
+                .filter_map(|t| match t.tap {
+                    Some(UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(val),
+                    }) => Some((val, t.bounds)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for frontlight_available in [false, true] {
+            let mut emu =
+                Emulator::boot_with_options(None, UiInputModel::TouchFirst, frontlight_available);
+            let mut clock = 10u32;
+            let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            tap_center(&mut emu, settings_btn, &mut clock);
+            assert_eq!(emu.state().view, AppView::Settings);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::PortraitButtonsLeft
+            );
+            assert_eq!(emu.state().touch_viewport_start, 0);
+            assert_touch_hit_map_invariants(&emu, "Orientation portrait");
+
+            let initial = orientation_targets(&emu);
+            assert_eq!(initial.len(), 2);
+            assert!(initial
+                .iter()
+                .all(|(v, _)| *v != DisplayOrientation::PortraitButtonsLeft
+                    && *v != DisplayOrientation::PortraitButtonsRight));
+
+            // Tapping the active Portrait slot is a 0-refresh no-op.
+            let (_, btm_rect) = initial
+                .iter()
+                .find(|(v, _)| *v == DisplayOrientation::LandscapeButtonsBottom)
+                .copied()
+                .unwrap();
+            let active_portrait_x = btm_rect.x.saturating_sub(btm_rect.w / 2);
+            let active_y = btm_rect.y + btm_rect.h / 2;
+            let r_before_noop = emu.refresh_count();
+            emu.touch_down(active_portrait_x, active_y, clock, None);
+            clock += 40;
+            emu.touch_up(Some((active_portrait_x, active_y)), clock);
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r_before_noop);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::PortraitButtonsLeft
+            );
+
+            // 1-tap PortraitButtonsLeft -> LandscapeButtonsTop lands on page 2 (Orientation visible).
+            let top_rect = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
+            );
+            tap_center(&mut emu, top_rect, &mut clock);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsTop
+            );
+            assert_eq!(emu.state().touch_viewport_start, 5);
+            assert_touch_hit_map_invariants(&emu, "Orientation landscape-top");
+            let top_targets = orientation_targets(&emu);
+            assert_eq!(top_targets.len(), 2);
+            assert!(top_targets
+                .iter()
+                .any(|(v, _)| *v == DisplayOrientation::PortraitButtonsLeft));
+            assert!(top_targets
+                .iter()
+                .any(|(v, _)| *v == DisplayOrientation::LandscapeButtonsBottom));
+            let (_, lb_rect) = top_targets
+                .iter()
+                .find(|(v, _)| *v == DisplayOrientation::LandscapeButtonsBottom)
+                .copied()
+                .unwrap();
+            let active_top_x = lb_rect.x + lb_rect.w + 8 + lb_rect.w / 2;
+            let r_top_noop = emu.refresh_count();
+            emu.touch_down(active_top_x, lb_rect.y + lb_rect.h / 2, clock, None);
+            clock += 40;
+            emu.touch_up(Some((active_top_x, lb_rect.y + lb_rect.h / 2)), clock);
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r_top_noop);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsTop
+            );
+
+            // 1-tap LandscapeButtonsTop -> LandscapeButtonsBottom stays on page 2.
+            let btm_rect = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
+            );
+            tap_center(&mut emu, btm_rect, &mut clock);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsBottom
+            );
+            assert_eq!(emu.state().touch_viewport_start, 5);
+            assert_touch_hit_map_invariants(&emu, "Orientation landscape-bottom");
+            let btm_targets = orientation_targets(&emu);
+            assert_eq!(btm_targets.len(), 2);
+            assert!(btm_targets
+                .iter()
+                .any(|(v, _)| *v == DisplayOrientation::PortraitButtonsLeft));
+            assert!(btm_targets
+                .iter()
+                .any(|(v, _)| *v == DisplayOrientation::LandscapeButtonsTop));
+
+            // 1-tap LandscapeButtonsBottom -> PortraitButtonsLeft returns to page 1 (Orientation visible).
+            let port_rect = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::PortraitButtonsLeft),
+            );
+            tap_center(&mut emu, port_rect, &mut clock);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::PortraitButtonsLeft
+            );
+            assert_eq!(emu.state().touch_viewport_start, 0);
+            assert_touch_hit_map_invariants(&emu, "Orientation back-to-portrait");
+            assert_eq!(orientation_targets(&emu).len(), 2);
+
+            // Restored 4th hold (PortraitButtonsRight) keeps Portrait active with no 4th choice,
+            // and rotates directly to LandscapeButtonsTop on page 2.
+            emu.state.orientation = DisplayOrientation::PortraitButtonsRight;
+            emu.render(app_core::RenderKind::Page);
+            assert_touch_hit_map_invariants(&emu, "Orientation fourth-hold");
+            let fourth_targets = orientation_targets(&emu);
+            assert_eq!(fourth_targets.len(), 2);
+            assert!(fourth_targets
+                .iter()
+                .all(|(v, _)| *v != DisplayOrientation::PortraitButtonsLeft
+                    && *v != DisplayOrientation::PortraitButtonsRight));
+            let (_, fourth_btm) = fourth_targets
+                .iter()
+                .find(|(v, _)| *v == DisplayOrientation::LandscapeButtonsBottom)
+                .copied()
+                .unwrap();
+            let fourth_active_x = fourth_btm.x.saturating_sub(fourth_btm.w / 2);
+            let r_fourth_noop = emu.refresh_count();
+            emu.touch_down(
+                fourth_active_x,
+                fourth_btm.y + fourth_btm.h / 2,
+                clock,
+                None,
+            );
+            clock += 40;
+            emu.touch_up(
+                Some((fourth_active_x, fourth_btm.y + fourth_btm.h / 2)),
+                clock,
+            );
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r_fourth_noop);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::PortraitButtonsRight
+            );
+            let fourth_top = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
+            );
+            tap_center(&mut emu, fourth_top, &mut clock);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsTop
+            );
+            assert_eq!(emu.state().touch_viewport_start, 5);
+
+            // A touch started before rotation cannot select another orientation after rotation.
+            emu.state.orientation = DisplayOrientation::PortraitButtonsLeft;
+            emu.render(app_core::RenderKind::Page);
+            let pre_rot_top = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
+            );
+            emu.touch_down(
+                pre_rot_top.x + pre_rot_top.w / 2,
+                pre_rot_top.y + pre_rot_top.h / 2,
+                clock,
+                None,
+            );
+            clock += 20;
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+
+            // Frame rotates while contact is held -> contact becomes Stale and lift does not fire.
+            emu.state.orientation = DisplayOrientation::LandscapeButtonsTop;
+            emu.state.touch_viewport_start = 5;
+            emu.render(app_core::RenderKind::Page);
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Stale);
+            let post_rot_btm = find_setting_rect(
+                &emu,
+                SettingKey::Orientation,
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
+            );
+            assert_eq!(
+                emu.touch_up(
+                    Some((
+                        post_rot_btm.x + post_rot_btm.w / 2,
+                        post_rot_btm.y + post_rot_btm.h / 2,
+                    )),
+                    clock + 30,
+                ),
+                None
+            );
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsTop
+            );
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Idle);
+
+            // Subsequent clean tap selects LandscapeButtonsBottom normally.
+            clock += 60;
+            tap_center(&mut emu, post_rot_btm, &mut clock);
+            assert_eq!(
+                emu.state().orientation,
+                DisplayOrientation::LandscapeButtonsBottom
+            );
         }
     }
 
