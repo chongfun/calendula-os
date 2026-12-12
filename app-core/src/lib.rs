@@ -14586,8 +14586,8 @@ mod tests {
         assert_eq!(sub.chapter, 4);
         assert_eq!(sub.page, 41);
 
-        // Scrolled window: with selection=22 (last visible ordinal 21 of 22, portrait=15 rows),
-        // start_visible = 21 + 1 - 15 = 7, so row 0 corresponds to visible item 7 (chapter 8).
+        // Selection 22 is visible ordinal 21. The second portrait page
+        // starts at ordinal 15, which skips subsection 4 and opens chapter 16.
         let mut scrolled = state;
         scrolled.selection = 22;
         let jumped = scrolled.apply_input(
@@ -14602,7 +14602,8 @@ mod tests {
             },
         );
         assert_eq!(jumped.view, AppView::Reading);
-        assert_eq!(jumped.chapter, 8);
+        assert_eq!(jumped.chapter, 16);
+        assert_eq!(jumped.page, 161);
 
         // Out-of-bounds row on a short TOC and mismatched view are ignored cleanly.
         let mut short = state;
