@@ -583,6 +583,16 @@ impl Emulator {
         self.apply_input_event(InputEvent::button(button));
     }
 
+    pub fn repeat_button(&mut self, button: Button) {
+        if !self.sleeping && self.state.input_model == UiInputModel::BezelKeys {
+            self.cancel_active_touch_for_conflict();
+            self.apply_input_event(InputEvent::ButtonRepeat {
+                button,
+                battery_percent: self.state.battery_percent,
+            });
+        }
+    }
+
     fn apply_input_event(&mut self, event: InputEvent) {
         if let Some(mut pending) = self.type_relayout_pending {
             let dismiss_requested = match event {
@@ -612,6 +622,9 @@ impl Emulator {
         }
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
+        if matches!(event, InputEvent::ButtonRepeat { .. }) && self.state == previous {
+            return;
+        }
         self.retire_open_outside_reading();
         if ReaderSource::from_book_id(self.state.book_id).is_sd()
             && self.state.view == AppView::Reading

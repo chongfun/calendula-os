@@ -90,6 +90,104 @@ pub fn recovery_combo_held(nav_mv: u16, page_mv: u16) -> bool {
         && classify(page_mv, PAGE) == Some(HardwareButton::Up)
 }
 
+const DEBOUNCE_TICKS: u8 = 2;
+
+// About 480 ms at the C3 input task's 15 ms poll interval.
+const REPEAT_COOLDOWN_TICKS: u8 = 32;
+
+/// A debounced ladder press or an elapsed repeat interval for that key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StableEvent {
+    Pressed(HardwareButton),
+    Repeated(HardwareButton),
+}
+
+/// Debounce one ADC ladder without binding physical keys to UI actions.
+/// X4 confirms a press with a prompt second ADC reading and uses a longer
+/// release debounce. X3 confirms both edges on the regular poll cadence.
+pub struct StableButton<const FAST_PRESS: bool> {
+    candidate: Option<HardwareButton>,
+    current: Option<HardwareButton>,
+    ticks: u8,
+    cooldown: u8,
+}
+
+impl<const FAST_PRESS: bool> Default for StableButton<FAST_PRESS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const FAST_PRESS: bool> StableButton<FAST_PRESS> {
+    pub const fn new() -> Self {
+        Self {
+            candidate: None,
+            current: None,
+            ticks: 0,
+            cooldown: 0,
+        }
+    }
+
+    /// Whether `next`, read with no button down, starts a press that one
+    /// more reading can confirm straight away.
+    pub fn starts_press(&self, next: Option<HardwareButton>) -> bool {
+        FAST_PRESS && self.current.is_none() && next.is_some()
+    }
+
+    /// The poll's reading `first` and the reading taken just after it: a
+    /// press when they agree, otherwise the later one as an ordinary poll.
+    pub fn confirm(
+        &mut self,
+        first: Option<HardwareButton>,
+        again: Option<HardwareButton>,
+    ) -> Option<StableEvent> {
+        let (Some(button), true) = (first, again == first) else {
+            return self.update(again);
+        };
+        self.cooldown = REPEAT_COOLDOWN_TICKS;
+        self.candidate = Some(button);
+        self.current = Some(button);
+        self.ticks = DEBOUNCE_TICKS;
+        Some(StableEvent::Pressed(button))
+    }
+
+    pub fn update(&mut self, next: Option<HardwareButton>) -> Option<StableEvent> {
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if next == self.candidate {
+            self.ticks = self.ticks.saturating_add(1);
+        } else {
+            self.candidate = next;
+            self.ticks = 1;
+        }
+
+        let needed = if self.candidate.is_none() {
+            if FAST_PRESS { 3 } else { DEBOUNCE_TICKS }
+        } else {
+            DEBOUNCE_TICKS
+        };
+        if self.ticks < needed {
+            return None;
+        }
+
+        if self.candidate != self.current {
+            self.current = self.candidate;
+            if let Some(current) = self.current {
+                self.cooldown = REPEAT_COOLDOWN_TICKS;
+                return Some(StableEvent::Pressed(current));
+            }
+            self.cooldown = 0;
+            return None;
+        }
+
+        let current = self.current?;
+        if self.cooldown > 0 {
+            return None;
+        }
+        self.cooldown = REPEAT_COOLDOWN_TICKS;
+        Some(StableEvent::Repeated(current))
+    }
+}
+
 /// The middle of three readings. Rejects a single noisy sample without the
 /// latency of averaging across a window.
 pub fn median3(a: u16, b: u16, c: u16) -> u16 {
@@ -460,6 +558,43 @@ mod tests {
         }
         assert_eq!(elapsed, ComboConfirmer::MAX_WINDOW_MS);
         assert_eq!(ComboConfirmer::MAX_WINDOW_MS, 28);
+    }
+
+    fn assert_hold_release<const FAST_PRESS: bool>() {
+        let mut stable = StableButton::<FAST_PRESS>::new();
+        // Raw Confirm can mean Next after the reader's mapping is applied.
+        let button = Some(HardwareButton::Confirm);
+        let press = if stable.starts_press(button) {
+            stable.confirm(button, button)
+        } else {
+            assert_eq!(stable.update(button), None);
+            stable.update(button)
+        };
+        assert_eq!(press, Some(StableEvent::Pressed(HardwareButton::Confirm)));
+
+        for _ in 0..2 {
+            for _ in 1..REPEAT_COOLDOWN_TICKS {
+                assert_eq!(stable.update(button), None);
+            }
+            assert_eq!(
+                stable.update(button),
+                Some(StableEvent::Repeated(HardwareButton::Confirm))
+            );
+        }
+        for _ in 1..REPEAT_COOLDOWN_TICKS {
+            assert_eq!(stable.update(button), None);
+        }
+        // Release on the poll that was due to repeat, before release debounce
+        // has settled. It must suppress the repeat immediately.
+        for _ in 0..REPEAT_COOLDOWN_TICKS {
+            assert_eq!(stable.update(None), None);
+        }
+    }
+
+    #[test]
+    fn bezel_hold_repeats_at_the_poll_cadence_and_release_stops_it() {
+        assert_hold_release::<false>();
+        assert_hold_release::<true>();
     }
 
     #[test]

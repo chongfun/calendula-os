@@ -37,33 +37,23 @@ count = 40
 [[steps]]
 button = "Back"
 
+# The first press advances one row. Each repeat advances six, retaining row
+# one across the resident window boundary. Release before another repeat.
 [[steps]]
 button = "Next"
+
 [[steps]]
-button = "Next"
+repeat_button = "Next"
+
 [[steps]]
-button = "Next"
+repeat_button = "Next"
+
 [[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
+repeat_button = "Next"
 
 [expect]
 view = "Library"
 orientation = "landscape-bottom"
 library_count = 40
-selection = 12
+selection = 19
+last_button = "Next"

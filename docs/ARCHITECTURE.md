@@ -2248,6 +2248,15 @@ The firmware now has the e-reader surfaces as explicit app state:
 - `Home`: current book cover/metadata plus Continue, Library, Sync, and Settings.
 - `Library`: selects a book or opens settings.
 - `Reading`: owns the active book/page position.
+- In BezelKeys Library and Contents, each screen starts at an aligned
+  visible-row boundary. A short navigation press moves one row and wraps at
+  the ends. A held navigation key moves one screen per repeat, keeping the
+  cursor row when it fits and stopping at the terminal page. Repeat ticks
+  that arrive during a list repaint are dropped so a slow SD read cannot
+  queue extra jumps. The SD listing and TOC windows use the same page
+  boundaries as the renderer. The TOC counts visible chapters, including
+  subsections of the expanded chapter, and waits for the list load before
+  accepting a navigation or chapter choice.
 - `Chapters`: selects a chapter within the current book. Authored chapters
   are visible by default and synthesized sub-sections are collapsed,
   expandable in place via the top side button (`PagePrevious`). Confirm

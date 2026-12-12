@@ -477,6 +477,18 @@ async fn run_inner(
                 if chapter_touch_fence.blocks_physical_page_input(&state, event) {
                     continue;
                 }
+                if chapter_touch_fence.blocks_bezel_input(&state, event) {
+                    continue;
+                }
+                // Give each list page a chance to settle before accepting another
+                // hold tick. A slow SD window read must not build up page jumps.
+                if rendering
+                    && matches!(event, InputEvent::ButtonRepeat { .. })
+                    && matches!(state.view, AppView::Library | AppView::Chapters)
+                    && !matches!(state.library_menu, app_core::LibraryMenu::Sheet { .. })
+                {
+                    continue;
+                }
                 #[cfg(feature = "touch-ui")]
                 if edge_slide_session.is_active() {
                     force_finalize_edge_slide(
@@ -590,6 +602,9 @@ async fn run_inner(
 
                 let previous = state;
                 state = state.apply_input(ctx, event);
+                if matches!(event, InputEvent::ButtonRepeat { .. }) && state == previous {
+                    continue;
+                }
                 publish_library_browse(&state);
                 // Activity carries the post-input view so entering a view
                 // immediately gets that view's idle leash (e.g. opening a
@@ -1312,6 +1327,33 @@ impl ChapterTouchFence {
         self.pending_request.is_some()
     }
 
+    /// A BezelKeys chapter choice needs the full TOC. Back can still cancel
+    /// the pending view, and Power keeps its normal handling.
+    fn blocks_bezel_input(&self, state: &ReaderState, event: InputEvent) -> bool {
+        #[cfg(feature = "touch-ui")]
+        if state.input_model == app_core::UiInputModel::TouchFirst {
+            return false;
+        }
+        if self.pending_request.is_none() || state.view != AppView::Chapters {
+            return false;
+        }
+        match event {
+            InputEvent::ButtonRepeat { .. } => true,
+            InputEvent::Sample {
+                button: Some(button),
+                ..
+            } if button != Button::Power => {
+                app_core::physical_key_for(
+                    state.view,
+                    state.orientation,
+                    state.front_buttons,
+                    Button::Back,
+                ) != Some(button)
+            }
+            _ => false,
+        }
+    }
+
     /// Physical page keys have no frame epoch but still need the pending
     /// chapter-list fence. Do not suppress HomeTap or Power.
     #[cfg(feature = "touch-ui")]
@@ -1374,6 +1416,42 @@ impl ChapterTouchFence {
             self.pending_request = None;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bezel_chapter_input_waits_for_the_matching_list_but_allows_mapped_back() {
+    let mut state = ReaderState::boot();
+    state.view = AppView::Chapters;
+    state.orientation = app_core::DisplayOrientation::LandscapeButtonsTop;
+    state.front_buttons = app_core::FrontButtons::PagesLeft;
+    let mut fence = ChapterTouchFence::default();
+    fence.on_transition(state.view, Some(7));
+    let key = |action| {
+        app_core::physical_key_for(state.view, state.orientation, state.front_buttons, action)
+            .unwrap()
+    };
+    let repeat = InputEvent::ButtonRepeat {
+        button: key(Button::Next),
+        battery_percent: 77,
+    };
+    assert!(fence.blocks_bezel_input(&state, InputEvent::button(key(Button::Next))));
+    assert!(fence.blocks_bezel_input(&state, repeat));
+    assert!(!fence.blocks_bezel_input(&state, InputEvent::button(key(Button::Back))));
+    let loaded = |request_id| crate::LibraryEvent::ChaptersLoaded {
+        request_id,
+        book_id: state.book_id,
+        pages: 60,
+        complete: true,
+        chapters: 20,
+        current_chapter: 0,
+        chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+        chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+    };
+    fence.on_library_event(state.view, state.book_id, &loaded(6), true);
+    assert!(fence.blocks_bezel_input(&state, repeat));
+    fence.on_library_event(state.view, state.book_id, &loaded(7), true);
+    assert!(!fence.blocks_bezel_input(&state, repeat));
 }
 
 /// A touch action is actionable only against the same settled, non-overflowed panel generation.
