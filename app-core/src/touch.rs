@@ -865,6 +865,20 @@ impl SwipePolicy {
         down: None,
     };
 
+    pub const READING_HUB: Self = Self {
+        left: Some(UiAction::PageNext),
+        right: Some(UiAction::PagePrev),
+        up: None,
+        down: Some(UiAction::DismissReadingOverlay),
+    };
+
+    pub const DISMISS_READING_OVERLAY: Self = Self {
+        left: None,
+        right: None,
+        up: None,
+        down: Some(UiAction::DismissReadingOverlay),
+    };
+
     pub const fn list_paging(has_prev: bool, has_next: bool) -> Self {
         Self {
             left: if has_next {
@@ -2861,5 +2875,174 @@ mod tests {
         assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 120);
         #[cfg(not(feature = "touch-ui"))]
         assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 112);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn reading_overlay_swipe_policies_and_recognizer_routing() {
+        assert_eq!(
+            SwipePolicy::READING_HUB.action_for(SwipeDirection::Left),
+            Some(UiAction::PageNext)
+        );
+        assert_eq!(
+            SwipePolicy::READING_HUB.action_for(SwipeDirection::Right),
+            Some(UiAction::PagePrev)
+        );
+        assert_eq!(
+            SwipePolicy::READING_HUB.action_for(SwipeDirection::Up),
+            None
+        );
+        assert_eq!(
+            SwipePolicy::READING_HUB.action_for(SwipeDirection::Down),
+            Some(UiAction::DismissReadingOverlay)
+        );
+
+        assert_eq!(
+            SwipePolicy::DISMISS_READING_OVERLAY.action_for(SwipeDirection::Left),
+            None
+        );
+        assert_eq!(
+            SwipePolicy::DISMISS_READING_OVERLAY.action_for(SwipeDirection::Right),
+            None
+        );
+        assert_eq!(
+            SwipePolicy::DISMISS_READING_OVERLAY.action_for(SwipeDirection::Up),
+            None
+        );
+        assert_eq!(
+            SwipePolicy::DISMISS_READING_OVERLAY.action_for(SwipeDirection::Down),
+            Some(UiAction::DismissReadingOverlay)
+        );
+
+        for (policy, modal) in [
+            (SwipePolicy::READING_HUB, TouchModal::ReadingSheet),
+            (SwipePolicy::DISMISS_READING_OVERLAY, TouchModal::TypeSheet),
+        ] {
+            let mut map = HitMap::EMPTY;
+            map.reset(
+                crate::DisplayOrientation::PortraitButtonsLeft,
+                crate::AppView::Reading,
+                modal,
+            );
+            let control_rect = Rect::new(80, 400, 120, 60);
+            let close_rect = Rect::new(368, 352, 96, 56);
+            map.push(HitTarget::tap_only(
+                control_rect,
+                UiAction::OpenView(crate::AppView::Library),
+            ));
+            map.push(HitTarget::tap_only(
+                close_rect,
+                UiAction::DismissReadingOverlay,
+            ));
+            map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
+            map.set_swipe(policy);
+            map.set_edge_slide_enabled(false);
+
+            let mut rec = TouchRecognizer::new();
+            rec.set_edge_slide_enabled(map.edge_slide_enabled);
+
+            // 1. Downward swipe starting directly over a tap control dismisses without activating control.
+            let start = TouchPoint::new(120, 420);
+            assert_eq!(
+                rec.down(start, 10, 1, map.frame_width, Some(control_rect)),
+                None
+            );
+            assert_eq!(rec.move_to(TouchPoint::new(120, 500), 30), None);
+            let ev = rec
+                .up(Some(TouchPoint::new(120, 500)), 50)
+                .expect("down swipe");
+            assert_eq!(
+                ev,
+                GestureEvent::Swipe {
+                    contact: ContactIdentity {
+                        id: 1,
+                        frame_epoch: 1,
+                    },
+                    direction: SwipeDirection::Down,
+                    start,
+                    end: TouchPoint::new(120, 500),
+                }
+            );
+            assert_eq!(map.route_gesture(ev), Some(UiAction::DismissReadingOverlay));
+
+            // 2. Downward-dominant diagonal (ady > adx, ady >= swipe_min) -> DismissReadingOverlay.
+            let diag_down_start = TouchPoint::new(200, 300);
+            rec.down(diag_down_start, 100, 1, map.frame_width, None);
+            rec.move_to(TouchPoint::new(230, 380), 120);
+            let diag_down = rec.up(Some(TouchPoint::new(230, 380)), 140).unwrap();
+            assert_eq!(
+                map.route_gesture(diag_down),
+                Some(UiAction::DismissReadingOverlay)
+            );
+
+            // 3. Horizontal-dominant diagonal (adx >= ady) -> PageNext on hub, None on Type sheet.
+            let diag_left_start = TouchPoint::new(250, 300);
+            rec.down(diag_left_start, 200, 1, map.frame_width, None);
+            rec.move_to(TouchPoint::new(160, 330), 220);
+            let diag_left = rec.up(Some(TouchPoint::new(160, 330)), 240).unwrap();
+            assert_eq!(
+                map.route_gesture(diag_left),
+                if modal == TouchModal::ReadingSheet {
+                    Some(UiAction::PageNext)
+                } else {
+                    None
+                }
+            );
+
+            // 4. Short diagonal (> tap_drift_max_px, < swipe_min_px) -> Canceled -> None.
+            let short_start = TouchPoint::new(200, 300);
+            rec.down(short_start, 300, 1, map.frame_width, None);
+            rec.move_to(TouchPoint::new(230, 330), 320);
+            let short_ev = rec.up(Some(TouchPoint::new(230, 330)), 340).unwrap();
+            assert_eq!(
+                short_ev,
+                GestureEvent::Canceled {
+                    contact: ContactIdentity {
+                        id: 4,
+                        frame_epoch: 1,
+                    },
+                    reason: CancelReason::UnrecognizedMotion,
+                }
+            );
+            assert_eq!(map.route_gesture(short_ev), None);
+
+            // 5. Edge-zone downward swipe with edge_slide_enabled == false emits Swipe(Down), never EdgeSlideStart.
+            let edge_start = TouchPoint::new(20, 300);
+            rec.down(edge_start, 400, 1, map.frame_width, None);
+            assert_eq!(rec.move_to(TouchPoint::new(20, 380), 420), None);
+            let edge_ev = rec.up(Some(TouchPoint::new(20, 380)), 440).unwrap();
+            assert!(matches!(
+                edge_ev,
+                GestureEvent::Swipe {
+                    direction: SwipeDirection::Down,
+                    ..
+                }
+            ));
+            assert_eq!(
+                map.route_gesture(edge_ev),
+                Some(UiAction::DismissReadingOverlay)
+            );
+
+            // 6. Interrupted contact (cancel before lift) suppresses lift.
+            rec.down(TouchPoint::new(200, 300), 500, 1, map.frame_width, None);
+            rec.move_to(TouchPoint::new(200, 370), 520);
+            assert!(matches!(
+                rec.cancel(),
+                Some(GestureEvent::Canceled {
+                    reason: CancelReason::Canceled,
+                    ..
+                })
+            ));
+            assert_eq!(rec.up(Some(TouchPoint::new(200, 380)), 540), None);
+
+            // 7. Pending TypeSheet fencing clears both outside_tap and swipe down to Close-only.
+            if modal == TouchModal::TypeSheet {
+                assert!(map.retain_type_close());
+                assert_eq!(map.swipe, SwipePolicy::NONE);
+                assert_eq!(map.outside_tap, None);
+                assert_eq!(map.len(), 1);
+                assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+            }
+        }
     }
 }

@@ -6505,7 +6505,10 @@ mod tests {
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
             assert_touch_hit_map_invariants(&emu, &format!("TypeSheet {orientation:?}"));
             assert_eq!(emu.displayed_hit_map().modal, TouchModal::TypeSheet);
-            assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
+            assert_eq!(
+                emu.displayed_hit_map().swipe,
+                SwipePolicy::DISMISS_READING_OVERLAY
+            );
             assert_eq!(
                 emu.displayed_hit_map().outside_tap,
                 Some(UiAction::DismissReadingOverlay)
@@ -9057,5 +9060,314 @@ mod tests {
             emu.state().page >= 20,
             "unresolved ch[1]==0 must not clamp ch 0 down to page 0 even when ch[2]==10"
         );
+    }
+
+    #[test]
+    fn touch_reading_overlays_swipe_down_dismissal_and_edge_cases() {
+        use app_core::{
+            touch::{RecognizerPhase, SwipePolicy, UiAction},
+            DisplayOrientation, ReadingOverlay, SettingKey, SettingValue,
+        };
+        use display::font::FontSize;
+
+        let swipe = |emu: &mut Emulator, clock: &mut u32, sx: u16, sy: u16, ex: u16, ey: u16| {
+            emu.touch_down(sx, sy, *clock, None);
+            *clock += 20;
+            emu.touch_move((sx + ex) / 2, (sy + ey) / 2, *clock);
+            *clock += 20;
+            emu.touch_up(Some((ex, ey)), *clock);
+            *clock += 60;
+        };
+
+        let open_hub = |emu: &mut Emulator, clock: &mut u32| {
+            let hub_btn =
+                find_target_rect(emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(emu, hub_btn, clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+        };
+
+        let open_type = |emu: &mut Emulator, clock: &mut u32| {
+            open_hub(emu, clock);
+            let aa_rect = find_target_rect(
+                emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(emu, aa_rect, clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+        };
+
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            let mut clock = 10u32;
+            emu.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            emu.state.orientation = orientation;
+            emu.render(app_core::RenderKind::Page);
+
+            let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+            tap_center(&mut emu, lib, &mut clock);
+            let row0 = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, row0, &mut clock);
+            let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+            let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+            ch_pages[0] = 0;
+            ch_pages[1] = 6;
+            ch_pages[2] = 12;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: emu.state().book_id,
+                pages: 18,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: open_tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().chapter, 1);
+            assert_eq!(emu.state().page, 9);
+
+            let fw = emu.framebuffer().frame_width() as u16;
+            let fh = emu.framebuffer().frame_height() as u16;
+            let brightness_0 = emu.state().frontlight_brightness;
+            let warmth_0 = emu.state().frontlight_warmth;
+
+            // 1. Bare Reading: downward swipe is a 0-refresh no-op; horizontal swipes turn pages.
+            let r_bare = emu.refresh_count();
+            swipe(&mut emu, &mut clock, fw / 2, 120, fw / 2, 220);
+            assert_eq!(emu.refresh_count(), r_bare);
+            assert_eq!(emu.state().page, 9);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            swipe(&mut emu, &mut clock, fw / 2 + 60, 200, fw / 2 - 60, 200);
+            assert_eq!(emu.state().page, 10);
+            swipe(&mut emu, &mut clock, fw / 2 - 60, 200, fw / 2 + 60, 200);
+            assert_eq!(emu.state().page, 9);
+
+            // 2. TouchHub downward swipe starting over a control (Aa) dismisses hub without opening Type.
+            open_hub(&mut emu, &mut clock);
+            let aa_rect = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            let r_hub_ctrl = emu.refresh_count();
+            swipe(
+                &mut emu,
+                &mut clock,
+                aa_rect.x + aa_rect.w / 2,
+                aa_rect.y + 4,
+                aa_rect.x + aa_rect.w / 2,
+                fh - 1,
+            );
+            assert_eq!(emu.refresh_count(), r_hub_ctrl + 1);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().chapter, 1);
+            assert_eq!(emu.state().page, 9);
+            assert_eq!(emu.state().frontlight_brightness, brightness_0);
+            assert_eq!(emu.state().frontlight_warmth, warmth_0);
+
+            // 3. TouchHub downward swipe inside left edge-slide zone dismisses without starting a light slide.
+            open_hub(&mut emu, &mut clock);
+            let pwm_before = emu.frontlight_pwm_count();
+            emu.touch_down(20, 120, clock, None);
+            clock += 20;
+            emu.touch_move(20, 180, clock);
+            assert_ne!(
+                emu.touch_phase(),
+                RecognizerPhase::Sliding(app_core::touch::EdgeSide::Left)
+            );
+            clock += 20;
+            emu.touch_up(Some((20, 220)), clock);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 9);
+            assert_eq!(emu.frontlight_pwm_count(), pwm_before);
+            assert_eq!(emu.state().frontlight_brightness, brightness_0);
+
+            // 4. TouchHub diagonals, upward swipe, and preserved horizontal page turns.
+            open_hub(&mut emu, &mut clock);
+            // Short diagonal (> tap drift, < swipe min) -> 0-refresh no-op.
+            let r_hub_noop = emu.refresh_count();
+            swipe(&mut emu, &mut clock, fw / 2, 200, fw / 2 + 30, 230);
+            assert_eq!(emu.refresh_count(), r_hub_noop);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            // Upward swipe -> 0-refresh no-op.
+            swipe(&mut emu, &mut clock, fw / 2, 260, fw / 2, 170);
+            assert_eq!(emu.refresh_count(), r_hub_noop);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            // Downward-dominant diagonal -> dismisses preserving page 9.
+            swipe(&mut emu, &mut clock, fw / 2, 160, fw / 2 + 30, 250);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 9);
+            // Horizontal-dominant diagonal left from hub -> turns page to 10 and dismisses hub.
+            open_hub(&mut emu, &mut clock);
+            swipe(&mut emu, &mut clock, fw / 2 + 40, 200, fw / 2 - 50, 230);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 10);
+            swipe(&mut emu, &mut clock, fw / 2 - 60, 200, fw / 2 + 60, 200);
+            assert_eq!(emu.state().page, 9);
+
+            // 5. TouchHub interrupted contact and frame change before release stay on hub.
+            open_hub(&mut emu, &mut clock);
+            let r_hub_cancel = emu.refresh_count();
+            emu.touch_down(fw / 2, 160, clock, None);
+            clock += 20;
+            emu.touch_move(fw / 2, 240, clock);
+            emu.touch_cancel();
+            emu.touch_up(Some((fw / 2, 260)), clock + 20);
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r_hub_cancel);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            emu.touch_down(fw / 2, 160, clock, None);
+            clock += 20;
+            emu.touch_move(fw / 2, 240, clock);
+            emu.render(app_core::RenderKind::Page);
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Stale);
+            assert_eq!(emu.touch_up(Some((fw / 2, 260)), clock + 20), None);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            swipe(&mut emu, &mut clock, fw / 2, 160, fw / 2, 260);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 9);
+
+            // 6. Settled TouchTypeSheet downward swipe over control + edge zone + diagonals + inert horizontals.
+            open_type(&mut emu, &mut clock);
+            let large_rect = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
+            let r_type_ctrl = emu.refresh_count();
+            swipe(
+                &mut emu,
+                &mut clock,
+                large_rect.x + large_rect.w / 2,
+                large_rect.y + 8,
+                large_rect.x + large_rect.w / 2,
+                large_rect.y + 8 + 80,
+            );
+            assert_eq!(emu.refresh_count(), r_type_ctrl + 1);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().font_size, FontSize::Medium);
+            assert_eq!(emu.state().page, 9);
+            assert!(emu.sd_open_pending.is_none());
+
+            // Right edge-zone downward swipe dismisses Type sheet without warmth slide.
+            open_type(&mut emu, &mut clock);
+            let pwm_type_before = emu.frontlight_pwm_count();
+            emu.touch_down(fw - 20, 120, clock, None);
+            clock += 20;
+            emu.touch_move(fw - 20, 180, clock);
+            assert_ne!(
+                emu.touch_phase(),
+                RecognizerPhase::Sliding(app_core::touch::EdgeSide::Right)
+            );
+            clock += 20;
+            emu.touch_up(Some((fw - 20, 220)), clock);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.frontlight_pwm_count(), pwm_type_before);
+            assert_eq!(emu.state().frontlight_warmth, warmth_0);
+
+            // Horizontal swipes, horizontal-dominant diagonal, short diagonal, and upward swipe stay inert in Type.
+            open_type(&mut emu, &mut clock);
+            let r_type_noop = emu.refresh_count();
+            for (sx, sy, ex, ey) in [
+                (fw / 2 + 50, 200, fw / 2 - 50, 200),
+                (fw / 2 - 50, 200, fw / 2 + 50, 200),
+                (fw / 2 + 50, 200, fw / 2 - 40, 230),
+                (fw / 2, 200, fw / 2 + 30, 230),
+                (fw / 2, 260, fw / 2, 170),
+            ] {
+                swipe(&mut emu, &mut clock, sx, sy, ex, ey);
+            }
+            assert_eq!(emu.refresh_count(), r_type_noop);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert_eq!(emu.state().page, 9);
+
+            // Downward-dominant diagonal dismisses Type sheet preserving page 9.
+            swipe(&mut emu, &mut clock, fw / 2, 160, fw / 2 + 30, 250);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 9);
+
+            // Interrupted contact and frame change before release stay in Type sheet.
+            open_type(&mut emu, &mut clock);
+            let r_type_cancel = emu.refresh_count();
+            emu.touch_down(fw / 2, 160, clock, None);
+            clock += 20;
+            emu.touch_move(fw / 2, 240, clock);
+            emu.touch_cancel();
+            emu.touch_up(Some((fw / 2, 260)), clock + 20);
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r_type_cancel);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+            emu.touch_down(fw / 2, 160, clock, None);
+            clock += 20;
+            emu.touch_move(fw / 2, 240, clock);
+            emu.render(app_core::RenderKind::Page);
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Stale);
+            assert_eq!(emu.touch_up(Some((fw / 2, 260)), clock + 20), None);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+            // Outside tap (#430) still dismisses settled Type sheet.
+            emu.touch_down(fw / 2, 40, clock, None);
+            clock += 40;
+            emu.touch_up(Some((fw / 2, 40)), clock);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, 9);
+
+            // 7. Pending repagination keeps Close active and ignores both downward swipe and outside tap.
+            open_type(&mut emu, &mut clock);
+            emu.set_hold_storage(true);
+            let large_rect = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
+            tap_center(&mut emu, large_rect, &mut clock);
+            assert!(emu.state().touch_relayout_pending);
+            assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
+            assert_eq!(emu.displayed_hit_map().outside_tap, None);
+            let r_pending = emu.refresh_count();
+
+            // Downward swipe ignored while pending.
+            swipe(&mut emu, &mut clock, fw / 2, 160, fw / 2, 260);
+            assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+            assert_eq!(emu.refresh_count(), r_pending);
+
+            // Outside tap ignored while pending.
+            emu.touch_down(fw / 2, 40, clock, None);
+            clock += 40;
+            emu.touch_up(Some((fw / 2, 40)), clock);
+            clock += 60;
+            assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+            assert_eq!(emu.refresh_count(), r_pending);
+
+            // Close still works while pending.
+            let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close_rect, &mut clock);
+            assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        }
     }
 }
