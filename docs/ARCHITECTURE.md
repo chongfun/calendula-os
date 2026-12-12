@@ -853,11 +853,16 @@ document-order navigation, `Library`, `Contents`, `Aa` enabled only when
 physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the hub before
 returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading
 page in all four orientations on both X4 and X3 with direct controls for all five typography
-settings (`FontFamily` displaying the loaded custom font name when present, `FontSize`,
-`FontWeight`, `LineSpacing`, `Alignment`), plus `CLOSE` and `SETTINGS ->` (setting
+settings (`FontFamily` displaying the loaded custom font name when present, `FontSize` as three
+directly selectable `A` glyphs across Small/Medium/Large, `FontWeight`, `LineSpacing` as three
+directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`; touch
+`Settings` shares the same `FontSize` and `LineSpacing` visual pickers), plus `CLOSE` and `SETTINGS ->` (setting
 `settings_return_origin = ReturnOrigin::Reading` so Back returns to bare Reading without
 resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
-or boundary options emit no `HitTarget` (0-refresh no-ops). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
+or boundary options emit no actionable tap (0-refresh no-ops). When settled, `TouchTypeSheet`
+partitions its card body with swallow targets and sets `outside_tap = Some(DismissReadingOverlay)` so
+tapping the exposed reading page dismisses the sheet, whereas pending relayout clears `outside_tap`
+and leaves only `CLOSE` active (also retained via `HitMap::retain_type_close()`). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
 pointer: Some(new_settings), resolve_place: true }`, saving the departing anchor under the old
 layout before rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
 When `fw-common`'s `app_task` (`dispatch_transition_storage` / `apply_storage_dispatch_outcome`) accepts

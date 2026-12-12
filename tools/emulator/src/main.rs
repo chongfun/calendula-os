@@ -6490,9 +6490,12 @@ mod tests {
             assert_touch_hit_map_invariants(&emu, &format!("TypeSheet {orientation:?}"));
             assert_eq!(emu.displayed_hit_map().modal, TouchModal::TypeSheet);
             assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
-            assert!(emu.displayed_hit_map().outside_tap.is_none());
+            assert_eq!(
+                emu.displayed_hit_map().outside_tap,
+                Some(UiAction::DismissReadingOverlay)
+            );
 
-            // 0-refresh no-ops: active options and unavailable Custom / boundary options have no tap target.
+            // 0-refresh no-ops: active options and unavailable Custom option have no tap target.
             assert!(emu.displayed_hit_map().targets().iter().all(|t| {
                 t.tap
                     != Some(UiAction::SetSetting {
@@ -6510,13 +6513,13 @@ mod tests {
                             value: SettingValue::FontSize(FontSize::Medium),
                         })
             }));
-            // Tapping non-actionable sheet area (header left of Close) and outside card produces 0 refreshes.
+            // Tapping non-actionable sheet area (header left of Close, active segment) produces 0 refreshes.
             let close_b = find_target_rect(&emu, UiAction::DismissReadingOverlay);
             let fw = emu.framebuffer().frame_width() as u16;
             let r_noop = emu.refresh_count();
             for (sx, sy) in [
                 (close_b.x.saturating_sub(40), close_b.y + close_b.h / 2),
-                (fw / 2, 40),
+                (close_b.x.saturating_sub(24), close_b.y + close_b.h + 24),
             ] {
                 emu.touch_down(sx, sy, clock, None);
                 clock += 40;
@@ -6524,6 +6527,27 @@ mod tests {
                 clock += 60;
             }
             assert_eq!(emu.refresh_count(), r_noop);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+
+            // Tapping the exposed reading page above the sheet dismisses it without turning a page.
+            let page_before_outside = emu.state().page;
+            emu.touch_down(fw / 2, 40, clock, None);
+            clock += 40;
+            emu.touch_up(Some((fw / 2, 40)), clock);
+            clock += 60;
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, page_before_outside);
+
+            // Reopen TouchHub -> Aa -> TouchTypeSheet.
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            let aa_rect = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            tap_center(&mut emu, aa_rect, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
 
             // Uncached FontSize::Large takes 2 refreshes (pending plate + settled result) and keeps sheet open.
             let r_large = emu.refresh_count();
@@ -6538,14 +6562,24 @@ mod tests {
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
             assert!(!emu.state().touch_relayout_pending);
 
+            // Direct non-adjacent jump Large -> Small skips intermediate Medium relayout.
+            let small_rect = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Small),
+            );
+            tap_center(&mut emu, small_rect, &mut clock);
+            assert_eq!(emu.state().font_size, FontSize::Small);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+
             // Flipping back to cached Medium takes 1 refresh and restores exact cached pagination & page.
             let r_med = emu.refresh_count();
-            let small_step_down = find_setting_rect(
+            let med_rect = find_setting_rect(
                 &emu,
                 SettingKey::FontSize,
                 SettingValue::FontSize(FontSize::Medium),
             );
-            tap_center(&mut emu, small_step_down, &mut clock);
+            tap_center(&mut emu, med_rect, &mut clock);
             assert_eq!(emu.refresh_count(), r_med + 1);
             assert_eq!(emu.state().font_size, FontSize::Medium);
             assert_eq!(emu.state().sd_total_pages, 18);
