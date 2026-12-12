@@ -8,12 +8,11 @@ use crate::app_render::ReadingHubModel;
 use crate::render::{
     app_orientation, app_view, book_progress_permille, display_volume, draw_chapter_colophon,
     draw_end_truncated, draw_library_book_in_measure, draw_qr, draw_text_centered,
-    draw_text_truncated, fit_text, fmt_numbered_chapter, font_family_label, font_size_label,
+    draw_text_truncated, fit_text, fmt_numbered_chapter, font_family_label,
     frontlight_brightness_label, frontlight_warmth_label, hline, image_mode_label, joined_title,
-    library_action_row, line_spacing_label, ls_caps, ls_width, orientation_label, progress_rule,
-    push_ipv4, push_str, push_usize, text_in, wrap_file_name, wrap_title_lines,
-    DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH, JOINED_TITLE_BYTES, OMISSION, RESCAN_NOTE,
-    RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
+    library_action_row, ls_caps, ls_width, orientation_label, progress_rule, push_ipv4, push_str,
+    push_usize, text_in, wrap_file_name, wrap_title_lines, DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH,
+    JOINED_TITLE_BYTES, OMISSION, RESCAN_NOTE, RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
 };
 use crate::{
     UiImageMode, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell, UiSyncStatus, UiTocItem,
@@ -26,8 +25,8 @@ use app_core::{
 };
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
-    draw_text, literata, literata_display, literata_small, measure_text, Alignment, BitmapFont,
-    FontFamily, FontSize, FontStyle, FontWeight, LineSpacing,
+    draw_text, literata, literata_display, literata_sized, literata_small, measure_text, Alignment,
+    BitmapFont, FontFamily, FontSize, FontStyle, FontWeight, LineSpacing,
 };
 use display::render::fill_rect;
 use display::Rect;
@@ -431,14 +430,7 @@ fn draw_footer_note(fb: &mut Framebuffer, layout: TouchLayout, text: &str) {
     );
 }
 
-fn draw_box_button(
-    fb: &mut Framebuffer,
-    rect: Rect,
-    font: &BitmapFont,
-    label: &str,
-    filled: bool,
-    disabled: bool,
-) {
+fn draw_box_frame(fb: &mut Framebuffer, rect: Rect, filled: bool, disabled: bool) {
     let x = rect.x as i16;
     let y = rect.y as i16;
     let w = rect.w as i16;
@@ -458,6 +450,21 @@ fn draw_box_button(
             );
         }
     }
+}
+
+fn draw_box_button(
+    fb: &mut Framebuffer,
+    rect: Rect,
+    font: &BitmapFont,
+    label: &str,
+    filled: bool,
+    disabled: bool,
+) {
+    let x = rect.x as i16;
+    let y = rect.y as i16;
+    let w = rect.w as i16;
+    let h = rect.h as i16;
+    draw_box_frame(fb, rect, filled, disabled);
     let shown = fit_text(font, label, rect.w.saturating_sub(12));
     let text_w = measure_text(font, shown) as i16;
     let tx = x + (w - text_w) / 2;
@@ -1859,36 +1866,15 @@ fn draw_setting_control(
             );
         }
         SettingKey::FontSize => {
-            let (prev, next) = slice_neighbors(
-                shell.font_size,
-                &[FontSize::Small, FontSize::Medium, FontSize::Large],
-            );
-            draw_stepper(
-                fb,
-                rect,
-                key,
-                font_size_label(shell.font_size),
-                prev.map(SettingValue::FontSize),
-                next.map(SettingValue::FontSize),
-                hit_map,
-            );
+            draw_font_size_picker_impl(Some(fb), rect, shell.font_size, false, false, hit_map);
         }
         SettingKey::LineSpacing => {
-            let (prev, next) = slice_neighbors(
-                shell.line_spacing,
-                &[
-                    LineSpacing::Compact,
-                    LineSpacing::Normal,
-                    LineSpacing::Relaxed,
-                ],
-            );
-            draw_stepper(
-                fb,
+            draw_line_spacing_picker_impl(
+                Some(fb),
                 rect,
-                key,
-                line_spacing_label(shell.line_spacing),
-                prev.map(SettingValue::LineSpacing),
-                next.map(SettingValue::LineSpacing),
+                shell.line_spacing,
+                false,
+                false,
                 hit_map,
             );
         }
@@ -2030,7 +2016,7 @@ fn draw_segments(
     options: &[(&str, SettingValue, bool)],
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    draw_segments_impl(Some(fb), rect, key, options, false, hit_map);
+    draw_segments_impl(Some(fb), rect, key, options, false, false, hit_map);
 }
 
 fn draw_segments_impl(
@@ -2039,6 +2025,7 @@ fn draw_segments_impl(
     key: SettingKey,
     options: &[(&str, SettingValue, bool)],
     all_disabled: bool,
+    swallow_inactive: bool,
     hit_map: &mut Option<&mut HitMap>,
 ) {
     let gap = if rect.w < 360 { 4u16 } else { 8u16 };
@@ -2083,9 +2070,176 @@ fn draw_segments_impl(
                 hit_map,
                 HitTarget::tap_only(seg_rect, UiAction::SetSetting { key, value }),
             );
+        } else if swallow_inactive {
+            push_target(hit_map, HitTarget::swallow(seg_rect));
+        }
+        if idx + 1 < options.len() && swallow_inactive {
+            push_target(
+                hit_map,
+                HitTarget::swallow(Rect::new(sx.saturating_add(seg_w), rect.y, gap, rect.h)),
+            );
         }
         sx = sx.saturating_add(seg_w + gap);
     }
+}
+
+fn three_segment_rects(rect: Rect) -> ([Rect; 3], [Rect; 2]) {
+    let gap = if rect.w < 360 { 4u16 } else { 8u16 };
+    let avail = rect.w.saturating_sub(gap * 2);
+    let base_w = avail / 3;
+    let w0 = base_w;
+    let w1 = base_w;
+    let w2 = rect.w.saturating_sub(w0 + w1 + gap * 2);
+    let x0 = rect.x;
+    let g0 = x0 + w0;
+    let x1 = g0 + gap;
+    let g1 = x1 + w1;
+    let x2 = g1 + gap;
+    (
+        [
+            Rect::new(x0, rect.y, w0, rect.h),
+            Rect::new(x1, rect.y, w1, rect.h),
+            Rect::new(x2, rect.y, w2, rect.h),
+        ],
+        [
+            Rect::new(g0, rect.y, gap, rect.h),
+            Rect::new(g1, rect.y, gap, rect.h),
+        ],
+    )
+}
+
+fn push_three_segment_targets(
+    segs: [Rect; 3],
+    gaps: [Rect; 2],
+    key: SettingKey,
+    values: [(SettingValue, bool); 3],
+    all_disabled: bool,
+    swallow_inactive: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    for (idx, (seg_rect, (value, active))) in segs.into_iter().zip(values).enumerate() {
+        if !active && !all_disabled {
+            push_target(
+                hit_map,
+                HitTarget::tap_only(seg_rect, UiAction::SetSetting { key, value }),
+            );
+        } else if swallow_inactive {
+            push_target(hit_map, HitTarget::swallow(seg_rect));
+        }
+        if swallow_inactive && idx < gaps.len() {
+            push_target(hit_map, HitTarget::swallow(gaps[idx]));
+        }
+    }
+}
+
+fn draw_font_size_picker_impl(
+    fb: Option<&mut Framebuffer>,
+    rect: Rect,
+    current: FontSize,
+    all_disabled: bool,
+    swallow_inactive: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let (segs, gaps) = three_segment_rects(rect);
+    let options = [
+        (FontSize::Small, literata_small(FontStyle::Regular)),
+        (FontSize::Medium, literata(FontStyle::Regular)),
+        (
+            FontSize::Large,
+            literata_sized(FontSize::Large, FontStyle::Regular),
+        ),
+    ];
+    if let Some(fb) = fb {
+        let max_cap_h = options[2]
+            .1
+            .metric(b'A' as u16)
+            .map_or(19, |m| i16::from(m.height));
+        let baseline = rect.y as i16 + (rect.h as i16 + max_cap_h) / 2;
+        for (seg_rect, (size, font)) in segs.into_iter().zip(options) {
+            let active = current == size;
+            draw_box_frame(fb, seg_rect, active, all_disabled);
+            let aw = measure_text(font, "A") as i16;
+            let ax = seg_rect.x as i16 + (seg_rect.w as i16 - aw) / 2;
+            draw_text(fb, font, "A", ax, baseline, active);
+        }
+    }
+    push_three_segment_targets(
+        segs,
+        gaps,
+        SettingKey::FontSize,
+        [
+            (
+                SettingValue::FontSize(FontSize::Small),
+                current == FontSize::Small,
+            ),
+            (
+                SettingValue::FontSize(FontSize::Medium),
+                current == FontSize::Medium,
+            ),
+            (
+                SettingValue::FontSize(FontSize::Large),
+                current == FontSize::Large,
+            ),
+        ],
+        all_disabled,
+        swallow_inactive,
+        hit_map,
+    );
+}
+
+fn draw_line_spacing_picker_impl(
+    fb: Option<&mut Framebuffer>,
+    rect: Rect,
+    current: LineSpacing,
+    all_disabled: bool,
+    swallow_inactive: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let (segs, gaps) = three_segment_rects(rect);
+    let options = [
+        (LineSpacing::Compact, 5u16),
+        (LineSpacing::Normal, 8u16),
+        (LineSpacing::Relaxed, 11u16),
+    ];
+    if let Some(fb) = fb {
+        const LINES: u16 = 4;
+        const LINE_H: u16 = 2;
+        for (seg_rect, (spacing, pitch)) in segs.into_iter().zip(options) {
+            let active = current == spacing;
+            draw_box_frame(fb, seg_rect, active, all_disabled);
+            let total_h = (LINES - 1) * pitch + LINE_H;
+            let top_y = seg_rect.y + seg_rect.h.saturating_sub(total_h) / 2;
+            let full_w = 32u16.min(seg_rect.w.saturating_sub(20));
+            let last_w = (full_w * 5) / 8;
+            let x0 = seg_rect.x + seg_rect.w.saturating_sub(full_w) / 2;
+            for line in 0..LINES {
+                let lw = if line + 1 == LINES { last_w } else { full_w };
+                fill_rect(fb, Rect::new(x0, top_y + line * pitch, lw, LINE_H), active);
+            }
+        }
+    }
+    push_three_segment_targets(
+        segs,
+        gaps,
+        SettingKey::LineSpacing,
+        [
+            (
+                SettingValue::LineSpacing(LineSpacing::Compact),
+                current == LineSpacing::Compact,
+            ),
+            (
+                SettingValue::LineSpacing(LineSpacing::Normal),
+                current == LineSpacing::Normal,
+            ),
+            (
+                SettingValue::LineSpacing(LineSpacing::Relaxed),
+                current == LineSpacing::Relaxed,
+            ),
+        ],
+        all_disabled,
+        swallow_inactive,
+        hit_map,
+    );
 }
 
 fn draw_stepper(
@@ -2106,6 +2260,7 @@ fn draw_stepper(
         next,
         false,
         false,
+        false,
         hit_map,
     );
 }
@@ -2120,6 +2275,7 @@ fn draw_stepper_impl(
     next: Option<SettingValue>,
     all_disabled: bool,
     compact_value: bool,
+    swallow_inactive: bool,
     hit_map: &mut Option<&mut HitMap>,
 ) {
     let btn_w = if rect.w < 320 { 56u16 } else { 64u16 };
@@ -2158,6 +2314,17 @@ fn draw_stepper_impl(
                 HitTarget::tap_only(prev_rect, UiAction::SetSetting { key, value }),
             );
         }
+    } else if swallow_inactive {
+        push_target(hit_map, HitTarget::swallow(prev_rect));
+    }
+
+    if swallow_inactive {
+        let center_x = prev_rect.x + prev_rect.w;
+        let center_w = next_rect.x.saturating_sub(center_x);
+        push_target(
+            hit_map,
+            HitTarget::swallow(Rect::new(center_x, rect.y, center_w, rect.h)),
+        );
     }
 
     if let Some(fb) = fb {
@@ -2199,6 +2366,8 @@ fn draw_stepper_impl(
                 HitTarget::tap_only(next_rect, UiAction::SetSetting { key, value }),
             );
         }
+    } else if swallow_inactive {
+        push_target(hit_map, HitTarget::swallow(next_rect));
     }
 }
 
@@ -2972,11 +3141,13 @@ pub fn draw_type_relayout_notice(fb: &mut Framebuffer, orientation: DisplayOrien
     draw_text(fb, font, notice, tx, ty, false);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_or_map_type_sheet_control(
     fb: Option<&mut Framebuffer>,
     request: RenderRequest,
     custom_font_name: &str,
     pending: bool,
+    swallow_inactive: bool,
     key: SettingKey,
     rect: Rect,
     hit_map: &mut Option<&mut HitMap>,
@@ -2994,23 +3165,17 @@ fn render_or_map_type_sheet_control(
                 next.map(SettingValue::FontFamily),
                 pending,
                 true,
+                swallow_inactive,
                 hit_map,
             );
         }
         SettingKey::FontSize => {
-            let (prev, next) = slice_neighbors(
-                request.font_size,
-                &[FontSize::Small, FontSize::Medium, FontSize::Large],
-            );
-            draw_stepper_impl(
+            draw_font_size_picker_impl(
                 fb,
                 rect,
-                key,
-                font_size_label(request.font_size),
-                prev.map(SettingValue::FontSize),
-                next.map(SettingValue::FontSize),
+                request.font_size,
                 pending,
-                true,
+                swallow_inactive,
                 hit_map,
             );
         }
@@ -3027,26 +3192,15 @@ fn render_or_map_type_sheet_control(
                     request.font_weight == FontWeight::Heavy,
                 ),
             ];
-            draw_segments_impl(fb, rect, key, &options, pending, hit_map);
+            draw_segments_impl(fb, rect, key, &options, pending, swallow_inactive, hit_map);
         }
         SettingKey::LineSpacing => {
-            let (prev, next) = slice_neighbors(
-                request.line_spacing,
-                &[
-                    LineSpacing::Compact,
-                    LineSpacing::Normal,
-                    LineSpacing::Relaxed,
-                ],
-            );
-            draw_stepper_impl(
+            draw_line_spacing_picker_impl(
                 fb,
                 rect,
-                key,
-                line_spacing_label(request.line_spacing),
-                prev.map(SettingValue::LineSpacing),
-                next.map(SettingValue::LineSpacing),
+                request.line_spacing,
                 pending,
-                true,
+                swallow_inactive,
                 hit_map,
             );
         }
@@ -3063,7 +3217,7 @@ fn render_or_map_type_sheet_control(
                     request.alignment == Alignment::Left,
                 ),
             ];
-            draw_segments_impl(fb, rect, key, &options, pending, hit_map);
+            draw_segments_impl(fb, rect, key, &options, pending, swallow_inactive, hit_map);
         }
         _ => {}
     }
@@ -3148,6 +3302,7 @@ pub(crate) fn render_reading_type_sheet(
             request,
             hub.custom_font_name,
             pending,
+            false,
             key,
             ctrl_rect,
             &mut no_map,
@@ -3281,24 +3436,190 @@ pub(crate) fn populate_reading_hit_map(
             UiAction::DismissReadingOverlay,
         ));
         if !pending {
+            let card = sheet_layout.card;
+            let rows_top = sheet_layout.rows_top;
+            hit_map.push(HitTarget::swallow(Rect::new(
+                card.x,
+                card.y,
+                card.w.saturating_sub(sheet_layout.close.w),
+                ReadingTypeSheetLayout::HEADER_H,
+            )));
             let mut map_opt = Some(hit_map);
-            for (idx, key) in TYPE_SHEET_KEYS.iter().copied().enumerate() {
-                render_or_map_type_sheet_control(
-                    None,
-                    request,
-                    hub.custom_font_name,
-                    false,
-                    key,
-                    sheet_layout.controls[idx],
+            if sheet_layout.portrait {
+                let ctrl_x = sheet_layout.controls[0].x;
+                let ctrl_w = sheet_layout.controls[0].w;
+                let rows_h = ReadingTypeSheetLayout::PORTRAIT_ROW_H * 5;
+                push_target(
                     &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        card.x,
+                        rows_top,
+                        ctrl_x.saturating_sub(card.x),
+                        rows_h,
+                    )),
                 );
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        ctrl_x + ctrl_w,
+                        rows_top,
+                        (card.x + card.w).saturating_sub(ctrl_x + ctrl_w),
+                        rows_h,
+                    )),
+                );
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(ctrl_x, rows_top, ctrl_w, 4)),
+                );
+                for (idx, key) in TYPE_SHEET_KEYS.iter().copied().enumerate() {
+                    render_or_map_type_sheet_control(
+                        None,
+                        request,
+                        hub.custom_font_name,
+                        false,
+                        true,
+                        key,
+                        sheet_layout.controls[idx],
+                        &mut map_opt,
+                    );
+                    if idx < 4 {
+                        push_target(
+                            &mut map_opt,
+                            HitTarget::swallow(Rect::new(
+                                ctrl_x,
+                                sheet_layout.controls[idx].y + ReadingTypeSheetLayout::CTRL_H,
+                                ctrl_w,
+                                ReadingTypeSheetLayout::PORTRAIT_ROW_H
+                                    - ReadingTypeSheetLayout::CTRL_H,
+                            )),
+                        );
+                    }
+                }
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        ctrl_x,
+                        sheet_layout.controls[4].y + ReadingTypeSheetLayout::CTRL_H,
+                        ctrl_w,
+                        ReadingTypeSheetLayout::PORTRAIT_ROW_H - 4 - ReadingTypeSheetLayout::CTRL_H,
+                    )),
+                );
+            } else {
+                let c0 = card.x;
+                let c1 = card.x + card.w / 3;
+                let c2 = card.x + (card.w * 2) / 3;
+                let c3 = card.x + card.w;
+                let row0_ctrl_y = rows_top + 36;
+                let row1_ctrl_y = rows_top + ReadingTypeSheetLayout::LANDSCAPE_ROW_H + 36;
+
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(card.x, rows_top, card.w, 36)),
+                );
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        c0,
+                        row0_ctrl_y,
+                        12,
+                        ReadingTypeSheetLayout::CTRL_H,
+                    )),
+                );
+                for (idx, key) in TYPE_SHEET_KEYS[..3].iter().copied().enumerate() {
+                    render_or_map_type_sheet_control(
+                        None,
+                        request,
+                        hub.custom_font_name,
+                        false,
+                        true,
+                        key,
+                        sheet_layout.controls[idx],
+                        &mut map_opt,
+                    );
+                    let gutter_x = match idx {
+                        0 => c1 - 12,
+                        1 => c2 - 12,
+                        _ => c3 - 12,
+                    };
+                    let gutter_w = if idx < 2 { 24 } else { 12 };
+                    push_target(
+                        &mut map_opt,
+                        HitTarget::swallow(Rect::new(
+                            gutter_x,
+                            row0_ctrl_y,
+                            gutter_w,
+                            ReadingTypeSheetLayout::CTRL_H,
+                        )),
+                    );
+                }
+
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        card.x,
+                        row0_ctrl_y + ReadingTypeSheetLayout::CTRL_H,
+                        card.w,
+                        ReadingTypeSheetLayout::LANDSCAPE_ROW_H - ReadingTypeSheetLayout::CTRL_H,
+                    )),
+                );
+
+                push_target(
+                    &mut map_opt,
+                    HitTarget::swallow(Rect::new(
+                        c0,
+                        row1_ctrl_y,
+                        12,
+                        ReadingTypeSheetLayout::CTRL_H,
+                    )),
+                );
+                for (offset, key) in TYPE_SHEET_KEYS[3..].iter().copied().enumerate() {
+                    let idx = 3 + offset;
+                    render_or_map_type_sheet_control(
+                        None,
+                        request,
+                        hub.custom_font_name,
+                        false,
+                        true,
+                        key,
+                        sheet_layout.controls[idx],
+                        &mut map_opt,
+                    );
+                    let gutter_x = if offset == 0 { c1 - 12 } else { c2 - 12 };
+                    push_target(
+                        &mut map_opt,
+                        HitTarget::swallow(Rect::new(
+                            gutter_x,
+                            row1_ctrl_y,
+                            24,
+                            ReadingTypeSheetLayout::CTRL_H,
+                        )),
+                    );
+                }
             }
             if let Some(map) = map_opt {
                 map.push(HitTarget::tap_only(
                     sheet_layout.settings,
                     UiAction::OpenView(AppView::Settings),
                 ));
-                map.set_outside_tap(None);
+                if !sheet_layout.portrait {
+                    let c3 = card.x + card.w;
+                    let row1_ctrl_y = rows_top + ReadingTypeSheetLayout::LANDSCAPE_ROW_H + 36;
+                    map.push(HitTarget::swallow(Rect::new(
+                        c3 - 12,
+                        row1_ctrl_y,
+                        12,
+                        ReadingTypeSheetLayout::CTRL_H,
+                    )));
+                    map.push(HitTarget::swallow(Rect::new(
+                        card.x,
+                        row1_ctrl_y + ReadingTypeSheetLayout::CTRL_H,
+                        card.w,
+                        ReadingTypeSheetLayout::LANDSCAPE_ROW_H
+                            - 36
+                            - ReadingTypeSheetLayout::CTRL_H,
+                    )));
+                }
+                map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
                 map.set_swipe(SwipePolicy::NONE);
                 map.set_edge_slide_enabled(false);
             }
@@ -4662,13 +4983,49 @@ mod tests {
             assert_map_invariants(&map, "TouchTypeSheet default");
             assert_eq!(map.modal, TouchModal::TypeSheet);
             assert_eq!(map.swipe, SwipePolicy::NONE);
-            assert_eq!(map.outside_tap, None);
+            assert_eq!(map.outside_tap, Some(UiAction::DismissReadingOverlay));
             assert!(!map.edge_slide_enabled);
 
-            // Tapping outside card in preview area must be HitResult::Miss (no dismiss, no page turn).
+            // Exact partition of the card: every target stays inside card and covers 100% of card area.
+            let sheet_layout =
+                super::ReadingTypeSheetLayout::for_frame(map.frame_width, map.frame_height);
+            let card = sheet_layout.card;
+            let total_area: u32 = map
+                .targets()
+                .iter()
+                .map(|t| {
+                    assert!(
+                        t.bounds.x >= card.x
+                            && t.bounds.y >= card.y
+                            && t.bounds.x + t.bounds.w <= card.x + card.w
+                            && t.bounds.y + t.bounds.h <= card.y + card.h,
+                        "TypeSheet target {:?} escaped card {:?}",
+                        t.bounds,
+                        card
+                    );
+                    u32::from(t.bounds.w) * u32::from(t.bounds.h)
+                })
+                .sum();
+            assert_eq!(
+                total_area,
+                u32::from(card.w) * u32::from(card.h),
+                "TypeSheet card must be completely covered with no dismissal gaps"
+            );
+
+            // Tapping exposed reading page outside card dismisses the sheet.
             assert_eq!(
                 map.hit_test(TouchPoint::new(map.frame_width / 2, card_top / 2)),
-                HitResult::Miss
+                HitResult::Outside(UiAction::DismissReadingOverlay)
+            );
+            // Tapping non-interactive header area inside card is swallowed.
+            assert_eq!(
+                map.hit_test(TouchPoint::new(card.x + 12, card.y + 12)),
+                HitResult::Target(HitTarget::swallow(Rect::new(
+                    card.x,
+                    card.y,
+                    card.w.saturating_sub(sheet_layout.close.w),
+                    super::ReadingTypeSheetLayout::HEADER_H,
+                )))
             );
 
             // Check that Close, Settings, and only non-selected / non-boundary options register targets.
@@ -4771,7 +5128,7 @@ mod tests {
                         })
                     ))
                     .count(),
-                1
+                2
             );
             assert_eq!(
                 map.targets()
@@ -4784,7 +5141,53 @@ mod tests {
                         })
                     ))
                     .count(),
-                1
+                2
+            );
+
+            // Fencing a settled TypeSheet map retains only Close and clears outside_tap.
+            let mut fenced = map;
+            assert!(fenced.retain_type_close());
+            assert_eq!(fenced.len(), 1);
+            assert_eq!(
+                fenced.targets()[0].tap,
+                Some(UiAction::DismissReadingOverlay)
+            );
+            assert_eq!(fenced.outside_tap, None);
+            assert_eq!(fenced.swipe, SwipePolicy::NONE);
+
+            // Settings exposes the same direct 3-option pickers for FontSize and LineSpacing.
+            let mut settings_shell = base_touch_shell(orientation);
+            settings_shell.view = UiView::Settings;
+            settings_shell.font_size = FontSize::Small;
+            settings_shell.line_spacing = LineSpacing::Relaxed;
+            settings_shell.touch_viewport_start = 0;
+            crate::render::render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
+            assert_map_invariants(&map, "Settings direct pickers");
+            assert_eq!(
+                map.targets()
+                    .iter()
+                    .filter(|t| matches!(
+                        t.tap,
+                        Some(UiAction::SetSetting {
+                            key: SettingKey::FontSize,
+                            ..
+                        })
+                    ))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                map.targets()
+                    .iter()
+                    .filter(|t| matches!(
+                        t.tap,
+                        Some(UiAction::SetSetting {
+                            key: SettingKey::LineSpacing,
+                            ..
+                        })
+                    ))
+                    .count(),
+                2
             );
 
             // Pending relayout exposes ONLY CLOSE and disables swipe/outside/edge-slide.
