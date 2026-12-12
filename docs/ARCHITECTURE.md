@@ -2267,6 +2267,16 @@ The firmware now has the e-reader surfaces as explicit app state:
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 
+In BezelKeys Library and Contents, each screen starts at an aligned
+visible-row boundary. A short navigation press moves one row and wraps at
+the ends. A held navigation key moves one screen per repeat, keeping the
+cursor row when it fits and stopping at the terminal page. Repeat ticks
+that arrive during a list repaint are dropped so a slow SD read cannot
+queue extra jumps. The SD listing and TOC windows use the same page
+boundaries as the renderer. The TOC counts visible chapters, including
+subsections of the expanded chapter, and waits for the list load before
+accepting a navigation or chapter choice.
+
 Every surface renders in one hold, so `Home`, `Library`, and `Settings` share
 the reading posture rather than rotating independently. Calendula boots into
 the portrait hold (`PortraitButtonsLeft`) as the sole documented boot default;

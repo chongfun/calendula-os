@@ -2000,7 +2000,7 @@ fn footer_note(fb: &mut Framebuffer, layout: ShellLayout, text: &str) {
 /// Absolute catalog index of the first visible Library row that keeps
 /// `selection` on screen. Shared by the renderer and `app_core`.
 pub fn library_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
-    app_core::list_scroll_start(selection, total, library_visible_rows(portrait))
+    app_core::aligned_page_start(selection, total, library_visible_rows(portrait))
 }
 
 // The contents page uses tight index rows — a real table of contents,
@@ -2014,7 +2014,7 @@ pub const fn toc_visible_rows(portrait: bool) -> usize {
 /// Absolute TOC index of the first visible Contents row that keeps
 /// `selection` on screen. Shared by the renderer and `app_core`.
 pub fn toc_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
-    app_core::list_scroll_start(selection, total, toc_visible_rows(portrait))
+    app_core::aligned_page_start(selection, total, toc_visible_rows(portrait))
 }
 
 fn render_chapters(

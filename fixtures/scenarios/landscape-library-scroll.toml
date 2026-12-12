@@ -1,7 +1,6 @@
 # The Library in landscape with a catalog far larger than one resident
-# window, scrolled past the wide page's visible rows. Pins the landscape row
-# count and the shared scroll math that sizes the firmware's streamed window;
-# sd-library-large-scroll covers the same math in the boot portrait.
+# window. A sustained hold advances across three aligned landscape pages.
+# sd-library-large-scroll covers single-row presses in the boot portrait.
 
 [[steps]]
 button = "Next"
@@ -37,33 +36,23 @@ count = 40
 [[steps]]
 button = "Back"
 
+# The first press advances one row. Each repeat advances six, retaining row
+# one across the resident window boundary. Release before another repeat.
 [[steps]]
 button = "Next"
+
 [[steps]]
-button = "Next"
+repeat_button = "Next"
+
 [[steps]]
-button = "Next"
+repeat_button = "Next"
+
 [[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
-[[steps]]
-button = "Next"
+repeat_button = "Next"
 
 [expect]
 view = "Library"
 orientation = "landscape-bottom"
 library_count = 40
-selection = 12
+selection = 19
+last_button = "Next"

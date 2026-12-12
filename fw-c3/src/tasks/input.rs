@@ -1,6 +1,8 @@
 use crate::light_sleep::{self, Hold};
-use crate::{Button, InputEvent, INPUT_EVENTS, WAKE_PIN_HANDOFF, WAKE_PIN_REQUESTS};
-use app_core::buttons::{classify, HardwareButton, PowerEdge, NAV, PAGE};
+use crate::{AppView, Button, InputEvent, INPUT_EVENTS, WAKE_PIN_HANDOFF, WAKE_PIN_REQUESTS};
+use app_core::buttons::{
+    classify, HardwareButton, PowerEdge, StableButton, StableEvent, NAV, PAGE,
+};
 use embassy_futures::select::select;
 use embassy_time::{Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcPin};
@@ -27,7 +29,6 @@ const POLL_MS: u64 = 15;
 // can wake by GPIO, so shorter taps on other buttons need regular ADC polls.
 const CALIBRATION_ONLY: bool = false;
 const RAW_LOG_ENABLED: bool = false;
-const DEBOUNCE_TICKS: u8 = 2;
 // On the X4 a ladder press lands on its final reading within a millisecond
 // and does not bounce (1 ms traces, October 2026), so a press is confirmed
 // by a second reading 2 ms after the first rather than a whole poll later:
@@ -41,10 +42,6 @@ const FAST_PRESS: bool = true;
 #[cfg(feature = "device-x3")]
 const FAST_PRESS: bool = false;
 const PRESS_CONFIRM_MS: u64 = 2;
-const RELEASE_TICKS: u8 = if FAST_PRESS { 3 } else { DEBOUNCE_TICKS };
-// ~480 ms between held-button repeats, matching the fast-refresh settle
-// cadence so one repeat advances one displayed page.
-const REPEAT_COOLDOWN_TICKS: u8 = 32;
 const RAW_LOG_TICKS: u8 = 67;
 // Battery moves over minutes, not ticks: sample the gauge/ADC once per
 // ~3 s instead of at the top of every 15 ms tick. On the X3 each sample
@@ -90,13 +87,6 @@ struct RawSample {
     page: u16,
 }
 
-struct StableButton {
-    candidate: Option<HardwareButton>,
-    current: Option<HardwareButton>,
-    ticks: u8,
-    cooldown: u8,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 enum FrontLayout {
@@ -119,8 +109,8 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     esp_println::println!("input: started");
 
     let mut power_edge = PowerEdge::new();
-    let mut nav_stable = StableButton::new();
-    let mut page_stable = StableButton::new();
+    let mut nav_stable = StableButton::<FAST_PRESS>::new();
+    let mut page_stable = StableButton::<FAST_PRESS>::new();
     let mut raw_log_ticks = 0u8;
     let mut reported_percent: Option<u8> = None;
     let mut battery_seeded = false;
@@ -130,7 +120,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     let mut battery: (u16, u8, u16, bool) = read_power(&mut adc, &mut pins).await;
     let mut battery_ticks: u32 = if battery.3 {
         let percent = stable_percent(&mut reported_percent, battery.1);
-        emit(None, percent);
+        emit(None, percent, false);
         battery_seeded = true;
         esp_println::println!("input: battery seeded ({} mV, {}%)", battery.0, percent);
         1 % BATTERY_SAMPLE_TICKS
@@ -198,7 +188,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         // the thread executor, and seeding from the placeholder cache would
         // pin the first paint at 100% until the next button press.
         if !battery_seeded && battery_valid {
-            emit(None, percent);
+            emit(None, percent, false);
             battery_seeded = true;
             esp_println::println!("input: battery seeded ({} mV, {}%)", battery_mv, percent);
         }
@@ -208,7 +198,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
             .as_ref()
             .expect("power button owned by input task");
         if power_edge.sample(power.is_low()) {
-            emit(Some(Button::Power), percent);
+            emit(Some(Button::Power), percent, false);
             log_input(Some(Button::Power), sample);
         }
 
@@ -221,10 +211,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
             nav_stable.update(nav_reading)
         };
         if let Some(nav) = nav {
-            let StableEvent::Changed(hardware) = nav;
-            let button = map_hardware(hardware);
-            emit(Some(button), percent);
-            log_input(Some(button), sample);
+            emit_stable(nav, percent, sample);
         }
 
         let page_reading = classify(sample.page, PAGE);
@@ -236,10 +223,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
             page_stable.update(page_reading)
         };
         if let Some(page) = page {
-            let StableEvent::Changed(hardware) = page;
-            let button = map_hardware(hardware);
-            emit(Some(button), percent);
-            log_input(Some(button), sample);
+            emit_stable(page, percent, sample);
         }
     }
 }
@@ -339,7 +323,26 @@ fn stable_percent(reported: &mut Option<u8>, raw: u8) -> u8 {
     }
 }
 
-fn emit(button: Option<Button>, battery_percent: u8) {
+fn emit_stable(event: StableEvent, battery_percent: u8, sample: RawSample) {
+    let (hardware, repeated) = match event {
+        StableEvent::Pressed(button) => (button, false),
+        StableEvent::Repeated(button) => (button, true),
+    };
+    let button = map_hardware(hardware);
+    if repeated
+        && matches!(button, Button::Back | Button::Confirm)
+        && !matches!(
+            fw_common::power_activity_snapshot().ui_view(),
+            AppView::Library | AppView::Chapters
+        )
+    {
+        return;
+    }
+    emit(Some(button), battery_percent, repeated);
+    log_input(Some(button), sample);
+}
+
+fn emit(button: Option<Button>, battery_percent: u8, repeated: bool) {
     if let Some(btn) = button {
         crate::note_button_press();
         if btn != Button::Power {
@@ -348,9 +351,15 @@ fn emit(button: Option<Button>, battery_percent: u8) {
             fw_common::note_physical_input_activity(fw_common::power_activity_snapshot().ui_view());
         }
     }
-    let event = InputEvent::Sample {
-        button,
-        battery_percent,
+    let event = match (button, repeated) {
+        (Some(button), true) => InputEvent::ButtonRepeat {
+            button,
+            battery_percent,
+        },
+        _ => InputEvent::Sample {
+            button,
+            battery_percent,
+        },
     };
     if INPUT_EVENTS.try_send(event).is_ok() {
         return;
@@ -408,87 +417,6 @@ fn log_input(button: Option<Button>, sample: RawSample) {
         sample.page,
         Instant::now().as_millis(),
     );
-}
-
-enum StableEvent {
-    Changed(HardwareButton),
-}
-
-impl StableButton {
-    const fn new() -> Self {
-        Self {
-            candidate: None,
-            current: None,
-            ticks: 0,
-            cooldown: 0,
-        }
-    }
-
-    /// Whether `next`, read with no button down, starts a press that one
-    /// more reading can confirm straight away.
-    fn starts_press(&self, next: Option<HardwareButton>) -> bool {
-        FAST_PRESS && self.current.is_none() && next.is_some()
-    }
-
-    /// The poll's reading `first` and the reading taken just after it: a
-    /// press when they agree, otherwise the later one as an ordinary poll.
-    fn confirm(
-        &mut self,
-        first: Option<HardwareButton>,
-        again: Option<HardwareButton>,
-    ) -> Option<StableEvent> {
-        let (Some(button), true) = (first, again == first) else {
-            return self.update(again);
-        };
-        self.cooldown = REPEAT_COOLDOWN_TICKS;
-        self.candidate = Some(button);
-        self.current = Some(button);
-        self.ticks = DEBOUNCE_TICKS;
-        Some(StableEvent::Changed(button))
-    }
-
-    fn update(&mut self, next: Option<HardwareButton>) -> Option<StableEvent> {
-        self.cooldown = self.cooldown.saturating_sub(1);
-        if next == self.candidate {
-            self.ticks = self.ticks.saturating_add(1);
-        } else {
-            self.candidate = next;
-            self.ticks = 1;
-        }
-
-        let needed = if self.candidate.is_none() {
-            RELEASE_TICKS
-        } else {
-            DEBOUNCE_TICKS
-        };
-        if self.ticks < needed {
-            return None;
-        }
-
-        if self.candidate != self.current {
-            self.current = self.candidate;
-            if let Some(current) = self.current {
-                self.cooldown = REPEAT_COOLDOWN_TICKS;
-                return Some(StableEvent::Changed(current));
-            }
-            self.cooldown = 0;
-            return None;
-        }
-
-        let current = self.current?;
-        if self.cooldown > 0 || !is_repeatable(current) {
-            return None;
-        }
-        self.cooldown = REPEAT_COOLDOWN_TICKS;
-        Some(StableEvent::Changed(current))
-    }
-}
-
-fn is_repeatable(button: HardwareButton) -> bool {
-    matches!(
-        button,
-        HardwareButton::Left | HardwareButton::Right | HardwareButton::Up | HardwareButton::Down
-    )
 }
 
 fn map_hardware(button: HardwareButton) -> Button {

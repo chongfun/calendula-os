@@ -8171,6 +8171,60 @@ fn sequential_page_refills_cost_one_directory_scan_each() {
     }
 }
 
+#[test]
+fn held_button_keeps_the_rendered_library_page_resident_until_release() {
+    use app_core::buttons::{HardwareButton, StableButton, StableEvent};
+    use app_core::{AppView, Button, DisplayOrientation, InputEvent, ReaderState, ReducerContext};
+
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    seed_shuffled_books(&root, 40);
+
+    for orientation in [
+        DisplayOrientation::PortraitButtonsLeft,
+        DisplayOrientation::LandscapeButtonsBottom,
+    ] {
+        let portrait = app_core::is_portrait(orientation);
+        let rows = app_core::library_visible_rows(portrait);
+        let mut store = in_last_folder(&root);
+        let mut state = ReaderState::boot();
+        state.view = AppView::Library;
+        state.orientation = orientation;
+        state.library_count = store.browse().count();
+        let mut button = StableButton::<false>::new();
+        let ctx = ReducerContext::new(1, 1);
+        let mut refilled = false;
+
+        for tick in 0..140 {
+            // The third repeat crosses a resident window. Release before the
+            // fourth and leave the polls running past its scheduled tick.
+            let reading = (tick < 100).then_some(HardwareButton::Right);
+            let event = match button.update(reading) {
+                Some(StableEvent::Pressed(_)) => InputEvent::button(Button::Next),
+                Some(StableEvent::Repeated(_)) => InputEvent::ButtonRepeat {
+                    button: Button::Next,
+                    battery_percent: 77,
+                },
+                None => continue,
+            };
+            state = state.apply_input(ctx, event);
+            refilled |=
+                reader_cache::browse::ensure_page(&mut store, &root, state.selection, portrait);
+            let start = (usize::from(state.selection) / rows) * rows;
+            for row in start..(start + rows).min(40) {
+                assert_eq!(
+                    store.folder_row(row).unwrap().name.as_str(),
+                    std::format!("Book {row:03}.epub")
+                );
+            }
+        }
+
+        assert!(refilled, "hold crossed a resident window");
+        assert_eq!(usize::from(state.selection), 1 + 3 * rows);
+    }
+}
+
 /// A page behind the resident one seeks from the nearest row it knows rather
 /// than from the top of a sorted region: one walk to find where it starts,
 /// one to fill, however deep it lands. A page that reaches the end of the

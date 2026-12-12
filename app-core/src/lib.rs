@@ -119,6 +119,25 @@ pub const fn settings_row_index(row: usize, touch_first: bool) -> usize {
     }
 }
 
+/// Move to the same row on an adjacent page, clamping a short final page.
+/// A held key stops on the terminal page, while short presses still wrap.
+fn bezel_repeat_index(selection: usize, total: usize, rows: usize, forward: bool) -> usize {
+    if selection >= total {
+        return selection;
+    }
+    let start = aligned_page_start(selection, total, rows);
+    let target = if forward {
+        step_page_next(start, total, rows)
+    } else {
+        step_page_prev(start, total, rows)
+    };
+    if target == start {
+        selection
+    } else {
+        (target + (selection - start)).min(total - 1)
+    }
+}
+
 /// Snap `anchor` to the aligned `rows`-sized page boundary inside `0..total`.
 pub const fn aligned_page_start(anchor: usize, total: usize, rows: usize) -> usize {
     if total == 0 || rows == 0 {
@@ -246,6 +265,8 @@ pub enum InputEvent {
         button: Option<Button>,
         battery_percent: u8,
     },
+    /// A raw physical key still held after the input task's repeat delay.
+    ButtonRepeat { button: Button, battery_percent: u8 },
     /// Frame-fenced touchscreen action routed from renderer hit-map metadata.
     #[cfg(feature = "touch-ui")]
     Touch {
@@ -4201,6 +4222,10 @@ impl ReaderState {
                     self.apply_sample(ctx, button, home_button, battery_percent)
                 }
             }
+            InputEvent::ButtonRepeat {
+                button,
+                battery_percent,
+            } => self.apply_button_repeat(ctx, button, battery_percent),
             #[cfg(feature = "touch-ui")]
             InputEvent::Touch { action, .. } => self.apply_touch_action(ctx, action),
             InputEvent::ToggleFrontlight { battery_percent } => {
@@ -4519,6 +4544,72 @@ impl ReaderState {
                 self
             }
         }
+    }
+
+    fn apply_button_repeat(self, ctx: ReducerContext, raw: Button, battery_percent: u8) -> Self {
+        #[cfg(feature = "touch-ui")]
+        if self.input_model == UiInputModel::TouchFirst {
+            return self;
+        }
+
+        let button = orient_button(
+            self.orientation,
+            swap_front_pairs(self.front_buttons, Some(raw)),
+        );
+        if !matches!(self.view, AppView::Library | AppView::Chapters) {
+            // Preserve the original physical repeat keys outside the two lists.
+            if matches!(
+                raw,
+                Button::Previous | Button::Next | Button::PagePrevious | Button::PageNext
+            ) {
+                let home_button = orient_button(self.orientation, Some(raw));
+                return self.apply_sample(ctx, button, home_button, battery_percent);
+            }
+            return self;
+        }
+
+        let forward = match button {
+            Some(Button::Next | Button::PageNext) => true,
+            Some(Button::Previous) => false,
+            _ => return self,
+        };
+        let portrait = is_portrait(self.orientation);
+        let selection = if self.view == AppView::Library {
+            if !self.library_browse.is_idle() {
+                return self;
+            }
+            match self.library_menu {
+                LibraryMenu::Sheet { .. } => {
+                    return self.apply_sample(ctx, button, button, battery_percent);
+                }
+                LibraryMenu::Busy { .. } | LibraryMenu::Details => return self,
+                LibraryMenu::None | LibraryMenu::Done { .. } => {}
+            }
+            bezel_repeat_index(
+                usize::from(self.selection),
+                usize::from(self.library_count),
+                library_visible_rows(portrait),
+                forward,
+            ) as u16
+        } else {
+            let (total, ordinal) = self.visible_chapters_info(ctx, self.selection);
+            let target = bezel_repeat_index(ordinal, total, toc_visible_rows(portrait), forward);
+            if target == ordinal {
+                return self;
+            }
+            self.nth_visible_chapter(ctx, target)
+                .unwrap_or(self.selection)
+        };
+        let mut next = self;
+        if matches!(next.library_menu, LibraryMenu::Done { .. }) {
+            next.library_menu = LibraryMenu::None;
+        }
+        if selection != self.selection || next.library_menu != self.library_menu {
+            next.selection = selection;
+            next.last_button = button;
+            next.battery_percent = battery_percent;
+        }
+        next
     }
 
     fn apply_sample(
@@ -5051,6 +5142,18 @@ impl ReaderState {
                     None,
                     false,
                 );
+                if self.view == AppView::Chapters
+                    && self.book_id == book_id
+                    && !self.book_unreadable()
+                    && bezel_chapter_selection_follows_load(&self)
+                {
+                    if self.selection >= self.sd_chapter_count {
+                        self.selection = self.chapter.min(self.sd_chapter_count.saturating_sub(1));
+                    }
+                    if self.is_chapter_subsection(self.selection) {
+                        self.chapters_expanded = self.find_parent_chapter(self.selection);
+                    }
+                }
                 #[cfg(feature = "touch-ui")]
                 if self.input_model == UiInputModel::TouchFirst && self.view == AppView::Chapters {
                     let old_selection = self.selection;
@@ -6352,7 +6455,6 @@ impl ReaderState {
         next
     }
 
-    #[cfg(feature = "touch-ui")]
     fn visible_chapters_info(&self, ctx: ReducerContext, anchor: u16) -> (usize, usize) {
         if !ReaderSource::from_book_id(self.book_id).is_sd() {
             let total = usize::from(ctx.builtin_chapter_count);
@@ -6384,7 +6486,6 @@ impl ReaderState {
         (visible_total, anchor_visible)
     }
 
-    #[cfg(feature = "touch-ui")]
     fn nth_visible_chapter(&self, ctx: ReducerContext, target_visible: usize) -> Option<u16> {
         if !ReaderSource::from_book_id(self.book_id).is_sd() {
             let total = usize::from(ctx.builtin_chapter_count);
@@ -6731,7 +6832,7 @@ impl ReaderState {
             let start = if touch_first {
                 clamp_page_start(usize::from(self.touch_viewport_start), total, visible_rows)
             } else {
-                list_scroll_start(usize::from(self.selection), total, visible_rows)
+                aligned_page_start(usize::from(self.selection), total, visible_rows)
             };
             let target = start + usize::from(row);
             return (target < total).then_some(target as u16);
@@ -6753,7 +6854,7 @@ impl ReaderState {
             )
         } else {
             let selected = selected_visible.min(visible_total - 1);
-            list_scroll_start(selected, visible_total, visible_rows)
+            aligned_page_start(selected, visible_total, visible_rows)
         };
         let target_visible = start_visible + usize::from(row);
         if target_visible >= visible_total {
@@ -7156,7 +7257,7 @@ impl ReaderState {
                     clamp_page_start(usize::from(self.touch_viewport_start), total, visible_rows)
                 } else {
                     let selected = usize::from(self.selection).min(total - 1);
-                    list_scroll_start(selected, total, visible_rows)
+                    aligned_page_start(selected, total, visible_rows)
                 };
                 let target = start + usize::from(row);
                 if target < total {
@@ -7623,6 +7724,13 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
         _ => {}
     }
     state
+}
+
+fn bezel_chapter_selection_follows_load(_state: &ReaderState) -> bool {
+    #[cfg(feature = "touch-ui")]
+    return _state.input_model == UiInputModel::BezelKeys;
+    #[cfg(not(feature = "touch-ui"))]
+    true
 }
 
 fn apply_setting(state: ReaderState) -> ReaderState {
@@ -8947,6 +9055,117 @@ mod tests {
         state.library_books = books;
         state.library_depth = 1;
         state
+    }
+
+    fn repeat(state: ReaderState, button: Button) -> ReaderState {
+        state.apply_input(
+            CTX,
+            InputEvent::ButtonRepeat {
+                button,
+                battery_percent: state.battery_percent,
+            },
+        )
+    }
+
+    #[test]
+    fn bezel_library_repeats_follow_mapped_keys_and_stop_on_terminal_pages() {
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            for front_buttons in [FrontButtons::PagesRight, FrontButtons::PagesLeft] {
+                let rows = library_visible_rows(is_portrait(orientation)) as u16;
+                let mut state = in_library(rows - 2, 2 * rows + 2);
+                state.orientation = orientation;
+                state.front_buttons = front_buttons;
+                let key = |action| {
+                    physical_key_for(AppView::Library, orientation, front_buttons, action).unwrap()
+                };
+                let next = key(Button::Next);
+                let previous = key(Button::Previous);
+
+                let state = press(state, next);
+                assert_eq!(state.selection, rows - 1);
+                let state = repeat(state, next);
+                assert_eq!(state.selection, 2 * rows - 1);
+                let end = repeat(state, next);
+                assert_eq!(end.selection, 2 * rows + 1);
+                assert_eq!(repeat(end, next), end);
+                let start = press(end, next);
+                assert_eq!(start.selection, 0);
+                assert_eq!(repeat(start, previous), start);
+                assert_eq!(press(start, previous).selection, end.selection);
+
+                let sheet = press(state, key(Button::PagePrevious));
+                assert_eq!(repeat(sheet, key(Button::PagePrevious)), sheet);
+                assert_eq!(repeat(sheet, key(Button::Confirm)), sheet);
+                assert_eq!(
+                    repeat(sheet, next).library_menu,
+                    LibraryMenu::Sheet { row: 1 }
+                );
+                assert_eq!(repeat(sheet, next).selection, state.selection);
+            }
+        }
+    }
+
+    #[test]
+    fn bezel_repeat_uses_visible_chapter_ordinals_and_respects_expansion() {
+        let mut state = reading(0, 0, 0);
+        state.view = AppView::Chapters;
+        state.orientation = DisplayOrientation::LandscapeButtonsBottom;
+        state.sd_chapter_count = 217;
+        for index in 0..usize::from(state.sd_chapter_count) {
+            if index % 18 != 0 {
+                state.sd_chapter_subsections[index / 8] |= 1 << (index % 8);
+            }
+        }
+
+        state.selection = 36;
+        let moved = repeat(state, Button::Next);
+        assert_eq!(moved.selection, 198);
+        assert_eq!(repeat(moved, Button::PageNext), moved);
+        assert_eq!(repeat(moved, Button::Previous).selection, 36);
+
+        state.selection = 144;
+        let end = repeat(state, Button::PageNext);
+        assert_eq!(end.selection, 216);
+        assert_eq!(press(end, Button::Next).selection, 0);
+
+        state.selection = 0;
+        let expanded = press(state, Button::PagePrevious);
+        assert_eq!(expanded.chapters_expanded, Some(0));
+        assert_eq!(repeat(expanded, Button::PagePrevious), expanded);
+        let subsection = press(expanded, Button::Next);
+        assert_eq!(subsection.selection, 1);
+        let moved = repeat(subsection, Button::Next);
+        assert_eq!(moved.selection, 10);
+        let collapsed = press(moved, Button::PagePrevious);
+        assert_eq!(collapsed.selection, 0);
+        assert_eq!(collapsed.chapters_expanded, None);
+
+        let reading = reading(0, 0, 10);
+        assert_eq!(repeat(reading, Button::PageNext).page, 11);
+    }
+
+    #[test]
+    fn bezel_library_repeat_waits_for_folder_return() {
+        let state = in_folder(3, 20, 0);
+        let leaving = press(state, Button::Back);
+        assert_eq!(repeat(leaving, Button::Next), leaving);
+        let returned = leaving.apply_library_event(
+            CTX,
+            LibraryEvent::FolderListed {
+                request_id: Some(1),
+                browse_epoch: EPOCH + 1,
+                depth: 0,
+                count: 40,
+                books: 20,
+                selection: 19,
+            },
+        );
+        assert_eq!(returned.selection, 19);
+        assert_eq!(repeat(returned, Button::Next).selection, 29);
     }
 
     const CLEAR: LibraryAction = LibraryAction::ClearCache;
@@ -14429,8 +14648,8 @@ mod tests {
         assert_eq!(sub.chapter, 4);
         assert_eq!(sub.page, 41);
 
-        // Scrolled window: with selection=22 (last visible ordinal 21 of 22, portrait=15 rows),
-        // start_visible = 21 + 1 - 15 = 7, so row 0 corresponds to visible item 7 (chapter 8).
+        // Selection 22 is visible ordinal 21. The second portrait page
+        // starts at ordinal 15, which skips subsection 4 and opens chapter 16.
         let mut scrolled = state;
         scrolled.selection = 22;
         let jumped = scrolled.apply_input(
@@ -14445,7 +14664,8 @@ mod tests {
             },
         );
         assert_eq!(jumped.view, AppView::Reading);
-        assert_eq!(jumped.chapter, 8);
+        assert_eq!(jumped.chapter, 16);
+        assert_eq!(jumped.page, 161);
 
         // Out-of-bounds row on a short TOC and mismatched view are ignored cleanly.
         let mut short = state;

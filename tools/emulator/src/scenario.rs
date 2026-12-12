@@ -39,6 +39,7 @@ pub struct Scenario {
 #[derive(Debug, Deserialize)]
 struct Step {
     button: Option<String>,
+    repeat_button: Option<String>,
     home_tap: Option<bool>,
     touch: Option<String>,
     x: Option<u16>,
@@ -171,6 +172,9 @@ impl Scenario {
             }
             if let Some(button) = &step.button {
                 emu.input(parse_button(button)?);
+            }
+            if let Some(button) = &step.repeat_button {
+                emu.repeat_button(parse_button(button)?);
             }
             if step.home_tap == Some(true) {
                 emu.home_tap();
