@@ -1,4 +1,4 @@
-# TouchFirst Library root list in portrait with header Home and footer pager.
+# TouchFirst Library root list in portrait with Home in the center of the footer.
 input_model = "touch-first"
 frontlight = true
 

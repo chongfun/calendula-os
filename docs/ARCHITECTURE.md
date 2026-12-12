@@ -838,7 +838,7 @@ close-out when returning to an unchanged reading book while still fencing
 if the catalog changed). When `TouchFirst` is active, `ui::touch_render` draws
 the full-measure Imprint touch shell across `Home`, `Library`, `Chapters`,
 `Settings`, and `Wireless` with renderer-owned `HitMap` invariants (all interactive
-targets `>= 56x56`, header back/up/home/close/cancel/done targets `>= 64x56`,
+targets `>= 56x56`, return and close targets `>= 64x56`,
 pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
 emitting 9 card targets plus outside-tap dismiss, strict modal
 isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
@@ -922,7 +922,16 @@ and emulators gate
 `TouchFirst` screen repaints with `app_core::touch_first_input_owes_render` so
 whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no
-command was dispatched, and both native (`--input-model touch-first`)
+command was dispatched.
+
+Library, Contents, and Settings show the current page and total page count
+in the header. The center of the 56 px footer sends `UiAction::Back`
+between fixed Prev and Next regions. The label follows the destination
+(`HOME`, `UP`, or `TO BOOK`). Library uses the same rectangle for `CANCEL`
+during a pending browse, including partial rescan redraws. The book actions
+sheet handles taps there through its outside dismissal rule.
+
+Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
 the `BezelKeys` default. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:

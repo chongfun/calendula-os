@@ -99,6 +99,16 @@ impl TouchLayout {
             180
         }
     }
+
+    const fn return_rect(self) -> Rect {
+        let side = self.pager_width();
+        Rect::new(
+            side,
+            self.footer_top as u16,
+            self.frame_width as u16 - 2 * side,
+            FOOTER_H as u16,
+        )
+    }
 }
 
 fn push_target(hit_map: &mut Option<&mut HitMap>, target: HitTarget) {
@@ -191,22 +201,28 @@ fn draw_header(
     layout: TouchLayout,
     title: &str,
     battery_percent: u8,
-    back: Option<(&str, UiAction)>,
+    (label, action): (&str, UiAction),
     hit_map: &mut Option<&mut HitMap>,
 ) {
     let small = literata_small(FontStyle::Regular);
+    let back_rect = header_back_rect(layout, label);
+    let arrow_end = draw_text(fb, small, "\u{2190} ", layout.edge_inset(), 35, false);
+    ls_caps(fb, small, label, arrow_end, 35, 2);
+    push_target(hit_map, HitTarget::tap_only(back_rect, action));
+    draw_heading(fb, layout, title, battery_percent, back_rect.w as i16 + 8);
+}
+
+fn draw_heading(
+    fb: &mut Framebuffer,
+    layout: TouchLayout,
+    title: &str,
+    battery_percent: u8,
+    left_guard: i16,
+) {
+    let small = literata_small(FontStyle::Regular);
     let baseline = 35;
-    let mut left_guard = BATTERY_RESERVE_W;
-    if let Some((label, action)) = back {
-        let back_rect = header_back_rect(layout, label);
-        left_guard = left_guard.max(back_rect.w as i16 + 8);
-        let arrow_end = draw_text(fb, small, "\u{2190} ", layout.edge_inset(), baseline, false);
-        ls_caps(fb, small, label, arrow_end, baseline, 2);
-        push_target(hit_map, HitTarget::tap_only(back_rect, action));
-    }
-
     draw_battery(fb, layout, battery_percent, baseline);
-
+    let left_guard = left_guard.max(BATTERY_RESERVE_W);
     let max_heading_w = (layout.heading_cx - left_guard).max(80) * 2;
     let (shown, extra) = fit_heading_caps(small, title, max_heading_w);
     let width = ls_width(small, shown, extra);
@@ -282,70 +298,73 @@ fn fit_heading_caps<'a>(font: &BitmapFont, text: &'a str, max_w: i16) -> (&'a st
     ("", 2)
 }
 
+fn draw_list_navigation(
+    fb: &mut Framebuffer,
+    layout: TouchLayout,
+    title: &str,
+    battery_percent: u8,
+    return_label: &str,
+    pages: Option<(u16, u16)>,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let mut left_guard = 0;
+    if let Some((page, count)) = pages {
+        let mut buf = [0u8; 32];
+        let mut cursor = 0;
+        push_usize(&mut buf, &mut cursor, usize::from(page));
+        push_str(&mut buf, &mut cursor, " of ");
+        push_usize(&mut buf, &mut cursor, usize::from(count));
+        let small = literata_small(FontStyle::Regular);
+        left_guard = draw_text(
+            fb,
+            small,
+            text_in(&buf, cursor),
+            layout.edge_inset(),
+            35,
+            false,
+        ) + 16;
+    }
+    draw_heading(fb, layout, title, battery_percent, left_guard);
+
+    let rect = layout.return_rect();
+    hline(
+        fb,
+        layout.content_x,
+        layout.footer_top,
+        layout.content_width(),
+    );
+    for x in [rect.x, rect.x + rect.w - 1] {
+        fill_rect(fb, Rect::new(x, rect.y + 10, 1, rect.h - 20), false);
+    }
+    draw_centered_small_caps_control(fb, rect, "", return_label, "", true);
+    push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
+}
+
 fn draw_pager(
     fb: &mut Framebuffer,
     layout: TouchLayout,
-    start: usize,
-    total: usize,
-    visible_rows: usize,
-    allow_paging: bool,
+    (page, page_count): (u16, u16),
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
-    let y_top = layout.footer_top;
-    let baseline = y_top + 35;
-    hline(fb, layout.content_x, y_top, layout.content_width());
-
-    let small = literata_small(FontStyle::Regular);
-    let mut buf = [0u8; 32];
-    let mut cursor = 0;
-    push_str(&mut buf, &mut cursor, "\u{2013} ");
-    push_usize(&mut buf, &mut cursor, usize::from(page));
-    push_str(&mut buf, &mut cursor, " of ");
-    push_usize(&mut buf, &mut cursor, usize::from(page_count));
-    push_str(&mut buf, &mut cursor, " \u{2013}");
-    draw_text_centered(
-        fb,
-        small,
-        text_in(&buf, cursor),
-        layout.heading_cx,
-        baseline,
+    set_swipe(
+        hit_map,
+        SwipePolicy::list_paging(page > 1, page < page_count),
     );
-
-    if !allow_paging {
-        return;
-    }
-
-    let pager_w = layout.pager_width();
+    let center = layout.return_rect();
     if page > 1 {
-        let arrow_end = draw_text(fb, small, "\u{2190} ", layout.edge_inset(), baseline, false);
-        ls_caps(fb, small, "prev", arrow_end, baseline, 2);
-        push_target(
-            hit_map,
-            HitTarget::tap_only(
-                Rect::new(0, y_top as u16, pager_w, FOOTER_H as u16),
-                UiAction::ListPagePrev,
-            ),
-        );
+        let prev = Rect::new(0, center.y, layout.pager_width(), center.h);
+        draw_centered_small_caps_control(fb, prev, "\u{2190} ", "prev", "", true);
+        push_target(hit_map, HitTarget::tap_only(prev, UiAction::ListPagePrev));
     }
     if page < page_count {
-        let label_w = ls_width(small, "next", 2) + measure_text(small, " \u{2192}") as i16;
-        let x = layout.frame_width - layout.edge_inset() - label_w;
-        ls_caps(fb, small, "next", x, baseline, 2);
-        let arrow_x = x + ls_width(small, "next", 2);
-        draw_text(fb, small, " \u{2192}", arrow_x, baseline, false);
-        push_target(
-            hit_map,
-            HitTarget::tap_only(
-                Rect::new(
-                    (layout.frame_width as u16).saturating_sub(pager_w),
-                    y_top as u16,
-                    pager_w,
-                    FOOTER_H as u16,
-                ),
-                UiAction::ListPageNext,
-            ),
+        let next = Rect::new(
+            center.x + center.w,
+            center.y,
+            layout.pager_width(),
+            center.h,
         );
+        draw_centered_small_caps_control(fb, next, "", "next", " \u{2192}", true);
+        push_target(hit_map, HitTarget::tap_only(next, UiAction::ListPageNext));
     }
 }
 
@@ -926,24 +945,24 @@ fn library_touch_mode(shell: &UiShell<'_>) -> LibraryTouchMode {
     }
 }
 
+fn return_label(origin: ReturnOrigin) -> &'static str {
+    match origin {
+        ReturnOrigin::Reading => "to book",
+        ReturnOrigin::Home => "home",
+    }
+}
+
 fn library_back_label(shell: &UiShell<'_>, mode: LibraryTouchMode) -> &'static str {
     match mode {
         LibraryTouchMode::Details => "close",
-        LibraryTouchMode::HeldMove => "cancel",
-        LibraryTouchMode::HeldBusy => match shell.touch_return_origin {
-            ReturnOrigin::Reading => "back",
-            ReturnOrigin::Home => "home",
-        },
-        LibraryTouchMode::Sheet => "cancel",
-        LibraryTouchMode::Live => {
-            if shell.touch_library_in_folder || !shell.library_folder.is_empty() {
-                "up"
-            } else {
-                match shell.touch_return_origin {
-                    ReturnOrigin::Reading => "back",
-                    ReturnOrigin::Home => "home",
-                }
-            }
+        LibraryTouchMode::HeldMove | LibraryTouchMode::Sheet => "cancel",
+        LibraryTouchMode::Live
+            if shell.touch_library_in_folder || !shell.library_folder.is_empty() =>
+        {
+            "up"
+        }
+        LibraryTouchMode::Live | LibraryTouchMode::HeldBusy => {
+            return_label(shell.touch_return_origin)
         }
     }
 }
@@ -966,21 +985,32 @@ fn render_library(
     } else {
         "Library"
     };
-    let back_label = library_back_label(shell, mode);
-    let mut no_hit_map: Option<&mut HitMap> = None;
-    let header_sink = if mode == LibraryTouchMode::Sheet {
+    let total = usize::from(shell.library_total);
+    let visible_rows = app_core::touch_library_visible_rows(layout.portrait);
+    let start =
+        app_core::clamp_page_start(usize::from(shell.touch_viewport_start), total, visible_rows);
+    let pages = (shell.library_status == UiLibraryStatus::Ready && total > 0)
+        .then(|| app_core::viewport_page_info(start, total, visible_rows));
+    let mut no_hit_map = None;
+    let nav_sink = if mode == LibraryTouchMode::Sheet {
         &mut no_hit_map
     } else {
         &mut *hit_map
     };
-    draw_header(
+    draw_list_navigation(
         fb,
         layout,
         title,
         shell.battery_percent,
-        Some((back_label, UiAction::Back)),
-        header_sink,
+        library_back_label(shell, mode),
+        pages,
+        nav_sink,
     );
+    if mode == LibraryTouchMode::Live {
+        if let Some(pages) = pages {
+            draw_pager(fb, layout, pages, hit_map);
+        }
+    }
 
     if matches!(
         mode,
@@ -1020,29 +1050,9 @@ fn render_library(
         if shell.library_rescanning {
             rescan_footer(fb, layout, shell.library_rescan_percent);
         }
-        if shell.library_total == 0 || mode != LibraryTouchMode::Live {
-            return;
-        }
-        let total = usize::from(shell.library_total);
-        let visible_rows = app_core::touch_library_visible_rows(layout.portrait);
-        let start = app_core::clamp_page_start(
-            usize::from(shell.touch_viewport_start),
-            total,
-            visible_rows,
-        );
-        draw_pager(fb, layout, start, total, visible_rows, true, hit_map);
-        let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
-        set_swipe(
-            hit_map,
-            SwipePolicy::list_paging(page > 1, page < page_count),
-        );
         return;
     }
 
-    let total = usize::from(shell.library_total);
-    let visible_rows = app_core::touch_library_visible_rows(layout.portrait);
-    let start =
-        app_core::clamp_page_start(usize::from(shell.touch_viewport_start), total, visible_rows);
     let window_start = usize::from(shell.library_window_start);
     let body = literata(FontStyle::Regular);
     let row_y0 = if layout.portrait { 64i16 } else { 58i16 };
@@ -1158,30 +1168,6 @@ fn render_library(
         }
     }
 
-    let allow_paging = mode == LibraryTouchMode::Live;
-    let pager_sink = if allow_paging {
-        &mut *hit_map
-    } else {
-        &mut no_hit_map
-    };
-    draw_pager(
-        fb,
-        layout,
-        start,
-        total,
-        visible_rows,
-        allow_paging,
-        pager_sink,
-    );
-
-    if mode == LibraryTouchMode::Live {
-        let (page, page_count) = app_core::viewport_page_info(start, total, visible_rows);
-        set_swipe(
-            hit_map,
-            SwipePolicy::list_paging(page > 1, page < page_count),
-        );
-    }
-
     if mode == LibraryTouchMode::Sheet {
         let selected_name = usize::from(shell.selection)
             .checked_sub(window_start)
@@ -1244,10 +1230,7 @@ pub(crate) fn rescan_plate_hit_map(request: RenderRequest, hit_map: &mut HitMap)
         AppView::Library,
         TouchModal::LibraryHeld,
     );
-    hit_map.push(HitTarget::tap_only(
-        header_back_rect(layout, "cancel"),
-        UiAction::Back,
-    ));
+    hit_map.push(HitTarget::tap_only(layout.return_rect(), UiAction::Back));
     hit_map.set_swipe(SwipePolicy::NONE);
 }
 
@@ -1378,7 +1361,7 @@ fn render_library_details(
         layout,
         "Book details",
         shell.battery_percent,
-        Some(("close", UiAction::DismissLibraryModal)),
+        ("close", UiAction::DismissLibraryModal),
         hit_map,
     );
     set_modal(hit_map, TouchModal::LibraryDetails);
@@ -1447,23 +1430,35 @@ fn render_chapters(
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    draw_header(
+    let pages = render_chapter_rows(fb, shell, layout, hit_map);
+    draw_list_navigation(
         fb,
         layout,
         "Contents",
         shell.battery_percent,
-        Some(("back", UiAction::Back)),
+        "to book",
+        pages,
         hit_map,
     );
+    if let Some(pages) = pages {
+        draw_pager(fb, layout, pages, hit_map);
+    }
+}
 
+fn render_chapter_rows(
+    fb: &mut Framebuffer,
+    shell: &UiShell<'_>,
+    layout: TouchLayout,
+    hit_map: &mut Option<&mut HitMap>,
+) -> Option<(u16, u16)> {
     let total = (shell.chapters_total as usize).max(shell.chapters.len());
     if total == 0 || shell.chapters.is_empty() {
         draw_centered_note(fb, layout, "no chapters found");
-        return;
+        return None;
     }
     if usize::from(shell.selection) >= total {
         draw_centered_note(fb, layout, "loading contents\u{2026}");
-        return;
+        return None;
     }
 
     let window_start = usize::from(shell.chapters_window_start);
@@ -1496,7 +1491,7 @@ fn render_chapters(
     }
     if visible_total == 0 {
         draw_centered_note(fb, layout, "no chapters found");
-        return;
+        return None;
     }
 
     let max_rows = app_core::touch_toc_visible_rows(layout.portrait);
@@ -1610,20 +1605,11 @@ fn render_chapters(
         }
     }
 
-    draw_pager(
-        fb,
-        layout,
+    Some(app_core::viewport_page_info(
         start_visible,
         visible_total,
         max_rows,
-        true,
-        hit_map,
-    );
-    let (page, page_count) = app_core::viewport_page_info(start_visible, visible_total, max_rows);
-    set_swipe(
-        hit_map,
-        SwipePolicy::list_paging(page > 1, page < page_count),
-    );
+    ))
 }
 
 fn draw_touch_toc_row(
@@ -1721,19 +1707,6 @@ fn render_settings(
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    let back_label = match shell.touch_return_origin {
-        ReturnOrigin::Reading => "back",
-        ReturnOrigin::Home => "home",
-    };
-    draw_header(
-        fb,
-        layout,
-        "Settings",
-        shell.battery_percent,
-        Some((back_label, UiAction::Back)),
-        hit_map,
-    );
-
     let total_rows = usize::from(app_core::settings_item_count_for_model(
         shell.frontlight_available,
         true,
@@ -1785,12 +1758,17 @@ fn render_settings(
         draw_setting_control(fb, shell, key, ctrl_rect, hit_map);
     }
 
-    draw_pager(fb, layout, start, total_rows, visible_rows, true, hit_map);
-    let (page, page_count) = app_core::viewport_page_info(start, total_rows, visible_rows);
-    set_swipe(
+    let pages = app_core::viewport_page_info(start, total_rows, visible_rows);
+    draw_list_navigation(
+        fb,
+        layout,
+        "Settings",
+        shell.battery_percent,
+        return_label(shell.touch_return_origin),
+        Some(pages),
         hit_map,
-        SwipePolicy::list_paging(page > 1, page < page_count),
     );
+    draw_pager(fb, layout, pages, hit_map);
 }
 
 const fn setting_row_label(key: SettingKey) -> &'static str {
@@ -2248,7 +2226,7 @@ fn render_wireless(
         layout,
         "Wireless",
         shell.battery_percent,
-        Some((back_label, UiAction::Back)),
+        (back_label, UiAction::Back),
         hit_map,
     );
     set_swipe(hit_map, SwipePolicy::NONE);
@@ -3496,10 +3474,10 @@ mod tests {
                     "{label}: target {i} {:?} smaller than 56x56",
                     t.bounds
                 );
-                if t.bounds.y == 0 && t.tap == Some(UiAction::Back) {
+                if t.tap == Some(UiAction::Back) {
                     assert!(
                         t.bounds.w >= 64 && t.bounds.h >= 56,
-                        "{label}: header back target {i} {:?} smaller than 64x56",
+                        "{label}: back target {i} {:?} smaller than 64x56",
                         t.bounds
                     );
                 }
@@ -3533,6 +3511,51 @@ mod tests {
             UiOrientation::LandscapeButtonsTop => FbFrame::LandscapeFlipped,
             UiOrientation::PortraitButtonsLeft | UiOrientation::PortraitButtonsRight => {
                 FbFrame::Portrait
+            }
+        }
+    }
+
+    #[test]
+    fn list_return_stays_between_the_page_controls() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let mut shell = base_touch_shell(orientation);
+            let layout = TouchLayout::for_orientation(orientation);
+            let y = layout.frame_height as u16 - 28;
+            let center = TouchPoint::new(layout.frame_width as u16 / 2, y);
+            let header = TouchPoint::new(40, 28);
+            for view in [UiView::Library, UiView::Chapters, UiView::Settings] {
+                shell.view = view;
+                crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                assert_eq!(map.hit_test(header), HitResult::Miss);
+                assert!(
+                    matches!(map.hit_test(center), HitResult::Target(t) if t.tap == Some(UiAction::Back))
+                );
+            }
+
+            shell.view = UiView::Library;
+            let rows = app_core::touch_library_visible_rows(layout.portrait) as u16;
+            shell.library_total = 3 * rows;
+            for page in 0..3 {
+                shell.touch_viewport_start = page * rows;
+                crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                assert_eq!(map.hit_test(header), HitResult::Miss);
+                let left = layout.pager_width();
+                let right = map.frame_width - left;
+                for (x, action) in [
+                    (left - 1, (page > 0).then_some(UiAction::ListPagePrev)),
+                    (left, Some(UiAction::Back)),
+                    (right - 1, Some(UiAction::Back)),
+                    (right, (page < 2).then_some(UiAction::ListPageNext)),
+                ] {
+                    let hit = map.hit_test(TouchPoint::new(x, y));
+                    match action {
+                        Some(a) => assert!(matches!(hit, HitResult::Target(t) if t.tap == Some(a))),
+                        None => assert_eq!(hit, HitResult::Miss),
+                    }
+                }
             }
         }
     }
@@ -3635,7 +3658,7 @@ mod tests {
             assert_map_invariants(&map, "Library partial");
             max_targets = max_targets.max(map.len());
             // Last page has 1 row in portrait (row 11) or 6 rows in landscape (rows 6..11)
-            // plus header Up and Prev, with Next disabled.
+            // plus footer Up and Prev, with Next disabled.
             let expected_targets = if layout.portrait { 3 } else { 8 };
             assert_eq!(map.len(), expected_targets);
             assert!(map
@@ -4098,8 +4121,8 @@ mod tests {
             !held_has_ink && !single_has_ink,
             "Held multi-page Library hides Next arrow"
         );
-        let counter_differs = (arrow_y0..layout.frame_height as usize).any(|y| {
-            (layout.pager_width() as usize..arrow_x0)
+        let counter_differs = (0..HEADER_H as usize).any(|y| {
+            (0..layout.pager_width() as usize)
                 .any(|x| fb_held_multi.pixel(x, y) != fb_held_single.pixel(x, y))
         });
         assert!(

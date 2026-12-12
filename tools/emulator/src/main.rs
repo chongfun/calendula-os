@@ -5360,7 +5360,7 @@ mod tests {
         let next_page = find_target_rect(&emu, UiAction::ListPageNext);
         tap_center(&mut emu, next_page, &mut clock);
         assert_touch_hit_map_invariants(&emu, "Settings p2 Landscape");
-        // Header Home -> Continue opens Reading in Landscape -> center tap opens TouchHub!
+        // Footer Home -> Continue opens Reading in Landscape -> center tap opens TouchHub!
         let back_rect = find_target_rect(&emu, UiAction::Back);
         tap_center(&mut emu, back_rect, &mut clock);
         assert_eq!(emu.state().view, AppView::Home);

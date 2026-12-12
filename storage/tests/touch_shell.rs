@@ -149,7 +149,7 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
         )
     }));
 
-    // Enter folder ("Shelf/" is row 1), render nested folder view with "up" header Back target
+    // Enter folder ("Shelf/" is row 1), render nested folder view with "up" footer target
     device.touch(UiAction::ListRow {
         view: AppView::Library,
         row: 1,
