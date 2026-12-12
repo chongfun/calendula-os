@@ -1,7 +1,6 @@
 # The Library in landscape with a catalog far larger than one resident
-# window, scrolled past the wide page's visible rows. Pins the landscape row
-# count and the shared scroll math that sizes the firmware's streamed window;
-# sd-library-large-scroll covers the same math in the boot portrait.
+# window. A sustained hold advances across three aligned landscape pages.
+# sd-library-large-scroll covers single-row presses in the boot portrait.
 
 [[steps]]
 button = "Next"

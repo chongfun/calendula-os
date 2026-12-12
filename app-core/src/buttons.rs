@@ -161,7 +161,11 @@ impl<const FAST_PRESS: bool> StableButton<FAST_PRESS> {
         }
 
         let needed = if self.candidate.is_none() {
-            if FAST_PRESS { 3 } else { DEBOUNCE_TICKS }
+            if FAST_PRESS {
+                3
+            } else {
+                DEBOUNCE_TICKS
+            }
         } else {
             DEBOUNCE_TICKS
         };

@@ -116,35 +116,15 @@ case "$COMMAND" in
         cargo test -p display --features device-x3 --target "$HOST_TARGET"
         ;;
     golden-frames)
-        golden_tmp=$(mktemp -d)
-        trap 'rm -rf "$golden_tmp"' EXIT
-        mkdir "$golden_tmp/frames"
         echo "Checking emulator golden frames for X4..."
         cargo run --manifest-path tools/emulator/Cargo.toml --target "$HOST_TARGET" \
             --target-dir tools/emulator/target/x4 \
-            --no-default-features -- --scenario fixtures/scenarios --dump "$golden_tmp/frames"
+            --no-default-features -- --scenario fixtures/scenarios --check fixtures/golden
         
         echo "Checking emulator golden frames for X3..."
         cargo run --manifest-path tools/emulator/Cargo.toml --target "$HOST_TARGET" \
             --target-dir tools/emulator/target/x3 \
-            --no-default-features --features device-x3 -- --scenario fixtures/scenarios --dump "$golden_tmp/frames"
-        python3 - "$golden_tmp/frames" <<'PY'
-from base64 import b64encode
-from pathlib import Path
-import sys
-
-changed = False
-for path in sorted(Path(sys.argv[1]).glob("*.png")):
-    data = path.read_bytes()
-    golden = Path("fixtures/golden") / path.name
-    if golden.exists() and golden.read_bytes() == data:
-        continue
-    changed = True
-    encoded = b64encode(data).decode("ascii")
-    for offset in range(0, len(encoded), 1800):
-        print(f"FRAME_437|{path.name}|{offset}|{encoded[offset:offset + 1800]}")
-sys.exit(changed)
-PY
+            --no-default-features --features device-x3 -- --scenario fixtures/scenarios --check fixtures/golden
         ;;
     test-emulator)
         # tools/emulator is its own cargo workspace, so the root fmt and

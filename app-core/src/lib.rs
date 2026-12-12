@@ -4517,7 +4517,10 @@ impl ReaderState {
             return self;
         }
 
-        let button = orient_button(self.orientation, swap_front_pairs(self.front_buttons, Some(raw)));
+        let button = orient_button(
+            self.orientation,
+            swap_front_pairs(self.front_buttons, Some(raw)),
+        );
         if !matches!(self.view, AppView::Library | AppView::Chapters) {
             // Preserve the original physical repeat keys outside the two lists.
             if matches!(
@@ -9035,7 +9038,10 @@ mod tests {
                 let sheet = press(state, key(Button::PagePrevious));
                 assert_eq!(repeat(sheet, key(Button::PagePrevious)), sheet);
                 assert_eq!(repeat(sheet, key(Button::Confirm)), sheet);
-                assert_eq!(repeat(sheet, next).library_menu, LibraryMenu::Sheet { row: 1 });
+                assert_eq!(
+                    repeat(sheet, next).library_menu,
+                    LibraryMenu::Sheet { row: 1 }
+                );
                 assert_eq!(repeat(sheet, next).selection, state.selection);
             }
         }

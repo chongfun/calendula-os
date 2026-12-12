@@ -130,7 +130,7 @@ through lists or turn reading pages, tap the reading center to open navigation,
 and use the capacitive Home pad or physical page keys for shortcuts.
 Library, Contents, and Settings show the page count at the top left.
 Tap the center of the footer to return Home, go up a folder, or resume your book.
-On X3 and X4, tap Previous or Next to move one row in Library or Contents.
+On X3 and X4, press Previous or Next to move one row in Library or Contents.
 Hold either key to page through the list. Repeats stop at the first or last page.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
