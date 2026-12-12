@@ -32,14 +32,14 @@ advance_ms = 40
 
 [[steps]]
 touch = "down"
-x = 40
-y = 28
+x = 400
+y = 476
 advance_ms = 60
 
 [[steps]]
 touch = "up"
-x = 40
-y = 28
+x = 400
+y = 476
 advance_ms = 40
 
 # In Landscape Home: dock Library slot (y=470 hits both X4 and X3).

@@ -127,8 +127,11 @@ X4 Pro (ESP32-S3) support lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/build-release.sh x4-pro`). It is a separate platform from the X3/X4 C3
 images. X4 Pro uses the TouchFirst shell: tap visible controls, swipe to page
 through lists or turn reading pages, tap the reading center to open navigation,
-and use the capacitive Home pad or physical page keys for shortcuts. X3 and X4
-retain the BezelKeys interface; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+and use the capacitive Home pad or physical page keys for shortcuts.
+Library, Contents, and Settings show the page count at the top left.
+Tap the center of the footer to return Home, go up a folder, or resume your book.
+X3 and X4 retain the BezelKeys interface.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
 The browser emulator builds one wasm per board:
