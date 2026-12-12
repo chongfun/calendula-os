@@ -10,9 +10,9 @@ use crate::render::{
     draw_end_truncated, draw_library_book_in_measure, draw_qr, draw_text_centered,
     draw_text_truncated, fit_text, fmt_numbered_chapter, font_family_label,
     frontlight_brightness_label, frontlight_warmth_label, hline, image_mode_label, joined_title,
-    library_action_row, ls_caps, ls_width, orientation_label, progress_rule, push_ipv4, push_str,
-    push_usize, text_in, wrap_file_name, wrap_title_lines, DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH,
-    JOINED_TITLE_BYTES, OMISSION, RESCAN_NOTE, RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
+    library_action_row, ls_caps, ls_width, progress_rule, push_ipv4, push_str, push_usize, text_in,
+    wrap_file_name, wrap_title_lines, DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH, JOINED_TITLE_BYTES,
+    OMISSION, RESCAN_NOTE, RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
 };
 use crate::{
     UiImageMode, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell, UiSyncStatus, UiTocItem,
@@ -1879,30 +1879,7 @@ fn draw_setting_control(
             );
         }
         SettingKey::Orientation => {
-            let normalized = match shell.orientation {
-                UiOrientation::PortraitButtonsLeft | UiOrientation::PortraitButtonsRight => {
-                    DisplayOrientation::PortraitButtonsLeft
-                }
-                UiOrientation::LandscapeButtonsBottom => DisplayOrientation::LandscapeButtonsBottom,
-                UiOrientation::LandscapeButtonsTop => DisplayOrientation::LandscapeButtonsTop,
-            };
-            let (prev, next) = slice_neighbors(
-                normalized,
-                &[
-                    DisplayOrientation::PortraitButtonsLeft,
-                    DisplayOrientation::LandscapeButtonsBottom,
-                    DisplayOrientation::LandscapeButtonsTop,
-                ],
-            );
-            draw_stepper(
-                fb,
-                rect,
-                key,
-                orientation_label(shell.orientation),
-                prev.map(SettingValue::Orientation),
-                next.map(SettingValue::Orientation),
-                hit_map,
-            );
+            draw_orientation_picker_impl(Some(fb), rect, shell.orientation, false, false, hit_map);
         }
         SettingKey::ImageMode => {
             let current = match shell.image_mode {
@@ -2234,6 +2211,118 @@ fn draw_line_spacing_picker_impl(
             (
                 SettingValue::LineSpacing(LineSpacing::Relaxed),
                 current == LineSpacing::Relaxed,
+            ),
+        ],
+        all_disabled,
+        swallow_inactive,
+        hit_map,
+    );
+}
+
+fn draw_orientation_glyph(
+    fb: &mut Framebuffer,
+    seg_rect: Rect,
+    option: DisplayOrientation,
+    active: bool,
+    all_disabled: bool,
+) {
+    draw_box_frame(fb, seg_rect, active, all_disabled);
+    let fg = active;
+    let bg = !active;
+    let (w, h) = match option {
+        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
+            (24u16, 34u16)
+        }
+        DisplayOrientation::LandscapeButtonsBottom | DisplayOrientation::LandscapeButtonsTop => {
+            (34u16, 24u16)
+        }
+    };
+    let x = seg_rect.x + seg_rect.w.saturating_sub(w) / 2;
+    let y = seg_rect.y + seg_rect.h.saturating_sub(h) / 2;
+
+    // 1px device outline.
+    for edge in [
+        Rect::new(x, y, w, 1),
+        Rect::new(x, y + h - 1, w, 1),
+        Rect::new(x, y, 1, h),
+        Rect::new(x + w - 1, y, 1, h),
+    ] {
+        fill_rect(fb, edge, fg);
+    }
+
+    match option {
+        DisplayOrientation::PortraitButtonsLeft | DisplayOrientation::PortraitButtonsRight => {
+            fill_rect(fb, Rect::new(x, y, 6, h), fg);
+            for dy in [9u16, 16, 23] {
+                fill_rect(fb, Rect::new(x + 2, y + dy, 2, 2), bg);
+            }
+            for (dy, lw) in [(11u16, 9u16), (16, 9), (21, 6)] {
+                fill_rect(fb, Rect::new(x + 10, y + dy, lw, 1), fg);
+            }
+        }
+        DisplayOrientation::LandscapeButtonsBottom => {
+            fill_rect(fb, Rect::new(x, y + 18, w, 6), fg);
+            for dx in [9u16, 16, 23] {
+                fill_rect(fb, Rect::new(x + dx, y + 20, 2, 2), bg);
+            }
+            for (dy, lw) in [(7u16, 20u16), (11, 14)] {
+                fill_rect(fb, Rect::new(x + 7, y + dy, lw, 1), fg);
+            }
+        }
+        DisplayOrientation::LandscapeButtonsTop => {
+            fill_rect(fb, Rect::new(x, y, w, 6), fg);
+            for dx in [9u16, 16, 23] {
+                fill_rect(fb, Rect::new(x + dx, y + 2, 2, 2), bg);
+            }
+            for (dy, lw) in [(12u16, 20u16), (16, 14)] {
+                fill_rect(fb, Rect::new(x + 7, y + dy, lw, 1), fg);
+            }
+        }
+    }
+}
+
+fn draw_orientation_picker_impl(
+    fb: Option<&mut Framebuffer>,
+    rect: Rect,
+    current: UiOrientation,
+    all_disabled: bool,
+    swallow_inactive: bool,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let normalized = match current {
+        UiOrientation::PortraitButtonsLeft | UiOrientation::PortraitButtonsRight => {
+            DisplayOrientation::PortraitButtonsLeft
+        }
+        UiOrientation::LandscapeButtonsBottom => DisplayOrientation::LandscapeButtonsBottom,
+        UiOrientation::LandscapeButtonsTop => DisplayOrientation::LandscapeButtonsTop,
+    };
+    let options = [
+        DisplayOrientation::PortraitButtonsLeft,
+        DisplayOrientation::LandscapeButtonsBottom,
+        DisplayOrientation::LandscapeButtonsTop,
+    ];
+    let (segs, gaps) = three_segment_rects(rect);
+    if let Some(fb) = fb {
+        for (seg_rect, option) in segs.into_iter().zip(options) {
+            draw_orientation_glyph(fb, seg_rect, option, normalized == option, all_disabled);
+        }
+    }
+    push_three_segment_targets(
+        segs,
+        gaps,
+        SettingKey::Orientation,
+        [
+            (
+                SettingValue::Orientation(DisplayOrientation::PortraitButtonsLeft),
+                normalized == DisplayOrientation::PortraitButtonsLeft,
+            ),
+            (
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
+                normalized == DisplayOrientation::LandscapeButtonsBottom,
+            ),
+            (
+                SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
+                normalized == DisplayOrientation::LandscapeButtonsTop,
             ),
         ],
         all_disabled,
@@ -5189,6 +5278,36 @@ mod tests {
                     .count(),
                 2
             );
+
+            // Settings exposes three direct Orientation choices (even when restored in PortraitButtonsRight).
+            settings_shell.touch_viewport_start = if app_core::is_portrait(state.orientation) {
+                0
+            } else {
+                5
+            };
+            crate::render::render_shell_with_hit_map(&mut fb, &settings_shell, &mut map);
+            assert_map_invariants(&map, "Settings direct orientation");
+            let orient_targets: Vec<DisplayOrientation> = map
+                .targets()
+                .iter()
+                .filter_map(|t| match t.tap {
+                    Some(UiAction::SetSetting {
+                        key: SettingKey::Orientation,
+                        value: SettingValue::Orientation(val),
+                    }) => Some(val),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(orient_targets.len(), 2);
+            let expected_active = match orientation {
+                UiOrientation::PortraitButtonsLeft | UiOrientation::PortraitButtonsRight => {
+                    DisplayOrientation::PortraitButtonsLeft
+                }
+                UiOrientation::LandscapeButtonsBottom => DisplayOrientation::LandscapeButtonsBottom,
+                UiOrientation::LandscapeButtonsTop => DisplayOrientation::LandscapeButtonsTop,
+            };
+            assert!(!orient_targets.contains(&expected_active));
+            assert!(!orient_targets.contains(&DisplayOrientation::PortraitButtonsRight));
 
             // Pending relayout exposes ONLY CLOSE and disables swipe/outside/edge-slide.
             let mut pending = at_merriweather;

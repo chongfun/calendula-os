@@ -856,9 +856,14 @@ page in all four orientations on both X4 and X3 with direct controls for all fiv
 settings (`FontFamily` displaying the loaded custom font name when present, `FontSize` as three
 directly selectable `A` glyphs across Small/Medium/Large, `FontWeight`, `LineSpacing` as three
 directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`; touch
-`Settings` shares the same `FontSize` and `LineSpacing` visual pickers), plus `CLOSE` and `SETTINGS ->` (setting
-`settings_return_origin = ReturnOrigin::Reading` so Back returns to bare Reading without
-resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
+`Settings` shares the same `FontSize` and `LineSpacing` visual pickers and renders `Orientation`
+as three direct device illustrations marking the button edge for portrait, buttons down, and buttons
+up—normalizing restored `PortraitButtonsRight` to portrait without adding a fourth option and
+re-anchoring `touch_viewport_start` so `Orientation` stays visible across rotation), plus `CLOSE` and `SETTINGS ->` (setting
+`settings_return_origin = ReturnOrigin::Reading` and opening on the page containing
+`SettingKey::RefreshPolicy` via `touch_settings_page_start_for_key` so landscape skips the
+already-visible typography page while keeping page 1 reachable via `Prev`, and `TO BOOK` returns to
+bare Reading without resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
 or boundary options emit no actionable tap (0-refresh no-ops). When settled, `TouchTypeSheet`
 partitions its card body with swallow targets and sets `outside_tap = Some(DismissReadingOverlay)` so
 tapping the exposed reading page dismisses the sheet, whereas pending relayout clears `outside_tap`
