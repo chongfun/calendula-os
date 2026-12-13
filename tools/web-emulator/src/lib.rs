@@ -3230,7 +3230,7 @@ mod tests {
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
         assert!(emu.state.reading_overlay.is_touch_hub());
-        assert_eq!(emu.displayed_hit_map.len(), 9);
+        assert_eq!(emu.displayed_hit_map.len(), 10);
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Chapters));
         assert_eq!(emu.state.view, AppView::Chapters);
         assert!(emu.displayed_hit_map.targets().iter().any(|t| matches!(
@@ -3313,7 +3313,7 @@ mod tests {
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
         assert!(emu.state.reading_overlay.is_touch_hub());
-        assert_eq!(emu.displayed_hit_map.len(), 9);
+        assert_eq!(emu.displayed_hit_map.len(), 10);
         emu.input(Button::PageNext, now);
         now += 80.0;
         assert!(emu.state.reading_overlay.is_none());
@@ -3365,12 +3365,14 @@ mod tests {
         assert_eq!(emu.state.chapter, restored_chapter);
         assert_eq!(emu.state.page, restored_page);
 
-        // Reopen TouchHub -> Aa is active on usable SD page -> header swallow keeps hub open -> Close dismisses cleanly.
+        // Reopen TouchHub -> Aa is active on usable SD page -> header swallow keeps hub open ->
+        // hint band stays inert to slides/swipes -> Close dismisses cleanly.
         tap_target(
             &mut emu,
             &mut now,
             UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
         );
+        assert_eq!(emu.displayed_hit_map.len(), 10);
         assert!(emu.displayed_hit_map.targets().iter().any(|t| {
             t.tap
                 == Some(UiAction::OpenReadingOverlay(
@@ -3392,6 +3394,23 @@ mod tests {
         now += 60.0;
         assert!(emu.state.reading_overlay.is_touch_hub());
         assert_eq!(emu.refresh_count, r_swallow);
+        let hint_bounds = emu.displayed_hit_map.targets()[9].bounds;
+        let hx = u32::from(hint_bounds.x + 12);
+        let hy = u32::from(hint_bounds.y + hint_bounds.h / 2);
+        let b_before = emu.state.frontlight_brightness;
+        let p_hint = emu.state.page;
+        emu.touch_down(hx, hy, now);
+        emu.touch_move(hx, hy.saturating_sub(60), now + 20.0);
+        emu.touch_up(hx, hy.saturating_sub(60), now + 40.0);
+        now += 60.0;
+        assert!(emu.state.reading_overlay.is_touch_hub());
+        assert_eq!(emu.refresh_count, r_swallow);
+        assert_eq!(emu.state.frontlight_brightness, b_before);
+        assert_eq!(emu.state.page, p_hint);
+        emu.set_frontlight_available(false);
+        assert_eq!(emu.displayed_hit_map.len(), 9);
+        emu.set_frontlight_available(true);
+        assert_eq!(emu.displayed_hit_map.len(), 10);
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert!(emu.state.reading_overlay.is_none());
 

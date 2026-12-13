@@ -956,6 +956,9 @@ pub enum HitResult {
     Miss,
 }
 
+#[cfg(feature = "touch-ui")]
+const _: () = assert!(MAX_HIT_TARGETS <= 64);
+
 /// Bounded logical-coordinate hit map populated by the renderer for a single
 /// frame. Overflow disables all screen-touch routing (including swipes) without
 /// panicking.
@@ -963,6 +966,7 @@ pub enum HitResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HitMap {
     targets: [HitTarget; MAX_HIT_TARGETS],
+    swipe_swallow_mask: u64,
     len: u8,
     overflowed: bool,
     pub edge_slide_enabled: bool,
@@ -986,6 +990,7 @@ impl Default for HitMap {
 impl HitMap {
     pub const EMPTY: Self = Self {
         targets: [HitTarget::EMPTY; MAX_HIT_TARGETS],
+        swipe_swallow_mask: 0,
         len: 0,
         overflowed: false,
         edge_slide_enabled: false,
@@ -1004,6 +1009,7 @@ impl HitMap {
         let (frame_width, frame_height) = frame_dimensions(orientation);
         Self {
             targets: [HitTarget::EMPTY; MAX_HIT_TARGETS],
+            swipe_swallow_mask: 0,
             len: 0,
             overflowed: false,
             edge_slide_enabled: false,
@@ -1025,6 +1031,7 @@ impl HitMap {
         modal: TouchModal,
     ) {
         let (frame_width, frame_height) = frame_dimensions(orientation);
+        self.swipe_swallow_mask = 0;
         self.len = 0;
         self.overflowed = false;
         self.edge_slide_enabled = false;
@@ -1094,6 +1101,33 @@ impl HitMap {
         self.len += 1;
     }
 
+    /// Registers a non-empty inert rectangle that swallows taps, long-presses,
+    /// and swipes starting inside `bounds` without invoking `outside_tap` or
+    /// `swipe`.
+    pub fn push_inert(&mut self, bounds: Rect) {
+        if bounds.w == 0 || bounds.h == 0 {
+            return;
+        }
+        let idx = usize::from(self.len);
+        self.push(HitTarget::swallow(bounds));
+        if !self.overflowed {
+            self.swipe_swallow_mask |= 1u64 << idx;
+        }
+    }
+
+    /// Returns `true` when `point` hits a target registered via [`HitMap::push_inert`].
+    pub fn swallows_swipe_at(&self, point: TouchPoint) -> bool {
+        if self.overflowed || point.x >= self.frame_width || point.y >= self.frame_height {
+            return false;
+        }
+        for (idx, target) in self.targets().iter().enumerate() {
+            if target.bounds.contains(point.x, point.y) {
+                return (self.swipe_swallow_mask & (1u64 << idx)) != 0;
+            }
+        }
+        false
+    }
+
     pub fn set_swipe(&mut self, swipe: SwipePolicy) {
         if !self.overflowed {
             self.swipe = swipe;
@@ -1115,6 +1149,7 @@ impl HitMap {
     fn fail_closed(&mut self) {
         self.overflowed = true;
         self.edge_slide_enabled = false;
+        self.swipe_swallow_mask = 0;
         self.len = 0;
         self.swipe = SwipePolicy::NONE;
         self.outside_tap = None;
@@ -1161,7 +1196,15 @@ impl HitMap {
                 HitResult::Target(target) => target.long_press,
                 HitResult::Disabled | HitResult::Outside(_) | HitResult::Miss => None,
             },
-            GestureEvent::Swipe { direction, .. } => self.swipe.action_for(direction),
+            GestureEvent::Swipe {
+                direction, start, ..
+            } => {
+                if self.swallows_swipe_at(start) {
+                    None
+                } else {
+                    self.swipe.action_for(direction)
+                }
+            }
             GestureEvent::EdgeSlideStart { .. }
             | GestureEvent::EdgeSlideUpdate { .. }
             | GestureEvent::EdgeSlideEnd { .. }
@@ -3044,5 +3087,133 @@ mod tests {
                 assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
             }
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn hit_map_push_inert_swallows_taps_holds_and_all_swipes_starting_inside() {
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            crate::DisplayOrientation::PortraitButtonsLeft,
+            crate::AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        let control = Rect::new(40, 500, 180, 60);
+        let normal_swallow = Rect::new(40, 420, 400, 60);
+        let inert = Rect::new(40, 680, 400, 64);
+        map.push(HitTarget::tap_only(
+            control,
+            UiAction::OpenView(crate::AppView::Library),
+        ));
+        map.push(HitTarget::swallow(normal_swallow));
+        map.push_inert(inert);
+        map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
+        map.set_swipe(SwipePolicy::READING_HUB);
+
+        let id = ContactIdentity {
+            id: 1,
+            frame_epoch: 1,
+        };
+        let inert_pt = pt(120, 710);
+        assert!(map.swallows_swipe_at(inert_pt));
+        assert!(!map.swallows_swipe_at(pt(120, 520)));
+        assert!(!map.swallows_swipe_at(pt(120, 450)));
+        assert!(!map.swallows_swipe_at(pt(120, 40)));
+
+        // Taps and holds inside the inert rect route to None (not outside_tap).
+        assert_eq!(
+            map.route_gesture(GestureEvent::Tap {
+                contact: id,
+                start: inert_pt,
+                end: inert_pt,
+            }),
+            None
+        );
+        assert_eq!(
+            map.route_gesture(GestureEvent::LongPress {
+                contact: id,
+                start: inert_pt,
+                current: inert_pt,
+            }),
+            None
+        );
+
+        // Swipes in all 4 directions starting inside the inert rect route to None.
+        for (dir, end) in [
+            (SwipeDirection::Up, pt(120, 600)),
+            (SwipeDirection::Down, pt(120, 790)),
+            (SwipeDirection::Left, pt(20, 710)),
+            (SwipeDirection::Right, pt(260, 710)),
+        ] {
+            assert_eq!(
+                map.route_gesture(GestureEvent::Swipe {
+                    contact: id,
+                    direction: dir,
+                    start: inert_pt,
+                    end,
+                }),
+                None,
+                "inert target must swallow {dir:?} swipe"
+            );
+        }
+
+        // Swipes starting outside the inert rect still route through SwipePolicy,
+        // even when dragging into the inert rect.
+        assert_eq!(
+            map.route_gesture(GestureEvent::Swipe {
+                contact: id,
+                direction: SwipeDirection::Down,
+                start: pt(120, 520),
+                end: inert_pt,
+            }),
+            Some(UiAction::DismissReadingOverlay)
+        );
+        assert_eq!(
+            map.route_gesture(GestureEvent::Swipe {
+                contact: id,
+                direction: SwipeDirection::Down,
+                start: pt(120, 450),
+                end: inert_pt,
+            }),
+            Some(UiAction::DismissReadingOverlay)
+        );
+        assert_eq!(
+            map.route_gesture(GestureEvent::Swipe {
+                contact: id,
+                direction: SwipeDirection::Left,
+                start: pt(300, 450),
+                end: pt(100, 450),
+            }),
+            Some(UiAction::PageNext)
+        );
+
+        // Empty inert rect is a no-op; reset and overflow clear swipe_swallow_mask.
+        let prev_len = map.len();
+        map.push_inert(Rect::new(0, 0, 0, 10));
+        assert_eq!(map.len(), prev_len);
+
+        map.reset(
+            crate::DisplayOrientation::PortraitButtonsLeft,
+            crate::AppView::Reading,
+            TouchModal::TypeSheet,
+        );
+        assert!(!map.swallows_swipe_at(inert_pt));
+        map.push(HitTarget::tap_only(
+            Rect::new(368, 352, 96, 56),
+            UiAction::DismissReadingOverlay,
+        ));
+        map.push_inert(inert);
+        assert!(map.swallows_swipe_at(inert_pt));
+        assert!(map.retain_type_close());
+        assert!(!map.swallows_swipe_at(inert_pt));
+
+        // Overflowing via push_inert fails closed.
+        for i in 1..MAX_HIT_TARGETS {
+            map.push(HitTarget::swallow(Rect::new(0, i as u16, 10, 1)));
+        }
+        assert!(!map.overflowed());
+        map.push_inert(inert);
+        assert!(map.overflowed());
+        assert!(!map.swallows_swipe_at(inert_pt));
     }
 }

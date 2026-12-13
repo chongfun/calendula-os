@@ -5507,11 +5507,11 @@ mod tests {
             app_core::ReadingOverlay::TouchHub
         );
         assert_eq!(emu.refresh_count(), r0 + 1);
-        assert_eq!(emu.displayed_hit_map.len(), 9);
+        assert_eq!(emu.displayed_hit_map.len(), 10);
         assert_touch_hit_map_invariants(&emu, "Built-in TouchHub portrait");
 
-        // All inside-card swallow targets (header info, progress band, disabled ChapterPrev at ch 0)
-        // must produce 0 refreshes and keep TouchHub open (Aa is now active).
+        // All inside-card swallow targets (header info, progress band, disabled ChapterPrev at ch 0,
+        // and the inert frontlight hint band) must produce 0 refreshes and keep TouchHub open.
         let swallow_points: Vec<(u16, u16)> = emu
             .displayed_hit_map
             .targets()
@@ -5521,8 +5521,8 @@ mod tests {
             .collect();
         assert_eq!(
             swallow_points.len(),
-            3,
-            "at chapter 0, header + progress + disabled Prev = 3 swallow targets"
+            4,
+            "at chapter 0, header + progress + disabled Prev + inert light hint = 4 swallow targets"
         );
         let r_swallow = emu.refresh_count();
         for (x, y) in swallow_points {
@@ -9368,6 +9368,191 @@ mod tests {
             let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
             tap_center(&mut emu, close_rect, &mut clock);
             assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        }
+    }
+
+    #[test]
+    fn touch_hub_frontlight_hint_inert_slides_and_gating_across_orientations() {
+        use app_core::{
+            touch::{
+                GestureEvent,
+                SwipeDirection::{Down, Left, Right, Up},
+                TouchPoint, UiAction,
+            },
+            DisplayOrientation, ReadingOverlay,
+        };
+
+        let drag = |emu: &mut Emulator, clock: &mut u32, sx: u16, sy: u16, ex: u16, ey: u16| {
+            emu.touch_down(sx, sy, *clock, None);
+            *clock += 20;
+            emu.touch_move((sx + ex) / 2, (sy + ey) / 2, *clock);
+            *clock += 20;
+            let event = emu.touch_up(Some((ex, ey)), *clock);
+            *clock += 60;
+            event
+        };
+
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::PortraitButtonsRight,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            let mut clock = 10u32;
+            emu.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            emu.state.orientation = orientation;
+            emu.render(app_core::RenderKind::Page);
+
+            let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+            tap_center(&mut emu, lib, &mut clock);
+            let row0 = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, row0, &mut clock);
+            let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+            let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+            ch_pages[0] = 0;
+            ch_pages[1] = 6;
+            ch_pages[2] = 12;
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: emu.state().book_id,
+                pages: 18,
+                complete: true,
+                chapters: 3,
+                current_chapter: 1,
+                chapter_pages: ch_pages,
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: true,
+                request_tag: open_tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().view, AppView::Reading);
+
+            // Open TouchHub on light-capable settled page: 10 targets, last target is inert hint band.
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_touch_hit_map_invariants(&emu, &format!("TouchHub hint {orientation:?}"));
+            assert_eq!(emu.displayed_hit_map().len(), 10);
+            let hint_rect = emu.displayed_hit_map().targets()[9].bounds;
+            let hint_cy = hint_rect.y + hint_rect.h / 2;
+            assert!(emu
+                .displayed_hit_map()
+                .swallows_swipe_at(TouchPoint::new(hint_rect.x + hint_rect.w / 2, hint_cy)));
+
+            let r0 = emu.refresh_count();
+            let pwm0 = emu.frontlight_pwm_count();
+            let b0 = emu.state().frontlight_brightness;
+            let w0 = emu.state().frontlight_warmth;
+            let page0 = emu.state().page;
+
+            // Recognized taps and swipes starting inside the hint must be inert,
+            // including attempted vertical edge slides at both ends of the band.
+            let left_x = hint_rect.x + 12;
+            let mid_x = hint_rect.x + hint_rect.w / 2;
+            let right_x = hint_rect.x + hint_rect.w - 12;
+            // Start near the top of the hint: its center is less than one swipe
+            // threshold from the bottom of the frame, even in portrait.
+            let down_y = hint_rect.y + 4;
+            for (sx, sy, ex, ey, expected) in [
+                (mid_x, hint_cy, mid_x, hint_cy, None),
+                (left_x, hint_cy, left_x, hint_cy - 80, Some(Up)),
+                (left_x, down_y, left_x, down_y + 80, Some(Down)),
+                (right_x, hint_cy, right_x, hint_cy - 80, Some(Up)),
+                (right_x, down_y, right_x, down_y + 80, Some(Down)),
+                (mid_x + 40, hint_cy, mid_x - 50, hint_cy, Some(Left)),
+                (mid_x - 40, hint_cy, mid_x + 50, hint_cy, Some(Right)),
+                (mid_x, down_y, mid_x + 20, down_y + 80, Some(Down)),
+            ] {
+                // The landscape hint is too close to the bottom to recognize a
+                // downward swipe. HitMap unit tests cover that routing directly.
+                if expected == Some(Down) && !app_core::is_portrait(orientation) {
+                    continue;
+                }
+                assert!(ey < emu.displayed_hit_map().frame_height);
+                let event = drag(&mut emu, &mut clock, sx, sy, ex, ey);
+                match expected {
+                    Some(direction) => assert!(
+                        matches!(event, Some(GestureEvent::Swipe { direction: actual, .. })
+                            if actual == direction),
+                        "{orientation:?}: expected {direction:?} swipe, got {event:?}"
+                    ),
+                    None => assert!(
+                        matches!(event, Some(GestureEvent::Tap { .. })),
+                        "{orientation:?}: expected tap, got {event:?}"
+                    ),
+                }
+                assert_eq!(emu.refresh_count(), r0);
+                assert_eq!(emu.frontlight_pwm_count(), pwm0);
+                assert_eq!(emu.state().frontlight_brightness, b0);
+                assert_eq!(emu.state().frontlight_warmth, w0);
+                assert_eq!(emu.state().page, page0);
+                assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            }
+
+            // Downward swipe from Aa still dismisses the hub cleanly, and bare-page edge slides work.
+            let aa_rect = find_target_rect(
+                &emu,
+                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            );
+            let event = drag(
+                &mut emu,
+                &mut clock,
+                aa_rect.x + aa_rect.w / 2,
+                aa_rect.y + 8,
+                aa_rect.x + aa_rect.w / 2,
+                aa_rect.y + 100,
+            );
+            assert!(matches!(
+                event,
+                Some(GestureEvent::Swipe {
+                    direction: Down,
+                    ..
+                })
+            ));
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().page, page0);
+            assert!(emu.displayed_hit_map().edge_slide_enabled);
+
+            // Bare-page left edge slide changes brightness cleanly.
+            emu.touch_down(15, 240, clock, None);
+            emu.touch_move(15, 160, clock + 20);
+            emu.touch_up(Some((15, 160)), clock + 40);
+            clock += 100;
+            assert_ne!(emu.state().frontlight_brightness, b0);
+
+            // Turning frontlight_available off removes the hint target from TouchHub (9 targets).
+            emu.set_frontlight_available(false);
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(emu.displayed_hit_map().len(), 9);
+            let close_btn = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close_btn, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+
+            // Pending position also suppresses the hint even when frontlight_available == true.
+            emu.set_frontlight_available(true);
+            emu.state.touch_place_pending = true;
+            emu.render(app_core::RenderKind::Page);
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(emu.displayed_hit_map().len(), 9);
         }
     }
 }
