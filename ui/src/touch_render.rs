@@ -306,8 +306,9 @@ fn draw_list_navigation(
     pages: Option<(u16, u16)>,
     hit_map: &mut Option<&mut HitMap>,
 ) {
+    let multi_page = pages.is_some_and(|(_, count)| count > 1);
     let mut left_guard = 0;
-    if let Some((page, count)) = pages {
+    if let Some((page, count)) = pages.filter(|&(_, count)| count > 1) {
         let mut buf = [0u8; 32];
         let mut cursor = 0;
         push_usize(&mut buf, &mut cursor, usize::from(page));
@@ -332,8 +333,10 @@ fn draw_list_navigation(
         layout.footer_top,
         layout.content_width(),
     );
-    for x in [rect.x, rect.x + rect.w - 1] {
-        fill_rect(fb, Rect::new(x, rect.y + 10, 1, rect.h - 20), false);
+    if multi_page {
+        for x in [rect.x, rect.x + rect.w - 1] {
+            fill_rect(fb, Rect::new(x, rect.y + 10, 1, rect.h - 20), false);
+        }
     }
     draw_centered_small_caps_control(fb, rect, "", return_label, "", true);
     push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
@@ -4594,7 +4597,24 @@ mod tests {
         });
         assert!(
             counter_differs,
-            "Held multi-page Library keeps page number (1 of 2 vs 1 of 1)"
+            "Held multi-page Library keeps page number (1 of 2 vs omitted on single page)"
+        );
+        let single_has_header_count = (0..HEADER_H as usize)
+            .any(|y| (0..layout.pager_width() as usize).any(|x| !fb_held_single.pixel(x, y)));
+        assert!(
+            !single_has_header_count,
+            "Held single-page Library omits header page count"
+        );
+        let rect = layout.return_rect();
+        let divider_y0 = (rect.y + 10) as usize;
+        let divider_y1 = (rect.y + rect.h - 10) as usize;
+        let single_has_dividers = (divider_y0..divider_y1).any(|y| {
+            !fb_held_single.pixel(rect.x as usize, y)
+                || !fb_held_single.pixel((rect.x + rect.w - 1) as usize, y)
+        });
+        assert!(
+            !single_has_dividers,
+            "Held single-page Library omits footer vertical dividers"
         );
     }
 
@@ -5625,6 +5645,294 @@ mod tests {
             );
             assert_eq!(map.len(), 9);
             assert!(!map.edge_slide_enabled);
+        }
+    }
+
+    #[test]
+    fn single_page_touch_lists_omit_page_counts_and_dividers_while_multi_page_keeps_them() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+
+        let has_header_count_ink = |fb: &Framebuffer, layout: TouchLayout| -> bool {
+            (0..HEADER_H as usize)
+                .any(|y| (0..layout.pager_width() as usize).any(|x| !fb.pixel(x, y)))
+        };
+        let has_divider_ink = |fb: &Framebuffer, rect: Rect| -> (bool, bool) {
+            let y0 = (rect.y + 10) as usize;
+            let y1 = (rect.y + rect.h - 10) as usize;
+            let left = (y0..y1).any(|y| !fb.pixel(rect.x as usize, y));
+            let right = (y0..y1).any(|y| !fb.pixel((rect.x + rect.w - 1) as usize, y));
+            (left, right)
+        };
+        let has_footer_rule_and_label =
+            |fb: &Framebuffer, layout: TouchLayout, rect: Rect| -> bool {
+                let rule_ok = (layout.content_x as usize..layout.content_right as usize)
+                    .any(|x| !fb.pixel(x, layout.footer_top as usize));
+                let label_ok = ((rect.y + 12) as usize..(rect.y + rect.h - 12) as usize).any(|y| {
+                    ((rect.x + 12) as usize..(rect.x + rect.w - 12) as usize)
+                        .any(|x| !fb.pixel(x, y))
+                });
+                rule_ok && label_ok
+            };
+        let assert_footer_sides_inactive = |map: &HitMap, rect: Rect, label: &str| {
+            let cy = rect.y + rect.h / 2;
+            let cx = rect.x + rect.w / 2;
+            assert!(
+                matches!(map.hit_test(TouchPoint::new(cx, cy)), HitResult::Target(t) if t.tap == Some(UiAction::Back)),
+                "{label}: center return target missing"
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(rect.x / 2, cy)),
+                HitResult::Miss,
+                "{label}: left side should be inactive"
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(rect.x + rect.w + rect.x / 2, cy)),
+                HitResult::Miss,
+                "{label}: right side should be inactive"
+            );
+        };
+
+        let lib_rows = [crate::UiLibraryRow {
+            name: "Book",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "",
+        }; 12];
+
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let rect = layout.return_rect();
+
+            // 1. Library: empty, scanning, single-page root, single-page folder, multi-page first/last,
+            // rescan (both single-page and multi-page), and book actions sheet.
+            for status in [UiLibraryStatus::Empty, UiLibraryStatus::Scanning] {
+                let mut empty_lib = base_touch_shell(orientation);
+                empty_lib.view = UiView::Library;
+                empty_lib.library_status = status;
+                crate::render::render_shell_with_hit_map(&mut fb, &empty_lib, &mut map);
+                assert!(!has_header_count_ink(&fb, layout));
+                assert_eq!(has_divider_ink(&fb, rect), (false, false));
+                assert!(has_footer_rule_and_label(&fb, layout, rect));
+                assert_footer_sides_inactive(&map, rect, "Library empty");
+                assert_eq!(map.swipe, SwipePolicy::NONE);
+            }
+
+            let lib_vis = app_core::touch_library_visible_rows(layout.portrait);
+            let mut single_lib = base_touch_shell(orientation);
+            single_lib.view = UiView::Library;
+            single_lib.library_entries = &lib_rows[..lib_vis];
+            single_lib.library_total = lib_vis as u16;
+            crate::render::render_shell_with_hit_map(&mut fb, &single_lib, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert!(has_footer_rule_and_label(&fb, layout, rect));
+            assert_footer_sides_inactive(&map, rect, "Library single root");
+            assert_eq!(map.swipe, SwipePolicy::NONE);
+
+            // Folder single-page ("UP" label in center, count and dividers omitted).
+            let mut single_folder = single_lib;
+            single_folder.touch_library_in_folder = true;
+            single_folder.library_folder = "Short Folder";
+            crate::render::render_shell_with_hit_map(&mut fb, &single_folder, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert!(has_footer_rule_and_label(&fb, layout, rect));
+            assert_footer_sides_inactive(&map, rect, "Library single folder");
+
+            // Book actions sheet on a single-page library keeps count/dividers hidden and preserves modal dismissal.
+            let mut sheet_lib = single_lib;
+            sheet_lib.library_menu = LibraryMenu::Sheet { row: 0 };
+            crate::render::render_shell_with_hit_map(&mut fb, &sheet_lib, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert!(has_footer_rule_and_label(&fb, layout, rect));
+            assert_eq!(
+                map.hit_test(TouchPoint::new(rect.x + rect.w / 2, rect.y + rect.h / 2)),
+                HitResult::Outside(UiAction::DismissLibraryModal)
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(rect.x / 2, rect.y + rect.h / 2)),
+                HitResult::Outside(UiAction::DismissLibraryModal)
+            );
+
+            // Rescan on single-page vs multi-page keeps CANCEL in return_rect and matches progressive redraw.
+            for (total, expect_multi) in [(lib_vis as u16, false), ((lib_vis * 2) as u16, true)] {
+                let mut rescan = base_touch_shell(orientation);
+                rescan.view = UiView::Library;
+                rescan.library_entries = &lib_rows[..usize::from(total.min(12))];
+                rescan.library_total = total;
+                rescan.library_rescanning = true;
+                rescan.library_move_pending = true;
+                rescan.library_rescan_percent = Some(40);
+                crate::render::render_shell_with_hit_map(&mut fb, &rescan, &mut map);
+                assert_eq!(has_header_count_ink(&fb, layout), expect_multi);
+                assert_eq!(
+                    has_divider_ink(&fb, rect),
+                    (expect_multi, expect_multi),
+                    "Library rescan dividers mismatch (multi={expect_multi})"
+                );
+                assert!(has_footer_rule_and_label(&fb, layout, rect));
+                assert_footer_sides_inactive(&map, rect, "Library rescan");
+            }
+
+            // Multi-page Library (first page and last page keep count and BOTH dividers).
+            let mut multi_lib = base_touch_shell(orientation);
+            multi_lib.view = UiView::Library;
+            multi_lib.library_entries = &lib_rows;
+            multi_lib.library_total = (lib_vis * 2) as u16;
+            for (vp, has_prev, has_next) in [(0u16, false, true), (lib_vis as u16, true, false)] {
+                multi_lib.touch_viewport_start = vp;
+                crate::render::render_shell_with_hit_map(&mut fb, &multi_lib, &mut map);
+                assert!(has_header_count_ink(&fb, layout));
+                assert_eq!(has_divider_ink(&fb, rect), (true, true));
+                assert!(has_footer_rule_and_label(&fb, layout, rect));
+                assert_eq!(
+                    map.targets()
+                        .iter()
+                        .any(|t| t.tap == Some(UiAction::ListPagePrev)),
+                    has_prev
+                );
+                assert_eq!(
+                    map.targets()
+                        .iter()
+                        .any(|t| t.tap == Some(UiAction::ListPageNext)),
+                    has_next
+                );
+            }
+
+            // 2. Contents: empty, single-page, and expanding/collapsing across the 1-page threshold.
+            let mut empty_toc = base_touch_shell(orientation);
+            empty_toc.view = UiView::Chapters;
+            empty_toc.chapters_total = 0;
+            crate::render::render_shell_with_hit_map(&mut fb, &empty_toc, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert!(has_footer_rule_and_label(&fb, layout, rect));
+            assert_footer_sides_inactive(&map, rect, "Contents empty");
+
+            // Build a TOC whose top-level chapters fit on 1 page (`max_rows - 1`),
+            // and expanding chapter 0 adds 4 subsections -> crosses to 2 pages.
+            let toc_vis = app_core::touch_toc_visible_rows(layout.portrait);
+            let mut toc_rows = [UiTocItem {
+                title: "Part",
+                level: 1,
+                page: 1,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 0,
+            }; 16];
+            let sub_count = 4usize;
+            let parent_count = toc_vis - 1;
+            let total_chapters = parent_count + sub_count;
+            let mut sub_bits = [0u8; 4];
+            let mut c_idx = 0usize;
+            // Chapter 0 has subsections 1..=sub_count.
+            toc_rows[0].has_subsections = true;
+            c_idx += 1;
+            for s in 0..sub_count {
+                toc_rows[c_idx] = UiTocItem {
+                    title: "Sub",
+                    level: 2,
+                    page: (s + 2) as u32,
+                    has_subsections: false,
+                    expanded: false,
+                    is_subsection: true,
+                    chapter: c_idx as u16,
+                };
+                sub_bits[c_idx / 8] |= 1 << (c_idx % 8);
+                c_idx += 1;
+            }
+            while c_idx < total_chapters {
+                toc_rows[c_idx].chapter = c_idx as u16;
+                toc_rows[c_idx].page = (c_idx + 1) as u32;
+                c_idx += 1;
+            }
+
+            let mut toc = base_touch_shell(orientation);
+            toc.view = UiView::Chapters;
+            toc.chapters = &toc_rows[..total_chapters];
+            toc.chapters_total = total_chapters as u16;
+            toc.chapter_subsections = &sub_bits;
+
+            // Collapsed -> 1 page: count & dividers omitted.
+            toc.chapters_expanded = None;
+            crate::render::render_shell_with_hit_map(&mut fb, &toc, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert!(has_footer_rule_and_label(&fb, layout, rect));
+            assert_footer_sides_inactive(&map, rect, "Contents collapsed");
+
+            // Expanded -> 2 pages: page 1 and page 2 both keep count and BOTH dividers.
+            toc.chapters_expanded = Some(0);
+            for (vp, has_prev, has_next) in [(0u16, false, true), (toc_vis as u16, true, false)] {
+                toc.touch_viewport_start = vp;
+                crate::render::render_shell_with_hit_map(&mut fb, &toc, &mut map);
+                assert!(has_header_count_ink(&fb, layout));
+                assert_eq!(has_divider_ink(&fb, rect), (true, true));
+                assert!(has_footer_rule_and_label(&fb, layout, rect));
+                assert_eq!(
+                    map.targets()
+                        .iter()
+                        .any(|t| t.tap == Some(UiAction::ListPagePrev)),
+                    has_prev
+                );
+                assert_eq!(
+                    map.targets()
+                        .iter()
+                        .any(|t| t.tap == Some(UiAction::ListPageNext)),
+                    has_next
+                );
+            }
+
+            // Collapsed again -> 1 page: count & dividers disappear again.
+            toc.chapters_expanded = None;
+            toc.touch_viewport_start = 0;
+            crate::render::render_shell_with_hit_map(&mut fb, &toc, &mut map);
+            assert!(!has_header_count_ink(&fb, layout));
+            assert_eq!(has_divider_ink(&fb, rect), (false, false));
+            assert_footer_sides_inactive(&map, rect, "Contents re-collapsed");
+
+            // 3. Settings: Portrait is single-page (omits count & dividers);
+            // Landscape is 2 pages (keeps count & both dividers on page 1 and page 2).
+            for fl in [false, true] {
+                let mut set = base_touch_shell(orientation);
+                set.view = UiView::Settings;
+                set.frontlight_available = fl;
+                if layout.portrait {
+                    crate::render::render_shell_with_hit_map(&mut fb, &set, &mut map);
+                    assert!(!has_header_count_ink(&fb, layout));
+                    assert_eq!(has_divider_ink(&fb, rect), (false, false));
+                    assert!(has_footer_rule_and_label(&fb, layout, rect));
+                    assert_footer_sides_inactive(&map, rect, "Settings portrait");
+                    assert_eq!(map.swipe, SwipePolicy::NONE);
+                } else {
+                    for (vp, has_prev, has_next) in [(0u16, false, true), (5u16, true, false)] {
+                        set.touch_viewport_start = vp;
+                        crate::render::render_shell_with_hit_map(&mut fb, &set, &mut map);
+                        assert!(has_header_count_ink(&fb, layout));
+                        assert_eq!(has_divider_ink(&fb, rect), (true, true));
+                        assert!(has_footer_rule_and_label(&fb, layout, rect));
+                        assert_eq!(
+                            map.targets()
+                                .iter()
+                                .any(|t| t.tap == Some(UiAction::ListPagePrev)),
+                            has_prev
+                        );
+                        assert_eq!(
+                            map.targets()
+                                .iter()
+                                .any(|t| t.tap == Some(UiAction::ListPageNext)),
+                            has_next
+                        );
+                    }
+                }
+            }
         }
     }
 }

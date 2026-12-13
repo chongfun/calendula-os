@@ -941,12 +941,17 @@ whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no
 command was dispatched.
 
-Library, Contents, and Settings show the current page and total page count
-in the header. The center of the 56 px footer sends `UiAction::Back`
-between fixed Prev and Next regions. The label follows the destination
-(`HOME`, `UP`, or `TO BOOK`). Library uses the same rectangle for `CANCEL`
-during a pending browse, including partial rescan redraws. The book actions
-sheet handles taps there through its outside dismissal rule.
+Multi-page Library, Contents, and Settings lists (`page_count > 1`) show the
+current page and total page count in the header and draw vertical dividers on
+both sides of the center footer region even on the first and last pages (hiding
+only the unavailable paging action); empty and single-page lists omit both the
+header count and the vertical dividers while leaving the empty sides inactive.
+The horizontal footer rule and the center of the 56 px footer remain unchanged,
+sending `UiAction::Back` between fixed Prev and Next regions (`return_rect`). The
+label follows the destination (`HOME`, `UP`, or `TO BOOK`). Library uses the
+same rectangle for `CANCEL` during a pending browse, including partial rescan
+redraws. The book actions sheet handles taps there through its outside dismissal
+rule.
 
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
