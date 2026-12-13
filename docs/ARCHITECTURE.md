@@ -849,9 +849,9 @@ and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
 document-order navigation, `Library`, `Contents`, `Aa` enabled only when
 `TouchReadingHubCaps::READING_SURFACE_USABLE` is set and swallowed otherwise, and
 `Home`) rendered from `ReadingHubModel` in both portrait and landscape
-(dismissed cleanly by `Close`/outside taps, by horizontal swipes or
-physical page keys that also turn one page, and by capacitive `HomeTap` dismissing the hub before
-returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading
+(dismissed cleanly by `Close`/outside taps, by a downward swipe via `SwipePolicy::READING_HUB`
+that preserves the current page, by horizontal swipes or physical page keys that also turn one page,
+and by capacitive `HomeTap` dismissing the hub before returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading
 page in all four orientations on both X4 and X3 with direct controls for all five typography
 settings (`FontFamily` displaying the loaded custom font name when present, `FontSize` as three
 directly selectable `A` glyphs across Small/Medium/Large, `FontWeight`, `LineSpacing` as three
@@ -865,9 +865,11 @@ re-anchoring `touch_viewport_start` so `Orientation` stays visible across rotati
 already-visible typography page while keeping page 1 reachable via `Prev`, and `TO BOOK` returns to
 bare Reading without resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
 or boundary options emit no actionable tap (0-refresh no-ops). When settled, `TouchTypeSheet`
-partitions its card body with swallow targets and sets `outside_tap = Some(DismissReadingOverlay)` so
-tapping the exposed reading page dismisses the sheet, whereas pending relayout clears `outside_tap`
-and leaves only `CLOSE` active (also retained via `HitMap::retain_type_close()`). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
+partitions its card body with swallow targets, sets `outside_tap = Some(DismissReadingOverlay)`, and
+sets `SwipePolicy::DISMISS_READING_OVERLAY` so tapping the exposed reading page or swiping downward
+dismisses the sheet (while horizontal swipes stay inert), whereas pending relayout clears both
+`outside_tap` and `swipe` (`SwipePolicy::NONE`) and leaves only `CLOSE` active (also retained via
+`HitMap::retain_type_close()`). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
 pointer: Some(new_settings), resolve_place: true }`, saving the departing anchor under the old
 layout before rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
 When `fw-common`'s `app_task` (`dispatch_transition_storage` / `apply_storage_dispatch_outcome`) accepts

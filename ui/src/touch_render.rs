@@ -3512,7 +3512,7 @@ pub(crate) fn populate_reading_hit_map(
         hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
 
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
-        hit_map.set_swipe(SwipePolicy::READING_TOUCH);
+        hit_map.set_swipe(SwipePolicy::READING_HUB);
         return;
     }
 
@@ -3709,7 +3709,7 @@ pub(crate) fn populate_reading_hit_map(
                     )));
                 }
                 map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
-                map.set_swipe(SwipePolicy::NONE);
+                map.set_swipe(SwipePolicy::DISMISS_READING_OVERLAY);
                 map.set_edge_slide_enabled(false);
             }
         } else {
@@ -4226,7 +4226,7 @@ mod tests {
             assert_eq!(map.modal, TouchModal::ReadingSheet);
             assert_eq!(map.len(), 9);
             assert_eq!(map.outside_tap, Some(UiAction::DismissReadingOverlay));
-            assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+            assert_eq!(map.swipe, SwipePolicy::READING_HUB);
             max_targets = max_targets.max(map.len());
             // Tapping outside the card dismisses without turning.
             assert_eq!(
@@ -5071,7 +5071,7 @@ mod tests {
             );
             assert_map_invariants(&map, "TouchTypeSheet default");
             assert_eq!(map.modal, TouchModal::TypeSheet);
-            assert_eq!(map.swipe, SwipePolicy::NONE);
+            assert_eq!(map.swipe, SwipePolicy::DISMISS_READING_OVERLAY);
             assert_eq!(map.outside_tap, Some(UiAction::DismissReadingOverlay));
             assert!(!map.edge_slide_enabled);
 

@@ -1568,7 +1568,7 @@ mod tests {
         ));
         assert_eq!(map.modal, TouchModal::ReadingSheet);
         assert_eq!(map.len(), 9);
-        assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+        assert_eq!(map.swipe, SwipePolicy::READING_HUB);
 
         // Interrupted render returns false and clears hit_map to HitMap::EMPTY.
         assert!(!render_sd_reading_while_with_hit_map(
