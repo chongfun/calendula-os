@@ -179,7 +179,14 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     // Imprint TouchHub overlay & Contents view
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     let sheet_map = render_and_assert_invariants(&device, "Reading TouchHub");
-    assert_eq!(sheet_map.len(), 9);
+    assert_eq!(sheet_map.len(), 10);
+    let hint_rect = sheet_map.targets()[9].bounds;
+    assert!(
+        sheet_map.swallows_swipe_at(app_core::touch::TouchPoint::new(
+            hint_rect.x + hint_rect.w / 2,
+            hint_rect.y + hint_rect.h / 2,
+        ))
+    );
     device.touch(UiAction::OpenView(AppView::Chapters));
     assert_eq!(device.app.view, AppView::Chapters);
     render_and_assert_invariants(&device, "Contents");

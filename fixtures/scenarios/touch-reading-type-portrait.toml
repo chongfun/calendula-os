@@ -54,13 +54,13 @@ advance_ms = 40
 [[steps]]
 touch = "down"
 x = 130
-y = 736
+y = 672
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 130
-y = 736
+y = 672
 advance_ms = 40
 
 [expect]

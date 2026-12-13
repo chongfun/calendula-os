@@ -840,15 +840,20 @@ the full-measure Imprint touch shell across `Home`, `Library`, `Chapters`,
 `Settings`, and `Wireless` with renderer-owned `HitMap` invariants (all interactive
 targets `>= 56x56`, return and close targets `>= 64x56`,
 pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
-emitting 9 card targets plus outside-tap dismiss, strict modal
+emitting 9 card targets (or 10 when the underlying reading page supports
+frontlight edge slides) plus outside-tap dismiss, strict modal
 isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
 key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps left/right tap
 and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
-`ReadingOverlay::TouchHub` card (up to 9 hit targets: `HeaderInfo` swallow,
+`ReadingOverlay::TouchHub` card (9 base hit targets: `HeaderInfo` swallow,
 `Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
 document-order navigation, `Library`, `Contents`, `Aa` enabled only when
 `TouchReadingHubCaps::READING_SURFACE_USABLE` is set and swallowed otherwise, and
-`Home`) rendered from `ReadingHubModel` in both portrait and landscape
+`Home`, plus a 10th inert italic frontlight-gesture hint band registered via
+`HitMap::push_inert` / `swallows_swipe_at` only when `frontlight_available &&
+!place_pending && reading_surface_usable()` so taps, holds, swipes, and
+edge-slide attempts on the hint stay inert without adjusting light, turning a
+page, or dismissing the hub) rendered from `ReadingHubModel` in both portrait and landscape
 (dismissed cleanly by `Close`/outside taps, by a downward swipe via `SwipePolicy::READING_HUB`
 that preserves the current page, by horizontal swipes or physical page keys that also turn one page,
 and by capacitive `HomeTap` dismissing the hub before returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading

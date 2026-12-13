@@ -2691,6 +2691,22 @@ fn paired_button_rects(layout: TouchLayout, y: i16) -> (Rect, Rect) {
 // 6. Reading Surface & Imprint Reader Hub
 // ------------------------------------------------------------------
 
+const LIGHT_HINT_FULL: &str =
+    "While reading, slide along the left edge for brightness or the right edge for warmth.";
+const LIGHT_HINT_LINE_1: &str = "While reading, slide along the left edge for brightness";
+const LIGHT_HINT_LINE_2: &str = "or the right edge for warmth.";
+
+const fn reading_page_supports_light_slides(
+    request: RenderRequest,
+    hub: &ReadingHubModel<'_>,
+) -> bool {
+    matches!(request.input_model, app_core::UiInputModel::TouchFirst)
+        && matches!(request.view, AppView::Reading)
+        && request.frontlight_available
+        && !hub.place_pending
+        && request.touch_reading_hub.reading_surface_usable()
+}
+
 #[derive(Clone, Copy)]
 struct ReadingHubLayout {
     portrait: bool,
@@ -2701,6 +2717,7 @@ struct ReadingHubLayout {
     prev_chapter: Rect,
     next_chapter: Rect,
     actions: [Rect; 4],
+    hint_band: Option<Rect>,
 }
 
 impl ReadingHubLayout {
@@ -2708,9 +2725,11 @@ impl ReadingHubLayout {
     const CHAPTER_H: u16 = 56;
     const ACTION_H_PORTRAIT: u16 = 60;
     const ACTION_H_LANDSCAPE: u16 = 56;
+    const HINT_H_PORTRAIT: u16 = 64;
+    const HINT_H_LANDSCAPE: u16 = 40;
     const CLOSE_W: u16 = 96;
 
-    const fn for_frame(fw: u16, fh: u16) -> Self {
+    const fn for_frame(fw: u16, fh: u16, show_light_hint: bool) -> Self {
         let portrait = fw < fh;
         let card_w = if portrait {
             let avail = fw.saturating_sub(32);
@@ -2735,7 +2754,16 @@ impl ReadingHubLayout {
             Self::ACTION_H_LANDSCAPE
         };
         let actions_h: u16 = if portrait { action_h * 2 } else { action_h };
-        let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h;
+        let hint_h: u16 = if show_light_hint {
+            if portrait {
+                Self::HINT_H_PORTRAIT
+            } else {
+                Self::HINT_H_LANDSCAPE
+            }
+        } else {
+            0
+        };
+        let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h + hint_h;
         let bottom_margin: u16 = if portrait { 28 } else { 16 };
         let top = fh.saturating_sub(bottom_margin + card_h);
 
@@ -2782,6 +2810,11 @@ impl ReadingHubLayout {
                 Rect::new(c3, actions_top, c4 - c3, action_h),
             ]
         };
+        let hint_band = if show_light_hint {
+            Some(Rect::new(x0, actions_top + actions_h, card_w, hint_h))
+        } else {
+            None
+        };
 
         Self {
             portrait,
@@ -2792,6 +2825,7 @@ impl ReadingHubLayout {
             prev_chapter,
             next_chapter,
             actions,
+            hint_band,
         }
     }
 }
@@ -2868,7 +2902,12 @@ pub(crate) fn render_reading_hub(
     if !request.reading_overlay.is_touch_hub() {
         return;
     }
-    let layout = ReadingHubLayout::for_frame(fb.frame_width() as u16, fb.frame_height() as u16);
+    let show_light_hint = reading_page_supports_light_slides(request, hub);
+    let layout = ReadingHubLayout::for_frame(
+        fb.frame_width() as u16,
+        fb.frame_height() as u16,
+        show_light_hint,
+    );
     let card = layout.card;
     let x0 = card.x as i16;
     let y0 = card.y as i16;
@@ -3057,6 +3096,25 @@ pub(crate) fn render_reading_hub(
                 Rect::new(layout.actions[idx].x, layout.actions[0].y + 12, 1, 36),
                 false,
             );
+        }
+    }
+
+    if let Some(hint_band) = layout.hint_band {
+        hline(fb, x0 + 16, hint_band.y as i16, w - 32);
+        let cx = x0 + w / 2;
+        let line1_y = hint_band.y as i16 + 25;
+        if measure_text(italic, LIGHT_HINT_FULL) as i16 <= inner_w {
+            draw_text_centered(fb, italic, LIGHT_HINT_FULL, cx, line1_y);
+        } else if measure_text(italic, LIGHT_HINT_LINE_1) as i16 <= inner_w
+            && measure_text(italic, LIGHT_HINT_LINE_2) as i16 <= inner_w
+        {
+            draw_text_centered(fb, italic, LIGHT_HINT_LINE_1, cx, line1_y);
+            draw_text_centered(fb, italic, LIGHT_HINT_LINE_2, cx, line1_y + 24);
+        } else {
+            let (lines, count, _) = wrap_title_lines(italic, LIGHT_HINT_FULL, inner_w as u16, 2);
+            for (idx, line) in lines.iter().take(count).enumerate() {
+                draw_text_centered(fb, italic, line, cx, line1_y + (idx as i16) * 24);
+            }
         }
     }
 }
@@ -3471,7 +3529,8 @@ pub(crate) fn populate_reading_hit_map(
     let fh = layout.frame_height as u16;
 
     if request.reading_overlay.is_touch_hub() {
-        let hub_layout = ReadingHubLayout::for_frame(fw, fh);
+        let show_light_hint = reading_page_supports_light_slides(request, hub);
+        let hub_layout = ReadingHubLayout::for_frame(fw, fh, show_light_hint);
         hit_map.reset(
             request.orientation,
             AppView::Reading,
@@ -3510,6 +3569,9 @@ pub(crate) fn populate_reading_hit_map(
             HitTarget::swallow(hub_layout.actions[2])
         });
         hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
+        if let Some(hint_band) = hub_layout.hint_band {
+            hit_map.push_inert(hint_band);
+        }
 
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
         hit_map.set_swipe(SwipePolicy::READING_HUB);
@@ -3743,12 +3805,7 @@ pub(crate) fn populate_reading_hit_map(
     ));
     hit_map.set_swipe(SwipePolicy::READING_TOUCH);
     hit_map.set_edge_slide_enabled(
-        request.input_model == app_core::UiInputModel::TouchFirst
-            && request.view == AppView::Reading
-            && request.reading_overlay.is_none()
-            && request.frontlight_available
-            && !hub.place_pending
-            && request.touch_reading_hub.reading_surface_usable(),
+        request.reading_overlay.is_none() && reading_page_supports_light_slides(request, hub),
     );
 }
 
@@ -4604,7 +4661,11 @@ mod tests {
 
             // Modal isolation: progress band, header info, and disabled ChapterPrev swallow;
             // Aa is active on a usable SD surface!
-            let hub_layout = ReadingHubLayout::for_frame(map.frame_width, map.frame_height);
+            let hub_layout = ReadingHubLayout::for_frame(
+                map.frame_width,
+                map.frame_height,
+                super::reading_page_supports_light_slides(req_first, &first_hub),
+            );
             let aa_pt = TouchPoint::new(
                 hub_layout.actions[2].x + hub_layout.actions[2].w / 2,
                 hub_layout.actions[2].y + hub_layout.actions[2].h / 2,
@@ -5326,6 +5387,244 @@ mod tests {
             assert!(!map.edge_slide_enabled);
             assert_eq!(map.len(), 1);
             assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
+        }
+    }
+
+    #[test]
+    fn touch_hub_frontlight_edge_hint_gating_layout_and_inertness() {
+        use app_core::touch::{ContactIdentity, GestureEvent, SwipeDirection};
+
+        let mut fb = Framebuffer::new();
+        let mut fb_no_light = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let mut bare_map = HitMap::EMPTY;
+
+        let contact = ContactIdentity {
+            id: 1,
+            frame_epoch: 1,
+        };
+
+        for orientation in ALL_ORIENTATIONS {
+            for (long_titles, place_pending) in [(false, false), (true, false), (true, true)] {
+                let mut base = app_core::ReaderState::boot()
+                    .with_input_model(UiInputModel::TouchFirst)
+                    .with_frontlight_available(true);
+                base.book_id = app_core::FIRST_SD_BOOK_ID;
+                base.active_book_epoch = Some(base.catalog_epoch);
+                base.sd_page_count = 40;
+                base.sd_total_pages = 40;
+                base.sd_chapter_count = 6;
+                base.chapter = 2;
+                base.page = 11;
+                base.orientation = app_orientation(orientation);
+                base.view = AppView::Reading;
+                base.touch_place_pending = place_pending;
+
+                let hub_model = ReadingHubModel {
+                    book_title: if long_titles {
+                        "Über die Entwicklung der Naturwissenschaften — Band I: Einführung in die Botanik"
+                    } else {
+                        "Middlemarch"
+                    },
+                    chapter_title: if long_titles {
+                        "Kapitel 3: Ein außergewöhnlich langer Kapiteltitel für alle Layouts"
+                    } else {
+                        "Chapter 3"
+                    },
+                    custom_font_name: "",
+                    chapter_index: 2,
+                    chapter_count: Some(6),
+                    page_current: if place_pending { None } else { Some(12) },
+                    page_total: if place_pending { None } else { Some(40) },
+                    can_prev_chapter: !place_pending,
+                    can_next_chapter: !place_pending,
+                    place_pending,
+                    build_percent: if place_pending { Some(42) } else { None },
+                };
+
+                // 1. Bare page keeps edge_slide_enabled == !place_pending and draws no hint.
+                base.reading_overlay = ReadingOverlay::None;
+                let bare_req = base.render_request(app_core::RenderKind::Page);
+                fb.set_frame(crate::app_render::fb_frame(bare_req.orientation));
+                fb.clear(true);
+                crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                    &mut fb,
+                    bare_req,
+                    &hub_model,
+                    &mut bare_map,
+                );
+                assert_eq!(bare_map.edge_slide_enabled, !place_pending);
+                assert!(
+                    (0..bare_map.frame_height as usize)
+                        .all(|y| (0..bare_map.frame_width as usize).all(|x| fb.pixel(x, y))),
+                    "{orientation:?}: bare reading overlay path must leave reading surface clear"
+                );
+
+                // 2. TouchHub with frontlight_available = true vs false.
+                base.reading_overlay = ReadingOverlay::TouchHub;
+                let req_light = base.render_request(app_core::RenderKind::Page);
+                let req_no_light = base
+                    .with_frontlight_available(false)
+                    .render_request(app_core::RenderKind::Page);
+
+                fb.clear(true);
+                crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                    &mut fb, req_light, &hub_model, &mut map,
+                );
+                assert_map_invariants(&map, "TouchHub light on");
+                assert!(!map.edge_slide_enabled);
+
+                let mut map_no_light = HitMap::EMPTY;
+                fb_no_light.set_frame(crate::app_render::fb_frame(req_no_light.orientation));
+                fb_no_light.clear(true);
+                crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                    &mut fb_no_light,
+                    req_no_light,
+                    &hub_model,
+                    &mut map_no_light,
+                );
+                assert_map_invariants(&map_no_light, "TouchHub light off");
+                assert_eq!(map_no_light.len(), 9);
+                assert!(!map_no_light.edge_slide_enabled);
+
+                let layout_no_light =
+                    ReadingHubLayout::for_frame(map.frame_width, map.frame_height, false);
+                assert!(layout_no_light.hint_band.is_none());
+
+                if place_pending {
+                    assert_eq!(map.len(), 9);
+                    assert_eq!(map.targets(), map_no_light.targets());
+                    continue;
+                }
+
+                // Light-capable settled page shows the hint as target 10.
+                assert_eq!(map.len(), 10);
+                let layout_light =
+                    ReadingHubLayout::for_frame(map.frame_width, map.frame_height, true);
+                let hint_band = layout_light.hint_band.expect("hint band present");
+
+                // All 9 existing targets preserve exact widths & heights, and progress_band keeps its height.
+                assert_eq!(
+                    layout_light.progress_band.h,
+                    layout_no_light.progress_band.h
+                );
+                for (a, b) in map
+                    .targets()
+                    .iter()
+                    .take(9)
+                    .zip(map_no_light.targets().iter())
+                {
+                    assert_eq!(a.tap, b.tap);
+                    assert_eq!(a.bounds.w, b.bounds.w);
+                    assert_eq!(a.bounds.h, b.bounds.h);
+                }
+
+                // Hint text draws ink cleanly inside hint_band without touching the top rule or bottom 2px border.
+                let rule_y = hint_band.y as usize;
+                let border_y0 = (layout_light.card.y + layout_light.card.h - 2) as usize;
+                let x_min = (layout_light.card.x + 2) as usize;
+                let x_max = (layout_light.card.x + layout_light.card.w - 2) as usize;
+                let hint_ink = ((rule_y + 2)..(border_y0 - 1))
+                    .any(|y| (x_min..x_max).any(|x| !fb.pixel(x, y)));
+                assert!(
+                    hint_ink,
+                    "{orientation:?}: expected hint ink inside {hint_band:?}"
+                );
+                // Clear margin above bottom card border (at least 2px white above the 2px black border).
+                assert!(
+                    ((border_y0 - 2)..border_y0).all(|y| (x_min..x_max).all(|x| fb.pixel(x, y))),
+                    "{orientation:?}: hint ink came too close to bottom card border"
+                );
+                // Hint fits cleanly within inner_w on 1 line (landscape) or 2 lines (portrait).
+                let inner_w = layout_light.card.w as i16 - 40;
+                let italic = literata_small(FontStyle::Italic);
+                if layout_light.portrait {
+                    assert!(measure_text(italic, super::LIGHT_HINT_LINE_1) as i16 <= inner_w);
+                    assert!(measure_text(italic, super::LIGHT_HINT_LINE_2) as i16 <= inner_w);
+                } else {
+                    assert!(measure_text(italic, super::LIGHT_HINT_FULL) as i16 <= inner_w);
+                }
+
+                // Hint band is completely inert to taps, holds, and swipes in all 4 directions
+                // across left edge, center, and right edge.
+                for px in [
+                    hint_band.x + 12,
+                    hint_band.x + hint_band.w / 2,
+                    hint_band.x + hint_band.w - 12,
+                ] {
+                    let pt = TouchPoint::new(px, hint_band.y + hint_band.h / 2);
+                    assert!(map.swallows_swipe_at(pt));
+                    assert_eq!(
+                        map.route_gesture(GestureEvent::Tap {
+                            contact,
+                            start: pt,
+                            end: pt,
+                        }),
+                        None
+                    );
+                    assert_eq!(
+                        map.route_gesture(GestureEvent::LongPress {
+                            contact,
+                            start: pt,
+                            current: pt,
+                        }),
+                        None
+                    );
+                    for dir in [
+                        SwipeDirection::Up,
+                        SwipeDirection::Down,
+                        SwipeDirection::Left,
+                        SwipeDirection::Right,
+                    ] {
+                        assert_eq!(
+                            map.route_gesture(GestureEvent::Swipe {
+                                contact,
+                                direction: dir,
+                                start: pt,
+                                end: pt,
+                            }),
+                            None
+                        );
+                    }
+                }
+            }
+
+            // Unusable reading surface suppresses hint even when frontlight_available == true.
+            let mut unusable = app_core::ReaderState::boot()
+                .with_input_model(UiInputModel::TouchFirst)
+                .with_frontlight_available(true);
+            unusable.book_id = app_core::FIRST_SD_BOOK_ID;
+            unusable.active_book_epoch = Some(unusable.catalog_epoch);
+            unusable.sd_page_count = 40;
+            unusable.sd_chapter_count = 4;
+            unusable.orientation = app_orientation(orientation);
+            unusable.view = AppView::Reading;
+            unusable.reading_overlay = ReadingOverlay::TouchHub;
+            unusable.unreadable_book = Some(unusable.book_id);
+            let req_unusable = unusable.render_request(app_core::RenderKind::Page);
+            let usable_hub = ReadingHubModel {
+                book_title: "Unreadable",
+                chapter_title: "",
+                custom_font_name: "",
+                chapter_index: 0,
+                chapter_count: Some(4),
+                page_current: None,
+                page_total: None,
+                can_prev_chapter: false,
+                can_next_chapter: false,
+                place_pending: false,
+                build_percent: None,
+            };
+            fb.set_frame(crate::app_render::fb_frame(req_unusable.orientation));
+            fb.clear(true);
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                req_unusable,
+                &usable_hub,
+                &mut map,
+            );
+            assert_eq!(map.len(), 9);
+            assert!(!map.edge_slide_enabled);
         }
     }
 }

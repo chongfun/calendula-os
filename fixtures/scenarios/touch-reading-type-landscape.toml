@@ -87,17 +87,17 @@ x = 400
 y = 240
 advance_ms = 40
 
-# Tap Aa inside Reading Hub (x=490, y=460 hits both X4 and X3 landscape).
+# Tap Aa inside Reading Hub (x=490, y=420 hits both X4 and X3 landscape).
 [[steps]]
 touch = "down"
 x = 490
-y = 460
+y = 420
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 490
-y = 460
+y = 420
 advance_ms = 40
 
 [expect]
