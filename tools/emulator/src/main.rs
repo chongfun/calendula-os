@@ -9374,7 +9374,11 @@ mod tests {
     #[test]
     fn touch_hub_frontlight_hint_inert_slides_and_gating_across_orientations() {
         use app_core::{
-            touch::{TouchPoint, UiAction},
+            touch::{
+                GestureEvent,
+                SwipeDirection::{Down, Left, Right, Up},
+                TouchPoint, UiAction,
+            },
             DisplayOrientation, ReadingOverlay,
         };
 
@@ -9383,8 +9387,9 @@ mod tests {
             *clock += 20;
             emu.touch_move((sx + ex) / 2, (sy + ey) / 2, *clock);
             *clock += 20;
-            emu.touch_up(Some((ex, ey)), *clock);
+            let event = emu.touch_up(Some((ex, ey)), *clock);
             *clock += 60;
+            event
         };
 
         for orientation in [
@@ -9453,22 +9458,42 @@ mod tests {
             let w0 = emu.state().frontlight_warmth;
             let page0 = emu.state().page;
 
-            // Attempted taps, vertical edge slides (left & right ends), horizontal swipes,
-            // and downward-dominant diagonals starting inside the hint band must all be inert.
+            // Recognized taps and swipes starting inside the hint must be inert,
+            // including attempted vertical edge slides at both ends of the band.
             let left_x = hint_rect.x + 12;
             let mid_x = hint_rect.x + hint_rect.w / 2;
             let right_x = hint_rect.x + hint_rect.w - 12;
-            for (sx, sy, ex, ey) in [
-                (mid_x, hint_cy, mid_x, hint_cy),
-                (left_x, hint_cy, left_x, hint_cy.saturating_sub(80)),
-                (left_x, hint_cy, left_x, hint_cy + 80),
-                (right_x, hint_cy, right_x, hint_cy.saturating_sub(80)),
-                (right_x, hint_cy, right_x, hint_cy + 80),
-                (mid_x + 40, hint_cy, mid_x.saturating_sub(50), hint_cy),
-                (mid_x.saturating_sub(40), hint_cy, mid_x + 50, hint_cy),
-                (mid_x, hint_cy, mid_x + 20, hint_cy + 90),
+            // Start near the top of the hint: its center is less than one swipe
+            // threshold from the bottom of the frame, even in portrait.
+            let down_y = hint_rect.y + 4;
+            for (sx, sy, ex, ey, expected) in [
+                (mid_x, hint_cy, mid_x, hint_cy, None),
+                (left_x, hint_cy, left_x, hint_cy - 80, Some(Up)),
+                (left_x, down_y, left_x, down_y + 80, Some(Down)),
+                (right_x, hint_cy, right_x, hint_cy - 80, Some(Up)),
+                (right_x, down_y, right_x, down_y + 80, Some(Down)),
+                (mid_x + 40, hint_cy, mid_x - 50, hint_cy, Some(Left)),
+                (mid_x - 40, hint_cy, mid_x + 50, hint_cy, Some(Right)),
+                (mid_x, down_y, mid_x + 20, down_y + 80, Some(Down)),
             ] {
-                drag(&mut emu, &mut clock, sx, sy, ex, ey);
+                // The landscape hint is too close to the bottom to recognize a
+                // downward swipe. HitMap unit tests cover that routing directly.
+                if expected == Some(Down) && !app_core::is_portrait(orientation) {
+                    continue;
+                }
+                assert!(ey < emu.displayed_hit_map().frame_height);
+                let event = drag(&mut emu, &mut clock, sx, sy, ex, ey);
+                match expected {
+                    Some(direction) => assert!(
+                        matches!(event, Some(GestureEvent::Swipe { direction: actual, .. })
+                            if actual == direction),
+                        "{orientation:?}: expected {direction:?} swipe, got {event:?}"
+                    ),
+                    None => assert!(
+                        matches!(event, Some(GestureEvent::Tap { .. })),
+                        "{orientation:?}: expected tap, got {event:?}"
+                    ),
+                }
                 assert_eq!(emu.refresh_count(), r0);
                 assert_eq!(emu.frontlight_pwm_count(), pwm0);
                 assert_eq!(emu.state().frontlight_brightness, b0);
@@ -9482,7 +9507,7 @@ mod tests {
                 &emu,
                 UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
             );
-            drag(
+            let event = drag(
                 &mut emu,
                 &mut clock,
                 aa_rect.x + aa_rect.w / 2,
@@ -9490,6 +9515,13 @@ mod tests {
                 aa_rect.x + aa_rect.w / 2,
                 aa_rect.y + 100,
             );
+            assert!(matches!(
+                event,
+                Some(GestureEvent::Swipe {
+                    direction: Down,
+                    ..
+                })
+            ));
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
             assert_eq!(emu.state().page, page0);
             assert!(emu.displayed_hit_map().edge_slide_enabled);
