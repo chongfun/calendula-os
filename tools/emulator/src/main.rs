@@ -9555,4 +9555,323 @@ mod tests {
             assert_eq!(emu.displayed_hit_map().len(), 9);
         }
     }
+
+    #[test]
+    fn touch_single_page_lists_hide_counts_and_dividers_preserving_cancel_and_modals() {
+        use app_core::{
+            touch::{HitResult, SwipePolicy, TouchPoint, UiAction},
+            DisplayOrientation, ReadingOverlay,
+        };
+
+        let header_has_count = |emu: &Emulator| -> bool {
+            let fb = emu.framebuffer();
+            let fw = fb.frame_width();
+            let fh = fb.frame_height();
+            let pager_w = if fw < fh { 132usize } else { 180usize };
+            (0..56usize).any(|y| (0..pager_w).any(|x| !fb.pixel(x, y)))
+        };
+        let footer_dividers = |emu: &Emulator| -> (bool, bool) {
+            let fb = emu.framebuffer();
+            let fw = fb.frame_width();
+            let fh = fb.frame_height();
+            let side = if fw < fh { 132usize } else { 180usize };
+            let footer_top = fh - 56;
+            let left_x = side;
+            let right_x = fw - side - 1;
+            let left = ((footer_top + 10)..(footer_top + 46)).any(|y| !fb.pixel(left_x, y));
+            let right = ((footer_top + 10)..(footer_top + 46)).any(|y| !fb.pixel(right_x, y));
+            (left, right)
+        };
+        let assert_footer_contract = |emu: &Emulator, label: &str| {
+            let fw = emu.framebuffer().frame_width() as u16;
+            let fh = emu.framebuffer().frame_height() as u16;
+            let side = if fw < fh { 132u16 } else { 180u16 };
+            let cy = fh - 28;
+            let map = emu.displayed_hit_map();
+            assert!(
+                matches!(
+                    map.hit_test(TouchPoint::new(fw / 2, cy)),
+                    HitResult::Target(t) if t.tap == Some(UiAction::Back)
+                ),
+                "{label}: centered return target missing"
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(side / 2, cy)),
+                HitResult::Miss,
+                "{label}: left side must stay inactive"
+            );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(fw - side / 2, cy)),
+                HitResult::Miss,
+                "{label}: right side must stay inactive"
+            );
+        };
+
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+        ] {
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+            let mut clock = 10u32;
+            emu.state.orientation = orientation;
+            emu.render(app_core::RenderKind::Page);
+            let portrait = app_core::is_portrait(orientation);
+            let lib_vis = app_core::touch_library_visible_rows(portrait) as u16;
+            let fw = emu.framebuffer().frame_width() as u16;
+            let fh = emu.framebuffer().frame_height() as u16;
+            let side = if portrait { 132u16 } else { 180u16 };
+
+            // 1. Empty Library omits count and dividers, keeps centered return target.
+            emu.library_event(LibraryEvent::Scanned {
+                count: 0,
+                catalog_epoch: 1,
+            });
+            let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+            tap_center(&mut emu, lib_btn, &mut clock);
+            assert_eq!(emu.state().view, AppView::Library);
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            assert_footer_contract(&emu, "Empty Library");
+            let r0 = emu.refresh_count();
+            tap_center(
+                &mut emu,
+                display::Rect::new(0, fh - 56, side, 56),
+                &mut clock,
+            );
+            tap_center(
+                &mut emu,
+                display::Rect::new(fw - side, fh - 56, side, 56),
+                &mut clock,
+            );
+            assert_eq!(emu.refresh_count(), r0);
+
+            // 2. Single-page Library with a folder -> enter folder -> single-page folder -> rescan CANCEL -> sheet dismiss.
+            emu.library_event(LibraryEvent::Scanned {
+                count: 2,
+                catalog_epoch: 2,
+            });
+            emu.library_entries = vec![
+                ("Single Book".to_string(), false),
+                ("Shelf".to_string(), true),
+            ];
+            emu.render(app_core::RenderKind::Page);
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            assert_footer_contract(&emu, "Single-page Library");
+
+            // Enter folder ("Shelf", row 1).
+            let folder_row = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 1,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, folder_row, &mut clock);
+            assert!(emu.state().library_depth > 0);
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            assert_footer_contract(&emu, "Single-page Folder");
+
+            // Leave folder via centered UP.
+            let back_rect = find_target_rect(&emu, UiAction::Back);
+            tap_center(&mut emu, back_rect, &mut clock);
+            assert_eq!(emu.state().library_depth, 0);
+
+            // Library rescan while single-page keeps CANCEL in center and omits count/dividers.
+            emu.set_hold_storage(true);
+            let book_row = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, book_row, &mut clock);
+            let req_id = emu
+                .state()
+                .library_browse
+                .request_id()
+                .expect("pick request");
+            emu.library_event(LibraryEvent::Rescanning { request_id: req_id });
+            assert!(emu.state().library_browse.rescanning());
+            assert!(emu.rescan_progress(40));
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            let cancel_rect = find_target_rect(&emu, UiAction::Back);
+            assert_eq!(cancel_rect.x, side);
+            assert_eq!(cancel_rect.w, fw - 2 * side);
+            tap_center(&mut emu, cancel_rect, &mut clock);
+            assert!(!emu.state().library_browse.rescanning());
+            assert!(emu.state().library_browse.request_id().is_none());
+            emu.set_hold_storage(false);
+            emu.library_entries = vec![
+                ("Single Book".to_string(), false),
+                ("Shelf".to_string(), true),
+            ];
+            emu.render(app_core::RenderKind::Page);
+
+            // Long-press book row 0 -> book actions sheet -> tapping empty footer side dismisses modal cleanly.
+            let row0 = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            let rx = row0.x + row0.w / 2;
+            let ry = row0.y + row0.h / 2;
+            emu.touch_down(rx, ry, clock, None);
+            clock += 520;
+            emu.touch_tick(clock);
+            emu.touch_up(Some((rx, ry)), clock + 20);
+            clock += 60;
+            assert!(matches!(
+                emu.state().library_menu,
+                app_core::LibraryMenu::Sheet { .. }
+            ));
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            tap_center(
+                &mut emu,
+                display::Rect::new(0, fh - 56, side, 56),
+                &mut clock,
+            );
+            assert_eq!(emu.state().library_menu, app_core::LibraryMenu::None);
+
+            // 3. Multi-page Library keeps header count and BOTH dividers on page 1 and last page.
+            emu.library_event(LibraryEvent::Scanned {
+                count: lib_vis * 2,
+                catalog_epoch: 4,
+            });
+            assert!(header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (true, true));
+            let next_btn = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_btn, &mut clock);
+            assert!(header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (true, true));
+            assert!(emu
+                .displayed_hit_map()
+                .targets()
+                .iter()
+                .all(|t| t.tap != Some(UiAction::ListPageNext)));
+
+            // 4. Open an SD book with subsections and expand/collapse Contents across the 1-page threshold.
+            let prev_btn = find_target_rect(&emu, UiAction::ListPagePrev);
+            tap_center(&mut emu, prev_btn, &mut clock);
+            let row0 = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 0,
+                    toggle_expand: false,
+                },
+            );
+            tap_center(&mut emu, row0, &mut clock);
+            let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+            let toc_vis = app_core::touch_toc_visible_rows(portrait);
+            let sub_count = 4usize;
+            let parent_count = toc_vis - 1;
+            let total_chapters = (parent_count + sub_count) as u16;
+            let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+            let mut ch_subs = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+            for idx in 1..=sub_count {
+                ch_subs[idx / 8] |= 1 << (idx % 8);
+            }
+            for (i, slot) in ch_pages
+                .iter_mut()
+                .enumerate()
+                .take(usize::from(total_chapters))
+            {
+                *slot = (i as u16) * 2;
+            }
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: emu.state().book_id,
+                pages: u32::from(total_chapters) * 2 + 2,
+                complete: true,
+                chapters: total_chapters,
+                current_chapter: 0,
+                chapter_pages: ch_pages,
+                chapter_subsections: ch_subs,
+                position: Some(0),
+                text_replaced: true,
+                request_tag: open_tag,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+            assert_eq!(emu.state().view, AppView::Reading);
+
+            let hub_btn =
+                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            tap_center(&mut emu, hub_btn, &mut clock);
+            let contents_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Chapters));
+            tap_center(&mut emu, contents_btn, &mut clock);
+            assert_eq!(emu.state().view, AppView::Chapters);
+
+            // Collapsed -> 1 page: count & dividers omitted, sides inert.
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            assert_footer_contract(&emu, "Contents collapsed");
+            assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
+
+            // Expand chapter 0 -> crosses to 2 pages: count & BOTH dividers appear.
+            let expand_btn = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 0,
+                    toggle_expand: true,
+                },
+            );
+            tap_center(&mut emu, expand_btn, &mut clock);
+            assert_eq!(emu.state().chapters_expanded, Some(0));
+            assert!(header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (true, true));
+            let next_toc = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_toc, &mut clock);
+            assert!(header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (true, true));
+            let prev_toc = find_target_rect(&emu, UiAction::ListPagePrev);
+            tap_center(&mut emu, prev_toc, &mut clock);
+
+            // Collapse chapter 0 -> back to 1 page: count & dividers disappear again.
+            let collapse_btn = find_target_rect(
+                &emu,
+                UiAction::ListRow {
+                    view: AppView::Chapters,
+                    row: 0,
+                    toggle_expand: true,
+                },
+            );
+            tap_center(&mut emu, collapse_btn, &mut clock);
+            assert_eq!(emu.state().chapters_expanded, None);
+            assert!(!header_has_count(&emu));
+            assert_eq!(footer_dividers(&emu), (false, false));
+            assert_footer_contract(&emu, "Contents re-collapsed");
+
+            // 5. Settings: portrait is single-page (omits count & dividers);
+            // landscape is 2 pages (keeps count & both dividers on both pages).
+            let to_book = find_target_rect(&emu, UiAction::Back);
+            tap_center(&mut emu, to_book, &mut clock);
+            emu.home_tap();
+            let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            tap_center(&mut emu, settings_btn, &mut clock);
+            assert_eq!(emu.state().view, AppView::Settings);
+            if portrait {
+                assert!(!header_has_count(&emu));
+                assert_eq!(footer_dividers(&emu), (false, false));
+                assert_footer_contract(&emu, "Settings portrait");
+            } else {
+                assert!(header_has_count(&emu));
+                assert_eq!(footer_dividers(&emu), (true, true));
+                let next_set = find_target_rect(&emu, UiAction::ListPageNext);
+                tap_center(&mut emu, next_set, &mut clock);
+                assert!(header_has_count(&emu));
+                assert_eq!(footer_dividers(&emu), (true, true));
+            }
+        }
+    }
 }
