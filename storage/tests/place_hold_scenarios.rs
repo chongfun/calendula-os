@@ -77,6 +77,7 @@ fn clear_first_books_cache(device: &mut Device) {
     }
     device.point_at(FIRST);
     device.press(Button::PagePrevious);
+    device.press(Button::Previous);
     device.press(Button::Confirm);
     device.settle();
     to_home(device);

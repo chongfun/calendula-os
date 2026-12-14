@@ -564,6 +564,7 @@ fn clearing_a_picture_books_cache_takes_its_image_files() {
     device.open_library();
     device.point_at(BOOK);
     device.press(Button::PagePrevious);
+    device.press(Button::Previous);
     device.press(Button::Confirm);
     device.settle();
 

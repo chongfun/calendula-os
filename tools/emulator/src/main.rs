@@ -4681,12 +4681,14 @@ mod tests {
         emu.input(Button::Back);
         assert_eq!(emu.state().view, AppView::Library);
 
-        // Book gutter opens the per-book actions sheet; outside tap dismisses it.
+        // Book gutter opens the per-book actions sheet on the BezelKeys default row; outside tap dismisses it.
         emu.touch_down(20, 118, 500, None);
         emu.touch_up(Some((20, 118)), 540);
         assert_eq!(
             emu.state().library_menu,
-            app_core::LibraryMenu::Sheet { row: 0 }
+            app_core::LibraryMenu::Sheet {
+                row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
         );
         emu.touch_down(200, 118, 600, None);
         emu.touch_up(Some((200, 118)), 640);
@@ -9873,5 +9875,112 @@ mod tests {
                 assert_eq!(footer_dividers(&emu), (true, true));
             }
         }
+    }
+
+    #[test]
+    fn bezel_library_sheet_defaults_to_details_and_preserves_selected_book_identity() {
+        let mut emu = Emulator::boot(None);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 6,
+            catalog_epoch: 1,
+        });
+        emu.input(Button::Back);
+        assert_eq!(emu.state().view, AppView::Library);
+        emu.input(Button::Next);
+        assert_eq!(emu.state().selection, 1);
+
+        // Opening the sheet defaults to Book details (row 1); first Confirm opens Details.
+        emu.input(Button::PagePrevious);
+        assert_eq!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Sheet {
+                row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
+        assert_eq!(emu.state().selection, 1);
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state().library_menu, app_core::LibraryMenu::Details);
+        assert_eq!(emu.state().selection, 1);
+
+        // Closing Details returns to the exact same book selection with no menu open.
+        emu.input(Button::Back);
+        assert_eq!(emu.state().library_menu, app_core::LibraryMenu::None);
+        assert_eq!(emu.state().selection, 1);
+
+        // Cancellation via Back and PagePrevious restores the original selection without issuing storage work.
+        for dismiss in [Button::Back, Button::PagePrevious] {
+            emu.input(Button::PagePrevious);
+            assert_eq!(
+                emu.state().library_menu,
+                app_core::LibraryMenu::Sheet {
+                    row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+                }
+            );
+            emu.input(dismiss);
+            assert_eq!(emu.state().library_menu, app_core::LibraryMenu::None);
+            assert_eq!(emu.state().selection, 1);
+            assert_eq!(emu.state().view, AppView::Library);
+        }
+
+        // Explicit Clear cache selection preserves selected book identity (index 1) across completion and failure.
+        emu.set_hold_storage(true);
+        emu.input(Button::PagePrevious);
+        emu.input(Button::Previous);
+        assert_eq!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Sheet { row: 0 }
+        );
+        let expected_epoch = emu.state().library_browse_epoch;
+        emu.input(Button::Confirm);
+        assert_eq!(
+            emu.last_storage,
+            Some(app_core::StorageCommand::ClearBookCache {
+                request_id: 1,
+                index: 1,
+                browse_epoch: expected_epoch,
+            })
+        );
+        let req_ok = emu.outstanding_request().expect("clear request 1");
+        emu.set_hold_storage(false);
+        emu.library_event(LibraryEvent::CacheCleared {
+            request_id: req_ok,
+            ok: true,
+        });
+        assert_eq!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Done {
+                action: app_core::LibraryAction::ClearCache,
+                ok: true,
+            }
+        );
+        assert_eq!(emu.state().selection, 1);
+
+        // Failure case on the same selected book.
+        emu.set_hold_storage(true);
+        emu.input(Button::PagePrevious);
+        emu.input(Button::Previous);
+        emu.input(Button::Confirm);
+        assert_eq!(
+            emu.last_storage,
+            Some(app_core::StorageCommand::ClearBookCache {
+                request_id: 2,
+                index: 1,
+                browse_epoch: expected_epoch,
+            })
+        );
+        let req_fail = emu.outstanding_request().expect("clear request 2");
+        emu.set_hold_storage(false);
+        emu.library_event(LibraryEvent::CacheCleared {
+            request_id: req_fail,
+            ok: false,
+        });
+        assert_eq!(
+            emu.state().library_menu,
+            app_core::LibraryMenu::Done {
+                action: app_core::LibraryAction::ClearCache,
+                ok: false,
+            }
+        );
+        assert_eq!(emu.state().selection, 1);
     }
 }

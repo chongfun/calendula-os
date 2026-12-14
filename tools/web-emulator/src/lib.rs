@@ -2718,11 +2718,25 @@ mod tests {
         let mut emu = booted();
         emu.input(Button::Back, 3000.0);
         emu.input(Button::PagePrevious, 3100.0);
-        assert!(
-            matches!(emu.state.library_menu, app_core::LibraryMenu::Sheet { .. }),
-            "every shelf row is a book, so each has the actions sheet"
+        assert_eq!(
+            emu.state.library_menu,
+            app_core::LibraryMenu::Sheet {
+                row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            },
+            "every shelf row is a book, so each opens the sheet on Book details"
         );
-        emu.input(Button::Confirm, 3200.0);
+        emu.input(Button::Confirm, 3150.0);
+        assert_eq!(emu.state.library_menu, app_core::LibraryMenu::Details);
+        emu.input(Button::Back, 3180.0);
+        assert_eq!(emu.state.library_menu, app_core::LibraryMenu::None);
+
+        emu.input(Button::PagePrevious, 3200.0);
+        emu.input(Button::Previous, 3220.0);
+        assert_eq!(
+            emu.state.library_menu,
+            app_core::LibraryMenu::Sheet { row: 0 }
+        );
+        emu.input(Button::Confirm, 3250.0);
         assert!(matches!(
             emu.state.library_menu,
             app_core::LibraryMenu::Done { ok: true, .. }

@@ -1,5 +1,6 @@
-# "Book details" on the per-book actions sheet opens a read-only page for
-# the selected row, with one close key. The emulator's rows carry no catalog
+# "Book details" is selected by default when opening the per-book actions
+# sheet under BezelKeys, so a first Confirm opens the read-only page for the
+# selected row with one close key. The emulator's rows carry no catalog
 # metadata or file name, so the page shows only the title.
 
 [[steps]]
@@ -14,9 +15,6 @@ button = "Next"
 
 [[steps]]
 button = "PagePrevious"
-
-[[steps]]
-button = "Next"
 
 [[steps]]
 button = "Confirm"

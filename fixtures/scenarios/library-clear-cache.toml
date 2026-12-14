@@ -1,6 +1,6 @@
-# Confirming "Clear cache" on the per-book actions sheet executes it —
-# the sheet pick was the deliberate step, so no second question — and
-# settles into the "cache cleared" footer note.
+# Explicitly selecting "Clear cache" on the per-book actions sheet and
+# confirming executes it — the sheet pick was the deliberate step, so no
+# second question — and settles into the "cache cleared" footer note.
 
 [[steps]]
 button = "Back"
@@ -14,6 +14,9 @@ button = "Next"
 
 [[steps]]
 button = "PagePrevious"
+
+[[steps]]
+button = "Previous"
 
 [[steps]]
 button = "Confirm"

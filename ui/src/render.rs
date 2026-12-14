@@ -792,7 +792,9 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
             y += ROW_STEP;
             continue;
         };
-        if abs == selected_index {
+        if abs == selected_index
+            && !matches!(shell.library_menu, app_core::LibraryMenu::Sheet { .. })
+        {
             selection_arrow(fb, layout, y);
         }
         // A folder wears a trailing separator, the way it does on a computer.
@@ -901,12 +903,20 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
         y += ROW_STEP;
     }
 
-    // The actions sheet overlays the list; the footer carries a running
-    // action's progress and its settled notes. The selection arrow above
-    // still names the book being acted on.
+    // The actions sheet overlays the list; while it is open, only the sheet's
+    // own cursor is shown and its heading names the selected book (the list
+    // arrow reappears when the sheet closes). The footer carries a running
+    // action's progress and its settled notes.
     if let app_core::LibraryMenu::Sheet { row } = shell.library_menu {
+        let mut joined = [0u8; JOINED_TITLE_BYTES];
         let selected_name = selected_entry
-            .map(|entry| entry.name)
+            .map(|entry| {
+                if entry.is_folder {
+                    entry.name
+                } else {
+                    joined_title(entry, &mut joined).0
+                }
+            })
             .unwrap_or("this book");
         let mut no_hit_map = None;
         render_library_sheet(
@@ -1152,16 +1162,15 @@ fn render_library_sheet(
         );
     }
     let text_x = x0 + 24;
-    draw_text_truncated(
+    draw_end_truncated(
         fb,
         literata_small(FontStyle::Italic),
         title,
         text_x,
-        top + 32,
-        (x1 - x0 - 48) as usize,
-        false,
+        top + 29,
+        (x1 - x0 - 48).max(0) as usize,
     );
-    hline(fb, x0 + 12, top + LIBRARY_SHEET_HEADER_H - 4, x1 - x0 - 24);
+    hline(fb, x0 + 12, top + LIBRARY_SHEET_HEADER_H - 1, x1 - x0 - 24);
     let cursor = row as usize % actions.len().max(1);
     for (index, action) in actions.iter().enumerate() {
         let y = top + LIBRARY_SHEET_HEADER_H + 32 + LIBRARY_SHEET_ROW_H * index as i16;
@@ -6375,5 +6384,237 @@ mod tests {
             .targets()
             .iter()
             .any(|t| matches!(t.tap, Some(UiAction::ListPagePrev | UiAction::ListPageNext))));
+    }
+
+    fn has_black_pixel_in_rect(fb: &Framebuffer, x0: i16, y0: i16, x1: i16, y1: i16) -> bool {
+        (y0.max(0)..y1.max(0))
+            .any(|y| (x0.max(0)..x1.max(0)).any(|x| !fb.pixel(x as usize, y as usize)))
+    }
+
+    #[test]
+    fn library_sheet_hides_background_arrow_selects_details_and_restores_list_arrow() {
+        let entries = [
+            crate::UiLibraryRow {
+                name: "Book One",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+            crate::UiLibraryRow {
+                name: "Selected Book",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+            crate::UiLibraryRow {
+                name: "Book Three",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+            crate::UiLibraryRow {
+                name: "Book Four",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+            crate::UiLibraryRow {
+                name: "Book Five",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+            crate::UiLibraryRow {
+                name: "Book Six",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            },
+        ];
+
+        for orientation in [
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let row1_y = FIRST_ROW_Y + ROW_STEP;
+            let arrow_x = layout.selection_x();
+            let base = UiShell {
+                view: UiView::Library,
+                library_status: UiLibraryStatus::Ready,
+                library_entries: &entries,
+                library_total: entries.len() as u16,
+                selection: 1,
+                library_move_pending: false,
+                library_rescanning: false,
+                library_menu: app_core::LibraryMenu::None,
+                ..rescan_shell(orientation, None)
+            };
+
+            let mut fb_none = Framebuffer::new();
+            fb_none.set_frame(frame_for(orientation));
+            render_shell(&mut fb_none, &base);
+            assert!(
+                has_black_pixel_in_rect(&fb_none, arrow_x, row1_y - 20, arrow_x + 20, row1_y + 4),
+                "{orientation:?}: resting Library must draw the selection arrow on row 1"
+            );
+
+            let with_sheet = UiShell {
+                library_menu: app_core::LibraryMenu::Sheet {
+                    row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW,
+                },
+                ..base
+            };
+            let mut fb_sheet = Framebuffer::new();
+            fb_sheet.set_frame(frame_for(orientation));
+            render_shell(&mut fb_sheet, &with_sheet);
+            assert!(
+                !has_black_pixel_in_rect(&fb_sheet, arrow_x, row1_y - 20, arrow_x + 20, row1_y + 4),
+                "{orientation:?}: open sheet must hide the background Library selection arrow"
+            );
+
+            // Only sheet row 1 (Book details) carries the cursor; row 0 (Clear cache) is blank.
+            let sheet_h = LIBRARY_SHEET_HEADER_H
+                + LIBRARY_SHEET_ROW_H * app_core::LIBRARY_ACTIONS.len() as i16
+                + LIBRARY_SHEET_PAD;
+            let sheet_bottom = layout.footer_y() - 16;
+            let sheet_top = sheet_bottom - sheet_h;
+            let sheet_text_x = (layout.content_x - 8) + 24;
+            let row0_y = sheet_top + LIBRARY_SHEET_HEADER_H + 32;
+            let row1_sheet_y = row0_y + LIBRARY_SHEET_ROW_H;
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb_sheet,
+                    sheet_text_x,
+                    row0_y - 18,
+                    sheet_text_x + 24,
+                    row0_y + 4
+                ),
+                "{orientation:?}: Clear cache row must not show the cursor on open"
+            );
+            assert!(
+                has_black_pixel_in_rect(
+                    &fb_sheet,
+                    sheet_text_x,
+                    row1_sheet_y - 18,
+                    sheet_text_x + 24,
+                    row1_sheet_y + 4
+                ),
+                "{orientation:?}: Book details row must show the sheet cursor on open"
+            );
+            assert!(
+                has_black_pixel_in_rect(
+                    &fb_sheet,
+                    sheet_text_x,
+                    sheet_top + 10,
+                    layout.content_right,
+                    sheet_top + LIBRARY_SHEET_HEADER_H - 6
+                ),
+                "{orientation:?}: sheet heading must draw the selected book name"
+            );
+
+            let mut fb_restored = Framebuffer::new();
+            fb_restored.set_frame(frame_for(orientation));
+            render_shell(&mut fb_restored, &base);
+            assert_eq!(
+                fb_restored.bytes(),
+                fb_none.bytes(),
+                "{orientation:?}: dismissing the sheet must restore the original list selection frame"
+            );
+        }
+    }
+
+    #[test]
+    fn library_sheet_header_spacing_and_long_title_truncation() {
+        let entries = [crate::UiLibraryRow {
+            name: "The Extraordinary Typographical Journey of Pergamon, Geography, and",
+            is_folder: false,
+            series: "",
+            title_suffix: "and Mythmaking",
+            title_len: 80,
+            volume: "",
+            file_name: "",
+        }];
+
+        for orientation in [
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let shell = UiShell {
+                view: UiView::Library,
+                library_status: UiLibraryStatus::Ready,
+                library_entries: &entries,
+                library_total: 1,
+                selection: 0,
+                library_move_pending: false,
+                library_rescanning: false,
+                library_menu: app_core::LibraryMenu::Sheet {
+                    row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW,
+                },
+                ..rescan_shell(orientation, None)
+            };
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame_for(orientation));
+            render_shell(&mut fb, &shell);
+
+            let sheet_h = LIBRARY_SHEET_HEADER_H
+                + LIBRARY_SHEET_ROW_H * app_core::LIBRARY_ACTIONS.len() as i16
+                + LIBRARY_SHEET_PAD;
+            let sheet_bottom = layout.footer_y() - 16;
+            let top = sheet_bottom - sheet_h;
+            let x0 = layout.content_x - 8;
+            let x1 = layout.content_right + 8;
+            let text_x = x0 + 24;
+            let text_end = x1 - 24;
+            let divider_y = top + LIBRARY_SHEET_HEADER_H - 1;
+
+            // Title ink stays within [top + 12, divider_y - 10] (room above and below descenders),
+            // and leaves a clean right margin before the border.
+            assert!(
+                has_black_pixel_in_rect(&fb, text_x, top + 12, text_end, divider_y - 9),
+                "{orientation:?}: long title should render inside the header area"
+            );
+            assert!(
+                !has_black_pixel_in_rect(&fb, x0 + 2, top + 2, x1 - 2, top + 12),
+                "{orientation:?}: header needs clear breathing room below top border"
+            );
+            assert!(
+                !has_black_pixel_in_rect(&fb, x0 + 2, divider_y - 9, x1 - 2, divider_y),
+                "{orientation:?}: header needs clear breathing room above divider (even with descenders)"
+            );
+            assert!(
+                has_black_pixel_in_rect(&fb, x0 + 12, divider_y, x1 - 12, divider_y + 1),
+                "{orientation:?}: header divider line should render at expected y"
+            );
+            assert!(
+                !has_black_pixel_in_rect(&fb, x0 + 2, divider_y + 1, x1 - 2, divider_y + 12),
+                "{orientation:?}: action rows need clear breathing room below divider"
+            );
+            assert!(
+                !has_black_pixel_in_rect(&fb, text_end, top + 2, x1 - 2, divider_y),
+                "{orientation:?}: truncated long title must preserve right inner margin"
+            );
+        }
     }
 }
