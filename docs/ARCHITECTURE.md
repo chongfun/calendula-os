@@ -2293,10 +2293,14 @@ when it fits and stopping at the terminal page. Repeat ticks that arrive
 during a list repaint are dropped so a slow SD read cannot queue extra
 jumps. The SD listing and TOC windows use the same viewport start as the
 renderer. Contents counts visible chapters, including subsections of the
-expanded chapter, shows `"page-back expands sections"` /
-`"page-back collapses sections"` in the footer only when `PagePrevious`
-can expand or collapse the selected branch, and waits for the list load
-before accepting a navigation or chapter choice.
+expanded chapter, marks the active reading chapter in bold independently
+of the selection arrow (showing both when they coincide, and leaving the
+bold mark on the original chapter without transferring it when the cursor
+moves, scrolls off screen, or collapses its parent), shows
+`"page-back expands sections"` / `"page-back collapses sections"` in the
+footer only when `PagePrevious` can expand or collapse the selected
+branch, and waits for the list load before accepting a navigation or
+chapter choice.
 
 Every surface renders in one hold, so `Home`, `Library`, and `Settings` share
 the reading posture rather than rotating independently. Calendula boots into

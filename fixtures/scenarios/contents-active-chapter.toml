@@ -1,0 +1,52 @@
+# BezelKeys portrait Contents with an active subsection (bold) and the cursor
+# moved to a long-titled chapter (selection arrow).
+chapter_titles = [
+  "Preface",
+  "Part I: Foundations",
+  "Sustained Observation in Quiet Light",
+  "Notes on Timing and Refresh",
+  "A Remarkably Long Chapter Title That Truncates Cleanly Before the Dot Leader",
+  "Part II: Field Notes",
+  "Morning Notes",
+  "Evening Notes",
+  "Epilogue",
+]
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 9
+chapter = 2
+page = 15
+chapter_pages = [0, 11, 13, 21, 34, 48, 50, 62, 79]
+chapter_subsections = [2, 3, 6, 7]
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[expect]
+view = "Chapters"
+orientation = "portrait-left"
+book_id = 2
+chapter = 2
+selection = 4

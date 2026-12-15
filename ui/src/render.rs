@@ -2234,7 +2234,7 @@ fn render_chapters(
                 selection_arrow(fb, layout, y);
                 selected_chapter_drawn = true;
             }
-            draw_toc_row(fb, layout, item, c, y);
+            draw_toc_row(fb, layout, item, c, y, c == shell.chapter as usize);
             #[cfg(feature = "touch-ui")]
             if let Some(sink) = hit_map.as_mut() {
                 let (content_x0, content_x1) = content_x_span(layout);
@@ -2915,8 +2915,13 @@ fn draw_toc_row(
     item: &UiTocItem<'_>,
     index: usize,
     y: i16,
+    active: bool,
 ) {
-    let body = literata(FontStyle::Regular);
+    let body = literata(if active {
+        FontStyle::Bold
+    } else {
+        FontStyle::Regular
+    });
     let indent = layout.content_x + (item.level.saturating_sub(1) as i16 * 18);
     let mut title_x = indent;
     if item.has_subsections {
@@ -2925,7 +2930,7 @@ fn draw_toc_row(
         } else {
             "\u{25b6} "
         };
-        title_x = draw_text(fb, body, chevron, indent, y, false);
+        title_x = draw_text(fb, literata(FontStyle::Regular), chevron, indent, y, false);
     }
     let mut numbered = [0u8; 32];
     let title = if item.title.is_empty() {
@@ -7012,6 +7017,516 @@ mod tests {
                 !orphan_has_hint_ink,
                 "orphaned leading subsection must omit collapse hint in {:?}",
                 orientation
+            );
+        }
+    }
+
+    #[test]
+    fn bezel_contents_marks_active_chapter_bold_independently_of_cursor() {
+        let mut sub_bits = [0u8; 8];
+        for idx in [2usize, 3] {
+            sub_bits[idx / 8] |= 1 << (idx % 8);
+        }
+        let chapters = [
+            UiTocItem {
+                title: "Preface",
+                level: 1,
+                page: 1,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 0,
+            },
+            UiTocItem {
+                title: "Part I: Foundations",
+                level: 1,
+                page: 5,
+                has_subsections: true,
+                expanded: false,
+                is_subsection: false,
+                chapter: 1,
+            },
+            UiTocItem {
+                title: "Sustained Observation",
+                level: 2,
+                page: 14,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: true,
+                chapter: 2,
+            },
+            UiTocItem {
+                title: "Notes on Timing",
+                level: 2,
+                page: 22,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: true,
+                chapter: 3,
+            },
+            UiTocItem {
+                title:
+                    "A Remarkably Long Chapter Title That Truncates Cleanly Before the Dot Leader",
+                level: 1,
+                page: 35,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 4,
+            },
+            UiTocItem {
+                title: "Epilogue Without Page",
+                level: 1,
+                page: 0,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 5,
+            },
+        ];
+
+        let row_rect_matches = |a: &Framebuffer, b: &Framebuffer, x0: i16, x1: i16, y: i16| {
+            let y0 = (y - 24).max(0) as usize;
+            let y1 = (y + 8).max(0) as usize;
+            let x0 = x0.max(0) as usize;
+            let x1 = x1.max(0) as usize;
+            (y0..y1).all(|py| (x0..x1).all(|px| a.pixel(px, py) == b.pixel(px, py)))
+        };
+        let row_arrow_bounds = |layout: ShellLayout| -> (i16, i16) {
+            if layout.mirrored {
+                (layout.content_right + 2, layout.content_right + 50)
+            } else {
+                ((layout.selection_x() - 4).max(0), layout.content_x)
+            }
+        };
+
+        for orientation in [
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let frame = frame_for(orientation);
+            let (arrow_x0, arrow_x1) = row_arrow_bounds(layout);
+            let mut fb = Framebuffer::new();
+            let mut fb_ref = Framebuffer::new();
+            fb.set_frame(frame);
+            fb_ref.set_frame(frame);
+
+            // 1. Coinciding active and selected (chapter == selection == 0):
+            // row 0 has both selection arrow and bold text; row 1 stays regular.
+            let coinciding = UiShell {
+                view: UiView::Chapters,
+                chapter: 0,
+                selection: 0,
+                chapters: &chapters,
+                chapters_total: chapters.len() as u16,
+                chapters_expanded: None,
+                chapter_subsections: &sub_bits,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb, &coinciding);
+            assert!(
+                has_black_pixel_in_rect(&fb, arrow_x0, FIRST_ROW_Y - 22, arrow_x1, FIRST_ROW_Y + 6),
+                "{orientation:?}: coinciding row must draw selection arrow"
+            );
+
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[0], 0, FIRST_ROW_Y, true);
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y
+                ),
+                "{orientation:?}: coinciding active row must render bold"
+            );
+
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[0], 0, FIRST_ROW_Y, false);
+            assert!(
+                !row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y
+                ),
+                "{orientation:?}: bold active row must differ from regular row"
+            );
+
+            fb_ref.clear(true);
+            draw_toc_row(
+                &mut fb_ref,
+                layout,
+                &chapters[1],
+                1,
+                FIRST_ROW_Y + TOC_ROW_STEP,
+                false,
+            );
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y + TOC_ROW_STEP,
+                ),
+                "{orientation:?}: inactive row must remain regular"
+            );
+
+            // 2. Distinct active and selected (active chapter 0, cursor on chapter 4):
+            // chapter 0 is bold without arrow; chapter 4 (visible row 2) has arrow and regular ink.
+            let distinct = UiShell {
+                chapter: 0,
+                selection: 4,
+                ..coinciding
+            };
+            render_shell(&mut fb, &distinct);
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    arrow_x0,
+                    FIRST_ROW_Y - 22,
+                    arrow_x1,
+                    FIRST_ROW_Y + 6
+                ),
+                "{orientation:?}: active-only row must not draw selection arrow"
+            );
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[0], 0, FIRST_ROW_Y, true);
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y
+                ),
+                "{orientation:?}: active-only row must remain bold when cursor moves away"
+            );
+            let row2_y = FIRST_ROW_Y + 2 * TOC_ROW_STEP;
+            assert!(
+                has_black_pixel_in_rect(&fb, arrow_x0, row2_y - 22, arrow_x1, row2_y + 6),
+                "{orientation:?}: selected row must draw selection arrow"
+            );
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[4], 4, row2_y, false);
+            assert!(
+                row_rect_matches(&fb, &fb_ref, layout.content_x, layout.content_right, row2_y),
+                "{orientation:?}: selected-only row must stay regular weight"
+            );
+
+            // 3. Active subsection (chapter == 2, parent 1 expanded, cursor on chapter 4):
+            // parent 1 keeps ▼ in regular weight; subsection 2 is indented +18px and bold;
+            // selected row 4 keeps arrow and regular weight.
+            let mut expanded_chapters = chapters;
+            expanded_chapters[1].expanded = true;
+            let active_sub = UiShell {
+                chapter: 2,
+                selection: 4,
+                chapters: &expanded_chapters,
+                chapters_expanded: Some(1),
+                ..coinciding
+            };
+            render_shell(&mut fb, &active_sub);
+            let parent_y = FIRST_ROW_Y + TOC_ROW_STEP;
+            let sub_y = FIRST_ROW_Y + 2 * TOC_ROW_STEP;
+            let row4_y = FIRST_ROW_Y + 4 * TOC_ROW_STEP;
+            fb_ref.clear(true);
+            draw_toc_row(
+                &mut fb_ref,
+                layout,
+                &expanded_chapters[1],
+                1,
+                parent_y,
+                false,
+            );
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    parent_y
+                ),
+                "{orientation:?}: expanded parent of active subsection must stay regular"
+            );
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_x,
+                    sub_y - 22,
+                    layout.content_x + 17,
+                    sub_y + 6
+                ),
+                "{orientation:?}: active subsection must preserve +18px indentation"
+            );
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[2], 2, sub_y, true);
+            assert!(
+                row_rect_matches(&fb, &fb_ref, layout.content_x, layout.content_right, sub_y),
+                "{orientation:?}: active subsection must render bold with dot leader and bold page"
+            );
+            assert!(
+                has_black_pixel_in_rect(&fb, arrow_x0, row4_y - 22, arrow_x1, row4_y + 6),
+                "{orientation:?}: selected row after expanded branch must draw selection arrow"
+            );
+
+            // 4. Collapsed parent of active subsection (chapter == 2, chapters_expanded == None):
+            // parent 1 keeps ▶ and regular weight (does not inherit bold from hidden child).
+            let collapsed_parent = UiShell {
+                chapter: 2,
+                selection: 1,
+                chapters_expanded: None,
+                ..coinciding
+            };
+            render_shell(&mut fb, &collapsed_parent);
+            fb_ref.clear(true);
+            draw_toc_row(&mut fb_ref, layout, &chapters[1], 1, parent_y, false);
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    parent_y
+                ),
+                "{orientation:?}: collapsed parent of active subsection must not inherit bold"
+            );
+
+            // 5. Active parent with subsections (collapsed and expanded):
+            // chevron uses regular metrics/glyphs while title and page are bold.
+            for expanded in [false, true] {
+                let slice = if expanded {
+                    &expanded_chapters
+                } else {
+                    &chapters
+                };
+                let active_parent = UiShell {
+                    chapter: 1,
+                    selection: 0,
+                    chapters: slice,
+                    chapters_expanded: expanded.then_some(1),
+                    ..coinciding
+                };
+                render_shell(&mut fb, &active_parent);
+                let chevron = if expanded { "\u{25bc} " } else { "\u{25b6} " };
+                let chev_w = measure_text(literata(FontStyle::Regular), chevron) as i16;
+                fb_ref.clear(true);
+                draw_text(
+                    &mut fb_ref,
+                    literata(FontStyle::Regular),
+                    chevron,
+                    layout.content_x,
+                    parent_y,
+                    false,
+                );
+                assert!(
+                    row_rect_matches(
+                        &fb,
+                        &fb_ref,
+                        layout.content_x,
+                        layout.content_x + chev_w - 2,
+                        parent_y,
+                    ),
+                    "{orientation:?}: active parent chevron (expanded={expanded}) must stay Regular"
+                );
+                fb_ref.clear(true);
+                draw_toc_row(&mut fb_ref, layout, &slice[1], 1, parent_y, true);
+                assert!(
+                    row_rect_matches(&fb, &fb_ref, layout.content_x, layout.content_right, parent_y),
+                    "{orientation:?}: active parent title and page must be bold (expanded={expanded})"
+                );
+            }
+
+            // 6. Long title on active row and active subsection + page == 0 active row:
+            // truncation uses bold metrics, preserves dot-leader gap, and emits no ink past content_right.
+            let long_active = UiShell {
+                chapter: 4,
+                selection: 0,
+                chapters_expanded: None,
+                ..coinciding
+            };
+            render_shell(&mut fb, &long_active);
+            let row_long_y = FIRST_ROW_Y + 2 * TOC_ROW_STEP;
+            let bold = literata(FontStyle::Bold);
+            let page_str = "35";
+            let page_w = measure_text(bold, page_str) as i16;
+            let title_max = (layout.content_right - layout.content_x - page_w - 40).max(40) as u16;
+            let shown = fit_text(bold, chapters[4].title, title_max);
+            let shown_w = measure_text(bold, shown) as i16;
+            assert!(
+                shown.len() < chapters[4].title.len(),
+                "{orientation:?}: test title must actually truncate"
+            );
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_x + shown_w + 1,
+                    row_long_y - 22,
+                    layout.content_x + shown_w + 15,
+                    row_long_y + 6,
+                ),
+                "{orientation:?}: bold long title must leave clean gap before dot leaders"
+            );
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_right - page_w - 13,
+                    row_long_y - 22,
+                    layout.content_right - page_w - 1,
+                    row_long_y + 6,
+                ),
+                "{orientation:?}: dot leaders must stop cleanly before bold page number"
+            );
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_right + 1,
+                    row_long_y - 22,
+                    layout.content_right + 20,
+                    row_long_y + 6,
+                ),
+                "{orientation:?}: active row must not overflow past content_right"
+            );
+
+            // Long active subsection (indented +18px) and page == 0 active row.
+            let long_sub = [
+                UiTocItem {
+                    title: "Parent",
+                    level: 1,
+                    page: 1,
+                    has_subsections: true,
+                    expanded: true,
+                    is_subsection: false,
+                    chapter: 0,
+                },
+                UiTocItem {
+                    title: "A Remarkably Long Active Subsection Title That Truncates Cleanly Before the Dot Leader",
+                    level: 2,
+                    page: 14,
+                    has_subsections: false,
+                    expanded: false,
+                    is_subsection: true,
+                    chapter: 1,
+                },
+                UiTocItem {
+                    title: "Epilogue Without Page That Also Has Plenty Of Words To Clip Cleanly At Right Edge",
+                    level: 1,
+                    page: 0,
+                    has_subsections: false,
+                    expanded: false,
+                    is_subsection: false,
+                    chapter: 2,
+                },
+            ];
+            let long_sub_bits = [0b0000_0010u8];
+            let long_sub_shell = UiShell {
+                chapter: 1,
+                selection: 0,
+                chapters: &long_sub,
+                chapters_total: long_sub.len() as u16,
+                chapters_expanded: Some(0),
+                chapter_subsections: &long_sub_bits,
+                ..coinciding
+            };
+            render_shell(&mut fb, &long_sub_shell);
+            fb_ref.clear(true);
+            draw_toc_row(
+                &mut fb_ref,
+                layout,
+                &long_sub[1],
+                1,
+                FIRST_ROW_Y + TOC_ROW_STEP,
+                true,
+            );
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y + TOC_ROW_STEP,
+                ),
+                "{orientation:?}: long active subsection must match bold indented row"
+            );
+            assert!(
+                !has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_right + 1,
+                    FIRST_ROW_Y + TOC_ROW_STEP - 22,
+                    layout.content_right + 20,
+                    FIRST_ROW_Y + TOC_ROW_STEP + 6,
+                ),
+                "{orientation:?}: long active subsection must not overflow content_right"
+            );
+
+            let page_zero_shell = UiShell {
+                chapter: 2,
+                selection: 0,
+                chapters_expanded: None,
+                ..long_sub_shell
+            };
+            render_shell(&mut fb, &page_zero_shell);
+            fb_ref.clear(true);
+            draw_toc_row(
+                &mut fb_ref,
+                layout,
+                &long_sub[2],
+                2,
+                FIRST_ROW_Y + TOC_ROW_STEP,
+                true,
+            );
+            assert!(
+                row_rect_matches(
+                    &fb,
+                    &fb_ref,
+                    layout.content_x,
+                    layout.content_right,
+                    FIRST_ROW_Y + TOC_ROW_STEP,
+                ),
+                "{orientation:?}: active page==0 row must render bold truncated title"
+            );
+
+            // 7. Active chapter scrolled off screen: no visible row is bold.
+            let many_chapters: Vec<UiTocItem<'static>> = (0..24)
+                .map(|c| UiTocItem {
+                    title: "",
+                    level: 1,
+                    page: (c + 1) as u32,
+                    has_subsections: false,
+                    expanded: false,
+                    is_subsection: false,
+                    chapter: c as u16,
+                })
+                .collect();
+            let scrolled_off = UiShell {
+                view: UiView::Chapters,
+                chapter: 0,
+                selection: 18,
+                chapters: &many_chapters,
+                chapters_total: many_chapters.len() as u16,
+                chapters_expanded: None,
+                chapter_subsections: &[],
+                ..rescan_shell(orientation, None)
+            };
+            let mut fb_none_active = Framebuffer::new();
+            fb_none_active.set_frame(frame);
+            render_shell(
+                &mut fb_none_active,
+                &UiShell {
+                    chapter: u16::MAX,
+                    ..scrolled_off
+                },
+            );
+            render_shell(&mut fb, &scrolled_off);
+            assert_eq!(
+                fb.bytes(),
+                fb_none_active.bytes(),
+                "{orientation:?}: when active chapter scrolls off screen, no visible row becomes bold"
             );
         }
     }

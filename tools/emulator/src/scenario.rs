@@ -34,6 +34,9 @@ pub struct Scenario {
     /// Optional scenario-wide custom font availability (`true` | `false`).
     #[serde(default)]
     custom_font: Option<bool>,
+    /// Optional chapter titles for SD book Contents rendering.
+    #[serde(default)]
+    chapter_titles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +61,8 @@ struct Step {
     chapters: Option<u16>,
     chapter: Option<u16>,
     page: Option<u32>,
+    chapter_pages: Option<Vec<u16>>,
+    chapter_subsections: Option<Vec<u16>>,
     request_tag: Option<u16>,
     sync: Option<String>,
     ip: Option<[u8; 4]>,
@@ -146,6 +151,7 @@ impl Scenario {
     /// separately by [`Self::assert`].
     pub fn run(&self, emu: &mut Emulator) -> Result<(), String> {
         emu.set_hold_storage(self.hold_storage);
+        emu.set_chapter_titles(self.chapter_titles.clone());
         if let Some(enabled) = self.edge_slide {
             let mut cfg = emu.touch_config();
             cfg.edge_slide_enabled = enabled;
@@ -658,14 +664,38 @@ fn parse_library_event(
                 Some((jb, tag)) if jb == book_id => tag,
                 _ => 0,
             });
+            let mut chapter_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+            if let Some(pages) = &step.chapter_pages {
+                if pages.len() > app_core::MAX_SD_CHAPTERS {
+                    return Err(format!(
+                        "chapter_pages length {} exceeds MAX_SD_CHAPTERS ({})",
+                        pages.len(),
+                        app_core::MAX_SD_CHAPTERS
+                    ));
+                }
+                chapter_pages[..pages.len()].copy_from_slice(pages);
+            }
+            let mut chapter_subsections = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+            if let Some(subs) = &step.chapter_subsections {
+                for &idx in subs {
+                    let idx = usize::from(idx);
+                    if idx >= app_core::MAX_SD_CHAPTER_SUBSECTIONS {
+                        return Err(format!(
+                            "chapter_subsections index {idx} exceeds MAX_SD_CHAPTER_SUBSECTIONS ({})",
+                            app_core::MAX_SD_CHAPTER_SUBSECTIONS
+                        ));
+                    }
+                    chapter_subsections[idx / 8] |= 1 << (idx % 8);
+                }
+            }
             Ok(LibraryEvent::Loaded {
                 book_id,
                 pages: step.pages.unwrap_or(1),
                 complete: step.complete.unwrap_or(true),
                 chapters: step.chapters.unwrap_or(1),
                 current_chapter: step.chapter.unwrap_or(0),
-                chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
-                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                chapter_pages,
+                chapter_subsections,
                 // A scenario that names a page stands in for a resume or a chapter
                 // jump, where the storage task picks where the reader lands;
                 // otherwise the scripted state's own page stands.
