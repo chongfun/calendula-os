@@ -62,11 +62,12 @@ pub fn render_request_with_hit_map(
     request: app_core::RenderRequest,
     library_entries: &[(String, bool)],
     library_folder: &str,
+    chapter_titles: &[String],
     hit_map: &mut HitMap,
 ) {
     let rows = library_rows(library_entries);
     let sd_toc = (request.view == app_core::AppView::Chapters)
-        .then(|| sd_chapter_storage(state, request))
+        .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
     let model = demo_model(state, request, &rows, library_folder, &sd_toc);
     render_shared_request(fb, request, &model, hit_map);
@@ -107,15 +108,16 @@ pub fn render_sleep(
 }
 
 struct SdTocStorage<'a> {
-    chapters: Vec<UiTocItem<'static>>,
+    chapters: Vec<UiTocItem<'a>>,
     chapters_total: u16,
     chapter_subsections: &'a [u8],
 }
 
-fn sd_chapter_storage(
-    state: &app_core::ReaderState,
+fn sd_chapter_storage<'a>(
+    state: &'a app_core::ReaderState,
     request: app_core::RenderRequest,
-) -> Option<SdTocStorage<'_>> {
+    chapter_titles: &'a [String],
+) -> Option<SdTocStorage<'a>> {
     if !app_core::ReaderSource::from_book_id(request.book_id).is_sd() {
         return None;
     }
@@ -132,7 +134,7 @@ fn sd_chapter_storage(
             .map(|p| u32::from(p) + 1)
             .unwrap_or(0);
         chapters.push(UiTocItem {
-            title: "",
+            title: chapter_titles.get(c).map(String::as_str).unwrap_or(""),
             level: if is_subsection { 2 } else { 1 },
             page,
             has_subsections,
@@ -352,6 +354,7 @@ mod tests {
             state.render_request(app_core::RenderKind::Page),
             &[(String::from("SD Book 1"), false)],
             "",
+            &[],
             &mut hit_map,
         );
         assert_eq!(
@@ -367,7 +370,7 @@ mod tests {
         // dynamically (Chapter 17, Chapter 18, ...).
         state.sd_chapter_count = 18;
         let request = state.render_request(app_core::RenderKind::Page);
-        let toc = sd_chapter_storage(&state, request).expect("sd chapters");
+        let toc = sd_chapter_storage(&state, request, &[]).expect("sd chapters");
         assert_eq!(toc.chapters.len(), 18);
         assert!(toc.chapters[16].title.is_empty());
         assert!(toc.chapters[17].title.is_empty());
@@ -377,7 +380,7 @@ mod tests {
         state.sd_chapter_count = (app_core::MAX_SD_CHAPTERS + 1) as u16;
         state.sd_chapter_pages[1] = 9;
         let request = state.render_request(app_core::RenderKind::Page);
-        let toc = sd_chapter_storage(&state, request).expect("sd chapters");
+        let toc = sd_chapter_storage(&state, request, &[]).expect("sd chapters");
         assert_eq!(toc.chapters[0].page, 1);
         assert_eq!(toc.chapters[1].page, 10);
         assert_eq!(toc.chapters[app_core::MAX_SD_CHAPTERS].page, 0);

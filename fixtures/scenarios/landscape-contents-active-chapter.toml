@@ -1,0 +1,80 @@
+# BezelKeys landscape Contents with a long active subsection (bold) and the
+# cursor moved to a collapsed parent chapter (selection arrow + expand hint).
+chapter_titles = [
+  "Preface",
+  "Part I: Foundations",
+  "A Remarkably Long Active Subsection Title That Truncates Cleanly Before the Dot Leader",
+  "Notes on Timing and Refresh",
+  "Interlude",
+  "Part II: Field Notes",
+  "Morning Notes",
+  "Evening Notes",
+  "Epilogue",
+]
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+# Switch orientation to landscape-bottom in Settings, then return to Library.
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 9
+chapter = 2
+page = 15
+chapter_pages = [0, 11, 13, 21, 34, 48, 50, 62, 79]
+chapter_subsections = [2, 3, 6, 7]
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[expect]
+view = "Chapters"
+orientation = "landscape-bottom"
+book_id = 2
+chapter = 2
+selection = 5

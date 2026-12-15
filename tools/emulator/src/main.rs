@@ -283,6 +283,8 @@ pub struct Emulator {
     /// The Library list the scenario is showing: the name of each row and
     /// whether it is a folder, books first the way the firmware lists them.
     library_entries: Vec<(String, bool)>,
+    /// Optional chapter titles for SD book Contents rendering.
+    chapter_titles: Vec<String>,
     /// The folder being shown, empty at the library root.
     library_folder: String,
     /// The listing a folder was entered from, and the row it was entered on,
@@ -381,6 +383,7 @@ impl Emulator {
             sleeping: false,
             _sd_root: sd_root,
             library_entries: Vec::new(),
+            chapter_titles: Vec::new(),
             library_folder: String::new(),
             library_parent: Vec::new(),
             library_root_counts: (0, 0),
@@ -430,6 +433,10 @@ impl Emulator {
 
     pub fn set_custom_font_available(&mut self, available: bool) {
         self.state.custom_font_available = available;
+    }
+
+    pub fn set_chapter_titles(&mut self, titles: Vec<String>) {
+        self.chapter_titles = titles;
     }
 
     pub fn set_frontlight_available(&mut self, available: bool) {
@@ -2066,6 +2073,7 @@ impl Emulator {
                 request,
                 &self.library_entries,
                 &self.library_folder,
+                &self.chapter_titles,
                 &mut self.displayed_hit_map,
             );
         }
@@ -10291,6 +10299,361 @@ mod tests {
             press(&mut emu, Button::PagePrevious);
             assert_eq!(emu.state().selection, 3);
             assert_eq!(emu.state().chapters_expanded, None);
+        }
+    }
+
+    #[test]
+    fn bezel_contents_active_chapter_persists_across_cursor_collapse_scroll_back_and_confirm() {
+        use app_core::{DisplayOrientation, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS};
+
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let portrait = matches!(orientation, DisplayOrientation::PortraitButtonsLeft);
+            let chapters: u16 = 24;
+            let mut chapter_pages = [0u16; MAX_SD_CHAPTERS];
+            for (idx, p) in chapter_pages[..usize::from(chapters)]
+                .iter_mut()
+                .enumerate()
+            {
+                *p = (idx * 4) as u16;
+            }
+            let mut chapter_subsections = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
+            // Chapter 1 is a parent owning subsections 2 and 3.
+            for idx in [2usize, 3] {
+                chapter_subsections[idx / 8] |= 1 << (idx % 8);
+            }
+            let mut chapter_titles: Vec<String> = (0..chapters)
+                .map(|c| match c {
+                    0 => String::from("Preface"),
+                    1 => String::from("Part I: Foundations"),
+                    2 => String::from("Sustained Observation"),
+                    3 => String::from("Notes on Timing"),
+                    4 => String::from(
+                        "A Remarkably Long Chapter Title That Truncates Cleanly Before the Dot Leader",
+                    ),
+                    _ => format!("Chapter {}", c + 1),
+                })
+                .collect();
+
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+            emu.set_chapter_titles(core::mem::take(&mut chapter_titles));
+            emu.state.orientation = orientation;
+            emu.render(app_core::RenderKind::Page);
+            emu.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: app_core::ReaderSource::sd(0).book_id(),
+                pages: 120,
+                complete: true,
+                chapters,
+                current_chapter: 2,
+                chapter_pages,
+                chapter_subsections,
+                position: Some(15),
+                text_replaced: true,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+
+            let press = |emu: &mut Emulator, logical: Button| {
+                let physical = app_core::orient_button(orientation, Some(logical)).unwrap();
+                emu.input(physical);
+            };
+            let repeat = |emu: &mut Emulator, logical: Button| {
+                let physical = app_core::orient_button(orientation, Some(logical)).unwrap();
+                emu.repeat_button(physical);
+            };
+
+            let enter_chapters = |emu: &mut Emulator| {
+                for _ in 0..4 {
+                    if emu.state().view == AppView::Chapters {
+                        break;
+                    }
+                    press(emu, Button::Confirm);
+                }
+                assert_eq!(emu.state().view, AppView::Chapters);
+                emu.library_event(LibraryEvent::ChaptersLoaded {
+                    request_id: 1,
+                    book_id: app_core::ReaderSource::sd(0).book_id(),
+                    pages: 120,
+                    complete: true,
+                    chapters,
+                    current_chapter: emu.state().chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                });
+            };
+
+            let (content_left, content_right) = if portrait {
+                (44usize, display::fb::FbFrame::Portrait.width() - 36)
+            } else if matches!(orientation, DisplayOrientation::LandscapeButtonsTop) {
+                (display::WIDTH - 740, display::WIDTH - 210)
+            } else {
+                (210usize, 740usize)
+            };
+            let (arrow_x0, arrow_x1) =
+                if matches!(orientation, DisplayOrientation::LandscapeButtonsTop) {
+                    (content_right + 2, content_right + 50)
+                } else {
+                    (content_left.saturating_sub(36), content_left)
+                };
+            let row_body_pixels = |fb: &display::fb::Framebuffer, row: usize| -> Vec<bool> {
+                let baseline = 118 + row * 36;
+                let y0 = baseline.saturating_sub(24);
+                let y1 = baseline + 8;
+                (y0..y1)
+                    .flat_map(|y| (content_left..content_right).map(move |x| fb.pixel(x, y)))
+                    .collect()
+            };
+            let row_after_chevron_pixels = |fb: &display::fb::Framebuffer,
+                                            row: usize|
+             -> Vec<bool> {
+                let baseline = 118 + row * 36;
+                let y0 = baseline.saturating_sub(24);
+                let y1 = baseline + 8;
+                (y0..y1)
+                    .flat_map(|y| ((content_left + 24)..content_right).map(move |x| fb.pixel(x, y)))
+                    .collect()
+            };
+            let row_has_arrow = |fb: &display::fb::Framebuffer, row: usize| -> bool {
+                let baseline = 118 + row * 36;
+                let y0 = baseline.saturating_sub(22);
+                let y1 = baseline + 6;
+                (y0..y1).any(|y| (arrow_x0..arrow_x1).any(|x| !fb.pixel(x, y)))
+            };
+
+            // 1. Open Contents while reading subsection 2: parent 1 expands,
+            // both arrow and bold land on subsection 2 (row 2).
+            enter_chapters(&mut emu);
+            assert_eq!(emu.state().chapter, 2);
+            assert_eq!(emu.state().selection, 2);
+            assert_eq!(emu.state().chapters_expanded, Some(1));
+            assert!(row_has_arrow(emu.framebuffer(), 2));
+            let bold_sub2_row = row_body_pixels(emu.framebuffer(), 2);
+            let regular_parent1_after_chevron = row_after_chevron_pixels(emu.framebuffer(), 1);
+            let regular_ch4_row = row_body_pixels(emu.framebuffer(), 4);
+
+            // 2. Move cursor to chapter 4: chapter stays 2, bold remains on row 2,
+            // arrow moves to row 4 (which stays regular).
+            press(&mut emu, Button::Next);
+            press(&mut emu, Button::Next);
+            assert_eq!(emu.state().chapter, 2);
+            assert_eq!(emu.state().selection, 4);
+            assert!(!row_has_arrow(emu.framebuffer(), 2));
+            assert!(row_has_arrow(emu.framebuffer(), 4));
+            assert_eq!(
+                row_body_pixels(emu.framebuffer(), 2),
+                bold_sub2_row,
+                "{orientation:?}: moving cursor must leave bold reading mark on subsection 2"
+            );
+            assert_eq!(
+                row_body_pixels(emu.framebuffer(), 4),
+                regular_ch4_row,
+                "{orientation:?}: selected row must stay regular"
+            );
+
+            // 3. Move back to subsection 2 and collapse parent 1:
+            // chapter stays 2, parent 1 gets arrow and remains regular (not bold).
+            press(&mut emu, Button::Previous);
+            press(&mut emu, Button::Previous);
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, None);
+            assert_eq!(emu.state().chapter, 2);
+            assert_eq!(emu.state().selection, 1);
+            assert!(row_has_arrow(emu.framebuffer(), 1));
+            assert_eq!(
+                row_after_chevron_pixels(emu.framebuffer(), 1),
+                regular_parent1_after_chevron,
+                "{orientation:?}: collapsing parent must not transfer bold mark to parent"
+            );
+
+            // 4. Re-expand parent 1 and page onto page 2 so subsection 2 scrolls off screen:
+            // chapter stays 2 and no visible row on page 2 is bold.
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, Some(1));
+            repeat(&mut emu, Button::Next);
+            assert_eq!(emu.state().chapter, 2);
+            let scrolled = emu.state();
+            assert!(
+                scrolled
+                    .resolve_visible_chapter_row(emu.ctx, 0)
+                    .is_some_and(|chapter| chapter > scrolled.chapter),
+                "{orientation:?}: active chapter must be before the visible window"
+            );
+
+            // Render the same viewport with an out-of-range active chapter.
+            // Every visible row must match, including its title and page number.
+            let mut regular_frame = display::fb::Framebuffer::new();
+            let mut hit_map = HitMap::EMPTY;
+            let mut request = scrolled.render_request(app_core::RenderKind::Page);
+            request.chapter = u16::MAX;
+            crate::render::render_request_with_hit_map(
+                &mut regular_frame,
+                &scrolled,
+                request,
+                &emu.library_entries,
+                &emu.library_folder,
+                &emu.chapter_titles,
+                &mut hit_map,
+            );
+            assert_eq!(
+                emu.framebuffer().bytes(),
+                regular_frame.bytes(),
+                "{orientation:?}: no visible chapter may inherit the off-screen bold mark"
+            );
+
+            // 5. Back without jump returns to Reading at chapter 2, page 15 via ExtendSection;
+            // reopening Contents restores parent 1 expanded with both arrow and bold on subsection 2.
+            let before_back = emu.state();
+            press(&mut emu, Button::Back);
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().chapter, 2);
+            assert_eq!(emu.state().page, 15);
+            assert!(matches!(
+                app_core::storage_command_for_transition(&before_back, &emu.state(), 1),
+                Some(StorageCommand::ExtendSection { chapter: 2, .. })
+            ));
+
+            enter_chapters(&mut emu);
+            assert_eq!(emu.state().chapter, 2);
+            assert_eq!(emu.state().selection, 2);
+            assert_eq!(emu.state().chapters_expanded, Some(1));
+            assert!(row_has_arrow(emu.framebuffer(), 2));
+            assert_eq!(row_body_pixels(emu.framebuffer(), 2), bold_sub2_row);
+
+            // 6. Move to chapter 4 and Confirm -> jumps to chapter 4; reopen Contents ->
+            // chapter 4 has both arrow and bold, moving away keeps bold on chapter 4,
+            // and expanding parent 1 shows old subsection 2 is now regular.
+            press(&mut emu, Button::Next);
+            press(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, 4);
+            let before_confirm = emu.state();
+            press(&mut emu, Button::Confirm);
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().chapter, 4);
+            assert!(matches!(
+                app_core::storage_command_for_transition(&before_confirm, &emu.state(), 2),
+                Some(StorageCommand::JumpChapter {
+                    chapter: 4,
+                    origin_chapter: 2,
+                    origin_page: 15,
+                    ..
+                })
+            ));
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: app_core::ReaderSource::sd(0).book_id(),
+                pages: 120,
+                complete: true,
+                chapters,
+                current_chapter: 4,
+                chapter_pages,
+                chapter_subsections,
+                position: Some(16),
+                text_replaced: true,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+
+            enter_chapters(&mut emu);
+            assert_eq!(emu.state().chapter, 4);
+            assert_eq!(emu.state().selection, 4);
+            assert_eq!(emu.state().chapters_expanded, None);
+            // With parent 1 collapsed, chapter 4 is at visible row 2.
+            assert!(row_has_arrow(emu.framebuffer(), 2));
+            let bold_ch4_row = row_body_pixels(emu.framebuffer(), 2);
+            assert_ne!(
+                bold_ch4_row, regular_ch4_row,
+                "{orientation:?}: newly active chapter 4 must render bold"
+            );
+
+            press(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, 1);
+            assert!(row_has_arrow(emu.framebuffer(), 1));
+            assert!(!row_has_arrow(emu.framebuffer(), 2));
+            assert_eq!(
+                row_body_pixels(emu.framebuffer(), 2),
+                bold_ch4_row,
+                "{orientation:?}: bold mark stays on chapter 4 after cursor moves to parent 1"
+            );
+
+            // Expand parent 1: old subsection 2 is now regular, while chapter 4 shifts to row 4
+            // and stays bold.
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, Some(1));
+            assert_ne!(
+                row_body_pixels(emu.framebuffer(), 2),
+                bold_sub2_row,
+                "{orientation:?}: previous chapter 2 is no longer bold after jumping to chapter 4"
+            );
+            assert_eq!(
+                row_body_pixels(emu.framebuffer(), 4),
+                bold_ch4_row,
+                "{orientation:?}: active chapter 4 stays bold when parent 1 expands"
+            );
+
+            // Also verify Back without jump and Confirm + reopen on the built-in book.
+            let mut builtin = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+            builtin.state.orientation = orientation;
+            builtin.render(app_core::RenderKind::Page);
+            let b_press = |emu: &mut Emulator, logical: Button| {
+                let physical = app_core::orient_button(orientation, Some(logical)).unwrap();
+                emu.input(physical);
+            };
+            b_press(&mut builtin, Button::Confirm); // Home -> Reading (ch 0)
+            for _ in 0..4 {
+                if builtin.state().view == AppView::Chapters {
+                    break;
+                }
+                b_press(&mut builtin, Button::Confirm);
+            }
+            assert_eq!(builtin.state().view, AppView::Chapters);
+            assert_eq!(builtin.state().chapter, 0);
+            assert_eq!(builtin.state().selection, 0);
+            let builtin_bold_row0 = row_body_pixels(builtin.framebuffer(), 0);
+            let builtin_reg_row2 = row_body_pixels(builtin.framebuffer(), 2);
+
+            b_press(&mut builtin, Button::Next);
+            b_press(&mut builtin, Button::Next);
+            assert_eq!(builtin.state().selection, 2);
+            assert_eq!(builtin.state().chapter, 0);
+            assert_eq!(row_body_pixels(builtin.framebuffer(), 0), builtin_bold_row0);
+            assert_eq!(row_body_pixels(builtin.framebuffer(), 2), builtin_reg_row2);
+
+            b_press(&mut builtin, Button::Back);
+            assert_eq!(builtin.state().view, AppView::Reading);
+            assert_eq!(builtin.state().chapter, 0);
+            for _ in 0..4 {
+                if builtin.state().view == AppView::Chapters {
+                    break;
+                }
+                b_press(&mut builtin, Button::Confirm);
+            }
+            assert_eq!(builtin.state().view, AppView::Chapters);
+            assert_eq!(builtin.state().selection, 0);
+            assert_eq!(row_body_pixels(builtin.framebuffer(), 0), builtin_bold_row0);
+
+            b_press(&mut builtin, Button::Next);
+            b_press(&mut builtin, Button::Next);
+            b_press(&mut builtin, Button::Confirm);
+            assert_eq!(builtin.state().view, AppView::Reading);
+            assert_eq!(builtin.state().chapter, 2);
+            for _ in 0..4 {
+                if builtin.state().view == AppView::Chapters {
+                    break;
+                }
+                b_press(&mut builtin, Button::Confirm);
+            }
+            assert_eq!(builtin.state().view, AppView::Chapters);
+            assert_eq!(builtin.state().selection, 2);
+            assert_ne!(row_body_pixels(builtin.framebuffer(), 2), builtin_reg_row2);
+            assert_ne!(row_body_pixels(builtin.framebuffer(), 0), builtin_bold_row0);
         }
     }
 }
