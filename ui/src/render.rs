@@ -6544,6 +6544,105 @@ mod tests {
     }
 
     #[test]
+    fn library_sheet_heading_draws_joined_title_and_ellipsis() {
+        // Wide glyphs force an overflow even in landscape. The short split
+        // title exercises suffix reconstruction without any display truncation.
+        let long_title = "W".repeat(64);
+        let split_title = "The Typographical Journey";
+        let cases = [
+            (
+                crate::UiLibraryRow {
+                    name: &long_title,
+                    is_folder: false,
+                    series: "",
+                    title_suffix: "",
+                    title_len: 64,
+                    volume: "",
+                    file_name: "",
+                },
+                long_title.as_str(),
+                true,
+            ),
+            (
+                crate::UiLibraryRow {
+                    name: "The Typographical",
+                    is_folder: false,
+                    series: "",
+                    title_suffix: "cal Journey",
+                    title_len: split_title.len() as u8,
+                    volume: "",
+                    file_name: "",
+                },
+                split_title,
+                false,
+            ),
+        ];
+        let font = literata_small(FontStyle::Italic);
+        for orientation in [
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let sheet_h = LIBRARY_SHEET_HEADER_H
+                + LIBRARY_SHEET_ROW_H * app_core::LIBRARY_ACTIONS.len() as i16
+                + LIBRARY_SHEET_PAD;
+            let top = layout.footer_y() - 16 - sheet_h;
+            let x0 = layout.content_x - 8;
+            let x1 = layout.content_right + 8;
+            let max_w = (x1 - x0 - 48) as u16;
+            let divider_y = top + LIBRARY_SHEET_HEADER_H - 1;
+
+            for (entry, title, should_cut) in &cases {
+                let shell = UiShell {
+                    view: UiView::Library,
+                    library_status: UiLibraryStatus::Ready,
+                    library_entries: core::slice::from_ref(entry),
+                    library_total: 1,
+                    selection: 0,
+                    library_move_pending: false,
+                    library_rescanning: false,
+                    library_menu: app_core::LibraryMenu::Sheet {
+                        row: app_core::BEZEL_LIBRARY_SHEET_DEFAULT_ROW,
+                    },
+                    ..rescan_shell(orientation, None)
+                };
+                let mut actual = Framebuffer::new();
+                actual.set_frame(frame_for(orientation));
+                render_shell(&mut actual, &shell);
+
+                // Build the expected heading from the known complete title,
+                // not joined_title or render_library_sheet. Draw the omission
+                // glyph explicitly so a silent glyph cut cannot pass.
+                let (shown, cut) = end_truncated(font, title, max_w);
+                assert_eq!(
+                    cut, *should_cut,
+                    "{orientation:?}: fixture must exercise its intended path"
+                );
+                let mut expected = Framebuffer::new();
+                expected.set_frame(frame_for(orientation));
+                expected.clear(true);
+                let end = draw_text(&mut expected, font, shown, x0 + 24, top + 29, false);
+                if *should_cut {
+                    draw_text(&mut expected, font, OMISSION, end, top + 29, false);
+                }
+
+                // Compare just the heading interior: no sheet borders,
+                // divider, underlying list, or action cursor.
+                for y in top + 2..divider_y {
+                    for x in x0 + 2..x1 - 2 {
+                        assert_eq!(
+                            actual.pixel(x as usize, y as usize),
+                            expected.pixel(x as usize, y as usize),
+                            "{orientation:?}: heading for {title:?} differs at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn library_sheet_header_spacing_and_long_title_truncation() {
         let entries = [crate::UiLibraryRow {
             name: "The Extraordinary Typographical Journey of Pergamon, Geography, and",
