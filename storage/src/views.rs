@@ -516,7 +516,10 @@ fn fill_chapters<'a>(
         // Calculate visible items across the complete logical TOC
         let mut visible_total = 0usize;
         let mut selected_visible = 0usize;
+        let mut expanded_parent_visible = None;
+        let mut expanded_children = 0usize;
         let mut current_parent = None;
+        let selection = request.selection as usize;
         for c in 0..total {
             let is_sub = sd_library.is_chapter_subsection(c);
             if !is_sub {
@@ -526,7 +529,14 @@ fn fill_chapters<'a>(
                 || (request.chapters_expanded.is_some()
                     && request.chapters_expanded == current_parent);
             if is_vis {
-                if c <= request.selection as usize {
+                if request.chapters_expanded == Some(c as u16) && !is_sub {
+                    expanded_parent_visible = Some(visible_total);
+                } else if expanded_parent_visible.is_some()
+                    && current_parent == request.chapters_expanded
+                {
+                    expanded_children += 1;
+                }
+                if c <= selection {
                     selected_visible = visible_total;
                 }
                 visible_total += 1;
@@ -535,6 +545,7 @@ fn fill_chapters<'a>(
 
         let portrait = app_core::is_portrait(request.orientation);
         let selected = selected_visible.min(visible_total.saturating_sub(1));
+        let expanded_branch = expanded_parent_visible.map(|parent| (parent, expanded_children));
         #[cfg(feature = "touch-ui")]
         let (start_visible, max_rows) = if request.input_model == app_core::UiInputModel::TouchFirst
         {
@@ -548,15 +559,19 @@ fn fill_chapters<'a>(
                 rows,
             )
         } else {
-            (
-                ui::render::toc_scroll_start(selected, visible_total, portrait),
+            app_core::bezel_toc_viewport(
+                selected,
+                visible_total,
                 ui::render::toc_visible_rows(portrait),
+                expanded_branch,
             )
         };
         #[cfg(not(feature = "touch-ui"))]
-        let (start_visible, max_rows) = (
-            ui::render::toc_scroll_start(selected, visible_total, portrait),
+        let (start_visible, max_rows) = app_core::bezel_toc_viewport(
+            selected,
+            visible_total,
             ui::render::toc_visible_rows(portrait),
+            expanded_branch,
         );
         let end_visible = (start_visible + max_rows).min(visible_total);
 

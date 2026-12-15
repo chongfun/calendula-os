@@ -1960,9 +1960,16 @@ pub fn ensure_toc_window(
     }
     let mut visible_total = 0usize;
     let mut selected_visible = 0usize;
+    let mut expanded_parent_visible = None;
+    let mut expanded_children = 0usize;
     let mut current_parent = None;
     for c in 0..total {
         if is_toc_chapter_visible(library, c, &mut current_parent, chapters_expanded) {
+            if chapters_expanded == Some(c as u16) && !library.is_chapter_subsection(c) {
+                expanded_parent_visible = Some(visible_total);
+            } else if expanded_parent_visible.is_some() && current_parent == chapters_expanded {
+                expanded_children += 1;
+            }
             if c <= selection {
                 selected_visible = visible_total;
             }
@@ -1974,8 +1981,12 @@ pub fn ensure_toc_window(
     }
 
     let selected = selected_visible.min(visible_total - 1);
-    let start_visible = ui::render::toc_scroll_start(selected, visible_total, portrait);
-    let max_rows = ui::render::toc_visible_rows(portrait);
+    let (start_visible, max_rows) = app_core::bezel_toc_viewport(
+        selected,
+        visible_total,
+        ui::render::toc_visible_rows(portrait),
+        expanded_parent_visible.map(|parent| (parent, expanded_children)),
+    );
     ensure_toc_viewport_with_total(
         card,
         library,

@@ -2279,15 +2279,24 @@ The firmware now has the e-reader surfaces as explicit app state:
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 
-In BezelKeys Library and Contents, each screen starts at an aligned
-visible-row boundary. A short navigation press moves one row and wraps at
-the ends. A held navigation key moves one screen per repeat, keeping the
-cursor row when it fits and stopping at the terminal page. Repeat ticks
-that arrive during a list repaint are dropped so a slow SD read cannot
-queue extra jumps. The SD listing and TOC windows use the same page
-boundaries as the renderer. The TOC counts visible chapters, including
-subsections of the expanded chapter, and waits for the list load before
-accepting a navigation or chapter choice.
+In BezelKeys Library and Contents, each screen normally starts at an
+aligned visible-row boundary. Expanding a parent chapter in Contents
+shifts the page containing that parent only as far as needed to keep it
+visible while revealing its subsections (up to `rows - 1` children).
+While that branch remains expanded, earlier full pages stay aligned and
+subsequent pages follow the shifted boundary, with a short page immediately
+before it if necessary. The displayed page stays fixed while the cursor
+moves within it. Collapsing the branch restores the aligned boundaries. A short navigation press moves one row and wraps at the
+ends.
+A held navigation key moves one screen per repeat, keeping the cursor row
+when it fits and stopping at the terminal page. Repeat ticks that arrive
+during a list repaint are dropped so a slow SD read cannot queue extra
+jumps. The SD listing and TOC windows use the same viewport start as the
+renderer. Contents counts visible chapters, including subsections of the
+expanded chapter, shows `"page-back expands sections"` /
+`"page-back collapses sections"` in the footer only when `PagePrevious`
+can expand or collapse the selected branch, and waits for the list load
+before accepting a navigation or chapter choice.
 
 Every surface renders in one hold, so `Home`, `Library`, and `Settings` share
 the reading posture rather than rotating independently. Calendula boots into

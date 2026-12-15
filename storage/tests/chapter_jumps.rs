@@ -1512,3 +1512,131 @@ fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
     assert_eq!(woken.app.chapter, 2);
     assert_eq!(woken.app.page, 7);
 }
+
+#[test]
+fn bezel_expand_crossing_toc_window_keeps_selected_chapter_and_loads_children() {
+    let card = Card::blank();
+    card.put(HOME, &epub("Window Expand Book", 280, 9));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.choose(BOOK);
+    device.settle();
+
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Chapters);
+
+    // Shape TOC into:
+    // - Branch 0: parent 0 with subsections 1..=241
+    // - Top-level chapters 242..=254 (13 chapters)
+    // - Branch 255: parent 255 (at portrait last row 14 when branch 0 is collapsed, and at
+    //   the 256-entry TOC_WINDOW_CAPACITY boundary!) with subsections 256..=259
+    // - Top-level chapters 260..=279
+    let mut subs = [0u8; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8];
+    for ch in 1..=241 {
+        subs[ch / 8] |= 1 << (ch % 8);
+        device.store.set_chapter_subsection(ch, true);
+    }
+    for ch in 256..=259 {
+        subs[ch / 8] |= 1 << (ch % 8);
+        device.store.set_chapter_subsection(ch, true);
+    }
+    device.app.sd_chapter_subsections = subs;
+
+    for portrait in [true, false] {
+        device.app.orientation = if portrait {
+            app_core::DisplayOrientation::PortraitButtonsLeft
+        } else {
+            app_core::DisplayOrientation::LandscapeButtonsBottom
+        };
+
+        // Start with branch 0 expanded and window at 0..256 (so 256..=259 are NOT loaded).
+        device.app.chapters_expanded = Some(0);
+        device.app.selection = 0;
+        assert!(storage::book_build::ensure_toc_window(
+            &mut device.card,
+            &mut device.store,
+            0,
+            0,
+            Some(0),
+            portrait,
+        ));
+        assert!(device.store.toc_record_loaded(0));
+        assert!(!device.store.toc_record_loaded(256));
+
+        // Move selection to chapter 255 (in landscape, chapter 255 is also past row 8; in portrait,
+        // once branch 0 collapses, chapter 255 is visible ordinal 14 = last row!).
+        device.app.selection = 255;
+        device.press(Button::PagePrevious);
+        assert_eq!(
+            device.app.chapters_expanded,
+            Some(255),
+            "closing branch 0 and opening branch 255 must keep selection at 255"
+        );
+        assert_eq!(device.app.selection, 255);
+
+        // Moving onto an already-visible child must retain the shifted window.
+        for selection in [255, 256] {
+            device.app.selection = selection;
+            assert!(storage::book_build::ensure_toc_window(
+                &mut device.card,
+                &mut device.store,
+                0,
+                usize::from(device.app.selection),
+                device.app.chapters_expanded,
+                portrait,
+            ));
+            for ch in 255..=259 {
+                assert!(
+                    device.store.toc_record_loaded(ch),
+                    "portrait={portrait}: revealed chapter/child {ch} must be loaded across 256 boundary"
+                );
+            }
+
+            let request = device.app.render_request(app_core::RenderKind::Page);
+            let mut library_entries = [ui::UiLibraryRow {
+                name: "",
+                is_folder: false,
+                series: "",
+                title_suffix: "",
+                title_len: 0,
+                volume: "",
+                file_name: "",
+            }; reader_cache::store::LIBRARY_WINDOW];
+            let mut chapters = [ui::UiTocItem {
+                title: "",
+                level: 1,
+                page: 0,
+                has_subsections: false,
+                expanded: false,
+                is_subsection: false,
+                chapter: 0,
+            }; storage::views::MAX_UI_CHAPTERS];
+            let model =
+                storage::views::ui_model(request, &device.store, &mut library_entries, &mut chapters);
+
+            let find_title = |ch: u16| -> Option<&str> {
+                model
+                    .chapters
+                    .iter()
+                    .find(|item| item.chapter == ch)
+                    .map(|item| item.title)
+            };
+            assert_eq!(find_title(255), Some("Chapter 256"));
+            assert_eq!(find_title(256), Some("Chapter 257"));
+            assert_eq!(find_title(259), Some("Chapter 260"));
+        }
+        device.app.selection = 255;
+        // Verify Confirm still opens the selected parent chapter 255.
+        let before_confirm = device.app;
+        device.app = device.app.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            app_core::InputEvent::button(Button::Confirm),
+        );
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.chapter, 255);
+        device.app = before_confirm;
+    }
+}

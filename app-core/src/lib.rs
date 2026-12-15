@@ -147,6 +147,98 @@ pub const fn aligned_page_start(anchor: usize, total: usize, rows: usize) -> usi
     (clamped / rows) * rows
 }
 
+/// Starting visible ordinal for a BezelKeys Contents viewport.
+///
+/// Normally snaps to an aligned `rows`-sized page containing `selection`.
+/// When `selection` is an expanded parent with `expanded_children > 0`,
+/// shifts down just enough to reveal its children (up to `rows - 1` so the
+/// selected parent stays visible).
+pub const fn toc_scroll_start_with_children(
+    selection: usize,
+    total: usize,
+    rows: usize,
+    expanded_children: usize,
+) -> usize {
+    let base = aligned_page_start(selection, total, rows);
+    if expanded_children == 0 || total == 0 || rows <= 1 {
+        return base;
+    }
+    let clamped = if selection < total {
+        selection
+    } else {
+        total - 1
+    };
+    let reveal_children = if expanded_children < rows - 1 {
+        expanded_children
+    } else {
+        rows - 1
+    };
+    let last_wanted = clamped + reveal_children;
+    let last_clamped = if last_wanted < total {
+        last_wanted
+    } else {
+        total - 1
+    };
+    let min_start = (last_clamped + 1).saturating_sub(rows);
+    if min_start > base {
+        min_start
+    } else {
+        base
+    }
+}
+
+/// Return the start and actual row count of the BezelKeys Contents page.
+/// The expanded branch anchors the shifted page for as long as it is open.
+/// Keep earlier pages aligned, shortening the page just before the shifted
+/// one if necessary. Subsequent pages follow the shifted boundary, so moving
+/// within any displayed page does not change its rows.
+/// The branch tuple contains its visible parent ordinal and child count.
+pub fn bezel_toc_viewport(
+    selection: usize,
+    total: usize,
+    rows: usize,
+    expanded_branch: Option<(usize, usize)>,
+) -> (usize, usize) {
+    if total == 0 || rows == 0 {
+        return (0, 0);
+    }
+    let selection = selection.min(total - 1);
+    let anchor = expanded_branch
+        .map(|(parent, children)| toc_scroll_start_with_children(parent, total, rows, children))
+        .unwrap_or(0);
+    if selection < anchor {
+        let start = aligned_page_start(selection, total, rows);
+        return (start, rows.min(anchor - start));
+    }
+    let start = anchor + aligned_page_start(selection - anchor, total - anchor, rows);
+    (start, rows.min(total - start))
+}
+
+fn bezel_toc_repeat_index(
+    selection: usize,
+    total: usize,
+    rows: usize,
+    expanded_branch: Option<(usize, usize)>,
+    forward: bool,
+) -> usize {
+    if selection >= total || rows == 0 {
+        return selection;
+    }
+    let (start, len) = bezel_toc_viewport(selection, total, rows, expanded_branch);
+    let adjacent = if forward {
+        if start + len >= total {
+            return selection;
+        }
+        start + len
+    } else if start > 0 {
+        start - 1
+    } else {
+        return selection;
+    };
+    let (target, target_len) = bezel_toc_viewport(adjacent, total, rows, expanded_branch);
+    target + (selection - start).min(target_len - 1)
+}
+
 /// Clamp `start` to a valid aligned `rows`-sized page boundary inside `0..total`.
 pub const fn clamp_page_start(start: usize, total: usize, rows: usize) -> usize {
     if total == 0 || rows == 0 {
@@ -4607,7 +4699,13 @@ impl ReaderState {
             ) as u16
         } else {
             let (total, ordinal) = self.visible_chapters_info(ctx, self.selection);
-            let target = bezel_repeat_index(ordinal, total, toc_visible_rows(portrait), forward);
+            let target = bezel_toc_repeat_index(
+                ordinal,
+                total,
+                toc_visible_rows(portrait),
+                self.expanded_toc_branch(ctx),
+                forward,
+            );
             if target == ordinal {
                 return self;
             }
@@ -6419,6 +6517,32 @@ impl ReaderState {
         current
     }
 
+    pub fn expanded_children_at(&self, chapter: u16) -> usize {
+        if !ReaderSource::from_book_id(self.book_id).is_sd()
+            || self.chapters_expanded != Some(chapter)
+            || self.is_chapter_subsection(chapter)
+        {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut c = usize::from(chapter) + 1;
+        while c < usize::from(self.sd_chapter_count) && self.is_chapter_subsection(c as u16) {
+            count += 1;
+            c += 1;
+        }
+        count
+    }
+
+    fn expanded_toc_branch(&self, ctx: ReducerContext) -> Option<(usize, usize)> {
+        let parent = self.chapters_expanded?;
+        let children = self.expanded_children_at(parent);
+        if children == 0 {
+            return None;
+        }
+        let (_, ordinal) = self.visible_chapters_info(ctx, parent);
+        Some((ordinal, children))
+    }
+
     pub fn toggle_chapter_expansion(mut self) -> Self {
         if !ReaderSource::from_book_id(self.book_id).is_sd() {
             return self;
@@ -6862,16 +6986,26 @@ impl ReaderState {
         if visible_total == 0 {
             return None;
         }
-        let start_visible = if touch_first {
-            clamp_page_start(
-                usize::from(self.touch_viewport_start),
-                visible_total,
+        let (start_visible, rows_on_page) = if touch_first {
+            (
+                clamp_page_start(
+                    usize::from(self.touch_viewport_start),
+                    visible_total,
+                    visible_rows,
+                ),
                 visible_rows,
             )
         } else {
-            let selected = selected_visible.min(visible_total - 1);
-            aligned_page_start(selected, visible_total, visible_rows)
+            bezel_toc_viewport(
+                selected_visible,
+                visible_total,
+                visible_rows,
+                self.expanded_toc_branch(ctx),
+            )
         };
+        if usize::from(row) >= rows_on_page {
+            return None;
+        }
         let target_visible = start_visible + usize::from(row);
         if target_visible >= visible_total {
             return None;
@@ -14782,6 +14916,99 @@ mod tests {
         );
         assert_eq!(stale_view.view, AppView::Chapters);
         assert_eq!(stale_view.selection, 0);
+    }
+
+    #[test]
+    fn toc_scroll_start_with_children_reveals_expanded_subsections_keeping_parent_visible() {
+        // Without expanded children, matches aligned_page_start.
+        assert_eq!(toc_scroll_start_with_children(14, 30, 15, 0), 0);
+        assert_eq!(toc_scroll_start_with_children(29, 40, 15, 0), 15);
+
+        // Last row of portrait page (row 14) with 1 child shifts by 1 so parent + child are visible.
+        assert_eq!(toc_scroll_start_with_children(14, 30, 15, 1), 1);
+        // Last row with 4 children shifts by 4 (rows 4..=18: parent at 14, children 15..=18).
+        assert_eq!(toc_scroll_start_with_children(14, 30, 15, 4), 4);
+        // Last row with more children than rows - 1 keeps the parent at row 0 and shows 14 children.
+        assert_eq!(toc_scroll_start_with_children(14, 40, 15, 20), 14);
+        // Second page last row (row 29, aligned base 15) with 3 children shifts to 18.
+        assert_eq!(toc_scroll_start_with_children(29, 40, 15, 3), 18);
+        // Mid-page parent whose children already fit stays at aligned page base.
+        assert_eq!(toc_scroll_start_with_children(10, 30, 15, 4), 0);
+        // Mid-page parent whose children spill past bottom shifts just enough to show them.
+        assert_eq!(toc_scroll_start_with_children(12, 30, 15, 4), 2);
+        // Landscape (9 rows): last row (8) with 2 children shifts to 2.
+        assert_eq!(toc_scroll_start_with_children(8, 20, 9, 2), 2);
+    }
+
+    #[test]
+    fn bezel_expanded_toc_pages_partition_rows_and_repeat_from_displayed_cursor() {
+        for rows in [9, 15] {
+            let parent = rows - 1;
+            let total = rows * 2 + 1;
+            let branch = Some((parent, 3));
+            assert_eq!(bezel_toc_viewport(0, total, rows, branch), (0, 3));
+            for selection in 3..3 + rows {
+                assert_eq!(bezel_toc_viewport(selection, total, rows, branch), (3, rows));
+            }
+            assert_eq!(
+                bezel_toc_viewport(3 + rows, total, rows, branch),
+                (3 + rows, rows - 2)
+            );
+            assert_eq!(bezel_toc_repeat_index(parent, total, rows, branch, false), 2);
+            let next = bezel_toc_repeat_index(parent, total, rows, branch, true);
+            assert_eq!(next, 2 * rows - 1);
+            assert_eq!(bezel_toc_repeat_index(next, total, rows, branch, false), parent);
+            assert_eq!(bezel_toc_repeat_index(next, total, rows, branch, true), next);
+            assert_eq!(bezel_toc_viewport(parent, rows + 3, rows, branch), (3, rows));
+            assert_eq!(
+                bezel_toc_repeat_index(parent, rows + 3, rows, branch, true),
+                parent
+            );
+
+            // Expanding a later parent leaves preceding full pages aligned.
+            let later_parent = 2 * rows - 1;
+            let later_branch = Some((later_parent, 3));
+            let later_total = 4 * rows;
+            assert_eq!(
+                bezel_toc_viewport(0, later_total, rows, later_branch),
+                (0, rows)
+            );
+            assert_eq!(
+                bezel_toc_viewport(rows, later_total, rows, later_branch),
+                (rows, 3)
+            );
+            assert_eq!(
+                bezel_toc_viewport(later_parent, later_total, rows, later_branch),
+                (rows + 3, rows)
+            );
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn bezel_resolve_visible_chapter_row_accounts_for_expanded_last_row_shift() {
+        let mut state = reading(2, 14, 0);
+        state.sd_chapter_count = 20;
+        // Parent 14 has 3 subsections (15, 16, 17).
+        state.sd_chapter_subsections[15 / 8] |= 1 << (15 % 8);
+        state.sd_chapter_subsections[16 / 8] |= 1 << (16 % 8);
+        state.sd_chapter_subsections[17 / 8] |= 1 << (17 % 8);
+        state.view = AppView::Chapters;
+        state.selection = 14;
+        state = state.toggle_chapter_expansion();
+        assert_eq!(state.chapters_expanded, Some(14));
+        assert_eq!(state.expanded_children_at(14), 3);
+
+        // With 15 portrait rows, start shifts to 3, so row 11 is parent 14 and rows 12..=14 are 15..=17.
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 11), Some(14));
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 12), Some(15));
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 14), Some(17));
+        state.selection = 15;
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 0), Some(3));
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 14), Some(17));
+        state.selection = 2;
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 2), Some(2));
+        assert_eq!(state.resolve_visible_chapter_row(CTX, 3), None);
     }
 
     #[cfg(feature = "touch-ui")]
