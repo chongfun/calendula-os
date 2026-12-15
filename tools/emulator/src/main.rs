@@ -10479,9 +10479,34 @@ mod tests {
             assert_eq!(emu.state().chapters_expanded, Some(1));
             repeat(&mut emu, Button::Next);
             assert_eq!(emu.state().chapter, 2);
-            assert!(emu.state().selection > 4);
-            let page2_row0_regular = row_body_pixels(emu.framebuffer(), 0);
-            assert_ne!(page2_row0_regular, bold_sub2_row);
+            let scrolled = emu.state();
+            assert!(
+                scrolled
+                    .resolve_visible_chapter_row(emu.ctx, 0)
+                    .is_some_and(|chapter| chapter > scrolled.chapter),
+                "{orientation:?}: active chapter must be before the visible window"
+            );
+
+            // Render the same viewport with an out-of-range active chapter.
+            // Every visible row must match, including its title and page number.
+            let mut regular_frame = display::fb::Framebuffer::new();
+            let mut hit_map = HitMap::EMPTY;
+            let mut request = scrolled.render_request(app_core::RenderKind::Page);
+            request.chapter = u16::MAX;
+            crate::render::render_request_with_hit_map(
+                &mut regular_frame,
+                &scrolled,
+                request,
+                &emu.library_entries,
+                &emu.library_folder,
+                &emu.chapter_titles,
+                &mut hit_map,
+            );
+            assert_eq!(
+                emu.framebuffer().bytes(),
+                regular_frame.bytes(),
+                "{orientation:?}: no visible chapter may inherit the off-screen bold mark"
+            );
 
             // 5. Back without jump returns to Reading at chapter 2, page 15 via ExtendSection;
             // reopening Contents restores parent 1 expanded with both arrow and bold on subsection 2.
