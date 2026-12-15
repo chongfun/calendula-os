@@ -9983,4 +9983,314 @@ mod tests {
         );
         assert_eq!(emu.state().selection, 1);
     }
+
+    #[test]
+    fn bezel_contents_expand_reveals_last_row_children_and_contextual_hint() {
+        use app_core::{DisplayOrientation, MAX_SD_CHAPTERS, MAX_SD_CHAPTER_SUBSECTIONS};
+
+        for orientation in [
+            DisplayOrientation::PortraitButtonsLeft,
+            DisplayOrientation::LandscapeButtonsBottom,
+            DisplayOrientation::LandscapeButtonsTop,
+        ] {
+            let portrait = matches!(orientation, DisplayOrientation::PortraitButtonsLeft);
+            let rows = if portrait { 15usize } else { 9usize };
+            // Branch 0 owns subsections 1..=2 so chapter 3 has no subsections, and
+            // `last_parent` lands on the final visible row when branch 0 is collapsed.
+            let last_parent: u16 = if portrait { 16 } else { 10 };
+            let first_child = last_parent + 1;
+            let chapters: u16 = 28;
+            let mut chapter_pages = [0u16; MAX_SD_CHAPTERS];
+            for (idx, p) in chapter_pages[..usize::from(chapters)]
+                .iter_mut()
+                .enumerate()
+            {
+                *p = (idx * 3) as u16;
+            }
+            let mut chapter_subsections = [0u8; MAX_SD_CHAPTER_SUBSECTIONS / 8];
+            for idx in [
+                1usize,
+                2,
+                usize::from(first_child),
+                usize::from(first_child + 1),
+                usize::from(first_child + 2),
+            ] {
+                chapter_subsections[idx / 8] |= 1 << (idx % 8);
+            }
+
+            let mut emu = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+            emu.state.orientation = orientation;
+            emu.render(app_core::RenderKind::Page);
+            emu.library_event(LibraryEvent::Scanned {
+                count: 1,
+                catalog_epoch: 1,
+            });
+            emu.library_event(LibraryEvent::Loaded {
+                book_id: app_core::ReaderSource::sd(0).book_id(),
+                pages: 120,
+                complete: true,
+                chapters,
+                current_chapter: 0,
+                chapter_pages,
+                chapter_subsections,
+                position: Some(0),
+                text_replaced: true,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+
+            let press = |emu: &mut Emulator, logical: Button| {
+                let physical = app_core::orient_button(orientation, Some(logical)).unwrap();
+                emu.input(physical);
+            };
+            let repeat = |emu: &mut Emulator, logical: Button| {
+                let physical = app_core::orient_button(orientation, Some(logical)).unwrap();
+                emu.repeat_button(physical);
+            };
+
+            let enter_chapters = |emu: &mut Emulator| {
+                for _ in 0..4 {
+                    if emu.state().view == AppView::Chapters {
+                        break;
+                    }
+                    press(emu, Button::Confirm);
+                }
+                assert_eq!(emu.state().view, AppView::Chapters);
+                emu.library_event(LibraryEvent::ChaptersLoaded {
+                    request_id: 1,
+                    book_id: app_core::ReaderSource::sd(0).book_id(),
+                    pages: 120,
+                    complete: true,
+                    chapters,
+                    current_chapter: emu.state().chapter,
+                    chapter_pages,
+                    chapter_subsections,
+                });
+            };
+            enter_chapters(&mut emu);
+
+            let (hint_x0, hint_x1, hint_y0, hint_y1) = {
+                let frame_w = emu.framebuffer().frame_width();
+                let frame_h = emu.framebuffer().frame_height();
+                let footer_y = if portrait {
+                    frame_h - 100
+                } else {
+                    frame_h - 24
+                };
+                let y0 = footer_y.saturating_sub(18);
+                let y1 = (footer_y + 6).min(frame_h);
+                let (x0, x1) = if portrait {
+                    (44usize, 194usize)
+                } else if matches!(orientation, DisplayOrientation::LandscapeButtonsTop) {
+                    (frame_w - 24 - 225, frame_w - 24)
+                } else {
+                    (24usize, 249usize)
+                };
+                (x0, x1, y0, y1)
+            };
+            let has_hint_ink = |fb: &display::fb::Framebuffer| {
+                (hint_y0..hint_y1).any(|y| (hint_x0..hint_x1).any(|x| !fb.pixel(x, y)))
+            };
+
+            let hint_pixels = |fb: &display::fb::Framebuffer| -> Vec<bool> {
+                (hint_y0..hint_y1)
+                    .flat_map(|y| (hint_x0..hint_x1).map(move |x| fb.pixel(x, y)))
+                    .collect()
+            };
+
+            // Held repeat (#437) advances by one visible screen from row 0 before returning to 0.
+            assert_eq!(emu.state().selection, 0);
+            repeat(&mut emu, Button::Next);
+            assert!(
+                emu.state().selection > 0,
+                "{orientation:?}: held Next should advance selection"
+            );
+            repeat(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, 0);
+
+            // Step to the collapsed parent on the final visible row (`rows - 1`).
+            for _ in 0..(rows - 1) {
+                press(&mut emu, Button::Next);
+            }
+            assert_eq!(emu.state().selection, last_parent);
+            assert_eq!(emu.state().chapters_expanded, None);
+            let collapsed_bytes = emu.framebuffer().bytes().to_vec();
+            let collapsed_hint = hint_pixels(emu.framebuffer());
+            assert!(
+                collapsed_hint.iter().any(|&px| !px),
+                "{orientation:?}: collapsed parent must show expand hint"
+            );
+
+            // Expand last-row parent: selection stays `last_parent`, children become visible,
+            // and hint updates to "page-back collapses sections".
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, Some(last_parent));
+            assert_eq!(emu.state().selection, last_parent);
+            let expanded_bytes = emu.framebuffer().bytes().to_vec();
+            let expanded_hint = hint_pixels(emu.framebuffer());
+            assert!(expanded_hint.iter().any(|&px| !px));
+            assert_ne!(collapsed_bytes, expanded_bytes);
+            assert_ne!(
+                collapsed_hint, expanded_hint,
+                "{orientation:?}: expand/collapse hint pixels must differ"
+            );
+
+            // A shifted page is anchored to the expanded branch, not the cursor.
+            // The first two subsections are collapsed, so visible ordinals > 0
+            // map to absolute chapter ordinal + 2.
+            let visible_total = usize::from(chapters) - 2;
+            let assert_viewport = |emu: &Emulator, start: usize, len: usize| {
+                let ctx = app_core::ReducerContext::new(1, 3);
+                for row in 0..rows {
+                    let expected = (row < len).then(|| {
+                        let ordinal = start + row;
+                        if ordinal == 0 {
+                            0
+                        } else {
+                            (ordinal + 2) as u16
+                        }
+                    });
+                    assert_eq!(
+                        emu.state().resolve_visible_chapter_row(ctx, row as u8),
+                        expected,
+                        "{orientation:?}: page start {start}, row {row}"
+                    );
+                    let rendered = emu.displayed_hit_map().targets().iter().any(|target| {
+                        matches!(
+                            target.tap,
+                            Some(UiAction::ListRow {
+                                view: AppView::Chapters,
+                                row: rendered_row,
+                                ..
+                            }) if usize::from(rendered_row) == row
+                        )
+                    });
+                    assert_eq!(rendered, row < len, "{orientation:?}: rendered row {row}");
+                }
+            };
+            let body_pixels = |fb: &display::fb::Framebuffer| -> Vec<bool> {
+                let (left, right) = if portrait {
+                    (44, fb.frame_width() - 36)
+                } else if matches!(orientation, DisplayOrientation::LandscapeButtonsTop) {
+                    (fb.frame_width() - 740, fb.frame_width() - 210)
+                } else {
+                    (210, 740)
+                };
+                (100..hint_y0)
+                    .flat_map(|y| (left..right).map(move |x| fb.pixel(x, y)))
+                    .collect()
+            };
+            assert_viewport(&emu, 3, rows);
+            let expanded_body = body_pixels(emu.framebuffer());
+            press(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, first_child);
+            assert_viewport(&emu, 3, rows);
+            assert_eq!(body_pixels(emu.framebuffer()), expanded_body);
+            press(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, last_parent);
+            assert_viewport(&emu, 3, rows);
+            assert_eq!(body_pixels(emu.framebuffer()), expanded_body);
+
+            // Previous reaches the real short preceding page and clamps the cursor.
+            repeat(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, 4);
+            assert_viewport(&emu, 0, 3);
+            repeat(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, 4);
+            repeat(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, 7);
+            assert_viewport(&emu, 3, rows);
+            for _ in 0..rows - 6 {
+                press(&mut emu, Button::Next);
+            }
+            assert_eq!(emu.state().selection, last_parent);
+
+            // Next preserves the displayed cursor row, clamping a short last page.
+            repeat(&mut emu, Button::Next);
+            let next_ordinal = (2 * rows - 1).min(visible_total - 1);
+            assert_eq!(emu.state().selection, (next_ordinal + 2) as u16);
+            let next_start = 3 + rows;
+            assert_viewport(&emu, next_start, rows.min(visible_total - next_start));
+            repeat(&mut emu, Button::Previous);
+            assert_eq!(emu.state().selection, (next_ordinal - rows + 2) as u16);
+            assert_viewport(&emu, 3, rows);
+
+            // Return to the parent, then hold forward to the terminal page.
+            for _ in next_ordinal - rows..rows - 1 {
+                press(&mut emu, Button::Next);
+            }
+            assert_eq!(emu.state().selection, last_parent);
+            repeat(&mut emu, Button::Next);
+            if !portrait {
+                repeat(&mut emu, Button::Next);
+            }
+            assert_eq!(emu.state().selection, chapters - 1);
+            let terminal_start = 3 + ((visible_total - 1 - 3) / rows) * rows;
+            assert_viewport(&emu, terminal_start, visible_total - terminal_start);
+            repeat(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, chapters - 1);
+            assert_viewport(&emu, terminal_start, visible_total - terminal_start);
+            for _ in last_parent..chapters - 1 {
+                press(&mut emu, Button::Previous);
+            }
+            assert_eq!(emu.state().selection, last_parent);
+
+            // Confirm still opens the selected parent chapter cleanly.
+            press(&mut emu, Button::Confirm);
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().chapter, last_parent);
+
+            // Re-enter Contents, move onto the first child, verify collapse hint and collapse back to parent.
+            enter_chapters(&mut emu);
+            while emu.state().selection != last_parent {
+                if emu.state().selection > last_parent {
+                    press(&mut emu, Button::Previous);
+                } else {
+                    press(&mut emu, Button::Next);
+                }
+            }
+            if emu.state().chapters_expanded != Some(last_parent) {
+                press(&mut emu, Button::PagePrevious);
+            }
+            press(&mut emu, Button::Next);
+            assert_eq!(emu.state().selection, first_child);
+            assert!(
+                has_hint_ink(emu.framebuffer()),
+                "{orientation:?}: selected child must keep collapse hint"
+            );
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, None);
+            assert_eq!(emu.state().selection, last_parent);
+
+            // Expand branch 0, then return to `last_parent` and expand it so branch 0 closes
+            // without losing `last_parent`.
+            while emu.state().selection != 0 {
+                press(&mut emu, Button::Previous);
+            }
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, Some(0));
+            while emu.state().selection != last_parent {
+                press(&mut emu, Button::Next);
+            }
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, Some(last_parent));
+            assert_eq!(emu.state().selection, last_parent);
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().chapters_expanded, None);
+            assert_eq!(emu.state().selection, last_parent);
+
+            // Chapter 3 has no subsections: hint disappears and PagePrevious is a no-op.
+            while emu.state().selection != 3 {
+                press(&mut emu, Button::Previous);
+            }
+            assert!(
+                !has_hint_ink(emu.framebuffer()),
+                "{orientation:?}: chapter without subsections must omit side hint"
+            );
+            press(&mut emu, Button::PagePrevious);
+            assert_eq!(emu.state().selection, 3);
+            assert_eq!(emu.state().chapters_expanded, None);
+        }
+    }
 }

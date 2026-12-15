@@ -1056,23 +1056,13 @@ pub(crate) fn redraw_rescan_footer(
     rescan_footer(fb, layout, percent);
 }
 
-/// Library's resting footer teaches the sheet key — the shell's only
-/// side-key binding a label cannot sit beside — in the corner the battery
-/// leaves free, naming the key by its hold-independent reading function.
-/// Portrait's centered position would collide with a corner line, so the
-/// line splits: hint left, position right.
-fn library_footer(
+fn hinted_position_footer(
     fb: &mut Framebuffer,
     layout: ShellLayout,
     current: usize,
     total: usize,
-    touch_hint: bool,
+    hint: &str,
 ) {
-    let hint = if touch_hint {
-        "tap gutter or here for book actions"
-    } else {
-        "page-back opens book actions"
-    };
     let italic = literata_small(FontStyle::Italic);
     if layout.portrait {
         draw_text(fb, italic, hint, layout.content_x, layout.footer_y(), false);
@@ -1094,13 +1084,6 @@ fn library_footer(
             layout.footer_y(),
             false,
         );
-    } else if touch_hint {
-        // Only X4 Pro has touch controls. Keep its clickable hint in the
-        // content hit-test area; preserve the existing non-touch layout and
-        // its golden frames for the C3 boards.
-        let label = fit_text(italic, hint, layout.content_width() as u16);
-        draw_text(fb, italic, label, layout.content_x, FOOTER_Y - 20, false);
-        position_footer(fb, layout, current, total);
     } else if layout.mirrored {
         let width = measure_text(italic, hint) as i16;
         draw_text(fb, italic, hint, WIDTH as i16 - 24 - width, FOOTER_Y, false);
@@ -1108,6 +1091,36 @@ fn library_footer(
     } else {
         draw_text(fb, italic, hint, 24, FOOTER_Y, false);
         position_footer(fb, layout, current, total);
+    }
+}
+
+/// Library's resting footer teaches the sheet key — the shell's only
+/// side-key binding a label cannot sit beside — in the corner the battery
+/// leaves free, naming the key by its hold-independent reading function.
+/// Portrait's centered position would collide with a corner line, so the
+/// line splits: hint left, position right.
+fn library_footer(
+    fb: &mut Framebuffer,
+    layout: ShellLayout,
+    current: usize,
+    total: usize,
+    touch_hint: bool,
+) {
+    let hint = if touch_hint {
+        "tap gutter or here for book actions"
+    } else {
+        "page-back opens book actions"
+    };
+    if !layout.portrait && touch_hint {
+        // Only X4 Pro has touch controls. Keep its clickable hint in the
+        // content hit-test area; preserve the existing non-touch layout and
+        // its golden frames for the C3 boards.
+        let italic = literata_small(FontStyle::Italic);
+        let label = fit_text(italic, hint, layout.content_width() as u16);
+        draw_text(fb, italic, label, layout.content_x, FOOTER_Y - 20, false);
+        position_footer(fb, layout, current, total);
+    } else {
+        hinted_position_footer(fb, layout, current, total, hint);
     }
 }
 
@@ -2021,9 +2034,26 @@ pub const fn toc_visible_rows(portrait: bool) -> usize {
 }
 
 /// Absolute TOC index of the first visible Contents row that keeps
+/// `selection` on screen, shifting down when `selection` is an expanded parent
+/// so its subsections become visible.
+pub const fn toc_scroll_start_with_children(
+    selection: usize,
+    total: usize,
+    portrait: bool,
+    expanded_children: usize,
+) -> usize {
+    app_core::toc_scroll_start_with_children(
+        selection,
+        total,
+        toc_visible_rows(portrait),
+        expanded_children,
+    )
+}
+
+/// Absolute TOC index of the first visible Contents row that keeps
 /// `selection` on screen. Shared by the renderer and `app_core`.
-pub fn toc_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
-    app_core::aligned_page_start(selection, total, toc_visible_rows(portrait))
+pub const fn toc_scroll_start(selection: usize, total: usize, portrait: bool) -> usize {
+    toc_scroll_start_with_children(selection, total, portrait, 0)
 }
 
 fn render_chapters(
@@ -2079,20 +2109,61 @@ fn render_chapters(
         } else {
             c.checked_sub(window_start)
                 .and_then(|offset| shell.chapters.get(offset))
-                .map(|item| item.is_visible())
+                .map(|item| {
+                    if !item.is_subsection {
+                        *current_parent = Some(c as u16);
+                    }
+                    item.is_visible()
+                })
                 .unwrap_or(true)
         }
     };
 
-    // First pass: count visible items across the complete logical TOC
-    // and locate the selection ordinal among visible items.
+    // First pass: count visible items across the complete logical TOC,
+    // locate the selection ordinal among visible items, and detect whether
+    // the selected chapter can expand/collapse via PagePrevious.
     let mut visible_total = 0usize;
     let mut selected_visible = 0usize;
+    let mut expanded_parent_visible = None;
+    let mut expanded_children = 0usize;
+    let mut selected_is_sub = false;
+    let mut selected_has_parent = false;
+    let mut selected_has_subsections = false;
     let mut current_parent = None;
+    let selection = shell.selection as usize;
 
     for c in 0..total {
-        if is_chapter_visible(c, &mut current_parent) {
-            if c <= shell.selection as usize {
+        let is_sub = if !shell.chapter_subsections.is_empty() {
+            is_sub_bit(c)
+        } else {
+            c.checked_sub(window_start)
+                .and_then(|offset| shell.chapters.get(offset))
+                .is_some_and(|item| item.is_subsection)
+        };
+        let parent_before = current_parent;
+        let is_vis = is_chapter_visible(c, &mut current_parent);
+        if c == selection {
+            selected_is_sub = is_sub;
+            selected_has_parent = is_sub && parent_before.is_some();
+            selected_has_subsections = if !shell.chapter_subsections.is_empty() {
+                !is_sub && c + 1 < total && is_sub_bit(c + 1)
+            } else {
+                !is_sub
+                    && c.checked_sub(window_start)
+                        .and_then(|offset| shell.chapters.get(offset))
+                        .is_some_and(|item| item.has_subsections)
+            };
+        }
+        if is_vis {
+            if shell.chapters_expanded == Some(c as u16) && !is_sub {
+                expanded_parent_visible = Some(visible_total);
+            } else if is_sub
+                && expanded_parent_visible.is_some()
+                && current_parent == shell.chapters_expanded
+            {
+                expanded_children += 1;
+            }
+            if c <= selection {
                 selected_visible = visible_total;
             }
             visible_total += 1;
@@ -2106,8 +2177,21 @@ fn render_chapters(
     }
 
     let selected = selected_visible.min(visible_total - 1);
-    let max_rows = toc_visible_rows(layout.portrait);
-    let start_visible = toc_scroll_start(selected, visible_total, layout.portrait);
+    let (start_visible, max_rows) = app_core::bezel_toc_viewport(
+        selected,
+        visible_total,
+        toc_visible_rows(layout.portrait),
+        expanded_parent_visible.map(|parent| (parent, expanded_children)),
+    );
+    let side_hint = if (selected_is_sub && selected_has_parent)
+        || (selected_has_subsections && shell.chapters_expanded == Some(shell.selection))
+    {
+        Some("page-back collapses sections")
+    } else if selected_has_subsections {
+        Some("page-back expands sections")
+    } else {
+        None
+    };
 
     // Second pass: draw rows within the visible window.
     let mut current_visible = 0usize;
@@ -2229,7 +2313,11 @@ fn render_chapters(
     #[cfg(not(feature = "touch-ui"))]
     let _ = selected_chapter_drawn;
 
-    position_footer(fb, layout, selected + 1, visible_total);
+    if let Some(hint) = side_hint {
+        hinted_position_footer(fb, layout, selected + 1, visible_total, hint);
+    } else {
+        position_footer(fb, layout, selected + 1, visible_total);
+    }
     finish_working_screen(fb, shell, layout);
 }
 
@@ -6713,6 +6801,217 @@ mod tests {
             assert!(
                 !has_black_pixel_in_rect(&fb, text_end, top + 2, x1 - 2, divider_y),
                 "{orientation:?}: truncated long title must preserve right inner margin"
+            );
+        }
+    }
+
+    #[test]
+    fn bezel_contents_last_row_expansion_reveals_children_and_contextual_side_hint() {
+        let mut portrait_subs = [0u8; 8];
+        for idx in 15..=17 {
+            portrait_subs[idx / 8] |= 1 << (idx % 8);
+        }
+        let mut landscape_subs = [0u8; 8];
+        for idx in 9..=10 {
+            landscape_subs[idx / 8] |= 1 << (idx % 8);
+        }
+        let mut many_subs = [0u8; 8];
+        for idx in 15..=30 {
+            many_subs[idx / 8] |= 1 << (idx % 8);
+        }
+
+        let make_chapters = |sub_bits: &[u8; 8], total: usize| -> Vec<UiTocItem<'static>> {
+            (0..total)
+                .map(|c| {
+                    let is_sub = (sub_bits[c / 8] & (1 << (c % 8))) != 0;
+                    let has_subs = !is_sub
+                        && c + 1 < total
+                        && (sub_bits[(c + 1) / 8] & (1 << ((c + 1) % 8))) != 0;
+                    UiTocItem {
+                        title: "",
+                        level: if is_sub { 2 } else { 1 },
+                        page: (c + 1) as u32,
+                        has_subsections: has_subs,
+                        expanded: false,
+                        is_subsection: is_sub,
+                        chapter: c as u16,
+                    }
+                })
+                .collect()
+        };
+
+        let portrait_items = make_chapters(&portrait_subs, 25);
+        let landscape_items = make_chapters(&landscape_subs, 20);
+        let many_items = make_chapters(&many_subs, 35);
+
+        let mut fb_collapsed = Framebuffer::new();
+        let mut fb_expanded = Framebuffer::new();
+        let mut fb_child = Framebuffer::new();
+        let mut fb_plain = Framebuffer::new();
+
+        for orientation in [
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let frame = match orientation {
+                UiOrientation::PortraitButtonsLeft => FbFrame::Portrait,
+                UiOrientation::LandscapeButtonsBottom => FbFrame::Landscape,
+                UiOrientation::LandscapeButtonsTop => FbFrame::LandscapeFlipped,
+                UiOrientation::PortraitButtonsRight => FbFrame::Portrait,
+            };
+            for fb in [
+                &mut fb_collapsed,
+                &mut fb_expanded,
+                &mut fb_child,
+                &mut fb_plain,
+            ] {
+                fb.set_frame(frame);
+            }
+
+            let (items, sub_bits, last_parent) = if layout.portrait {
+                (&portrait_items, &portrait_subs, 14u16)
+            } else {
+                (&landscape_items, &landscape_subs, 8u16)
+            };
+
+            // 1. Collapsed parent on last visible row shows "page-back expands sections".
+            let collapsed_shell = UiShell {
+                view: UiView::Chapters,
+                battery_percent: 100,
+                selection: last_parent,
+                chapters: items,
+                chapters_total: items.len() as u16,
+                chapters_expanded: None,
+                chapter_subsections: sub_bits,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb_collapsed, &collapsed_shell);
+
+            // 2. Expanding that last-row parent reveals both parent and children on screen,
+            // and switches the hint to "page-back collapses sections".
+            let expanded_shell = UiShell {
+                chapters_expanded: Some(last_parent),
+                ..collapsed_shell
+            };
+            render_shell(&mut fb_expanded, &expanded_shell);
+
+            let last_row_idx = toc_visible_rows(layout.portrait) - 1;
+            let last_row_y = FIRST_ROW_Y + (last_row_idx as i16) * TOC_ROW_STEP;
+            let bottom_row_ink = ((last_row_y - 16) as usize..(last_row_y + 4) as usize).any(|y| {
+                (layout.content_x as usize..layout.content_right as usize)
+                    .any(|x| !fb_expanded.pixel(x, y))
+            });
+            assert!(
+                bottom_row_ink,
+                "{orientation:?}: expanded children must render in the revealed bottom rows"
+            );
+            assert_ne!(
+                fb_collapsed.bytes(),
+                fb_expanded.bytes(),
+                "{orientation:?}: expanding last row must reveal children and update hint"
+            );
+
+            // 3. Selecting a child keeps "page-back collapses sections".
+            let child_shell = UiShell {
+                selection: last_parent + 1,
+                ..expanded_shell
+            };
+            render_shell(&mut fb_child, &child_shell);
+
+            // 4. A chapter without subsections shows NO side-button hint (hint area stays blank).
+            let plain_shell = UiShell {
+                selection: 0,
+                chapters_expanded: None,
+                ..collapsed_shell
+            };
+            render_shell(&mut fb_plain, &plain_shell);
+
+            let hint_y0 = (layout.footer_y() - 18).max(0) as usize;
+            let hint_y1 = (layout.footer_y() + 6).min(layout.frame_height) as usize;
+            let (hint_x0, hint_x1) = if layout.portrait {
+                (layout.content_x as usize, (layout.content_x + 150) as usize)
+            } else if layout.mirrored {
+                (
+                    (WIDTH as i16 - 24 - 225) as usize,
+                    (WIDTH as i16 - 24) as usize,
+                )
+            } else {
+                (24usize, 249usize)
+            };
+
+            let plain_has_hint_ink =
+                (hint_y0..hint_y1).any(|y| (hint_x0..hint_x1).any(|x| !fb_plain.pixel(x, y)));
+            assert!(
+                !plain_has_hint_ink,
+                "{orientation:?}: chapter without children must omit side-button hint"
+            );
+            for (label, fb) in [
+                ("collapsed parent", &fb_collapsed),
+                ("expanded parent", &fb_expanded),
+                ("selected child", &fb_child),
+            ] {
+                let has_hint_ink =
+                    (hint_y0..hint_y1).any(|y| (hint_x0..hint_x1).any(|x| !fb.pixel(x, y)));
+                assert!(
+                    has_hint_ink,
+                    "{orientation:?} {label}: expected side-button hint ink"
+                );
+            }
+            let hint_differs = (hint_y0..hint_y1).any(|y| {
+                (hint_x0..hint_x1).any(|x| fb_collapsed.pixel(x, y) != fb_expanded.pixel(x, y))
+            });
+            assert!(
+                hint_differs,
+                "{orientation:?}: collapsed and expanded hints must differ"
+            );
+
+            // 5. >screenful children on portrait last row keeps parent visible at row 0
+            // and fills the rest of the screen with children.
+            if layout.portrait {
+                let mut fb_many = Framebuffer::new();
+                fb_many.set_frame(FbFrame::Portrait);
+                let many_shell = UiShell {
+                    view: UiView::Chapters,
+                    selection: 14,
+                    chapters: &many_items,
+                    chapters_total: many_items.len() as u16,
+                    chapters_expanded: Some(14),
+                    chapter_subsections: &many_subs,
+                    ..rescan_shell(orientation, None)
+                };
+                render_shell(&mut fb_many, &many_shell);
+                let arrow_at_row0 = ((FIRST_ROW_Y - 12) as usize..FIRST_ROW_Y as usize)
+                    .any(|y| (10usize..layout.content_x as usize).any(|x| !fb_many.pixel(x, y)));
+                assert!(
+                    arrow_at_row0,
+                    "parent with >screenful children must stay visible at row 0 with selection arrow"
+                );
+            }
+
+            // 6. Orphaned leading subsection (c == 0 with is_subsection && no parent) omits the
+            // collapse hint because PagePrevious has no parent to collapse back to.
+            let mut orphan_subs = [0u8; 8];
+            orphan_subs[0] |= 1;
+            let orphan_items = make_chapters(&orphan_subs, 3);
+            let mut fb_orphan = Framebuffer::new();
+            fb_orphan.set_frame(frame);
+            let orphan_shell = UiShell {
+                view: UiView::Chapters,
+                selection: 0,
+                chapters: &orphan_items,
+                chapters_total: orphan_items.len() as u16,
+                chapter_subsections: &orphan_subs,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb_orphan, &orphan_shell);
+            let orphan_has_hint_ink =
+                (hint_y0..hint_y1).any(|y| (hint_x0..hint_x1).any(|x| !fb_orphan.pixel(x, y)));
+            assert!(
+                !orphan_has_hint_ink,
+                "orphaned leading subsection must omit collapse hint in {:?}",
+                orientation
             );
         }
     }
