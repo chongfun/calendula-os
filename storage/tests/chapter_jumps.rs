@@ -1614,8 +1614,12 @@ fn bezel_expand_crossing_toc_window_keeps_selected_chapter_and_loads_children() 
                 is_subsection: false,
                 chapter: 0,
             }; storage::views::MAX_UI_CHAPTERS];
-            let model =
-                storage::views::ui_model(request, &device.store, &mut library_entries, &mut chapters);
+            let model = storage::views::ui_model(
+                request,
+                &device.store,
+                &mut library_entries,
+                &mut chapters,
+            );
 
             let find_title = |ch: u16| -> Option<&str> {
                 model

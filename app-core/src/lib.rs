@@ -14948,18 +14948,33 @@ mod tests {
             let branch = Some((parent, 3));
             assert_eq!(bezel_toc_viewport(0, total, rows, branch), (0, 3));
             for selection in 3..3 + rows {
-                assert_eq!(bezel_toc_viewport(selection, total, rows, branch), (3, rows));
+                assert_eq!(
+                    bezel_toc_viewport(selection, total, rows, branch),
+                    (3, rows)
+                );
             }
             assert_eq!(
                 bezel_toc_viewport(3 + rows, total, rows, branch),
                 (3 + rows, rows - 2)
             );
-            assert_eq!(bezel_toc_repeat_index(parent, total, rows, branch, false), 2);
+            assert_eq!(
+                bezel_toc_repeat_index(parent, total, rows, branch, false),
+                2
+            );
             let next = bezel_toc_repeat_index(parent, total, rows, branch, true);
             assert_eq!(next, 2 * rows - 1);
-            assert_eq!(bezel_toc_repeat_index(next, total, rows, branch, false), parent);
-            assert_eq!(bezel_toc_repeat_index(next, total, rows, branch, true), next);
-            assert_eq!(bezel_toc_viewport(parent, rows + 3, rows, branch), (3, rows));
+            assert_eq!(
+                bezel_toc_repeat_index(next, total, rows, branch, false),
+                parent
+            );
+            assert_eq!(
+                bezel_toc_repeat_index(next, total, rows, branch, true),
+                next
+            );
+            assert_eq!(
+                bezel_toc_viewport(parent, rows + 3, rows, branch),
+                (3, rows)
+            );
             assert_eq!(
                 bezel_toc_repeat_index(parent, rows + 3, rows, branch, true),
                 parent
