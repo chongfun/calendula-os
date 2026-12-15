@@ -21,6 +21,9 @@ button = "Next"
 button = "PagePrevious"
 
 [[steps]]
+button = "Previous"
+
+[[steps]]
 button = "Confirm"
 
 [expect]

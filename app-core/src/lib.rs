@@ -3627,6 +3627,20 @@ impl LibraryBrowse {
 /// The sheet's rows, top to bottom.
 pub const LIBRARY_ACTIONS: &[LibraryAction] = &[LibraryAction::ClearCache, LibraryAction::Details];
 
+/// Default cursor row when opening the per-book actions sheet under `BezelKeys`:
+/// selects [`LibraryAction::Details`] first so an immediate Confirm shows
+/// metadata rather than clearing the cache. `TouchFirst` keeps its existing
+/// action order and row-0 default.
+pub const BEZEL_LIBRARY_SHEET_DEFAULT_ROW: u8 = 1;
+
+const _: () = {
+    assert!(matches!(LIBRARY_ACTIONS[0], LibraryAction::ClearCache));
+    assert!(matches!(
+        LIBRARY_ACTIONS[BEZEL_LIBRARY_SHEET_DEFAULT_ROW as usize],
+        LibraryAction::Details
+    ));
+};
+
 /// Wi-Fi session lifecycle as shown on the Wireless screen. The wifi task
 /// owns the radio and reports transitions back as `SyncEvent`s; the reducer
 /// only records what the screen should say.
@@ -4754,7 +4768,9 @@ impl ReaderState {
                 // Books have actions; a folder is a place, not a book, and
                 // "clear cache" means nothing on it.
                 if self.selection < self.library_books {
-                    next.library_menu = LibraryMenu::Sheet { row: 0 };
+                    next.library_menu = LibraryMenu::Sheet {
+                        row: self.default_library_sheet_row(),
+                    };
                 }
             }
             // Imprint key grammar: Back always zooms out one level,
@@ -6863,6 +6879,17 @@ impl ReaderState {
         self.nth_visible_chapter(ctx, target_visible)
     }
 
+    /// Default cursor row when opening the Library per-book actions sheet.
+    /// `BezelKeys` lands on `Book details` so a first Confirm inspects
+    /// metadata; `TouchFirst` keeps row 0 (`Clear cache`) and its sheet order.
+    const fn default_library_sheet_row(self) -> u8 {
+        #[cfg(feature = "touch-ui")]
+        if matches!(self.input_model, UiInputModel::TouchFirst) {
+            return 0;
+        }
+        BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+    }
+
     fn confirm_library_sheet_action(&self, mut next: Self, row: u8) -> Self {
         if next.selection >= next.library_count {
             return next;
@@ -6939,7 +6966,9 @@ impl ReaderState {
                 }
                 next.library_menu = LibraryMenu::None;
                 if self.selection < self.library_books {
-                    next.library_menu = LibraryMenu::Sheet { row: 0 };
+                    next.library_menu = LibraryMenu::Sheet {
+                        row: self.default_library_sheet_row(),
+                    };
                 }
                 next
             }
@@ -7263,7 +7292,9 @@ impl ReaderState {
                 if target < total {
                     if toggle_expand && (target as u16) < self.library_books {
                         next.selection = target as u16;
-                        next.library_menu = LibraryMenu::Sheet { row: 0 };
+                        next.library_menu = LibraryMenu::Sheet {
+                            row: self.default_library_sheet_row(),
+                        };
                     } else {
                         next = self.choose_library_entry(next, target as u16);
                     }
@@ -9098,11 +9129,17 @@ mod tests {
                 assert_eq!(press(start, previous).selection, end.selection);
 
                 let sheet = press(state, key(Button::PagePrevious));
+                assert_eq!(
+                    sheet.library_menu,
+                    LibraryMenu::Sheet {
+                        row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+                    }
+                );
                 assert_eq!(repeat(sheet, key(Button::PagePrevious)), sheet);
                 assert_eq!(repeat(sheet, key(Button::Confirm)), sheet);
                 assert_eq!(
                     repeat(sheet, next).library_menu,
-                    LibraryMenu::Sheet { row: 1 }
+                    LibraryMenu::Sheet { row: 0 }
                 );
                 assert_eq!(repeat(sheet, next).selection, state.selection);
             }
@@ -9184,13 +9221,21 @@ mod tests {
     #[test]
     fn library_sheet_opens_picks_and_settles() {
         let state = press(in_library(1, 4), Button::PagePrevious);
-        assert_eq!(state.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            state.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
         assert_eq!(state.selection, 1, "opening must not move the cursor");
 
-        // Confirm on the labeled row executes — the sheet was the
-        // deliberate step; recoverable actions ask no second question.
-        let previous = state;
-        let state = press(state, Button::Confirm);
+        // Confirm on the explicitly selected Clear cache row executes —
+        // the sheet was the deliberate step; recoverable actions ask no
+        // second question.
+        let selected_clear = press(state, Button::Previous);
+        assert_eq!(selected_clear.library_menu, LibraryMenu::Sheet { row: 0 });
+        let previous = selected_clear;
+        let state = press(selected_clear, Button::Confirm);
         assert_eq!(
             state.library_menu,
             LibraryMenu::Busy {
@@ -9236,15 +9281,19 @@ mod tests {
     #[test]
     fn book_details_open_without_storage_and_hold_the_selected_row() {
         let sheet = press(in_library(1, 4), Button::PagePrevious);
-        let selected_details = press(sheet, Button::Next);
-        assert_eq!(selected_details.library_menu, LibraryMenu::Sheet { row: 1 });
-        let details = press(selected_details, Button::Confirm);
+        assert_eq!(
+            sheet.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
+        let details = press(sheet, Button::Confirm);
         assert_eq!(details.library_menu, LibraryMenu::Details);
         assert_eq!(details.view, AppView::Library);
         assert_eq!(details.selection, 1);
         assert_eq!(details.library_request_seq, 0, "details issues no request");
         assert_eq!(
-            library_action_command_for_transition(&selected_details, &details),
+            library_action_command_for_transition(&sheet, &details),
             None
         );
         for button in [Button::Next, Button::Previous, Button::PageNext] {
@@ -9276,7 +9325,7 @@ mod tests {
     #[test]
     fn unreadable_library_dismisses_stale_sheet_and_details() {
         let sheet = press(in_library(1, 4), Button::PagePrevious);
-        let details = press(press(sheet, Button::Next), Button::Confirm);
+        let details = press(sheet, Button::Confirm);
         assert_eq!(details.library_menu, LibraryMenu::Details);
 
         for state in [sheet, details] {
@@ -9355,7 +9404,12 @@ mod tests {
         let reopened = press(home, Button::Back);
         assert_eq!(reopened.view, AppView::Library);
         let sheet = press(reopened, Button::PagePrevious);
-        assert_eq!(sheet.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            sheet.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
 
         let listed = sheet.apply_library_event(
             CTX,
@@ -9435,7 +9489,7 @@ mod tests {
 
         // Leaving the screen while the clear is in flight drops the claim to
         // the answer: a late settle event shows no note.
-        let busy = press(sheet, Button::Confirm);
+        let busy = press(press(sheet, Button::Previous), Button::Confirm);
         assert_eq!(
             busy.library_menu,
             LibraryMenu::Busy {
@@ -9460,7 +9514,10 @@ mod tests {
     #[test]
     fn clear_cache_failure_shows_the_failed_note() {
         let busy = press(
-            press(in_library(2, 4), Button::PagePrevious),
+            press(
+                press(in_library(2, 4), Button::PagePrevious),
+                Button::Previous,
+            ),
             Button::Confirm,
         );
         let state = busy.apply_library_event(
@@ -9489,7 +9546,10 @@ mod tests {
     #[test]
     fn a_rescan_keeps_the_wait_it_cannot_cancel() {
         let busy = press(
-            press(in_library(1, 4), Button::PagePrevious),
+            press(
+                press(in_library(1, 4), Button::PagePrevious),
+                Button::Previous,
+            ),
             Button::Confirm,
         );
         let request_id = outstanding(busy);
@@ -9530,7 +9590,10 @@ mod tests {
     #[test]
     fn library_busy_freezes_the_list() {
         let busy = press(
-            press(in_library(1, 4), Button::PagePrevious),
+            press(
+                press(in_library(1, 4), Button::PagePrevious),
+                Button::Previous,
+            ),
             Button::Confirm,
         );
         for button in [
@@ -9565,7 +9628,10 @@ mod tests {
     #[test]
     fn clear_cache_settles_only_its_own_request() {
         let first = press(
-            press(in_library(3, 4), Button::PagePrevious),
+            press(
+                press(in_library(3, 4), Button::PagePrevious),
+                Button::Previous,
+            ),
             Button::Confirm,
         );
         // Walk away mid-clear, come back, and clear the very same row again.
@@ -9573,7 +9639,10 @@ mod tests {
         let returned = press(press(first, Button::Back), Button::Back);
         assert_eq!(returned.view, AppView::Library);
         assert_eq!(returned.selection, 3);
-        let second = press(press(returned, Button::PagePrevious), Button::Confirm);
+        let second = press(
+            press(press(returned, Button::PagePrevious), Button::Previous),
+            Button::Confirm,
+        );
         assert_ne!(
             outstanding(second),
             outstanding(first),
@@ -9623,7 +9692,10 @@ mod tests {
     #[test]
     fn rejected_library_action_settles_as_failed() {
         let busy = press(
-            press(in_library(1, 4), Button::PagePrevious),
+            press(
+                press(in_library(1, 4), Button::PagePrevious),
+                Button::Previous,
+            ),
             Button::Confirm,
         );
         let settled = busy.library_action_rejected();
@@ -12249,7 +12321,9 @@ mod tests {
         let on_book = in_folder(1, 2, 1);
         assert_eq!(
             press(on_book, Button::PagePrevious).library_menu,
-            LibraryMenu::Sheet { row: 0 }
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
         );
 
         let on_folder = in_folder(2, 2, 1);
@@ -12799,7 +12873,12 @@ mod tests {
         assert_eq!(next.selection, 1);
         let asked = press(next, Button::PagePrevious);
         assert_eq!(asked.selection, 1);
-        assert_eq!(asked.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            asked.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
     }
 
     #[test]
@@ -12886,7 +12965,12 @@ mod tests {
         // above for the repurpose rationale).
         let asked = press(next, Button::PageNext);
         assert_eq!(asked.selection, 1);
-        assert_eq!(asked.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            asked.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
     }
 
     #[test]
@@ -13650,7 +13734,8 @@ mod tests {
         };
 
         for button in [
-            Button::PagePrevious, // None -> Sheet: the card covers the rows
+            Button::PagePrevious, // None -> Sheet(Details): the card covers the rows
+            Button::Previous,     // Sheet(Details) -> Sheet(ClearCache): cursor moves
             Button::Confirm,      // Sheet -> Busy: rail and footer change
         ] {
             build_up_ghosting(&mut planner, last);
@@ -14739,7 +14824,7 @@ mod tests {
         assert_eq!(dismissed.selection, 0);
         assert_eq!(dismissed.library_menu, LibraryMenu::None);
 
-        // Leading-gutter tap on a book row selects it and opens LibraryMenu::Sheet { row: 0 }.
+        // Leading-gutter tap on a book row selects it and opens the BezelKeys default row.
         let gutter_open = lib.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14752,10 +14837,15 @@ mod tests {
             },
         );
         assert_eq!(gutter_open.selection, 1);
-        assert_eq!(gutter_open.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            gutter_open.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
         assert!(gutter_open.library_browse.is_idle());
 
-        // Footer hint tap opens LibraryMenu::Sheet { row: 0 } on the selected book row.
+        // Footer hint tap opens the BezelKeys default row on the selected book row.
         let footer_open = lib.apply_input(
             CTX,
             InputEvent::Touch {
@@ -14764,7 +14854,12 @@ mod tests {
             },
         );
         assert_eq!(footer_open.selection, 0);
-        assert_eq!(footer_open.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(
+            footer_open.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
 
         // Tapping sheet row 1 opens Book details; outside tap dismisses Details.
         let details = gutter_open.apply_input(
@@ -15445,6 +15540,101 @@ mod tests {
         let canceled = browsing.apply_input(CTX, InputEvent::home_tap(75));
         assert_eq!(canceled.view, AppView::Library);
         assert_eq!(canceled.library_browse, LibraryBrowse::Idle);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn bezel_and_touch_first_library_sheet_defaults() {
+        assert_eq!(
+            LIBRARY_ACTIONS,
+            &[LibraryAction::ClearCache, LibraryAction::Details]
+        );
+
+        let bezel = in_library(2, 6);
+        let bezel_sheet = press(bezel, Button::PagePrevious);
+        assert_eq!(
+            bezel_sheet.library_menu,
+            LibraryMenu::Sheet {
+                row: BEZEL_LIBRARY_SHEET_DEFAULT_ROW
+            }
+        );
+        assert_eq!(bezel_sheet.selection, 2);
+
+        // First Confirm in BezelKeys opens Book details without clearing cache.
+        let details = press(bezel_sheet, Button::Confirm);
+        assert_eq!(details.library_menu, LibraryMenu::Details);
+        assert_eq!(details.selection, 2);
+        assert_eq!(
+            library_action_command_for_transition(&bezel_sheet, &details),
+            None
+        );
+
+        // Closing Details restores the original selection with no sheet open.
+        let closed = press(details, Button::Back);
+        assert_eq!(closed.library_menu, LibraryMenu::None);
+        assert_eq!(closed.selection, 2);
+
+        // Explicit Previous or Next selects Clear cache, and Confirm clears the selected book.
+        for move_key in [Button::Previous, Button::Next] {
+            let reopened = press(closed, Button::PagePrevious);
+            let clear_row = press(reopened, move_key);
+            assert_eq!(clear_row.library_menu, LibraryMenu::Sheet { row: 0 });
+            let clearing = press(clear_row, Button::Confirm);
+            assert_eq!(
+                clearing.library_menu,
+                LibraryMenu::Busy {
+                    action: CLEAR,
+                    index: 2,
+                    request_id: 1,
+                }
+            );
+            assert_eq!(
+                library_action_command_for_transition(&clear_row, &clearing),
+                Some(StorageCommand::ClearBookCache {
+                    request_id: 1,
+                    index: 2,
+                    browse_epoch: EPOCH,
+                })
+            );
+        }
+
+        // Cancelling the sheet via Back or PagePrevious preserves selection and emits nothing.
+        for dismiss in [Button::Back, Button::PagePrevious] {
+            let dismissed = press(bezel_sheet, dismiss);
+            assert_eq!(dismissed.library_menu, LibraryMenu::None);
+            assert_eq!(dismissed.selection, 2);
+            assert_eq!(
+                library_action_command_for_transition(&bezel_sheet, &dismissed),
+                None
+            );
+        }
+
+        // TouchFirst preserves row-0 default when opened via TouchFirst actions.
+        let mut touch_lib = in_library(2, 6);
+        touch_lib.input_model = UiInputModel::TouchFirst;
+        let touch_sheet = touch_lib.apply_input(
+            CTX,
+            InputEvent::Touch {
+                frame_epoch: 0,
+                action: touch::UiAction::OpenLibraryActionsSheet,
+            },
+        );
+        assert_eq!(touch_sheet.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(touch_sheet.selection, 2);
+
+        let touch_gutter = touch_lib.apply_input(
+            CTX,
+            InputEvent::Touch {
+                frame_epoch: 0,
+                action: touch::UiAction::ListRow {
+                    view: AppView::Library,
+                    row: 1,
+                    toggle_expand: true,
+                },
+            },
+        );
+        assert_eq!(touch_gutter.library_menu, LibraryMenu::Sheet { row: 0 });
+        assert_eq!(touch_gutter.selection, 1);
     }
 
     #[cfg(feature = "touch-ui")]
