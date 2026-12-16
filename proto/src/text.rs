@@ -20,6 +20,8 @@ pub enum TextAlign {
     Left,
     Center,
     Justify,
+    /// Ragged on the left: each line ends at the right margin.
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

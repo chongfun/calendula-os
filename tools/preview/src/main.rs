@@ -621,6 +621,10 @@ fn draw_preview_page(fb: &mut Framebuffer, lines: &PreviewLines, page: PageSlice
                     .min(READER_RIGHT_X - READER_LEFT_X);
                 ((WIDTH as i16 - width) / 2).max(READER_LEFT_X)
             }
+            TextAlign::Right => {
+                let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style);
+                (READER_RIGHT_X - width).max(reader_x_for(line.role))
+            }
             TextAlign::Left | TextAlign::Justify => reader_x_for(line.role),
         };
         draw_styled_line(fb, TypeSettings::DEFAULT, &line.text, x, y, line.style);

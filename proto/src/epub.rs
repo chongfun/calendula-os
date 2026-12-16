@@ -3969,6 +3969,31 @@ pub fn xhtml_blocks_to_sink(
 
 const SKIP_TAG_NAME_BYTES: usize = 24;
 
+/// How many open elements at once may each change the style of their text
+/// through a stylesheet or a `style` attribute. One nested deeper than that
+/// keeps the style around it.
+const ELEMENT_FRAMES: usize = 8;
+
+/// What a styled element put aside when it opened, to put back when it
+/// closes.
+#[derive(Clone, Copy)]
+struct ElementFrame {
+    /// The element's depth among the open elements.
+    depth: u16,
+    italic_depth: u8,
+    bold_depth: u8,
+    inherited_align: Option<TextAlign>,
+}
+
+impl ElementFrame {
+    const EMPTY: Self = Self {
+        depth: 0,
+        italic_depth: 0,
+        bold_depth: 0,
+        inherited_align: None,
+    };
+}
+
 /// Resumable form of the XHTML block state machine: the one extraction
 /// path behind both [`xhtml_blocks_to_sink`] (whole document in RAM) and
 /// the streamed front-end on [`StreamingXmlTokenizer`], which lets
@@ -3997,6 +4022,13 @@ pub struct XhtmlBlockStreamParser {
     /// The open block's start tag floats it left: an image in it goes to
     /// [`XhtmlBlockSink::push_floated_image`].
     float_left_block: bool,
+    /// Open elements of the body that are not skipped.
+    element_depth: u16,
+    frames: [ElementFrame; ELEMENT_FRAMES],
+    frame_count: u8,
+    /// The alignment an open element set, which a block inside it takes
+    /// when it sets none of its own, as `text-align` inherits.
+    inherited_align: Option<TextAlign>,
     /// Inside the skipped `<head>`, where stylesheet links and `<style>`
     /// elements are read.
     in_head: bool,
@@ -4071,6 +4103,10 @@ impl XhtmlBlockStreamParser {
             stream_offset: 0,
             svg_image_pending: false,
             float_left_block: false,
+            element_depth: 0,
+            frames: [ElementFrame::EMPTY; ELEMENT_FRAMES],
+            frame_count: 0,
+            inherited_align: None,
             in_head: false,
             in_style: false,
             sup_depth: 0,
@@ -4189,13 +4225,25 @@ impl XhtmlBlockStreamParser {
             self.in_body = !self_closing;
             return Ok(());
         }
+        // Inside the body an element's style is its stylesheet rules with
+        // its `style` attribute over them, and either may hide it.
+        let style = if self.in_body {
+            element_style(tag, css.as_deref())
+        } else {
+            CssStyle::default()
+        };
+        let hidden = if self.in_body {
+            style.hides() || tag_is_hidden_by_attribute(tag)
+        } else {
+            tag_is_hidden(tag)
+        };
         if self.skip_depth == 0
             && (tag_name_is(tag, "head")
                 || tag_name_is(tag, "style")
                 || tag_name_is(tag, "script")
                 || tag_name_is(tag, "svg")
                 || tag_name_is(tag, "nav")
-                || tag_is_hidden(tag)
+                || hidden
                 || tag_is_pagebreak(tag))
         {
             if !tag_is_void(tag) {
@@ -4210,7 +4258,7 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
-        let style = element_style(tag, css.as_deref());
+        let mut own_align = None;
         let prev_role = self.role;
         let prev_align = self.align;
         let prev_bold_depth = self.bold_depth;
@@ -4277,8 +4325,10 @@ impl XhtmlBlockStreamParser {
             }
             // Only a sink that keeps images in their lines asks.
             self.float_left_block = sink.wants_inline_images() && tag_floats_left(tag);
-            self.align = block_align_for_tag(tag, style)
+            own_align = block_align_for_tag(tag, style);
+            self.align = own_align
                 .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
+                .or(self.inherited_align)
                 .unwrap_or(TextAlign::Justify);
             if tag_name_is(tag, "pre") {
                 self.pre_depth = self.pre_depth.saturating_add(1);
@@ -4311,7 +4361,8 @@ impl XhtmlBlockStreamParser {
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
-            self.align = block_align_for_tag(tag, style).unwrap_or(TextAlign::Left);
+            own_align = block_align_for_tag(tag, style);
+            self.align = own_align.unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
@@ -4330,7 +4381,7 @@ impl XhtmlBlockStreamParser {
         // style depths) must not be discarded or underflow when synthetic
         // close runs.
         if self_closing {
-            self.handle_end(tag, sink)?;
+            self.close_tag(tag, sink)?;
             self.table_depth = prev_table_depth;
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
@@ -4340,7 +4391,91 @@ impl XhtmlBlockStreamParser {
             self.italic_depth = prev_italic_depth;
             self.role = prev_role;
             self.align = prev_align;
+        } else if !tag_is_void(tag) {
+            let heading = self.role != prev_role && self.role != TextRole::BlockQuote;
+            let saved = ElementFrame {
+                depth: 0,
+                italic_depth: prev_italic_depth,
+                bold_depth: prev_bold_depth,
+                inherited_align: self.inherited_align,
+            };
+            self.open_element(style, heading, own_align, saved, sink)?;
         }
+        Ok(())
+    }
+
+    /// Counts an element that stays open, and applies what its style says
+    /// of its text. `saved` is the state from before its tag took effect.
+    fn open_element(
+        &mut self,
+        style: CssStyle,
+        heading: bool,
+        own_align: Option<TextAlign>,
+        saved: ElementFrame,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        self.element_depth = self.element_depth.saturating_add(1);
+        let italic = style.italic();
+        // A heading keeps the reader's own weight.
+        let bold = style.bold().filter(|bold| *bold || !heading);
+        if italic.is_none() && bold.is_none() && own_align.is_none() {
+            return Ok(());
+        }
+        let Some(frame) = self.frames.get_mut(usize::from(self.frame_count)) else {
+            return Ok(());
+        };
+        *frame = ElementFrame {
+            depth: self.element_depth,
+            ..saved
+        };
+        self.frame_count += 1;
+        let depth_for = |wanted: Option<bool>, depth: u8| match wanted {
+            Some(true) => depth.max(1),
+            Some(false) => 0,
+            None => depth,
+        };
+        let italic_depth = depth_for(italic, self.italic_depth);
+        let bold_depth = depth_for(bold, self.bold_depth);
+        self.set_style_depths(italic_depth, bold_depth, sink)?;
+        if own_align.is_some() {
+            self.inherited_align = own_align;
+        }
+        Ok(())
+    }
+
+    /// Ends the run in hand when the text after it is styled otherwise.
+    fn set_style_depths(
+        &mut self,
+        italic_depth: u8,
+        bold_depth: u8,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if style_for(bold_depth, italic_depth) != style_for(self.bold_depth, self.italic_depth) {
+            self.flush_continue(sink)?;
+        }
+        self.italic_depth = italic_depth;
+        self.bold_depth = bold_depth;
+        Ok(())
+    }
+
+    /// Uncounts an element at its end tag and puts back what it, or an
+    /// element left open inside it, put aside.
+    fn close_element(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        while let Some(frame) = usize::from(self.frame_count)
+            .checked_sub(1)
+            .and_then(|top| self.frames.get(top).copied())
+        {
+            if frame.depth < self.element_depth {
+                break;
+            }
+            self.frame_count -= 1;
+            self.set_style_depths(frame.italic_depth, frame.bold_depth, sink)?;
+            if self.inherited_align != frame.inherited_align {
+                self.inherited_align = frame.inherited_align;
+                self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
+            }
+        }
+        self.element_depth = self.element_depth.saturating_sub(1);
         Ok(())
     }
 
@@ -4349,10 +4484,19 @@ impl XhtmlBlockStreamParser {
         tag: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        if self.close_tag(tag, sink)? && !tag_is_void(tag) {
+            self.close_element(sink)?;
+        }
+        Ok(())
+    }
+
+    /// What an end tag does by its name. `false` when it closes no counted
+    /// element: the body, a skipped subtree, or anything outside the body.
+    fn close_tag(&mut self, tag: &str, sink: &mut impl XhtmlBlockSink) -> Result<bool, XhtmlError> {
         if tag_name_is(tag, "body") {
             self.flush(sink)?;
             self.in_body = false;
-            return Ok(());
+            return Ok(false);
         }
         if self.skip_tag_matches(tag) {
             self.skip_depth = self.skip_depth.saturating_sub(1);
@@ -4362,10 +4506,10 @@ impl XhtmlBlockStreamParser {
                 self.in_head = false;
                 self.in_style = false;
             }
-            return Ok(());
+            return Ok(false);
         }
         if !self.in_body || self.skip_depth > 0 {
-            return Ok(());
+            return Ok(false);
         }
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
@@ -4383,12 +4527,12 @@ impl XhtmlBlockStreamParser {
             self.flush(sink)?;
             self.role = TextRole::Body;
             self.bold_depth = self.bold_depth.saturating_sub(1);
-            self.align = TextAlign::Justify;
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::Body;
             self.italic_depth = self.italic_depth.saturating_sub(1);
-            self.align = TextAlign::Justify;
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
             self.bold_depth = self.bold_depth.saturating_sub(1);
@@ -4410,13 +4554,13 @@ impl XhtmlBlockStreamParser {
                 // unindented like the others.
                 self.flush(sink)?;
                 self.pre_depth = self.pre_depth.saturating_sub(1);
-                self.align = TextAlign::Justify;
-                return Ok(());
+                self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
+                return Ok(true);
             }
             self.flush(sink)?;
-            self.align = TextAlign::Justify;
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn handle_text(
@@ -5776,6 +5920,13 @@ fn tag_is_hidden(tag: &str) -> bool {
     has_attribute(tag, "hidden") || tag_is_hidden_from_view(tag)
 }
 
+/// [`tag_is_hidden`] without the `style` attribute, for a caller that has
+/// the element's whole style in hand.
+fn tag_is_hidden_by_attribute(tag: &str) -> bool {
+    has_attribute(tag, "hidden")
+        || attr_value(tag, "aria-hidden").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Hidden by inline style or from assistive technology, leaving out the
 /// `hidden` attribute. The navigation document reads only these: there
 /// `hidden` keeps a list out of the content flow, and a reading system's own
@@ -6158,8 +6309,7 @@ fn keyword_value<T>(
 fn text_align_keyword(word: &str) -> Option<TextAlign> {
     match word {
         "left" | "start" => Some(TextAlign::Left),
-        // Until the page can set a line to the right.
-        "right" | "end" => Some(TextAlign::Left),
+        "right" | "end" => Some(TextAlign::Right),
         "center" => Some(TextAlign::Center),
         "justify" => Some(TextAlign::Justify),
         _ => None,
@@ -9062,6 +9212,7 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct RecordingSink {
         fragments: StdVec<(std::string::String, TextRole, FontStyle, TextAlign, bool)>,
     }
@@ -9182,7 +9333,7 @@ mod tests {
     /// A book's stylesheets by ZIP path, and the rule table a build keeps
     /// from one of its chapters to the next.
     struct StyledBook {
-        sheets: StdVec<(&'static str, &'static str)>,
+        sheets: StdVec<(std::string::String, std::string::String)>,
         table: StdVec<u8>,
         state: CssTableState,
         /// Times a chapter stopped for its stylesheets.
@@ -9190,9 +9341,12 @@ mod tests {
     }
 
     impl StyledBook {
-        fn new(sheets: &[(&'static str, &'static str)]) -> Self {
+        fn new(sheets: &[(&str, &str)]) -> Self {
             Self {
-                sheets: sheets.to_vec(),
+                sheets: sheets
+                    .iter()
+                    .map(|(path, css)| ((*path).into(), (*css).into()))
+                    .collect(),
                 table: std::vec![0; 2048],
                 state: CssTableState::default(),
                 loads: 0,
@@ -9218,14 +9372,16 @@ mod tests {
             rules.finish_load();
         }
 
-        /// The paragraphs of the book's next chapter, as a build parses
-        /// it: streamed, and started over once when it wants stylesheets.
-        fn chapter(&mut self, xhtml: &str) -> StdVec<Paragraph> {
+        /// The book's next chapter as a build parses it into a sink:
+        /// streamed, and started over once when it wants stylesheets. The
+        /// second sink is the whole-document front end's, from the table
+        /// as the build left it.
+        fn parse<S: XhtmlBlockSink + Default>(&mut self, xhtml: &str) -> (S, S) {
             let mut table = core::mem::take(&mut self.table);
             let mut rules = CssRules::resume(&mut table, self.state);
             let mut loaded = false;
-            let done = loop {
-                let mut sink = ParagraphSink::default();
+            let streamed = loop {
+                let mut sink = S::default();
                 let mut tokenizer = StreamingXmlTokenizer::new();
                 let mut parser = XhtmlBlockStreamParser::new(false);
                 rules.begin_chapter(!loaded);
@@ -9237,11 +9393,10 @@ mod tests {
                         tokenizer
                             .finish_xhtml_blocks(&mut parser, &mut sink)
                             .expect("finishes");
-                        break sink.done;
+                        break sink;
                     }
                     Err(XhtmlError::StylesheetsWanted) => {
                         assert!(rules.wants_stylesheets());
-                        assert!(sink.done.is_empty() && sink.open.is_none());
                         assert!(!loaded, "asked twice");
                         loaded = true;
                         self.load(&mut rules);
@@ -9249,14 +9404,54 @@ mod tests {
                     Err(err) => panic!("{err:?}"),
                 }
             };
-            // The whole-document front end, from the table as it now is.
-            let mut whole = ParagraphSink::default();
+            let mut whole = S::default();
             xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut whole).expect("parses");
-            assert_eq!(whole.done, done, "whole document");
             self.state = rules.state();
             self.table = table;
-            done
+            (streamed, whole)
         }
+
+        /// The paragraphs of the book's next chapter.
+        fn chapter(&mut self, xhtml: &str) -> StdVec<Paragraph> {
+            let (streamed, whole) = self.parse::<ParagraphSink>(xhtml);
+            assert_eq!(whole.done, streamed.done, "whole document");
+            streamed.done
+        }
+    }
+
+    /// The text of a chapter body under one stylesheet, block by block as
+    /// the parser pushed it, with each block's style and alignment. Blocks
+    /// of one style that follow each other in a paragraph are joined, since
+    /// the streamed front end cuts its text where its input was cut.
+    fn styled_runs(css: &str, body: &str) -> StdVec<(std::string::String, FontStyle, TextAlign)> {
+        let mut book = StyledBook::new(&[("book.css", css)]);
+        let chapter = chapter_with_head("<link rel=\"stylesheet\" href=\"book.css\"/>", body);
+        let (streamed, whole) = book.parse::<RecordingSink>(&chapter);
+        let joined = |sink: RecordingSink| {
+            let mut runs: StdVec<(std::string::String, FontStyle, TextAlign)> = StdVec::new();
+            let mut open = false;
+            for (text, _, style, align, paragraph_end) in sink.fragments {
+                match runs.last_mut() {
+                    Some(last) if open && (last.1, last.2) == (style, align) => {
+                        last.0.push_str(&text)
+                    }
+                    _ => runs.push((text, style, align)),
+                }
+                open = !paragraph_end;
+            }
+            runs
+        };
+        let streamed = joined(streamed);
+        assert_eq!(joined(whole), streamed, "whole document");
+        streamed
+    }
+
+    fn run(
+        text: &str,
+        style: FontStyle,
+        align: TextAlign,
+    ) -> (std::string::String, FontStyle, TextAlign) {
+        (text.into(), style, align)
     }
 
     fn chapter_with_head(head: &str, body: &str) -> std::string::String {
@@ -9436,6 +9631,182 @@ mod tests {
              <body><p class=\"mid\">text</p></body></html>",
         );
         assert_eq!(aligns(&found), [("text", TextAlign::Justify)]);
+    }
+
+    #[test]
+    fn italic_and_bold_come_from_classes_and_the_style_attribute() {
+        let css = ".i { font-style: italic } .b { font-weight: bold }\n\
+                   .n { font-style: normal; font-weight: 400 }\n\
+                   p.all { font-style: oblique; font-weight: 700 }";
+        let found = styled_runs(
+            css,
+            "<p>a <span class=\"i\">b <span class=\"b\">c</span> d</span> e \
+             <em>f <span class=\"n\">g</span> h</em> i</p>\
+             <p class=\"all\">j <b class=\"n\">k</b> l</p><p>m</p>\
+             <p>n <span style=\"font-weight: bold\">o</span> \
+             <span class=\"i\" style=\"font-style: normal\">p</span></p>",
+        );
+        let body = |text, style| run(text, style, TextAlign::Justify);
+        assert_eq!(
+            found,
+            [
+                body("a ", FontStyle::Regular),
+                body("b ", FontStyle::Italic),
+                body("c", FontStyle::BoldItalic),
+                body(" d", FontStyle::Italic),
+                body(" e ", FontStyle::Regular),
+                body("f ", FontStyle::Italic),
+                body("g", FontStyle::Regular),
+                body(" h", FontStyle::Italic),
+                body(" i", FontStyle::Regular),
+                body("j ", FontStyle::BoldItalic),
+                // `b` is bold by its tag and the class takes that back.
+                body("k", FontStyle::Regular),
+                body(" l", FontStyle::BoldItalic),
+                body("m", FontStyle::Regular),
+                body("n ", FontStyle::Regular),
+                body("o", FontStyle::Bold),
+                body(" p", FontStyle::Regular),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_heading_keeps_its_weight_and_takes_a_style() {
+        let found = styled_runs(
+            "h2 { font-weight: normal; font-style: italic; text-align: left }\n\
+             blockquote { font-style: normal }",
+            "<h2>Title <span style=\"font-weight: normal\">light</span></h2>\
+             <blockquote>Quoted</blockquote><p>Prose</p>",
+        );
+        assert_eq!(
+            found,
+            [
+                run("Title ", FontStyle::BoldItalic, TextAlign::Center),
+                run("light", FontStyle::Italic, TextAlign::Center),
+                // A blockquote is italic until the book says otherwise.
+                run("Quoted", FontStyle::Regular, TextAlign::Left),
+                run("Prose", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_align_reaches_the_blocks_inside_the_element_that_sets_it() {
+        let found = styled_runs(
+            ".r { text-align: right } .c { text-align: center } .e { text-align: end }",
+            "<div class=\"r\"><p>a</p><p class=\"c\">b</p>c<h3>d</h3>e</div><p>f</p>\
+             <p class=\"e\">g<br/>h</p><p>i</p>\
+             <blockquote class=\"r\"><p>j</p></blockquote><p>k</p>\
+             <p><span class=\"r\">l</span></p>\
+             <div style=\"text-align: right\"><div class=\"c\"><p>m</p></div><p>n</p></div><p>o</p>",
+        );
+        let aligned: StdVec<(&str, TextAlign)> = found
+            .iter()
+            .map(|(text, _, align)| (text.as_str(), *align))
+            .collect();
+        assert_eq!(
+            aligned,
+            [
+                ("a", TextAlign::Right),
+                ("b", TextAlign::Center),
+                ("c", TextAlign::Right),
+                ("d", TextAlign::Center),
+                ("e", TextAlign::Right),
+                ("f", TextAlign::Justify),
+                ("g", TextAlign::Right),
+                ("h", TextAlign::Right),
+                ("i", TextAlign::Justify),
+                ("j", TextAlign::Right),
+                ("k", TextAlign::Justify),
+                // `text-align` on an inline element moves nothing.
+                ("l", TextAlign::Justify),
+                ("m", TextAlign::Center),
+                ("n", TextAlign::Right),
+                ("o", TextAlign::Justify),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_class_can_hide_an_element_and_the_style_attribute_can_show_it() {
+        let found = styled_runs(
+            ".h { display: none } .v { visibility: hidden }",
+            "<p>a<span class=\"h\">b<span>c</span></span>d</p>\
+             <div class=\"h\"><p>e</p><div class=\"h\">f</div>g</div><p class=\"v\">h</p>\
+             <p class=\"h\" style=\"display: block\">i</p>\
+             <p hidden=\"hidden\" style=\"display: block\">j</p>\
+             <p class=\"x h y\">k</p><p class=\"h\"/><p>l</p>",
+        );
+        let text: StdVec<&str> = found.iter().map(|(text, _, _)| text.as_str()).collect();
+        assert_eq!(text, ["ad", "i", "l"]);
+    }
+
+    #[test]
+    fn styled_elements_past_the_frame_limit_and_empty_ones_leave_the_style_alone() {
+        let css = ".i { font-style: italic } .b { font-weight: bold } .r { text-align: right }";
+        // Alternating so that each element changes something.
+        let mut body = std::string::String::from("<p>");
+        for depth in 0..ELEMENT_FRAMES + 1 {
+            let class = if depth % 2 == 0 { "i" } else { "b" };
+            body.push_str(&std::format!("<span class=\"{class}\">"));
+        }
+        body.push_str("deep");
+        for _ in 0..ELEMENT_FRAMES + 1 {
+            body.push_str("</span>");
+        }
+        body.push_str(" out<span class=\"i\"/> still</p><p class=\"r\"/><p>next</p>");
+        let found = styled_runs(css, &body);
+        assert_eq!(
+            found,
+            [
+                run("deep", FontStyle::BoldItalic, TextAlign::Justify),
+                run(" out still", FontStyle::Regular, TextAlign::Justify),
+                run("next", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
+        // With every frame taken by italic, a bold element inside changes
+        // nothing, and its end tag puts back nothing it did not take.
+        let mut body = std::string::String::from("<p>");
+        for _ in 0..ELEMENT_FRAMES {
+            body.push_str("<span class=\"i\">x</span><span class=\"i\">");
+        }
+        body.push_str("<span class=\"b\">deep</span>");
+        for _ in 0..ELEMENT_FRAMES {
+            body.push_str("</span>");
+        }
+        body.push_str("out</p>");
+        let found = styled_runs(css, &body);
+        assert_eq!(
+            found.last(),
+            Some(&run("out", FontStyle::Regular, TextAlign::Justify))
+        );
+        assert!(found
+            .iter()
+            .all(|(_, style, _)| *style != FontStyle::BoldItalic));
+    }
+
+    #[test]
+    fn unbalanced_tags_do_not_leave_a_style_on_for_the_rest_of_the_chapter() {
+        let css = ".i { font-style: italic } .r { text-align: right }";
+        let found = styled_runs(
+            css,
+            "<div class=\"r\"><p><span class=\"i\">a</p></div><p>b</p></span></x></y><p>c</p>\
+             <p class=\"i\">d<br>e</br></p><p>f</p>",
+        );
+        assert_eq!(
+            found,
+            [
+                run("a", FontStyle::Italic, TextAlign::Right),
+                // The missing end tag keeps the `div` open one element
+                // longer. The stray end tags after `b` close it.
+                run("b", FontStyle::Regular, TextAlign::Right),
+                run("c", FontStyle::Regular, TextAlign::Justify),
+                run("d", FontStyle::Italic, TextAlign::Justify),
+                run("e", FontStyle::Italic, TextAlign::Justify),
+                run("f", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
     }
 
     #[test]

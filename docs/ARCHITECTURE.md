@@ -1209,8 +1209,21 @@ the scratch, so each step loads it again at its first chapter that links any.
 A chapter that links none leaves the table in place and unused. A stylesheet
 that is missing, damaged or over 256 KB is left out, and the chapter keeps its
 text. Rules from a chapter's own `<style>` are appended after the linked ones
-and dropped when the next chapter starts. In this table `text-align` sets a
-block's alignment.
+and dropped when the next chapter starts.
+
+An element's style is its stylesheet rules with its `style` attribute over
+them. `font-style` and `font-weight` set italic and bold for the element's
+text, and `normal` takes either back inside an element that set it. A heading
+keeps its bold whatever the book says. `text-align` applies to a block
+element and to the blocks inside it, as it inherits in CSS. Headings stay
+centered. `TextAlign::Right` is the fourth alignment: a right-aligned line
+wraps in the full column, takes no first-line indent and is drawn so that its
+ink ends at the right margin. The cache stores it as align byte 3.
+`display: none` and `visibility: hidden` from a rule hide an element the way
+the `style` attribute does, and a `style` attribute that shows the element
+goes over the rule. The parser keeps what a styled element changed in a frame
+and puts it back at the end tag. It holds 8 frames, and a styled element
+nested deeper than that keeps the style around it.
 
 A chapter is a spine item, and a long one paginates into several sections. The
 builder closes the current section and opens the next when its in-RAM arena

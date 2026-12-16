@@ -260,3 +260,64 @@ fn linked_stylesheets_align_each_chapter_that_links_them() {
     }
     check(&mut device, "replayed at another size");
 }
+
+/// Classes from a stylesheet set a paragraph to the right, in italic, and
+/// leave a hidden one out. A right-aligned line takes no first-line indent.
+/// The lines come back the same from the card and at another size.
+#[test]
+fn class_styles_reach_the_page() {
+    use proto::text::TextAlign;
+
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_files(
+            "Emphasis",
+            &[(
+                r#"<link rel="stylesheet" href="../book.css"/>"#,
+                r#"<p>Prose.</p><p class="sig">Signed.</p><p class="gone">Hidden.</p>
+                   <div class="sig"><p>Dated.</p></div><p><span class="heavy">Heavy</span> end.</p>"#,
+            )],
+            &[(
+                "book.css",
+                ".sig { text-align: right; font-style: italic }\n\
+                 .gone { display: none }\n.heavy { font-weight: bold }\n",
+            )],
+            29,
+        ),
+    );
+    let expected = [
+        ("Prose.", TextAlign::Justify, true, FontStyle::Regular),
+        ("Signed.", TextAlign::Right, false, FontStyle::Italic),
+        ("Dated.", TextAlign::Right, false, FontStyle::Italic),
+        ("Heavy end.", TextAlign::Justify, true, FontStyle::Bold),
+    ];
+    let check = |device: &Device, when: &str| {
+        let styles = lines(device);
+        let found: Vec<(String, TextAlign, bool, FontStyle)> = aligned_lines(device)
+            .into_iter()
+            .zip(laid_lines(device))
+            .zip(styles)
+            .map(|(((text, align), (_, _, indented)), (_, style))| (text, align, indented, style))
+            .collect();
+        let expected: Vec<(String, TextAlign, bool, FontStyle)> = expected
+            .iter()
+            .map(|(text, align, indented, style)| (text.to_string(), *align, *indented, *style))
+            .collect();
+        assert_eq!(found, expected, "{when}");
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "loaded from the cache");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    device.app.font_size = display::font::FontSize::Large;
+    open_book(&mut device);
+    check(&device, "replayed at another size");
+}

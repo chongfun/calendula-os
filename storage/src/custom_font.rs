@@ -210,6 +210,11 @@ where
                     .min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
+            TextAlign::Right => {
+                let width =
+                    font.styled_ink_width(block.text, settings.size, settings.weight, block.style);
+                (page_box.right - width).max(page_box.x_for(block.record.role))
+            }
             TextAlign::Left | TextAlign::Justify => {
                 page_box.x_for(block.record.role) + block.indent
             }
@@ -405,6 +410,10 @@ where
                     .inline_ink_width(block.text, size, weight, block.style)
                     .min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
+            }
+            TextAlign::Right => {
+                let width = self.inline_ink_width(block.text, size, weight, block.style);
+                (page_box.right - width).max(page_box.x_for(block.record.role))
             }
             TextAlign::Left | TextAlign::Justify => {
                 page_box.x_for(block.record.role) + block.indent

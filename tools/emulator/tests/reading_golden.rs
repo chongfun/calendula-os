@@ -602,6 +602,39 @@ fn note_references_and_preformatted_lines_match_goldens() {
     );
 }
 
+/// Right-aligned lines among justified prose, as a signature or a dateline
+/// is set: each ends at the right margin and none takes the indent.
+fn right_aligned_fixture(portrait: bool) -> FixtureBlocks {
+    let right = |text: &str, paragraph_end| body_line(text, TextAlign::Right, paragraph_end, true);
+    let mut italic = right("Signed in the usual hand,", true);
+    italic.text = styled(&[(FontStyle::Italic, "Signed in the usual hand,")]);
+    italic.style = FontStyle::Italic;
+    FixtureBlocks {
+        blocks: vec![
+            body_line(
+                "The letter ran to its end and",
+                TextAlign::Justify,
+                false,
+                true,
+            ),
+            body_line("closed as letters do.", TextAlign::Justify, true, true),
+            right("Yours, as ever,", false),
+            right("M.", true),
+            italic,
+            right("The fourteenth of June", true),
+            body_line("Prose again, indented.", TextAlign::Justify, true, true),
+        ],
+        settings: TypeSettings::DEFAULT,
+        portrait,
+    }
+}
+
+#[test]
+fn right_aligned_lines_match_goldens() {
+    assert_page_matches_golden(&right_aligned_fixture(false), 0, "reading-right-0");
+    assert_page_matches_golden(&right_aligned_fixture(true), 0, "reading-right-portrait-0");
+}
+
 /// Pin every page of the glyph specimen in the default reading face. Prose
 /// goldens cover the letters English happens to use; this covers the rest of
 /// what the face ships, which is where generated glyph geometry moves without

@@ -2383,6 +2383,7 @@ fn align_byte(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -2391,6 +2392,7 @@ fn align_from_byte(byte: u8) -> Result<TextAlign, CacheError> {
         0 => Ok(TextAlign::Left),
         1 => Ok(TextAlign::Center),
         2 => Ok(TextAlign::Justify),
+        3 => Ok(TextAlign::Right),
         _ => Err(CacheError::BadLength),
     }
 }
@@ -2400,6 +2402,21 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn every_alignment_has_its_own_stored_byte() {
+        let all = [
+            TextAlign::Left,
+            TextAlign::Center,
+            TextAlign::Justify,
+            TextAlign::Right,
+        ];
+        for (byte, align) in all.into_iter().enumerate() {
+            assert_eq!(align_byte(align), byte as u8);
+            assert_eq!(align_from_byte(byte as u8), Ok(align));
+        }
+        assert_eq!(align_from_byte(4), Err(CacheError::BadLength));
+    }
 
     #[test]
     fn content_header_round_trips_and_rejects_foreign_bytes() {

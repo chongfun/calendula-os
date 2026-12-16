@@ -248,6 +248,7 @@ fn align_code(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -255,6 +256,7 @@ fn align_from_code(code: u8) -> TextAlign {
     match code {
         0 => TextAlign::Left,
         1 => TextAlign::Center,
+        3 => TextAlign::Right,
         _ => TextAlign::Justify,
     }
 }

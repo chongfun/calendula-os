@@ -835,6 +835,28 @@ pub fn draw_reading_page_body_while(
                     );
                 }
             }
+            TextAlign::Right => {
+                let left = page_box.x_for(role);
+                if block.record.line_count == 1 {
+                    let width = styled_text_ink_width(block.text, settings, block.style);
+                    let x = (page_box.right - width).max(left);
+                    draw_styled_line(fb, settings, block.text, x, block.y, block.style);
+                } else {
+                    // A book build stores one line to a block. A block of
+                    // several lines has no right-aligned form and is set
+                    // from the left.
+                    draw_wrapped_literata(
+                        fb,
+                        block.font,
+                        block.text,
+                        left,
+                        block.y,
+                        page_box.right,
+                        block.advance,
+                        0,
+                    );
+                }
+            }
             TextAlign::Center => {
                 if block.record.line_count == 1 {
                     let width = styled_text_ink_width(block.text, settings, block.style)
@@ -1062,6 +1084,19 @@ fn draw_inline_line(
                 &images,
                 block.text,
                 x,
+                block.y,
+                block.style,
+                draw_image,
+            );
+        }
+        TextAlign::Right => {
+            let width = inline_line_ink_width(block.text, settings, block.style);
+            draw_inline_styled_line(
+                fb,
+                settings,
+                &images,
+                block.text,
+                (page_box.right - width).max(x),
                 block.y,
                 block.style,
                 draw_image,

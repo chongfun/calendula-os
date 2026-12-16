@@ -80,6 +80,7 @@ impl CssStyle {
             1 => Some(TextAlign::Left),
             2 => Some(TextAlign::Center),
             3 => Some(TextAlign::Justify),
+            4 => Some(TextAlign::Right),
             _ => None,
         }
     }
@@ -139,6 +140,7 @@ pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
             TextAlign::Left => 1,
             TextAlign::Center => 2,
             TextAlign::Justify => 3,
+            TextAlign::Right => 4,
         };
         style.set(ALIGN, value);
     }
