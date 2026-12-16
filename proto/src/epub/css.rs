@@ -323,9 +323,9 @@ pub struct CssTableState {
 /// chapter's linked stylesheets and its own `<style>` elements.
 ///
 /// The linked rules are kept from chapter to chapter and marked with a hash
-/// of the links they came from. The block parser names a chapter's links
-/// through [`CssRules::link`] and asks at `<body>` whether the table is
-/// theirs. When it is not, the parse stops before any block, the caller
+/// of the chapter directory and the links they came from. The block parser
+/// names a chapter's links through [`CssRules::link`] and asks at `<body>`
+/// whether the table is theirs. When it is not, the parse stops before any block, the caller
 /// loads the stylesheets and parses the chapter again.
 pub struct CssRules<'a> {
     buf: &'a mut [u8],
@@ -334,7 +334,7 @@ pub struct CssRules<'a> {
     /// Rules from the chapter's own `<style>` elements, after the linked
     /// ones, in source order.
     own: u16,
-    /// The hash of the links the linked rules came from; 0 for none.
+    /// The hash of the directory and links the linked rules came from; 0 for none.
     source: u64,
     link_hash: u64,
     link_count: u8,
@@ -406,9 +406,16 @@ impl<'a> CssRules<'a> {
     /// longer. With `reload` off the parse never stops for stylesheets, for
     /// a caller that cannot load them or has just done so.
     pub fn begin_chapter(&mut self, reload: bool) {
+        self.begin_chapter_at(reload, "");
+    }
+
+    /// Starts a chapter at its ZIP path. Relative links in different
+    /// directories may name different stylesheets even with identical hrefs.
+    pub fn begin_chapter_at(&mut self, reload: bool, chapter_path: &str) {
         self.reload = reload;
         self.own = 0;
-        self.link_hash = FNV_BASIS;
+        let directory = chapter_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        self.link_hash = Fnv::new().bytes(directory.as_bytes()).byte(0xFF).0;
         self.link_count = 0;
         self.links_len = 0;
         self.active = false;
@@ -510,6 +517,11 @@ impl<'a> CssRules<'a> {
         match self.sheet.lexical {
             Lexical::Comment => {
                 if previous == b'*' && byte == b'/' {
+                    if self.sheet.mode == SheetMode::Block && self.sheet.depth == 0 {
+                        // Keep a minimal comment for the declaration tokenizer.
+                        self.keep(b'*');
+                        self.keep(b'/');
+                    }
                     self.sheet.lexical = Lexical::Code;
                     self.sheet.previous = b' ';
                 }
@@ -537,7 +549,16 @@ impl<'a> CssRules<'a> {
         }
         match byte {
             b'*' if previous == b'/' => {
-                self.drop_kept_slash();
+                if self.sheet.mode == SheetMode::Block && self.sheet.depth == 0 {
+                    // The slash is already kept. Do not join the tokens on
+                    // either side of the comment into a different declaration.
+                    self.keep(b'*');
+                } else {
+                    self.drop_kept_slash();
+                    // A selector split inside a name must not match the joined
+                    // name. Unsupported selectors are dropped conservatively.
+                    self.keep(b' ');
+                }
                 self.sheet.lexical = Lexical::Comment;
                 self.sheet.previous = 0;
                 return;
@@ -993,6 +1014,23 @@ mod tests {
         assert_eq!(sheet_style(css, "div class=\"c\"").italic(), Some(true));
         // An escaped `/` opens no comment, so the rule after it reads.
         assert_eq!(sheet_style(css, "em").bold(), Some(true));
+    }
+
+    #[test]
+    fn comments_do_not_join_css_tokens() {
+        for block in [
+            "dis/**/play: none",
+            "display: n/**/one",
+            r"dis\70/**/lay: none",
+            "visibility: hid/**/den",
+            "font-weight: 7/**/00",
+            "margin-top: 2/**/em",
+        ] {
+            assert!(declared(block).is_empty(), "{block}");
+        }
+        assert!(declared("display/**/: /* comment */ none").hides());
+        assert!(declared("display: none; dis/**/play: block").hides());
+        assert!(!sheet_style(".hi/**/de { display: none }", "p class=\"hide\"").hides());
     }
 
     #[test]

@@ -3163,6 +3163,7 @@ where
             });
             let mut stylesheets_loaded = false;
             let (read_result, finished) = loop {
+                css.begin_chapter_at(!stylesheets_loaded, xhtml_path.as_str());
                 let outcome = match lookup.as_mut() {
                     Some(lookup) => {
                         let mut image_sink = ImageParagraphSink::new(
@@ -3178,7 +3179,6 @@ where
                             &mut *scratch.zip_inflate,
                             &mut parse_error,
                             &mut css,
-                            !stylesheets_loaded,
                             &mut image_sink,
                         );
                         if parse_error == Some(XhtmlError::StylesheetsWanted) {
@@ -3197,7 +3197,6 @@ where
                         &mut *scratch.zip_inflate,
                         &mut parse_error,
                         &mut css,
-                        !stylesheets_loaded,
                         &mut capture_sink,
                     ),
                 };
@@ -4443,9 +4442,10 @@ fn file_name(value: &str) -> &str {
 /// first decoded window, mirroring the whole-document contains() check.
 /// Returns how the read ended and, for a read that reached the end, how the
 /// parser's finish did; a parse error on the way is left in `parse_error`
-/// and the read reports `Inflate`. With `reload_stylesheets`, that error is
-/// [`XhtmlError::StylesheetsWanted`] when the chapter links stylesheets `css`
-/// does not hold. Nothing has reached `sink` then.
+/// and the read reports `Inflate`. With stylesheet reload enabled, that
+/// error is [`XhtmlError::StylesheetsWanted`] when the chapter links sheets
+/// `css` does not hold. Nothing has reached `sink` then. The caller starts
+/// the chapter in the CSS table first.
 #[allow(clippy::too_many_arguments)]
 fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     zip: &mut Z,
@@ -4455,12 +4455,10 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     inflate: &mut ZipInflateScratch,
     parse_error: &mut Option<XhtmlError>,
     css: &mut CssRules<'_>,
-    reload_stylesheets: bool,
     sink: &mut S,
 ) -> (Result<(), proto::epub::ZipError>, Result<(), XhtmlError>) {
     let mut tokenizer = StreamingXmlTokenizer::new();
     let mut parser: Option<XhtmlBlockStreamParser> = None;
-    css.begin_chapter(reload_stylesheets);
     let read = zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk| {
         let parser = parser.get_or_insert_with(|| {
             let has_body = bytes_contain(chunk, b"<body") || bytes_contain(chunk, b":body");

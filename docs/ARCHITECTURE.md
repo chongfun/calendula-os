@@ -1197,14 +1197,15 @@ A full table drops later rules.
 
 The block parser reads a chapter's `<link rel="stylesheet">` elements and
 `<style>` text while it skips the `<head>`. At `<body>` it compares a hash of
-the links with the one the table was loaded from. When they match, the chapter
+the chapter's ZIP directory and links with the one the table was loaded from.
+When they match, the chapter
 goes on and costs no extra card read. When they differ, the parser stops with
 `XhtmlError::StylesheetsWanted` before any block. The build then reads each
 linked stylesheet through the table's stream parser
 (`book_build::load_stylesheets`) and starts the chapter again. That costs the
 chapter's first window a second time, and one entry lookup and read for each
-stylesheet. Consecutive chapters that link the same stylesheets share one
-load. The table does not outlive a build step, since the next step reuses
+stylesheet. Consecutive chapters in the same directory that use the same
+links share one load. The table does not outlive a build step, since the next step reuses
 the scratch, so each step loads it again at its first chapter that links any.
 A chapter that links none leaves the table in place and unused. A stylesheet
 that is missing, damaged or over 256 KB is left out, and the chapter keeps its
@@ -1244,7 +1245,9 @@ scene breaks or as missing indents:
 - `text-indent` of nothing beside a paragraph-sized margin keeps the indent.
 - A scene's margin counts only next to a paragraph without the same margin.
 - A paragraph with a scene's margin on both sides and text inside is an
-  inset, such as a letter, and makes no break. Neither does a centered one.
+  inset, such as a letter, and makes no break. An empty paragraph with those
+  margins marks a break whether self-closing or explicitly closed. A centered
+  paragraph makes no break.
 - No break comes first in a chapter, after a heading or after another break.
 
 A chapter is a spine item, and a long one paginates into several sections. The

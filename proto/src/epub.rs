@@ -3947,13 +3947,24 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
 /// again.
 pub fn xhtml_blocks_to_sink(
     xhtml: &str,
+    css: Option<&mut CssRules<'_>>,
+    sink: &mut impl XhtmlBlockSink,
+) -> Result<(), XhtmlError> {
+    xhtml_blocks_to_sink_at(xhtml, "", css, sink)
+}
+
+/// Like [`xhtml_blocks_to_sink`], with the chapter's ZIP path for the
+/// identity of its relative stylesheet links.
+pub fn xhtml_blocks_to_sink_at(
+    xhtml: &str,
+    chapter_path: &str,
     mut css: Option<&mut CssRules<'_>>,
     sink: &mut impl XhtmlBlockSink,
 ) -> Result<(), XhtmlError> {
     let body_required = xhtml.contains("<body") || xhtml.contains(":body");
     let mut parser = XhtmlBlockStreamParser::new(!body_required);
     if let Some(css) = css.as_deref_mut() {
-        css.begin_chapter(true);
+        css.begin_chapter_at(true, chapter_path);
     }
     let mut cursor = XmlCursor::new(xhtml);
     while let Some(token) = cursor.next_token() {
@@ -3985,9 +3996,8 @@ struct ElementFrame {
     inherited_align: Option<TextAlign>,
     white_space: Option<CssWhiteSpace>,
     unindented: bool,
-    /// The element's own bottom margin is a scene's. Read when the element
-    /// closes, and not put back.
-    scene_after: bool,
+    /// The element's own closing margin, not restored from the outer frame.
+    scene_end: SceneEnd,
 }
 
 impl ElementFrame {
@@ -3998,8 +4008,18 @@ impl ElementFrame {
         inherited_align: None,
         white_space: None,
         unindented: false,
-        scene_after: false,
+        scene_end: SceneEnd::None,
     };
+}
+
+/// Whether closing a paragraph can mark a scene boundary. Both large
+/// margins mark an inset only once the element actually contains content.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SceneEnd {
+    #[default]
+    None,
+    After,
+    EmptyInset,
 }
 
 /// What a block element's style says of the block itself. These properties
@@ -4010,7 +4030,7 @@ struct BlockStyle {
     align: Option<TextAlign>,
     white_space: Option<CssWhiteSpace>,
     unindented: Option<bool>,
-    scene_after: bool,
+    scene_end: SceneEnd,
 }
 
 /// Resumable form of the XHTML block state machine: the one extraction
@@ -4247,6 +4267,9 @@ impl XhtmlBlockStreamParser {
                     self.flush(sink)?;
                     let taken = sink.push_svg_image(href, self.stream_offset)?;
                     self.stream_offset = self.stream_offset.saturating_add(taken);
+                    if taken > 0 {
+                        self.settle_insets();
+                    }
                 }
             }
             // Only a matching close ends this skipped subtree. Nested
@@ -4379,7 +4402,7 @@ impl XhtmlBlockStreamParser {
                 own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
             }
             if tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section") {
-                own.scene_after = self.open_paragraph_margins(style, self_closing);
+                own.scene_end = self.open_paragraph_margins(style, self_closing);
             }
         } else if tag_name_is(tag, "h1") {
             self.flush(sink)?;
@@ -4424,7 +4447,7 @@ impl XhtmlBlockStreamParser {
         // close runs.
         if self_closing {
             self.close_tag(tag, sink)?;
-            self.closed_scene_after |= own.scene_after;
+            self.closed_scene_after |= own.scene_end == SceneEnd::After;
             self.table_depth = prev_table_depth;
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
@@ -4447,7 +4470,7 @@ impl XhtmlBlockStreamParser {
                 inherited_align: self.inherited_align,
                 white_space: self.css_white_space,
                 unindented: self.unindented,
-                scene_after: own.scene_after,
+                scene_end: own.scene_end,
             };
             self.open_element(style, heading, own, saved, sink)?;
         }
@@ -4480,7 +4503,7 @@ impl XhtmlBlockStreamParser {
             unindented: style
                 .unindented()
                 .filter(|unindented| !unindented || !spaced),
-            scene_after: false,
+            scene_end: SceneEnd::None,
         }
     }
 
@@ -4490,18 +4513,32 @@ impl XhtmlBlockStreamParser {
     /// itself. One with a scene's margin on both sides and text inside is
     /// set apart from the text around it, as a letter is, and breaks no
     /// scene.
-    fn open_paragraph_margins(&mut self, style: CssStyle, empty: bool) -> bool {
+    fn open_paragraph_margins(&mut self, style: CssStyle, self_closing: bool) -> SceneEnd {
         let centered = self.align == TextAlign::Center;
         let before = !centered && style.margin_before() == Some(CssMargin::Scene);
         let after = !centered && style.margin_after() == Some(CssMargin::Scene);
-        let (before, after) = match (before, after) {
-            (true, true) if !empty => (false, false),
-            sides => sides,
-        };
         self.margins_changed = true;
+        if before && after && !self_closing {
+            // Delay both margins until the close, unless text or a picture
+            // settles them first and identifies this as an inset.
+            return SceneEnd::EmptyInset;
+        }
         self.opened_scene_before |= before;
         self.opened_scene_after |= after;
-        after
+        if after {
+            SceneEnd::After
+        } else {
+            SceneEnd::None
+        }
+    }
+
+    /// A pending inset that encounters content no longer marks a break.
+    fn settle_insets(&mut self) {
+        for frame in self.frames.iter_mut().take(usize::from(self.frame_count)) {
+            if frame.scene_end == SceneEnd::EmptyInset {
+                frame.scene_end = SceneEnd::None;
+            }
+        }
     }
 
     /// Settles, at the first text or picture after a paragraph opened or
@@ -4510,6 +4547,7 @@ impl XhtmlBlockStreamParser {
     /// how the book spaces its paragraphs.
     #[inline(never)]
     fn settle_margins(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.settle_insets();
         let before = core::mem::take(&mut self.opened_scene_before);
         let after = core::mem::take(&mut self.opened_scene_after);
         let closed_after = core::mem::take(&mut self.closed_scene_after);
@@ -4525,6 +4563,7 @@ impl XhtmlBlockStreamParser {
     /// Drops the margins noted so far, where a heading or a rule already
     /// separates what follows.
     fn forget_margins(&mut self) {
+        self.settle_insets();
         self.text_since_break = false;
         self.margins_changed = false;
         self.opened_scene_before = false;
@@ -4581,7 +4620,7 @@ impl XhtmlBlockStreamParser {
             && own.align.is_none()
             && white_space.is_none()
             && unindented.is_none()
-            && !own.scene_after
+            && own.scene_end == SceneEnd::None
         {
             return Ok(());
         }
@@ -4648,7 +4687,11 @@ impl XhtmlBlockStreamParser {
             }
             self.css_white_space = frame.white_space;
             self.unindented = frame.unindented;
-            if frame.scene_after && frame.depth == self.element_depth {
+            if frame.depth == self.element_depth && frame.scene_end != SceneEnd::None {
+                if frame.scene_end == SceneEnd::EmptyInset {
+                    self.opened_scene_before = true;
+                    self.opened_scene_after = true;
+                }
                 self.closed_scene_after = true;
                 self.margins_changed = true;
             }
@@ -9564,12 +9607,23 @@ mod tests {
             }
         }
 
-        fn load(&mut self, rules: &mut CssRules<'_>) {
+        fn load(&mut self, chapter_path: &str, rules: &mut CssRules<'_>) {
             self.loads += 1;
             rules.begin_load();
             for index in 0..MAX_STYLESHEET_LINKS {
                 let Some(href) = rules.linked_href(index) else {
                     break;
+                };
+                let mut resolved = [0; MAX_ENTRY_NAME_BYTES];
+                let href = if chapter_path.is_empty() {
+                    href
+                } else {
+                    let Ok(path) =
+                        crate::image::path::resolve_image_path(chapter_path, href, &mut resolved)
+                    else {
+                        continue;
+                    };
+                    path
                 };
                 let sheet = self.sheets.iter().find(|(path, _)| *path == href);
                 if let Some((_, css)) = sheet {
@@ -9588,6 +9642,14 @@ mod tests {
         /// second sink is the whole-document front end's, from the table
         /// as the build left it.
         fn parse<S: XhtmlBlockSink + Default>(&mut self, xhtml: &str) -> (S, S) {
+            self.parse_at("", xhtml)
+        }
+
+        fn parse_at<S: XhtmlBlockSink + Default>(
+            &mut self,
+            chapter_path: &str,
+            xhtml: &str,
+        ) -> (S, S) {
             let mut table = core::mem::take(&mut self.table);
             let mut rules = CssRules::resume(&mut table, self.state);
             let mut loaded = false;
@@ -9595,7 +9657,7 @@ mod tests {
                 let mut sink = S::default();
                 let mut tokenizer = StreamingXmlTokenizer::new();
                 let mut parser = XhtmlBlockStreamParser::new(false);
-                rules.begin_chapter(!loaded);
+                rules.begin_chapter_at(!loaded, chapter_path);
                 let fed = xhtml.as_bytes().chunks(5).try_for_each(|chunk| {
                     tokenizer.feed_xhtml_blocks(chunk, &mut parser, Some(&mut rules), &mut sink)
                 });
@@ -9610,13 +9672,14 @@ mod tests {
                         assert!(rules.wants_stylesheets());
                         assert!(!loaded, "asked twice");
                         loaded = true;
-                        self.load(&mut rules);
+                        self.load(chapter_path, &mut rules);
                     }
                     Err(err) => panic!("{err:?}"),
                 }
             };
             let mut whole = S::default();
-            xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut whole).expect("parses");
+            xhtml_blocks_to_sink_at(xhtml, chapter_path, Some(&mut rules), &mut whole)
+                .expect("parses");
             self.state = rules.state();
             self.table = table;
             (streamed, whole)
@@ -9737,6 +9800,30 @@ mod tests {
         assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
         assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
         assert_eq!(book.loads, 4);
+    }
+
+    #[test]
+    fn relative_stylesheets_are_cached_by_chapter_directory() {
+        let mut book = StyledBook::new(&[
+            ("part1/style.css", ".mid { text-align: center }"),
+            ("part2/style.css", ".mid { text-align: right }"),
+        ]);
+        let chapter = chapter_with_head(
+            r#"<link rel="stylesheet" href="style.css"/>"#,
+            r#"<p class="mid">text</p>"#,
+        );
+        for (path, alignment, loads) in [
+            ("part1/a.xhtml", TextAlign::Center, 1),
+            ("part1/b.xhtml", TextAlign::Center, 1),
+            ("part2/a.xhtml", TextAlign::Right, 2),
+            ("part2/b.xhtml", TextAlign::Right, 2),
+            ("part1/c.xhtml", TextAlign::Center, 3),
+        ] {
+            let (streamed, whole) = book.parse_at::<ParagraphSink>(path, &chapter);
+            assert_eq!(aligns(&streamed.done), [("text", alignment)], "{path}");
+            assert_eq!(whole.done, streamed.done);
+            assert_eq!(book.loads, loads, "{path}");
+        }
     }
 
     #[test]
@@ -10141,6 +10228,40 @@ mod tests {
         assert!(stars
             .iter()
             .all(|star| star.align == TextAlign::Center && star.style == FontStyle::Regular));
+    }
+
+    #[test]
+    fn comments_in_stylesheets_cannot_hide_visible_paragraphs() {
+        let found = styled_paragraphs(
+            "p { dis/**/play: none } .visible { visibility: hid/**/den }",
+            r#"<p>Visible</p><p class="visible">Still visible</p>"#,
+        );
+        assert_eq!(texts(&found), ["Visible", "Still visible"]);
+        let chapter = chapter_with_head(
+            "<style>p { dis/**/play: none }</style>",
+            "<p>Visible</p>",
+        );
+        let mut book = StyledBook::new(&[]);
+        assert_eq!(texts(&book.chapter(&chapter)), ["Visible"]);
+    }
+
+    #[test]
+    fn explicitly_closed_empty_insets_mark_scene_breaks() {
+        for spacer in [
+            r#"<p style="margin:2em"/>"#,
+            r#"<p style="margin:2em"></p>"#,
+            r#"<p style="margin:2em"> <span> </span> </p>"#,
+            r#"<div class="gap"><p></p></div>"#,
+        ] {
+            let body = std::format!("<p>Before</p>{spacer}<p>After</p>");
+            let found = styled_paragraphs(".gap { margin: 2em }", &body);
+            assert_eq!(texts(&found), ["Before", "* * *", "After"], "{spacer}");
+        }
+        let found = styled_paragraphs(
+            ".gap { margin: 2em }",
+            "<p>Before</p><div class=\"gap\"><p><em>Inset</em></p></div><p>After</p>",
+        );
+        assert_eq!(texts(&found), ["Before", "Inset", "After"]);
     }
 
     #[test]

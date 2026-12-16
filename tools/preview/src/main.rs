@@ -12,7 +12,7 @@ use proto::cache::{
 };
 use proto::library_path::BookRoot;
 use proto::epub::{
-    load_epub_package, xhtml_blocks_to_sink, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
+    load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
     XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_LINKS,
 };
 use proto::text::{TextAlign, TextRole};
@@ -327,10 +327,10 @@ fn chapter_blocks(
     rules: &mut CssRules<'_>,
     sink: &mut impl XhtmlBlockSink,
 ) -> Result<(), XhtmlError> {
-    match xhtml_blocks_to_sink(xhtml, Some(&mut *rules), sink) {
+    match xhtml_blocks_to_sink_at(xhtml, path, Some(&mut *rules), sink) {
         Err(XhtmlError::StylesheetsWanted) => {
             load_linked_stylesheets(zip, path, rules);
-            xhtml_blocks_to_sink(xhtml, Some(rules), sink)
+            xhtml_blocks_to_sink_at(xhtml, path, Some(rules), sink)
         }
         outcome => outcome,
     }
@@ -2378,7 +2378,7 @@ mod tests {
 
         let mut lines = PreviewLines::new();
         let mut sink = PreviewSink::new(&mut lines);
-        xhtml_blocks_to_sink(
+        proto::epub::xhtml_blocks_to_sink(
             "<p>hello <em>\u{1b}</em><em>&#27;</em>world</p><p><em>hello</em>&#27; world<em>\u{1b}</em></p><p>A&lrm;B&rlm;C</p>",
             None,
             &mut sink,
