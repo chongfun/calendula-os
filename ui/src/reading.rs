@@ -1046,7 +1046,13 @@ pub fn draw_justified_inline_line(
 ) -> i16 {
     let gaps = justify_gap_count(text);
     let natural = inline_line_ink_width(text, settings, default_style);
-    let Some(extra) = justify_inline_extra(x, natural, right, gaps) else {
+    let Some(extra) = hung_justify_extra(
+        justify_inline_extra(x, natural, right, gaps),
+        x + natural,
+        right,
+        gaps,
+        hanging_overhang(text, settings, default_style),
+    ) else {
         return draw_inline_styled_line(
             fb,
             settings,
@@ -1281,7 +1287,7 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// flush left, so its first line wraps at the full measure and its
 /// paragraph-start flag is clear. A page break takes along a paragraph's
 /// lone opening or closing line and a heading at the foot of the page, so
-/// page records move.
+/// page records move. Hanging punctuation moves no wrap point.
 const READER_LAYOUT_VERSION: u16 = 29;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
@@ -2167,8 +2173,97 @@ pub fn justify_inline_extra(x: i16, natural_width: i16, right: i16, gaps: usize)
     Some(extra)
 }
 
+/// Most a line's last mark hangs past the wrap limit, in pixels. The limit
+/// sits [`READER_WRAP_SAFETY`] inside the page box, so a hung mark stays
+/// inside the box on every panel and under any margin.
+pub const MAX_HANGING_OVERHANG: i16 = READER_WRAP_SAFETY;
+const _: () = assert!(MAX_HANGING_OVERHANG <= READER_WRAP_SAFETY);
+
+/// The share of its advance a mark hangs by at the end of a justified line.
+/// Light marks hang, so the right edge reads as straight.
+const fn hanging_share(ch: char) -> Option<(i16, i16)> {
+    match ch {
+        '-' | '\u{2010}' | '.' | ',' => Some((3, 4)),
+        '\u{201D}' | '\u{2019}' | '"' | '\'' | '\u{00BB}' | '\u{203A}' => Some((1, 2)),
+        _ => None,
+    }
+}
+
+/// Pixels `ch` hangs past the wrap limit when it ends a justified line and
+/// its advance is `advance`: 0 for a mark that does not hang.
+pub const fn hanging_overhang_for_advance(ch: char, advance: i16) -> i16 {
+    let Some((part, whole)) = hanging_share(ch) else {
+        return 0;
+    };
+    let hang = (advance * part + whole / 2) / whole;
+    if hang < 0 {
+        0
+    } else if hang > MAX_HANGING_OVERHANG {
+        MAX_HANGING_OVERHANG
+    } else {
+        hang
+    }
+}
+
+/// The mark that ends `text` and hangs, with the style it is set in. `None`
+/// when the line ends in a letter, a heavier mark or an inline image.
+pub fn hanging_tail(text: &str, default_style: FontStyle) -> Option<(char, FontStyle)> {
+    let mut style = default_style;
+    let mut last = None;
+    for piece in inline_pieces(text) {
+        let InlinePiece::Text(run) = piece else {
+            last = None;
+            continue;
+        };
+        let mut chars = run.chars();
+        while let Some(ch) = chars.next() {
+            if ch == STYLE_MARKER {
+                if let Some(code) = chars.next() {
+                    style = style_from_marker_code(code).unwrap_or(style);
+                }
+            } else if !ch.is_whitespace() {
+                last = Some((ch, style));
+            }
+        }
+    }
+    last.filter(|&(ch, _)| hanging_share(ch).is_some())
+}
+
+/// Pixels the last mark of `text` hangs past the wrap limit in a built-in
+/// face when the line is justified.
+pub fn hanging_overhang(text: &str, settings: TypeSettings, default_style: FontStyle) -> i16 {
+    let Some((ch, style)) = hanging_tail(text, default_style) else {
+        return 0;
+    };
+    let mut bytes = [0u8; 4];
+    let advance = measure_text(body_font(settings, style), ch.encode_utf8(&mut bytes)) as i16;
+    hanging_overhang_for_advance(ch, advance)
+}
+
+/// The width a justified line spreads over its gaps once its last mark
+/// hangs by `overhang`, given the `extra` that [`justify_extra`] or
+/// [`justify_inline_extra`] answered and where the ink ends at natural
+/// spacing. A line those two declined stays natural unless it is exactly
+/// full, so the builder, which judges by them, agrees with the page.
+pub fn hung_justify_extra(
+    extra: Option<i16>,
+    ink_right: i16,
+    right: i16,
+    gaps: usize,
+    overhang: i16,
+) -> Option<i16> {
+    match extra {
+        Some(extra) => Some(extra + overhang),
+        None if overhang > 0 && gaps > 0 && ink_right == right - READER_WRAP_SAFETY => {
+            Some(overhang)
+        }
+        None => None,
+    }
+}
+
 /// Draw one stored line justified to `right`: the leftover width is spread
-/// across its inter-word spaces (earlier gaps take the remainder pixels).
+/// across its inter-word spaces (earlier gaps take the remainder pixels),
+/// and a light last mark hangs past the limit ([`hung_justify_extra`]).
 /// Falls back to natural spacing when `justify_extra` declines.
 pub fn draw_justified_styled_line(
     fb: &mut Framebuffer,
@@ -2182,7 +2277,13 @@ pub fn draw_justified_styled_line(
     let gaps = justify_gap_count(text);
     let natural = styled_text_ink_width(text, settings, default_style);
     let space = word_space_width(settings, default_style);
-    let Some(extra) = justify_extra(x, natural, right, gaps, space) else {
+    let Some(extra) = hung_justify_extra(
+        justify_extra(x, natural, right, gaps, space),
+        x + natural,
+        right,
+        gaps,
+        hanging_overhang(text, settings, default_style),
+    ) else {
         return draw_styled_line(fb, settings, text, x, baseline_y, default_style);
     };
     let per_gap = extra / gaps as i16;
@@ -2517,7 +2618,14 @@ fn draw_justified_line(
     }
 
     let text_width = text_ink_width(font, line);
-    let extra = (max_x - x - READER_WRAP_SAFETY - text_width).max(0);
+    // A line with room to spare also hangs a light last mark.
+    let room = max_x - x - READER_WRAP_SAFETY - text_width;
+    let overhang = line.trim_end().chars().next_back().map_or(0, |ch| {
+        let mut bytes = [0u8; 4];
+        let advance = measure_text(font, ch.encode_utf8(&mut bytes)) as i16;
+        hanging_overhang_for_advance(ch, advance)
+    });
+    let extra = if room >= 0 { room + overhang } else { 0 };
     draw_line_with_extra(fb, font, line, x, baseline_y, gap_count, extra);
 }
 
@@ -3942,6 +4050,279 @@ mod tests {
         assert_eq!(justify_extra(0, 360, right, 3, space), None);
         // Lines under two thirds of the measure never stretch.
         assert_eq!(justify_extra(0, 250, right, 40, space), None);
+    }
+
+    #[test]
+    fn hanging_punctuation_overhang_protrudes_light_marks_only() {
+        // Three quarters of a period, comma or hyphen, half a closing quote,
+        // rounded, and no more than the cap.
+        assert_eq!(hanging_overhang_for_advance('.', 4), 3);
+        assert_eq!(hanging_overhang_for_advance(',', 2), 2);
+        assert_eq!(hanging_overhang_for_advance('-', 5), MAX_HANGING_OVERHANG);
+        assert_eq!(hanging_overhang_for_advance('\u{2010}', 3), 2);
+        assert_eq!(hanging_overhang_for_advance('\u{201D}', 6), 3);
+        assert_eq!(hanging_overhang_for_advance('\u{2019}', 5), 3);
+        assert_eq!(hanging_overhang_for_advance('"', 40), MAX_HANGING_OVERHANG);
+        for heavy in [
+            'a', '7', '!', '?', ';', ':', ')', '\u{2014}', '\u{201C}', '\u{2026}',
+        ] {
+            assert_eq!(hanging_overhang_for_advance(heavy, 12), 0, "{heavy:?}");
+        }
+        assert_eq!(hanging_overhang_for_advance('.', -3), 0);
+
+        // The mark is the last thing drawn, in the style it is drawn in.
+        let regular = FontStyle::Regular;
+        let italic = |text: &str| {
+            let mut line = std::string::String::from("plain ");
+            line.push(STYLE_MARKER);
+            line.push(style_marker_code(FontStyle::Italic));
+            line.push_str(text);
+            line
+        };
+        assert_eq!(hanging_tail("the end.", regular), Some(('.', regular)));
+        assert_eq!(hanging_tail("the end. ", regular), Some(('.', regular)));
+        assert_eq!(
+            hanging_tail(&italic("slanted,"), regular),
+            Some((',', FontStyle::Italic))
+        );
+        assert_eq!(hanging_tail("the end", regular), None);
+        assert_eq!(hanging_tail("the end!", regular), None);
+        assert_eq!(hanging_tail("", regular), None);
+        let mut token = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+        let image = proto::image::token::encode_inline_image_token(
+            InlineImageToken {
+                slot: 1,
+                width: 20,
+                height: 20,
+            },
+            &mut token,
+        );
+        let ends_in_image = std::format!("a mark. {image}");
+        assert_eq!(hanging_tail(&ends_in_image, regular), None);
+        let image_then_mark = std::format!("{image} and a mark.");
+        assert_eq!(
+            hanging_tail(&image_then_mark, regular),
+            Some(('.', regular))
+        );
+
+        // In a real face the hang is some pixels and inside the cap.
+        for settings in [
+            TypeSettings::DEFAULT,
+            TypeSettings {
+                size: FontSize::Large,
+                ..TypeSettings::DEFAULT
+            },
+        ] {
+            for text in ["the end.", "the end,", "well-", "said.\u{201D}"] {
+                let hang = hanging_overhang(text, settings, regular);
+                assert!((1..=MAX_HANGING_OVERHANG).contains(&hang), "{text:?}");
+            }
+            assert_eq!(hanging_overhang("the end", settings, regular), 0);
+        }
+    }
+
+    /// Where the ink of the one line drawn in `fb` ends: the column after
+    /// its last dark pixel.
+    fn ink_right_edge(fb: &Framebuffer) -> i16 {
+        (0..fb.frame_width())
+            .rev()
+            .find(|&x| (0..120).any(|y| !fb.pixel(x, y)))
+            .map_or(0, |x| x as i16 + 1)
+    }
+
+    /// The builder judges a line by `justify_extra` and the page draws it.
+    /// A line the judge sets flush right moves its last mark out by the
+    /// slack, plus the hang of a light mark. A line it declines draws as
+    /// it does at natural spacing. An exactly full line hangs its mark too.
+    #[test]
+    fn a_justified_line_ends_where_the_judge_and_the_overhang_say() {
+        let x = 12;
+        let baseline = 60;
+        let regular = FontStyle::Regular;
+        let mut styled = std::string::String::from("A line of words that ends in a ");
+        styled.push(STYLE_MARKER);
+        styled.push(style_marker_code(FontStyle::Italic));
+        styled.push_str("slanted mark,");
+        let lines = [
+            "The quick brown fox jumps over the lazy dog.",
+            "The quick brown fox jumps over the lazy dog",
+            "The quick brown fox jumps over the lazy dog!",
+            "A line that stops for breath at a comma,",
+            "She said it was the best of all the well-",
+            "\u{201C}It was the best of times,\u{201D}",
+            styled.as_str(),
+        ];
+        let (mut hung, mut flush, mut ragged, mut full) = (0, 0, 0, 0);
+        for settings in [
+            TypeSettings::DEFAULT,
+            TypeSettings {
+                family: display::font::FontFamily::Merriweather,
+                ..TypeSettings::DEFAULT
+            },
+            TypeSettings {
+                size: FontSize::Large,
+                ..TypeSettings::DEFAULT
+            },
+        ] {
+            for text in lines {
+                let gaps = justify_gap_count(text);
+                let natural = styled_text_ink_width(text, settings, regular);
+                let space = word_space_width(settings, regular);
+                let overhang = hanging_overhang(text, settings, regular);
+                // The measured width bounds the ink, by the last glyph's
+                // bearing, so the drawn edge is compared with the line's
+                // own edge at natural spacing.
+                let mut fb = Framebuffer::new();
+                draw_styled_line(&mut fb, settings, text, x, baseline, regular);
+                let natural_edge = ink_right_edge(&fb);
+                assert!(natural_edge <= x + natural, "{text:?}");
+                // Slack from none to more than the judge will stretch.
+                for slack in [0, 1, 3, 7, 12, 25, 60, 200] {
+                    let right = x + natural + slack + READER_WRAP_SAFETY;
+                    let judged = justify_extra(x, natural, right, gaps, space);
+                    let set_flush = judged.is_some() || slack == 0;
+                    let mut fb = Framebuffer::new();
+                    draw_justified_styled_line(
+                        &mut fb, settings, text, x, baseline, right, regular,
+                    );
+                    let moved = ink_right_edge(&fb) - natural_edge;
+                    let context = std::format!("{text:?} with {slack} to spare, {settings:?}");
+                    if set_flush {
+                        // Words drawn one by one round a pixel apart from
+                        // the line drawn whole.
+                        assert!(
+                            (moved - (slack + overhang)).abs() <= 1,
+                            "{context}: {moved}"
+                        );
+                    } else {
+                        assert_eq!(moved, 0, "{context}");
+                    }
+                    assert!(ink_right_edge(&fb) <= right, "{context}: past the page box");
+                    match (set_flush, overhang > 0) {
+                        (true, true) => hung += 1,
+                        (true, false) => flush += 1,
+                        (false, _) => ragged += 1,
+                    }
+                    full += usize::from(slack == 0 && overhang > 0);
+                }
+            }
+        }
+        assert!(
+            hung > 20 && flush > 10 && ragged > 20 && full > 5,
+            "every kind of line must be drawn: {hung} {flush} {ragged} {full}"
+        );
+    }
+
+    /// A line holding an inline image hangs a light last mark as a text
+    /// line does, and hangs nothing when the image ends it.
+    #[test]
+    fn a_justified_line_with_an_inline_image_hangs_its_last_mark() {
+        let settings = TypeSettings::DEFAULT;
+        let regular = FontStyle::Regular;
+        let images = InlineImages {
+            column: 700,
+            rows: 20,
+            alt_font: body_font(settings, FontStyle::Italic),
+        };
+        let mut token = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+        let image = proto::image::token::encode_inline_image_token(
+            InlineImageToken {
+                slot: 1,
+                width: 20,
+                height: 20,
+            },
+            &mut token,
+        );
+        let (x, baseline, slack) = (12, 60, 9);
+        for (text, hangs) in [
+            (
+                std::format!("Some words {image} and then some more words."),
+                true,
+            ),
+            (
+                std::format!("Some words and then some more words {image}"),
+                false,
+            ),
+        ] {
+            let gaps = justify_gap_count(&text);
+            let natural = inline_line_ink_width(&text, settings, regular);
+            let overhang = hanging_overhang(&text, settings, regular);
+            assert_eq!(overhang > 0, hangs, "{text:?}");
+            let right = x + natural + slack + READER_WRAP_SAFETY;
+            assert!(justify_inline_extra(x, natural, right, gaps).is_some());
+            let mut fb = Framebuffer::new();
+            let natural_end = draw_inline_styled_line(
+                &mut fb,
+                settings,
+                &images,
+                &text,
+                x,
+                baseline,
+                regular,
+                &mut |_, _| {},
+            );
+            let end = draw_justified_inline_line(
+                &mut fb,
+                settings,
+                &images,
+                &text,
+                x,
+                baseline,
+                right,
+                regular,
+                &mut |_, _| {},
+            );
+            let moved = end - natural_end;
+            assert!((moved - (slack + overhang)).abs() <= 1, "{text:?}: {moved}");
+        }
+    }
+
+    /// A paragraph drawn whole, as the host fixtures hold it, hangs the
+    /// light marks that end its justified lines and not its last line.
+    #[test]
+    fn a_wrapped_paragraph_hangs_the_marks_that_end_its_lines() {
+        let font = body_font(TypeSettings::DEFAULT, FontStyle::Regular);
+        let advance = line_advance(TypeSettings::DEFAULT, TextRole::Body);
+        let (x, room) = (10, 9);
+        let row_edge = |fb: &Framebuffer, baseline: i16| {
+            (0..fb.frame_width())
+                .rev()
+                .find(|&column| {
+                    (baseline - advance + 4..baseline + 4).any(|y| !fb.pixel(column, y as usize))
+                })
+                .map_or(0, |column| column as i16 + 1)
+        };
+        for (line, hangs) in [
+            ("one two three four five six,", true),
+            ("one two three four five six", false),
+        ] {
+            let max_x = x + text_ink_width(font, line) + READER_WRAP_SAFETY + room;
+            let mut fb = Framebuffer::new();
+            draw_text(&mut fb, font, line, x, 40, false);
+            let natural_edge = row_edge(&fb, 40);
+            let last = line.chars().next_back().unwrap();
+            let mut bytes = [0u8; 4];
+            let hang = hanging_overhang_for_advance(
+                last,
+                measure_text(font, last.encode_utf8(&mut bytes)) as i16,
+            );
+            assert_eq!(hang > 0, hangs, "{line:?}");
+
+            let text = std::format!("{line} {line} seven");
+            let mut fb = Framebuffer::new();
+            draw_justified_wrapped_literata(&mut fb, font, &text, x, 40, max_x, advance, 0);
+            for row in 0..2 {
+                let moved = row_edge(&fb, 40 + row * advance) - natural_edge;
+                assert!(
+                    (moved - (room + hang)).abs() <= 1,
+                    "{line:?} row {row}: {moved}"
+                );
+            }
+            assert!(
+                row_edge(&fb, 40 + 2 * advance) < natural_edge,
+                "the last line is natural"
+            );
+        }
     }
 
     #[test]

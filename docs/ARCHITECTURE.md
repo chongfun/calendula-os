@@ -1121,6 +1121,20 @@ and the builder remembers the answer across a section flush. Host fixtures
 that hold whole paragraphs get the same answer from
 `block_first_line_indent`. Layout v29 retires caches built before the rule.
 
+A justified line that ends in a light mark hangs it past the wrap limit, so
+the right edge of the text reads as straight. A period, a comma or a hyphen
+hangs by three quarters of its advance and a closing quote by half
+(`hanging_overhang_for_advance`). The cap is `MAX_HANGING_OVERHANG`, which
+equals `READER_WRAP_SAFETY` (4 px). The wrap limit sits that far inside the
+page box, so hung ink stays inside the box on both panels and in both
+orientations. A line that ends in an inline image hangs nothing. The rule
+belongs to drawing alone (`hung_justify_extra`). Wrap points do not move, and
+the builder still judges a line by `justify_extra`, so the lines it calls
+justified are the lines the page justifies. Every draw path applies the rule:
+the stored-line path, the inline-image path, the whole-paragraph path the
+host fixtures use, and the SD font paths in `storage::custom_font`, which
+measure the mark in their own face.
+
 The firmware still ships one built-in catalog entry as a fallback, but the
 board I/O task owns the shared SPI bus while it scans FAT16/FAT32
 microSD cards for EPUBs under `/books` and then the card root. X4 SD pins are

@@ -484,7 +484,14 @@ where
         let space = self
             .styled_ink_width(" x", size, weight, default_style)
             .saturating_sub(self.styled_ink_width("x", size, weight, default_style));
-        let Some(extra) = ui::reading::justify_extra(x, natural, right, gaps, space) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_extra(x, natural, right, gaps, space),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_styled_line(fb, text, size, weight, default_style, x, baseline_y);
         };
         let per_gap = extra / gaps as i16;
@@ -592,7 +599,14 @@ where
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
         let natural = self.inline_ink_width(text, size, weight, default_style);
-        let Some(extra) = ui::reading::justify_inline_extra(x, natural, right, gaps) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_inline_extra(x, natural, right, gaps),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_inline_styled_line(
                 fb,
                 images,
@@ -736,6 +750,24 @@ where
             }
         }
         ink.width()
+    }
+
+    /// `ui::reading::hanging_overhang` in this face: the pixels the line's
+    /// last mark hangs past the wrap limit when the line is justified.
+    fn hanging_overhang(
+        &mut self,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        default_style: FontStyle,
+    ) -> i16 {
+        let Some((ch, style)) = ui::reading::hanging_tail(text, default_style) else {
+            return 0;
+        };
+        let advance = custom_face(self.source, size, weight, style)
+            .and_then(|face| self.metric_for_char(face, ch))
+            .map_or(0, |metric| fixed_round(metric.advance_fp as i32));
+        ui::reading::hanging_overhang_for_advance(ch, advance)
     }
 
     fn styled_ink_width(
