@@ -1690,7 +1690,11 @@ reading commands refuse rather than falling back to the replacement row, and
 an unreadable catalog is reported as a card fault rather than a missing book.
 A proved move rebinds any saved-place hold belonging to that loaded copy,
 stopping the wait when its old pagination is no longer usable without letting
-a provisional page replace the saved place.
+a provisional page replace the saved place. If a changed catalog stops an
+active touch place wait, storage sends a required mismatch reply during the
+scan even when the optional `Scanned` notice is missed. The persistence hold
+remains until the reader chooses another place; Type relayouts retain their
+separate tagged cancellation reply.
 
 A pick of a book the card holds and the catalog does not (a computer added or
 moved books while the device was off) rescans before it answers, and that scan

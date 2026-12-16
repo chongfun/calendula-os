@@ -1383,7 +1383,10 @@ fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
         &mut device.sync,
         app_core::is_portrait(device.app.orientation),
     );
-    device.host.events.clear();
+    device
+        .host
+        .events
+        .retain(|event| !matches!(event, LibraryEvent::Scanned { .. }));
 
     let landed_req = Some(device.app.render_request(RenderKind::Page));
     device.task.background_step(
@@ -1393,7 +1396,12 @@ fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
         &mut device.metrics,
         landed_req,
     );
-    assert!(device.task.pending_place.is_none());
+    // A stopped wait still protects the unchosen landing against a save.
+    let provisional = storage::task::record_for_persisted(&device.store, device.app.persisted());
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &provisional,
+    ));
     assert!(
         device.host.events.iter().any(|e| matches!(
             e,
@@ -2081,7 +2089,10 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
         &mut device.sync,
         app_core::is_portrait(device.app.orientation),
     );
-    device.host.events.clear();
+    device
+        .host
+        .events
+        .retain(|event| !matches!(event, LibraryEvent::Scanned { .. }));
 
     if device.task.background_owed(&device.store, landed_req) {
         device.task.background_step(
@@ -2092,6 +2103,11 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
             landed_req,
         );
     }
+    let provisional = storage::task::record_for_persisted(&device.store, device.app.persisted());
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &provisional,
+    ));
     assert!(device.host.events.iter().any(|evt| matches!(
         evt,
         LibraryEvent::BookOpenFailed {
