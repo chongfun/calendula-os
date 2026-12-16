@@ -50,6 +50,32 @@ Replacing `CUSTOM.FNT` with a different font can make books rebuild their page
 cache the next time they are opened. That is expected: font metrics affect line
 breaks and page counts.
 
+## Kerning
+
+The converter stores each face's kerning pairs in the pack: up to 1,024 pairs
+per face, between printable ASCII characters, curly quotes, dashes and the
+ellipsis. The reader applies them when it breaks lines and when it draws, so a
+custom typeface is spaced the way the built-in ones are. A pack built without
+pairs still works and is set at its plain advances.
+
+The reader keeps a face's pairs in RAM while that face is in use. The X4 holds
+two faces' pairs and the X3 holds one, so on the X3 a paragraph that switches
+between regular and italic reads the pack a little more often.
+
+A firmware that changes how a custom typeface is measured rebuilds the page
+cache of books set in it, once, the next time each is opened. Books set in the
+built-in typefaces keep their caches.
+
+## Page turns
+
+The X4 and X3 draw the next page while you read the current one, so a turn
+starts its refresh at once. Pages set in a custom typeface are drawn ahead in
+the same way. Pages with images are drawn when you turn to them.
+
+A custom typeface's glyphs are read from the SD card. The X4 and X4 Pro keep
+the glyphs of recent pages in RAM, so later pages read fewer of them. The X3
+has less free RAM and reads each page's glyphs again.
+
 ## Current limits
 
 - There is one custom slot: `/READER/FONTS/CUSTOM.FNT`.
