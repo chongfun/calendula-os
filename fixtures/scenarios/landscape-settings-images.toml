@@ -1,0 +1,39 @@
+# Cycle to buttons-below landscape in Settings, then scroll down to the final
+# Images row so the scrolled eight-row window and "9 of 9" position footer are
+# pinned on both boards.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[expect]
+view = "Settings"
+selection = 8
+orientation = "landscape-bottom"
+last_refresh = "Fast"

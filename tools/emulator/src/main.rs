@@ -10656,4 +10656,210 @@ mod tests {
             assert_ne!(row_body_pixels(builtin.framebuffer(), 0), builtin_bold_row0);
         }
     }
+
+    #[test]
+    fn bezel_landscape_settings_position_wraparound_and_portrait_rotation() {
+        use app_core::{DisplayOrientation, UiInputModel};
+        use display::fb::{FbFrame, Framebuffer};
+        use display::font::{draw_text, literata_small, measure_text, FontStyle};
+        use display::{HEIGHT, WIDTH};
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+        let press = |emu: &mut Emulator, logical: Button| {
+            let physical = app_core::orient_button(emu.state().orientation, Some(logical)).unwrap();
+            emu.input(physical);
+        };
+        let has_black_in_rect = |fb: &Framebuffer, x0: i16, y0: i16, x1: i16, y1: i16| -> bool {
+            (y0.max(0)..y1.max(0))
+                .any(|y| (x0.max(0)..x1.max(0)).any(|x| !fb.pixel(x as usize, y as usize)))
+        };
+        let landscape_content_bounds = |orientation: DisplayOrientation| -> (i16, i16, i16, bool) {
+            let mirrored = matches!(orientation, DisplayOrientation::LandscapeButtonsTop);
+            if mirrored {
+                (
+                    WIDTH as i16 - 740,
+                    WIDTH as i16 - 210,
+                    WIDTH as i16 - 480,
+                    true,
+                )
+            } else {
+                (210, 740, 480, false)
+            }
+        };
+        let row_pixels = |emu: &Emulator, row_idx: i16| -> Vec<bool> {
+            let (content_x, content_right, _, _) =
+                landscape_content_bounds(emu.state().orientation);
+            let fb = emu.framebuffer();
+            let y = 118 + row_idx * 40;
+            ((y - 24).max(0)..(y + 8))
+                .flat_map(|py| {
+                    (content_x..content_right).map(move |px| fb.pixel(px as usize, py as usize))
+                })
+                .collect()
+        };
+        let assert_landscape_footer = |emu: &Emulator, current: usize, total: usize| {
+            let (content_x, content_right, heading_cx, mirrored) =
+                landscape_content_bounds(emu.state().orientation);
+            let footer_y = HEIGHT as i16 - 24;
+            let box_x0 = heading_cx - 80;
+            let box_x1 = heading_cx + 80;
+            let box_y0 = footer_y - 18;
+            let box_y1 = footer_y + 8;
+
+            let label = format!("\u{2013} {current} of {total} \u{2013}");
+            let font = literata_small(FontStyle::Regular);
+            let mut expected = Framebuffer::new();
+            expected.set_frame(FbFrame::Landscape);
+            expected.clear(true);
+            let text_x = heading_cx - measure_text(font, &label) as i16 / 2;
+            draw_text(&mut expected, font, &label, text_x, footer_y, false);
+
+            let fb = emu.framebuffer();
+            let matches = (box_y0..box_y1).all(|y| {
+                (box_x0..box_x1).all(|x| {
+                    fb.pixel(x as usize, y as usize) == expected.pixel(x as usize, y as usize)
+                })
+            });
+            assert!(
+                matches,
+                "{:?}: landscape Settings footer must show \"{label}\"",
+                emu.state().orientation
+            );
+            assert!(
+                has_black_in_rect(fb, box_x0, box_y0, box_x1, box_y1),
+                "{:?}: footer box must contain ink",
+                emu.state().orientation
+            );
+
+            // Vertical clearance below row 7 (baseline 118 + 7 * 40 = 398).
+            assert!(
+                !has_black_in_rect(fb, content_x, 118 + 7 * 40 + 8, content_right, box_y0),
+                "{:?}: row 7 must stay clear of position footer",
+                emu.state().orientation
+            );
+
+            // Horizontal clearance from battery corner and button rail.
+            if mirrored {
+                assert!(
+                    !has_black_in_rect(fb, 72, box_y0, box_x0, box_y1),
+                    "LandscapeButtonsTop: footer must clear bottom-left battery"
+                );
+                assert!(
+                    !has_black_in_rect(fb, box_x1, box_y0, content_right, box_y1),
+                    "LandscapeButtonsTop: footer must clear right button rail"
+                );
+            } else {
+                assert!(
+                    !has_black_in_rect(fb, content_x, box_y0, box_x0, box_y1),
+                    "LandscapeButtonsBottom: footer must clear left button rail"
+                );
+                assert!(
+                    !has_black_in_rect(fb, box_x1, box_y0, WIDTH as i16 - 24 - 56, box_y1),
+                    "LandscapeButtonsBottom: footer must clear bottom-right battery"
+                );
+            }
+        };
+        let assert_portrait_footer_empty = |emu: &Emulator| {
+            let fb = emu.framebuffer();
+            let heading_cx = fb.frame_width() as i16 / 2;
+            let footer_y = fb.frame_height() as i16 - 100;
+            assert!(
+                !has_black_in_rect(
+                    fb,
+                    heading_cx - 80,
+                    footer_y - 18,
+                    heading_cx + 80,
+                    footer_y + 8,
+                ),
+                "{:?}: portrait Settings must omit position footer when all rows fit",
+                emu.state().orientation
+            );
+        };
+
+        // Home -> Settings -> Orientation (row 6) -> LandscapeButtonsBottom.
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().view, AppView::Settings);
+        assert_eq!(emu.state().selection, 0);
+        for _ in 0..6 {
+            press(&mut emu, Button::Next);
+        }
+        assert_eq!(emu.state().selection, 6);
+        press(&mut emu, Button::Confirm);
+        assert_eq!(
+            emu.state().orientation,
+            DisplayOrientation::LandscapeButtonsBottom
+        );
+        assert_eq!(emu.state().selection, 6);
+        assert_landscape_footer(&emu, 7, 9);
+        let top_row_typeface = row_pixels(&emu, 0);
+
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 7);
+        assert_landscape_footer(&emu, 8, 9);
+        let bottom_row_front_buttons = row_pixels(&emu, 7);
+
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 8);
+        assert_landscape_footer(&emu, 9, 9);
+        let bottom_row_images = row_pixels(&emu, 7);
+        assert_ne!(
+            bottom_row_images, bottom_row_front_buttons,
+            "stepping to row 8 must scroll to reveal Images"
+        );
+
+        // Wraparound forward (8 -> 0) and backward (0 -> 8).
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 0);
+        assert_landscape_footer(&emu, 1, 9);
+        assert_eq!(row_pixels(&emu, 0), top_row_typeface);
+
+        press(&mut emu, Button::Previous);
+        assert_eq!(emu.state().selection, 8);
+        assert_landscape_footer(&emu, 9, 9);
+        assert_eq!(row_pixels(&emu, 7), bottom_row_images);
+
+        // Move back to Orientation (row 6) -> LandscapeButtonsTop.
+        press(&mut emu, Button::Previous);
+        press(&mut emu, Button::Previous);
+        assert_eq!(emu.state().selection, 6);
+        press(&mut emu, Button::Confirm);
+        assert_eq!(
+            emu.state().orientation,
+            DisplayOrientation::LandscapeButtonsTop
+        );
+        assert_eq!(emu.state().selection, 6);
+        assert_landscape_footer(&emu, 7, 9);
+
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 7);
+        assert_landscape_footer(&emu, 8, 9);
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 8);
+        assert_landscape_footer(&emu, 9, 9);
+
+        // Wraparound in LandscapeButtonsTop.
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 0);
+        assert_landscape_footer(&emu, 1, 9);
+        press(&mut emu, Button::Previous);
+        assert_eq!(emu.state().selection, 8);
+        assert_landscape_footer(&emu, 9, 9);
+
+        // Rotate back to PortraitButtonsLeft and verify indicator is omitted.
+        press(&mut emu, Button::Previous);
+        press(&mut emu, Button::Previous);
+        assert_eq!(emu.state().selection, 6);
+        press(&mut emu, Button::Confirm);
+        assert_eq!(
+            emu.state().orientation,
+            DisplayOrientation::PortraitButtonsLeft
+        );
+        assert_eq!(emu.state().selection, 6);
+        assert_portrait_footer_empty(&emu);
+
+        press(&mut emu, Button::Next);
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 8);
+        assert_portrait_footer_empty(&emu);
+    }
 }

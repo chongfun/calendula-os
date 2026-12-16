@@ -47,6 +47,7 @@ const FOOTER_RIGHT: i16 = WIDTH as i16 - 24;
 const ROW_STEP: i16 = 56;
 const FIRST_ROW_Y: i16 = 118;
 const SETTINGS_ROW_STEP: i16 = 45;
+const LANDSCAPE_SETTINGS_ROW_STEP: i16 = 40;
 #[cfg(feature = "touch-ui")]
 pub(crate) const MIRRORED_RAIL_X: u16 = 620;
 /// Room kept at the end of a folder row for its trailing separator, so the
@@ -2356,9 +2357,15 @@ fn render_settings(
     dash_key(fb, layout, 3, "next", false, hit_map);
     heading(fb, layout, "Settings");
 
-    // Eight rows clear the landscape footer line cleanly; portrait fits all
-    // settings rows (9 without frontlight, 11 with frontlight), while
-    // landscape scrolls an eight-row window around the selection.
+    // Portrait fits all settings rows (9 without frontlight, 11 with
+    // frontlight) at `SETTINGS_ROW_STEP`; landscape scrolls an eight-row
+    // window at `LANDSCAPE_SETTINGS_ROW_STEP` so the last row clears the
+    // position footer cleanly on both X4 and X3.
+    let row_step = if layout.portrait {
+        SETTINGS_ROW_STEP
+    } else {
+        LANDSCAPE_SETTINGS_ROW_STEP
+    };
     let mut brightness_buf = [0u8; 8];
     let mut warmth_buf = [0u8; 8];
     let rows: [(&str, &str); 11] = [
@@ -2391,20 +2398,20 @@ fn render_settings(
             layout,
             name,
             value,
-            FIRST_ROW_Y + visible_idx as i16 * SETTINGS_ROW_STEP,
+            FIRST_ROW_Y + visible_idx as i16 * row_step,
             selected == index,
         );
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
             let (content_x0, content_x1) = content_x_span(layout);
-            let row_y = (FIRST_ROW_Y - 8 - SETTINGS_ROW_STEP / 2) as u16
-                + (visible_idx as u16) * (SETTINGS_ROW_STEP as u16);
+            let row_y =
+                (FIRST_ROW_Y - 8 - row_step / 2) as u16 + (visible_idx as u16) * (row_step as u16);
             sink.map.push(HitTarget::tap_only(
                 Rect::new(
                     content_x0,
                     row_y,
                     content_x1.saturating_sub(content_x0),
-                    SETTINGS_ROW_STEP as u16,
+                    row_step as u16,
                 ),
                 UiAction::ListRow {
                     view: app_core::AppView::Settings,
@@ -2419,6 +2426,9 @@ fn render_settings(
         sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
     }
 
+    if total_rows > visible_rows {
+        position_footer(fb, layout, selected + 1, total_rows);
+    }
     finish_working_screen(fb, shell, layout);
 }
 
@@ -5847,6 +5857,27 @@ mod tests {
             })
         );
 
+        // Landscape BezelKeys Settings uses LANDSCAPE_SETTINGS_ROW_STEP and keeps row 7 above the footer.
+        let mut ls_settings = shell;
+        ls_settings.orientation = UiOrientation::LandscapeButtonsBottom;
+        ls_settings.frontlight_available = false;
+        fb.set_frame(frame_for(UiOrientation::LandscapeButtonsBottom));
+        render_shell_with_hit_map(&mut fb, &ls_settings, &mut map);
+        assert_eq!(
+            tap(
+                &map,
+                300,
+                (FIRST_ROW_Y + 7 * LANDSCAPE_SETTINGS_ROW_STEP) as u16,
+            ),
+            Some(UiAction::ListRow {
+                view: app_core::AppView::Settings,
+                row: 7,
+                toggle_expand: false,
+            })
+        );
+        assert_eq!(tap(&map, 480, FOOTER_Y as u16), None);
+        fb.set_frame(frame_for(UiOrientation::PortraitButtonsLeft));
+
         // Portrait reading sheet tracks `pages_left` front-pair swap and reading thirds above the band.
         render_reading_sheet_with_hit_map(
             &mut fb,
@@ -7528,6 +7559,123 @@ mod tests {
                 fb_none_active.bytes(),
                 "{orientation:?}: when active chapter scrolls off screen, no visible row becomes bold"
             );
+        }
+    }
+
+    #[test]
+    fn settings_position_footer_shows_when_overflowing_and_omits_when_all_rows_fit() {
+        for frontlight_available in [false, true] {
+            let total = usize::from(app_core::settings_item_count_for_model(
+                frontlight_available,
+                false,
+            ));
+            let selections = [0usize, 6, total - 1];
+
+            for orientation in [
+                UiOrientation::LandscapeButtonsBottom,
+                UiOrientation::LandscapeButtonsTop,
+                UiOrientation::PortraitButtonsLeft,
+                UiOrientation::PortraitButtonsRight,
+            ] {
+                let layout = ShellLayout::for_orientation(orientation);
+                let frame = frame_for(orientation);
+                let mut fb = Framebuffer::new();
+                fb.set_frame(frame);
+                let mut fb_expected = Framebuffer::new();
+                fb_expected.set_frame(frame);
+
+                for &sel in &selections {
+                    let shell = UiShell {
+                        view: UiView::Settings,
+                        selection: sel as u16,
+                        frontlight_available,
+                        frontlight_brightness: 50,
+                        frontlight_warmth: 25,
+                        ..rescan_shell(orientation, None)
+                    };
+                    render_shell(&mut fb, &shell);
+
+                    let footer_y = layout.footer_y();
+                    let box_x0 = layout.heading_cx - 80;
+                    let box_x1 = layout.heading_cx + 80;
+                    let box_y0 = footer_y - 18;
+                    let box_y1 = footer_y + 8;
+
+                    if layout.portrait {
+                        assert!(
+                            !has_black_pixel_in_rect(&fb, box_x0, box_y0, box_x1, box_y1),
+                            "{orientation:?} (frontlight={frontlight_available}, sel={sel}): portrait Settings must omit position footer"
+                        );
+                        continue;
+                    }
+
+                    // Landscape Settings overflows (9 or 11 rows vs 8 visible) and shows "– n of m –".
+                    fb_expected.clear(true);
+                    position_footer(&mut fb_expected, layout, sel + 1, total);
+
+                    let footer_matches = (box_y0..box_y1).all(|y| {
+                        (box_x0..box_x1).all(|x| {
+                            fb.pixel(x as usize, y as usize)
+                                == fb_expected.pixel(x as usize, y as usize)
+                        })
+                    });
+                    assert!(
+                        footer_matches,
+                        "{orientation:?} (frontlight={frontlight_available}, sel={sel}): footer must match `position_footer` for {} of {total}",
+                        sel + 1
+                    );
+                    assert!(
+                        has_black_pixel_in_rect(&fb, box_x0, box_y0, box_x1, box_y1),
+                        "{orientation:?} (frontlight={frontlight_available}, sel={sel}): position footer must draw ink"
+                    );
+
+                    // Vertical clearance: row 7 max descent must stay well above the footer top.
+                    let row7_bottom = FIRST_ROW_Y + 7 * LANDSCAPE_SETTINGS_ROW_STEP + 8;
+                    assert!(
+                        !has_black_pixel_in_rect(
+                            &fb,
+                            layout.content_x,
+                            row7_bottom,
+                            layout.content_right,
+                            box_y0,
+                        ),
+                        "{orientation:?} (frontlight={frontlight_available}, sel={sel}): last row must stay clear of position footer"
+                    );
+
+                    // Horizontal clearance from battery corner and button rail in both holds.
+                    if layout.mirrored {
+                        assert!(
+                            !has_black_pixel_in_rect(&fb, 72, box_y0, box_x0, box_y1),
+                            "{orientation:?}: position footer must clear bottom-left battery"
+                        );
+                        assert!(
+                            !has_black_pixel_in_rect(
+                                &fb,
+                                box_x1,
+                                box_y0,
+                                layout.content_right,
+                                box_y1,
+                            ),
+                            "{orientation:?}: position footer must clear right button rail"
+                        );
+                    } else {
+                        assert!(
+                            !has_black_pixel_in_rect(&fb, layout.content_x, box_y0, box_x0, box_y1),
+                            "{orientation:?}: position footer must clear left button rail"
+                        );
+                        assert!(
+                            !has_black_pixel_in_rect(
+                                &fb,
+                                box_x1,
+                                box_y0,
+                                FOOTER_RIGHT - 56,
+                                box_y1,
+                            ),
+                            "{orientation:?}: position footer must clear bottom-right battery"
+                        );
+                    }
+                }
+            }
         }
     }
 }
