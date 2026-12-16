@@ -101,6 +101,7 @@
 //! The header is written last. A build that stops early leaves a zeroed
 //! header, which [`open_image_index`] rejects, so the index is rebuilt.
 
+use super::dither::DitherPipeline;
 use super::jpeg::{JpegError, JpegProbe};
 use super::path::path_hash;
 use super::png;
@@ -114,7 +115,15 @@ pub const IMAGE_INDEX_MAGIC: [u8; 4] = *b"X4IM";
 /// 4 separates resource-limited DC-only progressive decodes
 /// (`DecodedFast`) from full-AC decodes (`Decoded`), rebuilding v3
 /// indexes so existing DC-only packs do not masquerade as full quality.
-pub const IMAGE_INDEX_VERSION: u16 = 4;
+const IMAGE_INDEX_FORMAT_VERSION: u16 = 4;
+/// The version an index carries: the format's, with the build's dither
+/// pipeline in the high byte (zero for the default). The packs hold dithered
+/// bits, so an index from a build with another pipeline is built again.
+/// `proto::cache` carries the same tag, so the book is built again with it.
+pub const IMAGE_INDEX_VERSION: u16 =
+    IMAGE_INDEX_FORMAT_VERSION | DitherPipeline::BUILD.version_tag();
+// The tag owns the high byte.
+const _: () = assert!(IMAGE_INDEX_FORMAT_VERSION < 0x100);
 pub const IMAGE_INDEX_HEADER_BYTES: usize = 64;
 pub const IMAGE_FANOUT_AT: u32 = 64;
 pub const IMAGE_FANOUT_BYTES: usize = 2 * (BUCKETS + 1);
@@ -1522,6 +1531,30 @@ mod tests {
             let mut old = good.bytes.clone();
             old[4] = version;
             assert_eq!(open(&old, &KEY), Err(IndexError::BadVersion));
+        }
+        // Written by a build with another dither pipeline, which rides in
+        // the version's high byte. Its packs hold other bits.
+        assert_eq!(IMAGE_INDEX_VERSION & 0xFF, IMAGE_INDEX_FORMAT_VERSION);
+        assert_eq!(good.bytes[5], DitherPipeline::BUILD.id());
+        for pipeline in DitherPipeline::ALL {
+            let mut other = good.bytes.clone();
+            other[5] = pipeline.id();
+            let mut file = File {
+                bytes: other.clone(),
+                ..File::default()
+            };
+            if pipeline == DitherPipeline::BUILD {
+                assert!(open(&other, &KEY).is_ok());
+            } else {
+                assert_eq!(open(&other, &KEY), Err(IndexError::BadVersion));
+                // Nor is it rebound to a moved book. It is left to be rebuilt.
+                let moved = ImageIndexKey {
+                    source_hash: 1,
+                    ..KEY
+                };
+                assert_eq!(restamp_image_index(&mut file, &moved), Ok(false));
+                assert!(file.writes.is_empty());
+            }
         }
         // Any flipped header or fan-out byte fails the checksum or a check.
         for at in (6..IMAGE_FANOUT_AT as usize + IMAGE_FANOUT_BYTES).step_by(7) {

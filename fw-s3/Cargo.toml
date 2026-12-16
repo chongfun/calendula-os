@@ -26,6 +26,15 @@ ota-selftest = []
 # Loads every TTF and OTF family on the card at boot and logs time, stack and
 # memory. Never enabled in a release build.
 font-selftest = ["storage/outline-fonts"]
+# How book pictures are dithered, for a look on the panel's glass.
+# Off = the white-point stretch into Floyd-Steinberg, as always. The three are
+# independent and any mix is valid. A build with any of them stamps the image
+# index and the book cache with its own versions, so each book is laid out and
+# its pictures decoded again when it is next opened. Never enabled in a
+# release build. See proto/Cargo.toml and proto::image::dither.
+dither-tone-curve = ["proto/dither-tone-curve"]
+dither-atkinson = ["proto/dither-atkinson"]
+dither-sharpen = ["proto/dither-sharpen"]
 
 [dependencies]
 fw-common = { path = "../fw-common" }
