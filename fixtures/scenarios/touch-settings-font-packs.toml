@@ -1,0 +1,63 @@
+# TouchFirst Settings in portrait on a card with two SD font packs: three
+# taps on the Typeface control's forward arrow step past the built-in faces
+# to the second pack, the last typeface, so only the back arrow is left.
+input_model = "touch-first"
+frontlight = true
+font_packs = ["Custom Sans", "Bitter Pro"]
+
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# The forward arrow of the Typeface control (hits both X4 and X3 portrait).
+[[steps]]
+touch = "down"
+x = 445
+y = 96
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 445
+y = 96
+advance_ms = 40
+
+# The forward arrow of the Typeface control (hits both X4 and X3 portrait).
+[[steps]]
+touch = "down"
+x = 445
+y = 96
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 445
+y = 96
+advance_ms = 40
+
+# The forward arrow of the Typeface control (hits both X4 and X3 portrait).
+[[steps]]
+touch = "down"
+x = 445
+y = 96
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 445
+y = 96
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+font_family = "Custom"
+font_pack = 1
