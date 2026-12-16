@@ -642,7 +642,11 @@ where
         for ch in text.chars() {
             let x = fixed_round(cursor_fp);
             let metric = self.metric_for_char(face, ch)?;
-            self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)?;
+            if metric.offset == ui::custom_font::RAISED_DIGIT_OFFSET {
+                draw_raised_digit(fb, face, ch, x, baseline_y);
+            } else {
+                self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)?;
+            }
             cursor_fp += metric.advance_fp as i32;
         }
         Some(fixed_round(cursor_fp))
@@ -701,6 +705,31 @@ where
         );
         Some(())
     }
+}
+
+/// The built-in digit that stands in for a superscript digit the pack
+/// lacks, where its metric said it would be.
+fn draw_raised_digit(
+    fb: &mut Framebuffer,
+    face: FontPackFaceRecord,
+    ch: char,
+    x: i16,
+    baseline_y: i16,
+) {
+    let Ok(codepoint) = u16::try_from(ch as u32) else {
+        return;
+    };
+    let Some((metric, bitmap)) = display::font::raised_digit(codepoint, face.baseline) else {
+        return;
+    };
+    fb.blit_bitmap(
+        i32::from(x) + i32::from(metric.x_offset),
+        i32::from(baseline_y) + i32::from(metric.y_offset),
+        bitmap,
+        metric.width as usize,
+        metric.height as usize,
+        false,
+    );
 }
 
 fn custom_face(

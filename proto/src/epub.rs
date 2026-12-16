@@ -2106,6 +2106,22 @@ pub trait XhtmlBlockSink {
         logical_offset: u32,
     ) -> Result<(), XhtmlError>;
 
+    /// As [`XhtmlBlockSink::push_block`], for a block of a paragraph that
+    /// takes no first-line indent: a preformatted line, or a paragraph its
+    /// stylesheet gives `text-indent: 0`. The default lays it out as any
+    /// other block, which is right for a sink that does not indent.
+    fn push_unindented_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.push_block(text, role, style, align, paragraph_end, logical_offset)
+    }
+
     /// An `<img>` in the chapter. The parser has already ended the open
     /// paragraph, unless the sink [`XhtmlBlockSink::wants_inline_images`]:
     /// then it has ended only the open run (pushed as a block that does not
@@ -4046,6 +4062,37 @@ pub struct XhtmlBlockStreamParser {
     /// The open block's start tag floats it left: an image in it goes to
     /// [`XhtmlBlockSink::push_floated_image`].
     float_left_block: bool,
+    /// Open `<sup>` elements: digits inside take their superscript forms.
+    sup_depth: u8,
+    /// Open `<pre>` elements: text inside keeps its line breaks and spacing.
+    pre_depth: u8,
+    /// The `<pre>` line in hand holds something other than spacing.
+    pre_line_open: bool,
+    /// The open `<pre>` has had text or a line break, so the next line
+    /// break is not the one HTML drops after the start tag.
+    pre_has_lines: bool,
+    /// The last `<pre>` character was a carriage return, whose line feed
+    /// is the same line break.
+    pre_after_cr: bool,
+}
+
+const NO_BREAK_SPACE: char = '\u{00A0}';
+
+/// The superscript form of an ASCII digit; anything else as it is.
+fn superscript_digit(ch: char) -> char {
+    match ch {
+        '0' => '\u{2070}',
+        '1' => '\u{00B9}',
+        '2' => '\u{00B2}',
+        '3' => '\u{00B3}',
+        '4' => '\u{2074}',
+        '5' => '\u{2075}',
+        '6' => '\u{2076}',
+        '7' => '\u{2077}',
+        '8' => '\u{2078}',
+        '9' => '\u{2079}',
+        other => other,
+    }
 }
 
 /// Returns the next decoded or raw character from `rest` and the byte count to advance.
@@ -4084,6 +4131,11 @@ impl XhtmlBlockStreamParser {
             stream_offset: 0,
             svg_image_pending: false,
             float_left_block: false,
+            sup_depth: 0,
+            pre_depth: 0,
+            pre_line_open: false,
+            pre_has_lines: false,
+            pre_after_cr: false,
         }
     }
 
@@ -4152,6 +4204,8 @@ impl XhtmlBlockStreamParser {
         let prev_table_depth = self.table_depth;
         let prev_list_depth = self.list_depth;
         let prev_li_depth = self.li_depth;
+        let prev_sup_depth = self.sup_depth;
+        let prev_pre_depth = self.pre_depth;
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
             if self.table_depth < self.table_align_stack.len() {
@@ -4212,6 +4266,15 @@ impl XhtmlBlockStreamParser {
             self.align = block_align_for_tag(tag, css)
                 .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
                 .unwrap_or(TextAlign::Justify);
+            if tag_name_is(tag, "pre") {
+                self.pre_depth = self.pre_depth.saturating_add(1);
+                self.pre_has_lines = false;
+                self.pre_after_cr = false;
+                if self.align == TextAlign::Justify {
+                    // Stretching a line would move its columns.
+                    self.align = TextAlign::Left;
+                }
+            }
         } else if tag_name_is(tag, "h1") {
             self.flush(sink)?;
             self.role = TextRole::Heading1;
@@ -4242,6 +4305,8 @@ impl XhtmlBlockStreamParser {
         } else if tag_is_italic(tag) {
             self.flush_continue(sink)?;
             self.italic_depth = self.italic_depth.saturating_add(1);
+        } else if tag_name_is(tag, "sup") {
+            self.sup_depth = self.sup_depth.saturating_add(1);
         }
         // XML empty elements have both an opening and a closing effect.
         // Hidden/void skips returned above without opening any state, while
@@ -4255,6 +4320,8 @@ impl XhtmlBlockStreamParser {
             self.table_depth = prev_table_depth;
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
+            self.sup_depth = prev_sup_depth;
+            self.pre_depth = prev_pre_depth;
             self.bold_depth = prev_bold_depth;
             self.italic_depth = prev_italic_depth;
             self.role = prev_role;
@@ -4312,9 +4379,23 @@ impl XhtmlBlockStreamParser {
         } else if tag_is_italic(tag) {
             self.flush_continue(sink)?;
             self.italic_depth = self.italic_depth.saturating_sub(1);
+        } else if tag_name_is(tag, "sup") {
+            self.sup_depth = self.sup_depth.saturating_sub(1);
         } else if tag_ends_block(tag) || (tag_is_figure(tag) && sink.wants_inline_images()) {
             if tag_name_is(tag, "li") {
                 self.li_depth = self.li_depth.saturating_sub(1);
+            }
+            if tag_name_is(tag, "pre") && self.pre_depth > 0 {
+                if !self.pre_line_open {
+                    // Spacing before the end tag is not a line.
+                    self.block.clear();
+                }
+                // Flush before the depth drops, so the last line goes out
+                // unindented like the others.
+                self.flush(sink)?;
+                self.pre_depth = self.pre_depth.saturating_sub(1);
+                self.align = TextAlign::Justify;
+                return Ok(());
             }
             self.flush(sink)?;
             self.align = TextAlign::Justify;
@@ -4330,6 +4411,9 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
+        if self.pre_depth > 0 {
+            return self.append_pre_text(text, sink, true);
+        }
         self.append_text_to_sink(text, sink, true)
     }
 
@@ -4341,7 +4425,51 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
+        if self.pre_depth > 0 {
+            return self.append_pre_text(text, sink, false);
+        }
         self.append_text_to_sink(text, sink, false)
+    }
+
+    /// The open block's role, style and alignment, and whether its
+    /// paragraph takes the first-line indent.
+    fn run(&self) -> BlockRun {
+        BlockRun {
+            role: self.role,
+            style: style_for(self.bold_depth, self.italic_depth),
+            align: self.align,
+            unindented: self.pre_depth > 0,
+        }
+    }
+
+    /// Maps a digit inside `<sup>` to its superscript form, so a note
+    /// reference does not read as part of the word before it.
+    fn sup_char(&self, ch: char) -> char {
+        if self.sup_depth > 0 {
+            superscript_digit(ch)
+        } else {
+            ch
+        }
+    }
+
+    /// Pushes one character onto the open block. A full block goes to the
+    /// sink first, split at its last word when it has one. Returns `false`
+    /// when the character fits no block at all.
+    fn push_text_char(
+        &mut self,
+        ch: char,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<bool, XhtmlError> {
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
+        let run = self.run();
+        flush_sink_block_at_word_boundary(&mut self.block, run, sink, &mut self.stream_offset)?;
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
+        flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)?;
+        Ok(self.block.push(ch).is_ok())
     }
 
     fn append_text_to_sink(
@@ -4350,7 +4478,6 @@ impl XhtmlBlockStreamParser {
         sink: &mut impl XhtmlBlockSink,
         decode_entities: bool,
     ) -> Result<(), XhtmlError> {
-        let style = style_for(self.bold_depth, self.italic_depth);
         let mut previous_space = self
             .block
             .as_str()
@@ -4364,54 +4491,15 @@ impl XhtmlBlockStreamParser {
             let Some((ch, advance)) = next_text_char(rest, decode_entities) else {
                 break;
             };
-            let should_push_space = is_html_space(ch) && !previous_space;
-            let should_push_char = !is_html_space(ch);
-            if should_push_space {
-                if self.block.push(' ').is_err() {
-                    flush_sink_block_at_word_boundary(
-                        &mut self.block,
-                        self.role,
-                        style,
-                        self.align,
-                        sink,
-                        &mut self.stream_offset,
-                    )?;
-                    if self.block.push(' ').is_err() {
-                        flush_sink_block_continue(
-                            &mut self.block,
-                            self.role,
-                            style,
-                            self.align,
-                            sink,
-                            &mut self.stream_offset,
-                        )?;
-                        let _ = self.block.push(' ');
-                    }
+            if is_html_space(ch) {
+                if !previous_space {
+                    // A space always fits a block the sink has just taken.
+                    let _ = self.push_text_char(' ', sink)?;
+                    previous_space = true;
                 }
-                previous_space = true;
-            } else if should_push_char {
-                if self.block.push(ch).is_err() {
-                    flush_sink_block_at_word_boundary(
-                        &mut self.block,
-                        self.role,
-                        style,
-                        self.align,
-                        sink,
-                        &mut self.stream_offset,
-                    )?;
-                    if self.block.push(ch).is_err() {
-                        flush_sink_block_continue(
-                            &mut self.block,
-                            self.role,
-                            style,
-                            self.align,
-                            sink,
-                            &mut self.stream_offset,
-                        )?;
-                        if self.block.push(ch).is_err() {
-                            break;
-                        }
-                    }
+            } else {
+                if !self.push_text_char(self.sup_char(ch), sink)? {
+                    break;
                 }
                 previous_space = false;
             }
@@ -4420,20 +4508,87 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
+    /// Text inside `<pre>`: each source line is a paragraph that takes no
+    /// indent, and wraps when it is wider than the page. A space that opens
+    /// a line or follows another is stored as a no-break space, which the
+    /// layout neither collapses nor breaks at. A tab is four spaces.
+    fn append_pre_text(
+        &mut self,
+        text: &str,
+        sink: &mut impl XhtmlBlockSink,
+        decode_entities: bool,
+    ) -> Result<(), XhtmlError> {
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let Some((ch, advance)) = next_text_char(rest, decode_entities) else {
+                break;
+            };
+            cursor += advance;
+            let after_cr = core::mem::replace(&mut self.pre_after_cr, ch == '\r');
+            match ch {
+                '\n' if after_cr => {}
+                '\r' | '\n' => self.end_pre_line(sink)?,
+                '\t' => {
+                    for _ in 0..4 {
+                        self.push_pre_space(sink)?;
+                    }
+                }
+                ' ' | '\u{000C}' => self.push_pre_space(sink)?,
+                _ => {
+                    self.pre_line_open = true;
+                    self.pre_has_lines = true;
+                    if !self.push_text_char(self.sup_char(ch), sink)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        let after_space = self
+            .block
+            .as_str()
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch == ' ' || ch == NO_BREAK_SPACE);
+        let ch = if !self.pre_line_open || after_space {
+            NO_BREAK_SPACE
+        } else {
+            ' '
+        };
+        let _ = self.push_text_char(ch, sink)?;
+        Ok(())
+    }
+
+    /// A line break in `<pre>`. The one right after the start tag is not a
+    /// line, as in HTML; a blank line further in is kept as a line holding
+    /// one no-break space, which the layout does not drop.
+    fn end_pre_line(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if !self.pre_has_lines && self.block.is_empty() {
+            self.pre_has_lines = true;
+            return Ok(());
+        }
+        self.pre_has_lines = true;
+        if !self.pre_line_open {
+            // The line holds only spacing. One no-break space keeps it.
+            self.block.clear();
+            let _ = self.block.push(NO_BREAK_SPACE);
+        }
+        self.flush(sink)
+    }
+
     pub fn finish(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.flush(sink)
     }
 
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.float_left_block = false;
-        flush_sink_block(
-            &mut self.block,
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            sink,
-            &mut self.stream_offset,
-        )
+        self.pre_line_open = false;
+        let run = self.run();
+        flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
     }
 
     /// An image that joins its paragraph: the open run ends, and the image
@@ -4468,26 +4623,13 @@ impl XhtmlBlockStreamParser {
             return Ok(());
         }
         self.block.clear();
-        push_block_at(
-            sink,
-            &mut self.stream_offset,
-            " ",
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            false,
-        )
+        let run = self.run();
+        push_run_at(sink, &mut self.stream_offset, " ", run, false)
     }
 
     fn flush_continue(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        flush_sink_block_continue(
-            &mut self.block,
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            sink,
-            &mut self.stream_offset,
-        )
+        let run = self.run();
+        flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)
     }
 
     fn skip_tag_matches(&self, tag: &str) -> bool {
@@ -6571,6 +6713,7 @@ fn tag_is_void(tag: &str) -> bool {
 fn tag_is_italic(tag: &str) -> bool {
     tag_name_is(tag, "em")
         || tag_name_is(tag, "i")
+        || tag_name_is(tag, "cite")
         || tag_name_is(tag, "code")
         || tag_name_is(tag, "tt")
         || tag_name_is(tag, "kbd")
@@ -6771,16 +6914,56 @@ fn push_block_at(
     align: TextAlign,
     paragraph_end: bool,
 ) -> Result<(), XhtmlError> {
-    sink.push_block(text, role, style, align, paragraph_end, *offset)?;
+    push_run_at(
+        sink,
+        offset,
+        text,
+        BlockRun::indented(role, style, align),
+        paragraph_end,
+    )
+}
+
+/// What every block of one run shares: its role, style and alignment, and
+/// whether its paragraph takes the first-line indent.
+#[derive(Clone, Copy)]
+struct BlockRun {
+    role: TextRole,
+    style: FontStyle,
+    align: TextAlign,
+    unindented: bool,
+}
+
+impl BlockRun {
+    const fn indented(role: TextRole, style: FontStyle, align: TextAlign) -> Self {
+        Self {
+            role,
+            style,
+            align,
+            unindented: false,
+        }
+    }
+}
+
+/// [`push_block_at`] for a run that may be unindented.
+fn push_run_at(
+    sink: &mut impl XhtmlBlockSink,
+    offset: &mut u32,
+    text: &str,
+    run: BlockRun,
+    paragraph_end: bool,
+) -> Result<(), XhtmlError> {
+    if run.unindented {
+        sink.push_unindented_block(text, run.role, run.style, run.align, paragraph_end, *offset)?;
+    } else {
+        sink.push_block(text, run.role, run.style, run.align, paragraph_end, *offset)?;
+    }
     *offset = offset.saturating_add(crate::anchor::block_stream_len(text.len()));
     Ok(())
 }
 
 fn flush_sink_block_at_word_boundary<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
@@ -6800,7 +6983,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
     let Some(split) = split else {
         // No such break in the block: it goes out whole, and the text after
         // it continues the same paragraph.
-        return flush_sink_block_continue(block, role, style, align, sink, offset);
+        return flush_sink_block_continue(block, run, sink, offset);
     };
     let carry_start = block.as_str()[split..]
         .char_indices()
@@ -6813,7 +6996,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
     let _ = emit.push_str(block.as_str()[..split].trim_end_matches(is_html_space));
     let _ = emit.push(' ');
     if !emit.is_empty() {
-        push_block_at(sink, offset, emit.as_str(), role, style, align, false)?;
+        push_run_at(sink, offset, emit.as_str(), run, false)?;
     }
     *block = carry;
     Ok(())
@@ -6821,9 +7004,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
 
 fn flush_sink_block_continue<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
@@ -6831,7 +7012,7 @@ fn flush_sink_block_continue<const N: usize>(
         block.clear();
         return Ok(());
     }
-    let result = push_block_at(sink, offset, block.as_str(), role, style, align, false);
+    let result = push_run_at(sink, offset, block.as_str(), run, false);
     block.clear();
     result
 }
@@ -6896,17 +7077,15 @@ fn append_u16<const N: usize>(out: &mut heapless::String<N>, value: u16) {
 
 fn flush_sink_block<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
     if block.as_str().trim_matches(is_html_space).is_empty() {
         block.clear();
-        return push_block_at(sink, offset, "", role, style, align, true);
+        return push_run_at(sink, offset, "", run, true);
     }
-    let result = push_block_at(sink, offset, block.as_str(), role, style, align, true);
+    let result = push_run_at(sink, offset, block.as_str(), run, true);
     block.clear();
     result
 }
@@ -8551,6 +8730,181 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// One paragraph as the parser pushed it: its text, and the style,
+    /// alignment and indent of its last block that held text.
+    #[derive(Debug, PartialEq)]
+    struct Paragraph {
+        text: std::string::String,
+        style: FontStyle,
+        align: TextAlign,
+        unindented: bool,
+    }
+
+    fn paragraph(text: &str, style: FontStyle, align: TextAlign, unindented: bool) -> Paragraph {
+        Paragraph {
+            text: text.into(),
+            style,
+            align,
+            unindented,
+        }
+    }
+
+    #[derive(Default)]
+    struct ParagraphSink {
+        open: Option<Paragraph>,
+        done: StdVec<Paragraph>,
+    }
+
+    impl ParagraphSink {
+        fn push(
+            &mut self,
+            text: &str,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            unindented: bool,
+        ) {
+            if !text.is_empty() {
+                let open = self
+                    .open
+                    .get_or_insert_with(|| paragraph("", style, align, unindented));
+                open.text.push_str(text);
+                (open.style, open.align, open.unindented) = (style, align, unindented);
+            }
+            if paragraph_end {
+                self.done.extend(self.open.take());
+            }
+        }
+    }
+
+    impl XhtmlBlockSink for ParagraphSink {
+        fn push_block(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.push(text, style, align, paragraph_end, false);
+            Ok(())
+        }
+
+        fn push_unindented_block(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.push(text, style, align, paragraph_end, true);
+            Ok(())
+        }
+    }
+
+    /// The paragraphs of `xhtml`, which the streamed front end must push
+    /// the same when it is fed a few bytes at a time.
+    fn paragraphs(xhtml: &str) -> StdVec<Paragraph> {
+        let mut whole = ParagraphSink::default();
+        xhtml_blocks_to_sink(xhtml, None, &mut whole).expect("parses");
+        let mut streamed = ParagraphSink::default();
+        let mut tokenizer = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(true);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tokenizer
+                .feed_xhtml_blocks(chunk, &mut parser, None, &mut streamed)
+                .expect("streams");
+        }
+        tokenizer
+            .finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(whole.done, streamed.done, "streamed");
+        whole.done
+    }
+
+    #[test]
+    fn cite_is_italic() {
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<p>As <cite>Middlemarch</cite> has it.</p>",
+            None,
+            &mut sink,
+        )
+        .expect("parses");
+        let styles: StdVec<_> = sink
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.0.as_str(), fragment.2))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                ("As ", FontStyle::Regular),
+                ("Middlemarch", FontStyle::Italic),
+                (" has it.", FontStyle::Regular),
+            ]
+        );
+    }
+
+    #[test]
+    fn digits_in_sup_take_their_superscript_forms() {
+        let found = paragraphs(
+            "<p>word<sup>14</sup> and<sup><a href=\"#n2\">[2]</a></sup> then 90<sup>a</sup>\
+             <sup/>7 x<sup>0356789</sup></p>",
+        );
+        assert_eq!(
+            found,
+            [paragraph(
+                "word\u{b9}\u{2074} and[\u{b2}] then 90a7 x\u{2070}\u{b3}\u{2075}\u{2076}\u{2077}\u{2078}\u{2079}",
+                FontStyle::Regular,
+                TextAlign::Justify,
+                false,
+            )]
+        );
+    }
+
+    #[test]
+    fn pre_keeps_its_lines_and_spacing() {
+        let found = paragraphs(
+            "<p>Before.</p>\n<pre>\nfn main() {\r\n    let x  = 1;\n\n\tx\n}\n  </pre><p>After.</p>",
+        );
+        let pre = |text| paragraph(text, FontStyle::Regular, TextAlign::Left, true);
+        let prose = |text| paragraph(text, FontStyle::Regular, TextAlign::Justify, false);
+        assert_eq!(
+            found,
+            [
+                prose("Before."),
+                pre("fn main() {"),
+                pre("\u{a0}\u{a0}\u{a0}\u{a0}let x \u{a0}= 1;"),
+                pre("\u{a0}"),
+                pre("\u{a0}\u{a0}\u{a0}\u{a0}x"),
+                pre("}"),
+                prose("After."),
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_with_inline_markup_keeps_one_line_per_source_line() {
+        let found = paragraphs("<pre><code>a &lt; b\n  <b>c</b> d</code></pre><p>x<pre/>y</p>");
+        assert_eq!(
+            found,
+            [
+                paragraph("a < b", FontStyle::Italic, TextAlign::Left, true),
+                paragraph("\u{a0}\u{a0}c d", FontStyle::Italic, TextAlign::Left, true),
+                // An empty `<pre/>` ends the paragraph and leaves prose as
+                // it was.
+                paragraph("x", FontStyle::Regular, TextAlign::Justify, false),
+                paragraph("y", FontStyle::Regular, TextAlign::Justify, false),
+            ]
+        );
     }
 
     /// A text node with one short word and then a run without a space to

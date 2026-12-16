@@ -1160,6 +1160,27 @@ styles, and the cascade has its own tests. `TOC.BIN` reloads without a re-parse,
 text blocks are emitted, so this retires cache v40 and earlier (cache v41) and
 old reading anchors (content stream v10).
 
+Three more tags shape book text. `cite` is italic, as `em` is. A digit inside
+`sup` is stored as its superscript character, so a note reference reads as
+one. The shipped faces and the SD font packs carry glyphs for the superscripts
+1, 2 and 3 only (they sit in Latin-1), so `BitmapFont::metric` and `glyph`
+return the 16px apparatus face's plain digit for the other seven, raised by a
+third of the body baseline (`display::font::raised_digit`). Measuring and
+drawing both look glyphs up there, so they use the same digit. A font pack
+takes that digit too. Its metric carries `RAISED_DIGIT_OFFSET` in place of a
+pack offset, and the draw path blits the built-in bitmap for it. Text inside
+`pre` keeps its line breaks and spacing. Each source line is a paragraph of
+its own, left aligned, with no first-line indent. A space that opens a line or
+follows another space is stored as a no-break space, which the layout neither
+collapses nor breaks at, and a tab is four spaces. A line wider than the page
+wraps at its spaces as prose does. It is not clipped, because a clipped line
+loses text on a 480px page. The parser hands an unindented block to
+`XhtmlBlockSink::push_unindented_block`. `CONT.BIN` marks it in record flag
+bit 6, and the layout sink stores the line the way it stores a drop cap's
+line, with its paragraph-start flag cleared, so `BlockRecord` does not grow.
+These retire cache v52 and earlier (cache v53, `CONT.BIN` v7, content stream
+v17, layout v29).
+
 A chapter is a spine item, and a long one paginates into several sections. The
 builder closes the current section and opens the next when its in-RAM arena
 fills, where the text budget (16 KB) is the binding limit for prose, well ahead

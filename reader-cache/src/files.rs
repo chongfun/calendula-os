@@ -6241,6 +6241,7 @@ where
                 image: kind,
                 leading_space,
                 drop_cap,
+                unindented: false,
             },
             &mut header,
         )
@@ -6268,6 +6269,7 @@ where
         style: proto::text::FontStyle,
         align: proto::text::TextAlign,
         paragraph_end: bool,
+        unindented: bool,
         logical_offset: u32,
     ) {
         if self.file.is_none() {
@@ -6295,6 +6297,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                unindented,
             },
             &mut header,
         )
@@ -6327,6 +6330,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                unindented: false,
                 paragraph_end: false,
                 spine_end: true,
             },

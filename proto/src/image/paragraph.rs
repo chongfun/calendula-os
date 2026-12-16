@@ -320,6 +320,8 @@ pub struct ImageParagraphSink<'a, S: XhtmlBlockSink + ?Sized> {
     /// The paragraph in hand's role, style and alignment, from its last
     /// run, for images that go inside its lines.
     run: (TextRole, FontStyle, TextAlign),
+    /// The block being pushed came unindented, and goes on that way.
+    unindented: bool,
 }
 
 impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
@@ -335,6 +337,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             paragraph_has_text: false,
             trailing_space: false,
             run: (TextRole::Body, FontStyle::Regular, TextAlign::Justify),
+            unindented: false,
         }
     }
 
@@ -362,8 +365,13 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         paragraph_end: bool,
         offset: u32,
     ) -> Result<(), XhtmlError> {
-        self.inner
-            .push_block(text, role, style, align, paragraph_end, offset)?;
+        if self.unindented {
+            self.inner
+                .push_unindented_block(text, role, style, align, paragraph_end, offset)?;
+        } else {
+            self.inner
+                .push_block(text, role, style, align, paragraph_end, offset)?;
+        }
         if has_visible_text(text) {
             self.paragraph_has_text = true;
             self.run = (role, style, align);
@@ -703,6 +711,21 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
             self.commit_pending_blocks()?;
         }
         self.forward_text(text, role, style, align, paragraph_end, logical_offset)
+    }
+
+    fn push_unindented_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.unindented = true;
+        let pushed = self.push_block(text, role, style, align, paragraph_end, logical_offset);
+        self.unindented = false;
+        pushed
     }
 
     fn push_image(

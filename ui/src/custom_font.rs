@@ -272,8 +272,14 @@ fn finish_run(
     }
 }
 
-/// Read one character's metric from the pack, falling back to `?` for
-/// characters the pack does not carry.
+/// The `offset` of a metric that is not the pack's: the built-in raised
+/// digit that stands in for a superscript digit the pack lacks. No pack
+/// glyph sits there, so drawing takes [`display::font::raised_digit`].
+pub const RAISED_DIGIT_OFFSET: u32 = u32::MAX;
+
+/// Read one character's metric from the pack, falling back to the raised
+/// digit for a superscript digit the pack does not carry, and to `?` for
+/// any other character it lacks.
 fn metric_for_char(
     reader: &mut dyn PackReader,
     face: FontPackFaceRecord,
@@ -284,7 +290,15 @@ fn metric_for_char(
     } else {
         ch as u16
     };
-    metric(reader, face, codepoint).or_else(|| metric(reader, face, b'?' as u16))
+    metric(reader, face, codepoint)
+        .or_else(|| {
+            let (raised, _) = display::font::raised_digit(codepoint, face.baseline)?;
+            Some(GlyphMetric {
+                offset: RAISED_DIGIT_OFFSET,
+                ..raised
+            })
+        })
+        .or_else(|| metric(reader, face, b'?' as u16))
 }
 
 fn metric(

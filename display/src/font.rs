@@ -102,34 +102,36 @@ pub struct BitmapFont {
 }
 
 impl BitmapFont {
-    pub fn metric(&self, codepoint: u16) -> Option<GlyphMetric> {
-        let index = if (32..=126).contains(&codepoint) {
+    fn index_of(&self, codepoint: u16) -> Option<usize> {
+        if (32..=126).contains(&codepoint) {
             let direct = (codepoint - 32) as usize;
-            if direct < self.codepoints.len() && self.codepoints[direct] == codepoint {
-                direct
-            } else {
-                self.codepoints.binary_search(&codepoint).ok()?
+            if self.codepoints.get(direct) == Some(&codepoint) {
+                return Some(direct);
             }
-        } else {
-            self.codepoints.binary_search(&codepoint).ok()?
-        };
-        self.metrics.get(index).copied()
+        }
+        self.codepoints.binary_search(&codepoint).ok()
     }
 
-    pub fn glyph(&self, codepoint: u16) -> Option<(&GlyphMetric, &'static [u8])> {
-        let index = if (32..=126).contains(&codepoint) {
-            let direct = (codepoint - 32) as usize;
-            if direct < self.codepoints.len() && self.codepoints[direct] == codepoint {
-                direct
-            } else {
-                self.codepoints.binary_search(&codepoint).ok()?
-            }
-        } else {
-            self.codepoints.binary_search(&codepoint).ok()?
+    pub fn metric(&self, codepoint: u16) -> Option<GlyphMetric> {
+        match self.index_of(codepoint) {
+            Some(index) => self.metrics.get(index).copied(),
+            None => self.raised_digit(codepoint).map(|(metric, _)| metric),
+        }
+    }
+
+    pub fn glyph(&self, codepoint: u16) -> Option<(GlyphMetric, &'static [u8])> {
+        let Some(index) = self.index_of(codepoint) else {
+            return self.raised_digit(codepoint);
         };
-        let metric = self.metrics.get(index)?;
+        let metric = *self.metrics.get(index)?;
         let offset = metric.offset as usize;
         Some((metric, &self.bitmap[offset..offset + metric.len as usize]))
+    }
+
+    /// What stands in for a superscript digit this face has no glyph of.
+    /// Measuring and drawing both look glyphs up here, so they agree.
+    fn raised_digit(&self, codepoint: u16) -> Option<(GlyphMetric, &'static [u8])> {
+        raised_digit(codepoint, self.baseline)
     }
 
     pub fn kerning_adjust_fp(&self, left: u16, right: u16) -> i16 {
@@ -447,6 +449,35 @@ pub fn literata_small(style: FontStyle) -> &'static BitmapFont {
     }
 }
 
+/// The digit a superscript digit stands for: U+2070, U+00B9, U+00B2, U+00B3
+/// and U+2074 to U+2079.
+pub fn superscript_digit_value(codepoint: u16) -> Option<u8> {
+    match codepoint {
+        0x2070 => Some(0),
+        0x00B9 => Some(1),
+        0x00B2 => Some(2),
+        0x00B3 => Some(3),
+        0x2074..=0x2079 => Some((codepoint - 0x2070) as u8),
+        _ => None,
+    }
+}
+
+/// Returns the apparatus face's plain digit for a superscript digit, raised
+/// by a third of `baseline`, the baseline of the face it is set in. The
+/// shipped faces and font packs carry only U+00B9, U+00B2 and U+00B3.
+pub fn raised_digit(codepoint: u16, baseline: u8) -> Option<(GlyphMetric, &'static [u8])> {
+    let digit = u16::from(b'0' + superscript_digit_value(codepoint)?);
+    let small = literata_small(FontStyle::Regular);
+    let mut metric = *small.metrics.get(small.index_of(digit)?)?;
+    let bitmap = small
+        .bitmap
+        .get(metric.offset as usize..)?
+        .get(..metric.len as usize)?;
+    let lift = i8::try_from(baseline / 3).unwrap_or(i8::MAX);
+    metric.y_offset = metric.y_offset.saturating_sub(lift);
+    Some((metric, bitmap))
+}
+
 /// The 46px display set: the book title on home and the sleep plate.
 pub fn literata_display() -> &'static BitmapFont {
     &crate::literata_extra_generated::LITERATA_DISPLAY_REGULAR
@@ -648,6 +679,57 @@ mod tests {
 
     static DISPLACED_CODEPOINTS: &[u16] = &[33, 65];
 
+    /// The body faces carry three superscript digits. The other seven take
+    /// the apparatus face's digit, raised, and measure as they draw.
+    #[test]
+    fn a_superscript_digit_the_face_lacks_is_a_raised_digit() {
+        let body = literata(FontStyle::Regular);
+        let small = literata_small(FontStyle::Regular);
+        for (codepoint, digit) in [
+            (0x2070u16, b'0'),
+            (0x2074, b'4'),
+            (0x2075, b'5'),
+            (0x2076, b'6'),
+            (0x2077, b'7'),
+            (0x2078, b'8'),
+            (0x2079, b'9'),
+        ] {
+            assert!(
+                body.codepoints.binary_search(&codepoint).is_err(),
+                "U+{codepoint:04X} has its own glyph now: drop it from this list"
+            );
+            let (plain, plain_bitmap) = small.glyph(u16::from(digit)).expect("digit");
+            let (raised, bitmap) = body.glyph(codepoint).expect("raised digit");
+            assert_eq!(bitmap, plain_bitmap);
+            assert_eq!(raised.advance_fp, plain.advance_fp);
+            assert_eq!(
+                i16::from(raised.y_offset),
+                i16::from(plain.y_offset) - i16::from(body.baseline / 3)
+            );
+            assert_eq!(body.metric(codepoint), Some(raised));
+        }
+        // The three the face has are its own glyphs, not the fallback.
+        for codepoint in [0x00B9u16, 0x00B2, 0x00B3] {
+            let index = body
+                .codepoints
+                .binary_search(&codepoint)
+                .expect("own glyph");
+            assert_eq!(body.metric(codepoint), Some(body.metrics[index]));
+        }
+        assert!(body.glyph(0x2071).is_none(), "not a digit");
+
+        let text = "x\u{b9}\u{2074}";
+        let mut fb = Framebuffer::new();
+        let end = draw_text(&mut fb, body, text, 10, 40, false);
+        assert_eq!(
+            i32::from(end) - 10,
+            i32::from(measure_text(body, text)),
+            "drawing advances as far as measuring"
+        );
+        let question = measure_text(body, "x\u{b9}?");
+        assert_ne!(measure_text(body, text), question, "not the missing glyph");
+    }
+
     #[test]
     fn bitmap_font_glyph_lookup_and_kerning() {
         let displaced_font = BitmapFont {
@@ -663,27 +745,27 @@ mod tests {
         let (metric, slice) = SYNTHETIC_FONT
             .glyph(32)
             .expect("direct ASCII hit for space");
-        assert_eq!(metric, &SYNTHETIC_METRICS[0]);
+        assert_eq!(metric, SYNTHETIC_METRICS[0]);
         assert_eq!(slice, &[0xAA]);
 
         let (metric, slice) = SYNTHETIC_FONT
             .glyph(33)
             .expect("direct ASCII hit for exclam");
-        assert_eq!(metric, &SYNTHETIC_METRICS[1]);
+        assert_eq!(metric, SYNTHETIC_METRICS[1]);
         assert_eq!(slice, &[0xBB]);
 
         // Gapped ASCII fallback (codepoint 65 'A' where index calculation 65 - 32 = 33 is >= codepoints.len())
         let (metric, slice) = SYNTHETIC_FONT
             .glyph(65)
             .expect("gapped ASCII fallback for 'A'");
-        assert_eq!(metric, &SYNTHETIC_METRICS[2]);
+        assert_eq!(metric, SYNTHETIC_METRICS[2]);
         assert_eq!(slice, &[0xCC, 0xDD]);
 
         // Displaced ASCII fallback (codepoint 33 where 33 - 32 = 1, but codepoints[1] == 65 != 33)
         let (metric, slice) = displaced_font
             .glyph(33)
             .expect("displaced ASCII fallback for exclam");
-        assert_eq!(metric, &SYNTHETIC_METRICS[1]);
+        assert_eq!(metric, SYNTHETIC_METRICS[1]);
         assert_eq!(slice, &[0xBB]);
 
         // Missing ASCII character lookup returns None
@@ -693,7 +775,7 @@ mod tests {
         let (metric, slice) = SYNTHETIC_FONT
             .glyph(8000)
             .expect("non-ASCII binary search lookup");
-        assert_eq!(metric, &SYNTHETIC_METRICS[3]);
+        assert_eq!(metric, SYNTHETIC_METRICS[3]);
         assert_eq!(slice, &[0xEE]);
 
         // Missing non-ASCII character returns None

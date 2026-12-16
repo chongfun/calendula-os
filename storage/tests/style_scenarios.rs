@@ -66,3 +66,88 @@ fn a_plain_opening_is_drawn_plain_before_later_emphasis() {
     open_book(&mut device);
     check(lines(&device), "loaded from the cache");
 }
+
+/// Each line's text, alignment and whether it takes the first-line indent.
+fn laid_lines(device: &Device) -> Vec<(String, proto::text::TextAlign, bool)> {
+    let store = &*device.store;
+    (0..store.block_count())
+        .map(|i| {
+            let record = store.block(i).expect("block");
+            let indented = store.paragraph_start(i)
+                && matches!(
+                    record.align,
+                    proto::text::TextAlign::Left | proto::text::TextAlign::Justify
+                );
+            (store.block_text(i).to_string(), record.align, indented)
+        })
+        .collect()
+}
+
+/// A `<pre>` keeps its lines and their leading spaces, ragged and without
+/// the paragraph indent, and a digit in `<sup>` is stored as a superscript.
+/// The same lines come back from the card.
+#[test]
+fn preformatted_lines_and_note_references_reach_the_page() {
+    use proto::text::TextAlign;
+
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body(
+            "Emphasis",
+            "<p>See the note<sup>14</sup> here.</p>\
+             <pre>\nfirst line\n    second  line\n\nlast\n</pre>\
+             <p>Prose after.</p>",
+            11,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    let expected = [
+        ("See the note\u{b9}\u{2074} here.", TextAlign::Justify, true),
+        ("first line", TextAlign::Left, false),
+        (
+            "\u{a0}\u{a0}\u{a0}\u{a0}second \u{a0}line",
+            TextAlign::Left,
+            false,
+        ),
+        ("\u{a0}", TextAlign::Left, false),
+        ("last", TextAlign::Left, false),
+        ("Prose after.", TextAlign::Justify, true),
+    ];
+    let check = |built: Vec<(String, TextAlign, bool)>, when: &str| {
+        let plain: Vec<(String, TextAlign, bool)> = built
+            .into_iter()
+            .map(|(text, align, indented)| {
+                let mut plain = String::new();
+                let mut chars = text.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == display::font::STYLE_MARKER {
+                        chars.next();
+                    } else {
+                        plain.push(ch);
+                    }
+                }
+                (plain, align, indented)
+            })
+            .collect();
+        let expected: Vec<(String, TextAlign, bool)> = expected
+            .iter()
+            .map(|(text, align, indented)| (text.to_string(), *align, *indented))
+            .collect();
+        assert_eq!(plain, expected, "{when}");
+    };
+    check(laid_lines(&device), "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(laid_lines(&device), "loaded from the cache");
+
+    // Another size lays the captured blocks out again without the parser.
+    device.sleep();
+    let mut device = Device::wake(&card);
+    device.app.font_size = display::font::FontSize::Large;
+    open_book(&mut device);
+    check(laid_lines(&device), "replayed at another size");
+}

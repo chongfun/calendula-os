@@ -85,8 +85,12 @@ pub const CACHE_VERSION: u16 = 2;
 // Bumped 51 -> 52 alongside IMAGE_INDEX_VERSION 3 -> 4 so previously cached
 // DC-only progressive entries (marked Decoded in v3) rebuild cleanly as
 // DecodedFast / Decoded.
-pub const CACHE_V2_VERSION: u16 = 52;
-const CACHE_V2_COMPAT_VERSION: u16 = 52;
+// Bumped 52 -> 53 for `cite`, `sup` and `pre` in book text and for EPUB
+// stylesheets (class italic and bold, alignment, hidden text, `text-indent`,
+// `white-space` and margin scene breaks): stored text, styles and line
+// breaks all change.
+pub const CACHE_V2_VERSION: u16 = 53;
+const CACHE_V2_COMPAT_VERSION: u16 = 53;
 /// Everything this firmware keeps on the card, under one directory.
 ///
 /// Named for the reader rather than for a board: the same firmware runs on
@@ -177,7 +181,10 @@ pub const CONTENT_MAGIC: u32 = 0x5834_434E; // X4CN
                                             // on replay. The header says whether the book has an image index (flag
                                             // bit 1). v5 streams hold images as their alt-text placeholders and are
                                             // retired.
-pub const CONTENT_VERSION: u16 = 6;
+                                            // v7: a text record may be unindented (record flag bit 6) and right
+                                            // aligned (align byte 3), and the parser reads `cite`, `sup`, `pre` and
+                                            // the book's stylesheets, so v6 streams hold other blocks.
+pub const CONTENT_VERSION: u16 = 7;
 pub const CONTENT_HEADER_BYTES: usize = 24;
 pub const CONTENT_RECORD_HEADER_BYTES: usize = 12;
 const CONTENT_FLAG_COMPLETE: u8 = 1;
@@ -189,6 +196,7 @@ const CONTENT_RECORD_IMAGE_SHIFT: u8 = 2;
 const CONTENT_RECORD_IMAGE_MASK: u8 = 0b11 << CONTENT_RECORD_IMAGE_SHIFT;
 const CONTENT_RECORD_FLAG_LEADING_SPACE: u8 = 1 << 4;
 const CONTENT_RECORD_FLAG_DROP_CAP: u8 = 1 << 5;
+const CONTENT_RECORD_FLAG_UNINDENTED: u8 = 1 << 6;
 
 /// What a captured record holds besides a run of text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -244,6 +252,8 @@ pub struct ContentRecordHeader {
     /// An inline image that is a drop cap: it opens its paragraph's first
     /// line in the indent's place, so the line takes no indent.
     pub drop_cap: bool,
+    /// A run of text whose paragraph takes no first-line indent.
+    pub unindented: bool,
 }
 
 impl ContentRecordHeader {
@@ -269,6 +279,7 @@ impl ContentRecordHeader {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         }
     }
 }
@@ -353,7 +364,8 @@ pub fn encode_content_record_header(
         | (u8::from(record.spine_end) * CONTENT_RECORD_FLAG_SPINE_END)
         | (image << CONTENT_RECORD_IMAGE_SHIFT)
         | (u8::from(record.leading_space) * CONTENT_RECORD_FLAG_LEADING_SPACE)
-        | (u8::from(record.drop_cap) * CONTENT_RECORD_FLAG_DROP_CAP);
+        | (u8::from(record.drop_cap) * CONTENT_RECORD_FLAG_DROP_CAP)
+        | (u8::from(record.unindented) * CONTENT_RECORD_FLAG_UNINDENTED);
     write_u32(out, 8, record.logical_offset);
     Ok(CONTENT_RECORD_HEADER_BYTES)
 }
@@ -379,6 +391,7 @@ pub fn decode_content_record_header(input: &[u8]) -> Result<ContentRecordHeader,
         image,
         leading_space: flags & CONTENT_RECORD_FLAG_LEADING_SPACE != 0,
         drop_cap: flags & CONTENT_RECORD_FLAG_DROP_CAP != 0,
+        unindented: flags & CONTENT_RECORD_FLAG_UNINDENTED != 0,
     };
     if record.spine_end && (record.text_len != 0 || record.image != ContentImageKind::None) {
         return Err(CacheError::BadLength);
@@ -2536,6 +2549,7 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
         let marker = ContentRecordHeader {
             spine_index: 12,
@@ -2549,8 +2563,13 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
-        for record in [block, marker] {
+        let unindented = ContentRecordHeader {
+            unindented: true,
+            ..block
+        };
+        for record in [block, marker, unindented] {
             let mut bytes = [0u8; CONTENT_RECORD_HEADER_BYTES];
             encode_content_record_header(record, &mut bytes).expect("record encodes");
             assert_eq!(decode_content_record_header(&bytes), Ok(record));
@@ -2575,6 +2594,7 @@ mod tests {
             image: ContentImageKind::Inline,
             leading_space: true,
             drop_cap: true,
+            unindented: false,
             ..ContentRecordHeader::text(
                 3,
                 15,
@@ -2719,6 +2739,7 @@ mod tests {
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                unindented: false,
             },
             &mut bytes,
         )
@@ -2744,6 +2765,7 @@ mod tests {
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                unindented: false,
             },
             &mut bytes,
         )
@@ -3591,6 +3613,7 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
         offset += encode_content_record_header(rec1, &mut buffer[offset..]).unwrap();
         buffer[offset..offset + 4].copy_from_slice(b"abcd");
@@ -3609,6 +3632,7 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
         offset += encode_content_record_header(rec2, &mut buffer[offset..]).unwrap();
         let spine_0_end_offset = offset;
@@ -3627,6 +3651,7 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
         offset += encode_content_record_header(rec3, &mut buffer[offset..]).unwrap();
         buffer[offset..offset + 4].copy_from_slice(b"efgh");
@@ -3645,6 +3670,7 @@ mod tests {
             image: ContentImageKind::None,
             leading_space: false,
             drop_cap: false,
+            unindented: false,
         };
         offset += encode_content_record_header(rec4, &mut buffer[offset..]).unwrap();
         let full_len = offset;
@@ -3740,6 +3766,7 @@ mod tests {
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                unindented: false,
             },
             &mut flipped[rec4_offset..rec4_offset + CONTENT_RECORD_HEADER_BYTES],
         )

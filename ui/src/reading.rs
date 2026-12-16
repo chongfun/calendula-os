@@ -1222,7 +1222,10 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// block's text is an image token and a line's text may carry inline image
 /// tokens placed as unbreakable units; sections built with images as alt
 /// text retire.
-const READER_LAYOUT_VERSION: u16 = 28;
+/// v29: a paragraph may be stored unindented (preformatted lines and
+/// `text-indent: 0`), lines may be right aligned, and a superscript digit
+/// the face lacks measures as the raised digit drawn for it, not as `?`.
+const READER_LAYOUT_VERSION: u16 = 29;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must

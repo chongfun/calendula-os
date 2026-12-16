@@ -3504,10 +3504,34 @@ where
             style,
             align,
             paragraph_end,
+            false,
             logical_offset,
         );
         self.inner
             .push_block(text, role, style, align, paragraph_end, logical_offset)
+    }
+
+    fn push_unindented_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.capture.push_block_record(
+            self.spine_index,
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            true,
+            logical_offset,
+        );
+        self.inner
+            .push_unindented_block(text, role, style, align, paragraph_end, logical_offset)
     }
 
     fn push_image_block(
@@ -3872,6 +3896,14 @@ where
             );
             while let Some((record, text)) = group.next_block()? {
                 let pushed = match record.image {
+                    ContentImageKind::None if record.unindented => sink.push_unindented_block(
+                        text,
+                        record.role,
+                        record.style,
+                        record.align,
+                        record.paragraph_end,
+                        record.logical_offset,
+                    ),
                     ContentImageKind::None => sink.push_block(
                         text,
                         record.role,
@@ -4982,6 +5014,37 @@ where
         true
     }
 
+    #[expect(clippy::too_many_arguments)] // One pushed block, as the sink trait hands it over
+    fn push_text_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        unindented: bool,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        if self.stopped {
+            return Err(XhtmlError::TooManyRuns);
+        }
+        self.flush_if_full();
+        self.block_offset = logical_offset;
+        self.block_len = text.len() as u32;
+        self.block_consumed = 0;
+        push_styled_preview_fragment(
+            self,
+            text,
+            preview_style_for_proto_style(style, role),
+            role,
+            align,
+            paragraph_end,
+            unindented,
+        );
+        self.flush_if_full();
+        Ok(())
+    }
+
     fn flush_if_full(&mut self) {
         if self.library.page_count() >= self.target_pages
             || self.library.block_count() >= self.library.block_capacity().saturating_sub(4)
@@ -5016,23 +5079,35 @@ where
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
-        if self.stopped {
-            return Err(XhtmlError::TooManyRuns);
-        }
-        self.flush_if_full();
-        self.block_offset = logical_offset;
-        self.block_len = text.len() as u32;
-        self.block_consumed = 0;
-        push_styled_preview_fragment(
-            self,
+        self.push_text_block(
             text,
-            preview_style_for_proto_style(style, role),
             role,
+            style,
             align,
             paragraph_end,
-        );
-        self.flush_if_full();
-        Ok(())
+            false,
+            logical_offset,
+        )
+    }
+
+    fn push_unindented_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.push_text_block(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            true,
+            logical_offset,
+        )
     }
 
     fn push_image_block(
@@ -5279,6 +5354,7 @@ fn push_styled_preview_fragment<
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    unindented: bool,
 ) where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -5344,6 +5420,11 @@ fn push_styled_preview_fragment<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
+        if unindented {
+            // Store this line as a drop cap's line. It opens its paragraph
+            // and is not indented. A line further in is not indented anyway.
+            sink.line_unindented = true;
+        }
     }
 
     // Hyphenation fills justified prose lines; headings, centred and ragged

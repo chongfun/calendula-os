@@ -548,6 +548,60 @@ fn reading_page_bodies_match_goldens_left() {
     assert_page_matches_golden(&source, 0, "reading-page-left-0");
 }
 
+/// One stored line of Body text, as the layout sink leaves it.
+fn body_line(text: &str, align: TextAlign, paragraph_end: bool, indented: bool) -> FixtureBlock {
+    FixtureBlock {
+        record: record(TextRole::Body, align, 1),
+        text: styled(&[(FontStyle::Regular, text)]),
+        style: FontStyle::Regular,
+        page_break_before: false,
+        paragraph_end,
+        paragraph_start: (!indented).then_some(false),
+    }
+}
+
+/// Note references and preformatted lines. The face has glyphs for the
+/// superscripts 1 to 3 and draws the other digits as raised small digits;
+/// a preformatted line is ragged, takes no indent and keeps its leading
+/// no-break spaces.
+fn notes_and_pre_fixture(portrait: bool) -> FixtureBlocks {
+    let pre = |text: &str| body_line(text, TextAlign::Left, true, false);
+    FixtureBlocks {
+        blocks: vec![
+            body_line(
+                "A claim\u{b9} and another\u{b2}\u{b3} and",
+                TextAlign::Justify,
+                false,
+                true,
+            ),
+            body_line(
+                "a late one\u{b9}\u{2074} or\u{2075}\u{2076}\u{2077}\u{2078}\u{2079}\u{2070}.",
+                TextAlign::Justify,
+                true,
+                true,
+            ),
+            pre("fn main() {"),
+            pre("\u{a0}\u{a0}\u{a0}\u{a0}let total \u{a0}= 14;"),
+            pre("\u{a0}"),
+            pre("\u{a0}\u{a0}\u{a0}\u{a0}total"),
+            pre("}"),
+            body_line("Prose again, indented.", TextAlign::Justify, true, true),
+        ],
+        settings: TypeSettings::DEFAULT,
+        portrait,
+    }
+}
+
+#[test]
+fn note_references_and_preformatted_lines_match_goldens() {
+    assert_page_matches_golden(&notes_and_pre_fixture(false), 0, "reading-notes-pre-0");
+    assert_page_matches_golden(
+        &notes_and_pre_fixture(true),
+        0,
+        "reading-notes-pre-portrait-0",
+    );
+}
+
 /// Pin every page of the glyph specimen in the default reading face. Prose
 /// goldens cover the letters English happens to use; this covers the rest of
 /// what the face ships, which is where generated glyph geometry moves without

@@ -57,7 +57,10 @@
 // v16: progressive JPEGs (SOF2) decode via their initial DC scan instead of
 // being skipped as unsupported, emitting image blocks for previously skipped
 // image-only sections.
-pub const CONTENT_STREAM_VERSION: u8 = 16;
+// v17: digits in `<sup>` take their superscript forms, `<pre>` keeps its
+// lines and spacing, and stylesheets hide text and add scene breaks, so
+// blocks and offsets move.
+pub const CONTENT_STREAM_VERSION: u8 = 17;
 
 /// A place in a book, independent of how the book is laid out.
 ///
