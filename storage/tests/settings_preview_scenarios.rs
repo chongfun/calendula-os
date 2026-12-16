@@ -3,7 +3,7 @@
 
 mod support;
 
-use app_core::{AppView, Button, RenderKind};
+use app_core::{AppView, Button, FrontButtons, RenderKind};
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing};
 use proto::font_pack::{
@@ -11,10 +11,10 @@ use proto::font_pack::{
     FONT_PACK_HEADER_BYTES, FONT_PACK_MAGIC, FONT_PACK_MAX_NAME_BYTES, FONT_PACK_METRIC_BYTES,
     FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL, FONT_PACK_VERSION,
 };
-use storage::custom_font::MetricCache;
+use storage::custom_font::{draw_settings_preview, CustomPreviewOutcome, MetricCache};
 use support::{epub, Card, Device};
 use ui::app_render::ui_orientation;
-use ui::render::{settings_preview_bounds, SettingsPreviewBounds};
+use ui::render::{settings_preview_bounds, settings_preview_type, SettingsPreviewBounds};
 
 fn build_synthetic_font_pack(name: &str, identity: u64, oversized: bool) -> Vec<u8> {
     let specs: &[(u8, u8, u8, u8, u8)] = &[
@@ -314,12 +314,75 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
         "Alignment change must update SD custom preview"
     );
 
-    // Mid-draw I/O failure after clearing must cleanly restore the built-in fallback.
-    let mut fresh_metrics = MetricCache::new();
-    card.disk.refuse_read_in(Some(2));
-    let (fb_io_fail, fb_io_fallback) =
-        render_settings_with_card(&device, &card, &mut fresh_metrics);
+    // Exercise the actual card overlay in both front-button layouts, including
+    // frontlight rows, and require all pixels outside the preview to stay put.
+    for frontlight in [false, true] {
+        for front_buttons in [FrontButtons::PagesLeft, FrontButtons::PagesRight] {
+            device.app.front_buttons = front_buttons;
+            device.app.frontlight_available = frontlight;
+            let req = device.app.render_request(RenderKind::Page);
+            let bounds = settings_preview_bounds(ui_orientation(req.orientation), frontlight)
+                .expect("portrait Settings bounds");
+            let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+            assert_ne!(preview_pixels(&custom, bounds), preview_pixels(&fallback, bounds));
+            for y in 0..custom.frame_height() {
+                for x in 0..custom.frame_width() {
+                    if y < bounds.clip_top() as usize
+                        || y > bounds.bottom as usize
+                        || x < bounds.left as usize
+                        || x >= bounds.right as usize
+                    {
+                        assert_eq!(custom.pixel(x, y), fallback.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
+    device.app.frontlight_available = req.frontlight_available;
+
+    // With the face metrics warm, search for a refused bitmap read after
+    // actual custom ink has been drawn. Mount first so directory/volume
+    // reads cannot accidentally satisfy the recovery assertion.
+    let req = device.app.render_request(RenderKind::Page);
+    let fault_at = (0..128)
+        .find(|&reads| {
+            let mut partial = Framebuffer::new();
+            storage::views::render(&mut partial, req, &device.store);
+            let outcome = card.session(|root| {
+                card.disk.refuse_read_in(Some(reads));
+                draw_settings_preview(
+                    root,
+                    &mut partial,
+                    &device.store,
+                    &mut metrics,
+                    settings_preview_type(req),
+                    bounds,
+                )
+            });
+            let consumed = !card.disk.read_refusal_armed();
+            card.disk.refuse_read_in(None);
+            consumed
+                && outcome == CustomPreviewOutcome::FailedAfterClear
+                && has_black_pixel_in_rows(&partial, bounds.clip_top(), bounds.bottom + 1)
+        })
+        .expect("a refused bitmap read after partial custom ink");
+    let mut fb_io_fail = Framebuffer::new();
+    storage::views::render(&mut fb_io_fail, req, &device.store);
+    let mut fb_io_fallback = Framebuffer::new();
+    storage::views::render(&mut fb_io_fallback, req, &device.store);
+    card.session(|root| {
+        card.disk.refuse_read_in(Some(fault_at));
+        storage::views::overlay_settings_custom_preview_from_root(
+            &mut fb_io_fail,
+            req,
+            &device.store,
+            &mut metrics,
+            root,
+        );
+        assert!(!card.disk.read_refusal_armed());
+    });
     card.disk.refuse_read_in(None);
+    let mut fresh_metrics = MetricCache::new();
     assert_eq!(
         fb_io_fail.bytes(),
         fb_io_fallback.bytes(),
@@ -366,6 +429,52 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
             "TouchFirst portrait Settings must not request BezelKeys custom preview"
         );
     }
+}
+
+#[test]
+fn overwide_custom_preview_falls_back_without_leaking_ink() {
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    let mut pack = build_synthetic_font_pack("TooWide", 0x1234_5678_9ABC_DEF1, false);
+    // Give every ASCII glyph in every face the maximum representable advance.
+    // The first word is wider than either panel even with a normal bitmap.
+    let face_count = u16::from_le_bytes([pack[20], pack[21]]) as usize;
+    for face in 0..face_count {
+        let at = FONT_PACK_HEADER_BYTES + face * FONT_PACK_FACE_RECORD_BYTES;
+        let metrics_offset =
+            u32::from_le_bytes(pack[at + 8..at + 12].try_into().unwrap()) as usize;
+        for glyph in 0..95 {
+            let advance = metrics_offset + glyph * FONT_PACK_METRIC_BYTES + 10;
+            pack[advance..advance + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        }
+    }
+    card.put_short("READER/FONTS/CUSTOM.FNT", &pack);
+    let mut device = Device::wake(&card);
+    device.press(Button::Next);
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+    let req = device.app.render_request(RenderKind::Page);
+    assert!(storage::views::settings_custom_preview_on_card(req, &device.store));
+    let bounds = settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+        .expect("portrait Settings bounds");
+    let mut metrics = MetricCache::new();
+    let mut partial = Framebuffer::new();
+    storage::views::render(&mut partial, req, &device.store);
+    let outcome = card.session(|root| {
+        draw_settings_preview(
+            root,
+            &mut partial,
+            &device.store,
+            &mut metrics,
+            settings_preview_type(req),
+            bounds,
+        )
+    });
+    assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear);
+    let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_eq!(custom.bytes(), fallback.bytes());
 }
 
 #[test]
