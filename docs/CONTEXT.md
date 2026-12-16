@@ -10,13 +10,13 @@ Use this term for the shared storage access module in firmware. Avoid re-describ
 
 ### Reader store
 
-The board I/O task's bounded read model for catalog entries, active book metadata, cover data, TOC records, section pages, text blocks, and load status.
+The board I/O task's bounded read model for catalog entries, active book metadata, TOC records, section pages, text blocks, and load status.
 
-Rendering and task coordination should prefer ReaderStore query methods such as catalog entries, active book labels, selected cover, advertised page count, source identity, and block records. Raw field access is still acceptable inside cache construction and file decoding code that is actively maintaining the bounded arrays.
+Rendering and task coordination should prefer ReaderStore query methods such as catalog entries, active book labels, advertised page count, source identity, and block records. Raw field access is still acceptable inside cache construction and file decoding code that is actively maintaining the bounded arrays.
 
 ### Reader cache files
 
-The firmware module that owns the FAT paths and binary records for `/READER/CATALOG.BIN`, `/READER/CACHE2/E<hash>/BOOK.BIN`, section files, cover sidecars, and the reading position — written to `STATEA.BIN` and `STATEB.BIN` alternately, so a torn write leaves the other generation intact, with a legacy `/READER/STATE.BIN` still read when neither is valid.
+The firmware module that owns the FAT paths and binary records for `/READER/CATALOG.BIN`, `/READER/CACHE2/E<hash>/BOOK.BIN`, section files, and the reading position. The position is written to `STATEA.BIN` and `STATEB.BIN` alternately, so a torn write leaves the other generation intact, with a legacy `/READER/STATE.BIN` still read when neither is valid.
 
 Use this term for cache file I/O. Keep EPUB parsing, XHTML decoding, and pagination language separate from cache file persistence.
 

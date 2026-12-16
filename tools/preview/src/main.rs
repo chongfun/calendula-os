@@ -1925,7 +1925,6 @@ fn write_shell_preview(out: &Path, name: &str, view: UiView, selection: u16) -> 
             title: "Flowers for Algernon",
             author: "Daniel Keyes",
             progress_permille: 420,
-            cover: None,
         },
         library_status: UiLibraryStatus::Ready,
         library_entries: &entries,

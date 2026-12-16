@@ -1619,8 +1619,12 @@ book is hashed once.
 
 The pagination moves by directory entry, through the fork's batched
 short-name `move_files_in_dir`: each resident layout's sections, sixteen
-names per batch, then the content stream, the chapter list, the cover, the
-image index and the two image packs, and `BOOK.BIN` last and alone. A batch walks each directory twice whatever
+names per batch, then the content stream, the chapter list, the
+image index and the two image packs, and `BOOK.BIN` last and alone. A cover
+sidecar (`COVER.BIN`) is not carried: nothing reads one, so it stays in the
+departed directory and is freed with it. Older firmware did carry it, and a
+carry it left cut can hold the cover under both keys on one chain, so the
+paths that settle a cut carry still unlink that name. A batch walks each directory twice whatever
 its size, where a move per name walked six times, and writes each source
 block once and each destination block twice: the new entries first under a
 free mark, then the mark lifted, so a sector the card took only the front of
@@ -1628,7 +1632,8 @@ shows a free slot or a whole entry, not a name over another file's cluster.
 The index's single move writes its entry the same way. Each batch links
 every name before unlinking any. A carry cut
 short leaves the new key with no index, and the old key with a gap the
-loader already handles. Every header but the cover's names the `(source_hash,
+loader already handles. The headers of the sections, the content stream, the
+chapter list, the image index and the book index each name the `(source_hash,
 size)` of the book's place, and loaders refuse a header for another place.
 So the carry then rewrites that one header sector per file, sections first
 and the index last: an index that reads under the new place vouches only for
@@ -1988,12 +1993,12 @@ back onto the scanned SD catalog instead of trusting a volatile list index.
 The current version 3 also persists the type settings (font size and line
 spacing).
 
-`COVER.BIN` is an optional Home-cover sidecar for the same cache key. It stores
-a tiny header followed by a 202x303, 1-bit, row-packed bitmap matching the Dock
-Clean cover slot. Firmware treats it as flat DOD data: valid records are drawn
-directly, while missing or invalid records fall back to generated cover art. The
-host preview tool can generate the sidecar from EPUB JPEG/PNG covers with
-`--cover-bin` or write it directly to a mounted SD cache path with `--sd-root`.
+`COVER.BIN` is an optional cover sidecar for the same cache key. It stores
+a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host
+preview tool writes one, from an EPUB's JPEG or PNG cover, with `--cover-bin`
+or straight to a mounted SD cache path with `--sd-root`. The firmware does not
+read it, and no screen draws a cover, so `ReaderStore` does not hold a cover buffer.
+The firmware only deletes the file with the rest of its book's cache.
 
 ### Pictures
 
@@ -2262,7 +2267,7 @@ built `.wasm` and release images are gitignored; only sources are committed.
 
 The firmware now has the e-reader surfaces as explicit app state:
 
-- `Home`: current book cover/metadata plus Continue, Library, Sync, and Settings.
+- `Home`: current book title, author and progress plus Continue, Library, Sync, and Settings.
 - `Library`: selects a book or opens settings.
 - `Reading`: owns the active book/page position.
 - `Chapters`: selects a chapter within the current book. Authored chapters
@@ -2307,8 +2312,8 @@ the reading posture rather than rotating independently. Calendula boots into
 the portrait hold (`PortraitButtonsLeft`) as the sole documented boot default;
 the landscape holds stay in the Settings cycle for the X4's side page buttons.
 The shared orientation enum, its persisted byte values, and the cycle order
-remain preserved for saved-state compatibility. Home is cover-led: the current
-book is the visual anchor, with a restrained menu down the side for Continue,
+remain preserved for saved-state compatibility. Home leads with the current
+book: its title is the visual anchor, with a restrained menu down the side for Continue,
 Library, Sync, and Settings.
 Reading mode keeps the page quiet: tiny book title, rendered-screen count within
 the chapter, symbolic battery, and a thin whole-book progress bar. Home shows a

@@ -18,7 +18,7 @@ use reader_cache::store::{
 };
 use ui::{
     app_render::{self, UiRenderModel},
-    UiBook, UiCover, UiLibraryRow, UiLibraryStatus, UiTocItem,
+    UiBook, UiLibraryRow, UiLibraryStatus, UiTocItem,
 };
 
 /// Decoupled from the 128-entry event/resident caps: the overview reads the
@@ -476,14 +476,6 @@ pub fn ui_model<'a>(
             title,
             author,
             progress_permille: book_progress_permille(request),
-            cover: sd_library
-                .selected_cover(request.book_id)
-                .map(|cover| UiCover {
-                    width: cover.width,
-                    height: cover.height,
-                    stride: cover.stride,
-                    bits: cover.bits,
-                }),
         },
         library_status: ui_library_status(sd_library.status)
             .while_relisting(sd_library.title_fallback_pending()),

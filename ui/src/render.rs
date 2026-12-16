@@ -4445,7 +4445,6 @@ mod tests {
                 title: "",
                 author: "",
                 progress_permille: 0,
-                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &ROWS,

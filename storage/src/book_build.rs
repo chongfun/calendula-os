@@ -2123,24 +2123,17 @@ pub fn clear_book_cache(card: &mut impl Card, library: &mut ReaderStore, index: 
         })
         .unwrap_or((false, false));
     // Keyed on the attempt, not the verdict. A half-finished delete leaves
-    // the resident sections, index, TOC, and cover describing files that are
-    // already gone; answering the next read from that RAM would strand the
-    // reader on a section crossing. Dropping it costs a rebuild, which is
-    // what the failed clear will need anyway.
-    if attempted {
-        if library.loaded_index == Some(index) {
-            library.forget_loaded_book();
-            library.clear_book_index();
-            library.clear_lines();
-            library.clear_toc();
-            library.clear_toc_total();
-            library.set_text_holds_toc(false);
-            library.set_reader_status(BookLoadStatus::Empty);
-        }
-        if library.current_index() == Some(index) {
-            // COVER.BIN is gone; the resident cover regenerates on rebuild.
-            library.clear_cover();
-        }
+    // the resident sections, index, and TOC describing files that are
+    // already gone, and answering the next read from that RAM would strand
+    // the reader on a section crossing. The failed clear needs a rebuild anyway.
+    if attempted && library.loaded_index == Some(index) {
+        library.forget_loaded_book();
+        library.clear_book_index();
+        library.clear_lines();
+        library.clear_toc();
+        library.clear_toc_total();
+        library.set_text_holds_toc(false);
+        library.set_reader_status(BookLoadStatus::Empty);
     }
     cleared
 }
@@ -2385,14 +2378,12 @@ where
                     requested_global_page,
                     library,
                 );
-                let cover = files::load_v2_cover_cache(root, owner, library);
                 slog!(
-                    "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={} cover={:?})",
+                    "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={})",
                     started.elapsed().as_millis(),
                     library.advertised_page_count(),
                     pages,
-                    library.toc_count(),
-                    cover
+                    library.toc_count()
                 );
                 true
             }
@@ -2432,14 +2423,12 @@ where
                         requested_global_page,
                         library,
                     );
-                    let cover = files::load_v2_cover_cache(root, owner, library);
                     slog!(
-                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={} cover={:?})",
+                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={})",
                         started.elapsed().as_millis(),
                         library.advertised_page_count(),
                         pages,
-                        library.toc_count(),
-                        cover
+                        library.toc_count()
                     );
                     true
                 }
@@ -2542,14 +2531,9 @@ enum ReaderCacheError {
     EntryNameTooLong,
 }
 
-/// Print what a completed publish did.
-///
-/// Reporting only: every argument is already-decided fact, including the cover,
-/// which the publish adopted into the store on its way through. This function
-/// deliberately touches neither the card nor the store — an earlier version
-/// loaded the cover here, which quietly made a *reporting* helper responsible
-/// for publication state, and the one publish path that does not report (the
-/// progressive first open) lost its cover as a result.
+/// Print what a completed publish did. It does not touch the card or the
+/// store. Publication state belongs to the publish itself, because the
+/// progressive first open publishes without reporting.
 #[expect(clippy::too_many_arguments)] // Telemetry glue: every argument is one field of one line.
 fn report_publish(
     cache_key: &str,
@@ -2558,19 +2542,17 @@ fn report_publish(
     spine_started: Instant,
     io_start: crate::sd_stats::Snapshot,
     section_write_micros: u64,
-    cover: Option<files::CoverLoadResult>,
     sections: usize,
     total_pages: u32,
     book_partial: bool,
 ) {
     slog!("epub: stage PublishLoaded");
     slog!(
-        "epub: {label} book cache ready after {} ms (total={} sections={} partial={} cover={:?} key {})",
+        "epub: {label} book cache ready after {} ms (total={} sections={} partial={} key {})",
         open_started.elapsed().as_millis(),
         total_pages,
         sections,
         book_partial,
-        cover,
         cache_key
     );
     let io = crate::sd_stats::snapshot().since(io_start);
@@ -2821,12 +2803,11 @@ where
         package.spine_truncated,
         package.opf_text.len()
     );
-    // A continuation keeps the labels, cover, TOC, and TOC.BIN the first step
+    // A continuation keeps the labels, TOC, and TOC.BIN the first step
     // already resolved — they describe the book, not the range built so far —
     // and goes straight back to the remaining spine items.
     if resume.is_none() {
         library.set_book_labels(package.meta.title, package.meta.author);
-        library.clear_cover();
 
         // Stream the whole chapter list into the (currently idle) xhtml
         // scratch as fixed records, then write it to TOC.BIN so the overview
@@ -3393,7 +3374,7 @@ where
             // for more; any remaining `book_partial` is permanent.
             0,
         );
-        if published.outcome == publish::BookPublishOutcome::Ready {
+        if published == publish::BookPublishOutcome::Ready {
             report_publish(
                 owner.key,
                 if continuing { "final" } else { "full" },
@@ -3401,7 +3382,6 @@ where
                 spine_started,
                 io_start,
                 section_write_micros,
-                published.cover,
                 section_count,
                 total_pages,
                 book_partial,
@@ -3418,13 +3398,13 @@ where
                 owner,
                 source_identity,
                 requested_global_page,
-                published.outcome,
+                published,
                 library,
             )
             .map(|()| None)
             .map_err(ReaderCacheError::from);
         }
-        match published.outcome {
+        match published {
             publish::BookPublishOutcome::Ready => Ok(None),
             publish::BookPublishOutcome::SectionReadFailed => {
                 // The build and index write succeeded; only the requested
@@ -3625,7 +3605,7 @@ where
         // written rather than walking, the same as the replay.
         0,
     );
-    if published.outcome != publish::BookPublishOutcome::Ready {
+    if published != publish::BookPublishOutcome::Ready {
         slog!("epub: reindex publish failed, falling back");
         return false;
     }
@@ -3716,7 +3696,6 @@ where
             if !files::load_v2_book_labels_and_toc(root, owner, source_identity, library) {
                 return Err(ReplayFail::Bail);
             }
-            library.clear_cover();
             library.set_book_has_images(header.has_images);
             slog!("epub: stage ReplayContentCache");
             let visible_page_capacity = library.page_capacity().max(1);
@@ -3773,7 +3752,7 @@ where
         // Replay is never progressive; it always publishes a whole book.
         0,
     );
-    if published.outcome == publish::BookPublishOutcome::Ready {
+    if published == publish::BookPublishOutcome::Ready {
         report_publish(
             owner.key,
             "replay",
@@ -3781,13 +3760,12 @@ where
             spine_started,
             io_start,
             section_write_micros,
-            published.cover,
             section_count,
             total_pages,
             book_partial,
         );
     }
-    if published.outcome != publish::BookPublishOutcome::Ready {
+    if published != publish::BookPublishOutcome::Ready {
         // Either failure leaves this layout's cache state unusable (a
         // truncated BOOK.BIN or an unreadable section); the full build
         // rewrites it either way. Scoped to the layout: the full build that
