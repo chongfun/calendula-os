@@ -424,10 +424,22 @@ fn with_session<R>(
 
     esp_println::println!("sd: session exit");
     sd_cs.set_high();
+    clock_sd_idle(epd);
     let _ = epd
         .spi_mut()
         .apply_config(&SpiConfig::default().with_frequency(Rate::from_hz(DISPLAY_FREQ_HZ)));
     result
+}
+
+/// Clocks two `0xFF` bytes so the card can release its data line and go
+/// idle. The SD SPI spec asks for at least 8 clocks after chip select rises.
+/// Call it with both chip selects high and the bus still at a card rate,
+/// before the bus returns to the panel's rate.
+fn clock_sd_idle(epd: &mut Epd) {
+    let spi = epd.spi_mut();
+    let mut idle = [0xFFu8; 2];
+    let _ = BlockingSpiBus::transfer_in_place(spi, &mut idle);
+    let _ = BlockingSpiBus::flush(spi);
 }
 
 /// One SD acquire + open-root + callback. `assume_init` skips the init
@@ -565,7 +577,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         let exit = refuse_uploads_until_exit().await;
         // `card` has no Drop; its borrow of the EPD bus ends at its last
         // use above, so the SPI clock restore below is free to re-borrow.
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     }
     card.spi(|device| {
@@ -579,7 +591,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         esp_println::println!("upload: volume open failed");
         let exit = refuse_uploads_until_exit().await;
         drop(volume_mgr);
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     };
     let raw_volume = volume.to_raw_volume();
@@ -588,7 +600,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         let exit = refuse_uploads_until_exit().await;
         let _ = volume_mgr.close_volume(raw_volume);
         drop(volume_mgr);
-        finish_upload_session(epd, exit).await;
+        finish_upload_session(epd, sd_cs, exit).await;
         return;
     };
     let root = Directory::new(raw_root, &volume_mgr);
@@ -680,7 +692,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     drop(root);
     let _ = volume_mgr.close_volume(raw_volume);
     drop(volume_mgr);
-    finish_upload_session(epd, exit).await;
+    finish_upload_session(epd, sd_cs, exit).await;
 }
 
 /// The serving loop of a fully set-up session: writes and deletes books as
@@ -1058,7 +1070,13 @@ where
 /// display command for the normal shutdown path (progress flush, sleep
 /// frame, panel power-down); wireless Exit gets its stopped
 /// acknowledgement so the reset proceeds over a closed filesystem.
-async fn finish_upload_session(epd: &mut Epd, exit: UploadSessionExit) {
+async fn finish_upload_session(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    exit: UploadSessionExit,
+) {
+    sd_cs.set_high();
+    clock_sd_idle(epd);
     let _ = epd
         .spi_mut()
         .apply_config(&SpiConfig::default().with_frequency(Rate::from_hz(DISPLAY_FREQ_HZ)));
