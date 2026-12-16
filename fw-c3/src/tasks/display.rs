@@ -237,6 +237,7 @@ pub async fn run(
         // An unrelated queued command, such as StageNext or SetFrontlight,
         // cannot replace the sleep frame. Drain DISPLAY_COMMANDS first so a
         // queued Render/Sleep supersedes any held restore before it paints.
+        let mut idle_pending = false;
         let (incoming, is_stage, is_restore) = if let Some(req) = DISPLAY_COMMANDS
             .is_empty()
             .then(|| held_restore.take_for_render())
@@ -249,7 +250,8 @@ pub async fn run(
                 true,
             )
         } else {
-            let stage_due = next_page.due(due.is_some());
+            idle_pending = due.is_some();
+            let stage_due = next_page.due(idle_pending);
             // Release the display boot hold only during the command/background
             // scheduler wait. Reacquire before any SPI, panel or SD work.
             crate::light_sleep::release(crate::light_sleep::Hold::Display);
@@ -292,17 +294,28 @@ pub async fn run(
             res
         };
         if is_stage {
+            // The page is drawn with the progress rule its render will show.
+            let percent = next_page
+                .book()
+                .and_then(|book| storage_task.build_progress(book))
+                .map(proto::progress::JobProgress::percent);
             if !next_page
                 .stage(
                     &mut epd,
                     &mut sd_cs,
                     fb,
-                    sd_library,
                     crate::views::Fonts {
                         metrics: &mut *font_metrics,
                         glyphs: &mut font_glyphs,
                     },
-                    refresh_planner.screen_on() && prev_prestaged && !sync_session.active(),
+                    crate::next_page::StageNow {
+                        store: sd_library,
+                        panel_ready: refresh_planner.screen_on()
+                            && prev_prestaged
+                            && !sync_session.active(),
+                        idle_pending,
+                        percent,
+                    },
                 )
                 .await
             {
@@ -346,7 +359,11 @@ pub async fn run(
                         font_metrics,
                         refresh_planner.last_request(),
                     );
-                    next_page.idle_ran(sd_library);
+                    let percent = next_page
+                        .book()
+                        .and_then(|book| storage_task.build_progress(book))
+                        .map(proto::progress::JobProgress::percent);
+                    next_page.idle_ran(sd_library, percent);
                 }
                 // The branch is pending with nothing owed.
                 None => {}
