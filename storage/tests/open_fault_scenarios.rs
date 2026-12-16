@@ -132,3 +132,44 @@ fn a_refused_read_while_opening_a_book_is_a_card_fault() {
     }
     assert!(unreadable > 20, "the sweep reached the open: {unreadable}");
 }
+
+/// An unfenced relayout still owes a reader error when a rescan removed its
+/// owner. The error must render in the new orientation, not a loading plate.
+#[test]
+fn a_failed_reader_resolution_after_relayout_shows_the_error() {
+    let card = Card::blank();
+    card.put("BOOKS/Good.epub", &epub("Good", 3, 1));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Good.epub");
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    let book_id = device.app.book_id;
+    let handle = app_core::ReaderSource::from_book_id(book_id)
+        .sd_index()
+        .expect("SD book");
+
+    card.delete("BOOKS/Good.epub");
+    card.put("BOOKS/Other.epub", &epub("Other", 2, 2));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+
+    device.app.orientation = app_core::DisplayOrientation::LandscapeButtonsBottom;
+    assert!(device.store.portrait(), "the previous layout was portrait");
+    let command = app_core::open_book_command(
+        &device.app,
+        handle,
+        device.host.latest_request,
+        None,
+        None,
+        None,
+    );
+    device.send(command);
+    device.run_queued();
+
+    assert!(device.app.book_unreadable());
+    assert_eq!(device.store.reader_fault(), ReaderFault::Missing);
+    let request = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!device.store.portrait());
+    assert!(!storage::views::reader_shows_plate(request, &device.store));
+}
