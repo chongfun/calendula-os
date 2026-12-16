@@ -602,11 +602,19 @@ fn picture_place_on_page(device: &Device, place: PicturePlace) -> Option<Content
 /// contain the original logical block, even if the block no longer opens it.
 #[test]
 fn picture_book_places_survive_relayout() {
-    let mut plate_offset = None;
-    for (place, expected_spine) in [
-        (PicturePlace::Plate, 0u16),
-        (PicturePlace::AfterPlate, 0u16),
-        (PicturePlace::InlineMark, 1u16),
+    // The parser counts even empty blocks at paragraph boundaries. The
+    // plate follows the opening boundary, 17 bytes of prose plus its block
+    // separator, and the image paragraph's opening boundary (20 bytes).
+    let plate = ContentAnchor::at(0, 20);
+    for (place, expected) in [
+        (PicturePlace::Plate, plate),
+        // One byte for the plate, then two empty paragraph boundary blocks.
+        (
+            PicturePlace::AfterPlate,
+            ContentAnchor::at(0, plate.offset + 1 + 2),
+        ),
+        // One opening boundary, one byte for the plate, two more boundaries.
+        (PicturePlace::InlineMark, ContentAnchor::at(1, 4)),
     ] {
         let card = Card::blank();
         card.put(HOME, &picture_book_for_places());
@@ -619,36 +627,22 @@ fn picture_book_places_survive_relayout() {
 
         // Turn from the beginning until the target opens a page, so the
         // normal progress path saves that very block rather than a nearby one.
-        let mut expected = None;
+        let mut found = false;
         for _ in 0..device.store.advertised_page_count() {
             if let Some(anchor) = picture_place_on_page(&device, place) {
-                assert_eq!(anchor.spine, expected_spine, "{place:?}: spine item");
-                assert!(
-                    anchor.offset > 0,
-                    "{place:?}: target must not sit at the start of its spine item"
-                );
-                if matches!(place, PicturePlace::Plate) {
-                    plate_offset = Some(anchor.offset);
-                } else if matches!(place, PicturePlace::AfterPlate) {
-                    let plate = plate_offset.expect("Plate runs before AfterPlate");
-                    assert!(
-                        anchor.offset > plate,
-                        "AfterPlate offset ({}) must follow Plate offset ({plate})",
-                        anchor.offset
-                    );
-                }
+                assert_eq!(anchor, expected, "{place:?}: logical stream offset");
                 assert_eq!(
                     device.store.anchor_for_global_page(device.app.page),
-                    Some(anchor),
+                    Some(expected),
                     "{place:?}: the target must open its original page"
                 );
                 assert!(device.app.page > 0, "{place:?}: not the book's start");
-                expected = Some(anchor);
+                found = true;
                 break;
             }
             device.turn(1);
         }
-        let expected = expected.unwrap_or_else(|| panic!("{place:?}: target page not found"));
+        assert!(found, "{place:?}: target page not found");
         let id = device
             .store
             .loaded_book_snapshot()
