@@ -492,6 +492,69 @@ fn an_initial_inside_a_line_decodes_at_the_lines_size_while_idle() {
     assert_eq!(records[1], (64, 64), "the initial at the line's size");
 }
 
+/// A card from a build that dithers pictures another way carries that
+/// build's tag in the high byte of its cache and image index versions. The
+/// book is built again and its pictures decoded again, so no stored bit of
+/// the other pipeline is drawn and no picture is left a placeholder.
+#[test]
+fn a_book_cached_by_a_build_with_another_dither_pipeline_is_decoded_again() {
+    use proto::image::dither::DitherPipeline;
+
+    let card = Card::blank();
+    card.put(HOME, &picture_book());
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    assert!(device.store.book_images_settled());
+    let dir = cache_dir(&card);
+    let pack_name = pack_file(device.store.portrait());
+    let pack_before = card.read(&format!("{dir}/{pack_name}")).expect("pack");
+    device.sleep();
+
+    // Any other pipeline's id, where this build's stands.
+    let other = DitherPipeline::BUILD.id() ^ 0b101;
+    let restamp = |name: &str, magic: &[u8; 4], at: usize| {
+        let path = format!("{dir}/{name}");
+        let mut bytes = card.read(&path).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(&bytes[..4], magic, "{name}");
+        assert_eq!(bytes[at], DitherPipeline::BUILD.id(), "{name}");
+        bytes[at] = other;
+        card.delete(&path);
+        card.put_short(&path, &bytes);
+    };
+    restamp("BOOK.BIN", &proto::cache::CACHE_MAGIC.to_le_bytes(), 5);
+    restamp("CONT.BIN", &proto::cache::CONTENT_MAGIC.to_le_bytes(), 19);
+    restamp("IMAGES.BIN", b"X4IM", 5);
+    // The other build's bits, which must not survive.
+    let mut stale = pack_before.clone();
+    for byte in &mut stale[16..] {
+        *byte ^= 0xFF;
+    }
+    card.delete(&format!("{dir}/{pack_name}"));
+    card.put_short(&format!("{dir}/{pack_name}"), &stale);
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    assert!(device.store.book_has_images(), "{:?}", device.log);
+    assert!(
+        device.store.book_images_settled(),
+        "every picture decoded again: {:?}",
+        device.log
+    );
+    let index = card.read(&format!("{dir}/IMAGES.BIN")).expect("index");
+    assert_eq!(
+        index[5],
+        DitherPipeline::BUILD.id(),
+        "the index is this build's again"
+    );
+    assert_eq!(
+        card.read(&format!("{dir}/{pack_name}")).expect("pack"),
+        pack_before,
+        "the pack holds this build's bits again"
+    );
+}
+
 /// Whether the book's published index says it has images.
 fn book_index_has_images(card: &Card) -> bool {
     let book = card
