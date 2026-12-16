@@ -41,6 +41,7 @@ pub fn style_from_marker_code(code: char) -> Option<FontStyle> {
 pub struct StyledChars<'a> {
     chars: core::str::Chars<'a>,
     style: FontStyle,
+    marker: bool,
 }
 
 impl<'a> StyledChars<'a> {
@@ -48,7 +49,16 @@ impl<'a> StyledChars<'a> {
         Self {
             chars: text.chars(),
             style: default_style,
+            marker: false,
         }
+    }
+
+    /// Whether a marker stood before the character last yielded, asked once.
+    /// Every marker ends a kerning pair, one that names the running style or
+    /// no style at all included, so the style alone cannot tell a measurer
+    /// when to forget the glyph before.
+    pub fn took_marker(&mut self) -> bool {
+        core::mem::take(&mut self.marker)
     }
 }
 
@@ -62,6 +72,7 @@ impl Iterator for StyledChars<'_> {
             }
             if let Some(code) = self.chars.next() {
                 self.style = style_from_marker_code(code).unwrap_or(self.style);
+                self.marker = true;
             }
         }
         None

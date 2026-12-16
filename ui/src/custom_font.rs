@@ -1,19 +1,45 @@
-//! RAM cache of custom-font glyph metrics, and the run measurement built on
-//! it, with the font pack behind a sans-IO seam.
+//! RAM cache of custom-font glyph metrics and kerning, and the run
+//! measurement built on it, with the font pack behind a sans-IO seam.
 //!
 //! The firmware owns the card; this module owns the decision of *when* the
-//! card is worth touching. That decision is the whole optimization — see
-//! [`for_each_metric`] — so it lives here, where a host test can count the
+//! card is worth touching. That decision is the whole optimization (see
+//! [`for_each_metric`]), so it lives here, where a host test can count the
 //! opens, rather than on the far side of `embedded_sdmmc`.
 
 use display::font::{FontStyle, GlyphMetric, StyledChars};
-use proto::font_pack::{font_pack_codepoint_index, FontPackFaceRecord, FONT_PACK_METRIC_BYTES};
+use proto::font_pack::{
+    font_pack_codepoint_index, font_pack_kerning_index, FontPackFaceRecord, FontPackKerningRecord,
+    FONT_PACK_KERNING_BYTES, FONT_PACK_KERNING_CODEPOINTS, FONT_PACK_MAX_KERNING_PAIRS,
+    FONT_PACK_METRIC_BYTES,
+};
 
 pub mod bitmap_cache;
 pub use bitmap_cache::BitmapCache;
 
 /// One metric record as it is stored in the pack, before decoding.
 pub type MetricRecord = [u8; FONT_PACK_METRIC_BYTES];
+
+/// Mixed into the pack identity that keys stored pagination
+/// ([`layout_identity`]). Raise it when a custom face measures differently
+/// for the same pack. Every book set in a custom face then repaginates
+/// once, and books in the built-in faces keep their caches.
+pub const CUSTOM_LAYOUT_REVISION: u64 = 1;
+
+/// The identity stored pagination is keyed by for a pack: the pack's own
+/// identity and [`CUSTOM_LAYOUT_REVISION`]. Zero, which means no pack,
+/// stays zero.
+pub const fn layout_identity(pack_identity: u64) -> u64 {
+    if pack_identity == 0 {
+        return 0;
+    }
+    let mixed = pack_identity ^ CUSTOM_LAYOUT_REVISION.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if mixed == 0 {
+        // The one pack identity the mix would map onto "no pack".
+        1
+    } else {
+        mixed
+    }
+}
 
 /// Printable ASCII is the first codepoint range of the pack
 /// (`font_pack_codepoint_index(0x20) == 0`), so a face's ASCII metrics are
@@ -22,26 +48,51 @@ const ASCII_METRIC_COUNT: usize = 95;
 const ASCII_FIRST: u16 = 0x20;
 const ASCII_LAST: u16 = 0x7E;
 /// Regular/Italic/Bold/BoldItalic of the active size all stay resident.
+#[cfg(not(feature = "device-x3"))]
 const METRIC_CACHE_SLOTS: usize = 4;
+/// The X3 has under 1 KiB of static RAM to spare above its stack floor, so
+/// its kerning table is paid for with two of the four ASCII slots: the two
+/// styles in use stay resident, and a third refills one of them.
+#[cfg(feature = "device-x3")]
+const METRIC_CACHE_SLOTS: usize = 2;
 /// Enough to retain a multilingual paragraph's working set of non-ASCII
 /// metrics without consuming the X3's tightly budgeted static RAM
 /// (16 slots x ~20 B on top of the ASCII slots).
 const NON_ASCII_METRIC_SLOTS: usize = 16;
+/// Resident kerning tables, about 2.2 KiB each. Two hold the usual pair of
+/// styles a paragraph alternates between.
+#[cfg(not(feature = "device-x3"))]
+const KERNING_SLOTS: usize = 2;
+/// One on the X3, which has no static RAM for a second: a run that changes
+/// style reads the other style's table again, up to 6 KiB from the pack.
+#[cfg(feature = "device-x3")]
+const KERNING_SLOTS: usize = 1;
+/// One row boundary per kerning codepoint and one past the last.
+const KERNING_ROWS: usize = FONT_PACK_KERNING_CODEPOINTS + 1;
+/// Kerning records read per call while a table loads: 192 bytes of stack.
+const KERNING_READ_RECORDS: usize = 32;
+/// A pair's adjustment keeps nine signed bits, 16 pixels either way in 12.4
+/// fixed point. Its other seven bits name the right glyph.
+const KERNING_ADJUST_MIN: i16 = -256;
+const KERNING_ADJUST_MAX: i16 = 255;
 
-/// Record reads from an already-open font pack. The only I/O the metric
-/// cache performs.
+/// Reads from an already-open font pack. The only I/O the metric cache
+/// performs.
 pub trait PackReader {
     /// Read `records.len()` consecutive metric records starting at
     /// `offset`. Records are contiguous on the card, so an implementation
     /// seeks once for the whole run. `None` on any read failure.
     fn read_records(&mut self, offset: u32, records: &mut [MetricRecord]) -> Option<()>;
+
+    /// Read `bytes.len()` bytes starting at `offset`, with one seek. `None`
+    /// on any read failure.
+    fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()>;
 }
 
 /// The font pack as a slow source that must be opened before it can be
-/// read. On the device, opening means a directory walk plus a file open on
-/// the SD card — the cost the metric cache exists to avoid — so it is its
-/// own step, and an implementation must touch nothing until `with_reader`
-/// is called.
+/// read. On the device, opening is a directory walk plus a file open on the
+/// SD card, the cost the metric cache exists to avoid. An implementation
+/// must touch nothing until `with_reader` is called.
 pub trait PackSource {
     /// Open the pack and hand a reader to `read` exactly once, then close
     /// it. Returns `false` if the pack could not be opened, in which case
@@ -49,7 +100,8 @@ pub trait PackSource {
     fn with_reader(&self, read: &mut dyn FnMut(&mut dyn PackReader)) -> bool;
 }
 
-/// RAM cache of the printable-ASCII metric rows for custom font faces.
+/// RAM cache of the printable-ASCII metric rows and the kerning tables for
+/// custom font faces.
 ///
 /// Line measurement during a cold book build asks for a metric once per
 /// character of the whole book; without this cache each ask was a directory
@@ -58,12 +110,15 @@ pub trait PackSource {
 /// characters from RAM; non-ASCII falls through to a small ring of decoded
 /// metrics. Slots are keyed by pack identity plus the face's metric-table
 /// offset (unique per size and style within a pack), so a changed pack or
-/// size misses and refills naturally.
+/// size misses and refills naturally. Kerning tables are held the same way,
+/// keyed by the face's kerning offset.
 pub struct MetricCache {
     slots: [MetricSlot; METRIC_CACHE_SLOTS],
     next_evict: usize,
     non_ascii: [NonAsciiMetricSlot; NON_ASCII_METRIC_SLOTS],
     next_non_ascii_evict: usize,
+    kerning: [KerningTable; KERNING_SLOTS],
+    next_kerning_evict: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +157,131 @@ const EMPTY_NON_ASCII_SLOT: NonAsciiMetricSlot = NonAsciiMetricSlot {
     metric: EMPTY_GLYPH_METRIC,
 };
 
+/// One face's kerning pairs in RAM, two bytes a pair. `rows[left]` and
+/// `rows[left + 1]` bound the pairs whose left glyph has kerning index
+/// `left`. A pair holds the right glyph's kerning index in its top seven
+/// bits and the adjustment in its low nine.
+#[derive(Clone, Copy)]
+struct KerningTable {
+    identity: u64,
+    offset: u32,
+    filled: bool,
+    rows: [u16; KERNING_ROWS],
+    pairs: [u16; FONT_PACK_MAX_KERNING_PAIRS],
+}
+
+const EMPTY_KERNING_TABLE: KerningTable = KerningTable {
+    identity: 0,
+    offset: 0,
+    filled: false,
+    rows: [0; KERNING_ROWS],
+    pairs: [0; FONT_PACK_MAX_KERNING_PAIRS],
+};
+
+impl KerningTable {
+    fn holds(&self, identity: u64, face: FontPackFaceRecord) -> bool {
+        self.filled && self.identity == identity && self.offset == face.kerning_offset
+    }
+
+    fn adjust_fp(&self, left: u8, right: u8) -> i32 {
+        let left = usize::from(left);
+        let bounds = self.rows.get(left).zip(self.rows.get(left + 1));
+        let Some(row) =
+            bounds.and_then(|(start, end)| self.pairs.get(usize::from(*start)..usize::from(*end)))
+        else {
+            return 0;
+        };
+        match row.binary_search_by_key(&u16::from(right), |pair| pair >> 9) {
+            // The low nine bits, sign extended.
+            Ok(at) => i32::from(((row[at] << 7) as i16) >> 7),
+            Err(_) => 0,
+        }
+    }
+
+    /// Read the face's pairs from an open pack. A pair naming a glyph
+    /// outside the kerning set is skipped, and a list that stops rising by
+    /// left glyph ends there, so the same bytes always give the same table.
+    fn load(
+        &mut self,
+        reader: &mut dyn PackReader,
+        identity: u64,
+        face: FontPackFaceRecord,
+    ) -> Option<()> {
+        self.filled = false;
+        let count = (face.kerning_count as usize).min(FONT_PACK_MAX_KERNING_PAIRS);
+        let mut chunk = [0u8; KERNING_READ_RECORDS * FONT_PACK_KERNING_BYTES];
+        let mut stored = 0usize;
+        let mut row = 0usize;
+        let mut read = 0usize;
+        self.rows[0] = 0;
+        'records: while read < count {
+            let take = (count - read).min(KERNING_READ_RECORDS);
+            let bytes = &mut chunk[..take * FONT_PACK_KERNING_BYTES];
+            let offset = face
+                .kerning_offset
+                .checked_add((read * FONT_PACK_KERNING_BYTES) as u32)?;
+            reader.read_bytes(offset, bytes)?;
+            for record in bytes.as_chunks::<FONT_PACK_KERNING_BYTES>().0 {
+                let record = FontPackKerningRecord::decode(record);
+                let (Some(left), Some(right)) = (
+                    font_pack_kerning_index(record.left),
+                    font_pack_kerning_index(record.right),
+                ) else {
+                    continue;
+                };
+                let left = usize::from(left);
+                if left < row {
+                    break 'records;
+                }
+                while row < left {
+                    row += 1;
+                    self.rows[row] = stored as u16;
+                }
+                let adjust = record
+                    .adjust_fp
+                    .clamp(KERNING_ADJUST_MIN, KERNING_ADJUST_MAX);
+                self.pairs[stored] = (u16::from(right) << 9) | (adjust as u16 & 0x1FF);
+                stored += 1;
+            }
+            read += take;
+        }
+        while row < FONT_PACK_KERNING_CODEPOINTS {
+            row += 1;
+            self.rows[row] = stored as u16;
+        }
+        self.identity = identity;
+        self.offset = face.kerning_offset;
+        self.filled = true;
+        Some(())
+    }
+}
+
+/// Both glyphs' kerning indexes, when the face kerns and both glyphs can.
+fn kerning_pair(face: FontPackFaceRecord, left: u16, right: u16) -> Option<(u8, u8)> {
+    if face.kerning_count == 0 {
+        return None;
+    }
+    Some((
+        font_pack_kerning_index(left)?,
+        font_pack_kerning_index(right)?,
+    ))
+}
+
+/// The codepoint a face draws for `ch`: its own (including superscript
+/// digits, which fall back to the built-in raised digit rather than `?`),
+/// or `?` for a character the pack does not carry. Kerning pairs are
+/// looked up by what is drawn.
+pub fn drawn_codepoint(face: FontPackFaceRecord, ch: char) -> u16 {
+    let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+    if display::font::superscript_digit_value(codepoint).is_some() {
+        return codepoint;
+    }
+    match font_pack_codepoint_index(codepoint) {
+        Some(index) if index < face.metric_count as usize => codepoint,
+        _ => b'?' as u16,
+    }
+}
+
 impl MetricCache {
     pub const fn new() -> Self {
         Self {
@@ -109,6 +289,8 @@ impl MetricCache {
             next_evict: 0,
             non_ascii: [EMPTY_NON_ASCII_SLOT; NON_ASCII_METRIC_SLOTS],
             next_non_ascii_evict: 0,
+            kerning: [EMPTY_KERNING_TABLE; KERNING_SLOTS],
+            next_kerning_evict: 0,
         }
     }
 
@@ -192,6 +374,66 @@ impl MetricCache {
         slot.key = Some(key);
         Some(decode_metric(&slot.records[index]))
     }
+
+    /// The kerning between two drawn glyphs of a face, in 12.4 fixed-point
+    /// pixels, without touching the card. `None` means the face's table is
+    /// not resident and the caller must open the pack. A pair that cannot
+    /// kern is zero whether or not the table is resident.
+    pub fn kerning(
+        &self,
+        identity: u64,
+        face: FontPackFaceRecord,
+        left: u16,
+        right: u16,
+    ) -> Option<i32> {
+        let Some((left, right)) = kerning_pair(face, left, right) else {
+            return Some(0);
+        };
+        self.kerning
+            .iter()
+            .find(|table| table.holds(identity, face))
+            .map(|table| table.adjust_fp(left, right))
+    }
+
+    /// As [`Self::kerning`], reading the face's table from an open pack
+    /// when it is not resident. `None` only when that read fails, which
+    /// leaves no table behind, so the next ask reads again.
+    pub fn load_and_kern(
+        &mut self,
+        reader: &mut dyn PackReader,
+        identity: u64,
+        face: FontPackFaceRecord,
+        left: u16,
+        right: u16,
+    ) -> Option<i32> {
+        let Some((left, right)) = kerning_pair(face, left, right) else {
+            return Some(0);
+        };
+        if let Some(table) = self
+            .kerning
+            .iter()
+            .find(|table| table.holds(identity, face))
+        {
+            return Some(table.adjust_fp(left, right));
+        }
+        let slot_index = self
+            .kerning
+            .iter()
+            .position(|table| !table.filled)
+            .unwrap_or_else(|| {
+                let evict = self.next_kerning_evict;
+                // Not a modulo: with one slot the count is 1.
+                self.next_kerning_evict = if evict + 1 < KERNING_SLOTS {
+                    evict + 1
+                } else {
+                    0
+                };
+                evict
+            });
+        let table = &mut self.kerning[slot_index];
+        table.load(reader, identity, face)?;
+        Some(table.adjust_fp(left, right))
+    }
 }
 
 impl Default for MetricCache {
@@ -200,20 +442,104 @@ impl Default for MetricCache {
     }
 }
 
+/// How a run may reach the pack for what the cache does not hold.
+enum Access<'r> {
+    /// Not at all yet: a miss stops the run so the pack can be opened.
+    Cache,
+    /// Through the open pack.
+    Pack(&'r mut dyn PackReader),
+    /// The pack would not open: the cache alone, and a miss is a glyph
+    /// without a metric or a pair without kerning.
+    Unopenable,
+}
+
+/// One glyph of a run, as [`for_each_metric`] hands it to its visitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunGlyph {
+    /// The kerning between this glyph and the one before, in 12.4
+    /// fixed-point pixels: what to add to the pen before the glyph.
+    pub kern_fp: i32,
+    /// The codepoint drawn, which is what the next glyph kerns against:
+    /// the character's own, or `?` when the face cannot draw it.
+    pub drawn: u16,
+    /// `None` when the face has no metric for the character, in which case
+    /// nothing kerns into it.
+    pub metric: Option<GlyphMetric>,
+}
+
+impl RunGlyph {
+    /// A character no face can draw.
+    const MISSING: Self = Self {
+        kern_fp: 0,
+        drawn: b'?' as u16,
+        metric: None,
+    };
+}
+
+/// Resolve one character. `None` only under [`Access::Cache`], when the
+/// cache cannot answer and the pack must be opened.
+fn resolve(
+    cache: &mut MetricCache,
+    access: &mut Access<'_>,
+    identity: u64,
+    face: Option<FontPackFaceRecord>,
+    ch: char,
+    previous: Option<u16>,
+) -> Option<RunGlyph> {
+    let Some(face) = face else {
+        // The pack has no face for this style; opening it cannot help.
+        return Some(RunGlyph::MISSING);
+    };
+    let metric = match access {
+        Access::Cache => Some(cache.lookup(identity, face, ch)?),
+        Access::Pack(reader) => cache.fill_and_lookup(&mut **reader, identity, face, ch),
+        Access::Unopenable => cache.lookup(identity, face, ch),
+    };
+    let Some(metric) = metric else {
+        return Some(RunGlyph::MISSING);
+    };
+    let drawn = drawn_codepoint(face, ch);
+    let kern_fp = match previous {
+        None => 0,
+        Some(left) => match access {
+            Access::Cache => cache.kerning(identity, face, left, drawn)?,
+            Access::Pack(reader) => cache
+                .load_and_kern(&mut **reader, identity, face, left, drawn)
+                .unwrap_or(0),
+            Access::Unopenable => cache.kerning(identity, face, left, drawn).unwrap_or(0),
+        },
+    };
+    Some(RunGlyph {
+        kern_fp,
+        drawn,
+        metric: Some(metric),
+    })
+}
+
 /// Measure a whole styled text run, opening the font pack only if the run
 /// actually needs it.
 ///
+/// `visit` takes each character's style and its [`RunGlyph`]. `previous` is
+/// the glyph the run's first character kerns against and comes back as the
+/// run's last, so a line measured in several calls kerns across them. Any
+/// style marker ends the pair, as it does for the built-in faces, and a
+/// glyph without a metric counts as `?`.
+///
 /// Every character is offered to `cache` first, so a run that is entirely
-/// warm — the common case once a face's ASCII range is filled, and the case
-/// pagination hits over and over as it feeds short XHTML chunks through
-/// here — never opens anything. [`PackSource::with_reader`] is called
-/// lazily at the first character the cache cannot answer, and the rest of
-/// the run then reuses that one open pack instead of paying an
-/// open/seek/close cycle per miss.
+/// warm (the common case once a face's ASCII range and kerning table are
+/// resident, and the case pagination hits over and over as it feeds short
+/// XHTML chunks through here) never opens anything.
+/// [`PackSource::with_reader`] is called lazily at the first character the
+/// cache cannot answer, and the rest of the run then reuses that one open
+/// pack instead of paying an open/seek/close cycle per miss.
 ///
 /// A pack that will not open degrades to the cache alone rather than
 /// discarding metrics already in RAM: a transient SD failure must not
-/// change line widths and repaginate the book.
+/// change line widths and repaginate the book. Kerning the cache does not
+/// hold is then zero.
+// One argument over the limit: the caller owns the pair state because it
+// outlives the call.
+#[allow(clippy::too_many_arguments)]
 pub fn for_each_metric(
     pack: &impl PackSource,
     cache: &mut MetricCache,
@@ -221,54 +547,106 @@ pub fn for_each_metric(
     face_for: impl Fn(FontStyle) -> Option<FontPackFaceRecord>,
     text: &str,
     default_style: FontStyle,
-    mut visit: impl FnMut(FontStyle, Option<GlyphMetric>),
+    previous: &mut Option<u16>,
+    mut visit: impl FnMut(FontStyle, RunGlyph),
 ) {
     let mut chars = StyledChars::new(text, default_style);
     let mut missed = None;
-    for (style, ch) in chars.by_ref() {
-        let Some(face) = face_for(style) else {
-            // The pack has no face for this style; opening it cannot help.
-            visit(style, None);
-            continue;
-        };
-        match cache.lookup(identity, face, ch) {
-            Some(metric) => visit(style, Some(metric)),
+    while let Some((style, ch)) = chars.next() {
+        if chars.took_marker() {
+            *previous = None;
+        }
+        let face = face_for(style);
+        match resolve(cache, &mut Access::Cache, identity, face, ch, *previous) {
+            Some(glyph) => emit(style, glyph, previous, &mut visit),
             None => {
                 missed = Some((style, ch));
                 break;
             }
         }
     }
-    let Some((style, ch)) = missed else {
+    let Some(first) = missed else {
         return;
     };
     let opened = pack.with_reader(&mut |reader| {
-        finish_run(style, ch, &mut chars, &mut visit, |style, ch| {
-            face_for(style).and_then(|face| cache.fill_and_lookup(reader, identity, face, ch))
-        });
+        let mut access = Access::Pack(reader);
+        finish_run(
+            first,
+            &mut chars,
+            previous,
+            &mut visit,
+            |style, ch, left| resolve(cache, &mut access, identity, face_for(style), ch, left),
+        );
     });
     if opened {
         return;
     }
-    finish_run(style, ch, &mut chars, &mut visit, |style, ch| {
-        face_for(style).and_then(|face| cache.lookup(identity, face, ch))
+    let mut access = Access::Unopenable;
+    finish_run(
+        first,
+        &mut chars,
+        previous,
+        &mut visit,
+        |style, ch, left| resolve(cache, &mut access, identity, face_for(style), ch, left),
+    );
+}
+
+/// The kerning between two drawn glyphs of a face, for a join measured
+/// outside a run: from RAM when the face's table is resident, otherwise
+/// through one open of the pack. Zero when there is no face, the pair
+/// cannot kern, or the table cannot be read.
+pub fn kerning(
+    pack: &impl PackSource,
+    cache: &mut MetricCache,
+    identity: u64,
+    face: Option<FontPackFaceRecord>,
+    left: u16,
+    right: u16,
+) -> i32 {
+    let Some(face) = face else {
+        return 0;
+    };
+    if let Some(kern_fp) = cache.kerning(identity, face, left, right) {
+        return kern_fp;
+    }
+    let mut kern_fp = 0;
+    pack.with_reader(&mut |reader| {
+        kern_fp = cache
+            .load_and_kern(reader, identity, face, left, right)
+            .unwrap_or(0);
     });
+    kern_fp
+}
+
+/// Hand one resolved glyph to the visitor and make it the next one's left.
+fn emit(
+    style: FontStyle,
+    glyph: RunGlyph,
+    previous: &mut Option<u16>,
+    visit: &mut impl FnMut(FontStyle, RunGlyph),
+) {
+    visit(style, glyph);
+    *previous = Some(glyph.drawn);
 }
 
 /// Walk a run whose first character has already been taken off the cursor,
 /// resolving that character and every remaining one through `resolve`.
 fn finish_run(
-    style: FontStyle,
-    first: char,
+    first: (FontStyle, char),
     chars: &mut StyledChars<'_>,
-    visit: &mut impl FnMut(FontStyle, Option<GlyphMetric>),
-    mut resolve: impl FnMut(FontStyle, char) -> Option<GlyphMetric>,
+    previous: &mut Option<u16>,
+    visit: &mut impl FnMut(FontStyle, RunGlyph),
+    mut resolve: impl FnMut(FontStyle, char, Option<u16>) -> Option<RunGlyph>,
 ) {
-    let mut next = Some((style, first));
+    let mut next = Some(first);
     while let Some((style, ch)) = next {
-        let metric = resolve(style, ch);
-        visit(style, metric);
+        // Past the cache-only pass every character resolves.
+        let glyph = resolve(style, ch, *previous).unwrap_or(RunGlyph::MISSING);
+        emit(style, glyph, previous, visit);
         next = chars.next();
+        if chars.took_marker() {
+            *previous = None;
+        }
     }
 }
 
@@ -414,7 +792,10 @@ mod tests {
         bytes: Vec<u8>,
         opens: Cell<usize>,
         record_reads: Cell<usize>,
+        /// Byte reads, which only a kerning table load makes.
+        kerning_reads: Cell<usize>,
         openable: Cell<bool>,
+        kerning_readable: Cell<bool>,
     }
 
     impl FakePack {
@@ -446,8 +827,28 @@ mod tests {
                 bytes,
                 opens: Cell::new(0),
                 record_reads: Cell::new(0),
+                kerning_reads: Cell::new(0),
                 openable: Cell::new(true),
+                kerning_readable: Cell::new(true),
             }
+        }
+
+        /// Store `pairs` as the face's kerning records, where its record
+        /// says they are.
+        fn with_kerning(mut self, face: FontPackFaceRecord, pairs: &[(u16, u16, i16)]) -> Self {
+            assert_eq!(face.kerning_count as usize, pairs.len());
+            let at = face.kerning_offset as usize;
+            let end = at + pairs.len() * FONT_PACK_KERNING_BYTES;
+            if self.bytes.len() < end {
+                self.bytes.resize(end, 0);
+            }
+            for (index, (left, right, adjust)) in pairs.iter().enumerate() {
+                let record = &mut self.bytes[at + index * FONT_PACK_KERNING_BYTES..][..6];
+                record[..2].copy_from_slice(&left.to_le_bytes());
+                record[2..4].copy_from_slice(&right.to_le_bytes());
+                record[4..].copy_from_slice(&adjust.to_le_bytes());
+            }
+            self
         }
     }
 
@@ -464,6 +865,16 @@ mod tests {
                 record.copy_from_slice(self.0.bytes.get(at..end)?);
                 at = end;
             }
+            Some(())
+        }
+
+        fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+            if !self.0.kerning_readable.get() {
+                return None;
+            }
+            self.0.kerning_reads.set(self.0.kerning_reads.get() + 1);
+            let at = offset as usize;
+            bytes.copy_from_slice(self.0.bytes.get(at..at.checked_add(bytes.len())?)?);
             Some(())
         }
     }
@@ -494,7 +905,8 @@ mod tests {
             |_| Some(only),
             text,
             FontStyle::Regular,
-            |_, metric| seen.push(metric),
+            &mut None,
+            |_, glyph| seen.push(glyph.metric),
         );
         seen
     }
@@ -596,7 +1008,8 @@ mod tests {
             },
             &text,
             FontStyle::Regular,
-            |style, metric| seen.push((style, metric)),
+            &mut None,
+            |style, glyph| seen.push((style, glyph.metric)),
         );
 
         assert_eq!(
@@ -624,6 +1037,7 @@ mod tests {
             },
             &text,
             FontStyle::Regular,
+            &mut None,
             |_, _| {},
         );
         assert_eq!(pack.opens.get(), before, "both faces are warm now");
@@ -699,7 +1113,8 @@ mod tests {
             |_| None,
             "no face for this",
             FontStyle::Regular,
-            |_, metric| seen.push(metric),
+            &mut None,
+            |_, glyph| seen.push(glyph.metric),
         );
 
         assert_eq!(pack.opens.get(), 0);
@@ -726,7 +1141,8 @@ mod tests {
             |_| Some(regular),
             "warm",
             FontStyle::Regular,
-            |_, metric| seen.push(metric),
+            &mut None,
+            |_, glyph| seen.push(glyph.metric),
         );
 
         assert_eq!(pack.opens.get(), 2, "a new pack identity must refill");
@@ -745,6 +1161,13 @@ mod tests {
                     return None;
                 }
                 FakeReader(self.pack).read_records(offset, records)
+            }
+
+            fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+                if self.fail.get() {
+                    return None;
+                }
+                FakeReader(self.pack).read_bytes(offset, bytes)
             }
         }
 
@@ -767,5 +1190,292 @@ mod tests {
             Some(native),
             "recovered read must return the pack's native glyph rather than a cached sentinel"
         );
+    }
+
+    /// Past every metric table the fake pack lays down.
+    const KERNING_OFFSET: u32 = 1 << 20;
+
+    fn kerned_face(
+        style: u8,
+        metrics_offset: u32,
+        kerning_offset: u32,
+        pairs: usize,
+    ) -> FontPackFaceRecord {
+        FontPackFaceRecord {
+            kerning_offset,
+            kerning_count: pairs as u32,
+            ..face(style, metrics_offset)
+        }
+    }
+
+    /// The kerning the visitor saw before each glyph of `text`.
+    fn kerns(
+        pack: &FakePack,
+        cache: &mut MetricCache,
+        only: FontPackFaceRecord,
+        text: &str,
+        previous: &mut Option<u16>,
+    ) -> Vec<i32> {
+        let mut seen = Vec::new();
+        for_each_metric(
+            pack,
+            cache,
+            IDENTITY,
+            |_| Some(only),
+            text,
+            FontStyle::Regular,
+            previous,
+            |_, glyph| seen.push(glyph.kern_fp),
+        );
+        seen
+    }
+
+    const AV_TO: [(u16, u16, i16); 3] = [
+        (b'A' as u16, b'V' as u16, -24),
+        (b'T' as u16, b'o' as u16, -18),
+        (b'V' as u16, 0x2019, 7),
+    ];
+
+    #[test]
+    fn a_pair_is_kerned_before_its_right_glyph() {
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &AV_TO);
+        let mut cache = MetricCache::new();
+
+        let seen = kerns(&pack, &mut cache, regular, "AVA To V\u{2019}", &mut None);
+
+        assert_eq!(seen, [0, -24, 0, 0, 0, -18, 0, 0, 7]);
+        assert_eq!(pack.opens.get(), 1, "the table loads in the run's one open");
+    }
+
+    /// Pagination measures a line in pieces, so the pair has to survive
+    /// from one call to the next, and a warm table has to answer it without
+    /// the card.
+    #[test]
+    fn a_pair_split_across_calls_still_kerns_from_ram() {
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &AV_TO);
+        let mut cache = MetricCache::new();
+        kerns(&pack, &mut cache, regular, "AV", &mut None);
+        let opens = pack.opens.get();
+        let reads = pack.kerning_reads.get();
+
+        let mut previous = None;
+        assert_eq!(kerns(&pack, &mut cache, regular, "A", &mut previous), [0]);
+        assert_eq!(previous, Some(b'A' as u16));
+        assert_eq!(kerns(&pack, &mut cache, regular, "V", &mut previous), [-24]);
+
+        assert_eq!(pack.opens.get(), opens);
+        assert_eq!(pack.kerning_reads.get(), reads);
+    }
+
+    /// The built-in faces forget the glyph before at every style marker,
+    /// one that names the running style included. Lines are stored with
+    /// such markers, so an SD face has to break the pair there too or its
+    /// lines measure differently from the way they are drawn.
+    #[test]
+    fn any_style_marker_ends_the_pair() {
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &AV_TO);
+        let mut cache = MetricCache::new();
+
+        let text = styled(&[("A", FontStyle::Regular), ("V", FontStyle::Regular)]);
+        let mut previous = Some(b'A' as u16);
+        let seen = kerns(&pack, &mut cache, regular, &text, &mut previous);
+
+        assert_eq!(seen, [0, 0]);
+        assert_eq!(previous, Some(b'V' as u16));
+    }
+
+    #[test]
+    fn a_glyph_without_a_metric_kerns_as_a_question_mark() {
+        let pairs = [(b'?' as u16, b'V' as u16, -9)];
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, pairs.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &pairs);
+        let mut cache = MetricCache::new();
+
+        // U+4E00 is outside the pack, so `?` is drawn for it.
+        let seen = kerns(&pack, &mut cache, regular, "\u{4E00}V", &mut None);
+
+        assert_eq!(seen, [0, -9]);
+    }
+
+    /// A face with no pairs, and a pair of glyphs that never kern, must not
+    /// cost a table load.
+    #[test]
+    fn nothing_is_read_for_a_pair_that_cannot_kern() {
+        let plain = face(0, METRICS_OFFSET);
+        let kerned = kerned_face(1, METRICS_OFFSET * 400, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[plain, kerned]).with_kerning(kerned, &AV_TO);
+        let mut cache = MetricCache::new();
+
+        assert_eq!(kerns(&pack, &mut cache, plain, "AV", &mut None), [0, 0]);
+        assert_eq!(
+            kerns(&pack, &mut cache, kerned, "\u{00E9}\u{00E9}", &mut None),
+            [0, 0]
+        );
+
+        assert_eq!(pack.kerning_reads.get(), 0);
+    }
+
+    /// One more face than there are tables: the first is read again when
+    /// the run comes back to it, and still answers the same.
+    #[test]
+    fn an_evicted_table_is_read_again() {
+        let faces: Vec<_> = (0..=KERNING_SLOTS)
+            .map(|index| {
+                kerned_face(
+                    index as u8,
+                    METRICS_OFFSET + index as u32 * 32_768,
+                    KERNING_OFFSET + index as u32 * 64,
+                    1,
+                )
+            })
+            .collect();
+        let mut pack = FakePack::with_faces(&faces);
+        for (index, face) in faces.iter().enumerate() {
+            pack = pack.with_kerning(*face, &[(b'A' as u16, b'V' as u16, -(index as i16) - 1)]);
+        }
+        let mut cache = MetricCache::new();
+
+        for (index, face) in faces.iter().enumerate() {
+            assert_eq!(
+                kerns(&pack, &mut cache, *face, "AV", &mut None),
+                [0, -(index as i32) - 1]
+            );
+        }
+        let loads = pack.kerning_reads.get();
+        assert_eq!(loads, KERNING_SLOTS + 1);
+
+        // The newest table is resident, the oldest is not.
+        assert_eq!(
+            kerns(&pack, &mut cache, faces[KERNING_SLOTS], "AV", &mut None),
+            [0, -(KERNING_SLOTS as i32) - 1]
+        );
+        assert_eq!(pack.kerning_reads.get(), loads);
+        assert_eq!(kerns(&pack, &mut cache, faces[0], "AV", &mut None), [0, -1]);
+        assert_eq!(pack.kerning_reads.get(), loads + 1);
+    }
+
+    /// A read that fails leaves no table behind: the pair goes unkerned
+    /// this once and the next run reads the table again.
+    #[test]
+    fn a_failed_kerning_read_is_retried() {
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &AV_TO);
+        let mut cache = MetricCache::new();
+
+        pack.kerning_readable.set(false);
+        assert_eq!(kerns(&pack, &mut cache, regular, "AV", &mut None), [0, 0]);
+        assert_eq!(
+            cache.kerning(IDENTITY, regular, b'A' as u16, b'V' as u16),
+            None
+        );
+
+        pack.kerning_readable.set(true);
+        assert_eq!(kerns(&pack, &mut cache, regular, "AV", &mut None), [0, -24]);
+        assert_eq!(
+            cache.kerning(IDENTITY, regular, b'A' as u16, b'V' as u16),
+            Some(-24)
+        );
+    }
+
+    /// The card going away must not change what a resident table answers.
+    #[test]
+    fn an_unopenable_pack_still_serves_resident_kerning() {
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, AV_TO.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &AV_TO);
+        let mut cache = MetricCache::new();
+        kerns(&pack, &mut cache, regular, "AV", &mut None);
+
+        pack.openable.set(false);
+
+        assert_eq!(
+            kerns(&pack, &mut cache, regular, "AV\u{2019}", &mut None),
+            [0, -24, 0],
+            "the uncached quote has no metric, so nothing kerns into it"
+        );
+    }
+
+    /// Pack bytes are external data. Pairs outside the kerning set are
+    /// skipped, an adjustment past nine bits is clamped, and a list that
+    /// stops rising ends where it does.
+    #[test]
+    fn a_malformed_kerning_list_loads_what_is_sound() {
+        let pairs = [
+            (b'A' as u16, b'V' as u16, -24),
+            (0x00E9, b'V' as u16, -5),
+            (b'T' as u16, b'o' as u16, -4000),
+            (b'T' as u16, b'y' as u16, 4000),
+            (b'B' as u16, b'V' as u16, -3),
+            (b'W' as u16, b'a' as u16, -2),
+        ];
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, pairs.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &pairs);
+        let mut cache = MetricCache::new();
+
+        assert_eq!(
+            kerns(&pack, &mut cache, regular, "AVToTyBVWa", &mut None),
+            [0, -24, 0, -256, 0, 255, 0, 0, 0, 0]
+        );
+    }
+
+    /// The most pairs a face can carry, on every row: each one comes back,
+    /// and a count past the limit reads only the limit.
+    #[test]
+    fn a_full_table_answers_every_pair() {
+        let codepoints: Vec<u16> = (0x20..=0x7Eu16)
+            .chain([0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026])
+            .collect();
+        let mut pairs = Vec::new();
+        'fill: for left in &codepoints {
+            for right in &codepoints {
+                if pairs.len() == FONT_PACK_MAX_KERNING_PAIRS + 5 {
+                    break 'fill;
+                }
+                let adjust = (pairs.len() as i16 % 400) - 200;
+                pairs.push((*left, *right, adjust));
+            }
+        }
+        let regular = kerned_face(0, METRICS_OFFSET, KERNING_OFFSET, pairs.len());
+        let pack = FakePack::with_faces(&[regular]).with_kerning(regular, &pairs);
+        let mut cache = MetricCache::new();
+        kerns(&pack, &mut cache, regular, "AV", &mut None);
+
+        for (index, (left, right, adjust)) in pairs.iter().enumerate() {
+            let want = if index < FONT_PACK_MAX_KERNING_PAIRS {
+                i32::from(*adjust)
+            } else {
+                0
+            };
+            assert_eq!(
+                cache.kerning(IDENTITY, regular, *left, *right),
+                Some(want),
+                "pair {index}"
+            );
+        }
+    }
+
+    /// The cache is a firmware static, so its size comes out of the main
+    /// stack. This pins what each board pays.
+    #[test]
+    fn the_cache_stays_inside_its_static_budget() {
+        let bytes = core::mem::size_of::<MetricCache>();
+        if cfg!(feature = "device-x3") {
+            assert!(
+                bytes <= 5_272,
+                "X3 must not grow past the old cache: {bytes}"
+            );
+        } else {
+            assert!(bytes <= 9_880, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn the_layout_identity_moves_with_the_pack_and_keeps_zero() {
+        assert_eq!(layout_identity(0), 0);
+        assert_ne!(layout_identity(IDENTITY), IDENTITY);
+        assert_ne!(layout_identity(IDENTITY), layout_identity(IDENTITY ^ 1));
+        assert_ne!(layout_identity(IDENTITY), 0);
     }
 }

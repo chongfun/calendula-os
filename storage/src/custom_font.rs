@@ -22,7 +22,9 @@ use proto::font_pack::{
 use proto::image::token::{inline_pieces, InlinePiece};
 use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
-use ui::custom_font::{BitmapCache, MetricRecord, PackReader, PackSource};
+use ui::custom_font::{
+    drawn_codepoint, BitmapCache, MetricRecord, PackReader, PackSource, RunGlyph,
+};
 
 /// The metric cache is pure RAM bookkeeping, so it lives with the
 /// measurement logic in `ui`; firmware keeps the name it has always used.
@@ -103,14 +105,18 @@ where
         }
         Some(())
     }
+
+    fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+        self.file.seek_from_start(offset).ok()?;
+        read_full(self.file, bytes)
+    }
 }
 
 /// Measure a whole styled text run. Face selection is the only part the
-/// firmware owns; the cache-first, open-once-on-miss policy is
-/// [`ui::custom_font::for_each_metric`].
-// One argument over the limit: the run parameters (size/weight/style) are
-// deliberately separate so the caller's cursor state stays the only owner
-// of layout context; bundling them would just invent a one-use struct.
+/// firmware owns. [`ui::custom_font::for_each_metric`] owns the rest: the
+/// cache-first, open-once-on-miss policy and the pair `previous` carries.
+// Over the limit: size, weight and style stay separate arguments so the
+// caller's cursor state is the only owner of layout context.
 #[allow(clippy::too_many_arguments)]
 pub fn for_each_metric<
     D,
@@ -126,7 +132,8 @@ pub fn for_each_metric<
     weight: FontWeight,
     default_style: FontStyle,
     text: &str,
-    visit: impl FnMut(FontStyle, Option<GlyphMetric>),
+    previous: &mut Option<u16>,
+    visit: impl FnMut(FontStyle, RunGlyph),
 ) where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -138,8 +145,37 @@ pub fn for_each_metric<
         |style| custom_face(source, size, weight, style),
         text,
         default_style,
+        previous,
         visit,
     );
+}
+
+/// The kerning between two drawn glyphs of the face a style is set in, for
+/// a join the line builder measures between words. It comes from RAM once
+/// the face's table is resident.
+#[allow(clippy::too_many_arguments)]
+pub fn kerning<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    size: FontSize,
+    weight: FontWeight,
+    style: FontStyle,
+    left: u16,
+    right: u16,
+) -> i32
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    ui::custom_font::kerning(
+        &SdFontPack { root },
+        cache,
+        source.custom_font_identity(),
+        custom_face(source, size, weight, style),
+        left,
+        right,
+    )
 }
 
 // Keep the temporary bitmap working set out of the deeper EPUB build stack.
@@ -431,18 +467,25 @@ where
     ) -> Option<i16> {
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
+        let mut previous = None;
         let mut chars = text.chars();
         while let Some(ch) = chars.next() {
             if ch == STYLE_MARKER {
                 if let Some(code) = chars.next() {
+                    previous = None;
                     style = display::font::style_from_marker_code(code).unwrap_or(style);
                 }
                 continue;
             }
             let face = custom_face(self.source, size, weight, style)?;
             let metric = self.metric_for_char(face, ch)?;
+            let drawn = drawn_codepoint(face, ch);
+            if let Some(left) = previous {
+                cursor_fp += self.kerning(face, left, drawn);
+            }
             self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
             cursor_fp += i32::from(metric.advance_fp);
+            previous = Some(drawn);
         }
         Some(fixed_round(cursor_fp))
     }
@@ -621,6 +664,7 @@ where
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
         let mut pen = i32::from(x) << 4;
+        let mut previous = None;
         let per_gap = extra / gaps as i16;
         let mut remainder = extra % gaps as i16;
         let mut offset = 0;
@@ -630,6 +674,7 @@ where
                     let image = images?.place(token, fixed_round(pen), baseline_y);
                     draw_image(fb, &image);
                     pen += i32::from(image.width) << 4;
+                    previous = None;
                     offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
                     continue;
                 }
@@ -639,14 +684,20 @@ where
             while let Some((index, ch)) = chars.next() {
                 if ch == STYLE_MARKER {
                     if let Some((_, code)) = chars.next() {
+                        previous = None;
                         style = display::font::style_from_marker_code(code).unwrap_or(style);
                     }
                     continue;
                 }
                 let face = custom_face(self.source, size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
+                let drawn = drawn_codepoint(face, ch);
+                if let Some(left) = previous {
+                    pen += self.kerning(face, left, drawn);
+                }
                 self.draw_glyph(fb, face, ch, metric, fixed_round(pen), baseline_y)?;
                 pen += i32::from(metric.advance_fp);
+                previous = Some(drawn);
                 if ui::reading::closes_word_gap(text.as_bytes(), offset + index) {
                     let slack = per_gap + i16::from(remainder > 0);
                     remainder = (remainder - 1).max(0);
@@ -676,12 +727,14 @@ where
     ) -> Option<i16> {
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
+        let mut previous = None;
         for piece in inline_pieces(text) {
             let run = match piece {
                 InlinePiece::Image(token) => {
                     let image = images.place(token, fixed_round(cursor_fp), baseline_y);
                     draw_image(fb, &image);
                     cursor_fp = cursor_fp.saturating_add(i32::from(image.width) << 4);
+                    previous = None;
                     continue;
                 }
                 InlinePiece::Text(run) => run,
@@ -690,14 +743,20 @@ where
             while let Some(ch) = chars.next() {
                 if ch == STYLE_MARKER {
                     if let Some(code) = chars.next() {
+                        previous = None;
                         style = display::font::style_from_marker_code(code).unwrap_or(style);
                     }
                     continue;
                 }
                 let face = custom_face(self.source, size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
+                let drawn = drawn_codepoint(face, ch);
+                if let Some(left) = previous {
+                    cursor_fp += self.kerning(face, left, drawn);
+                }
                 self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
                 cursor_fp += i32::from(metric.advance_fp);
+                previous = Some(drawn);
             }
         }
         Some(fixed_round(cursor_fp))
@@ -797,6 +856,21 @@ where
         } else {
             self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)
         }
+    }
+
+    /// The kerning between two drawn glyphs of `face`, reading its table
+    /// from the open pack when it is not resident. A table that cannot be
+    /// read kerns nothing.
+    fn kerning(&mut self, face: FontPackFaceRecord, left: u16, right: u16) -> i32 {
+        self.cache
+            .load_and_kern(
+                &mut FilePackReader { file: self.file },
+                self.source.custom_font_identity(),
+                face,
+                left,
+                right,
+            )
+            .unwrap_or(0)
     }
 
     fn metric_for_char(&mut self, face: FontPackFaceRecord, ch: char) -> Option<GlyphMetric> {
@@ -1066,6 +1140,8 @@ where
 struct CustomInkCursor {
     advance_fp: i32,
     right: i16,
+    /// The glyph the next one kerns against.
+    previous: Option<u16>,
 }
 
 impl CustomInkCursor {
@@ -1073,6 +1149,7 @@ impl CustomInkCursor {
         Self {
             advance_fp: 0,
             right: 0,
+            previous: None,
         }
     }
 
@@ -1088,12 +1165,18 @@ impl CustomInkCursor {
         let Some(metric) = font.metric_for_char(face, ch) else {
             self.advance_fp += 8 << 4;
             self.right = self.right.max(fixed_ceil(self.advance_fp));
+            self.previous = Some(b'?' as u16);
             return;
         };
+        let drawn = drawn_codepoint(face, ch);
+        if let Some(left) = self.previous {
+            self.advance_fp += font.kerning(face, left, drawn);
+        }
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
         self.advance_fp += metric.advance_fp as i32;
+        self.previous = Some(drawn);
     }
 
     /// An object `width` columns wide standing in the line, as an inline
@@ -1101,9 +1184,12 @@ impl CustomInkCursor {
     fn push_object(&mut self, width: u16) {
         self.advance_fp += i32::from(width) << 4;
         self.right = self.right.max(fixed_ceil(self.advance_fp));
+        self.previous = None;
     }
 
-    fn reset_pair(&mut self) {}
+    fn reset_pair(&mut self) {
+        self.previous = None;
+    }
 
     fn width(&self) -> i16 {
         self.right.max(fixed_ceil(self.advance_fp))
