@@ -21,22 +21,14 @@ pub(crate) fn render_reader_from_root_with_hit_map(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut storage::custom_font::MetricCache,
+    fonts: storage::custom_font::FontCaches<'_>,
     root: &crate::sd_session::SdRoot<'_>,
     band: &mut [u8],
     custom: bool,
     hit_map: &mut ui::hit_map::HitMap,
 ) {
     storage::views::render_reader_from_root_with_hit_map(
-        fb,
-        request,
-        sd_library,
-        font_metrics,
-        root,
-        band,
-        custom,
-        clock_us,
-        hit_map,
+        fb, request, sd_library, fonts, root, band, custom, clock_us, hit_map,
     );
 }
 

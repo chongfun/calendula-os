@@ -754,10 +754,21 @@ flight.
 
 The display task (`fw_c3::next_page`) stages the page when it belongs to the
 loaded book, is resident in the store in the layout the request names, and
-draws from RAM: no images on it and not the custom face from the card, both
-of which draw inside an SD session. It draws the page into the framebuffer,
-the frame on screen staying in the previous-frame buffer and plane, and
-writes it to the panel's new-frame plane. When the press's render arrives for
+has no images on it. A page with images draws through the image band inside
+an SD session and is left to its own render. It draws the page into the
+framebuffer, the frame on screen staying in the previous-frame buffer and
+plane, and writes it to the panel's new-frame plane.
+
+A page set in a typeface from an SD font pack is staged too. Its glyphs come
+from the card, so the display task, which owns the card's bus, opens an SD
+session for the draw and holds the light-sleep inhibitor until it ends. The
+draw is the one the press's own render makes
+(`storage::views::render_reader_from_root_while`). If the pack cannot draw
+the page, nothing is staged and the press's render falls back to the
+built-in face as before. On the X4 the glyph bitmaps one page read stay in a
+3 KiB cache (`fw_c3::views::GlyphStore`) for the next page. The X3 has no
+static RAM for that, so its cache lasts one draw on the stack and every page
+reads its glyphs again. When the press's render arrives for
 the same frame, the task skips the draw and the plane write and starts the
 refresh (`display_flush::flush_staged`). Full and FastClean refreshes write
 the previous-frame plane from the framebuffer as always, and it holds the
@@ -784,7 +795,9 @@ Staging doesn't hold up a press. It starts only when no command is queued,
 and gives way to any press counted since the prediction: the draw checks
 before each line and the plane write before each band, so a press is handled
 within a line's draw, one band's transfer, or one store fingerprint of when
-it would have been otherwise. The input task runs at interrupt priority, so
+it would have been otherwise. A page in an SD typeface also checks before
+each glyph it reads from the card, and a press that stops it waits for that
+one read and for the SD session to close. The input task runs at interrupt priority, so
 the count moves even while the draw holds the thread executor. Idle
 preparation changes the store, so after each idle step the staged page is
 checked against it and dropped if the store moved. A press during

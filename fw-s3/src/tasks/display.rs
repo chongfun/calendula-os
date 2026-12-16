@@ -107,6 +107,10 @@ pub async fn run(
     static FONT_METRICS: ConstStaticCell<storage::custom_font::MetricCache> =
         ConstStaticCell::new(storage::custom_font::MetricCache::new());
     let font_metrics = FONT_METRICS.take();
+    // Glyph bitmaps read for one page are still held for the next.
+    static FONT_GLYPHS: ConstStaticCell<storage::custom_font::GlyphCache> =
+        ConstStaticCell::new(storage::custom_font::GlyphCache::new());
+    let font_glyphs = FONT_GLYPHS.take();
 
     static DISPLAY_HIT_MAP: ConstStaticCell<ui::hit_map::HitMap> =
         ConstStaticCell::new(ui::hit_map::HitMap::EMPTY);
@@ -402,7 +406,10 @@ pub async fn run(
                     fb,
                     request,
                     sd_library,
-                    font_metrics,
+                    storage::custom_font::FontCaches {
+                        metrics: &mut *font_metrics,
+                        glyphs: Some(&mut *font_glyphs),
+                    },
                     &mut storage_task.epub_scratch,
                     shows_images,
                     hit_map,
@@ -908,7 +915,10 @@ pub async fn run(
                                     fb,
                                     loading_request,
                                     sd_library,
-                                    font_metrics,
+                                    storage::custom_font::FontCaches {
+                                        metrics: &mut *font_metrics,
+                                        glyphs: Some(&mut *font_glyphs),
+                                    },
                                     &mut storage_task.epub_scratch,
                                     shows_images,
                                     hit_map,
@@ -1145,7 +1155,7 @@ fn render_reader_from_card(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut storage::custom_font::MetricCache,
+    fonts: storage::custom_font::FontCaches<'_>,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     shows_images: bool,
     hit_map: &mut ui::hit_map::HitMap,
@@ -1163,35 +1173,14 @@ fn render_reader_from_card(
     let custom = custom_family == display::font::FontFamily::Custom
         && !display::font::builtin_custom_available()
         && sd_library.custom_font_available();
-    let Some(scratch) = epub_scratch.as_deref_mut().filter(|_| shows_images) else {
-        if !custom {
-            return false;
-        }
-        return crate::sd_session::with_root(bus, |root| {
-            crate::views::render_reader_from_root_with_hit_map(
-                fb,
-                request,
-                sd_library,
-                font_metrics,
-                root,
-                &mut [],
-                true,
-                hit_map,
-            );
-        })
-        .is_ok();
+    let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {
+        Some(scratch) => scratch.image_band(),
+        None if custom => &mut [][..],
+        None => return false,
     };
-    let band = scratch.image_band();
     crate::sd_session::with_root(bus, |root| {
         crate::views::render_reader_from_root_with_hit_map(
-            fb,
-            request,
-            sd_library,
-            font_metrics,
-            root,
-            band,
-            custom,
-            hit_map,
+            fb, request, sd_library, fonts, root, band, custom, hit_map,
         );
     })
     .is_ok()

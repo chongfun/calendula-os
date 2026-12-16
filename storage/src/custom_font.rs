@@ -21,13 +21,35 @@ use proto::font_pack::{
 use proto::image::token::{inline_pieces, InlinePiece};
 use proto::text::TextAlign;
 use reader_cache::store::ReaderStore;
-use ui::custom_font::{
-    drawn_codepoint, BitmapCache, MetricRecord, PackReader, PackSource, RunGlyph,
-};
+use ui::custom_font::{drawn_codepoint, MetricRecord, PackReader, PackSource, RunGlyph};
 
 /// The metric cache is pure RAM bookkeeping, so it lives with the
 /// measurement logic in `ui`; firmware keeps the name it has always used.
 pub use ui::custom_font::MetricCache;
+
+/// Glyph bitmaps read for a page draw. The firmware owns it and decides
+/// whether it outlives the draw.
+pub use ui::custom_font::BitmapCache as GlyphCache;
+
+/// The font caches a card page render draws with. Without `glyphs` the
+/// page is not drawn in the SD face, which spares a board that keeps the
+/// glyph cache on its stack from making one for a page that has no use
+/// for it.
+pub struct FontCaches<'a> {
+    pub metrics: &'a mut MetricCache,
+    pub glyphs: Option<&'a mut GlyphCache>,
+}
+
+/// How a page draw in the SD face ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawOutcome {
+    /// Every line is on the frame.
+    Complete,
+    /// `go_on` said no part way. The frame is incomplete.
+    Aborted,
+    /// The face could not draw the page. The frame may hold some lines.
+    Failed,
+}
 
 const MAX_ROW_BYTES: usize = 32;
 /// Whole-glyph read ceiling for the draw path: 32 row bytes x 256 rows is
@@ -177,8 +199,12 @@ where
     )
 }
 
-// Keep the temporary bitmap working set out of the deeper EPUB build stack.
+/// Draw `page` in the SD face. `go_on` is asked before each line and before
+/// each glyph read from the card, so a draw made ahead of a press gives way
+/// to the press within one read.
+// Keep the pack's file state out of the deeper EPUB build stack.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn draw_reading_page_body<
     D,
     T,
@@ -190,35 +216,43 @@ pub fn draw_reading_page_body<
     fb: &mut Framebuffer,
     source: &ReaderStore,
     cache: &mut MetricCache,
+    glyphs: &mut GlyphCache,
     page: PageRecord,
+    go_on: &mut dyn FnMut() -> bool,
     mut draw_image: impl FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
-) -> bool
+) -> DrawOutcome
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     if !source.custom_font_available() {
-        return false;
+        return DrawOutcome::Failed;
     }
     let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
     let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
     let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
     let mut font = CustomFontFile {
         file: &file,
         source,
         cache,
-        bitmaps: BitmapCache::new(),
+        bitmaps: glyphs,
+        go_on,
+        aborted: false,
     };
     let settings = source.type_settings();
     let page_box = ui::reading::ReadingBlocks::page_box(source);
     let mut ok = true;
     ui::reading::for_each_drawable_block(source, page, |block| {
+        if !(font.go_on)() {
+            font.aborted = true;
+            return false;
+        }
         // As `ui::reading::draw_reading_page_body` draws them: an image
         // block goes to `draw_image` with its placement, its text (an image
         // token) never drawn; so do the images inside a line, where they
@@ -278,7 +312,13 @@ where
         }
         true
     });
-    ok
+    if font.aborted {
+        DrawOutcome::Aborted
+    } else if ok {
+        DrawOutcome::Complete
+    } else {
+        DrawOutcome::Failed
+    }
 }
 
 struct CustomFontFile<
@@ -296,7 +336,10 @@ struct CustomFontFile<
     file: &'file File<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source: &'file ReaderStore,
     cache: &'file mut MetricCache,
-    bitmaps: BitmapCache,
+    bitmaps: &'file mut GlyphCache,
+    go_on: &'file mut dyn FnMut() -> bool,
+    /// Set when `go_on` refused a line or a glyph read.
+    aborted: bool,
 }
 
 impl<
@@ -737,16 +780,23 @@ where
             return None;
         }
         let offset = face.bitmap_offset.checked_add(metric.offset)?;
-        let file = self.file;
-        let bitmap = self.bitmaps.get_or_load(
-            self.source.custom_font_identity(),
-            offset,
-            glyph_len,
-            |bytes| {
-                file.seek_from_start(offset).ok()?;
-                read_full(file, bytes)
-            },
-        )?;
+        let identity = self.source.custom_font_identity();
+        let Self {
+            file,
+            bitmaps,
+            go_on,
+            aborted,
+            ..
+        } = self;
+        let bitmap = bitmaps.get_or_load(identity, offset, glyph_len, |bytes| {
+            // A glyph already in RAM costs no read, so only a miss asks.
+            if !go_on() {
+                *aborted = true;
+                return None;
+            }
+            file.seek_from_start(offset).ok()?;
+            read_full(file, bytes)
+        })?;
         // Same whole-glyph blit the built-in faces take: it batches the
         // portrait column writes eight rows at a time instead of paying a
         // coordinate transform per lit pixel.
