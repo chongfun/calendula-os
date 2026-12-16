@@ -34,10 +34,9 @@
 //!   staging itself.
 //!
 //! Given those, the press's render would draw the frame staging drew: it
-//! is the same code (`views::render` draws a reading page through
-//! `views::render_sd_reading_while`) over the same inputs, and a page is
-//! only staged when that code draws it from RAM alone
-//! (`views::page_can_be_staged`).
+//! is the same code over the same inputs ([`render_page_while`]), from the
+//! card for a page set in an SD font pack face and from RAM otherwise. A
+//! page with images is never staged (`views::page_can_be_staged`).
 //!
 //! Staging never holds up a press for long. It starts only when no
 //! command is queued, and gives way to any press counted since the app
@@ -56,11 +55,13 @@
 //! nothing left to do, not after every step, each of which could undo it.
 
 use crate::display_flush::{self, Epd};
+use crate::views::Fonts;
 use crate::{BUTTON_PRESSES, DISPLAY_COMMANDS, STORAGE_COMMANDS};
 use app_core::{ReadingPageKey, RenderRequest};
 use core::sync::atomic::Ordering;
 use display::fb::Framebuffer;
 use embassy_time::Instant;
+use esp_hal::gpio::Output;
 use reader_cache::store::ReaderStore;
 
 /// The render the app last offered and the press count it was made at.
@@ -189,11 +190,13 @@ impl NextPage {
     pub(crate) async fn stage(
         &mut self,
         epd: &mut Epd,
+        sd_cs: &mut Output<'static>,
         fb: &mut Framebuffer,
         store: &ReaderStore,
+        fonts: Fonts<'_>,
         panel_ready: bool,
     ) -> bool {
-        let Some(drawn) = self.draw(fb, store, panel_ready) else {
+        let Some(drawn) = self.draw(epd, sd_cs, fb, store, fonts, panel_ready) else {
             return true;
         };
         let started = Instant::now();
@@ -229,8 +232,11 @@ impl NextPage {
     #[inline(never)]
     fn draw(
         &mut self,
+        epd: &mut Epd,
+        sd_cs: &mut Output<'static>,
         fb: &mut Framebuffer,
         store: &ReaderStore,
+        fonts: Fonts<'_>,
         panel_ready: bool,
     ) -> Option<Drawn> {
         let offer = self.offer.take()?;
@@ -258,7 +264,7 @@ impl NextPage {
             return None;
         }
         let started = Instant::now();
-        if !crate::views::render_sd_reading_while(fb, offer.request, store, || {
+        if !render_page_while(epd, sd_cs, fb, offer.request, store, fonts, || {
             offer.presses.current()
         }) {
             self.offer = None;
@@ -285,6 +291,39 @@ impl NextPage {
     }
 }
 
+/// Draw `request`'s page as its own render draws it: from the card when it
+/// is set in the SD face, otherwise from RAM. False when `go_on` stopped the
+/// draw or the card could not draw the page, leaving `fb` incomplete. The
+/// card is read on this task, which owns its bus.
+fn render_page_while(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    store: &ReaderStore,
+    fonts: Fonts<'_>,
+    go_on: impl FnMut() -> bool,
+) -> bool {
+    let custom = crate::views::custom_face_on_card(request, store)
+        && !display::font::builtin_custom_available();
+    if !custom {
+        return crate::views::render_sd_reading_while(fb, request, store, go_on);
+    }
+    // Card work keeps the chip out of light sleep until the session ends.
+    let _awake = crate::light_sleep::inhibit_light_sleep();
+    let Fonts { metrics, glyphs } = fonts;
+    glyphs.with(|glyphs| {
+        crate::sd_session::with_root(epd, sd_cs, |root| {
+            let fonts = crate::custom_font::FontCaches {
+                metrics,
+                glyphs: Some(glyphs),
+            };
+            crate::views::render_custom_page_while(fb, request, store, fonts, root, go_on)
+        })
+        .unwrap_or(false)
+    })
+}
+
 /// A page drawn into `fb`, waiting for its BW write.
 struct Drawn {
     presses: Presses,
@@ -300,17 +339,20 @@ struct Drawn {
 /// Gives way to a press like staging does.
 #[cfg(feature = "bench-selftest")]
 pub(crate) fn check_staged(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
     fb: &mut Framebuffer,
     prev_fb: &Framebuffer,
     request: RenderRequest,
     store: &ReaderStore,
+    fonts: Fonts<'_>,
 ) {
     let presses = Presses(BUTTON_PRESSES.load(Ordering::Relaxed));
     let started = Instant::now();
-    // The render the press would have made takes this path too: a staged
-    // page never reads the card.
-    let card = crate::views::reader_reads_card(request, store);
-    if !crate::views::render_sd_reading_while(fb, request, store, || presses.current()) {
+    // The render the press would have made takes this path too. A page with
+    // images draws from the card on another path and is never staged.
+    let card = crate::views::reader_page_has_images(request, store);
+    if !render_page_while(epd, sd_cs, fb, request, store, fonts, || presses.current()) {
         fb.copy_from(prev_fb);
         bench_log!(
             "bench: stage_check page={} done=false t_ms={}",

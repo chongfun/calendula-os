@@ -66,6 +66,16 @@ A firmware that changes how a custom typeface is measured rebuilds the page
 cache of books set in it, once, the next time each is opened. Books set in the
 built-in typefaces keep their caches.
 
+## Page turns
+
+The X4 and X3 draw the next page while you read the current one, so a turn
+starts its refresh at once. Pages set in a custom typeface are drawn ahead in
+the same way. Pages with images are drawn when you turn to them.
+
+A custom typeface's glyphs are read from the SD card. The X4 and X4 Pro keep
+the glyphs of recent pages in RAM, so later pages read fewer of them. The X3
+has less free RAM and reads each page's glyphs again.
+
 ## Current limits
 
 - There is one custom slot: `/READER/FONTS/CUSTOM.FNT`.
