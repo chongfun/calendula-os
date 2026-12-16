@@ -558,6 +558,7 @@ impl RefreshPlanner {
             || request.line_spacing != last.line_spacing
             || request.font_weight != last.font_weight
             || request.font_family != last.font_family
+            || request.font_pack != last.font_pack
             || request.alignment != last.alignment
             || request.image_mode != last.image_mode
         {
@@ -670,6 +671,7 @@ impl RefreshPlanner {
             line_spacing: type_settings.spacing,
             font_weight: type_settings.weight,
             font_family: type_settings.family,
+            font_pack: type_settings.pack,
             alignment: type_settings.alignment,
             footer_percent,
             #[cfg(feature = "touch-ui")]
@@ -890,7 +892,10 @@ pub enum SettingKey {
 #[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingValue {
+    /// A built-in family, or the first SD font pack for `Custom`.
     FontFamily(FontFamily),
+    /// The SD font pack at this place in the card's list.
+    FontPack(u8),
     FontSize(FontSize),
     FontWeight(FontWeight),
     LineSpacing(LineSpacing),
@@ -1130,6 +1135,9 @@ pub struct RenderRequest {
     pub line_spacing: LineSpacing,
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
+    /// Which SD font pack `FontFamily::Custom` names. See
+    /// [`ReaderState::font_pack`].
+    pub font_pack: u8,
     pub alignment: Alignment,
     pub image_mode: ImageMode,
     pub frontlight_available: bool,
@@ -1149,6 +1157,9 @@ pub struct RenderRequest {
     pub touch_home_continue: TouchHomeContinue,
     #[cfg(feature = "touch-ui")]
     pub custom_font_available: bool,
+    /// How many SD font packs the Typeface control steps through.
+    #[cfg(feature = "touch-ui")]
+    pub font_pack_count: u8,
     #[cfg(feature = "touch-ui")]
     pub touch_library_in_folder: bool,
     /// Transient capability flags for `TouchHub` rendering (fits in existing alignment padding).
@@ -1203,6 +1214,7 @@ impl RenderRequest {
             family: self.font_family,
             alignment: self.alignment,
             suppress_images: self.image_mode == ImageMode::Suppress,
+            pack: self.font_pack,
         }
     }
 
@@ -2145,7 +2157,7 @@ pub struct BookOpenRollback {
     /// describes: a page carrying the wrong stamp reads as current, and the
     /// next open of this book resumes at a number that means something else
     /// rather than resolving the stored place.
-    pub page_layout: Option<u16>,
+    pub page_layout: Option<u32>,
     pub view: AppView,
     pub selection: u16,
     pub sd_page_count: u32,
@@ -2180,6 +2192,8 @@ pub struct BookOpenRollback {
     pub font_weight: FontWeight,
     #[cfg(feature = "touch-ui")]
     pub font_family: FontFamily,
+    #[cfg(feature = "touch-ui")]
+    pub font_pack: u8,
     #[cfg(feature = "touch-ui")]
     pub alignment: Alignment,
     #[cfg(feature = "touch-ui")]
@@ -3151,18 +3165,15 @@ pub enum LibraryEvent {
     /// The request tag distinguishes a terminal open reply from a stale
     /// extend, jump or background failure. A matching reply lifts the open
     /// gate and repaints without writing a speculative position to the card.
-    BookOpenUnreadable {
-        book_id: u32,
-        request_tag: u16,
-    },
+    BookOpenUnreadable { book_id: u32, request_tag: u16 },
     ChapterPage {
         book_id: u32,
         chapter: u16,
         page: u32,
     },
-    CustomFont {
-        available: bool,
-    },
+    /// The card's SD font packs were listed. `kept` has a bit set for each
+    /// place in the list that names the same pack as before the listing.
+    CustomFont { count: u8, kept: u8 },
     Restored {
         book_id: u32,
         catalog_epoch: u32,
@@ -3198,10 +3209,7 @@ pub enum LibraryEvent {
     },
     /// Saved dual-channel frontlight brightness and warmth loaded from
     /// `/READER/LIGHTA.BIN` / `LIGHTB.BIN`.
-    FrontlightRestored {
-        brightness: u8,
-        warmth: u8,
-    },
+    FrontlightRestored { brightness: u8, warmth: u8 },
     /// A `ClearBookCache` settled. `ok` is false when the row was stale (the
     /// catalog changed under it), could not be resolved, its identity did not
     /// match the cache on card, or something rebuildable survived the delete.
@@ -3213,10 +3221,7 @@ pub enum LibraryEvent {
     /// the second wait — showing a stale-epoch refusal as the outcome of a
     /// clear that is still running. The reducer shows the note only if the
     /// user is still waiting on the Library screen for this exact request.
-    CacheCleared {
-        request_id: u32,
-        ok: bool,
-    },
+    CacheCleared { request_id: u32, ok: bool },
     /// A folder was listed: entered through `ChooseLibraryRow`, or arrived at
     /// by `LeaveLibraryFolder`. Carries everything the list is drawn from, so
     /// one event settles a move.
@@ -3245,9 +3250,7 @@ pub enum LibraryEvent {
     },
     /// A checked title index is ready; ask storage to adopt it with the
     /// app's current selection, rather than using an older rendered frame.
-    TitleIndexReady {
-        browse_epoch: u32,
-    },
+    TitleIndexReady { browse_epoch: u32 },
     /// The chosen row was a book, and it is the catalog's row `index` in the
     /// catalog named by `catalog_epoch`.
     ///
@@ -3266,15 +3269,11 @@ pub enum LibraryEvent {
     /// The chosen row could not be acted on: gone since the listing, deeper
     /// than a locator can name, or absent from the catalog because the card
     /// changed under the scan. Nothing moves, and the wait ends.
-    RowFailed {
-        request_id: u32,
-    },
+    RowFailed { request_id: u32 },
     /// The chosen row is a book the catalog does not know yet, and the scan
     /// that finds it is about to start. A refresh: the pick's own answer
     /// settles the wait, so a dropped one costs only the note.
-    Rescanning {
-        request_id: u32,
-    },
+    Rescanning { request_id: u32 },
     /// The library could not be listed at all: the card answered the scan and
     /// then stopped answering for the rows. Carries the position generation
     /// the failed relist moved to, for the reason
@@ -3285,9 +3284,7 @@ pub enum LibraryEvent {
     /// nothing loaded either way; what differs is whether the screen offers to
     /// add books or says the library is unavailable, and that is a lie the
     /// count alone cannot avoid telling.
-    LibraryUnreadable {
-        browse_epoch: u32,
-    },
+    LibraryUnreadable { browse_epoch: u32 },
 }
 
 /// Slots in the library-event channel. Lives here because the eviction walk
@@ -4037,7 +4034,7 @@ pub struct ReaderState {
     /// bits and a real one can be zero. The boot restore takes its page off
     /// the card, so it starts here and the first open resolves the stored
     /// place rather than trusting the number.
-    pub page_layout: Option<u16>,
+    pub page_layout: Option<u32>,
     /// A book that was selected and could not be read.
     ///
     /// The reader chose it, so it stays chosen and shows its error. What it
@@ -4055,9 +4052,15 @@ pub struct ReaderState {
     pub line_spacing: LineSpacing,
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
+    /// Which SD font pack `FontFamily::Custom` names, as its place in the
+    /// card's list. Zero under the built-in families.
+    pub font_pack: u8,
     pub alignment: Alignment,
     pub image_mode: ImageMode,
+    /// Whether the card has an SD font pack. See [`Self::font_packs`] for
+    /// how many.
     pub custom_font_available: bool,
+    pub font_pack_count: u8,
     pub frontlight_available: bool,
     pub frontlight_brightness: u8,
     pub frontlight_saved_brightness: u8,
@@ -4148,19 +4151,40 @@ impl ReaderState {
     /// Line spacing is in, unlike the pagination cache's own layout key: a
     /// spacing change re-walks the same wrap points, which leaves the stored
     /// pagination valid and still moves which page a given place falls on.
-    pub const fn layout_stamp(&self) -> u16 {
-        (self.font_family as u16)
-            | ((self.font_size as u16) << 3)
-            | ((self.font_weight as u16) << 6)
-            | ((self.line_spacing as u16) << 8)
+    pub const fn layout_stamp(&self) -> u32 {
+        (self.font_family as u32)
+            | ((self.font_size as u32) << 3)
+            | ((self.font_weight as u32) << 6)
+            | ((self.line_spacing as u32) << 8)
             // The page box, not which way up the device is. Both
             // landscapes share one box and both portraits the other, so
             // turning it around moves no page boundary and leaves the page in
             // hand describing the pagination it was counted under. The same
             // predicate the open sends as its `portrait` field.
-            | ((is_portrait(self.orientation) as u16) << 11)
-            | ((self.alignment as u16) << 12)
-            | ((matches!(self.image_mode, ImageMode::Suppress) as u16) << 13)
+            | ((is_portrait(self.orientation) as u32) << 11)
+            | ((self.alignment as u32) << 12)
+            | ((matches!(self.image_mode, ImageMode::Suppress) as u32) << 13)
+            // Two packs are two typefaces, though both are `Custom`.
+            | ((self.font_pack as u32) << 16)
+    }
+
+    /// How many SD font packs the Typeface setting steps through.
+    pub const fn font_packs(&self) -> u8 {
+        match (self.custom_font_available, self.font_pack_count) {
+            (false, _) => 0,
+            (true, 0) => 1,
+            (true, count) => count,
+        }
+    }
+
+    /// Set the typeface, falling back to Literata for a pack the card does
+    /// not have.
+    fn set_typeface(&mut self, family: FontFamily, pack: u8) {
+        (self.font_family, self.font_pack) = match family {
+            FontFamily::Custom if pack < self.font_packs() => (FontFamily::Custom, pack),
+            FontFamily::Custom => (FontFamily::Literata, 0),
+            family => (family, 0),
+        };
     }
 
     /// Record that `page` was counted under the settings in hand.
@@ -4197,9 +4221,11 @@ impl ReaderState {
             line_spacing: LineSpacing::Normal,
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
+            font_pack: 0,
             alignment: Alignment::Justified,
             image_mode: ImageMode::Display,
             custom_font_available: false,
+            font_pack_count: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_saved_brightness: DEFAULT_FRONTLIGHT_TOGGLE_BRIGHTNESS,
@@ -5082,12 +5108,9 @@ impl ReaderState {
         if let Some(weight) = FontWeight::from_u8(font_weight) {
             self.font_weight = weight;
         }
-        if let Some(family) = FontFamily::from_u8(font_family) {
-            self.font_family = if family == FontFamily::Custom && !self.custom_font_available {
-                FontFamily::Literata
-            } else {
-                family
-            };
+        // The saved typeface byte names the pack as well as the family.
+        if let Some((family, pack)) = display::font::typeface_from_u8(font_family) {
+            self.set_typeface(family, pack);
         }
         if let Some(front) = front_buttons_from_u8(front_buttons) {
             self.front_buttons = front;
@@ -5336,10 +5359,13 @@ impl ReaderState {
                     }
                 }
             }
-            LibraryEvent::CustomFont { available } => {
-                self.custom_font_available = available;
-                if !available && self.font_family == FontFamily::Custom {
-                    self.font_family = FontFamily::Literata;
+            LibraryEvent::CustomFont { count, kept } => {
+                self.custom_font_available = count > 0;
+                self.font_pack_count = count;
+                // The place the reader chose may now name another pack.
+                let moved = kept.checked_shr(u32::from(self.font_pack)).unwrap_or(0) & 1 == 0;
+                if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
+                    self.set_typeface(FontFamily::Literata, 0);
                 }
             }
             LibraryEvent::CacheCleared { request_id, ok } => {
@@ -5827,6 +5853,7 @@ impl ReaderState {
             line_spacing: self.line_spacing,
             font_weight: self.font_weight,
             font_family: self.font_family,
+            font_pack: self.font_pack,
             alignment: self.alignment,
             image_mode: self.image_mode,
             frontlight_available: self.frontlight_available,
@@ -5846,6 +5873,8 @@ impl ReaderState {
             touch_home_continue: self.touch_home_continue(),
             #[cfg(feature = "touch-ui")]
             custom_font_available: self.custom_font_available,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: self.font_packs(),
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: self.library_depth > 0,
             #[cfg(feature = "touch-ui")]
@@ -5878,7 +5907,7 @@ impl ReaderState {
             font_size: self.font_size as u8,
             line_spacing: self.line_spacing as u8,
             font_weight: self.font_weight as u8,
-            font_family: self.font_family as u8,
+            font_family: self.type_settings().typeface(),
             front_buttons: self.front_buttons as u8,
             alignment: self.alignment as u8,
             image_mode: self.image_mode as u8,
@@ -5898,6 +5927,7 @@ impl ReaderState {
             family: self.font_family,
             alignment: self.alignment,
             suppress_images: self.image_mode == ImageMode::Suppress,
+            pack: self.font_pack,
         }
     }
 
@@ -5982,6 +6012,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             font_family: self.font_family,
             #[cfg(feature = "touch-ui")]
+            font_pack: self.font_pack,
+            #[cfg(feature = "touch-ui")]
             alignment: self.alignment,
             #[cfg(feature = "touch-ui")]
             image_mode: self.image_mode,
@@ -6057,16 +6089,11 @@ impl ReaderState {
             self.font_size = rollback.font_size;
             self.line_spacing = rollback.line_spacing;
             self.font_weight = rollback.font_weight;
-            self.font_family =
-                if rollback.font_family == FontFamily::Custom && !self.custom_font_available {
-                    FontFamily::Literata
-                } else {
-                    rollback.font_family
-                };
+            self.set_typeface(rollback.font_family, rollback.font_pack);
             self.alignment = rollback.alignment;
             self.image_mode = rollback.image_mode;
             if rollback.font_family == FontFamily::Custom
-                && !self.custom_font_available
+                && self.font_family != FontFamily::Custom
                 && self.view == AppView::Reading
                 && ReaderSource::from_book_id(self.book_id).is_sd()
             {
@@ -6170,9 +6197,10 @@ impl ReaderState {
             && self.view == AppView::Reading
             && ReaderSource::from_book_id(self.book_id).is_sd()
             && self.page_layout.is_some_and(|stamp| {
-                let family = stamp & 0x7;
-                family != self.font_family as u16
-                    || (family == FontFamily::Custom as u16 && !self.custom_font_available)
+                let (family, pack) = (stamp & 0x7, (stamp >> 16) as u8);
+                family != self.font_family as u32
+                    || pack != self.font_pack
+                    || (family == FontFamily::Custom as u32 && pack >= self.font_packs())
             })
     }
 
@@ -7817,7 +7845,8 @@ pub fn orient_button(orientation: DisplayOrientation, button: Option<Button>) ->
 fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
     match row {
         0 => {
-            state.font_family = next_font_family(state.font_family, state.custom_font_available);
+            (state.font_family, state.font_pack) =
+                next_typeface(state.font_family, state.font_pack, state.font_packs());
         }
         1 => {
             state.font_size = match state.font_size {
@@ -7917,7 +7946,12 @@ fn apply_setting_value(
     match (key, value) {
         (SettingKey::FontFamily, SettingValue::FontFamily(family)) => {
             if family != FontFamily::Custom || state.custom_font_available {
-                state.font_family = family;
+                state.set_typeface(family, 0);
+            }
+        }
+        (SettingKey::FontFamily, SettingValue::FontPack(pack)) => {
+            if pack < state.font_packs() {
+                state.set_typeface(FontFamily::Custom, pack);
             }
         }
         (SettingKey::FontSize, SettingValue::FontSize(size)) => state.font_size = size,
@@ -7957,12 +7991,14 @@ fn apply_setting_value(
     state
 }
 
-fn next_font_family(family: FontFamily, custom_available: bool) -> FontFamily {
-    match (family, custom_available) {
-        (FontFamily::Literata, _) => FontFamily::Merriweather,
-        (FontFamily::Merriweather, true) => FontFamily::Custom,
-        (FontFamily::Merriweather, false) => FontFamily::Literata,
-        (FontFamily::Custom, _) => FontFamily::Literata,
+/// The typeface after this one in the Settings cycle: the built-in
+/// families, then each SD font pack in the card's order, then round again.
+fn next_typeface(family: FontFamily, pack: u8, packs: u8) -> (FontFamily, u8) {
+    match family {
+        FontFamily::Literata => (FontFamily::Merriweather, 0),
+        FontFamily::Merriweather if packs > 0 => (FontFamily::Custom, 0),
+        FontFamily::Custom if pack.saturating_add(1) < packs => (FontFamily::Custom, pack + 1),
+        FontFamily::Merriweather | FontFamily::Custom => (FontFamily::Literata, 0),
     }
 }
 
@@ -9079,10 +9115,13 @@ mod tests {
         // Under `touch-ui` (S3), adding `input_model: UiInputModel` and
         // `touch_viewport_start: u16` increases `RenderRequest` by one 8-byte
         // alignment word (112 -> 120 bytes), while keeping C3 at 112 bytes.
+        //
+        // `font_pack` found no spare byte in either shell, so each pays one
+        // more word.
         #[cfg(not(feature = "touch-ui"))]
-        assert_eq!(core::mem::size_of::<RenderRequest>(), 112);
-        #[cfg(feature = "touch-ui")]
         assert_eq!(core::mem::size_of::<RenderRequest>(), 120);
+        #[cfg(feature = "touch-ui")]
+        assert_eq!(core::mem::size_of::<RenderRequest>(), 128);
         assert!(
             core::mem::size_of::<PersistedAppState>() < core::mem::size_of::<WifiCredentials>(),
             "the departing state has outgrown the credentials variant",
@@ -9927,7 +9966,7 @@ mod tests {
                 count: 4,
                 catalog_epoch: EPOCH,
             },
-            LibraryEvent::CustomFont { available: true },
+            LibraryEvent::CustomFont { count: 1, kept: 1 },
             LibraryEvent::ChapterPage {
                 book_id: 2,
                 chapter: 0,
@@ -10214,7 +10253,7 @@ mod tests {
         let mut queue = filled(
             [folder_a, scan_refresh, root_listing]
                 .into_iter()
-                .chain((0..5).map(|_| LibraryEvent::CustomFont { available: true })),
+                .chain((0..5).map(|_| LibraryEvent::CustomFont { count: 1, kept: 1 })),
         );
 
         let newcomer = LibraryEvent::CacheCleared {
@@ -11446,7 +11485,7 @@ mod tests {
             None
         );
         assert_eq!(
-            open_answered_for(&LibraryEvent::CustomFont { available: true }),
+            open_answered_for(&LibraryEvent::CustomFont { count: 1, kept: 1 }),
             None
         );
     }
@@ -13110,7 +13149,7 @@ mod tests {
     #[test]
     fn settings_typeface_cycles_custom_only_when_available() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: true });
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1, kept: 1 });
         assert_eq!(state.selection, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Merriweather);
@@ -13125,9 +13164,102 @@ mod tests {
         let mut state = ReaderState::boot();
         state.custom_font_available = true;
         state.font_family = FontFamily::Custom;
-        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { available: false });
+        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0, kept: 0 });
         assert_eq!(state.font_family, FontFamily::Literata);
         assert!(!state.custom_font_available);
+    }
+
+    #[test]
+    fn settings_typeface_cycles_through_every_pack_on_the_card() {
+        let mut state = press(ReaderState::boot(), Button::Next);
+        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        let mut seen = [(FontFamily::Literata, 0); 6];
+        for typeface in &mut seen {
+            state = press(state, Button::Confirm);
+            *typeface = (state.font_family, state.font_pack);
+        }
+        assert_eq!(
+            seen,
+            [
+                (FontFamily::Merriweather, 0),
+                (FontFamily::Custom, 0),
+                (FontFamily::Custom, 1),
+                (FontFamily::Custom, 2),
+                (FontFamily::Literata, 0),
+                (FontFamily::Merriweather, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pack_list_that_moves_the_chosen_pack_falls_back_to_literata() {
+        let mut state = ReaderState::boot()
+            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        state.font_family = FontFamily::Custom;
+        state.font_pack = 2;
+        let typeface = |event| {
+            let next = state.apply_library_event(CTX, event);
+            (next.font_family, next.font_pack)
+        };
+        let same = LibraryEvent::CustomFont {
+            count: 4,
+            kept: 0b0111,
+        };
+        assert_eq!(typeface(same), (FontFamily::Custom, 2));
+        // Place 2 names another pack now.
+        let moved = LibraryEvent::CustomFont {
+            count: 3,
+            kept: 0b011,
+        };
+        assert_eq!(typeface(moved), (FontFamily::Literata, 0));
+        let shorter = LibraryEvent::CustomFont {
+            count: 2,
+            kept: 0b111,
+        };
+        assert_eq!(typeface(shorter), (FontFamily::Literata, 0));
+    }
+
+    #[test]
+    fn the_saved_typeface_names_the_pack_as_well_as_the_family() {
+        let with_packs = |count| {
+            ReaderState::boot()
+                .apply_library_event(CTX, LibraryEvent::CustomFont { count, kept: 0 })
+        };
+        let mut state = with_packs(3);
+        state.font_family = FontFamily::Custom;
+        state.font_pack = 2;
+        let saved = state.persisted().font_family;
+        assert_eq!(saved, 4);
+        assert_eq!(state.type_settings().pack, 2);
+        assert_eq!(state.render_request(RenderKind::Page).font_pack, 2);
+        let restored = |count| {
+            let next = with_packs(count).apply_library_event(
+                CTX,
+                LibraryEvent::SettingsRestored {
+                    reading_orientation: 0,
+                    refresh_policy: 0,
+                    font_size: 0,
+                    line_spacing: 0,
+                    font_weight: 0,
+                    font_family: saved,
+                    front_buttons: 0,
+                    alignment: 0,
+                    image_mode: 0,
+                },
+            );
+            (next.font_family, next.font_pack)
+        };
+        assert_eq!(restored(3), (FontFamily::Custom, 2));
+        // A pack past the end of the card's list is no typeface.
+        assert_eq!(restored(2), (FontFamily::Literata, 0));
+
+        // Two packs are two layouts. A built-in family is one, whatever
+        // pack was chosen before it.
+        let stamp = state.layout_stamp();
+        state.font_pack = 1;
+        assert_ne!(state.layout_stamp(), stamp);
+        state.set_typeface(FontFamily::Merriweather, 1);
+        assert_eq!(state.font_pack, 0);
     }
 
     #[test]
@@ -16216,6 +16348,26 @@ mod tests {
         );
         assert_eq!(custom_rejected.font_family, FontFamily::Literata);
 
+        // The Typeface control names a pack by its place in the card's
+        // list, and a place the list does not have is refused.
+        let two_packs =
+            sheet.apply_library_event(CTX, LibraryEvent::CustomFont { count: 2, kept: 0 });
+        let set_pack = |pack| {
+            let next = two_packs.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::FontFamily,
+                        value: SettingValue::FontPack(pack),
+                    },
+                    frame_epoch: 0,
+                },
+            );
+            (next.font_family, next.font_pack)
+        };
+        assert_eq!(set_pack(1), (FontFamily::Custom, 1));
+        assert_eq!(set_pack(2), (FontFamily::Literata, 0));
+
         // LandscapeButtonsTop rotates PagePrevious -> PageNext.
         let turned = bare.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(turned.page, 11);
@@ -17393,7 +17545,7 @@ mod tests {
         );
         // Custom font becomes unavailable while the failed open is in flight.
         let unavailable =
-            resized.apply_library_event(CTX, LibraryEvent::CustomFont { available: false });
+            resized.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0, kept: 0 });
         assert!(!unavailable.custom_font_available);
         assert_eq!(unavailable.font_family, FontFamily::Literata);
 

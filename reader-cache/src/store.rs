@@ -30,6 +30,49 @@ pub(crate) const MAX_SD_TOC_ITEMS: usize = 128;
 const MAX_CURRENT_CHAPTER_TITLE: usize = 60;
 pub(crate) const MAX_CUSTOM_FONT_NAME: usize = proto::font_pack::FONT_PACK_MAX_NAME_BYTES;
 pub(crate) const MAX_CUSTOM_FONT_FACES: usize = 12;
+/// The most SD font packs the store lists.
+pub const MAX_FONT_PACKS: usize = proto::font_pack::FONT_PACK_MAX_PACKS;
+const _: () = assert!(MAX_FONT_PACKS == display::font::MAX_FONT_PACKS as usize);
+const _: () = assert!(MAX_FONT_PACKS <= 8, "kept packs are told in a u8 mask");
+/// `custom_font_name_pack` when the name of no pack is resident.
+const NO_FONT_PACK: u8 = u8::MAX;
+
+/// A pack's file in the fonts folder, by its 8.3 name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontPackFile {
+    bytes: [u8; Self::MAX_BYTES],
+    len: u8,
+}
+
+impl FontPackFile {
+    /// Eight, a dot and three.
+    pub const MAX_BYTES: usize = 12;
+
+    /// `None` for a name that is not ASCII or is longer than an 8.3 name.
+    pub fn new(name: &str) -> Option<Self> {
+        if !name.is_ascii() || name.len() > Self::MAX_BYTES {
+            return None;
+        }
+        let mut bytes = [0u8; Self::MAX_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self {
+            bytes,
+            len: name.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+/// One SD font pack of the card's list: the identity its header carries and
+/// the file that holds it. The built-in custom typeface has no file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FontPackEntry {
+    pub identity: u64,
+    pub file: FontPackFile,
+}
 // ~14 pages per 16 KB section at the default size, so 1,024 covers ~14,000
 // pages -- enough for very long books (e.g. HPMOR) to cache whole rather
 // than tripping book_partial partway. Every spine item takes at least one
@@ -276,6 +319,7 @@ const ZERO_TYPE_SETTINGS: TypeSettings = TypeSettings {
     family: FontFamily::Literata,
     alignment: display::font::Alignment::Justified,
     suppress_images: false,
+    pack: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -774,13 +818,22 @@ pub struct ReaderStore {
     type_settings: TypeSettings,
     /// Whether the current layout paginates into the portrait page box.
     portrait: bool,
+    /// Whether `custom_font_faces` holds the faces of a pack, the one whose
+    /// identity is `custom_font_identity`.
     custom_font_available: bool,
     /// Image display mode (`0 = display`, `1 = placeholder`, `2 = suppress`).
     image_mode: u8,
     custom_font_identity: u64,
+    /// The name of one pack, the one at `custom_font_name_pack` in the list.
     custom_font_name: String<MAX_CUSTOM_FONT_NAME>,
+    custom_font_name_pack: u8,
     custom_font_faces: [proto::font_pack::FontPackFaceRecord; MAX_CUSTOM_FONT_FACES],
     custom_font_face_count: usize,
+    /// The card's packs in file name order. `TypeSettings::pack` counts
+    /// into these.
+    font_pack_ids: [u64; MAX_FONT_PACKS],
+    font_pack_files: [FontPackFile; MAX_FONT_PACKS],
+    font_pack_count: u8,
 }
 
 impl ReaderStore {
@@ -902,8 +955,15 @@ impl ReaderStore {
             image_mode: 0,
             custom_font_identity: 0,
             custom_font_name: String::new(),
+            custom_font_name_pack: NO_FONT_PACK,
             custom_font_faces: [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES],
             custom_font_face_count: 0,
+            font_pack_ids: [0; MAX_FONT_PACKS],
+            font_pack_files: [FontPackFile {
+                bytes: [0; FontPackFile::MAX_BYTES],
+                len: 0,
+            }; MAX_FONT_PACKS],
+            font_pack_count: 0,
         }
     }
 
@@ -971,6 +1031,11 @@ impl ReaderStore {
         self.custom_font_identity.hash(&mut hasher);
         self.custom_font_faces[..self.custom_font_face_count.min(MAX_CUSTOM_FONT_FACES)]
             .hash(&mut hasher);
+        // The pack the layout names: which one it is and the file it opens.
+        self.font_pack_identity(self.type_settings.pack)
+            .hash(&mut hasher);
+        self.font_pack_file(self.type_settings.pack)
+            .hash(&mut hasher);
         // The resident window and the page counter's chapter position.
         self.current_section_start_page.hash(&mut hasher);
         self.current_section_page_count.hash(&mut hasher);
@@ -1024,55 +1089,227 @@ impl ReaderStore {
         true
     }
 
+    /// Declare one pack with its faces and name resident, or no pack. What
+    /// the built-in custom typeface and a card with a lone pack come to.
     pub fn set_custom_font(
         &mut self,
         name: Option<&str>,
         identity: u64,
         faces: &[proto::font_pack::FontPackFaceRecord],
-    ) {
-        self.custom_font_name.clear();
-        if let Some(name) = name {
-            let _ = self.custom_font_name.push_str(name);
-            self.custom_font_available = true;
-            self.custom_font_identity = identity;
-            self.custom_font_face_count = faces.len().min(MAX_CUSTOM_FONT_FACES);
-            self.custom_font_faces =
-                [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
-            self.custom_font_faces[..self.custom_font_face_count]
-                .copy_from_slice(&faces[..self.custom_font_face_count]);
+    ) -> u8 {
+        let Some(name) = name else {
+            return self.set_font_packs(&[]);
+        };
+        // The built-in custom typeface has no face records and no file.
+        let file = if faces.is_empty() {
+            FontPackFile::default()
         } else {
-            self.custom_font_available = false;
-            self.custom_font_identity = 0;
-            self.custom_font_face_count = 0;
-            self.custom_font_faces =
-                [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
+            FontPackFile::new(proto::font_pack::FONT_PACK_FILE).unwrap_or_default()
+        };
+        let kept = self.set_font_packs(&[FontPackEntry { identity, file }]);
+        self.set_font_pack_faces(identity, faces);
+        self.set_font_pack_name(0, name);
+        kept
+    }
+
+    /// Replace the pack list, at most [`MAX_FONT_PACKS`] long. The result
+    /// has a bit set for each place that names the same pack as before.
+    /// The resident faces stay. They count only while the layout's pack is
+    /// the one they came from.
+    pub fn set_font_packs(&mut self, packs: &[FontPackEntry]) -> u8 {
+        let count = packs.len().min(MAX_FONT_PACKS);
+        let mut kept = 0u8;
+        for (at, pack) in packs[..count].iter().enumerate() {
+            if at < usize::from(self.font_pack_count) && self.font_pack_ids[at] == pack.identity {
+                kept |= 1 << at;
+            }
+        }
+        let name_kept = usize::from(self.custom_font_name_pack) < count
+            && kept & (1 << self.custom_font_name_pack) != 0;
+        if !name_kept {
+            self.custom_font_name.clear();
+            self.custom_font_name_pack = NO_FONT_PACK;
+        }
+        self.font_pack_ids = [0; MAX_FONT_PACKS];
+        self.font_pack_files = [FontPackFile::default(); MAX_FONT_PACKS];
+        for (at, pack) in packs[..count].iter().enumerate() {
+            self.font_pack_ids[at] = pack.identity;
+            self.font_pack_files[at] = pack.file;
+        }
+        self.font_pack_count = count as u8;
+        if count == 0 {
+            self.clear_font_pack_faces();
+        }
+        kept
+    }
+
+    /// Make `faces` the resident faces, read from the pack `identity`.
+    pub fn set_font_pack_faces(
+        &mut self,
+        identity: u64,
+        faces: &[proto::font_pack::FontPackFaceRecord],
+    ) {
+        let keyed = self.custom_font_identity();
+        self.custom_font_available = true;
+        self.custom_font_identity = identity;
+        self.custom_font_face_count = faces.len().min(MAX_CUSTOM_FONT_FACES);
+        self.custom_font_faces =
+            [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
+        self.custom_font_faces[..self.custom_font_face_count]
+            .copy_from_slice(&faces[..self.custom_font_face_count]);
+        // Pages measured before these faces arrived are not this pack's.
+        if self.custom_font_identity() != keyed {
+            self.drop_page_coverage();
         }
     }
 
-    pub fn custom_font_available(&self) -> bool {
-        self.custom_font_available
+    fn clear_font_pack_faces(&mut self) {
+        self.custom_font_available = false;
+        self.custom_font_identity = 0;
+        self.custom_font_face_count = 0;
+        self.custom_font_faces =
+            [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES];
     }
 
-    pub fn custom_font_name(&self) -> &str {
-        self.custom_font_name.as_str()
+    /// Keep `name` as the name of the pack at `pack`. An empty name is kept
+    /// too, so a pack whose name cannot be read is not asked again.
+    pub fn set_font_pack_name(&mut self, pack: u8, name: &str) {
+        self.custom_font_name.clear();
+        let _ = self.custom_font_name.push_str(name);
+        self.custom_font_name_pack = pack;
     }
 
-    /// The key of stored pagination and the font caches for the pack in
-    /// use: `ui::custom_font::layout_identity` of the pack's identity, which
-    /// moves when an SD face is measured differently. Zero without a pack.
-    pub fn custom_font_identity(&self) -> u64 {
-        if self.custom_font_available {
-            ui::custom_font::layout_identity(self.custom_font_identity)
+    /// Whether the resident name is the name of the pack at `pack`.
+    pub fn font_pack_name_is_for(&self, pack: u8) -> bool {
+        self.custom_font_name_pack == pack && pack < self.font_pack_count
+    }
+
+    /// The name of the pack at `pack`, or nothing while another pack's name
+    /// is the resident one.
+    pub fn font_pack_name(&self, pack: u8) -> &str {
+        if self.font_pack_name_is_for(pack) {
+            self.custom_font_name.as_str()
+        } else {
+            ""
+        }
+    }
+
+    pub fn font_pack_count(&self) -> u8 {
+        self.font_pack_count
+    }
+
+    /// The identity in the header of the pack at `pack`, or zero past the
+    /// end of the list.
+    pub fn font_pack_identity(&self, pack: u8) -> u64 {
+        if pack < self.font_pack_count {
+            self.font_pack_ids[usize::from(pack)]
         } else {
             0
         }
     }
 
+    /// Where in the list the pack with this header identity is.
+    pub fn font_pack_index(&self, identity: u64) -> Option<u8> {
+        self.font_pack_ids[..usize::from(self.font_pack_count)]
+            .iter()
+            .position(|known| *known == identity && identity != 0)
+            .map(|at| at as u8)
+    }
+
+    /// The pack at `pack` in the list.
+    pub fn font_pack_entry(&self, pack: u8) -> Option<FontPackEntry> {
+        (pack < self.font_pack_count).then(|| FontPackEntry {
+            identity: self.font_pack_ids[usize::from(pack)],
+            file: self.font_pack_files[usize::from(pack)],
+        })
+    }
+
+    /// Where in the list the pack read from the file `name` is.
+    pub fn font_pack_with_file(&self, name: &str) -> Option<u8> {
+        self.font_pack_files[..usize::from(self.font_pack_count)]
+            .iter()
+            .position(|file| file.as_str() == name)
+            .map(|at| at as u8)
+    }
+
+    /// The file of the pack at `pack`. `None` past the end of the list and
+    /// for the built-in custom typeface.
+    pub fn font_pack_file(&self, pack: u8) -> Option<&str> {
+        let file = self.font_pack_files[..usize::from(self.font_pack_count)]
+            .get(usize::from(pack))?
+            .as_str();
+        (!file.is_empty()).then_some(file)
+    }
+
+    /// The file the layout's typeface is read from, when it is an SD pack.
+    pub fn custom_font_file(&self) -> Option<&str> {
+        (self.type_settings.family == display::font::FontFamily::Custom)
+            .then(|| self.font_pack_file(self.type_settings.pack))
+            .flatten()
+    }
+
+    /// Whether the faces of the layout's pack are resident, so a page set
+    /// in it can be measured and drawn.
+    pub fn custom_font_available(&self) -> bool {
+        self.custom_font_available
+            && self.custom_font_identity != 0
+            && self.custom_font_identity == self.font_pack_identity(self.type_settings.pack)
+    }
+
+    /// The pack whose faces the layout needs and the store does not hold.
+    pub fn custom_font_faces_wanted(&self) -> Option<u8> {
+        let pack = self.type_settings.pack;
+        (self.type_settings.family == display::font::FontFamily::Custom
+            && pack < self.font_pack_count
+            && !self.custom_font_available())
+        .then_some(pack)
+    }
+
+    /// The resident name, whichever pack it belongs to. See
+    /// [`Self::font_pack_name`].
+    pub fn custom_font_name(&self) -> &str {
+        self.custom_font_name.as_str()
+    }
+
+    /// The key of stored pagination and the font caches for the layout's
+    /// pack: `ui::custom_font::layout_identity` of its header identity,
+    /// which moves when an SD face is measured differently. Zero under a
+    /// built-in family, whose pages no pack can move, and zero while the
+    /// pack's faces are not resident, so nothing measured without them is
+    /// stored as the pack's.
+    pub fn custom_font_identity(&self) -> u64 {
+        if self.custom_font_available() {
+            self.custom_font_identity_for(self.type_settings)
+        } else {
+            0
+        }
+    }
+
+    /// What [`Self::custom_font_identity`] is once the store is in
+    /// `settings` with its pack's faces read.
+    pub fn custom_font_identity_for(&self, settings: TypeSettings) -> u64 {
+        let raw = if settings.family == display::font::FontFamily::Custom {
+            self.font_pack_identity(settings.pack)
+        } else {
+            0
+        };
+        if raw == 0 {
+            0
+        } else {
+            ui::custom_font::layout_identity(raw)
+        }
+    }
+
+    /// A face of the layout's pack. None while the resident faces are
+    /// another pack's, whose offsets mean nothing in this pack's file.
     pub fn custom_font_face(
         &self,
         size_px: u8,
         style: u8,
     ) -> Option<proto::font_pack::FontPackFaceRecord> {
+        if !self.custom_font_available() {
+            return None;
+        }
         self.custom_font_faces[..self.custom_font_face_count]
             .iter()
             .copied()
@@ -1100,9 +1337,15 @@ impl ReaderStore {
         if self.type_settings == settings && self.portrait == portrait {
             return;
         }
-        self.forget_settled_images();
         self.type_settings = settings;
         self.portrait = portrait;
+        self.drop_page_coverage();
+    }
+
+    /// Forget which pages the section window holds, so the next open or
+    /// extend loads the section again.
+    fn drop_page_coverage(&mut self) {
+        self.forget_settled_images();
         self.page_count = 0;
         self.current_section_page_count = 0;
     }
@@ -4785,6 +5028,15 @@ mod tests {
             ("a section still being built", |s| s.section_partial = true),
             ("the image mode", |s| s.image_mode = 1),
             ("a book with images", |s| s.book_has_images = true),
+            ("the pack the layout names", |s| s.type_settings.pack = 1),
+            ("the pack listed at the layout's place", |s| {
+                s.font_pack_count = 1;
+                s.font_pack_ids[0] = 9;
+            }),
+            ("the file of the layout's pack", |s| {
+                s.font_pack_count = 1;
+                s.font_pack_files[0] = FontPackFile::new("A.FNT").unwrap();
+            }),
             ("a font pack arriving", |s| s.custom_font_available = true),
             ("another font pack", |s| s.custom_font_identity = 7),
             ("a face of the pack", |s| {
@@ -4844,6 +5096,114 @@ mod tests {
             change(&mut store);
             assert_ne!(store.page_fingerprint(1), digest, "{what}");
         }
+    }
+
+    fn pack(identity: u64, file: &str) -> FontPackEntry {
+        FontPackEntry {
+            identity,
+            file: FontPackFile::new(file).expect("an 8.3 name"),
+        }
+    }
+
+    fn custom(pack: u8) -> TypeSettings {
+        TypeSettings {
+            family: display::font::FontFamily::Custom,
+            pack,
+            ..TypeSettings::DEFAULT
+        }
+    }
+
+    /// The faces count for the pack they were read from and for no other,
+    /// and pages are keyed by a pack only while its faces are the ones held.
+    #[test]
+    fn resident_faces_serve_only_the_pack_they_were_read_from() {
+        let mut store = Box::new(ReaderStore::new());
+        assert_eq!(
+            store.set_font_packs(&[pack(11, "A.FNT"), pack(22, "B.FNT")]),
+            0,
+            "nothing was listed before"
+        );
+        let face = proto::font_pack::FontPackFaceRecord {
+            size_px: 22,
+            ..proto::font_pack::FontPackFaceRecord::EMPTY
+        };
+        store.set_layout(custom(1), true);
+        assert_eq!(store.custom_font_faces_wanted(), Some(1));
+        assert!(!store.custom_font_available());
+        assert_eq!(store.custom_font_identity(), 0, "no faces, no key");
+        assert_eq!(store.custom_font_file(), Some("B.FNT"));
+
+        store.set_font_pack_faces(22, &[face]);
+        assert!(store.custom_font_available());
+        assert_eq!(store.custom_font_faces_wanted(), None);
+        assert_eq!(
+            store.custom_font_identity(),
+            ui::custom_font::layout_identity(22)
+        );
+        assert!(store.custom_font_face(22, 0).is_some());
+
+        // The other pack's layout finds the same faces resident and does
+        // not take them for its own.
+        store.set_layout(custom(0), true);
+        assert!(!store.custom_font_available());
+        assert_eq!(store.custom_font_faces_wanted(), Some(0));
+        assert!(store.custom_font_face(22, 0).is_none());
+        assert_eq!(store.custom_font_identity(), 0);
+        assert_eq!(
+            store.custom_font_identity_for(custom(1)),
+            ui::custom_font::layout_identity(22),
+            "what the other layout is keyed by, once it is adopted"
+        );
+
+        // A built-in family is keyed by no pack, and wants no faces.
+        store.set_layout(TypeSettings::DEFAULT, true);
+        assert_eq!(store.custom_font_identity(), 0);
+        assert_eq!(store.custom_font_faces_wanted(), None);
+        assert_eq!(store.custom_font_file(), None);
+        // A place past the end of the list names no pack.
+        store.set_layout(custom(2), true);
+        assert_eq!(store.custom_font_faces_wanted(), None);
+        assert_eq!(store.custom_font_identity_for(custom(2)), 0);
+    }
+
+    /// A new list says which places still name the pack they named, and the
+    /// one resident name follows its pack or is dropped.
+    #[test]
+    fn a_new_pack_list_says_which_places_kept_their_pack() {
+        let mut store = Box::new(ReaderStore::new());
+        store.set_font_packs(&[pack(11, "A.FNT"), pack(22, "B.FNT"), pack(33, "C.FNT")]);
+        store.set_font_pack_name(1, "Bravo");
+        assert_eq!(store.font_pack_name(1), "Bravo");
+        assert_eq!(store.font_pack_name(0), "", "one name is resident");
+        assert_eq!(store.font_pack_index(33), Some(2));
+        assert_eq!(store.font_pack_index(0), None);
+        assert_eq!(store.font_pack_with_file("C.FNT"), Some(2));
+
+        // The third pack is replaced and a fourth is added.
+        let kept = store.set_font_packs(&[
+            pack(11, "A.FNT"),
+            pack(22, "B.FNT"),
+            pack(44, "C.FNT"),
+            pack(55, "D.FNT"),
+        ]);
+        assert_eq!(kept, 0b0011);
+        assert_eq!(store.font_pack_name(1), "Bravo");
+
+        // A pack that sorts first moves every place.
+        let kept = store.set_font_packs(&[pack(5, "0.FNT"), pack(11, "A.FNT"), pack(22, "B.FNT")]);
+        assert_eq!(kept, 0);
+        assert_eq!(store.font_pack_name(1), "", "the name was the other pack's");
+        assert_eq!(store.font_pack_count(), 3);
+        assert_eq!(store.font_pack_identity(3), 0);
+
+        // The faces of a pack that left the list serve no layout.
+        store.set_layout(custom(2), true);
+        store.set_font_pack_faces(22, &[]);
+        assert!(store.custom_font_available());
+        store.set_font_packs(&[pack(5, "0.FNT")]);
+        assert!(!store.custom_font_available());
+        store.set_font_packs(&[]);
+        assert_eq!(store.font_pack_count(), 0);
     }
 
     /// What a background build of later chapters changes leaves the digest

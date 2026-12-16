@@ -37,6 +37,9 @@ pub struct Scenario {
     /// Optional chapter titles for SD book Contents rendering.
     #[serde(default)]
     chapter_titles: Vec<String>,
+    /// Optional display names of SD font packs on the card, in card order.
+    #[serde(default)]
+    font_packs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +96,7 @@ struct Expect {
     line_spacing: Option<String>,
     font_weight: Option<String>,
     font_family: Option<String>,
+    font_pack: Option<u8>,
     alignment: Option<String>,
     image_mode: Option<String>,
     sleeping: Option<bool>,
@@ -152,6 +156,9 @@ impl Scenario {
     pub fn run(&self, emu: &mut Emulator) -> Result<(), String> {
         emu.set_hold_storage(self.hold_storage);
         emu.set_chapter_titles(self.chapter_titles.clone());
+        if !self.font_packs.is_empty() {
+            emu.set_font_packs(self.font_packs.clone());
+        }
         if let Some(enabled) = self.edge_slide {
             let mut cfg = emu.touch_config();
             cfg.edge_slide_enabled = enabled;
@@ -360,6 +367,14 @@ impl Scenario {
                 return Err(format!(
                     "expected font family {expected:?}, got {:?}",
                     state.font_family
+                ));
+            }
+        }
+        if let Some(expected) = self.expect.font_pack {
+            if state.font_pack != expected {
+                return Err(format!(
+                    "expected font pack {expected}, got {}",
+                    state.font_pack
                 ));
             }
         }

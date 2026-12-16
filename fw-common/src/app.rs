@@ -5010,7 +5010,7 @@ mod frontlight_progress_tests {
         assert!(library_event_affects_view(
             &finished,
             &with_custom,
-            &crate::LibraryEvent::CustomFont { available: true }
+            &crate::LibraryEvent::CustomFont { count: 1, kept: 1 }
         ));
 
         // A queued Home after Loaded must bypass the open gate too. The
@@ -5388,7 +5388,7 @@ mod frontlight_progress_tests {
         let mut reader_relayout_pending = false;
         let mut next_page = super::NextPageOffer::new();
         let mut type_relayout = TypeRelayoutState::default();
-        let event = crate::LibraryEvent::CustomFont { available: false };
+        let event = crate::LibraryEvent::CustomFont { count: 0, kept: 0 };
         let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
         {
             let mut fut = core::pin::pin!(super::handle_library_event(
@@ -5457,7 +5457,7 @@ mod frontlight_progress_tests {
         let mut relayout2 = false;
         let mut next2 = super::NextPageOffer::new();
         let mut tracker2 = TypeRelayoutState::default();
-        let avail_event = crate::LibraryEvent::CustomFont { available: true };
+        let avail_event = crate::LibraryEvent::CustomFont { count: 1, kept: 1 };
         {
             let mut fut2 = core::pin::pin!(super::handle_library_event(
                 ctx,

@@ -400,6 +400,10 @@ fn render_request_inner(
         #[cfg(feature = "touch-ui")]
         custom_font_available: request.custom_font_available,
         #[cfg(feature = "touch-ui")]
+        font_pack: request.font_pack,
+        #[cfg(feature = "touch-ui")]
+        font_pack_count: request.font_pack_count,
+        #[cfg(feature = "touch-ui")]
         touch_library_in_folder: request.touch_library_in_folder,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: request.touch_viewport_start,

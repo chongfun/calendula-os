@@ -4472,6 +4472,10 @@ mod tests {
             #[cfg(feature = "touch-ui")]
             custom_font_available: false,
             #[cfg(feature = "touch-ui")]
+            font_pack: 0,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: 0,
+            #[cfg(feature = "touch-ui")]
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,

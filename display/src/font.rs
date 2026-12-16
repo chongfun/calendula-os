@@ -270,7 +270,13 @@ pub struct TypeSettings {
     pub family: FontFamily,
     pub alignment: Alignment,
     pub suppress_images: bool,
+    /// Which SD font pack `FontFamily::Custom` names, as its place in the
+    /// card's pack list. Zero under the built-in families.
+    pub pack: u8,
 }
+
+/// The most SD font packs a card's list holds.
+pub const MAX_FONT_PACKS: u8 = 8;
 
 impl TypeSettings {
     pub const DEFAULT: Self = Self {
@@ -280,7 +286,31 @@ impl TypeSettings {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        pack: 0,
     };
+
+    /// The typeface as one byte: the family, with the pack's place added
+    /// under `Custom`. Read back by [`typeface_from_u8`].
+    pub const fn typeface(self) -> u8 {
+        typeface_to_u8(self.family, self.pack)
+    }
+}
+
+/// See [`TypeSettings::typeface`].
+pub const fn typeface_to_u8(family: FontFamily, pack: u8) -> u8 {
+    match family {
+        FontFamily::Custom => (FontFamily::Custom as u8).saturating_add(pack),
+        family => family as u8,
+    }
+}
+
+/// The family and pack a typeface byte names, or `None` past the last pack.
+pub fn typeface_from_u8(typeface: u8) -> Option<(FontFamily, u8)> {
+    match typeface.checked_sub(FontFamily::Custom as u8) {
+        Some(pack) if pack < MAX_FONT_PACKS => Some((FontFamily::Custom, pack)),
+        Some(_) => None,
+        None => FontFamily::from_u8(typeface).map(|family| (family, 0)),
+    }
 }
 
 pub fn literata(style: FontStyle) -> &'static BitmapFont {
@@ -565,6 +595,31 @@ pub fn fixed_ceil(value_fp: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The typeface byte is the family byte for the built-in families and
+    /// for the first pack, which is what a card saved before packs were
+    /// told apart holds.
+    #[test]
+    fn the_typeface_byte_names_a_family_and_a_pack() {
+        assert_eq!(typeface_to_u8(FontFamily::Literata, 5), 0);
+        assert_eq!(typeface_to_u8(FontFamily::Merriweather, 5), 1);
+        assert_eq!(
+            typeface_to_u8(FontFamily::Custom, 0),
+            FontFamily::Custom as u8
+        );
+        for pack in 0..MAX_FONT_PACKS {
+            let typeface = typeface_to_u8(FontFamily::Custom, pack);
+            assert_eq!(typeface_from_u8(typeface), Some((FontFamily::Custom, pack)));
+        }
+        assert_eq!(typeface_from_u8(0), Some((FontFamily::Literata, 0)));
+        assert_eq!(typeface_from_u8(1), Some((FontFamily::Merriweather, 0)));
+        assert_eq!(typeface_from_u8(2 + MAX_FONT_PACKS), None);
+        // A place no list has does not wrap round to a built-in family.
+        assert_eq!(
+            typeface_from_u8(typeface_to_u8(FontFamily::Custom, u8::MAX)),
+            None
+        );
+    }
 
     /// Build the styled text the reader cache stores: a marker plus its
     /// code digit switches the style for everything that follows.

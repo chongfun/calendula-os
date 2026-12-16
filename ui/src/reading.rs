@@ -2541,6 +2541,7 @@ mod tests {
                                     spacing,
                                     alignment: display::font::Alignment::Justified,
                                     suppress_images: false,
+                                    pack: 0,
                                 })
                             })
                     })
@@ -3383,6 +3384,7 @@ mod tests {
                             family: families[l],
                             alignment: display::font::Alignment::Justified,
                             suppress_images: false,
+                            pack: 0,
                         };
                         l += 1;
                     }

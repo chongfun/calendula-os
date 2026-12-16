@@ -543,7 +543,7 @@ pub fn ui_model<'a>(
         chapters_total: chapters_total.min(u16::MAX as usize) as u16,
         chapter_subsections: sd_library.chapter_subsections(),
         chapter_title,
-        custom_font_name: sd_library.custom_font_name(),
+        custom_font_name: sd_library.font_pack_name(request.font_pack),
     }
 }
 
@@ -911,7 +911,7 @@ fn sd_reading_hub_model<'a>(
     app_render::ReadingHubModel {
         book_title,
         chapter_title,
-        custom_font_name: sd_library.custom_font_name(),
+        custom_font_name: sd_library.font_pack_name(request.font_pack),
         chapter_index: request.chapter,
         chapter_count,
         page_current,
@@ -1237,7 +1237,11 @@ pub fn sleep_request_from_saved_state(
         crate::task::book_position(card, library, index, record)
     };
     crate::book_build::load_chapter_title(card, usize::from(index), chapter, library);
-    let page_count = crate::book_build::restore_book_page_count(card, usize::from(index), library);
+    let page_count =
+        crate::book_build::restore_book_page_count(card, usize::from(index), library, &record);
+    let typeface =
+        display::font::typeface_from_u8(crate::book_build::typeface_of_record(library, &record))
+            .unwrap_or((FontFamily::Literata, 0));
     Some(RenderRequest {
         kind: RenderKind::Page,
         // The sleep frame is not queued and answers no press.
@@ -1265,8 +1269,8 @@ pub fn sleep_request_from_saved_state(
             .unwrap_or(display::font::LineSpacing::Normal),
         font_weight: display::font::FontWeight::from_u8(record.font_weight)
             .unwrap_or(display::font::FontWeight::Normal),
-        font_family: display::font::FontFamily::from_u8(record.font_family)
-            .unwrap_or(display::font::FontFamily::Literata),
+        font_family: typeface.0,
+        font_pack: typeface.1,
         alignment: display::font::Alignment::from_u8(
             proto::nvm::unpack_alignment_and_image_mode(record.alignment).0,
         )
@@ -1289,7 +1293,9 @@ pub fn sleep_request_from_saved_state(
         #[cfg(feature = "touch-ui")]
         touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
         #[cfg(feature = "touch-ui")]
-        custom_font_available: library.custom_font_available(),
+        custom_font_available: library.font_pack_count() > 0,
+        #[cfg(feature = "touch-ui")]
+        font_pack_count: library.font_pack_count(),
         #[cfg(feature = "touch-ui")]
         touch_library_in_folder: false,
         #[cfg(feature = "touch-ui")]

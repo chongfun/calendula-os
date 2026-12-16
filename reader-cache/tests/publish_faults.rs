@@ -4758,6 +4758,7 @@ fn departing_book_close_out_when_another_book_is_staged() {
         source_hash: identity_a.0,
         source_size: identity_a.1,
         legacy_source_identity: false,
+        font_pack: 0,
     };
 
     // 5. Close out departing Book A
@@ -4848,6 +4849,7 @@ fn a_close_out_with_no_anchor_keeps_the_place_when_the_position_is_refused() {
         source_hash: identity.0,
         source_size: identity.1,
         legacy_source_identity: false,
+        font_pack: 0,
     };
     files::close_out_loaded_book(&root, &store, record, true)
         .expect("a foreign claim is not a fault");
@@ -4918,6 +4920,7 @@ fn a_refused_read_cannot_leave_the_older_place_behind_a_removal() {
         source_hash: identity.0,
         source_size: identity.1,
         legacy_source_identity: false,
+        font_pack: 0,
     };
     let stored = || {
         let mgr = open_mgr(&disk);
@@ -5049,6 +5052,7 @@ fn departing_book_close_out_after_catalog_rebuild_with_staged_book() {
         source_hash: identity_a.0,
         source_size: identity_a.1,
         legacy_source_identity: false,
+        font_pack: 0,
     };
 
     // 5. Close out departing Book A
@@ -5176,6 +5180,7 @@ fn departing_record_after_rebuild_names_the_loaded_book_not_its_old_row() {
         source_hash,
         source_size,
         legacy_source_identity: false,
+        font_pack: 0,
     };
     files::close_out_loaded_book(&root, &store, departing_record, true)
         .expect("close out departing book succeeds");
@@ -5245,6 +5250,7 @@ fn close_out_refuses_after_a_failed_load() {
         source_hash: identity_b.0,
         source_size: identity_b.1,
         legacy_source_identity: false,
+        font_pack: 0,
     };
     assert!(files::close_out_loaded_book(&root, &store, record, true).is_err());
     assert_eq!(files::read_position_file(&root, &owner_b), None);
@@ -5384,6 +5390,7 @@ fn a_row_reused_by_a_rescan_closes_out_the_loaded_book_under_that_number() {
         source_hash,
         source_size,
         legacy_source_identity: false,
+        font_pack: 0,
     };
     files::close_out_loaded_book(&root, &store, departing_record, true)
         .expect("close out departing book succeeds");
@@ -5668,7 +5675,7 @@ fn assert_loads_under(
 ) {
     let mut store = new_store();
     assert_eq!(
-        files::read_v2_book_total_pages(root, owner, identity, &store),
+        files::read_v2_book_total_pages(root, owner, identity, store.custom_font_identity()),
         pages,
         "the index under {} reports the published total",
         owner.key
@@ -5745,7 +5752,7 @@ fn a_proven_move_carries_the_pagination_by_entry() {
         "under the old place's identity the carried index is refused: what a move without re-binding would meet"
     );
     assert_eq!(
-        files::read_v2_book_total_pages(&root, &OWNER, IDENTITY, &store),
+        files::read_v2_book_total_pages(&root, &OWNER, IDENTITY, store.custom_font_identity()),
         0,
         "the old key has no index to answer with"
     );
@@ -6496,7 +6503,7 @@ fn a_stranger_holding_the_destination_key_refuses_the_carry() {
         "no marker before the destination is ours"
     );
     assert_eq!(
-        files::read_v2_book_total_pages(&root, &OWNER, IDENTITY, &store),
+        files::read_v2_book_total_pages(&root, &OWNER, IDENTITY, store.custom_font_identity()),
         pages
     );
 }
@@ -7403,6 +7410,7 @@ fn saved_state(identity: (u32, u32)) -> proto::nvm::AppStateRecord {
         source_hash: identity.0,
         source_size: identity.1,
         legacy_source_identity: false,
+        font_pack: 0,
     }
 }
 

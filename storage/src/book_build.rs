@@ -26,7 +26,9 @@ use reader_cache::files;
 use reader_cache::files::{BookIndexLoadResult, CacheLoadResult};
 use reader_cache::layout;
 use reader_cache::publish;
-use reader_cache::store::{BookLoadStatus, ReaderFault, ReaderStore, MAX_READER_BLOCK_TEXT};
+use reader_cache::store::{
+    BookLoadStatus, FontPackEntry, ReaderFault, ReaderStore, MAX_FONT_PACKS, MAX_READER_BLOCK_TEXT,
+};
 use reader_cache::{
     READER_COMPRESSED_SCRATCH, READER_CONTAINER_SCRATCH, READER_HEADER_SCRATCH, READER_OPF_SCRATCH,
     READER_TAIL_SCRATCH, READER_XHTML_SCRATCH,
@@ -96,6 +98,16 @@ pub struct BookBuildResume {
     /// layout would be resumed by a step whose writers derive another, and the
     /// second copy would be overwritten a section at a time by the first.
     layout: u8,
+    /// The font pack the walk measures with, as [`resume_font`] folds it.
+    /// Two packs give one `layout`, and their pages break in other places.
+    font: u16,
+}
+
+/// The font pack the store's layout is set in, folded to the two bytes a
+/// [`BookBuildResume`] has spare. Zero under the built-in families.
+fn resume_font(library: &ReaderStore) -> u16 {
+    let identity = library.custom_font_identity();
+    (identity ^ (identity >> 16) ^ (identity >> 32) ^ (identity >> 48)) as u16
 }
 
 // The size the doc above quotes, checked rather than remembered: this rides in
@@ -118,10 +130,11 @@ impl BookBuildResume {
     ///
     /// Every predicate that decides whether a resume is still ours goes through
     /// here, so the fast path and the outcome check cannot drift apart.
-    fn belongs_to(&self, index: usize, source_identity: (u32, u32), layout: u8) -> bool {
+    fn belongs_to(&self, index: usize, source_identity: (u32, u32), library: &ReaderStore) -> bool {
         self.index as usize == index
             && self.source_identity == source_identity
-            && self.layout == layout
+            && self.layout == library.layout_key()
+            && self.font == resume_font(library)
     }
 }
 
@@ -421,9 +434,7 @@ pub fn build_or_load_book_cache(
     let source_identity = (entry.source_hash, entry.byte_size);
     if same_book {
         library.begin_section_load();
-    } else if entry_resume
-        .is_some_and(|state| state.belongs_to(index, source_identity, library.layout_key()))
-    {
+    } else if entry_resume.is_some_and(|state| state.belongs_to(index, source_identity, library)) {
         library.begin_book_load_keeping_toc();
     } else {
         library.begin_book_load();
@@ -456,7 +467,7 @@ pub fn build_or_load_book_cache(
     let live = matches!(status, BookLoadStatus::Ready)
         && scratch
             .resume
-            .is_some_and(|state| state.belongs_to(index, source_identity, library.layout_key()));
+            .is_some_and(|state| state.belongs_to(index, source_identity, library));
     if !live {
         scratch.resume = None;
         return BookBuildOutcome::Settled;
@@ -567,7 +578,7 @@ pub fn continue_book_build(
     if !resume.belongs_to(
         resume.index as usize,
         (entry.source_hash, entry.byte_size),
-        library.layout_key(),
+        library,
     ) || library.book_sections.len() != usize::from(resume.section_count)
     {
         // A rescan moved a different book under this row, or the resident section
@@ -726,7 +737,7 @@ where
     // If a suspended walk exists for a different book, clear it now so a fast
     // hit on this book cannot leave the other book's walk standing.
     if !scratch.resume.as_ref().is_some_and(|state| {
-        state.belongs_to(index, source_identity, library.layout_key())
+        state.belongs_to(index, source_identity, library)
             && library.book_sections.len() == usize::from(state.section_count)
     }) {
         scratch.resume = None;
@@ -1347,17 +1358,54 @@ pub fn store_book_position(
 
 /// Applies only global device and typography settings from `settings` onto
 /// `record`, leaving the saved book identity and position fields untouched.
-pub fn apply_global_settings(record: &mut AppStateRecord, settings: app_core::PersistedAppState) {
+pub fn apply_global_settings(
+    record: &mut AppStateRecord,
+    library: &ReaderStore,
+    settings: app_core::PersistedAppState,
+) {
+    (record.font_family, record.font_pack) = typeface_for_record(library, settings.font_family);
     record.shell_orientation = settings.shell_orientation;
     record.reading_orientation = settings.reading_orientation;
     record.refresh_policy = settings.refresh_policy;
     record.font_size = settings.font_size;
     record.line_spacing = settings.line_spacing;
     record.font_weight = settings.font_weight;
-    record.font_family = settings.font_family;
     record.front_buttons = settings.front_buttons;
     record.alignment =
         proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode);
+}
+
+/// The family byte and the font pack identity a saved record keeps for a
+/// typeface byte (`TypeSettings::typeface`). The record names a pack by its
+/// identity, since the pack's place in the list changes with the card.
+pub fn typeface_for_record(library: &ReaderStore, typeface: u8) -> (u8, u64) {
+    match display::font::typeface_from_u8(typeface) {
+        Some((FontFamily::Custom, pack)) => {
+            (FontFamily::Custom as u8, library.font_pack_identity(pack))
+        }
+        Some((family, _)) => (family as u8, 0),
+        None => (typeface, 0),
+    }
+}
+
+/// The typeface byte a saved record names on this card. A record from
+/// before packs were told apart names the pack in `CUSTOM.FNT`, or the
+/// first one. A pack the card no longer holds reads as Literata.
+pub fn typeface_of_record(library: &ReaderStore, record: &AppStateRecord) -> u8 {
+    if record.font_family != FontFamily::Custom as u8 {
+        return record.font_family;
+    }
+    let pack = if record.font_pack == 0 {
+        library
+            .font_pack_with_file(proto::font_pack::FONT_PACK_FILE)
+            .or((library.font_pack_count() > 0).then_some(0))
+    } else {
+        library.font_pack_index(record.font_pack)
+    };
+    match pack {
+        Some(pack) => display::font::typeface_to_u8(FontFamily::Custom, pack),
+        None => FontFamily::Literata as u8,
+    }
 }
 
 /// Writes only global device and typography settings to `STATEA`/`STATEB`,
@@ -1367,7 +1415,11 @@ pub fn apply_global_settings(record: &mut AppStateRecord, settings: app_core::Pe
 /// generation (`Err(())`), so an incomplete card read cannot overwrite a
 /// newer generation's book pointer.
 #[inline(never)]
-pub fn store_global_settings(card: &mut impl Card, settings: app_core::PersistedAppState) -> bool {
+pub fn store_global_settings(
+    card: &mut impl Card,
+    library: &ReaderStore,
+    settings: app_core::PersistedAppState,
+) -> bool {
     card.with_root(|root| {
         let mut record = match files::read_state_file_whole(root) {
             Ok(Some(existing)) => existing,
@@ -1389,7 +1441,7 @@ pub fn store_global_settings(card: &mut impl Card, settings: app_core::Persisted
             record.source_size = size;
             record.legacy_source_identity = false;
         }
-        apply_global_settings(&mut record, settings);
+        apply_global_settings(&mut record, library, settings);
         files::write_state_file(root, record)
     })
     .ok()
@@ -2182,44 +2234,76 @@ pub fn store_frontlight(card: &mut impl Card, record: proto::nvm::FrontlightReco
         .unwrap_or(false)
 }
 
+/// List the card's font packs in the store, reading only their headers.
+/// The result has a bit set for each place in the list that names the same
+/// pack as before. The layout's faces stay as they are: a place that now
+/// names another pack is a lost typeface, not a new one to load.
 #[inline(never)]
-pub fn load_custom_font_manifest(card: &mut impl Card, library: &mut ReaderStore) {
+pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     if display::font::builtin_custom_available() {
-        library.set_custom_font(
-            Some(display::font::builtin_custom_name()),
-            display::font::builtin_custom_identity(),
-            &[],
-        );
         slog!(
             "font: builtin custom '{}' identity={:016x}",
             display::font::builtin_custom_name(),
             display::font::builtin_custom_identity()
         );
+        return library.set_custom_font(
+            Some(display::font::builtin_custom_name()),
+            display::font::builtin_custom_identity(),
+            &[],
+        );
+    }
+    let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
+    let count = card
+        .with_root(|root| files::scan_font_packs(root, &mut packs))
+        .unwrap_or(0);
+    for pack in &packs[..count] {
+        slog!(
+            "font: pack {} identity={:016x}",
+            pack.file.as_str(),
+            pack.identity
+        );
+    }
+    if count == 0 {
+        slog!("font: no custom font pack");
+    }
+    library.set_font_packs(&packs[..count])
+}
+
+/// Make the faces of the layout's pack resident when the layout is set in
+/// one. A pack that cannot be read leaves the Custom typeface unavailable.
+#[inline(never)]
+pub fn load_layout_font_pack(card: &mut impl Card, library: &mut ReaderStore) {
+    if library.custom_font_faces_wanted().is_none() {
         return;
     }
-    // The closure is not redundant: passing the function directly fixes its
-    // `Directory` lifetime to one specific region, and `with_root` needs a
-    // `for<'a>` caller. Clippy suggests a form that does not compile.
-    #[allow(clippy::redundant_closure)]
-    let manifest = card
-        .with_root(|root| files::read_custom_font_manifest(root))
-        .ok()
-        .flatten();
-    if let Some(manifest) = manifest {
-        slog!(
-            "font: custom '{}' identity={:016x}",
-            manifest.name.as_str(),
-            manifest.identity
-        );
-        library.set_custom_font(
-            Some(manifest.name.as_str()),
-            manifest.identity,
-            &manifest.faces[..manifest.face_count],
-        );
-    } else {
-        slog!("font: no custom font pack");
-        library.set_custom_font(None, 0, &[]);
+    let loaded = card
+        .with_root(|root| files::load_layout_font_pack(root, library))
+        .unwrap_or(false);
+    if !loaded {
+        slog!("font: pack {} cannot be read", library.type_settings().pack);
     }
+}
+
+/// Adopt a reading layout, with the faces of its font pack. Every layout
+/// the storage task adopts goes through here, so a page is not measured or
+/// drawn with the faces of another pack.
+pub fn adopt_layout(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    settings: TypeSettings,
+    portrait: bool,
+) {
+    library.set_layout(settings, portrait);
+    load_layout_font_pack(card, library);
+}
+
+/// Make the name of the pack at `pack` resident, for a view that shows it.
+#[inline(never)]
+pub fn load_font_pack_name(card: &mut impl Card, library: &mut ReaderStore, pack: u8) {
+    if library.font_pack_name_is_for(pack) || pack >= library.font_pack_count() {
+        return;
+    }
+    let _ = card.with_root(|root| files::load_font_pack_name(root, library, pack));
 }
 
 /// Track the chapter for the page just rendered while reading, past the
@@ -2287,9 +2371,24 @@ pub fn load_chapter_title(
 
 /// Read the book's total page count from its V2 index header at boot restore so
 /// the Home progress bar has a denominator before the book is opened. Returns 0
-/// if unavailable (caller leaves the bar on its fallback).
+/// if unavailable (caller leaves the bar on its fallback). The count stands
+/// when it was made in the typeface `record` saved, which the store's own
+/// layout does not name until the book is opened.
 #[inline(never)]
-pub fn restore_book_page_count(card: &mut impl Card, index: usize, library: &ReaderStore) -> u32 {
+pub fn restore_book_page_count(
+    card: &mut impl Card,
+    index: usize,
+    library: &ReaderStore,
+    record: &AppStateRecord,
+) -> u32 {
+    let font = match display::font::typeface_from_u8(typeface_of_record(library, record)) {
+        Some((family, pack)) => library.custom_font_identity_for(TypeSettings {
+            family,
+            pack,
+            ..TypeSettings::DEFAULT
+        }),
+        None => 0,
+    };
     let Some(entry) = library.catalog_entry(index) else {
         return 0;
     };
@@ -2304,7 +2403,7 @@ pub fn restore_book_page_count(card: &mut impl Card, index: usize, library: &Rea
             root: at,
             locator: path.as_str(),
         };
-        files::read_v2_book_total_pages(root, &owner, source_identity, library)
+        files::read_v2_book_total_pages(root, &owner, source_identity, font)
     })
     .unwrap_or(0)
 }
@@ -2327,7 +2426,7 @@ pub fn target_layout_cached(
     let Some((at, path)) = book_locator(library, index) else {
         return false;
     };
-    let custom_font_identity = library.custom_font_identity();
+    let custom_font_identity = library.custom_font_identity_for(type_settings);
     card.with_root(|root| {
         let owner = proto::cache::CacheOwner {
             key: cache_key.as_str(),
@@ -3282,6 +3381,7 @@ where
             // publishes, a continuation only past the batching threshold.
             published_sections: 0,
             layout: library.layout_key(),
+            font: resume_font(library),
         };
         return if resume.is_none() {
             publish::publish_first_open(
