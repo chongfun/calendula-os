@@ -324,7 +324,10 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
             let bounds = settings_preview_bounds(ui_orientation(req.orientation), frontlight)
                 .expect("portrait Settings bounds");
             let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
-            assert_ne!(preview_pixels(&custom, bounds), preview_pixels(&fallback, bounds));
+            assert_ne!(
+                preview_pixels(&custom, bounds),
+                preview_pixels(&fallback, bounds)
+            );
             for y in 0..custom.frame_height() {
                 for x in 0..custom.frame_width() {
                     if y < bounds.clip_top() as usize
@@ -442,8 +445,7 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
     let face_count = u16::from_le_bytes([pack[20], pack[21]]) as usize;
     for face in 0..face_count {
         let at = FONT_PACK_HEADER_BYTES + face * FONT_PACK_FACE_RECORD_BYTES;
-        let metrics_offset =
-            u32::from_le_bytes(pack[at + 8..at + 12].try_into().unwrap()) as usize;
+        let metrics_offset = u32::from_le_bytes(pack[at + 8..at + 12].try_into().unwrap()) as usize;
         for glyph in 0..95 {
             let advance = metrics_offset + glyph * FONT_PACK_METRIC_BYTES + 10;
             pack[advance..advance + 2].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -456,7 +458,10 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
     device.press(Button::Confirm);
     assert_eq!(device.app.font_family, FontFamily::Custom);
     let req = device.app.render_request(RenderKind::Page);
-    assert!(storage::views::settings_custom_preview_on_card(req, &device.store));
+    assert!(storage::views::settings_custom_preview_on_card(
+        req,
+        &device.store
+    ));
     let bounds = settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
         .expect("portrait Settings bounds");
     let mut metrics = MetricCache::new();
