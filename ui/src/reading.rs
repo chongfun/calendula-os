@@ -364,7 +364,7 @@ pub fn paginate_block_pages(source: &impl ReadingBlocks) -> usize {
     let mut cursor = PageIndexCursor::start(source.page_box());
     let mut pages = 0usize;
     for index in 0..source.block_count() {
-        if cursor.place_next_block(source, index) == BlockPlacement::NewPage || pages == 0 {
+        if cursor.place_next_block(source, index).opens_page() || pages == 0 {
             pages += 1;
         }
     }
@@ -382,14 +382,16 @@ pub fn page_record_at(source: &impl ReadingBlocks, page_index: usize) -> PageRec
         block_count: 0,
     };
     for index in 0..source.block_count() {
-        if cursor.place_next_block(source, index) == BlockPlacement::NewPage {
+        if let BlockPlacement::NewPage { pulled } = cursor.place_next_block(source, index) {
+            // The page that closes gives up the blocks the new one takes.
+            current.block_count = current.block_count.saturating_sub(pulled);
             if page == page_index {
                 return current;
             }
             page += 1;
             current = PageRecord {
-                first_block: index as u16,
-                block_count: 0,
+                first_block: (index as u16).saturating_sub(pulled),
+                block_count: pulled,
             };
         }
         current.block_count += 1;
@@ -402,14 +404,22 @@ pub fn page_record_at(source: &impl ReadingBlocks, page_index: usize) -> PageRec
 pub enum BlockPlacement {
     /// The block joins the page in progress (or opens the very first page).
     SamePage,
-    /// The block opens a new page.
-    NewPage,
+    /// The block opens a new page. The `pulled` blocks before it leave the
+    /// page that closes and open the new one, so a paragraph or a heading
+    /// is not stranded at the break ([`PageIndexCursor`]).
+    NewPage { pulled: u16 },
 }
 
-/// Incremental page-index cursor: the running `(y, last block height)` of
-/// the firmware's `rebuild_page_index` walk, advanced one block at a time
-/// as the cache build appends lines — O(1) per line instead of a full
-/// re-walk of every accumulated block.
+impl BlockPlacement {
+    /// Whether the block opened a new page.
+    pub const fn opens_page(self) -> bool {
+        matches!(self, Self::NewPage { .. })
+    }
+}
+
+/// Incremental page-index cursor: the running state of the firmware's
+/// `rebuild_page_index` walk, advanced one block at a time as the cache
+/// build appends lines. A line costs O(1).
 ///
 /// The page-edge rule is the renderer's: a block opens a new page when its
 /// ink would cross the bottom of the box, or it demands a break, and the
@@ -419,19 +429,40 @@ pub enum BlockPlacement {
 /// gap would not. This is the same test `for_each_drawable_block` applies
 /// when it clips a page, which is what makes a page record drawable.
 ///
+/// A block that overflows may take blocks from the end of the page along
+/// ([`BlockPlacement::NewPage`]), so the page that closes ends early:
+///
+/// - Orphan: the block continues a paragraph whose opening line is the
+///   last on the page. That line moves too.
+/// - Widow: the block is a paragraph's last line. The line before it moves
+///   too, unless that would leave the paragraph's opening line alone.
+/// - Stranded heading: heading lines at the end of the page, after those
+///   moves, go with the text they introduce.
+///
+/// The moved blocks and the new one must fit a fresh page, and the page
+/// that closes must keep a block that is not a heading. A forced break
+/// moves nothing. Only single lines count as paragraph lines.
+///
+/// The decision reads the blocks up to the one placed and not later ones.
+/// A page is therefore final once the next page opens, so the build can
+/// seal a section at a page boundary.
+///
 /// Invariant: driving [`Self::place_next_block`] over blocks `0..n` and
 /// mirroring each placement with [`apply_block_placement`] yields page
 /// records bit-identical to [`paginate_block_pages`] and [`page_record_at`],
-/// which run this same cursor, and to the naive walk in the tests below,
-/// which does not. Page records persist into section files, so any
-/// divergence is silent cache corruption; the host tests check every
-/// prefix, retroactive paragraph-end growth, and capacity overflow.
+/// which run this same cursor, and to the lookahead walk in the tests
+/// below, which does not. Page records persist into section files, so any
+/// divergence is silent cache corruption. The host tests check every
+/// prefix, retroactive paragraph-end marks, and capacity overflow.
 #[derive(Clone, Copy, Debug)]
 pub struct PageIndexCursor {
     y: i16,
-    /// Height charged for the most recently placed block, kept so a
-    /// retroactive height change can re-derive the pre-placement `y`.
-    last_block_height: i16,
+    /// Blocks on the page in progress.
+    page_blocks: u16,
+    /// `y` and `page_blocks` before the most recent placement, kept with
+    /// that placement so a late change to the block can place it again.
+    before: (i16, u16),
+    last: BlockPlacement,
 }
 
 impl PageIndexCursor {
@@ -439,7 +470,9 @@ impl PageIndexCursor {
     pub const fn start(page_box: PageBox) -> Self {
         Self {
             y: page_box.top,
-            last_block_height: 0,
+            page_blocks: 0,
+            before: (page_box.top, 0),
+            last: BlockPlacement::SamePage,
         }
     }
 
@@ -453,125 +486,147 @@ impl PageIndexCursor {
         index: usize,
     ) -> BlockPlacement {
         let PageBox { top, bottom, .. } = source.page_box();
+        self.before = (self.y, self.page_blocks);
         let (height, ink) = block_heights(source, index);
-        let new_page = (self.y + ink > bottom || source.page_break_before(index)) && self.y > top;
-        if new_page {
+        let forced = source.page_break_before(index);
+        let placement = if (self.y + ink > bottom || forced) && self.y > top {
+            let pulled = if forced {
+                0
+            } else {
+                blocks_pulled_along(source, index, usize::from(self.page_blocks))
+            };
             self.y = top;
-        }
-        self.y += height;
-        self.last_block_height = height;
-        if new_page {
-            BlockPlacement::NewPage
+            for moved in index - pulled..index {
+                self.y += block_heights(source, moved).0;
+            }
+            // Bounded by `page_blocks`, a `u16`.
+            self.page_blocks = pulled as u16;
+            BlockPlacement::NewPage {
+                pulled: pulled as u16,
+            }
         } else {
             BlockPlacement::SamePage
-        }
+        };
+        self.y += height;
+        self.page_blocks = self.page_blocks.saturating_add(1);
+        self.last = placement;
+        placement
     }
 
-    /// Re-place the most recently placed block after a retroactive height
-    /// change: a trailing paragraph-end mark adds the paragraph gap after
-    /// the block has already been placed. The gap is not ink, so the mark
-    /// alone cannot move the block; what changes is the running `y` the
-    /// next block is placed against, and this re-derives it from the grown
-    /// height. The decision is re-taken all the same, so a retroactive
-    /// change that did grow the ink, or set a break, would answer `NewPage`
-    /// and the caller would mirror the move with [`apply_last_block_move`].
-    /// No caller makes such a change today: the build's only retroactive
-    /// edit is the paragraph-end mark, and both disjuncts were settled by
-    /// the original placement with the same ink and the same break flag.
-    /// That branch, and the move helper, are held open for a future
-    /// retroactive change, not for one the build reaches.
-    /// Heights never shrink here, so a placed `NewPage` decision never
-    /// reverts.
-    pub fn replace_last_block(
-        &mut self,
-        source: &impl ReadingBlocks,
-        index: usize,
-    ) -> BlockPlacement {
-        let PageBox { top, bottom, .. } = source.page_box();
-        let y_before = self.y - self.last_block_height;
-        let (height, ink) = block_heights(source, index);
-        let new_page =
-            (y_before + ink > bottom || source.page_break_before(index)) && y_before > top;
-        self.y = if new_page {
-            top + height
-        } else {
-            y_before + height
-        };
-        self.last_block_height = height;
-        if new_page {
-            BlockPlacement::NewPage
-        } else {
-            BlockPlacement::SamePage
+    /// Place the last block again after a late paragraph-end mark, and
+    /// answer whether the placement changed. The mark adds a gap, which
+    /// moves `y`, and can make the block a widow, which pulls a line along.
+    /// On a change the caller must rebuild its page records.
+    pub fn replace_last_block(&mut self, source: &impl ReadingBlocks, index: usize) -> bool {
+        let was = self.last;
+        (self.y, self.page_blocks) = self.before;
+        self.place_next_block(source, index) != was
+    }
+}
+
+/// Whether block `index` is one wrapped line of running text.
+fn is_paragraph_line(source: &impl ReadingBlocks, index: usize) -> bool {
+    source.block(index).is_some_and(|record| {
+        matches!(record.role, TextRole::Body | TextRole::BlockQuote)
+            && !record.is_image()
+            && record.line_count == 1
+    })
+}
+
+/// Whether block `index` opens its paragraph. This checks where the last
+/// paragraph ended, because [`ReadingBlocks::paragraph_start`] only says
+/// whether the line takes an indent.
+fn opens_paragraph(source: &impl ReadingBlocks, index: usize) -> bool {
+    index == 0 || source.paragraph_end(index - 1)
+}
+
+fn is_heading_block(source: &impl ReadingBlocks, index: usize) -> bool {
+    source.block(index).is_some_and(|record| {
+        matches!(
+            record.role,
+            TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+        )
+    })
+}
+
+/// How many blocks from the end of the page in progress go to the new page
+/// that block `index` opens by overflowing, under the rules on
+/// [`PageIndexCursor`]. The page holds the `on_page` blocks before `index`.
+fn blocks_pulled_along(source: &impl ReadingBlocks, index: usize, on_page: usize) -> usize {
+    let first = index.saturating_sub(on_page);
+    let mut start = index;
+    if index > first
+        && is_paragraph_line(source, index)
+        && is_paragraph_line(source, index - 1)
+        && source.block(index).map(|record| record.role)
+            == source.block(index - 1).map(|record| record.role)
+        && !source.paragraph_end(index - 1)
+    {
+        let previous = index - 1;
+        let orphan = opens_paragraph(source, previous);
+        let widow =
+            source.paragraph_end(index) && previous > 0 && !opens_paragraph(source, previous - 1);
+        if orphan || widow {
+            start = previous;
         }
     }
+    while start > first && is_heading_block(source, start - 1) {
+        start -= 1;
+    }
+    if start == first || start == index {
+        return 0;
+    }
+    let PageBox { top, bottom, .. } = source.page_box();
+    let mut y = top;
+    for moved in start..index {
+        y = y.saturating_add(block_heights(source, moved).0);
+    }
+    if y.saturating_add(block_heights(source, index).1) > bottom {
+        return 0;
+    }
+    index - start
 }
 
 /// Mirror one [`PageIndexCursor`] placement into bounded page-record
-/// arrays, replicating the full rebuild's behavior exactly — including the
-/// silent drop of page records past `pages.len()` (`overflowed` then latches
-/// so later same-page blocks don't grow an unrelated record).
+/// arrays. Records past `pages.len()` are dropped and `overflowed` latches,
+/// so later blocks do not grow an unrelated record. `spine_of` returns a
+/// block's spine. This function calls it for the block that opens a page.
 pub fn apply_block_placement(
     placement: BlockPlacement,
     index: usize,
-    spine: u16,
+    spine_of: impl Fn(usize) -> u16,
     pages: &mut [PageRecord],
     page_spine: &mut [u16],
     page_count: &mut usize,
     overflowed: &mut bool,
 ) {
-    let open_first = *page_count == 0 && matches!(placement, BlockPlacement::SamePage);
-    match placement {
-        BlockPlacement::SamePage if !open_first => {
+    let pulled = match placement {
+        BlockPlacement::SamePage if *page_count > 0 => {
             if !*overflowed {
                 pages[*page_count - 1].block_count += 1;
             }
+            return;
         }
-        _ => {
-            if *overflowed || *page_count >= pages.len() {
-                *overflowed = true;
-                return;
-            }
-            pages[*page_count] = PageRecord {
-                first_block: index as u16,
-                block_count: 1,
-            };
-            page_spine[*page_count] = spine;
-            *page_count += 1;
-        }
-    }
-}
-
-/// Mirror a [`PageIndexCursor::replace_last_block`] move: the grown block
-/// leaves the tail of the page in progress and opens a new page. Follows
-/// the same capacity rule as [`apply_block_placement`]. Under the ink
-/// rule the build's paragraph-end mark cannot produce this move, so
-/// production does not reach it; it stays for a retroactive change that
-/// grows ink or sets a break, and the store tests drive it with a late
-/// forced break.
-pub fn apply_last_block_move(
-    index: usize,
-    spine: u16,
-    pages: &mut [PageRecord],
-    page_spine: &mut [u16],
-    page_count: &mut usize,
-    overflowed: &mut bool,
-) {
-    if *overflowed || *page_count == 0 {
-        // The block lives past the recorded pages (or nothing is recorded);
-        // a full rebuild would not record its page either.
+        BlockPlacement::SamePage => 0,
+        BlockPlacement::NewPage { pulled } => pulled,
+    };
+    if *overflowed {
+        // The page that closes is past the recorded pages too.
         return;
     }
-    let last = *page_count - 1;
-    pages[last].block_count = pages[last].block_count.saturating_sub(1);
+    if let Some(closing) = page_count.checked_sub(1) {
+        pages[closing].block_count = pages[closing].block_count.saturating_sub(pulled);
+    }
     if *page_count >= pages.len() {
         *overflowed = true;
         return;
     }
+    let first = index.saturating_sub(usize::from(pulled));
     pages[*page_count] = PageRecord {
-        first_block: index as u16,
-        block_count: 1,
+        first_block: first as u16,
+        block_count: pulled + 1,
     };
-    page_spine[*page_count] = spine;
+    page_spine[*page_count] = spine_of(first);
     *page_count += 1;
 }
 
@@ -1224,7 +1279,9 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// text retire.
 /// v29: the paragraph after a heading, a block quote or a scene break opens
 /// flush left, so its first line wraps at the full measure and its
-/// paragraph-start flag is clear.
+/// paragraph-start flag is clear. A page break takes along a paragraph's
+/// lone opening or closing line and a heading at the foot of the page, so
+/// page records move.
 const READER_LAYOUT_VERSION: u16 = 29;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
@@ -4071,11 +4128,9 @@ mod tests {
         }
     }
 
-    /// Reference implementation, independent of the cursor: the page-edge
-    /// test `for_each_drawable_block` applies when it clips a page. Ink
-    /// against the edge, advance by the gapped height, completed pages
-    /// pushed at each boundary plus the trailing page, records silently
-    /// dropped past `capacity`.
+    /// Reference walk that does not use the cursor. It fills a page, looks
+    /// ahead at the block that overflowed, ends the page early, and lays
+    /// the moved blocks again. Records past `capacity` are dropped.
     fn naive_page_index(
         source: &impl ReadingBlocks,
         capacity: usize,
@@ -4089,59 +4144,73 @@ mod tests {
         ];
         let mut page_spine = vec![0u16; capacity];
         let mut page_count = 0usize;
-        let push = |pages: &mut Vec<PageRecord>,
-                    page_spine: &mut Vec<u16>,
-                    page_count: &mut usize,
-                    first_block: usize,
-                    block_count: usize| {
-            if block_count == 0 || *page_count >= capacity {
-                return;
-            }
-            pages[*page_count] = PageRecord {
-                first_block: first_block as u16,
-                block_count: block_count as u16,
-            };
-            page_spine[*page_count] = spine_for(first_block);
-            *page_count += 1;
-        };
-        if source.block_count() == 0 {
-            return (pages, page_spine, 0);
-        }
         let PageBox {
             top: page_top,
             bottom: page_bottom,
             ..
         } = source.page_box();
+        let total = source.block_count();
+        let ink = |index: usize| block_height(source, index) - paragraph_gap_after(source, index);
+        let role = |index: usize| source.block(index).map(|record| record.role);
+        let text_line = |index: usize| {
+            matches!(role(index), Some(TextRole::Body | TextRole::BlockQuote))
+                && source
+                    .block(index)
+                    .is_some_and(|record| record.line_count == 1)
+        };
+        let heading = |index: usize| {
+            matches!(
+                role(index),
+                Some(TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3)
+            )
+        };
+        let opens = |index: usize| index == 0 || source.paragraph_end(index - 1);
         let mut first_block = 0usize;
-        let mut block_count = 0usize;
-        let mut y = page_top;
-        for index in 0..source.block_count() {
-            let height = block_height(source, index);
-            let ink = height - paragraph_gap_after(source, index);
-            let new_page =
-                (y + ink > page_bottom || source.page_break_before(index)) && y > page_top;
-            if new_page {
-                push(
-                    &mut pages,
-                    &mut page_spine,
-                    &mut page_count,
-                    first_block,
-                    block_count,
-                );
-                first_block = index;
-                block_count = 0;
-                y = page_top;
+        while first_block < total {
+            // Fill the page: `end` is the first block that does not go on it.
+            let mut y = page_top;
+            let mut end = first_block;
+            while end < total {
+                let stops = (y + ink(end) > page_bottom || source.page_break_before(end))
+                    && end > first_block;
+                if stops {
+                    break;
+                }
+                y += block_height(source, end);
+                end += 1;
             }
-            block_count += 1;
-            y += height;
+            // Look ahead at the block that overflowed and end the page early.
+            if end < total && !source.page_break_before(end) {
+                let mut cut = end;
+                let same_paragraph = text_line(end)
+                    && text_line(end - 1)
+                    && role(end) == role(end - 1)
+                    && !source.paragraph_end(end - 1);
+                if same_paragraph {
+                    let orphan = opens(end - 1);
+                    let widow = source.paragraph_end(end) && end >= 2 && !opens(end - 2);
+                    if orphan || widow {
+                        cut = end - 1;
+                    }
+                }
+                while cut > first_block && heading(cut - 1) {
+                    cut -= 1;
+                }
+                let moved: i16 = (cut..end).map(|index| block_height(source, index)).sum();
+                if cut > first_block && page_top + moved + ink(end) <= page_bottom {
+                    end = cut;
+                }
+            }
+            if page_count < capacity {
+                pages[page_count] = PageRecord {
+                    first_block: first_block as u16,
+                    block_count: (end - first_block) as u16,
+                };
+                page_spine[page_count] = spine_for(first_block);
+                page_count += 1;
+            }
+            first_block = end;
         }
-        push(
-            &mut pages,
-            &mut page_spine,
-            &mut page_count,
-            first_block,
-            block_count,
-        );
         (pages, page_spine, page_count)
     }
 
@@ -4160,6 +4229,10 @@ mod tests {
         page_spine: Vec<u16>,
         page_count: usize,
         overflowed: bool,
+        /// Placements that pulled blocks along, and marks that changed a
+        /// placement, so a sweep can show it reached the rules.
+        pulled: usize,
+        remarked: usize,
     }
 
     impl IncrementalIndex {
@@ -4176,15 +4249,21 @@ mod tests {
                 page_spine: vec![0u16; capacity],
                 page_count: 0,
                 overflowed: false,
+                pulled: 0,
+                remarked: 0,
             }
         }
 
         fn append(&mut self, source: &impl ReadingBlocks, index: usize) {
             let placement = self.cursor.place_next_block(source, index);
+            self.pulled += usize::from(matches!(
+                placement,
+                BlockPlacement::NewPage { pulled } if pulled > 0
+            ));
             apply_block_placement(
                 placement,
                 index,
-                spine_for(index),
+                spine_for,
                 &mut self.pages,
                 &mut self.page_spine,
                 &mut self.page_count,
@@ -4192,16 +4271,12 @@ mod tests {
             );
         }
 
+        /// Rebuild the records with the full walk when the placement
+        /// changes, as `reader_cache::layout::replace_last_block` does.
         fn mark_last_grew(&mut self, source: &impl ReadingBlocks, index: usize) {
-            if self.cursor.replace_last_block(source, index) == BlockPlacement::NewPage {
-                apply_last_block_move(
-                    index,
-                    spine_for(index),
-                    &mut self.pages,
-                    &mut self.page_spine,
-                    &mut self.page_count,
-                    &mut self.overflowed,
-                );
+            if self.cursor.replace_last_block(source, index) {
+                self.remarked += 1;
+                self.rebuild(source);
             }
         }
 
@@ -4271,6 +4346,54 @@ mod tests {
         fixture
     }
 
+    /// Blocks shaped as a book is: paragraphs of one to six body or quote
+    /// lines, with a heading of one or two lines now and then. The page
+    /// break rules meet a page edge often here.
+    fn synth_paragraphs(
+        seed: u32,
+        count: usize,
+        settings: TypeSettings,
+        page_box: PageBox,
+    ) -> PageBlocks {
+        let mut state = seed;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 16
+        };
+        let mut fixture = PageBlocks {
+            roles: Vec::new(),
+            ends: Vec::new(),
+            breaks: Vec::new(),
+            settings,
+            page_box,
+            len: 0,
+        };
+        while fixture.len < count {
+            let (role, lines) = match next() % 12 {
+                0 => (TextRole::Heading3, 1 + next() as usize % 2),
+                1 => (TextRole::Heading2, 1),
+                2 | 3 => (TextRole::BlockQuote, 1 + next() as usize % 4),
+                _ => (TextRole::Body, 1 + next() as usize % 6),
+            };
+            let lines = lines.min(count - fixture.len);
+            for line in 0..lines {
+                fixture.roles.push(role);
+                fixture.ends.push(line + 1 == lines);
+                // A major heading after text demands a page, as the store
+                // marks it.
+                fixture.breaks.push(
+                    line == 0 && role == TextRole::Heading2 && fixture.len > 0 && next() % 2 == 0,
+                );
+                fixture.len += 1;
+            }
+        }
+        fixture
+    }
+
+    /// Both block shapes, for the sweeps below.
+    type Shape = fn(u32, usize, TypeSettings, PageBox) -> PageBlocks;
+    const SHAPES: [Shape; 2] = [synth_blocks, synth_paragraphs];
+
     #[test]
     fn incremental_page_cursor_matches_full_rebuild_at_every_append() {
         let boxes = [
@@ -4299,22 +4422,32 @@ mod tests {
             },
         ];
         let mut overflow_hit = false;
-        for page_box in boxes {
-            for settings in settings {
-                for (seed, capacity) in [(1u32, 96usize), (2, 96), (3, 4), (4, 2)] {
-                    let mut fixture = synth_blocks(seed, 80, settings, page_box);
-                    let total = fixture.len;
-                    fixture.len = 0;
-                    let mut incremental = IncrementalIndex::new(page_box, capacity);
-                    for index in 0..total {
-                        fixture.len = index + 1;
-                        incremental.append(&fixture, index);
-                        incremental.assert_matches(
-                            &fixture,
-                            &format!("seed {seed} capacity {capacity} block {index}"),
-                        );
+        let mut pulled = 0usize;
+        let mut pulled_at_capacity = false;
+        for shape in SHAPES {
+            for page_box in boxes {
+                for settings in settings {
+                    for (seed, capacity) in [(1u32, 96usize), (2, 96), (3, 4), (4, 2)] {
+                        let mut fixture = shape(seed, 80, settings, page_box);
+                        let total = fixture.len;
+                        fixture.len = 0;
+                        let mut incremental = IncrementalIndex::new(page_box, capacity);
+                        for index in 0..total {
+                            fixture.len = index + 1;
+                            let (was_full, pulls) = (
+                                incremental.page_count == capacity && !incremental.overflowed,
+                                incremental.pulled,
+                            );
+                            incremental.append(&fixture, index);
+                            pulled_at_capacity |= was_full && incremental.pulled > pulls;
+                            incremental.assert_matches(
+                                &fixture,
+                                &format!("seed {seed} capacity {capacity} block {index}"),
+                            );
+                        }
+                        overflow_hit |= incremental.overflowed;
+                        pulled += incremental.pulled;
                     }
-                    overflow_hit |= incremental.overflowed;
                 }
             }
         }
@@ -4322,6 +4455,219 @@ mod tests {
             overflow_hit,
             "the grid must exercise the capacity-drop path"
         );
+        assert!(pulled > 50, "the grid must reach the break rules: {pulled}");
+        assert!(
+            pulled_at_capacity,
+            "a pull must land where the records run out"
+        );
+    }
+
+    /// The build seals a section at a page boundary and keeps appending, so
+    /// a page must not change once the page after it has opened.
+    #[test]
+    fn a_page_is_final_once_the_next_page_opens() {
+        for shape in SHAPES {
+            for seed in 30u32..36 {
+                let mut fixture = shape(seed, 120, TypeSettings::DEFAULT, PageBox::LANDSCAPE);
+                let total = fixture.len;
+                fixture.len = 0;
+                let mut incremental = IncrementalIndex::new(fixture.page_box, 96);
+                let mut settled: Vec<PageRecord> = Vec::new();
+                for index in 0..total {
+                    fixture.len = index + 1;
+                    incremental.append(&fixture, index);
+                    let closed = incremental.page_count.saturating_sub(1);
+                    assert_eq!(
+                        &incremental.pages[..settled.len()],
+                        &settled[..],
+                        "seed {seed} block {index}"
+                    );
+                    settled = incremental.pages[..closed].to_vec();
+                }
+                assert!(settled.len() > 2, "seed {seed} must turn pages");
+            }
+        }
+    }
+
+    /// One page of body lines in the landscape box, and the fixture pieces
+    /// the break-rule tests below build from.
+    fn body_lines_per_page() -> usize {
+        let page_box = PageBox::LANDSCAPE;
+        let advance = line_advance(TypeSettings::DEFAULT, TextRole::Body);
+        usize::try_from((page_box.bottom - page_box.top) / advance).unwrap()
+    }
+
+    fn page_blocks_of(paragraphs: &[(TextRole, usize)]) -> PageBlocks {
+        let mut fixture = PageBlocks {
+            roles: Vec::new(),
+            ends: Vec::new(),
+            breaks: Vec::new(),
+            settings: TypeSettings::DEFAULT,
+            page_box: PageBox::LANDSCAPE,
+            len: 0,
+        };
+        for &(role, lines) in paragraphs {
+            for line in 0..lines {
+                fixture.roles.push(role);
+                fixture.ends.push(line + 1 == lines);
+                fixture.breaks.push(false);
+                fixture.len += 1;
+            }
+        }
+        fixture
+    }
+
+    fn first_two_pages(fixture: &PageBlocks) -> (PageRecord, PageRecord) {
+        let (pages, _, page_count) = naive_page_index(fixture, 96);
+        assert!(page_count >= 2, "the fixture must turn a page");
+        for (page, expected) in pages.iter().take(page_count).enumerate() {
+            assert_eq!(page_record_at(fixture, page), *expected, "page {page}");
+        }
+        (page_record_at(fixture, 0), page_record_at(fixture, 1))
+    }
+
+    #[test]
+    fn widow_and_orphan_control_avoids_stranded_single_lines() {
+        use TextRole::Body;
+        let fits = body_lines_per_page();
+        assert!(fits >= 6, "the cases need a page of some lines");
+
+        // One slot is left when a three-line paragraph opens. Its first
+        // line would sit alone at the foot, so it opens the next page.
+        let fixture = page_blocks_of(&[(Body, fits - 1), (Body, 3)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), fits - 1, "orphan");
+        assert_eq!(usize::from(second.first_block), fits - 1, "orphan");
+        assert_eq!(second.block_count, 3, "orphan");
+
+        // A paragraph one line longer than the page would leave its last
+        // line alone at the head of the next. The line before goes along.
+        let fixture = page_blocks_of(&[(Body, fits + 1)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), fits - 1, "widow");
+        assert_eq!(second.block_count, 2, "widow");
+
+        // A three-line paragraph with two slots left: pulling its second
+        // line would leave the first alone, so the last line stays a widow.
+        let fixture = page_blocks_of(&[(Body, fits - 2), (Body, 3)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(
+            usize::from(first.block_count),
+            fits,
+            "no orphan for a widow"
+        );
+        assert_eq!(second.block_count, 1, "no orphan for a widow");
+
+        // A two-line paragraph split across the edge moves whole.
+        let fixture = page_blocks_of(&[(Body, fits - 1), (Body, 2)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), fits - 1, "two lines");
+        assert_eq!(second.block_count, 2, "two lines");
+
+        // A break between paragraphs, and one in the middle of a long
+        // paragraph, stay where they fall.
+        let fixture = page_blocks_of(&[(Body, fits), (Body, 3)]);
+        let (first, _) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), fits, "between paragraphs");
+        let fixture = page_blocks_of(&[(Body, fits + 3)]);
+        let (first, _) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), fits, "mid paragraph");
+
+        // A page that holds only a paragraph's opening line keeps it,
+        // because moving the line would leave the page empty.
+        let mut fixture = page_blocks_of(&[(Body, 3)]);
+        fixture.page_box.bottom =
+            fixture.page_box.top + line_advance(TypeSettings::DEFAULT, Body) + 2;
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!((first.block_count, second.block_count), (1, 1));
+    }
+
+    #[test]
+    fn keep_with_next_pulls_headings_onto_the_page_of_their_text() {
+        use TextRole::{Body, Heading2, Heading3};
+        let fits = body_lines_per_page();
+        let page_box = PageBox::LANDSCAPE;
+        let room = page_box.bottom - page_box.top;
+        let body = line_advance(TypeSettings::DEFAULT, Body);
+        // Body lines that leave room for `heading` lines of `role` and less
+        // than one more body line.
+        let filler = |role: TextRole, heading: i16| {
+            let heading_rows = heading * line_advance(TypeSettings::DEFAULT, role)
+                + paragraph_gap(role)
+                + paragraph_gap(Body);
+            let lines = usize::try_from((room - heading_rows) / body).unwrap();
+            assert!(lines >= 2 && lines < fits);
+            lines
+        };
+
+        // A heading that fits at the foot with no room for its text.
+        let lines = filler(Heading3, 1);
+        let fixture = page_blocks_of(&[(Body, lines), (Heading3, 1), (Body, 4)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), lines, "the heading left");
+        assert_eq!(usize::from(second.first_block), lines);
+        assert!(second.block_count >= 5, "and its paragraph follows it");
+
+        // A heading of two lines moves whole.
+        let lines = filler(Heading3, 2);
+        let fixture = page_blocks_of(&[(Body, lines), (Heading3, 2), (Body, 4)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), lines, "both heading lines");
+        assert_eq!(usize::from(second.first_block), lines);
+
+        // A heading, then one line of its paragraph, then the edge: the
+        // orphan moves and takes the heading with it.
+        let lines = filler(Heading3, 1) - 1;
+        let fixture = page_blocks_of(&[(Body, lines), (Heading3, 1), (Body, 4)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), lines, "heading and orphan");
+        assert_eq!(usize::from(second.first_block), lines);
+
+        // A major heading under another opens its page, so it has nothing
+        // above it to stay with and the page keeps it.
+        let lines = filler(Heading2, 1);
+        let mut fixture = page_blocks_of(&[(Heading2, 1), (Body, fits)]);
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(first.first_block, 0, "a heading that opens the page stays");
+        assert!(first.block_count > 1);
+        assert_eq!(first.block_count + second.block_count, 1 + fits as u16);
+
+        // A forced break moves nothing.
+        fixture = page_blocks_of(&[(Body, lines), (Heading3, 1), (Heading2, 1), (Body, 2)]);
+        fixture.breaks[lines + 1] = true;
+        let (first, second) = first_two_pages(&fixture);
+        assert_eq!(usize::from(first.block_count), lines + 1, "forced break");
+        assert_eq!(usize::from(second.first_block), lines + 1);
+    }
+
+    /// A paragraph-end mark that arrives after its line was placed can make
+    /// the line a widow. The cursor places the line again, and the caller
+    /// rebuilds the records to match a full walk.
+    #[test]
+    fn a_late_paragraph_end_mark_pulls_the_line_before_a_widow() {
+        let fits = body_lines_per_page();
+        let mut fixture = page_blocks_of(&[(TextRole::Body, fits + 1)]);
+        fixture.ends[fits] = false;
+        fixture.len = 0;
+        let mut incremental = IncrementalIndex::new(fixture.page_box, 96);
+        for index in 0..=fits {
+            fixture.len = index + 1;
+            incremental.append(&fixture, index);
+        }
+        assert_eq!(incremental.pages[1].block_count, 1, "not yet a last line");
+        fixture.ends[fits] = true;
+        incremental.mark_last_grew(&fixture, fits);
+        assert_eq!(incremental.remarked, 1);
+        assert_eq!(usize::from(incremental.pages[0].block_count), fits - 1);
+        assert_eq!(incremental.pages[1].block_count, 2);
+        incremental.assert_matches(&fixture, "late widow");
+        // The cursor goes on from where a full walk would be.
+        fixture.roles.push(TextRole::Body);
+        fixture.ends.push(true);
+        fixture.breaks.push(false);
+        fixture.len += 1;
+        incremental.append(&fixture, fits + 1);
+        incremental.assert_matches(&fixture, "after the late widow");
     }
 
     #[test]
@@ -4333,9 +4679,18 @@ mod tests {
         // not ink, so the mark can never move the block; what it changes is
         // where the next block is placed, which the oracle check covers.
         let mut gapped_mark_hit = false;
-        for page_box in [PageBox::LANDSCAPE, PageBox::PORTRAIT] {
+        let mut remarked = 0usize;
+        for (shape, page_box) in SHAPES
+            .into_iter()
+            .enumerate()
+            .flat_map(|shape| [PageBox::LANDSCAPE, PageBox::PORTRAIT].map(|page| (shape, page)))
+        {
+            // The first shape takes its marks at random. The second marks
+            // the lines that end its paragraphs, each one late.
+            let (random_marks, shape) = (shape.0 == 0, shape.1);
             for seed in 5u32..9 {
-                let mut fixture = synth_blocks(seed, 60, TypeSettings::DEFAULT, page_box);
+                let mut fixture = shape(seed, 60, TypeSettings::DEFAULT, page_box);
+                let ends = fixture.ends.clone();
                 // Roles with a real trailing gap make the flip change height.
                 let total = fixture.len;
                 for flag in fixture.ends.iter_mut() {
@@ -4348,7 +4703,12 @@ mod tests {
                     fixture.len = index + 1;
                     incremental.append(&fixture, index);
                     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    if (state >> 16) % 2 == 0 {
+                    let mark = if random_marks {
+                        (state >> 16) % 2 == 0
+                    } else {
+                        ends[index]
+                    };
+                    if mark {
                         let before = incremental.page_count;
                         fixture.ends[index] = true;
                         gapped_mark_hit |= paragraph_gap_after(&fixture, index) > 0;
@@ -4360,8 +4720,10 @@ mod tests {
                     }
                     incremental.assert_matches(&fixture, &format!("seed {seed} block {index}"));
                 }
+                remarked += incremental.remarked;
             }
         }
+        assert!(remarked > 0, "a mark must change a placement");
         assert!(
             gapped_mark_hit,
             "the sweep must include a mark on a role with a real trailing gap"
@@ -4481,9 +4843,12 @@ mod tests {
                 bottom: 96,
             },
         ];
-        for page_box in boxes {
+        for (shape, page_box) in SHAPES
+            .into_iter()
+            .flat_map(|shape| boxes.map(|page| (shape, page)))
+        {
             for seed in 20u32..24 {
-                let mut fixture = synth_blocks(seed, 60, TypeSettings::DEFAULT, page_box);
+                let mut fixture = shape(seed, 60, TypeSettings::DEFAULT, page_box);
                 let total = fixture.len;
                 for len in 0..=total {
                     fixture.len = len;
@@ -4526,8 +4891,11 @@ mod tests {
         // The carry path drops the flushed whole pages, rebases the
         // half-finished page's blocks to the front, and full-rebuilds; the
         // appends that follow continue incrementally from the walk's cursor.
-        for seed in 10u32..14 {
-            let full = synth_blocks(seed, 70, TypeSettings::DEFAULT, PageBox::LANDSCAPE);
+        for (shape, seed) in SHAPES
+            .into_iter()
+            .flat_map(|shape| (10u32..14).map(move |seed| (shape, seed)))
+        {
+            let full = shape(seed, 70, TypeSettings::DEFAULT, PageBox::LANDSCAPE);
             let (pages, _, page_count) = naive_page_index(&full, 96);
             if page_count < 2 {
                 continue;
@@ -4548,7 +4916,7 @@ mod tests {
             incremental.assert_matches(&carried, &format!("seed {seed} post-carry rebuild"));
 
             // Keep appending after the rebuild.
-            let more = synth_blocks(seed ^ 0xa5a5, 30, full.settings, full.page_box);
+            let more = shape(seed ^ 0xa5a5, 30, full.settings, full.page_box);
             for index in 0..more.len {
                 carried.roles.push(more.roles[index]);
                 carried.ends.push(more.ends[index]);

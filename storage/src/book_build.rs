@@ -4870,13 +4870,8 @@ where
     /// index through the shared incremental cursor — O(1) per line.
     fn note_block_appended(&mut self) {
         let index = self.library.block_count() - 1;
-        let pages_before = self.library.page_count();
         self.page_overflowed |=
             layout::place_appended_block(self.library, &mut self.page_cursor, index);
-        if self.library.page_count() > pages_before {
-            // Set anchor offset for the newly opened page.
-            self.library.set_last_page_offset(self.line_offset);
-        }
     }
 
     /// Take `source_len` bytes of a word into the line in progress, and the
@@ -4895,14 +4890,15 @@ where
             .min(self.block_len);
     }
 
-    /// Bounded fix-up for `mark_last_block_paragraph_end`: the mark grows
-    /// the last block by its trailing paragraph gap after placement, so
-    /// re-place just that block. The gap is not charged against the page
-    /// edge, so the block stays put and the running `y` moves; a `NewPage`
-    /// answer is still mirrored, exactly as a full rebuild would.
+    /// Place the last block again after `mark_last_block_paragraph_end`
+    /// grows it by its paragraph gap. A mark that makes the block a widow
+    /// rebuilds the page index.
     fn note_last_block_grew(&mut self, index: usize) {
-        self.page_overflowed |=
-            layout::replace_last_block(self.library, &mut self.page_cursor, index);
+        if let Some(overflowed) =
+            layout::replace_last_block(self.library, &mut self.page_cursor, index)
+        {
+            self.page_overflowed = overflowed;
+        }
     }
 
     fn reset_page_cursor(&mut self) {
@@ -6305,9 +6301,8 @@ where
             let changed = count > 0 && !sink.library.block_paragraph_end[count - 1];
             sink.library.mark_last_block_paragraph_end();
             if changed {
-                // Height-only change: the trailing paragraph gap grew the
-                // last block after it was placed, so re-place just that
-                // block instead of rebuilding the whole page index.
+                // The mark grew the last block after it was placed and
+                // may have made it a widow, so place that block again.
                 sink.note_last_block_grew(count - 1);
             }
         }

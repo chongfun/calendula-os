@@ -1214,6 +1214,35 @@ before the cursor followed it, which had charged the gap and placed such a
 heading a page late. Layout v21 retires lines measured with a Regular fallback
 for unknown style-marker codes, since drawing retains the running face.
 
+A block that overflows can take blocks from the foot of the page along, so the
+page ends early (`BlockPlacement::NewPage { pulled }`). There are three cases.
+An orphan: the block continues a paragraph whose opening line is the last on
+the page, and that line moves too. A widow: the block is a paragraph's last
+line, and the line before it moves too, unless that would leave the
+paragraph's opening line alone. A stranded heading: heading lines at the foot
+of the page, after those moves, go with the text they introduce. The moved
+blocks and the new one must fit a fresh page, and the page that closes must
+keep a block that is not a heading, or nothing moves. A forced break moves
+nothing. Only single lines of body or quote text count as paragraph lines, so
+a host fixture's whole-paragraph blocks are moved only as the text under a
+heading. A figure's caption is stored as an ordinary paragraph, so no rule
+keeps it with its image.
+
+The cursor decides this as it places the block and does not read later blocks. The
+build stays incremental: a page is final once the next page opens, so a
+section still seals at a page boundary, and a walk of one section's blocks
+arrives at the records the build wrote. A pull does
+not cross a section start, because the page that closes is always in the same
+arena as the block that closes it. A page takes its offset from its first
+block (`layout::place_appended_block`), which is an earlier line after a pull.
+One input arrives late. The builder marks a paragraph's end after the line is
+placed when the paragraph ends on an empty line in hand. That mark can make
+the placed line a widow, so `PageIndexCursor::replace_last_block` decides
+again from the state it kept, and a changed answer rebuilds the
+section's page index with the full walk. If the line was carried into a new
+section before the mark arrived, the line before it is already sealed and the
+widow stays. Layout v29 retires indexes from before these rules.
+
 Each section header carries a `font_config` that packs `READER_LAYOUT_VERSION`
 with the type size and spacing it was paginated under. A loaded section whose
 version or size no longer matches is invalid and forces a rebuild, so bumping

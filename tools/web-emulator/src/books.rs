@@ -11,8 +11,8 @@ use display::font::{FontStyle, TypeSettings};
 use proto::cache::{BlockRecord, PageRecord};
 use proto::text::{TextAlign, TextRole};
 use ui::reading::{
-    block_first_line_indent, block_height, block_ink_height, body_font, wrapped_line_count,
-    PageBox, ReadingBlocks,
+    block_first_line_indent, body_font, wrapped_line_count, BlockPlacement, PageBox,
+    PageIndexCursor, ReadingBlocks,
 };
 
 pub struct BookSource {
@@ -234,45 +234,40 @@ impl BookStore {
         }
     }
 
-    /// The firmware's page walk (`reader_layout::rebuild_page_index`):
-    /// ink-height fit against the page bottom, forced breaks honored, and
-    /// the chapter list resolved to the page its heading lands on.
+    /// Paginate with the cursor the firmware drives
+    /// (`ui::reading::PageIndexCursor`), so the break rules here are the
+    /// device's. Resolve each chapter to the page its heading lands on,
+    /// which is the next page when its text pulls it along.
     fn paginate(&mut self, chapter_blocks: &[usize]) {
-        self.pages.clear();
-        if self.blocks.is_empty() {
-            return;
-        }
-        let page_box = PageBox::for_portrait(self.portrait);
-        let mut first_block = 0usize;
-        let mut block_count = 0usize;
-        let mut y = page_box.top;
-        let mut chapter_cursor = 0usize;
-
+        let mut cursor = PageIndexCursor::start(self.page_box());
+        let mut pages: Vec<PageRecord> = Vec::new();
         for index in 0..self.blocks.len() {
-            let height = block_height(self, index);
-            let new_page = (y + block_ink_height(self, index) > page_box.bottom
-                || self.blocks[index].page_break_before)
-                && y > page_box.top;
-            if new_page {
-                self.pages.push(PageRecord {
-                    first_block: first_block as u16,
-                    block_count: block_count as u16,
-                });
-                first_block = index;
-                block_count = 0;
-                y = page_box.top;
+            let pulled = match cursor.place_next_block(self, index) {
+                BlockPlacement::NewPage { pulled } => Some(pulled),
+                BlockPlacement::SamePage if pages.is_empty() => Some(0),
+                BlockPlacement::SamePage => None,
+            };
+            match (pulled, pages.last_mut()) {
+                (None, Some(page)) => page.block_count += 1,
+                (pulled, closing) => {
+                    let pulled = pulled.unwrap_or(0);
+                    if let Some(closing) = closing {
+                        closing.block_count = closing.block_count.saturating_sub(pulled);
+                    }
+                    pages.push(PageRecord {
+                        first_block: (index as u16).saturating_sub(pulled),
+                        block_count: pulled + 1,
+                    });
+                }
             }
-            if chapter_cursor < chapter_blocks.len() && chapter_blocks[chapter_cursor] == index {
-                self.chapters[chapter_cursor].start_page = self.pages.len() as u16;
-                chapter_cursor += 1;
-            }
-            block_count += 1;
-            y += height;
         }
-        self.pages.push(PageRecord {
-            first_block: first_block as u16,
-            block_count: block_count as u16,
-        });
+        for (chapter, &block) in self.chapters.iter_mut().zip(chapter_blocks) {
+            let page = pages
+                .iter()
+                .rposition(|page| usize::from(page.first_block) <= block);
+            chapter.start_page = page.unwrap_or(0) as u16;
+        }
+        self.pages = pages;
     }
 }
 

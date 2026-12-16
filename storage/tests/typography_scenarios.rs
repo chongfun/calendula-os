@@ -167,3 +167,128 @@ fn a_section_s_first_paragraph_remembers_the_break_before_it() {
         "the book has to open sections both ways: {flush} flush, {indented} indented"
     );
 }
+
+/// Count the resident pages and the ones that end early, with room left
+/// for the block that opens the next. Panics on a page that strands a
+/// heading or a line.
+fn check_resident_breaks(store: &ReaderStore, when: &str) -> (usize, usize) {
+    let is_heading = |index: usize| {
+        store.block(index).is_some_and(|record| {
+            matches!(
+                record.role,
+                TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+            )
+        })
+    };
+    let is_body = |index: usize| {
+        store
+            .block(index)
+            .is_some_and(|record| record.role == TextRole::Body && !record.is_image())
+    };
+    let opens = |index: usize| index == 0 || store.paragraph_end(index - 1);
+    let page_box = store.page_box();
+    let pages = store.page_count();
+    let mut early = 0;
+    for page in 0..pages {
+        let first = store.page_first_block(page);
+        assert_eq!(
+            store.page_anchor(page).map(|anchor| anchor.offset),
+            store.block_offset(first),
+            "{when}: page {page} opens where its first line does"
+        );
+        if page > 0 && is_body(first) && is_body(first - 1) {
+            let widow = store.paragraph_end(first) && !store.paragraph_end(first - 1);
+            // A three-line paragraph keeps its widow: the line before it
+            // would leave the opening line alone.
+            let excused = first >= 2 && opens(first - 2);
+            assert!(
+                !widow || excused,
+                "{when}: page {page} opens on a paragraph's last line, {:?}",
+                store.block_text(first)
+            );
+        }
+        if page + 1 == pages {
+            // The section's last page ends where the section does.
+            continue;
+        }
+        let end = store.page_first_block(page + 1);
+        let last = end - 1;
+        assert!(
+            !is_heading(last),
+            "{when}: page {page} ends on a heading, {:?}",
+            store.block_text(last)
+        );
+        assert!(
+            !(is_body(last) && opens(last) && !store.paragraph_end(last)),
+            "{when}: page {page} ends on a paragraph's opening line, {:?}",
+            store.block_text(last)
+        );
+        let used: i16 = (first..end)
+            .map(|index| ui::reading::block_height(store, index))
+            .sum();
+        if page_box.top + used + ui::reading::block_ink_height(store, end) <= page_box.bottom {
+            early += 1;
+        }
+    }
+    (pages, early)
+}
+
+/// A built book does not strand a heading at the foot of a page or a
+/// single line of a paragraph at a page edge, in any section. The pages
+/// read back from the card are the pages the build laid.
+#[test]
+fn built_pages_strand_no_heading_and_no_single_line() {
+    const BOOK: &str = "Breaks.epub";
+    // Paragraphs of one to eight lines, a heading before every seventh.
+    let mut body = String::new();
+    let mut state = 7u32;
+    for number in 0..900 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        if number % 7 == 3 {
+            body.push_str(&format!("<h3>Heading {number}</h3>"));
+        }
+        let words = 6 + (state >> 16) as usize % 150;
+        body.push_str(&format!("<p>{}</p>", short_words("Opening", words)));
+    }
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Breaks", &body, 13),
+    );
+
+    let walk = |device: &mut Device, button: Button, when: &str| {
+        let mut section_start = device.store.current_section_start_page;
+        let (mut sections, mut pages, mut early) = (1, 0, 0);
+        let first = check_resident_breaks(&device.store, when);
+        pages += first.0;
+        early += first.1;
+        for _ in 0..600 {
+            device.press(button);
+            if device.store.current_section_start_page == section_start {
+                continue;
+            }
+            section_start = device.store.current_section_start_page;
+            let seen = check_resident_breaks(&device.store, when);
+            sections += 1;
+            pages += seen.0;
+            early += seen.1;
+        }
+        (sections, pages, early)
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device, BOOK);
+    let built = walk(&mut device, Button::PageNext, "as built");
+    assert!(built.0 >= 3, "the book must span sections: {built:?}");
+    assert!(
+        built.2 * 5 >= built.1,
+        "the rules must end pages early often: {built:?}"
+    );
+
+    // Read back from the card, from the place the walk reached.
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device, BOOK);
+    let loaded = walk(&mut device, Button::PagePrevious, "loaded from the cache");
+    assert!(loaded.0 >= 3, "the way back must span sections: {loaded:?}");
+    assert!(loaded.2 * 5 >= loaded.1, "{loaded:?}");
+}
