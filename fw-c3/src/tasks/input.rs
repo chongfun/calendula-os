@@ -4,7 +4,7 @@ use app_core::buttons::{
     classify, HardwareButton, PowerEdge, StableButton, StableEvent, NAV, PAGE,
 };
 use embassy_futures::select::select;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcPin};
 use esp_hal::gpio::Input;
 #[cfg(not(feature = "device-x3"))]
@@ -60,6 +60,14 @@ const XPD_SAR_FORCE_ON: u8 = 0b11;
 /// upstream's value (marigold-os 49acfdd9), tried there on the X4 only.
 /// The code spins for this wait, because a timer round trip costs more.
 const SAR_SETTLE_US: u32 = 10;
+/// Longest wait for one conversion. Upstream puts a conversion at 10 to
+/// 15 us, so only a stalled ADC reaches this.
+const ADC_CONVERSION_TIMEOUT_US: u64 = 500;
+/// Stands in for a ladder reading the ADC did not deliver. It lies above
+/// every band, so it classifies as no button. 0 would classify as Next.
+const LADDER_NO_READING: u16 = u16::MAX;
+/// Limits the stalled-conversion log line to one a boot.
+static ADC_STALL_LOGGED: AtomicBool = AtomicBool::new(false);
 /// Set when the Wi-Fi session starts. That session ends in a reset, so
 /// nothing clears this.
 static RADIO_UP: AtomicBool = AtomicBool::new(false);
@@ -163,7 +171,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         }
         battery_ticks = (battery_ticks + 1) % BATTERY_SAMPLE_TICKS;
         let (battery_mv, raw_percent, aux, battery_valid) = battery;
-        let (nav, page) = sample_ladders(&mut adc, &mut pins).await;
+        let (nav, page) = sample_ladders(&mut adc, &mut pins);
         let sample = RawSample { aux, nav, page };
         if RAW_LOG_ENABLED {
             raw_log_ticks = raw_log_ticks.wrapping_add(1);
@@ -217,7 +225,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let nav_reading = classify(sample.nav, NAV);
         let nav = if nav_stable.starts_press(nav_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(read_adc(&mut adc, &mut pins.nav_pin).await, NAV);
+            let again = classify(sample_one_pin(&mut adc, &mut pins.nav_pin), NAV);
             nav_stable.confirm(nav_reading, again)
         } else {
             nav_stable.update(nav_reading)
@@ -229,7 +237,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let page_reading = classify(sample.page, PAGE);
         let page = if page_stable.starts_press(page_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(read_adc(&mut adc, &mut pins.page_pin).await, PAGE);
+            let again = classify(sample_one_pin(&mut adc, &mut pins.page_pin), PAGE);
             page_stable.confirm(page_reading, again)
         } else {
             page_stable.update(page_reading)
@@ -558,37 +566,70 @@ pub(crate) fn hand_sar_to_radio() {
 }
 
 /// Reads both ladders in one powered burst.
-async fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) {
+fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) {
     sar_adc_power_on();
-    let nav = read_adc_powered(adc, &mut pins.nav_pin).await;
-    let page = read_adc_powered(adc, &mut pins.page_pin).await;
+    let nav = read_adc_blocking(adc, &mut pins.nav_pin);
+    let page = read_adc_blocking(adc, &mut pins.page_pin);
     sar_adc_power_off();
-    (nav, page)
+    (
+        nav.unwrap_or(LADDER_NO_READING),
+        page.unwrap_or(LADDER_NO_READING),
+    )
 }
 
-/// Reads one pin, powering the front end for just that conversion.
+/// Reads one ladder pin, powering the front end for just that conversion.
+fn sample_one_pin<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
+where
+    P: esp_hal::analog::adc::AdcChannel,
+    CS: AdcCalScheme<BoardAdc>,
+{
+    sar_adc_power_on();
+    let value = read_adc_blocking(adc, pin);
+    sar_adc_power_off();
+    value.unwrap_or(LADDER_NO_READING)
+}
+
+/// Reads the X4 battery pin, powering the front end for just that
+/// conversion. It does not yield, and is `async` only because `read_power`
+/// awaits it. A stalled ADC reads as 0.
+#[cfg(not(feature = "device-x3"))]
 async fn read_adc<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
 where
     P: esp_hal::analog::adc::AdcChannel,
     CS: AdcCalScheme<BoardAdc>,
 {
     sar_adc_power_on();
-    let value = read_adc_powered(adc, pin).await;
+    let value = read_adc_blocking(adc, pin);
     sar_adc_power_off();
-    value
+    value.unwrap_or(0)
 }
 
-/// Runs one conversion. The caller has powered the front end.
-async fn read_adc_powered<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
+/// Runs one conversion and spins until it is done, since a timer round trip
+/// costs more than the conversion. The caller has powered the front end.
+/// Returns `None` if the ADC has not finished after
+/// [`ADC_CONVERSION_TIMEOUT_US`].
+fn read_adc_blocking<P, CS>(
+    adc: &mut BoardAdcDriver,
+    pin: &mut AdcPin<P, BoardAdc, CS>,
+) -> Option<u16>
 where
     P: esp_hal::analog::adc::AdcChannel,
     CS: AdcCalScheme<BoardAdc>,
 {
+    let deadline = Instant::now() + Duration::from_micros(ADC_CONVERSION_TIMEOUT_US);
     loop {
+        // Read the clock before the ADC, so a conversion that finished
+        // while this task was preempted past the deadline still counts.
+        let timed_out = Instant::now() >= deadline;
         match adc.read_oneshot(pin) {
-            Ok(value) => return value,
-            Err(nb::Error::WouldBlock) => Timer::after_micros(50).await,
-            Err(_) => return 0,
+            Ok(value) => return Some(value),
+            Err(nb::Error::WouldBlock) if !timed_out => core::hint::spin_loop(),
+            Err(_) => {
+                if !ADC_STALL_LOGGED.swap(true, Ordering::Relaxed) {
+                    esp_println::println!("input: adc conversion timed out");
+                }
+                return None;
+            }
         }
     }
 }

@@ -402,7 +402,10 @@ sampling burst. esp-hal's `Adc::new` leaves `APB_SARADC.CTRL.XPD_SAR_FORCE`
 forced on, so the task forces it off when it starts. Each burst is power on,
 a 10 us settle, the conversions and power off, so the front end is off
 through every light sleep. A Wi-Fi session hands it to the hardware state
-machine instead, so the radio's own use of the SAR is not blocked.
+machine instead, so the radio's own use of the SAR is not blocked. The task
+spins for each conversion, which takes less time than a timer round trip, and
+gives up after 500 us. If a ladder read times out, the task treats it as no
+button.
 
 Light sleep pauses the SYSTIMER backing `embassy_time::Instant` and the TIMG0
 RTOS alarm. After waking, the hook measures RTC elapsed microseconds, advances
