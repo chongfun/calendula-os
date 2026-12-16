@@ -16,7 +16,23 @@ use support::{epub, Card, Device};
 use ui::app_render::ui_orientation;
 use ui::render::{settings_preview_bounds, settings_preview_type, SettingsPreviewBounds};
 
-fn build_synthetic_font_pack(name: &str, identity: u64, oversized: bool) -> Vec<u8> {
+#[derive(Clone, Copy)]
+enum SyntheticGlyphs {
+    Normal,
+    Oversized,
+    Tall,
+    Blank,
+}
+
+fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs) -> Vec<u8> {
+    let oversized = matches!(glyphs, SyntheticGlyphs::Oversized);
+    let tall = matches!(glyphs, SyntheticGlyphs::Tall);
+    let blank = matches!(glyphs, SyntheticGlyphs::Blank);
+    let (medium_height, medium_baseline) = match glyphs {
+        SyntheticGlyphs::Oversized => (250, 220),
+        SyntheticGlyphs::Tall => (36, 30),
+        _ => (26, 20),
+    };
     let specs: &[(u8, u8, u8, u8, u8)] = &[
         // (size_px, style, line_height, baseline, glyph_fill)
         (
@@ -29,15 +45,15 @@ fn build_synthetic_font_pack(name: &str, identity: u64, oversized: bool) -> Vec<
         (
             FONT_PACK_SIZE_MEDIUM,
             FONT_PACK_FACE_REGULAR,
-            if oversized { 250 } else { 26 },
-            if oversized { 220 } else { 20 },
+            medium_height,
+            medium_baseline,
             0xFF,
         ),
         (
             FONT_PACK_SIZE_MEDIUM,
             FONT_PACK_FACE_BOLD,
-            if oversized { 250 } else { 26 },
-            if oversized { 220 } else { 20 },
+            medium_height,
+            medium_baseline,
             0xDB,
         ),
         (
@@ -78,6 +94,8 @@ fn build_synthetic_font_pack(name: &str, identity: u64, oversized: bool) -> Vec<
                 let w = ((size_px / 2) + (code % 3)).min(16);
                 let h = if oversized {
                     220
+                } else if tall && size_px == FONT_PACK_SIZE_MEDIUM {
+                    30
                 } else {
                     (size_px * 2 / 3).max(8)
                 };
@@ -88,7 +106,9 @@ fn build_synthetic_font_pack(name: &str, identity: u64, oversized: bool) -> Vec<
             let offset_in_face = face_bitmap_len;
             for r in 0..usize::from(height) {
                 for _ in 0..row_bytes {
-                    let pattern = if r.is_multiple_of(2) {
+                    let pattern = if blank {
+                        0
+                    } else if r.is_multiple_of(2) {
                         fill
                     } else {
                         !fill | 0x81
@@ -221,7 +241,7 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
     card.make_short_folder("READER/FONTS");
     card.put_short(
         "READER/FONTS/CUSTOM.FNT",
-        &build_synthetic_font_pack("CustomSpec", 0x1234_5678_9ABC_DEF0, false),
+        &build_synthetic_font_pack("CustomSpec", 0x1234_5678_9ABC_DEF0, SyntheticGlyphs::Normal),
     );
 
     let mut device = Device::wake(&card);
@@ -405,7 +425,7 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
     // Oversized custom pack whose glyphs exceed the preview box restores built-in fallback.
     card.put_short(
         "READER/FONTS/CUSTOM.FNT",
-        &build_synthetic_font_pack("TooTall", 0x9999_0000_0000_0001, true),
+        &build_synthetic_font_pack("TooTall", 0x9999_0000_0000_0001, SyntheticGlyphs::Oversized),
     );
     let mut device_tall = Device::wake(&card);
     device_tall.press(Button::Next); // Settings
@@ -439,7 +459,8 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
     let card = Card::blank();
     card.make_short_folder("READER");
     card.make_short_folder("READER/FONTS");
-    let mut pack = build_synthetic_font_pack("TooWide", 0x1234_5678_9ABC_DEF1, false);
+    let mut pack =
+        build_synthetic_font_pack("TooWide", 0x1234_5678_9ABC_DEF1, SyntheticGlyphs::Normal);
     // Give every ASCII glyph in every face the maximum representable advance.
     // The first word is wider than either panel even with a normal bitmap.
     let face_count = u16::from_le_bytes([pack[20], pack[21]]) as usize;
@@ -483,6 +504,79 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
 }
 
 #[test]
+fn overlapping_or_blank_custom_preview_restores_fallback() {
+    for (name, glyphs, expect_partial_ink) in [
+        ("Tall", SyntheticGlyphs::Tall, true),
+        ("Blank", SyntheticGlyphs::Blank, false),
+    ] {
+        let card = Card::blank();
+        card.make_short_folder("READER");
+        card.make_short_folder("READER/FONTS");
+        card.put_short(
+            "READER/FONTS/CUSTOM.FNT",
+            &build_synthetic_font_pack(name, 0x1234_5678_9ABC_DEF2, glyphs),
+        );
+        let mut device = Device::wake(&card);
+        device.press(Button::Next);
+        device.press(Button::Confirm);
+        device.press(Button::Confirm);
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+        assert_eq!(device.app.font_size, FontSize::Medium);
+        device.app.line_spacing = LineSpacing::Compact;
+        let req = device.app.render_request(RenderKind::Page);
+        assert!(storage::views::settings_custom_preview_on_card(
+            req,
+            &device.store
+        ));
+        let bounds =
+            settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+                .expect("portrait Settings bounds");
+        let mut metrics = MetricCache::new();
+        let mut partial = Framebuffer::new();
+        storage::views::render(&mut partial, req, &device.store);
+        let outcome = card.session(|root| {
+            draw_settings_preview(
+                root,
+                &mut partial,
+                &device.store,
+                &mut metrics,
+                settings_preview_type(req),
+                bounds,
+            )
+        });
+        assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear, "{name}");
+        assert_eq!(
+            has_black_pixel_in_rows(&partial, bounds.clip_top(), bounds.bottom + 1),
+            expect_partial_ink,
+            "{name}: the tall pack must fail after drawing its first line, the blank pack must draw no ink"
+        );
+        let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+        assert_eq!(custom.bytes(), fallback.bytes(), "{name}: restore fallback");
+
+        if matches!(glyphs, SyntheticGlyphs::Tall) {
+            // Thirty-pixel glyphs overlap at a Compact baseline advance of
+            // 25 px, but fit at Relaxed's 31 px without changing the spacing.
+            device.app.line_spacing = LineSpacing::Relaxed;
+            let req = device.app.render_request(RenderKind::Page);
+            storage::views::render(&mut partial, req, &device.store);
+            let outcome = card.session(|root| {
+                draw_settings_preview(
+                    root,
+                    &mut partial,
+                    &device.store,
+                    &mut metrics,
+                    settings_preview_type(req),
+                    bounds,
+                )
+            });
+            assert_eq!(outcome, CustomPreviewOutcome::Drawn);
+            let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+            assert_ne!(custom.bytes(), fallback.bytes());
+        }
+    }
+}
+
+#[test]
 fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_position() {
     let card = Card::blank();
     card.put("BOOKS/Novel.epub", &epub("Novel", 3, 7));
@@ -497,6 +591,10 @@ fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_positi
     let saved_page = device.app.page;
     assert!(saved_page > 0, "expected reader to advance past page 0");
     let saved_book_id = device.app.book_id;
+    let saved_anchor = device
+        .store
+        .anchor_for_global_page(saved_page)
+        .expect("the original page has a logical anchor");
 
     // Return Home (first Back summons the portrait sheet; second Back leaves Reading),
     // then enter Settings.
@@ -564,10 +662,15 @@ fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_positi
     assert_eq!(device.app.line_spacing, LineSpacing::Relaxed);
     assert_eq!(device.app.alignment, Alignment::Left);
     assert_eq!(device.app.page_layout, Some(device.app.layout_stamp()));
-    assert!(
-        device.app.page > 0,
-        "reopening after Settings relayout must preserve the saved reading place (got page {})",
-        device.app.page
+    assert_ne!(
+        device.app.page, saved_page,
+        "the fixture must reflow to a different page number to catch a stale page restore"
+    );
+    assert!(device.store.holds_global_page(device.app.page));
+    assert_eq!(
+        device.store.resident_page_containing(saved_anchor),
+        Some(device.store.local_page_for_global(device.app.page)),
+        "the reflowed page must contain the pre-relayout content anchor"
     );
 
     // Cold wake also preserves both the new Settings and the reading position.
@@ -580,5 +683,10 @@ fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_positi
     assert_eq!(woken.app.alignment, Alignment::Left);
     woken.press(Button::Confirm);
     assert_eq!(woken.app.view, AppView::Reading);
-    assert!(woken.app.page > 0);
+    assert!(woken.store.holds_global_page(woken.app.page));
+    assert_eq!(
+        woken.store.resident_page_containing(saved_anchor),
+        Some(woken.store.local_page_for_global(woken.app.page)),
+        "the cold-wake page must contain the pre-relayout content anchor"
+    );
 }

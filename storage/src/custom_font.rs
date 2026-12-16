@@ -253,15 +253,16 @@ pub enum CustomPreviewOutcome {
     NotDrawn,
     /// Preview was cleared and drawn using `CUSTOM.FNT`.
     Drawn,
-    /// Preview area was cleared, then an I/O or bounds failure prevented drawing;
-    /// caller should restore the built-in fallback.
+    /// Preview area was cleared, but the pack could not draw a legible,
+    /// bounded passage; caller should restore the built-in fallback.
     FailedAfterClear,
 }
 
 /// Draw the portrait BezelKeys Settings preview paragraph using the SD
 /// `CUSTOM.FNT` pack inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
-/// the pack cannot be opened or returning `FailedAfterClear` on mid-draw I/O
-/// failure so the caller can restore the built-in fallback.
+/// the pack cannot be opened or returning `FailedAfterClear` if I/O fails
+/// or the preview would be illegible, so the caller can restore the built-in
+/// fallback.
 // Keep the temporary bitmap cache out of the caller's stack frame.
 #[inline(never)]
 pub fn draw_settings_preview<
@@ -313,6 +314,7 @@ where
     let mut baseline = bounds.top + advance.max(ascent);
     let mut cursor = 0usize;
     let mut lines_drawn = 0usize;
+    let mut previous_ink_bottom = None;
 
     loop {
         let Some(next) =
@@ -341,6 +343,11 @@ where
         {
             break;
         }
+        // The selected baseline advance must also separate adjacent glyph
+        // boxes, not just fit each line individually inside the preview.
+        if previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom) {
+            return CustomPreviewOutcome::FailedAfterClear;
+        }
         let is_last_line = next_cursor >= text.len();
         let drawn = font.draw_preview_line(
             fb,
@@ -355,6 +362,7 @@ where
             return CustomPreviewOutcome::FailedAfterClear;
         }
         lines_drawn += 1;
+        previous_ink_bottom = Some(baseline + line_down);
         baseline += advance;
         cursor = next_cursor;
         if cursor >= text.len() {
@@ -362,7 +370,12 @@ where
         }
     }
 
-    if lines_drawn > 0 {
+    // Successful bitmap reads alone do not establish that any ink was
+    // drawn: a pack may contain entirely blank glyphs.
+    if lines_drawn > 0
+        && (bounds.clip_top()..=bounds.bottom)
+            .any(|y| (bounds.left..bounds.right).any(|x| !fb.pixel(x as usize, y as usize)))
+    {
         CustomPreviewOutcome::Drawn
     } else {
         CustomPreviewOutcome::FailedAfterClear

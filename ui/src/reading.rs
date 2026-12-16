@@ -1793,6 +1793,16 @@ pub fn opening_line_style(text: &str) -> FontStyle {
 /// overlong word when nothing fits.
 pub fn next_wrapped_line(
     text: &str,
+    cursor: usize,
+    font: &'static BitmapFont,
+    x: i16,
+    max_x: i16,
+) -> Option<(usize, usize, usize)> {
+    next_wrapped_line_impl::<false>(text, cursor, font, x, max_x)
+}
+
+fn next_wrapped_line_impl<const BOUNDED: bool>(
+    text: &str,
     mut cursor: usize,
     font: &'static BitmapFont,
     x: i16,
@@ -1819,9 +1829,18 @@ pub fn next_wrapped_line(
         let word_end = scan;
         for ch in text[measured_to..word_end].chars() {
             ink.push_char(font, ch);
+            // Previews cannot draw an overlong word. Stop as soon as it
+            // overflows the measure, before a wide custom face could also
+            // overflow the reader's narrow ink coordinates.
+            if BOUNDED
+                && i32::from(x) + i32::from(ink.width()) + i32::from(READER_WRAP_SAFETY)
+                    > i32::from(max_x)
+            {
+                return (best_end != cursor).then_some((cursor, best_end, best_next));
+            }
         }
         measured_to = word_end;
-        if x + ink.width() + READER_WRAP_SAFETY > max_x {
+        if !BOUNDED && x + ink.width() + READER_WRAP_SAFETY > max_x {
             if best_end == cursor {
                 return Some((word_start, word_end, word_end));
             }
@@ -2344,7 +2363,7 @@ pub fn draw_preview_paragraph(
     let mut lines_drawn = 0usize;
 
     while let Some((line_start, line_end, next_cursor)) =
-        next_wrapped_line(text, cursor, font, left, right)
+        next_wrapped_line_impl::<true>(text, cursor, font, left, right)
     {
         let line = &text[line_start..line_end];
         let (line_up, line_down) = line_vertical_extents(font, line);
@@ -2396,6 +2415,80 @@ fn draw_justified_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_rejects_overwide_words_in_both_alignments() {
+        let mut fb = Framebuffer::new();
+        let mut reference = Framebuffer::new();
+        for alignment in [
+            display::font::Alignment::Left,
+            display::font::Alignment::Justified,
+        ] {
+            let settings = TypeSettings {
+                alignment,
+                ..TypeSettings::DEFAULT
+            };
+            fb.clear(true);
+            reference.clear(true);
+            assert_eq!(
+                draw_preview_paragraph(&mut fb, "Extraordinarily", settings, 40, 100, 20, 160, 20),
+                0
+            );
+            assert_eq!(
+                fb.bytes(),
+                reference.bytes(),
+                "{alignment:?}: no overwide ink"
+            );
+
+            assert_eq!(
+                draw_preview_paragraph(
+                    &mut fb,
+                    "A Extraordinarily",
+                    settings,
+                    40,
+                    100,
+                    20,
+                    160,
+                    20
+                ),
+                1
+            );
+            assert_eq!(
+                draw_preview_paragraph(&mut reference, "A", settings, 40, 100, 20, 160, 20),
+                1
+            );
+            assert_eq!(
+                fb.bytes(),
+                reference.bytes(),
+                "{alignment:?}: keep only the fitting line"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_wrap_rejects_wide_custom_advances_before_narrowing() {
+        static WIDE: BitmapFont = BitmapFont {
+            codepoints: &[b'A' as u16],
+            line_height: 26,
+            baseline: 20,
+            metrics: &[display::font::GlyphMetric {
+                offset: 0,
+                len: 1,
+                width: 1,
+                height: 1,
+                x_offset: 0,
+                y_offset: -1,
+                advance_fp: u16::MAX,
+            }],
+            bitmap: &[0x80],
+            kerning: &[],
+        };
+        // The complete word exceeds even i16::MAX pixels of advance.
+        assert_eq!(
+            next_wrapped_line_impl::<true>("AAAAAAAAAAAAAAAAAAAA", 0, &WIDE, 40, 440),
+            None
+        );
+    }
 
     /// The slack a justified line cannot divide evenly must be spread across
     /// it, not spent on the first gaps.

@@ -2281,7 +2281,8 @@ The firmware now has the e-reader surfaces as explicit app state:
   last row and the bottom key strip renders a fixed preview passage in the
   selected reading typeface, size, weight, line spacing, and alignment
   (drawing SD `CUSTOM.FNT` when selected and falling back to built-in faces
-  without opening the active book).
+  if the pack cannot produce a bounded, nonblank preview with nonoverlapping
+  lines, without opening the active book).
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 
