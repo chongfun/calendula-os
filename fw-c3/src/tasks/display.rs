@@ -451,6 +451,18 @@ pub async fn run(
                     )
                 {
                     crate::views::render(fb, request, sd_library);
+                    if !sync_session.active()
+                        && crate::views::settings_custom_preview_on_card(request, sd_library)
+                    {
+                        render_settings_custom_preview_from_card(
+                            &mut epd,
+                            &mut sd_cs,
+                            fb,
+                            request,
+                            sd_library,
+                            font_metrics,
+                        );
+                    }
                 }
                 let layout_ms = layout_start.elapsed().as_millis();
 
@@ -1423,6 +1435,26 @@ fn render_reader_from_card(
         );
     })
     .is_ok()
+}
+
+#[inline(never)]
+fn render_settings_custom_preview_from_card(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+) {
+    let _ = crate::sd_session::with_root(epd, sd_cs, |root| {
+        crate::views::overlay_settings_custom_preview_from_root(
+            fb,
+            request,
+            sd_library,
+            font_metrics,
+            root,
+        );
+    });
 }
 
 /// Power acknowledgements get a bounded-wait send instead of a silent

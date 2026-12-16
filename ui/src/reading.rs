@@ -1793,6 +1793,16 @@ pub fn opening_line_style(text: &str) -> FontStyle {
 /// overlong word when nothing fits.
 pub fn next_wrapped_line(
     text: &str,
+    cursor: usize,
+    font: &'static BitmapFont,
+    x: i16,
+    max_x: i16,
+) -> Option<(usize, usize, usize)> {
+    next_wrapped_line_impl::<false>(text, cursor, font, x, max_x)
+}
+
+fn next_wrapped_line_impl<const BOUNDED: bool>(
+    text: &str,
     mut cursor: usize,
     font: &'static BitmapFont,
     x: i16,
@@ -1819,9 +1829,18 @@ pub fn next_wrapped_line(
         let word_end = scan;
         for ch in text[measured_to..word_end].chars() {
             ink.push_char(font, ch);
+            // Previews cannot draw an overlong word. Stop as soon as it
+            // overflows the measure, before a wide custom face could also
+            // overflow the reader's narrow ink coordinates.
+            if BOUNDED
+                && i32::from(x) + i32::from(ink.width()) + i32::from(READER_WRAP_SAFETY)
+                    > i32::from(max_x)
+            {
+                return (best_end != cursor).then_some((cursor, best_end, best_next));
+            }
         }
         measured_to = word_end;
-        if x + ink.width() + READER_WRAP_SAFETY > max_x {
+        if !BOUNDED && x + ink.width() + READER_WRAP_SAFETY > max_x {
             if best_end == cursor {
                 return Some((word_start, word_end, word_end));
             }
@@ -2194,18 +2213,18 @@ pub fn draw_justified_wrapped_literata(
 /// there was one to give -- left-heavy traded for right-heavy. Half a gap of
 /// head start puts the lone wider gap of a remainder-1 line near the middle.
 ///
-/// The total is unchanged either way: `next` returns 1 exactly `remainder`
+/// The total is unchanged either way: `step` returns 1 exactly `remainder`
 /// times across `gap_count` calls, because `carry` gains `remainder` per call,
 /// sheds `gap_count` per carry, and starts below `gap_count`, so the line
 /// still ends where it did.
-struct GapSlack {
+pub struct GapSlack {
     remainder: i16,
     gap_count: i16,
     carry: i16,
 }
 
 impl GapSlack {
-    fn new(extra: i16, gap_count: usize) -> Self {
+    pub fn new(extra: i16, gap_count: usize) -> Self {
         let gap_count = gap_count.min(i16::MAX as usize) as i16;
         Self {
             remainder: if gap_count > 0 { extra % gap_count } else { 0 },
@@ -2214,7 +2233,7 @@ impl GapSlack {
         }
     }
 
-    fn next(&mut self) -> i16 {
+    pub fn step(&mut self) -> i16 {
         if self.gap_count <= 0 {
             return 0;
         }
@@ -2235,29 +2254,36 @@ impl GapSlack {
 /// verbatim, so a run of spaces is one gap made of several bytes. Counting
 /// the gaps and widening them have to agree on that or the line overruns its
 /// measured width, which is why both go through this predicate.
-fn closes_word_gap(bytes: &[u8], index: usize) -> bool {
+pub fn closes_word_gap(bytes: &[u8], index: usize) -> bool {
     bytes[index] == b' ' && bytes.get(index + 1).is_some_and(|next| *next != b' ')
 }
 
-fn draw_justified_line(
+fn line_vertical_extents(font: &BitmapFont, line: &str) -> (i16, i16) {
+    let mut max_up = 0i16;
+    let mut max_down = 0i16;
+    for ch in line.chars() {
+        let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+        let Some(metric) = font.metric(codepoint).or_else(|| font.metric(b'?' as u16)) else {
+            continue;
+        };
+        if metric.height == 0 {
+            continue;
+        }
+        max_up = max_up.max(-(metric.y_offset as i16));
+        max_down = max_down.max(metric.y_offset as i16 + metric.height as i16);
+    }
+    (max_up, max_down)
+}
+
+fn draw_line_with_extra(
     fb: &mut Framebuffer,
     font: &'static BitmapFont,
     line: &str,
     x: i16,
     baseline_y: i16,
-    max_x: i16,
-    is_last_line: bool,
+    gap_count: usize,
+    extra: i16,
 ) {
-    let gap_count = (0..line.len())
-        .filter(|index| closes_word_gap(line.as_bytes(), *index))
-        .count();
-    if is_last_line || gap_count == 0 {
-        draw_text(fb, font, line, x, baseline_y, false);
-        return;
-    }
-
-    let text_width = text_ink_width(font, line);
-    let extra = (max_x - x - READER_WRAP_SAFETY - text_width).max(0);
     let extra_per_gap = extra / gap_count as i16;
     // The pixels that do not divide evenly, spread across the line instead of
     // spent on the first gaps. Handing the remainder out front-to-back made
@@ -2284,7 +2310,7 @@ fn draw_justified_line(
             // once per byte would widen a double-space line past `max_x` and
             // pull `slack` past its remainder.
             if closes_word_gap(line.as_bytes(), index) {
-                cursor_x += extra_per_gap + slack.next();
+                cursor_x += extra_per_gap + slack.step();
             }
         } else if word_start.is_none() {
             word_start = Some(index);
@@ -2295,9 +2321,174 @@ fn draw_justified_line(
     }
 }
 
+fn draw_justified_preview_line(
+    fb: &mut Framebuffer,
+    font: &'static BitmapFont,
+    line: &str,
+    x: i16,
+    baseline_y: i16,
+    max_x: i16,
+) {
+    let gap_count = (0..line.len())
+        .filter(|index| closes_word_gap(line.as_bytes(), *index))
+        .count();
+    let natural = text_ink_width(font, line);
+    let space = measure_text(font, " ") as i16;
+    let Some(extra) = justify_extra(x, natural, max_x, gap_count, space) else {
+        draw_text(fb, font, line, x, baseline_y, false);
+        return;
+    };
+    draw_line_with_extra(fb, font, line, x, baseline_y, gap_count, extra);
+}
+
+/// Draw a short bounded preview paragraph using `settings` inside
+/// `left..right` and `clip_top..=bottom`, returning the number of lines drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_preview_paragraph(
+    fb: &mut Framebuffer,
+    text: &str,
+    settings: TypeSettings,
+    left: i16,
+    right: i16,
+    top: i16,
+    bottom: i16,
+    clip_top: i16,
+) -> usize {
+    let font = body_font(settings, FontStyle::Regular);
+    let advance = line_advance(settings, TextRole::Body);
+    let descent = (i16::from(font.line_height).saturating_sub(i16::from(font.baseline))).max(8);
+    let ascent = i16::from(font.baseline);
+    let mut baseline = top + advance.max(ascent);
+    let mut cursor = 0usize;
+    let mut lines_drawn = 0usize;
+
+    while let Some((line_start, line_end, next_cursor)) =
+        next_wrapped_line_impl::<true>(text, cursor, font, left, right)
+    {
+        let line = &text[line_start..line_end];
+        let (line_up, line_down) = line_vertical_extents(font, line);
+        if lines_drawn == 0 && baseline - line_up < clip_top {
+            baseline = clip_top + line_up;
+        }
+        if baseline - line_up < clip_top || baseline + descent.max(line_down) > bottom {
+            break;
+        }
+        let is_last_line = next_cursor >= text.len();
+        if settings.alignment == display::font::Alignment::Justified && !is_last_line {
+            draw_justified_preview_line(fb, font, line, left, baseline, right);
+        } else {
+            draw_text(fb, font, line, left, baseline, false);
+        }
+        lines_drawn += 1;
+        baseline += advance;
+        cursor = next_cursor;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+
+    lines_drawn
+}
+
+fn draw_justified_line(
+    fb: &mut Framebuffer,
+    font: &'static BitmapFont,
+    line: &str,
+    x: i16,
+    baseline_y: i16,
+    max_x: i16,
+    is_last_line: bool,
+) {
+    let gap_count = (0..line.len())
+        .filter(|index| closes_word_gap(line.as_bytes(), *index))
+        .count();
+    if is_last_line || gap_count == 0 {
+        draw_text(fb, font, line, x, baseline_y, false);
+        return;
+    }
+
+    let text_width = text_ink_width(font, line);
+    let extra = (max_x - x - READER_WRAP_SAFETY - text_width).max(0);
+    draw_line_with_extra(fb, font, line, x, baseline_y, gap_count, extra);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_rejects_overwide_words_in_both_alignments() {
+        let mut fb = Framebuffer::new();
+        let mut reference = Framebuffer::new();
+        for alignment in [
+            display::font::Alignment::Left,
+            display::font::Alignment::Justified,
+        ] {
+            let settings = TypeSettings {
+                alignment,
+                ..TypeSettings::DEFAULT
+            };
+            fb.clear(true);
+            reference.clear(true);
+            assert_eq!(
+                draw_preview_paragraph(&mut fb, "Extraordinarily", settings, 40, 100, 20, 160, 20),
+                0
+            );
+            assert_eq!(
+                fb.bytes(),
+                reference.bytes(),
+                "{alignment:?}: no overwide ink"
+            );
+
+            assert_eq!(
+                draw_preview_paragraph(
+                    &mut fb,
+                    "A Extraordinarily",
+                    settings,
+                    40,
+                    100,
+                    20,
+                    160,
+                    20
+                ),
+                1
+            );
+            assert_eq!(
+                draw_preview_paragraph(&mut reference, "A", settings, 40, 100, 20, 160, 20),
+                1
+            );
+            assert_eq!(
+                fb.bytes(),
+                reference.bytes(),
+                "{alignment:?}: keep only the fitting line"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_wrap_rejects_wide_custom_advances_before_narrowing() {
+        static WIDE: BitmapFont = BitmapFont {
+            codepoints: &[b'A' as u16],
+            line_height: 26,
+            baseline: 20,
+            metrics: &[display::font::GlyphMetric {
+                offset: 0,
+                len: 1,
+                width: 1,
+                height: 1,
+                x_offset: 0,
+                y_offset: -1,
+                advance_fp: u16::MAX,
+            }],
+            bitmap: &[0x80],
+            kerning: &[],
+        };
+        // The complete word exceeds even i16::MAX pixels of advance.
+        assert_eq!(
+            next_wrapped_line_impl::<true>("AAAAAAAAAAAAAAAAAAAA", 0, &WIDE, 40, 440),
+            None
+        );
+    }
 
     /// The slack a justified line cannot divide evenly must be spread across
     /// it, not spent on the first gaps.
@@ -2305,7 +2496,7 @@ mod tests {
     fn justified_slack_is_spread_not_front_loaded() {
         // Ten gaps, six spare pixels. Front-loading gave 1,1,1,1,1,1,0,0,0,0.
         let mut slack = GapSlack::new(26, 10);
-        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.next()).collect();
+        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.step()).collect();
         assert_eq!(
             handed.iter().sum::<i16>(),
             6,
@@ -2326,7 +2517,7 @@ mod tests {
     #[test]
     fn justified_slack_centres_a_single_spare_pixel() {
         let mut slack = GapSlack::new(21, 10);
-        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.next()).collect();
+        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.step()).collect();
         assert_eq!(
             handed.as_slice(),
             [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
@@ -2337,7 +2528,7 @@ mod tests {
     #[test]
     fn justified_slack_spaces_two_spare_pixels_evenly() {
         let mut slack = GapSlack::new(22, 10);
-        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.next()).collect();
+        let handed: heapless::Vec<i16, 10> = (0..10).map(|_| slack.step()).collect();
         assert_eq!(
             handed.as_slice(),
             [0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
@@ -2370,7 +2561,7 @@ mod tests {
             let mut slack = GapSlack::new(extra, gap_count);
             let spent: i16 = (0..line.len())
                 .filter(|index| closes_word_gap(line, *index))
-                .map(|_| extra / gap_count as i16 + slack.next())
+                .map(|_| extra / gap_count as i16 + slack.step())
                 .sum();
             assert_eq!(spent, extra, "line {line:?}");
         }
@@ -2379,7 +2570,7 @@ mod tests {
     #[test]
     fn justified_slack_that_divides_evenly_hands_out_nothing() {
         let mut slack = GapSlack::new(20, 10);
-        assert_eq!((0..10).map(|_| slack.next()).sum::<i16>(), 0);
+        assert_eq!((0..10).map(|_| slack.step()).sum::<i16>(), 0);
     }
 
     #[test]
@@ -2387,7 +2578,7 @@ mod tests {
         // `draw_justified_line` returns early here, but the type must not
         // divide by zero if that guard ever moves.
         let mut slack = GapSlack::new(7, 0);
-        assert_eq!(slack.next(), 0);
+        assert_eq!(slack.step(), 0);
     }
 
     use display::font::{style_marker_code, FontFamily, FontWeight};

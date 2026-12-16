@@ -110,10 +110,16 @@ case "$COMMAND" in
     test-host-x3)
         # The UC8253 panel driver is behind `device-x3`, so its tests -- the
         # controller step plans among them -- are invisible to the run above.
-        # Scoped to `display` on purpose: `device-x3` flips the whole workspace
-        # to X3 geometry, which the golden frames are not written for.
+        # `device-x3` flips the whole workspace to X3 geometry, so scope
+        # tests outside display to the geometry-aware preview fixtures.
         echo "Running X3 host tests..."
         cargo test -p display --features device-x3 --target "$HOST_TARGET"
+        # Run only the preview-specific tests in the other crates: their
+        # unrelated fixtures may assume X4 geometry.
+        cargo test -p ui --features display/device-x3 --target "$HOST_TARGET" \
+            settings_preview_updates_with_typography_and_stays_bounded
+        cargo test -p storage --features device-x3 --target "$HOST_TARGET" \
+            --test settings_preview_scenarios
         ;;
     golden-frames)
         echo "Checking emulator golden frames for X4..."

@@ -7,8 +7,9 @@ use reader_cache::store::ReaderStore;
 #[cfg(feature = "bench-selftest")]
 pub(crate) use storage::views::reader_reads_card;
 pub(crate) use storage::views::{
-    reader_page_has_images, reader_page_has_pictures, reader_section_loads_quickly,
-    reader_shows_plate, render_sleep, render_sleep_blank,
+    overlay_settings_custom_preview_from_root, reader_page_has_images, reader_page_has_pictures,
+    reader_section_loads_quickly, reader_shows_plate, render_sleep, render_sleep_blank,
+    settings_custom_preview_on_card,
 };
 
 const SHOW_INPUT_DEBUG: bool = false;

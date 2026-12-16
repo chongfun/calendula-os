@@ -222,6 +222,20 @@ pub fn custom_face_on_card(request: RenderRequest, sd_library: &ReaderStore) -> 
         && sd_library.custom_font_available()
 }
 
+/// Whether `request` previews the SD-card custom typeface in portrait
+/// BezelKeys Settings.
+pub fn settings_custom_preview_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        return false;
+    }
+    request.view == AppView::Settings
+        && app_core::is_portrait(request.orientation)
+        && request.font_family == FontFamily::Custom
+        && !display::font::builtin_custom_available()
+        && sd_library.custom_font_available()
+}
+
 /// Whether a render of `request` draws from the card, inside an SD session:
 /// a reading page set in a custom face read from the card, or one whose
 /// blocks include images. Every other render draws from RAM ([`render`]).
@@ -382,6 +396,50 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
         true
     });
     let _ = finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map);
+}
+
+/// Replace the portrait Settings preview area with the SD `CUSTOM.FNT` face
+/// when available, restoring the built-in fallback if drawing fails after
+/// clearing the preview region.
+pub fn overlay_settings_custom_preview_from_root<
+    D,
+    T,
+    const ND: usize,
+    const NF: usize,
+    const NV: usize,
+>(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    root: &Directory<'_, D, T, ND, NF, NV>,
+) where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    if !settings_custom_preview_on_card(request, sd_library) {
+        return;
+    }
+    let Some(bounds) = ui::render::settings_preview_bounds(
+        app_render::ui_orientation(request.orientation),
+        request.frontlight_available,
+    ) else {
+        return;
+    };
+    fb.set_frame(app_render::fb_frame(request.orientation));
+    let settings = ui::render::settings_preview_type(request);
+    if crate::custom_font::draw_settings_preview(
+        root,
+        fb,
+        sd_library,
+        font_metrics,
+        settings,
+        bounds,
+    ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
+    {
+        ui::render::clear_settings_preview_area(fb, bounds);
+        let _ = ui::render::draw_settings_preview_builtin(fb, bounds, settings);
+    }
 }
 
 pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &ReaderStore) {
