@@ -304,6 +304,10 @@ fn catalog_refresh_does_not_jump_into_the_replacement_row() {
     )));
     assert_eq!(device.store.persisted_identity(book_id), identity);
     assert!(device.app.book_unreadable());
+    assert_eq!(
+        device.store.reader_fault(),
+        reader_cache::store::ReaderFault::Missing
+    );
 }
 
 /// Crossing a section boundary in the same book preserves resident chapter
@@ -1771,4 +1775,26 @@ fn bezel_expand_crossing_toc_window_keeps_selected_chapter_and_loads_children() 
         assert_eq!(device.app.chapter, 255);
         device.app = before_confirm;
     }
+}
+
+/// The same unresolved handle reports Card when its catalog cannot be read.
+#[test]
+fn reader_jump_reports_a_catalog_read_failure() {
+    let (card, mut device) = on_the_chapter_list();
+    card.delete(HOME);
+    card.put("BOOKS/A.epub", &epub("Replacement", 2, 9));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+
+    device.press_only(Button::Previous);
+    device.run_queued();
+    device.press_only(Button::Confirm);
+    device.card.refuse_one_read_after_mount();
+    device.run_queued();
+
+    assert!(device.app.book_unreadable());
+    assert_eq!(
+        device.store.reader_fault(),
+        reader_cache::store::ReaderFault::Card
+    );
 }
