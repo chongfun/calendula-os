@@ -1856,17 +1856,10 @@ fn draw_setting_control(
             draw_segments(fb, rect, key, &options, hit_map);
         }
         SettingKey::FontFamily => {
-            let (prev, next) = family_neighbors(shell.font_family, shell.custom_font_available);
+            let packs = font_pack_steps(shell.custom_font_available, shell.font_pack_count);
+            let (prev, next) = typeface_neighbors(shell.font_family, shell.font_pack, packs);
             let label = font_family_label(shell.font_family, shell.custom_font_name);
-            draw_stepper(
-                fb,
-                rect,
-                key,
-                label,
-                prev.map(SettingValue::FontFamily),
-                next.map(SettingValue::FontFamily),
-                hit_map,
-            );
+            draw_stepper(fb, rect, key, label, prev, next, hit_map);
         }
         SettingKey::FontSize => {
             draw_font_size_picker_impl(Some(fb), rect, shell.font_size, false, false, hit_map);
@@ -1963,24 +1956,39 @@ fn slice_neighbors<T: Copy + PartialEq>(current: T, choices: &[T]) -> (Option<T>
     (prev, next)
 }
 
-fn family_neighbors(
-    current: FontFamily,
-    custom_available: bool,
-) -> (Option<FontFamily>, Option<FontFamily>) {
+/// How many SD font packs the Typeface control steps through. A model
+/// that says only that the card has a pack has one.
+fn font_pack_steps(custom_available: bool, count: u8) -> u8 {
     if custom_available {
-        slice_neighbors(
-            current,
-            &[
-                FontFamily::Literata,
-                FontFamily::Merriweather,
-                FontFamily::Custom,
-            ],
-        )
-    } else if current == FontFamily::Custom {
-        (Some(FontFamily::Merriweather), None)
+        count.max(1)
     } else {
-        slice_neighbors(current, &[FontFamily::Literata, FontFamily::Merriweather])
+        0
     }
+}
+
+/// The typefaces on either side of the current one in the Typeface
+/// control: the built-in families, then each SD font pack in the card's
+/// order. A typeface the card no longer has steps back to the last one.
+fn typeface_neighbors(
+    family: FontFamily,
+    pack: u8,
+    packs: u8,
+) -> (Option<SettingValue>, Option<SettingValue>) {
+    let value = |step: u8| match step {
+        0 => SettingValue::FontFamily(FontFamily::Literata),
+        1 => SettingValue::FontFamily(FontFamily::Merriweather),
+        2 => SettingValue::FontFamily(FontFamily::Custom),
+        step => SettingValue::FontPack(step - 2),
+    };
+    let steps = 2 + packs;
+    let at = match family {
+        FontFamily::Literata => 0,
+        FontFamily::Merriweather => 1,
+        FontFamily::Custom => pack.saturating_add(2),
+    };
+    let prev = at.min(steps).checked_sub(1).map(value);
+    let next = (at.saturating_add(1) < steps).then(|| value(at + 1));
+    (prev, next)
 }
 
 fn u8_step_neighbors(current: u8, steps: &[u8]) -> (Option<u8>, Option<u8>) {
@@ -3304,15 +3312,16 @@ fn render_or_map_type_sheet_control(
 ) {
     match key {
         SettingKey::FontFamily => {
-            let (prev, next) = family_neighbors(request.font_family, request.custom_font_available);
+            let packs = font_pack_steps(request.custom_font_available, request.font_pack_count);
+            let (prev, next) = typeface_neighbors(request.font_family, request.font_pack, packs);
             let label = font_family_label(request.font_family, custom_font_name);
             draw_stepper_impl(
                 fb,
                 rect,
                 key,
                 label,
-                prev.map(SettingValue::FontFamily),
-                next.map(SettingValue::FontFamily),
+                prev,
+                next,
                 pending,
                 true,
                 swallow_inactive,
@@ -3848,6 +3857,45 @@ fn format_reading_hub_progress<'a>(hub: &ReadingHubModel<'_>, out: &'a mut [u8; 
 
 #[cfg(test)]
 mod tests {
+    /// The Typeface control's neighbors over the built-in families and
+    /// three packs, end to end, and from a pack the card no longer has.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_typeface_control_steps_through_the_packs_without_wrapping() {
+        use display::font::FontFamily::{Custom, Literata, Merriweather};
+        let family = |family| Some(app_core::SettingValue::FontFamily(family));
+        let pack = |pack| Some(app_core::SettingValue::FontPack(pack));
+        assert_eq!(
+            super::typeface_neighbors(Literata, 0, 3),
+            (None, family(Merriweather))
+        );
+        assert_eq!(
+            super::typeface_neighbors(Merriweather, 0, 3),
+            (family(Literata), family(Custom))
+        );
+        assert_eq!(
+            super::typeface_neighbors(Custom, 0, 3),
+            (family(Merriweather), pack(1))
+        );
+        assert_eq!(
+            super::typeface_neighbors(Custom, 1, 3),
+            (family(Custom), pack(2))
+        );
+        assert_eq!(super::typeface_neighbors(Custom, 2, 3), (pack(1), None));
+        assert_eq!(
+            super::typeface_neighbors(Merriweather, 0, 0),
+            (family(Literata), None)
+        );
+        // The pack is gone: the only way is back to the last typeface.
+        assert_eq!(
+            super::typeface_neighbors(Custom, 0, 0),
+            (family(Merriweather), None)
+        );
+        assert_eq!(super::typeface_neighbors(Custom, 5, 2), (pack(1), None));
+        assert_eq!(super::font_pack_steps(true, 0), 1);
+        assert_eq!(super::font_pack_steps(false, 4), 0);
+    }
+
     use super::*;
     use crate::{UiBook, UiInputModel, UiLibraryRow};
     use app_core::touch::{HitResult, TouchPoint, MAX_HIT_TARGETS};
@@ -3908,6 +3956,8 @@ mod tests {
             touch_return_origin: ReturnOrigin::Home,
             touch_home_continue: TouchHomeContinue::ResumeBook,
             custom_font_available: false,
+            font_pack: 0,
+            font_pack_count: 0,
             touch_library_in_folder: false,
             touch_viewport_start: 0,
         }
@@ -5256,6 +5306,30 @@ mod tests {
                     .count(),
                 1
             );
+
+            // The control steps through every pack: at the first of three,
+            // back is Merriweather and on is the second pack.
+            let mut at_first_pack = state;
+            at_first_pack.custom_font_available = true;
+            at_first_pack.font_pack_count = 3;
+            at_first_pack.font_family = FontFamily::Custom;
+            crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                &mut fb,
+                at_first_pack.render_request(app_core::RenderKind::Page),
+                &model_no_custom,
+                &mut map,
+            );
+            assert_map_invariants(&map, "TouchTypeSheet first pack");
+            for value in [
+                SettingValue::FontFamily(FontFamily::Merriweather),
+                SettingValue::FontPack(1),
+            ] {
+                assert!(map.targets().iter().any(|t| t.tap
+                    == Some(UiAction::SetSetting {
+                        key: SettingKey::FontFamily,
+                        value,
+                    })));
+            }
 
             // At boundary FontSize::Small and Merriweather with Custom font enabled.
             let mut at_merriweather = state;

@@ -15,8 +15,8 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::cache::PageRecord;
 use proto::font_pack::{
     FontPackFaceRecord, FONT_PACK_DIR, FONT_PACK_FACE_BOLD, FONT_PACK_FACE_BOLD_ITALIC,
-    FONT_PACK_FACE_ITALIC, FONT_PACK_FACE_REGULAR, FONT_PACK_FILE, FONT_PACK_SIZE_LARGE,
-    FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
+    FONT_PACK_FACE_ITALIC, FONT_PACK_FACE_REGULAR, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM,
+    FONT_PACK_SIZE_SMALL,
 };
 use proto::image::token::{inline_pieces, InlinePiece};
 use proto::text::TextAlign;
@@ -73,6 +73,8 @@ struct SdFontPack<
     T: TimeSource,
 {
     root: &'a Directory<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    /// The pack file the layout is set in.
+    file: Option<&'a str>,
 }
 
 impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize> PackSource
@@ -88,7 +90,10 @@ where
         let Ok(fonts) = cache_root.open_dir(FONT_PACK_DIR) else {
             return false;
         };
-        let Ok(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly) else {
+        let Some(name) = self.file else {
+            return false;
+        };
+        let Ok(file) = fonts.open_file_in_dir(name, Mode::ReadOnly) else {
             return false;
         };
         read(&mut FilePackReader { file: &file });
@@ -160,7 +165,10 @@ pub fn for_each_metric<
     T: TimeSource,
 {
     ui::custom_font::for_each_metric(
-        &SdFontPack { root },
+        &SdFontPack {
+            root,
+            file: source.custom_font_file(),
+        },
         cache,
         source.custom_font_identity(),
         |style| custom_face(source, size, weight, style),
@@ -190,7 +198,10 @@ where
     T: TimeSource,
 {
     ui::custom_font::kerning(
-        &SdFontPack { root },
+        &SdFontPack {
+            root,
+            file: source.custom_font_file(),
+        },
         cache,
         source.custom_font_identity(),
         custom_face(source, size, weight, style),
@@ -234,7 +245,10 @@ where
     let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
         return DrawOutcome::Failed;
     };
-    let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
+    let Some(file) = source
+        .custom_font_file()
+        .and_then(|name| fonts.open_file_in_dir(name, Mode::ReadOnly).ok())
+    else {
         return DrawOutcome::Failed;
     };
     let mut font = CustomFontFile {

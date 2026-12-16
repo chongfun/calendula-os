@@ -1,0 +1,21 @@
+# A card with two SD font packs: the change key on the Typeface row walks
+# the built-in faces and then each pack, and the row names the second pack.
+font_packs = ["Custom Sans", "Bitter Pro"]
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 0
+font_family = "Custom"
+font_pack = 1

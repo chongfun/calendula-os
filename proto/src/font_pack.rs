@@ -9,6 +9,10 @@ pub const FONT_PACK_KERNING_BYTES: usize = 6;
 pub const FONT_PACK_MAX_NAME_BYTES: usize = 63;
 pub const FONT_PACK_DIR: &str = "FONTS";
 pub const FONT_PACK_FILE: &str = "CUSTOM.FNT";
+/// The extension of a pack file in [`FONT_PACK_DIR`], as its 8.3 name has it.
+pub const FONT_PACK_EXTENSION: &str = "FNT";
+/// The most packs the reader lists from one card.
+pub const FONT_PACK_MAX_PACKS: usize = 8;
 pub const FONT_PACK_FACE_REGULAR: u8 = 0;
 pub const FONT_PACK_FACE_ITALIC: u8 = 1;
 pub const FONT_PACK_FACE_BOLD: u8 = 2;

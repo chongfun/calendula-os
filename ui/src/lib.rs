@@ -235,6 +235,12 @@ pub struct UiShell<'a> {
     pub touch_home_continue: app_core::TouchHomeContinue,
     #[cfg(feature = "touch-ui")]
     pub custom_font_available: bool,
+    /// Which SD font pack `font_family` names under `Custom`, and how many
+    /// the Typeface control steps through.
+    #[cfg(feature = "touch-ui")]
+    pub font_pack: u8,
+    #[cfg(feature = "touch-ui")]
+    pub font_pack_count: u8,
     #[cfg(feature = "touch-ui")]
     pub touch_library_in_folder: bool,
     #[cfg(feature = "touch-ui")]
@@ -300,6 +306,10 @@ mod tests {
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
             custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            font_pack: 0,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: 0,
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]

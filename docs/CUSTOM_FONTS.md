@@ -1,18 +1,20 @@
 # Custom fonts
 
-CalendulaOS supports one optional custom reader typeface. Users do not copy a raw
-TTF or OTF file to the device; the font first has to be converted into
-CalendulaOS' bounded `CUSTOM.FNT` format.
+CalendulaOS supports up to eight optional custom reader typefaces. Users do not
+copy a raw TTF or OTF file to the device; each font first has to be converted
+into CalendulaOS' bounded font pack format, a `.FNT` file.
 
-When a valid custom font pack is installed, Settings shows it as another
-Typeface choice using the display name stored in the pack. If no valid pack is
-installed, Settings stays unchanged.
+Settings shows each valid font pack on the card as another Typeface choice,
+after the built-in typefaces, using the display name stored in the pack. If no
+valid pack is installed, Settings stays unchanged.
 
 ## Install a custom font
 
 1. Pick the font files you want to use. A regular TTF/OTF face is required.
    Italic, bold, and bold italic faces are optional.
-2. Build `CUSTOM.FNT` from a checkout of this repo:
+2. Build a pack from a checkout of this repo. The file can have any name of up
+   to eight letters or digits that ends in `.FNT`, such as `CUSTOM.FNT` or
+   `BITTER.FNT`:
 
    ```sh
    python3 tools/build_font_pack.py build \
@@ -46,9 +48,22 @@ installed, Settings stays unchanged.
 4. Eject the SD card, insert it into the reader, and reboot.
 5. Open Settings and choose the custom typeface by name.
 
-Replacing `CUSTOM.FNT` with a different font can make books rebuild their page
-cache the next time they are opened. That is expected: font metrics affect line
-breaks and page counts.
+## Several packs
+
+Put each pack in `/READER/FONTS/` under its own file name. The reader lists
+them in file name order, so `1SERIF.FNT` comes before `2SANS.FNT`. The Typeface
+setting steps through the built-in typefaces and then through the packs in that
+order.
+
+The reader remembers the chosen pack by its contents and not by its file name
+or its place in the list. Renaming a pack or adding another keeps the choice
+after a reboot. If the chosen pack is removed or replaced, the reader goes back
+to Literata and keeps your place in the book.
+
+Changing from one pack to another sets the open book again, as any typeface
+change does. Replacing a pack with a different font can make books rebuild
+their page cache the next time they are opened. That is expected: font metrics
+affect line breaks and page counts.
 
 ## Kerning
 
@@ -78,7 +93,10 @@ has less free RAM and reads each page's glyphs again.
 
 ## Current limits
 
-- There is one custom slot: `/READER/FONTS/CUSTOM.FNT`.
+- The reader lists the first eight packs in `/READER/FONTS/` by file name and
+  ignores the rest.
+- Two copies of the same pack are listed once.
+- Pack file names are 8.3 names in capitals, such as `BITTER.FNT`.
 - Raw `.ttf` and `.otf` files on the SD card are ignored.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Keep font licensing in mind. Only install fonts you have the right to use.
@@ -110,4 +128,4 @@ tools/cargo-c3.sh build -p fw-c3 --release --features builtin-custom-font
 `display/src/custom_generated.rs` is a tracked placeholder in normal builds so
 workspace tooling can resolve the optional module. Replace it with the generated
 file before enabling `builtin-custom-font`. When enabled, the compiled-in custom
-font takes precedence over the SD card `CUSTOM.FNT`.
+font takes precedence over the packs on the SD card.

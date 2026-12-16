@@ -398,6 +398,14 @@ pub async fn run(
                 // the active book's entry, refreshed only when the book changes.
                 // Skipped once the sync session is running.
                 if !sync_session.active() {
+                    // Settings names the typeface. One pack's name is kept.
+                    if request.font_family == display::font::FontFamily::Custom {
+                        book_build::load_font_pack_name(
+                            &mut crate::sd_session::card(&mut epd, &mut sd_cs),
+                            sd_library,
+                            request.font_pack,
+                        );
+                    }
                     if request.view == AppView::Library {
                         // The list is the folder the reader is in, not a
                         // window over the flat catalog: slide the page over
