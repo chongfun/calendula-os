@@ -1,0 +1,45 @@
+# Portrait BezelKeys Settings preview with a custom typeface available:
+# Custom typeface, Small, Normal weight, Compact line spacing, Justified
+# alignment, and pages-right front buttons.
+custom_font = true
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 3
+orientation = "portrait-left"
+font_family = "Custom"
+font_size = "Small"
+font_weight = "Normal"
+line_spacing = "Compact"
+alignment = "Justified"
+front_buttons = "pages-right"

@@ -1,0 +1,57 @@
+# Portrait BezelKeys Settings preview with the largest relaxed settings:
+# Merriweather, Large, Heavy, Relaxed, Left alignment, and pages-left front
+# buttons. Front buttons is toggled last so key mapping stays fixed until the
+# final step.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 7
+orientation = "portrait-left"
+font_family = "Merriweather"
+font_size = "Large"
+font_weight = "Heavy"
+line_spacing = "Relaxed"
+alignment = "Left"
+front_buttons = "pages-left"

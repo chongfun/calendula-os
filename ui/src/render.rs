@@ -2426,10 +2426,112 @@ fn render_settings(
         sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
     }
 
-    if total_rows > visible_rows {
+    if let Some(bounds) = settings_preview_bounds(shell.orientation, shell.frontlight_available) {
+        hline(fb, bounds.left, bounds.rule_y, bounds.right - bounds.left);
+        let settings = display::font::TypeSettings {
+            size: shell.font_size,
+            spacing: shell.line_spacing,
+            weight: shell.font_weight,
+            family: shell.font_family,
+            alignment: shell.alignment,
+            suppress_images: false,
+        };
+        let _ = draw_settings_preview_builtin(fb, bounds, settings);
+    } else if total_rows > visible_rows {
         position_footer(fb, layout, selected + 1, total_rows);
     }
     finish_working_screen(fb, shell, layout);
+}
+
+/// Fixed passage rendered below the portrait BezelKeys Settings rows so the
+/// reader can judge typeface, size, weight, spacing, and alignment live.
+pub const SETTINGS_PREVIEW_TEXT: &str = "The morning light fell across the quiet page as the wind moved through the tall pines, turning each clear line of print into a steady rhythm for the reader.";
+
+/// Bounded rectangle for the portrait BezelKeys Settings typography preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsPreviewBounds {
+    pub rule_y: i16,
+    pub left: i16,
+    pub right: i16,
+    pub top: i16,
+    pub bottom: i16,
+}
+
+impl SettingsPreviewBounds {
+    /// Highest pixel row the preview ink may occupy below the separator rule.
+    pub const fn clip_top(self) -> i16 {
+        self.rule_y + 2
+    }
+}
+
+/// Preview bounds for `orientation` and `frontlight_available`, or `None` in
+/// landscape where Settings scrolls an eight-row window.
+pub const fn settings_preview_bounds(
+    orientation: UiOrientation,
+    frontlight_available: bool,
+) -> Option<SettingsPreviewBounds> {
+    let layout = ShellLayout::for_orientation(orientation);
+    if !layout.portrait {
+        return None;
+    }
+    let visible_rows = app_core::settings_visible_rows(true, frontlight_available);
+    let last_row_y = FIRST_ROW_Y + (visible_rows.saturating_sub(1) as i16) * SETTINGS_ROW_STEP;
+    let rule_y = last_row_y + 24;
+    let top = rule_y + 10;
+    let bottom = layout.frame_height - crate::reading::PORTRAIT_READING_SHEET_HEIGHT - 12;
+    Some(SettingsPreviewBounds {
+        rule_y,
+        left: layout.content_x,
+        right: layout.content_right,
+        top,
+        bottom,
+    })
+}
+
+/// Reading type settings carried on `request` for Settings preview rendering.
+pub const fn settings_preview_type(
+    request: app_core::RenderRequest,
+) -> display::font::TypeSettings {
+    display::font::TypeSettings {
+        size: request.font_size,
+        spacing: request.line_spacing,
+        weight: request.font_weight,
+        family: request.font_family,
+        alignment: request.alignment,
+        suppress_images: false,
+    }
+}
+
+/// Clear the preview text area below the separator rule back to paper.
+pub fn clear_settings_preview_area(fb: &mut Framebuffer, bounds: SettingsPreviewBounds) {
+    fill_rect(
+        fb,
+        Rect::new(
+            0,
+            (bounds.rule_y + 1) as u16,
+            fb.frame_width() as u16,
+            (bounds.bottom - bounds.rule_y) as u16,
+        ),
+        true,
+    );
+}
+
+/// Draw the Settings preview paragraph using the built-in font tables.
+pub fn draw_settings_preview_builtin(
+    fb: &mut Framebuffer,
+    bounds: SettingsPreviewBounds,
+    settings: display::font::TypeSettings,
+) -> usize {
+    crate::reading::draw_preview_paragraph(
+        fb,
+        SETTINGS_PREVIEW_TEXT,
+        settings,
+        bounds.left,
+        bounds.right,
+        bounds.top,
+        bounds.bottom,
+        bounds.clip_top(),
+    )
 }
 
 fn render_wireless(
@@ -7602,8 +7704,33 @@ mod tests {
                     let box_y1 = footer_y + 8;
 
                     if layout.portrait {
+                        // Portrait uses this region for the typography preview,
+                        // so compare against the preview alone, not blank paper.
+                        fb_expected.clear(true);
+                        let bounds = settings_preview_bounds(orientation, frontlight_available)
+                            .expect("portrait Settings has preview bounds");
+                        let settings = display::font::TypeSettings {
+                            size: shell.font_size,
+                            spacing: shell.line_spacing,
+                            weight: shell.font_weight,
+                            family: shell.font_family,
+                            alignment: shell.alignment,
+                            suppress_images: false,
+                        };
+                        hline(
+                            &mut fb_expected,
+                            bounds.left,
+                            bounds.rule_y,
+                            bounds.right - bounds.left,
+                        );
+                        let _ = draw_settings_preview_builtin(&mut fb_expected, bounds, settings);
                         assert!(
-                            !has_black_pixel_in_rect(&fb, box_x0, box_y0, box_x1, box_y1),
+                            (box_y0..box_y1).all(|y| {
+                                (box_x0..box_x1).all(|x| {
+                                    fb.pixel(x as usize, y as usize)
+                                        == fb_expected.pixel(x as usize, y as usize)
+                                })
+                            }),
                             "{orientation:?} (frontlight={frontlight_available}, sel={sel}): portrait Settings must omit position footer"
                         );
                         continue;
@@ -7676,6 +7803,269 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn settings_preview_updates_with_typography_and_stays_bounded() {
+        let preview_slice = |fb: &Framebuffer, bounds: SettingsPreviewBounds| -> Vec<bool> {
+            let w = fb.frame_width();
+            let mut pixels = Vec::new();
+            for y in (bounds.rule_y + 1) as usize..=bounds.bottom as usize {
+                for x in 0..w {
+                    pixels.push(fb.pixel(x, y));
+                }
+            }
+            pixels
+        };
+
+        let key_strip_slice = |fb: &Framebuffer| -> Vec<bool> {
+            let w = fb.frame_width();
+            let h = fb.frame_height();
+            let y0 = h - crate::reading::PORTRAIT_READING_SHEET_HEIGHT as usize;
+            let mut pixels = Vec::new();
+            for y in y0..h {
+                for x in 0..w {
+                    pixels.push(fb.pixel(x, y));
+                }
+            }
+            pixels
+        };
+
+        for frontlight in [false, true] {
+            for pages_left in [false, true] {
+                let bounds =
+                    settings_preview_bounds(UiOrientation::PortraitButtonsLeft, frontlight)
+                        .expect("portrait Settings has preview bounds");
+                let visible_rows = app_core::settings_visible_rows(true, frontlight);
+                let last_row_y =
+                    FIRST_ROW_Y + (visible_rows.saturating_sub(1) as i16) * SETTINGS_ROW_STEP;
+
+                let base = UiShell {
+                    view: UiView::Settings,
+                    frontlight_available: frontlight,
+                    front_pages_left: pages_left,
+                    font_family: display::font::FontFamily::Literata,
+                    font_size: display::font::FontSize::Medium,
+                    font_weight: display::font::FontWeight::Normal,
+                    line_spacing: display::font::LineSpacing::Normal,
+                    alignment: display::font::Alignment::Justified,
+                    ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+                };
+
+                let mut fb_base = Framebuffer::new();
+                fb_base.set_frame(FbFrame::Portrait);
+                render_shell(&mut fb_base, &base);
+
+                // Separator rule present at `bounds.rule_y` and clean gap above/below.
+                assert!(
+                    has_black_pixel_in_rect(
+                        &fb_base,
+                        bounds.left,
+                        bounds.rule_y,
+                        bounds.right,
+                        bounds.rule_y + 1
+                    ),
+                    "separator rule missing (frontlight={frontlight})"
+                );
+                assert!(
+                    !has_black_pixel_in_rect(
+                        &fb_base,
+                        0,
+                        last_row_y + 10,
+                        fb_base.frame_width() as i16,
+                        bounds.rule_y,
+                    ),
+                    "ink leaked between last row and separator rule (frontlight={frontlight})"
+                );
+                assert!(
+                    !has_black_pixel_in_rect(
+                        &fb_base,
+                        0,
+                        bounds.bottom + 1,
+                        fb_base.frame_width() as i16,
+                        fb_base.frame_height() as i16 - 36,
+                    ),
+                    "ink leaked below preview bottom (frontlight={frontlight})"
+                );
+
+                // Every typography axis changes the preview pixels without touching the key rail.
+                let variants = [
+                    UiShell {
+                        font_family: display::font::FontFamily::Merriweather,
+                        ..base
+                    },
+                    UiShell {
+                        font_size: display::font::FontSize::Small,
+                        ..base
+                    },
+                    UiShell {
+                        font_size: display::font::FontSize::Large,
+                        ..base
+                    },
+                    UiShell {
+                        font_weight: display::font::FontWeight::Heavy,
+                        ..base
+                    },
+                    UiShell {
+                        line_spacing: display::font::LineSpacing::Compact,
+                        ..base
+                    },
+                    UiShell {
+                        line_spacing: display::font::LineSpacing::Relaxed,
+                        ..base
+                    },
+                    UiShell {
+                        alignment: display::font::Alignment::Left,
+                        ..base
+                    },
+                ];
+                let base_preview = preview_slice(&fb_base, bounds);
+                let base_rail = key_strip_slice(&fb_base);
+                for (idx, variant) in variants.iter().enumerate() {
+                    let mut fb_var = Framebuffer::new();
+                    fb_var.set_frame(FbFrame::Portrait);
+                    render_shell(&mut fb_var, variant);
+                    assert_ne!(
+                        preview_slice(&fb_var, bounds),
+                        base_preview,
+                        "variant {idx} did not change preview (frontlight={frontlight})"
+                    );
+                    assert_eq!(
+                        key_strip_slice(&fb_var),
+                        base_rail,
+                        "variant {idx} leaked into key rail (frontlight={frontlight}, pages_left={pages_left})"
+                    );
+                    assert!(
+                        !has_black_pixel_in_rect(
+                            &fb_var,
+                            0,
+                            last_row_y + 10,
+                            fb_var.frame_width() as i16,
+                            bounds.rule_y,
+                        ),
+                        "variant {idx} leaked above separator"
+                    );
+                    assert!(
+                        !has_black_pixel_in_rect(
+                            &fb_var,
+                            0,
+                            bounds.bottom + 1,
+                            fb_var.frame_width() as i16,
+                            fb_var.frame_height() as i16 - 36,
+                        ),
+                        "variant {idx} leaked below preview bottom"
+                    );
+                }
+
+                // Small + Compact wraps >= 3 lines and shows justification vs left.
+                let small_just = display::font::TypeSettings {
+                    size: display::font::FontSize::Small,
+                    spacing: display::font::LineSpacing::Compact,
+                    weight: display::font::FontWeight::Normal,
+                    family: display::font::FontFamily::Literata,
+                    alignment: display::font::Alignment::Justified,
+                    suppress_images: false,
+                };
+                let small_left = display::font::TypeSettings {
+                    alignment: display::font::Alignment::Left,
+                    ..small_just
+                };
+                let mut fb_sj = Framebuffer::new();
+                fb_sj.set_frame(FbFrame::Portrait);
+                render_shell(
+                    &mut fb_sj,
+                    &UiShell {
+                        font_size: small_just.size,
+                        line_spacing: small_just.spacing,
+                        alignment: small_just.alignment,
+                        ..base
+                    },
+                );
+                let mut fb_sl = Framebuffer::new();
+                fb_sl.set_frame(FbFrame::Portrait);
+                render_shell(
+                    &mut fb_sl,
+                    &UiShell {
+                        font_size: small_left.size,
+                        line_spacing: small_left.spacing,
+                        alignment: small_left.alignment,
+                        ..base
+                    },
+                );
+                assert_ne!(
+                    preview_slice(&fb_sj, bounds),
+                    preview_slice(&fb_sl, bounds),
+                    "Small Compact Justified vs Left must differ"
+                );
+                assert!(
+                    draw_settings_preview_builtin(&mut fb_sj, bounds, small_just) >= 3,
+                    "Small Compact preview should show at least 3 lines"
+                );
+
+                // Largest relaxed Merriweather Heavy fits bounded lines cleanly.
+                let large_relaxed = display::font::TypeSettings {
+                    size: display::font::FontSize::Large,
+                    spacing: display::font::LineSpacing::Relaxed,
+                    weight: display::font::FontWeight::Heavy,
+                    family: display::font::FontFamily::Merriweather,
+                    alignment: display::font::Alignment::Justified,
+                    suppress_images: false,
+                };
+                let mut fb_lr = Framebuffer::new();
+                fb_lr.set_frame(FbFrame::Portrait);
+                let lr_shell = UiShell {
+                    font_size: large_relaxed.size,
+                    line_spacing: large_relaxed.spacing,
+                    font_weight: large_relaxed.weight,
+                    font_family: large_relaxed.family,
+                    alignment: large_relaxed.alignment,
+                    ..base
+                };
+                render_shell(&mut fb_lr, &lr_shell);
+                assert!(
+                    draw_settings_preview_builtin(&mut fb_lr, bounds, large_relaxed) >= 2,
+                    "Large Relaxed preview should show at least 2 lines (frontlight={frontlight})"
+                );
+                assert!(
+                    !has_black_pixel_in_rect(
+                        &fb_lr,
+                        0,
+                        bounds.bottom + 1,
+                        fb_lr.frame_width() as i16,
+                        fb_lr.frame_height() as i16 - 36,
+                    ),
+                    "Large Relaxed leaked below preview bottom (frontlight={frontlight})"
+                );
+            }
+        }
+
+        // Landscape Settings does not draw a preview.
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+        ] {
+            assert_eq!(settings_preview_bounds(orientation, false), None);
+            assert_eq!(settings_preview_bounds(orientation, true), None);
+        }
+
+        // TouchFirst portrait Settings uses touch_render rather than the BezelKeys preview.
+        #[cfg(feature = "touch-ui")]
+        {
+            let mut touch_fb = Framebuffer::new();
+            touch_fb.set_frame(FbFrame::Portrait);
+            let touch_shell = UiShell {
+                view: UiView::Settings,
+                input_model: crate::UiInputModel::TouchFirst,
+                frontlight_available: true,
+                ..rescan_shell(UiOrientation::PortraitButtonsLeft, None)
+            };
+            render_shell(&mut touch_fb, &touch_shell);
+
+            let mut direct_fb = Framebuffer::new();
+            direct_fb.set_frame(FbFrame::Portrait);
+            crate::touch_render::render_shell(&mut direct_fb, &touch_shell, None);
+            assert_eq!(touch_fb.bytes(), direct_fb.bytes());
         }
     }
 }

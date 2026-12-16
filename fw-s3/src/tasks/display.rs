@@ -408,6 +408,17 @@ pub async fn run(
                     hit_map,
                 ) {
                     crate::views::render_with_hit_map(fb, request, sd_library, hit_map);
+                    if !sync_session.active()
+                        && crate::views::settings_custom_preview_on_card(request, sd_library)
+                    {
+                        render_settings_custom_preview_from_card(
+                            &mut sdmmc_bus,
+                            fb,
+                            request,
+                            sd_library,
+                            font_metrics,
+                        );
+                    }
                 }
                 let layout_ms = layout_start.elapsed().as_millis();
 
@@ -1195,6 +1206,25 @@ fn render_reader_from_card(
         );
     })
     .is_ok()
+}
+
+#[inline(never)]
+fn render_settings_custom_preview_from_card(
+    bus: &mut SdmmcBus,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    font_metrics: &mut storage::custom_font::MetricCache,
+) {
+    let _ = crate::sd_session::with_root(bus, |root| {
+        crate::views::overlay_settings_custom_preview_from_root(
+            fb,
+            request,
+            sd_library,
+            font_metrics,
+            root,
+        );
+    });
 }
 
 async fn send_required_power_event(event: PowerEvent) {

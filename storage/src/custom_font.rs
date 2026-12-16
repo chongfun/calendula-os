@@ -9,7 +9,8 @@
 
 use display::fb::Framebuffer;
 use display::font::{
-    fixed_ceil, fixed_round, FontSize, FontStyle, FontWeight, GlyphMetric, STYLE_MARKER,
+    fixed_ceil, fixed_round, Alignment, FontSize, FontStyle, FontWeight, GlyphMetric, TypeSettings,
+    STYLE_MARKER,
 };
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::cache::PageRecord;
@@ -19,7 +20,7 @@ use proto::font_pack::{
     FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
 };
 use proto::image::token::{inline_pieces, InlinePiece};
-use proto::text::TextAlign;
+use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
 use ui::custom_font::{BitmapCache, MetricRecord, PackReader, PackSource};
 
@@ -243,6 +244,137 @@ where
         true
     });
     ok
+}
+
+/// Result of attempting to draw the portrait Settings preview using `CUSTOM.FNT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomPreviewOutcome {
+    /// Custom font unavailable or pack could not be opened; `fb` is unchanged.
+    NotDrawn,
+    /// Preview was cleared and drawn using `CUSTOM.FNT`.
+    Drawn,
+    /// Preview area was cleared, then a read/decode failure prevented drawing;
+    /// caller should restore the built-in fallback.
+    FailedAfterClear,
+}
+
+/// Draw the portrait BezelKeys Settings preview paragraph using the SD
+/// `CUSTOM.FNT` pack inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
+/// the pack cannot be opened or returning `FailedAfterClear` on mid-draw I/O
+/// failure so the caller can restore the built-in fallback.
+// Keep the temporary bitmap cache out of the caller's stack frame.
+#[inline(never)]
+pub fn draw_settings_preview<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    fb: &mut Framebuffer,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    settings: TypeSettings,
+    bounds: ui::render::SettingsPreviewBounds,
+) -> CustomPreviewOutcome
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if !source.custom_font_available() {
+        return CustomPreviewOutcome::NotDrawn;
+    }
+    let Some(face) = custom_face(source, settings.size, settings.weight, FontStyle::Regular) else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+
+    let mut font = CustomFontFile {
+        file: &file,
+        source,
+        cache,
+        bitmaps: BitmapCache::new(),
+    };
+    ui::render::clear_settings_preview_area(fb, bounds);
+
+    let text = ui::render::SETTINGS_PREVIEW_TEXT;
+    let advance = ui::reading::line_advance(settings, TextRole::Body);
+    let descent = (i16::from(face.line_height).saturating_sub(i16::from(face.baseline))).max(8);
+    let ascent = i16::from(face.baseline);
+    let mut baseline = bounds.top + advance.max(ascent);
+    let mut cursor = 0usize;
+    let mut lines_drawn = 0usize;
+
+    loop {
+        let Some(next) =
+            font.next_wrapped_custom_line(text, cursor, face, bounds.left, bounds.right)
+        else {
+            return CustomPreviewOutcome::FailedAfterClear;
+        };
+        let Some((line_start, line_end, next_cursor)) = next else {
+            break;
+        };
+        let line = &text[line_start..line_end];
+        let Some((natural, line_up, line_down)) = font.preview_line_metrics(line, face) else {
+            return CustomPreviewOutcome::FailedAfterClear;
+        };
+        if lines_drawn == 0 && baseline - line_up < bounds.clip_top() {
+            baseline = bounds.clip_top() + line_up;
+        }
+        if baseline - line_up < bounds.clip_top()
+            || baseline + descent.max(line_down) > bounds.bottom
+        {
+            break;
+        }
+        let is_last_line = next_cursor >= text.len();
+        let drawn = if settings.alignment == Alignment::Justified && !is_last_line {
+            font.draw_justified_preview_line(
+                fb,
+                line,
+                face,
+                settings,
+                bounds.left,
+                baseline,
+                bounds.right,
+                natural,
+            )
+        } else {
+            font.draw_text(
+                fb,
+                line,
+                settings.size,
+                settings.weight,
+                FontStyle::Regular,
+                bounds.left,
+                baseline,
+            )
+            .map(|_| ())
+        };
+        if drawn.is_none() {
+            return CustomPreviewOutcome::FailedAfterClear;
+        }
+        lines_drawn += 1;
+        baseline += advance;
+        cursor = next_cursor;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+
+    if lines_drawn > 0 {
+        CustomPreviewOutcome::Drawn
+    } else {
+        CustomPreviewOutcome::FailedAfterClear
+    }
 }
 
 struct CustomFontFile<
@@ -701,6 +833,155 @@ where
         );
         Some(())
     }
+
+    fn next_wrapped_custom_line(
+        &mut self,
+        text: &str,
+        mut cursor: usize,
+        face: FontPackFaceRecord,
+        x: i16,
+        max_x: i16,
+    ) -> Option<Option<(usize, usize, usize)>> {
+        let bytes = text.as_bytes();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return Some(None);
+        }
+
+        let mut ink = CustomInkCursor::new();
+        let mut measured_to = cursor;
+        let mut scan = cursor;
+        let mut best_end = cursor;
+        let mut best_next = cursor;
+        while scan < bytes.len() {
+            let word_start = scan;
+            while scan < bytes.len() && !bytes[scan].is_ascii_whitespace() {
+                scan += 1;
+            }
+            let word_end = scan;
+            for ch in text[measured_to..word_end].chars() {
+                if !ink.push_char_strict(self, face, ch) {
+                    return None;
+                }
+            }
+            measured_to = word_end;
+            if x + ink.width() + ui::reading::READER_WRAP_SAFETY > max_x {
+                if best_end == cursor {
+                    return Some(Some((word_start, word_end, word_end)));
+                }
+                return Some(Some((cursor, best_end, best_next)));
+            }
+            best_end = word_end;
+            while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+                scan += 1;
+            }
+            best_next = scan;
+        }
+
+        Some(Some((cursor, best_end, best_next.max(best_end))))
+    }
+
+    fn preview_line_metrics(
+        &mut self,
+        line: &str,
+        face: FontPackFaceRecord,
+    ) -> Option<(i16, i16, i16)> {
+        let mut ink = CustomInkCursor::new();
+        let mut max_up = 0i16;
+        let mut max_down = 0i16;
+        for ch in line.chars() {
+            let metric = self.metric_for_char(face, ch)?;
+            let advance = fixed_round(ink.advance_fp);
+            let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
+            ink.right = ink.right.max(glyph_right);
+            ink.advance_fp += metric.advance_fp as i32;
+            if metric.height > 0 {
+                max_up = max_up.max(-(metric.y_offset as i16));
+                max_down = max_down.max(metric.y_offset as i16 + metric.height as i16);
+            }
+        }
+        Some((ink.width(), max_up, max_down))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_justified_preview_line(
+        &mut self,
+        fb: &mut Framebuffer,
+        line: &str,
+        face: FontPackFaceRecord,
+        settings: TypeSettings,
+        x: i16,
+        baseline_y: i16,
+        max_x: i16,
+        natural: i16,
+    ) -> Option<()> {
+        let gap_count = (0..line.len())
+            .filter(|index| ui::reading::closes_word_gap(line.as_bytes(), *index))
+            .count();
+        let space = fixed_ceil(i32::from(self.metric_for_char(face, ' ')?.advance_fp));
+        let Some(extra) = ui::reading::justify_extra(x, natural, max_x, gap_count, space) else {
+            return self
+                .draw_text(
+                    fb,
+                    line,
+                    settings.size,
+                    settings.weight,
+                    FontStyle::Regular,
+                    x,
+                    baseline_y,
+                )
+                .map(|_| ());
+        };
+        let extra_per_gap = extra / gap_count as i16;
+        let mut slack = ui::reading::GapSlack::new(extra, gap_count);
+        let mut cursor_x = x;
+        let mut word_start = None;
+
+        for (index, byte) in line.bytes().enumerate() {
+            if byte == b' ' {
+                if let Some(start) = word_start.take() {
+                    let word = &line[start..index];
+                    cursor_x = self.draw_text(
+                        fb,
+                        word,
+                        settings.size,
+                        settings.weight,
+                        FontStyle::Regular,
+                        cursor_x,
+                        baseline_y,
+                    )?;
+                }
+                cursor_x = self.draw_text(
+                    fb,
+                    " ",
+                    settings.size,
+                    settings.weight,
+                    FontStyle::Regular,
+                    cursor_x,
+                    baseline_y,
+                )?;
+                if ui::reading::closes_word_gap(line.as_bytes(), index) {
+                    cursor_x += extra_per_gap + slack.step();
+                }
+            } else if word_start.is_none() {
+                word_start = Some(index);
+            }
+        }
+        if let Some(start) = word_start {
+            self.draw_text(
+                fb,
+                &line[start..],
+                settings.size,
+                settings.weight,
+                FontStyle::Regular,
+                cursor_x,
+                baseline_y,
+            )?;
+        }
+        Some(())
+    }
 }
 
 fn custom_face(
@@ -760,6 +1041,32 @@ impl CustomInkCursor {
         }
     }
 
+    fn push_char_strict<
+        D,
+        T,
+        const MAX_DIRS: usize,
+        const MAX_FILES: usize,
+        const MAX_VOLUMES: usize,
+    >(
+        &mut self,
+        font: &mut CustomFontFile<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+        face: FontPackFaceRecord,
+        ch: char,
+    ) -> bool
+    where
+        D: embedded_sdmmc::BlockDevice,
+        T: TimeSource,
+    {
+        let Some(metric) = font.metric_for_char(face, ch) else {
+            return false;
+        };
+        let advance = fixed_round(self.advance_fp);
+        let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
+        self.right = self.right.max(glyph_right);
+        self.advance_fp += metric.advance_fp as i32;
+        true
+    }
+
     fn push_char<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
         &mut self,
         font: &mut CustomFontFile<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
@@ -769,15 +1076,10 @@ impl CustomInkCursor {
         D: embedded_sdmmc::BlockDevice,
         T: TimeSource,
     {
-        let Some(metric) = font.metric_for_char(face, ch) else {
+        if !self.push_char_strict(font, face, ch) {
             self.advance_fp += 8 << 4;
             self.right = self.right.max(fixed_ceil(self.advance_fp));
-            return;
-        };
-        let advance = fixed_round(self.advance_fp);
-        let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
-        self.right = self.right.max(glyph_right);
-        self.advance_fp += metric.advance_fp as i32;
+        }
     }
 
     /// An object `width` columns wide standing in the line, as an inline

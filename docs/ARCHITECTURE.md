@@ -2277,6 +2277,11 @@ The firmware now has the e-reader surfaces as explicit app state:
   on X4 Pro, `9` on X4/X3). Portrait shows all rows and omits the position
   indicator; landscape scrolls an eight-row window and shows the selected
   row position (`– n of m –`) in the footer whenever more rows exist than fit.
+  In portrait `BezelKeys` mode, the space between the
+  last row and the bottom key strip renders a fixed preview passage in the
+  selected reading typeface, size, weight, line spacing, and alignment
+  (drawing SD `CUSTOM.FNT` when selected and falling back to built-in faces
+  without opening the active book).
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 
