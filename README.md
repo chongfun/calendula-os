@@ -56,7 +56,8 @@ click away.
   (307 ms)
 - **Refresh policy** — fast only, clean on wake, or periodic clean pass
 - **Durable progress** — two-generation writes so an interrupted flush never
-  loses your place
+  loses your place; catalog refreshes retain the open book even when its row
+  changes
 
 ### Touch and light on the X4 Pro
 
