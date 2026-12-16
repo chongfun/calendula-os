@@ -1225,6 +1225,28 @@ goes over the rule. The parser keeps what a styled element changed in a frame
 and puts it back at the end tag. It holds 8 frames, and a styled element
 nested deeper than that keeps the style around it.
 
+Three more properties are read on block elements only. `text-indent` of
+nothing takes the first-line indent from the element's paragraphs, the way a
+`<pre>` line has none. `white-space: pre`, `pre-wrap` and `break-spaces` send
+the element's text down the `<pre>` path, and `pre-line` keeps its line
+breaks and collapses its spaces. `margin`, `margin-top` and `margin-bottom`
+are sorted into nothing, a paragraph's worth, and a scene's worth, which is
+1.5em, 20px, 15pt or 4% and up. A scene's margin above or below a `<p>`,
+`<div>` or `<section>` puts the `* * *` line that `<hr>` gives before the
+next text.
+
+The reader sets paragraphs apart by their indent and the book may set them
+apart by space, so these rules keep a book's own spacing from reading as
+scene breaks or as missing indents:
+
+- A rule for a bare tag, such as `p`, is the book's default. It neither
+  takes the indent away nor makes a scene break.
+- `text-indent` of nothing beside a paragraph-sized margin keeps the indent.
+- A scene's margin counts only next to a paragraph without the same margin.
+- A paragraph with a scene's margin on both sides and text inside is an
+  inset, such as a letter, and makes no break. Neither does a centered one.
+- No break comes first in a chapter, after a heading or after another break.
+
 A chapter is a spine item, and a long one paginates into several sections. The
 builder closes the current section and opens the next when its in-RAM arena
 fills, where the text budget (16 KB) is the binding limit for prose, well ahead

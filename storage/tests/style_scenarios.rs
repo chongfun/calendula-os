@@ -321,3 +321,63 @@ fn class_styles_reach_the_page() {
     open_book(&mut device);
     check(&device, "replayed at another size");
 }
+
+/// A stylesheet takes the indent from the paragraph that opens a scene,
+/// keeps the lines of a verse, and puts a scene break where a paragraph has
+/// a large margin above it. The lines come back the same from the card and
+/// at another size.
+#[test]
+fn indents_kept_lines_and_scene_breaks_reach_the_page() {
+    use proto::text::TextAlign;
+
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_files(
+            "Scenes",
+            &[(
+                r#"<link rel="stylesheet" href="../book.css"/>"#,
+                "<p class=\"open\">Morning.</p><p>Prose.</p>\
+                 <div class=\"verse\">One  line\n  and another</div>\
+                 <p class=\"scene open\">Evening.</p><p>More.</p>",
+            )],
+            &[(
+                "book.css",
+                "p { margin: 0; text-indent: 1.2em }\n.open { text-indent: 0 }\n\
+                 .scene { margin-top: 2.5em }\n.verse { white-space: pre-line }\n",
+            )],
+            31,
+        ),
+    );
+    let expected = [
+        ("Morning.", TextAlign::Justify, false),
+        ("Prose.", TextAlign::Justify, true),
+        ("One line", TextAlign::Justify, false),
+        ("and another", TextAlign::Justify, false),
+        ("* * *", TextAlign::Center, false),
+        ("Evening.", TextAlign::Justify, false),
+        ("More.", TextAlign::Justify, true),
+    ];
+    let check = |device: &Device, when: &str| {
+        let found = laid_lines(device);
+        let expected: Vec<(String, TextAlign, bool)> = expected
+            .iter()
+            .map(|(text, align, indented)| (text.to_string(), *align, *indented))
+            .collect();
+        assert_eq!(found, expected, "{when}");
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "loaded from the cache");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    device.app.font_size = display::font::FontSize::Large;
+    open_book(&mut device);
+    check(&device, "replayed at another size");
+}

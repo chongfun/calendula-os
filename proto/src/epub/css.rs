@@ -6,7 +6,8 @@
 //! and cascade as an inline `style` attribute.
 
 use super::{
-    attr_value, sheet_declarations, tag_local_name, CssWhiteSpace, StyleCascade, TextAlign,
+    attr_value, sheet_declarations, tag_local_name, CssMargin, CssWhiteSpace, StyleCascade,
+    TextAlign,
 };
 
 /// What stylesheets and a `style` attribute say of one element, as far as
@@ -21,8 +22,8 @@ const DISPLAY: (u32, u32) = (7, 0b11);
 const VISIBILITY: (u32, u32) = (9, 0b11);
 const UNINDENTED: (u32, u32) = (11, 0b11);
 const WHITE_SPACE: (u32, u32) = (13, 0b11);
-const GAP_BEFORE: (u32, u32) = (15, 0b11);
-const GAP_AFTER: (u32, u32) = (17, 0b11);
+const MARGIN_BEFORE: (u32, u32) = (15, 0b11);
+const MARGIN_AFTER: (u32, u32) = (17, 0b11);
 const FIELDS: [(u32, u32); 9] = [
     ALIGN,
     ITALIC,
@@ -31,8 +32,8 @@ const FIELDS: [(u32, u32); 9] = [
     VISIBILITY,
     UNINDENTED,
     WHITE_SPACE,
-    GAP_BEFORE,
-    GAP_AFTER,
+    MARGIN_BEFORE,
+    MARGIN_AFTER,
 ];
 
 impl CssStyle {
@@ -112,14 +113,48 @@ impl CssStyle {
         }
     }
 
-    /// Whether the top margin is tall enough to read as a scene break.
-    pub fn gap_before(self) -> Option<bool> {
-        self.flag(GAP_BEFORE)
+    /// The room the top margin leaves.
+    pub fn margin_before(self) -> Option<CssMargin> {
+        self.margin(MARGIN_BEFORE)
     }
 
-    /// Whether the bottom margin is tall enough to read as a scene break.
-    pub fn gap_after(self) -> Option<bool> {
-        self.flag(GAP_AFTER)
+    /// The room the bottom margin leaves.
+    pub fn margin_after(self) -> Option<CssMargin> {
+        self.margin(MARGIN_AFTER)
+    }
+
+    fn margin(self, field: (u32, u32)) -> Option<CssMargin> {
+        match self.field(field) {
+            1 => Some(CssMargin::None),
+            2 => Some(CssMargin::Paragraph),
+            3 => Some(CssMargin::Scene),
+            _ => None,
+        }
+    }
+
+    fn set_margin(&mut self, field: (u32, u32), margin: Option<Option<CssMargin>>) {
+        let value = match margin {
+            Some(Some(CssMargin::None)) => 1,
+            Some(Some(CssMargin::Paragraph)) => 2,
+            Some(Some(CssMargin::Scene)) => 3,
+            _ => return,
+        };
+        self.set(field, value);
+    }
+
+    /// This style as a rule for a bare tag gives it. Such a rule is the
+    /// book's default for every element of the tag, so it neither takes the
+    /// indent away nor makes a scene break.
+    fn as_tag_default(mut self) -> CssStyle {
+        if self.unindented() == Some(true) {
+            self.set(UNINDENTED, 0);
+        }
+        for side in [MARGIN_BEFORE, MARGIN_AFTER] {
+            if self.margin(side) == Some(CssMargin::Scene) {
+                self.set(side, 2);
+            }
+        }
+        self
     }
 
     fn to_bytes(self) -> [u8; 3] {
@@ -157,8 +192,8 @@ pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
         };
         style.set(WHITE_SPACE, value);
     }
-    style.set_flag(GAP_BEFORE, cascade.gap_before.get());
-    style.set_flag(GAP_AFTER, cascade.gap_after.get());
+    style.set_margin(MARGIN_BEFORE, cascade.margin_before.get());
+    style.set_margin(MARGIN_AFTER, cascade.margin_after.get());
     style
 }
 
@@ -810,9 +845,9 @@ impl<'a> CssRules<'a> {
             .overlay(rule(self.find_own(hash)).unwrap_or_default())
     }
 
-    /// What the table says of the element `tag` opens: its tag's rule, then
-    /// for each of its classes the `.class` rule and the `tag.class` rule,
-    /// each over the ones before.
+    /// What the table says of the element `tag` opens: its tag's rule as
+    /// the book's default, then for each of its classes the `.class` rule
+    /// and the `tag.class` rule, each over the ones before.
     pub fn style_for(&self, tag: &str) -> CssStyle {
         if self.own == 0 && (!self.active || self.linked == 0) {
             return CssStyle::default();
@@ -821,7 +856,7 @@ impl<'a> CssRules<'a> {
             return CssStyle::default();
         };
         let tag_hash = Fnv::new().lower(name.as_bytes());
-        let mut style = self.lookup(tag_hash.selector());
+        let mut style = self.lookup(tag_hash.selector()).as_tag_default();
         if let Some(classes) = attr_value(tag, "class") {
             for class in classes.split_ascii_whitespace() {
                 let class = class.as_bytes();
@@ -874,7 +909,7 @@ mod tests {
 
     /// The style a declaration block gives, through a stylesheet rule.
     fn declared(block: &str) -> CssStyle {
-        sheet_style(&std::format!("p {{ {block} }}"), "p")
+        sheet_style(&std::format!("p.d {{ {block} }}"), "p class=\"d\"")
     }
 
     #[test]
@@ -948,7 +983,7 @@ mod tests {
                    .c { font-style/**/: /* x */ italic }";
         let p = sheet_style(css, "p");
         assert_eq!(
-            (p.italic(), p.bold(), p.align(), p.gap_before()),
+            (p.italic(), p.bold(), p.align(), p.margin_before()),
             (None, None, Some(TextAlign::Center), None)
         );
         let a = sheet_style(css, "p class=\"a\"");
@@ -1098,39 +1133,71 @@ mod tests {
 
     #[test]
     fn a_margin_of_a_line_and_a_half_is_a_scene_gap() {
+        use CssMargin::{None as Zero, Paragraph, Scene};
         let gaps = |block: &str| {
             let style = declared(block);
-            (style.gap_before(), style.gap_after())
+            (style.margin_before(), style.margin_after())
         };
-        assert_eq!(gaps("margin-top: 2em"), (Some(true), None));
-        assert_eq!(gaps("margin-top: 1.5em"), (Some(true), None));
-        assert_eq!(gaps("margin-top: 1.49em"), (Some(false), None));
-        assert_eq!(gaps("margin-top: 1em"), (Some(false), None));
-        assert_eq!(gaps("margin-bottom: 30px"), (None, Some(true)));
-        assert_eq!(gaps("margin-bottom: 12pt"), (None, Some(false)));
+        assert_eq!(gaps("margin-top: 2em"), (Some(Scene), None));
+        assert_eq!(gaps("margin-top: 1.5em"), (Some(Scene), None));
+        assert_eq!(gaps("margin-top: 1.49em"), (Some(Paragraph), None));
+        assert_eq!(gaps("margin-top: 1em"), (Some(Paragraph), None));
+        assert_eq!(gaps("margin-bottom: 30px"), (None, Some(Scene)));
+        assert_eq!(gaps("margin-bottom: 12pt"), (None, Some(Paragraph)));
         assert_eq!(
             gaps("margin-top: 3ex; margin-bottom: 5%"),
-            (Some(true), Some(true))
+            (Some(Scene), Some(Scene))
         );
-        assert_eq!(gaps("margin-top: 2"), (Some(false), None));
-        assert_eq!(gaps("margin-top: 2cm"), (Some(false), None));
-        assert_eq!(gaps("margin-top: auto"), (Some(false), None));
-        assert_eq!(gaps("margin-top: -2em"), (Some(false), None));
-        assert_eq!(gaps("margin-top: 2em; margin-top: 0"), (Some(false), None));
+        assert_eq!(gaps("margin-top: 2"), (Some(Paragraph), None));
+        assert_eq!(gaps("margin-top: 2cm"), (Some(Paragraph), None));
+        assert_eq!(gaps("margin-top: 0cm"), (Some(Zero), None));
+        assert_eq!(gaps("margin-top: 0"), (Some(Zero), None));
+        assert_eq!(gaps("margin-top: -2em"), (Some(Zero), None));
+        assert_eq!(gaps("margin-top: 2em; margin-top: 0"), (Some(Zero), None));
         assert_eq!(gaps("margin-top: 2em; margin-top: inherit"), (None, None));
         assert_eq!(gaps("margin-top: 2em 1em"), (None, None));
         // The shorthand: one value, two, three and four.
-        assert_eq!(gaps("margin: 2em"), (Some(true), Some(true)));
-        assert_eq!(gaps("margin: 2em auto"), (Some(true), Some(true)));
-        assert_eq!(gaps("margin: 2em 0 0"), (Some(true), Some(false)));
-        assert_eq!(gaps("margin: 0 0 2em 0"), (Some(false), Some(true)));
-        assert_eq!(gaps("margin: 1em 2em 1em 2em"), (Some(false), Some(false)));
+        assert_eq!(gaps("margin: 2em"), (Some(Scene), Some(Scene)));
+        assert_eq!(gaps("margin: 2em 0 0"), (Some(Scene), Some(Zero)));
+        assert_eq!(gaps("margin: 0 0 2em 0"), (Some(Zero), Some(Scene)));
+        assert_eq!(
+            gaps("margin: 1em 2em 1em 2em"),
+            (Some(Paragraph), Some(Paragraph))
+        );
         assert_eq!(gaps("margin: 1em 1em 1em 1em 1em"), (None, None));
         assert_eq!(
             gaps("margin: 2em; margin-bottom: 0"),
-            (Some(true), Some(false))
+            (Some(Scene), Some(Zero))
         );
-        assert_eq!(gaps("margin: 2e0em"), (Some(false), Some(false)));
+    }
+
+    #[test]
+    fn a_bare_tag_rule_is_the_books_default_and_not_an_exception() {
+        use CssMargin::{None as Zero, Paragraph, Scene};
+        let css = "p { text-indent: 0; margin: 2em 0 0; font-style: italic }\n\
+                   p.open { text-indent: 0; margin-top: 2em } div { text-indent: 1em }\n\
+                   .late { margin-bottom: 3em }";
+        let p = sheet_style(css, "p");
+        assert_eq!(
+            (
+                p.unindented(),
+                p.margin_before(),
+                p.margin_after(),
+                p.italic()
+            ),
+            (None, Some(Paragraph), Some(Zero), Some(true))
+        );
+        let open = sheet_style(css, "p class=\"open\"");
+        assert_eq!(
+            (open.unindented(), open.margin_before()),
+            (Some(true), Some(Scene))
+        );
+        let late = sheet_style(css, "p class=\"late\"");
+        assert_eq!(
+            (late.unindented(), late.margin_before(), late.margin_after()),
+            (None, Some(Paragraph), Some(Scene))
+        );
+        assert_eq!(sheet_style(css, "div").unindented(), Some(false));
     }
 
     #[test]

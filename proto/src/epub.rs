@@ -3983,6 +3983,11 @@ struct ElementFrame {
     italic_depth: u8,
     bold_depth: u8,
     inherited_align: Option<TextAlign>,
+    white_space: Option<CssWhiteSpace>,
+    unindented: bool,
+    /// The element's own bottom margin is a scene's. Read when the element
+    /// closes, and not put back.
+    scene_after: bool,
 }
 
 impl ElementFrame {
@@ -3991,7 +3996,21 @@ impl ElementFrame {
         italic_depth: 0,
         bold_depth: 0,
         inherited_align: None,
+        white_space: None,
+        unindented: false,
+        scene_after: false,
     };
+}
+
+/// What a block element's style says of the block itself. These properties
+/// are read on block elements only. On an inline element they would change
+/// part of a paragraph, which has one alignment and one indent.
+#[derive(Clone, Copy, Default)]
+struct BlockStyle {
+    align: Option<TextAlign>,
+    white_space: Option<CssWhiteSpace>,
+    unindented: Option<bool>,
+    scene_after: bool,
 }
 
 /// Resumable form of the XHTML block state machine: the one extraction
@@ -4029,6 +4048,25 @@ pub struct XhtmlBlockStreamParser {
     /// The alignment an open element set, which a block inside it takes
     /// when it sets none of its own, as `text-align` inherits.
     inherited_align: Option<TextAlign>,
+    /// The `white-space` an open block element set. Without one, text is
+    /// preformatted inside `<pre>` and not elsewhere.
+    css_white_space: Option<CssWhiteSpace>,
+    /// An open block element set `text-indent` to nothing.
+    unindented: bool,
+    /// Body text has come since the chapter's start, its last heading or
+    /// its last scene break. A break with none before it separates nothing.
+    text_since_break: bool,
+    /// A paragraph has opened or closed since the last text, so the next
+    /// text settles whether a scene break goes before it.
+    margins_changed: bool,
+    /// A paragraph opened since the last text has a scene's top margin.
+    opened_scene_before: bool,
+    /// A paragraph opened since the last text has a scene's bottom margin.
+    opened_scene_after: bool,
+    /// A paragraph closed since the last text had a scene's bottom margin.
+    closed_scene_after: bool,
+    /// The last paragraph with text had a scene's top margin.
+    scene_margin_before: bool,
     /// Inside the skipped `<head>`, where stylesheet links and `<style>`
     /// elements are read.
     in_head: bool,
@@ -4038,13 +4076,13 @@ pub struct XhtmlBlockStreamParser {
     sup_depth: u8,
     /// Open `<pre>` elements: text inside keeps its line breaks and spacing.
     pre_depth: u8,
-    /// The `<pre>` line in hand holds something other than spacing.
+    /// The preformatted line in hand holds something other than spacing.
     pre_line_open: bool,
-    /// The open `<pre>` has had text or a line break, so the next line
-    /// break is not the one HTML drops after the start tag.
+    /// The preformatted element has had text or a line break, so the next
+    /// line break is not the one HTML drops after the start tag.
     pre_has_lines: bool,
-    /// The last `<pre>` character was a carriage return, whose line feed
-    /// is the same line break.
+    /// The last preformatted character was a carriage return, whose line
+    /// feed is the same line break.
     pre_after_cr: bool,
 }
 
@@ -4107,6 +4145,14 @@ impl XhtmlBlockStreamParser {
             frames: [ElementFrame::EMPTY; ELEMENT_FRAMES],
             frame_count: 0,
             inherited_align: None,
+            css_white_space: None,
+            unindented: false,
+            text_since_break: false,
+            margins_changed: false,
+            opened_scene_before: false,
+            opened_scene_after: false,
+            closed_scene_after: false,
+            scene_margin_before: false,
             in_head: false,
             in_style: false,
             sup_depth: 0,
@@ -4258,7 +4304,7 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
-        let mut own_align = None;
+        let mut own = BlockStyle::default();
         let prev_role = self.role;
         let prev_align = self.align;
         let prev_bold_depth = self.bold_depth;
@@ -4281,16 +4327,11 @@ impl XhtmlBlockStreamParser {
             self.flush(sink)?;
         } else if tag_name_is(tag, "hr") {
             self.flush(sink)?;
-            push_block_at(
-                sink,
-                &mut self.stream_offset,
-                "* * *",
-                TextRole::Body,
-                FontStyle::Regular,
-                TextAlign::Center,
-                true,
-            )?;
+            self.push_scene_break(sink)?;
         } else if tag_name_is(tag, "img") {
+            if self.margins_changed {
+                self.settle_margins(sink)?;
+            }
             let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
             if sink.wants_inline_images() {
                 self.push_inline_image(src, alt, sink)?;
@@ -4325,8 +4366,9 @@ impl XhtmlBlockStreamParser {
             }
             // Only a sink that keeps images in their lines asks.
             self.float_left_block = sink.wants_inline_images() && tag_floats_left(tag);
-            own_align = block_align_for_tag(tag, style);
-            self.align = own_align
+            own = self.block_style(tag, style);
+            self.align = own
+                .align
                 .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
                 .or(self.inherited_align)
                 .unwrap_or(TextAlign::Justify);
@@ -4334,10 +4376,10 @@ impl XhtmlBlockStreamParser {
                 self.pre_depth = self.pre_depth.saturating_add(1);
                 self.pre_has_lines = false;
                 self.pre_after_cr = false;
-                if self.align == TextAlign::Justify {
-                    // Stretching a line would move its columns.
-                    self.align = TextAlign::Left;
-                }
+                own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
+            }
+            if tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section") {
+                own.scene_after = self.open_paragraph_margins(style, self_closing);
             }
         } else if tag_name_is(tag, "h1") {
             self.flush(sink)?;
@@ -4361,8 +4403,8 @@ impl XhtmlBlockStreamParser {
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
-            own_align = block_align_for_tag(tag, style);
-            self.align = own_align.unwrap_or(TextAlign::Left);
+            own = self.block_style(tag, style);
+            self.align = own.align.unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
@@ -4382,6 +4424,7 @@ impl XhtmlBlockStreamParser {
         // close runs.
         if self_closing {
             self.close_tag(tag, sink)?;
+            self.closed_scene_after |= own.scene_after;
             self.table_depth = prev_table_depth;
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
@@ -4392,14 +4435,125 @@ impl XhtmlBlockStreamParser {
             self.role = prev_role;
             self.align = prev_align;
         } else if !tag_is_void(tag) {
-            let heading = self.role != prev_role && self.role != TextRole::BlockQuote;
+            let heading = self.role != prev_role && self.in_heading();
+            if heading {
+                // A heading starts its own part of the chapter.
+                self.forget_margins();
+            }
             let saved = ElementFrame {
                 depth: 0,
                 italic_depth: prev_italic_depth,
                 bold_depth: prev_bold_depth,
                 inherited_align: self.inherited_align,
+                white_space: self.css_white_space,
+                unindented: self.unindented,
+                scene_after: own.scene_after,
             };
-            self.open_element(style, heading, own_align, saved, sink)?;
+            self.open_element(style, heading, own, saved, sink)?;
+        }
+        Ok(())
+    }
+
+    fn in_heading(&self) -> bool {
+        !matches!(self.role, TextRole::Body | TextRole::BlockQuote)
+    }
+
+    /// How text is spaced here. An open block element's `white-space` says,
+    /// and without one text is preformatted inside `<pre>`.
+    fn white_space(&self) -> CssWhiteSpace {
+        self.css_white_space.unwrap_or(if self.pre_depth > 0 {
+            CssWhiteSpace::Pre
+        } else {
+            CssWhiteSpace::Normal
+        })
+    }
+
+    /// What `style` says of the block element `tag` opens.
+    fn block_style(&self, tag: &str, style: CssStyle) -> BlockStyle {
+        // A paragraph the book sets apart by the space around it keeps the
+        // indent, which sets paragraphs apart here.
+        let spaced = style.margin_before() == Some(CssMargin::Paragraph)
+            || style.margin_after() == Some(CssMargin::Paragraph);
+        BlockStyle {
+            align: block_align_for_tag(tag, style),
+            white_space: style.white_space(),
+            unindented: style
+                .unindented()
+                .filter(|unindented| !unindented || !spaced),
+            scene_after: false,
+        }
+    }
+
+    /// Notes the margins of a paragraph that opens, for the next text to
+    /// settle, and returns whether its bottom margin is a scene's. A
+    /// centered paragraph is taken for an ornament that marks the break
+    /// itself. One with a scene's margin on both sides and text inside is
+    /// set apart from the text around it, as a letter is, and breaks no
+    /// scene.
+    fn open_paragraph_margins(&mut self, style: CssStyle, empty: bool) -> bool {
+        let centered = self.align == TextAlign::Center;
+        let before = !centered && style.margin_before() == Some(CssMargin::Scene);
+        let after = !centered && style.margin_after() == Some(CssMargin::Scene);
+        let (before, after) = match (before, after) {
+            (true, true) if !empty => (false, false),
+            sides => sides,
+        };
+        self.margins_changed = true;
+        self.opened_scene_before |= before;
+        self.opened_scene_after |= after;
+        after
+    }
+
+    /// Settles, at the first text or picture after a paragraph opened or
+    /// closed, whether a scene break goes before it. A margin is a scene's
+    /// only next to a paragraph without it. One that every paragraph has is
+    /// how the book spaces its paragraphs.
+    #[inline(never)]
+    fn settle_margins(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        let before = core::mem::take(&mut self.opened_scene_before);
+        let after = core::mem::take(&mut self.opened_scene_after);
+        let closed_after = core::mem::take(&mut self.closed_scene_after);
+        let wanted = (before && !self.scene_margin_before) || (closed_after && !after);
+        self.margins_changed = false;
+        self.scene_margin_before = before;
+        if wanted && self.text_since_break && !self.in_heading() {
+            self.push_scene_break(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the margins noted so far, where a heading or a rule already
+    /// separates what follows.
+    fn forget_margins(&mut self) {
+        self.text_since_break = false;
+        self.margins_changed = false;
+        self.opened_scene_before = false;
+        self.opened_scene_after = false;
+        self.closed_scene_after = false;
+    }
+
+    /// A scene break as a line of its own.
+    fn push_scene_break(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.forget_margins();
+        push_block_at(
+            sink,
+            &mut self.stream_offset,
+            "* * *",
+            TextRole::Body,
+            FontStyle::Regular,
+            TextAlign::Center,
+            true,
+        )
+    }
+
+    /// Called before a character that is not spacing joins the open block.
+    #[inline]
+    fn before_text(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.margins_changed {
+            self.settle_margins(sink)?;
+        }
+        if !self.text_since_break {
+            self.text_since_break = !self.in_heading();
         }
         Ok(())
     }
@@ -4410,7 +4564,7 @@ impl XhtmlBlockStreamParser {
         &mut self,
         style: CssStyle,
         heading: bool,
-        own_align: Option<TextAlign>,
+        own: BlockStyle,
         saved: ElementFrame,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
@@ -4418,7 +4572,17 @@ impl XhtmlBlockStreamParser {
         let italic = style.italic();
         // A heading keeps the reader's own weight.
         let bold = style.bold().filter(|bold| *bold || !heading);
-        if italic.is_none() && bold.is_none() && own_align.is_none() {
+        let white_space = own
+            .white_space
+            .filter(|wanted| *wanted != self.white_space());
+        let unindented = own.unindented.filter(|wanted| *wanted != self.unindented);
+        if italic.is_none()
+            && bold.is_none()
+            && own.align.is_none()
+            && white_space.is_none()
+            && unindented.is_none()
+            && !own.scene_after
+        {
             return Ok(());
         }
         let Some(frame) = self.frames.get_mut(usize::from(self.frame_count)) else {
@@ -4437,8 +4601,16 @@ impl XhtmlBlockStreamParser {
         let italic_depth = depth_for(italic, self.italic_depth);
         let bold_depth = depth_for(bold, self.bold_depth);
         self.set_style_depths(italic_depth, bold_depth, sink)?;
-        if own_align.is_some() {
-            self.inherited_align = own_align;
+        if own.align.is_some() {
+            self.inherited_align = own.align;
+        }
+        if white_space.is_some() {
+            self.css_white_space = white_space;
+            self.pre_has_lines = false;
+            self.pre_after_cr = false;
+        }
+        if let Some(unindented) = unindented {
+            self.unindented = unindented;
         }
         Ok(())
     }
@@ -4473,6 +4645,12 @@ impl XhtmlBlockStreamParser {
             if self.inherited_align != frame.inherited_align {
                 self.inherited_align = frame.inherited_align;
                 self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
+            }
+            self.css_white_space = frame.white_space;
+            self.unindented = frame.unindented;
+            if frame.scene_after && frame.depth == self.element_depth {
+                self.closed_scene_after = true;
+                self.margins_changed = true;
             }
         }
         self.element_depth = self.element_depth.saturating_sub(1);
@@ -4545,19 +4723,16 @@ impl XhtmlBlockStreamParser {
             if tag_name_is(tag, "li") {
                 self.li_depth = self.li_depth.saturating_sub(1);
             }
-            if tag_name_is(tag, "pre") && self.pre_depth > 0 {
-                if !self.pre_line_open {
-                    // Spacing before the end tag is not a line.
-                    self.block.clear();
-                }
-                // Flush before the depth drops, so the last line goes out
-                // unindented like the others.
-                self.flush(sink)?;
-                self.pre_depth = self.pre_depth.saturating_sub(1);
-                self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
-                return Ok(true);
+            if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
+                // Spacing before the end tag is not a line.
+                self.block.clear();
             }
+            // Flush before the element's spacing is put back, so its last
+            // line goes out like the others.
             self.flush(sink)?;
+            if tag_name_is(tag, "pre") {
+                self.pre_depth = self.pre_depth.saturating_sub(1);
+            }
             self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         }
         Ok(true)
@@ -4571,10 +4746,11 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
-        if self.pre_depth > 0 {
-            return self.append_pre_text(text, sink, true);
+        match self.white_space() {
+            CssWhiteSpace::Normal => self.append_text_to_sink(text, sink, true),
+            CssWhiteSpace::Pre => self.append_pre_text(text, sink, true, true),
+            CssWhiteSpace::PreLine => self.append_pre_text(text, sink, true, false),
         }
-        self.append_text_to_sink(text, sink, true)
     }
 
     pub fn handle_cdata(
@@ -4585,20 +4761,28 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
-        if self.pre_depth > 0 {
-            return self.append_pre_text(text, sink, false);
+        match self.white_space() {
+            CssWhiteSpace::Normal => self.append_text_to_sink(text, sink, false),
+            CssWhiteSpace::Pre => self.append_pre_text(text, sink, false, true),
+            CssWhiteSpace::PreLine => self.append_pre_text(text, sink, false, false),
         }
-        self.append_text_to_sink(text, sink, false)
     }
 
     /// The open block's role, style and alignment, and whether its
     /// paragraph takes the first-line indent.
     fn run(&self) -> BlockRun {
+        let white_space = self.white_space();
+        let align = match self.align {
+            // Stretching a preformatted line would move its columns.
+            TextAlign::Justify if white_space == CssWhiteSpace::Pre => TextAlign::Left,
+            align => align,
+        };
         BlockRun {
             role: self.role,
             style: style_for(self.bold_depth, self.italic_depth),
-            align: self.align,
-            unindented: self.pre_depth > 0,
+            align,
+            // A line the book broke itself is not a paragraph's first.
+            unindented: self.unindented || white_space != CssWhiteSpace::Normal,
         }
     }
 
@@ -4658,6 +4842,7 @@ impl XhtmlBlockStreamParser {
                     previous_space = true;
                 }
             } else {
+                self.before_text(sink)?;
                 if !self.push_text_char(self.sup_char(ch), sink)? {
                     break;
                 }
@@ -4668,15 +4853,18 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
-    /// Text inside `<pre>`: each source line is a paragraph that takes no
-    /// indent, and wraps when it is wider than the page. A space that opens
-    /// a line or follows another is stored as a no-break space, which the
-    /// layout neither collapses nor breaks at. A tab is four spaces.
+    /// Preformatted text. Each source line is a paragraph that takes no
+    /// indent, and wraps when it is wider than the page. With `keep_spaces`
+    /// a space that opens a line or follows another is stored as a no-break
+    /// space, which the layout neither collapses nor breaks at, and a tab is
+    /// four spaces. Without it, as under `white-space: pre-line`, spacing
+    /// inside a line collapses to one space.
     fn append_pre_text(
         &mut self,
         text: &str,
         sink: &mut impl XhtmlBlockSink,
         decode_entities: bool,
+        keep_spaces: bool,
     ) -> Result<(), XhtmlError> {
         let mut cursor = 0usize;
         while cursor < text.len() {
@@ -4689,6 +4877,11 @@ impl XhtmlBlockStreamParser {
             match ch {
                 '\n' if after_cr => {}
                 '\r' | '\n' => self.end_pre_line(sink)?,
+                '\t' | ' ' | '\u{000C}' if !keep_spaces => {
+                    if self.pre_line_open && !self.block.as_str().ends_with(' ') {
+                        let _ = self.push_text_char(' ', sink)?;
+                    }
+                }
                 '\t' => {
                     for _ in 0..4 {
                         self.push_pre_space(sink)?;
@@ -4696,6 +4889,7 @@ impl XhtmlBlockStreamParser {
                 }
                 ' ' | '\u{000C}' => self.push_pre_space(sink)?,
                 _ => {
+                    self.before_text(sink)?;
                     self.pre_line_open = true;
                     self.pre_has_lines = true;
                     if !self.push_text_char(self.sup_char(ch), sink)? {
@@ -4723,9 +4917,9 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
-    /// A line break in `<pre>`. The one right after the start tag is not a
-    /// line, as in HTML; a blank line further in is kept as a line holding
-    /// one no-break space, which the layout does not drop.
+    /// A line break in preformatted text. The one right after the start tag
+    /// is not a line, as in HTML's `<pre>`. A blank line further in is kept
+    /// as a line holding one no-break space, which the layout does not drop.
     fn end_pre_line(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         if !self.pre_has_lines && self.block.is_empty() {
             self.pre_has_lines = true;
@@ -6094,19 +6288,36 @@ enum CssUnit {
     Other,
 }
 
+/// How much room a vertical margin leaves beside its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssMargin {
+    /// Zero or less.
+    None,
+    /// About what sets one paragraph off from the next.
+    Paragraph,
+    /// A line and a half or more, which reads as a break between scenes.
+    Scene,
+}
+
 impl CssNumber {
-    /// Whether a margin this long reads as a gap between scenes: a line and
-    /// a half or more, where a paragraph's own spacing is a line or less.
-    fn is_scene_gap(self) -> bool {
-        let least = match self.unit {
+    /// The room a margin this long leaves. A length in a unit not read
+    /// here is a paragraph's.
+    fn margin(self) -> CssMargin {
+        let scene = match self.unit {
             CssUnit::Em => 1_500,
             CssUnit::Ex => 3_000,
             CssUnit::Px => 20_000,
             CssUnit::Pt => 15_000,
             CssUnit::Percent => 4_000,
-            CssUnit::None | CssUnit::Other => return false,
+            CssUnit::None | CssUnit::Other => i32::MAX,
         };
-        self.milli >= least
+        if self.milli <= 0 {
+            CssMargin::None
+        } else if self.milli >= scene {
+            CssMargin::Scene
+        } else {
+            CssMargin::Paragraph
+        }
     }
 }
 
@@ -6287,8 +6498,8 @@ struct StyleCascade {
     bold: Winner<Option<bool>>,
     unindented: Winner<Option<bool>>,
     white_space: Winner<Option<CssWhiteSpace>>,
-    gap_before: Winner<Option<bool>>,
-    gap_after: Winner<Option<bool>>,
+    margin_before: Winner<Option<CssMargin>>,
+    margin_after: Winner<Option<CssMargin>>,
 }
 
 /// A one-keyword value: `known` maps the keyword, and a CSS-wide keyword is
@@ -6387,8 +6598,8 @@ impl StyleCascade {
                     self.bold.set(important, None);
                     self.unindented.set(important, None);
                     self.white_space.set(important, None);
-                    self.gap_before.set(important, None);
-                    self.gap_after.set(important, None);
+                    self.margin_before.set(important, None);
+                    self.margin_after.set(important, None);
                 }
             }
             StyleProperty::TextAlign => {
@@ -6434,14 +6645,14 @@ impl StyleCascade {
             }
             StyleProperty::MarginTop | StyleProperty::MarginBottom => {
                 let gap = declared(substituted, || match numbers {
-                    [margin] => Some(Some(margin.is_scene_gap())),
-                    _ => wide(),
+                    [margin] => Some(Some(margin.margin())),
+                    _ => keyword_value(words, |_| None),
                 });
                 if let Some(gap) = gap {
                     if declaration.property == StyleProperty::MarginTop {
-                        self.gap_before.set(important, gap);
+                        self.margin_before.set(important, gap);
                     } else {
-                        self.gap_after.set(important, gap);
+                        self.margin_after.set(important, gap);
                     }
                 }
             }
@@ -6454,10 +6665,10 @@ impl StyleCascade {
                     _ => keyword_value(words, |_| None),
                 });
                 if let Some(sides) = sides {
-                    self.gap_before
-                        .set(important, sides.map(|(top, _)| top.is_scene_gap()));
-                    self.gap_after
-                        .set(important, sides.map(|(_, bottom)| bottom.is_scene_gap()));
+                    self.margin_before
+                        .set(important, sides.map(|(top, _)| top.margin()));
+                    self.margin_after
+                        .set(important, sides.map(|(_, bottom)| bottom.margin()));
                 }
             }
         }
@@ -9807,6 +10018,151 @@ mod tests {
                 run("f", FontStyle::Regular, TextAlign::Justify),
             ]
         );
+    }
+
+    /// The paragraphs of a chapter body under one stylesheet.
+    fn styled_paragraphs(css: &str, body: &str) -> StdVec<Paragraph> {
+        let mut book = StyledBook::new(&[("book.css", css)]);
+        book.chapter(&chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"book.css\"/>",
+            body,
+        ))
+    }
+
+    fn texts(paragraphs: &[Paragraph]) -> StdVec<&str> {
+        paragraphs
+            .iter()
+            .map(|paragraph| paragraph.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn text_indent_of_nothing_takes_the_indent_from_a_paragraph() {
+        let css = "p { margin: 0 } .first { text-indent: 0 } .in { text-indent: 1.5em }\n\
+                   .block { text-indent: 0; margin: 1em 0 } .poem { text-indent: 0em }";
+        let found = styled_paragraphs(
+            css,
+            "<p>a</p><p class=\"first\">b</p><p>c</p><p class=\"block\">d</p>\
+             <div class=\"poem\"><p>e</p><p class=\"in\">f</p><p>g</p></div><p>h</p>\
+             <p style=\"text-indent: 0\">i</p><p><span class=\"first\">j</span></p>\
+             <p class=\"first\"/><p>k</p><blockquote class=\"first\">l</blockquote>",
+        );
+        let unindented: StdVec<(&str, bool)> = found
+            .iter()
+            .map(|paragraph| (paragraph.text.as_str(), paragraph.unindented))
+            .collect();
+        assert_eq!(
+            unindented,
+            [
+                ("a", false),
+                ("b", true),
+                ("c", false),
+                // Set apart by its margins in the book, by the indent here.
+                ("d", false),
+                ("e", true),
+                ("f", false),
+                ("g", true),
+                ("h", false),
+                ("i", true),
+                ("j", false),
+                ("k", false),
+                ("l", true),
+            ]
+        );
+        // A rule for every paragraph is the book's way to set them apart.
+        let found = styled_paragraphs("p { text-indent: 0 }", "<p>a</p><p>b</p>");
+        assert!(found.iter().all(|paragraph| !paragraph.unindented));
+    }
+
+    #[test]
+    fn white_space_keeps_the_lines_and_spacing_of_a_block() {
+        let css = ".pre { white-space: pre } .wrap { white-space: pre-wrap }\n\
+                   .line { white-space: pre-line } .norm { white-space: normal }";
+        let found = styled_paragraphs(
+            css,
+            "<p class=\"pre\">a  b\n  c\n</p><p>d  e</p>\
+             <div class=\"line\">\n  one   two\n\n  three\n</div>\
+             <pre class=\"norm\">x\n  y</pre>\
+             <div class=\"wrap\"><p>k</p>\n<p class=\"norm\">l  m</p>n\n</div>\
+             <p><span class=\"pre\">o  p</span></p>\
+             <div class=\"line\"><pre>q  r</pre></div>",
+        );
+        let line = |text: &str, align| paragraph(text, FontStyle::Regular, align, true);
+        let prose = |text: &str| paragraph(text, FontStyle::Regular, TextAlign::Justify, false);
+        assert_eq!(
+            found,
+            [
+                line("a \u{a0}b", TextAlign::Left),
+                line("\u{a0}\u{a0}c", TextAlign::Left),
+                prose("d e"),
+                line("one two", TextAlign::Justify),
+                line("\u{a0}", TextAlign::Justify),
+                line("three", TextAlign::Justify),
+                prose("x y"),
+                line("k", TextAlign::Left),
+                line("\u{a0}", TextAlign::Left),
+                prose("l m"),
+                line("n", TextAlign::Left),
+                prose("o p"),
+                line("q \u{a0}r", TextAlign::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_margin_between_paragraphs_is_a_scene_break() {
+        let css = "p { margin: 0 } .first { margin-top: 2em } .last { margin-bottom: 30px }\n\
+                   .all { margin: 2em 0 } .gap { margin: 3em 0 }\n\
+                   .mid { text-align: center; margin: 2em 0 }";
+        let found = styled_paragraphs(
+            css,
+            "<p class=\"first\">a</p><p>b</p><p class=\"first\">c</p>\
+             <p class=\"last\">d</p><p>e</p><p>f</p><div class=\"gap\"/><p>g</p>\
+             <h2>T</h2><p class=\"first\">h</p><p class=\"all\">i</p><p>j</p>\
+             <p class=\"mid\">* * *</p><p>k</p><hr/><p class=\"first\">l</p><p>ll</p>\
+             <div class=\"first\"><p>m</p><p>n</p></div>\
+             <p style=\"margin-bottom: 2em\">o</p><img src=\"x.png\" alt=\"\"/><p>p</p>\
+             <p class=\"last\">q</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                // The chapter's first paragraph follows nothing.
+                "a", "b", "* * *", "c", "d", "* * *", "e", "f", "* * *", "g", "T", "h",
+                // One set apart on both sides breaks no scene.
+                "i", "j", "* * *", "k", "* * *", "l", "ll", "* * *", "m", "n", "o", "* * *", "p",
+                "q",
+            ]
+        );
+        let stars: StdVec<&Paragraph> = found
+            .iter()
+            .filter(|paragraph| paragraph.text == "* * *")
+            .collect();
+        assert!(stars
+            .iter()
+            .all(|star| star.align == TextAlign::Center && star.style == FontStyle::Regular));
+    }
+
+    #[test]
+    fn a_margin_every_paragraph_has_is_not_a_scene_break() {
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em }";
+        for body in [
+            "<p>a</p><p class=\"top\">b</p><p class=\"top\">c</p><p class=\"top\">d</p>",
+            "<p class=\"bottom\">b</p><p class=\"bottom\">c</p><p class=\"bottom\">d</p>",
+            "<div><p class=\"bottom\">b</p></div><div><p class=\"bottom\">c</p></div>\
+             <div><p class=\"bottom\">d</p></div>",
+            "<p>a</p><p class=\"top\"/><p>b</p><p class=\"top\"/><p>c</p><p class=\"top\"/><p>d</p>",
+        ] {
+            let found = styled_paragraphs(css, body);
+            let breaks = found
+                .iter()
+                .filter(|paragraph| paragraph.text == "* * *")
+                .count();
+            assert!(breaks <= 1, "{body}: {:?}", texts(&found));
+        }
+        // A rule for every paragraph is the book's spacing.
+        let found = styled_paragraphs("p { margin: 2em 0 0 }", "<p>a</p><p>b</p><div>c</div>");
+        assert_eq!(texts(&found), ["a", "b", "c"]);
     }
 
     #[test]
