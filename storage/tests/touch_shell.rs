@@ -202,7 +202,7 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     });
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { available: false },
+        LibraryEvent::CustomFont { count: 0, kept: 0 },
     );
     let no_custom_map = render_and_assert_invariants(&device, "Settings without custom");
     assert!(!no_custom_map.targets().iter().any(|t| matches!(
@@ -215,7 +215,7 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
 
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { available: true },
+        LibraryEvent::CustomFont { count: 1, kept: 1 },
     );
     let custom_map = render_and_assert_invariants(&device, "Settings with custom");
     assert!(custom_map.targets().iter().any(|t| matches!(

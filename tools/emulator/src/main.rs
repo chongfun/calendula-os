@@ -285,6 +285,8 @@ pub struct Emulator {
     library_entries: Vec<(String, bool)>,
     /// Optional chapter titles for SD book Contents rendering.
     chapter_titles: Vec<String>,
+    /// The display names of the scenario's SD font packs, in card order.
+    font_packs: Vec<String>,
     /// The folder being shown, empty at the library root.
     library_folder: String,
     /// The listing a folder was entered from, and the row it was entered on,
@@ -384,6 +386,7 @@ impl Emulator {
             _sd_root: sd_root,
             library_entries: Vec::new(),
             chapter_titles: Vec::new(),
+            font_packs: Vec::new(),
             library_folder: String::new(),
             library_parent: Vec::new(),
             library_root_counts: (0, 0),
@@ -433,6 +436,13 @@ impl Emulator {
 
     pub fn set_custom_font_available(&mut self, available: bool) {
         self.state.custom_font_available = available;
+    }
+
+    /// Give the card these SD font packs, named in card order.
+    pub fn set_font_packs(&mut self, names: Vec<String>) {
+        self.state.custom_font_available = !names.is_empty();
+        self.state.font_pack_count = names.len().min(usize::from(u8::MAX)) as u8;
+        self.font_packs = names;
     }
 
     pub fn set_chapter_titles(&mut self, titles: Vec<String>) {
@@ -1349,6 +1359,7 @@ impl Emulator {
                     alignment: pending.rollback.alignment,
                     suppress_images: pending.rollback.image_mode == app_core::ImageMode::Suppress,
                     margins: pending.rollback.margins,
+                    pack: pending.rollback.font_pack,
                 };
                 let source_scale = Self::relayout_scale_num(
                     source_ts,
@@ -2082,6 +2093,7 @@ impl Emulator {
                 &self.library_entries,
                 &self.library_folder,
                 &self.chapter_titles,
+                &self.font_packs,
                 &mut self.displayed_hit_map,
             );
         }
@@ -10598,6 +10610,7 @@ mod tests {
                 &emu.library_entries,
                 &emu.library_folder,
                 &emu.chapter_titles,
+                &emu.font_packs,
                 &mut hit_map,
             );
             assert_eq!(

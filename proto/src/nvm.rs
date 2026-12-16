@@ -47,6 +47,9 @@ pub struct AppStateRecord {
     pub alignment: u8,
     pub source_hash: u32,
     pub source_size: u32,
+    /// The identity of the SD font pack the Custom typeface names, or zero
+    /// for a record that names none.
+    pub font_pack: u64,
     /// Which rule produced `source_hash`: set when the record predates the
     /// catalog-v8 re-key, whose identity was FNV over the display path
     /// rather than the root and locator. The two hash domains can collide
@@ -59,15 +62,20 @@ pub struct AppStateRecord {
 }
 
 impl AppStateRecord {
-    pub const ENCODED_LEN: usize = 36;
+    pub const ENCODED_LEN: usize = 44;
+    /// The length of a v5 or v4 record, which a card may still hold.
+    pub const V5_ENCODED_LEN: usize = 36;
     const V3_ENCODED_LEN: usize = 32;
     const V1_ENCODED_LEN: usize = 24;
     const MAGIC: u32 = 0x5834_4F53;
+    /// V6 appends the font pack identity at bytes 32..40 and moves the
+    /// checksum behind it. The layout matches the v6 record of MarigoldOS.
+    const VERSION: u8 = 6;
     /// V5 marks the catalog-v8 identity reinterpretation: `source_hash` in
     /// a v5 record derives from the root and locator, while v4 and older
     /// records carry the display-path hash. The 36-byte layout is identical
     /// to v4; the version byte is what says which rule wrote the identity.
-    const VERSION: u8 = 5;
+    const V5_VERSION: u8 = 5;
     const V4_VERSION: u8 = 4;
     const V3_VERSION: u8 = 3;
     const V2_VERSION: u8 = 2;
@@ -95,6 +103,7 @@ impl AppStateRecord {
             alignment: 0,
             source_hash: 0,
             source_size: 0,
+            font_pack: 0,
             legacy_source_identity: false,
         }
     }
@@ -123,8 +132,9 @@ impl AppStateRecord {
         out[29] = self.font_family;
         out[30] = self.front_buttons;
         out[31] = self.alignment;
-        let checksum = checksum(&out[..32]);
-        write_u32(&mut out, 32, checksum);
+        out[32..40].copy_from_slice(&self.font_pack.to_le_bytes());
+        let checksum = checksum(&out[..40]);
+        write_u32(&mut out, 40, checksum);
         out
     }
 
@@ -138,14 +148,19 @@ impl AppStateRecord {
         match bytes[4] {
             // V4 shares the v5 layout byte for byte; only the identity
             // interpretation differs, and the flag carries that.
-            Self::VERSION | Self::V4_VERSION => {
-                if bytes.len() < Self::ENCODED_LEN {
+            Self::VERSION | Self::V5_VERSION | Self::V4_VERSION => {
+                let current = bytes[4] == Self::VERSION;
+                let sum_at = if current { 40 } else { 32 };
+                if bytes.len() < sum_at + 4 {
                     return None;
                 }
-                let expected = read_u32(bytes, 32);
-                if checksum(&bytes[..32]) != expected {
+                if checksum(&bytes[..sum_at]) != read_u32(bytes, sum_at) {
                     return None;
                 }
+                let font_pack = match bytes[32..sum_at].try_into() {
+                    Ok(identity) => u64::from_le_bytes(identity),
+                    Err(_) => 0,
+                };
                 Some(Self {
                     book_id: read_u32(bytes, 8),
                     chapter: read_u16(bytes, 12),
@@ -161,6 +176,7 @@ impl AppStateRecord {
                     alignment: bytes[31],
                     source_hash: read_u32(bytes, 18),
                     source_size: read_u32(bytes, 22),
+                    font_pack,
                     legacy_source_identity: bytes[4] == Self::V4_VERSION,
                 })
             }
@@ -192,6 +208,7 @@ impl AppStateRecord {
                     alignment: 0,
                     source_hash: read_u32(bytes, 18),
                     source_size: read_u32(bytes, 22),
+                    font_pack: 0,
                     legacy_source_identity: true,
                 })
             }
@@ -215,6 +232,7 @@ impl AppStateRecord {
                     alignment: 0,
                     source_hash: 0,
                     source_size: 0,
+                    font_pack: 0,
                     // Predates the re-key, though with no identity stored
                     // there is nothing to interpret.
                     legacy_source_identity: true,
@@ -793,8 +811,19 @@ mod tests {
             alignment: 0,
             source_hash: 0xDEAD_BEEF,
             source_size: 123_456,
+            font_pack: 0x1122_3344_5566_7788,
             legacy_source_identity: false,
         }
+    }
+
+    /// `rec` as v5 firmware wrote it: 36 bytes, no font pack identity.
+    fn v5_bytes(rec: AppStateRecord) -> [u8; AppStateRecord::V5_ENCODED_LEN] {
+        let mut out = [0u8; AppStateRecord::V5_ENCODED_LEN];
+        out[..32].copy_from_slice(&rec.encode()[..32]);
+        out[4] = AppStateRecord::V5_VERSION;
+        let sum = checksum(&out[..32]);
+        write_u32(&mut out, 32, sum);
+        out
     }
 
     /// The exact bytes `record()` encodes to, computed independently of this
@@ -806,14 +835,22 @@ mod tests {
     /// two firmwares, and every compatibility test in this module would still
     /// pass if the whole envelope shifted underneath them in lockstep.
     const STATE_GOLDEN: [u8; AppStateRecord::ENCODED_LEN] = [
+        0x53, 0x4f, 0x34, 0x58, 0x06, 0x02, 0x01, 0x02, 0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x29,
+        0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x40, 0xe2, 0x01, 0x00, 0x02, 0x00, 0x01, 0x01,
+        0x01, 0x00, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x61, 0x56, 0x8c, 0x6b,
+    ];
+
+    /// The same state as `record()`, as v5 firmware wrote it: 36 bytes with
+    /// the checksum at byte 32 and no font pack identity.
+    const STATE_GOLDEN_V5: [u8; AppStateRecord::V5_ENCODED_LEN] = [
         0x53, 0x4f, 0x34, 0x58, 0x05, 0x02, 0x01, 0x02, 0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x29,
         0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x40, 0xe2, 0x01, 0x00, 0x02, 0x00, 0x01, 0x01,
         0x01, 0x00, 0x1e, 0x1a, 0xaa, 0xd7,
     ];
 
     /// The same state as `record()`, as v4 firmware wrote it: version byte 4
-    /// and its checksum, identical layout otherwise.
-    const STATE_GOLDEN_V4: [u8; AppStateRecord::ENCODED_LEN] = [
+    /// and its checksum, identical to the v5 layout otherwise.
+    const STATE_GOLDEN_V4: [u8; AppStateRecord::V5_ENCODED_LEN] = [
         0x53, 0x4f, 0x34, 0x58, 0x04, 0x02, 0x01, 0x02, 0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x29,
         0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x40, 0xe2, 0x01, 0x00, 0x02, 0x00, 0x01, 0x01,
         0x01, 0x00, 0xa7, 0x76, 0x1e, 0x60,
@@ -825,6 +862,32 @@ mod tests {
         assert_eq!(AppStateRecord::decode(&STATE_GOLDEN), Some(record()));
     }
 
+    /// A card written before font packs could be chosen holds a 36-byte
+    /// record. It decodes whole and names no pack.
+    #[test]
+    fn v5_records_decode_and_name_no_font_pack() {
+        let expected = AppStateRecord {
+            font_pack: 0,
+            ..record()
+        };
+        assert_eq!(AppStateRecord::decode(&STATE_GOLDEN_V5), Some(expected));
+        assert_eq!(v5_bytes(record()), STATE_GOLDEN_V5);
+        // Read into the longer buffer the current record needs, as the
+        // legacy state file is.
+        let mut long = [0u8; AppStateRecord::ENCODED_LEN];
+        long[..AppStateRecord::V5_ENCODED_LEN].copy_from_slice(&STATE_GOLDEN_V5);
+        assert_eq!(AppStateRecord::decode(&long), Some(expected));
+    }
+
+    #[test]
+    fn a_current_record_cut_to_the_old_length_is_refused() {
+        let encoded = record().encode();
+        assert_eq!(
+            AppStateRecord::decode(&encoded[..AppStateRecord::V5_ENCODED_LEN]),
+            None
+        );
+    }
+
     /// A record pre-v8 firmware wrote decodes unchanged, and its identity is
     /// marked for the legacy interpretation. The two hash domains can
     /// collide on the same 32 bits, so the version byte is the only thing
@@ -832,6 +895,7 @@ mod tests {
     #[test]
     fn v4_records_decode_with_the_legacy_identity_interpretation() {
         let expected = AppStateRecord {
+            font_pack: 0,
             legacy_source_identity: true,
             ..record()
         };
@@ -909,7 +973,7 @@ mod tests {
         // A V3 record keeps its size/spacing but predates the weight byte, so
         // it must decode as the default weight. Rebuild the record as a 32-byte
         // V3 image: version 3 with the checksum over the first 28 bytes.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V3_VERSION;
         let checksum = checksum(&encoded[..28]);
         write_u32(&mut encoded, 28, checksum);
@@ -927,7 +991,7 @@ mod tests {
     fn v2_records_decode_with_default_type_settings() {
         // A V2 record zeroes the type bytes; size, spacing, and weight all
         // fall back to defaults. The checksum spans the first 28 bytes.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V2_VERSION;
         encoded[26] = 0;
         encoded[27] = 0;
@@ -948,7 +1012,7 @@ mod tests {
     fn pre_family_v4_records_decode_as_literata() {
         // V4 records written before the Font setting carry the reserved zero
         // at byte 29; that must decode as the default (Literata) family.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V4_VERSION;
         encoded[29] = 0;
         let checksum = checksum(&encoded[..32]);
@@ -964,7 +1028,7 @@ mod tests {
         // V4 records written before the Front buttons setting carry the
         // reserved zero at byte 30; that must decode as the default
         // (pages right) layout.
-        let mut encoded = record().encode();
+        let mut encoded = v5_bytes(record());
         encoded[4] = AppStateRecord::V4_VERSION;
         encoded[30] = 0;
         let checksum = checksum(&encoded[..32]);
@@ -981,7 +1045,7 @@ mod tests {
         // zero at byte 31; that must decode as the default (justified).
         let mut rec = record();
         rec.alignment = 1;
-        let mut encoded = rec.encode();
+        let mut encoded = v5_bytes(rec);
         assert_eq!(encoded[31], 1);
         encoded[31] = 0;
         let checksum = checksum(&encoded[..32]);

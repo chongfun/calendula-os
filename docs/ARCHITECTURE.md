@@ -824,8 +824,8 @@ staged and again when the render arrives, after that render's own window
 loads. It covers what decides that the page is drawn at all (the loaded
 book, its status, the layout, whether the text buffer holds the contents
 list), what sends the draw to the card (the image mode, whether the book has
-images, the font pack and its faces), the resident section's start and
-length, the page's position in its chapter for the counter, the page's
+images, the layout's font pack, its file and its faces), the resident section's
+start and length, the page's position in its chapter for the counter, the page's
 own record with the records, styles, paragraph flags and text of its blocks,
 and whether the preceding block suppresses the page's opening indent.
 A relayout, another book, a section load, or a change to the page itself
@@ -897,7 +897,7 @@ from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
 (keeping C3 builds on `BezelKeys` with `RenderRequest` at 120 bytes after
-adding `margins`; `touch-ui` builds pack `input_model`,
+adding `margins` and `font_pack`; `touch-ui` builds pack `input_model`,
 `touch_viewport_start`, and five single-byte shell metadata fields
 `touch_return_origin`, `touch_home_continue`, `custom_font_available`,
 `touch_library_in_folder`, and `touch_reading_hub` (`TouchReadingHubCaps`)
@@ -2299,6 +2299,33 @@ SD source size and path-derived hash so boot restore can map saved progress
 back onto the scanned SD catalog instead of trusting a volatile list index.
 The current version 3 also persists the type settings (font size and line
 spacing).
+Version 6 adds the identity of the chosen SD font pack, eight bytes before the
+checksum, so the record is 44 bytes where versions 4 and 5 are 36. An older
+record is still read and names no pack: its custom family means the pack in
+`CUSTOM.FNT`, or the first pack listed.
+
+### SD font packs
+
+`/READER/FONTS/` holds up to eight packs, each a `.FNT` file with an 8.3 name
+(`proto::font_pack`). The scan (`reader_cache::files::scan_font_packs`) walks
+the folder for names, eight at a time in name order, and reads only each
+file's 64-byte header. `ReaderStore` keeps each pack's identity and file name,
+and the list order is file name order. A file that is not a whole pack and a
+second copy of a pack are passed over.
+
+`TypeSettings::pack` names the layout's pack by its place in that list, so a
+pack change travels with the layout through a relayout and its rollback. The
+card and the app agree on a pack by identity: the state record stores it, and
+`storage::book_build::typeface_of_record` turns it back into a place at boot.
+A missing identity falls back to Literata and keeps the reader's place. A
+rescan that moves or removes the chosen pack does the same
+(`LibraryEvent::CustomFont { count, kept }`).
+
+One pack's face records are resident. `storage::book_build::adopt_layout`
+reads the layout pack's faces when the layout is set. Until they are resident
+`ReaderStore::custom_font_identity` is zero, so pages measured without the
+pack are not cached under it. One pack's display name is resident too, read by
+the display task before it draws Settings or the Type sheet.
 
 `COVER.BIN` is an optional cover sidecar for the same cache key. It stores
 a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host

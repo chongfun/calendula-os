@@ -857,7 +857,7 @@ impl OpenSequence {
             font_size: self.type_settings.size as u8,
             line_spacing: self.type_settings.spacing as u8,
             font_weight: self.type_settings.weight as u8,
-            font_family: self.type_settings.family as u8,
+            font_family: self.type_settings.typeface(),
             front_buttons: pointer.front_buttons,
             alignment: self.type_settings.alignment as u8,
             image_mode: pointer.image_mode,
@@ -1378,6 +1378,7 @@ mod tests {
         alignment: display::font::Alignment::Justified,
         suppress_images: false,
         margins: display::font::Margins::Narrow,
+        pack: 0,
     };
 
     fn persisted(book_id: u32, chapter: u16, screen: u32) -> PersistedAppState {
