@@ -982,9 +982,12 @@ impl ReaderStore {
         self.custom_font_name.as_str()
     }
 
+    /// The key of stored pagination and the font caches for the pack in
+    /// use: `ui::custom_font::layout_identity` of the pack's identity, which
+    /// moves when an SD face is measured differently. Zero without a pack.
     pub fn custom_font_identity(&self) -> u64 {
         if self.custom_font_available {
-            self.custom_font_identity
+            ui::custom_font::layout_identity(self.custom_font_identity)
         } else {
             0
         }

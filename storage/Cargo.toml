@@ -12,7 +12,7 @@ workspace = true
 # own `serial-log` feature.
 esp-log = []
 serial-log = ["esp-log"]
-device-x3 = ["display/device-x3", "reader-cache/device-x3"]
+device-x3 = ["display/device-x3", "reader-cache/device-x3", "ui/device-x3"]
 bench-selftest = ["upload-store/bench-selftest"]
 powercut-selftest = []
 touch-ui = ["app-core/touch-ui", "ui/touch-ui", "fw-common/touch-ui"]

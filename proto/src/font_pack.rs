@@ -17,6 +17,18 @@ pub const FONT_PACK_SIZE_SMALL: u8 = 19;
 pub const FONT_PACK_SIZE_MEDIUM: u8 = 22;
 pub const FONT_PACK_SIZE_LARGE: u8 = 26;
 pub const FONT_PACK_CODEPOINT_COUNT: u16 = 1631;
+/// The most kerning pairs a face carries (`MAX_KERNING_ENTRIES` in
+/// `tools/fontgen_common.py`). A face record claiming more has only its
+/// first pairs read.
+pub const FONT_PACK_MAX_KERNING_PAIRS: usize = 1024;
+/// How many codepoints kern (`KERNING_CODEPOINTS` in
+/// `tools/fontgen_common.py`): printable ASCII and seven marks from General
+/// Punctuation.
+pub const FONT_PACK_KERNING_CODEPOINTS: usize = 102;
+
+/// The General Punctuation marks that kern, in codepoint order: the dashes,
+/// the curly quotes and the ellipsis.
+const KERNING_PUNCTUATION: [u16; 7] = [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026];
 
 const FONT_PACK_RANGES: &[(u16, u16)] = &[
     (0x0020, 0x007E),
@@ -157,6 +169,39 @@ pub fn font_pack_codepoint_index(codepoint: u16) -> Option<usize> {
     None
 }
 
+/// A kerning codepoint's place among the codepoints that kern, in codepoint
+/// order, so a table sorted by codepoint is sorted by this too. `None` for a
+/// codepoint that kerns with nothing.
+pub fn font_pack_kerning_index(codepoint: u16) -> Option<u8> {
+    if (0x20..=0x7E).contains(&codepoint) {
+        return Some((codepoint - 0x20) as u8);
+    }
+    KERNING_PUNCTUATION
+        .iter()
+        .position(|&mark| mark == codepoint)
+        .map(|at| (95 + at) as u8)
+}
+
+/// One kerning pair as a face stores it: both codepoints and the adjustment
+/// in 12.4 fixed-point pixels. A face's pairs are sorted by left codepoint,
+/// then right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontPackKerningRecord {
+    pub left: u16,
+    pub right: u16,
+    pub adjust_fp: i16,
+}
+
+impl FontPackKerningRecord {
+    pub fn decode(bytes: &[u8; FONT_PACK_KERNING_BYTES]) -> Self {
+        Self {
+            left: u16::from_le_bytes([bytes[0], bytes[1]]),
+            right: u16::from_le_bytes([bytes[2], bytes[3]]),
+            adjust_fp: i16::from_le_bytes([bytes[4], bytes[5]]),
+        }
+    }
+}
+
 pub fn decode_font_pack_name<const N: usize>(
     header: FontPackHeader,
     bytes: &[u8],
@@ -194,6 +239,34 @@ fn read_u64(input: &[u8], offset: usize) -> Result<u64, FontPackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kerning_indexes_follow_codepoint_order() {
+        assert_eq!(font_pack_kerning_index(0x20), Some(0));
+        assert_eq!(font_pack_kerning_index(0x7E), Some(94));
+        assert_eq!(font_pack_kerning_index(0x7F), None);
+        assert_eq!(font_pack_kerning_index(0x00E9), None);
+        let mut last = font_pack_kerning_index(0x7E).unwrap();
+        for mark in KERNING_PUNCTUATION {
+            let index = font_pack_kerning_index(mark).expect("the mark kerns");
+            assert!(index > last, "indexes must rise with the codepoint");
+            last = index;
+        }
+        assert_eq!(usize::from(last) + 1, FONT_PACK_KERNING_CODEPOINTS);
+    }
+
+    #[test]
+    fn kerning_record_decodes_a_signed_adjustment() {
+        let record = FontPackKerningRecord::decode(&[0x41, 0x00, 0x19, 0x20, 0xF0, 0xFF]);
+        assert_eq!(
+            record,
+            FontPackKerningRecord {
+                left: 0x41,
+                right: 0x2019,
+                adjust_fp: -16,
+            }
+        );
+    }
 
     fn header_bytes() -> [u8; FONT_PACK_HEADER_BYTES] {
         let mut out = [0u8; FONT_PACK_HEADER_BYTES];

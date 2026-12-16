@@ -8,6 +8,9 @@ workspace = true
 
 [features]
 touch-ui = ["app-core/touch-ui"]
+# Sizes the custom font caches for the X3's static RAM. Forwarded by
+# `storage/device-x3`.
+device-x3 = ["display/device-x3"]
 
 [dependencies]
 app-core = { path = "../app-core" }

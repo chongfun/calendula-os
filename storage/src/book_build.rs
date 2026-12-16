@@ -4745,6 +4745,9 @@ struct CustomLineInkCursor {
     right: i16,
     settings: TypeSettings,
     style: FontStyle,
+    /// The glyph the next one kerns against, as `InkCursor` keeps it for a
+    /// built-in face.
+    previous: Option<u16>,
 }
 
 impl CustomLineInkCursor {
@@ -4754,21 +4757,51 @@ impl CustomLineInkCursor {
             right: 0,
             settings,
             style: default_style,
+            previous: None,
         }
     }
 
-    fn reset_pair(&mut self) {}
+    /// Pushes `text` as `StyledInkCursor::push_str` pushes it in a built-in
+    /// face: kerned glyph against glyph, across calls, up to a style marker.
+    fn push_str<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+        &mut self,
+        root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+        library: &ReaderStore,
+        metrics: &mut crate::custom_font::MetricCache,
+        text: &str,
+    ) where
+        D: embedded_sdmmc::BlockDevice,
+        T: TimeSource,
+    {
+        let mut previous = self.previous;
+        crate::custom_font::for_each_metric(
+            root,
+            library,
+            metrics,
+            self.settings.size,
+            self.settings.weight,
+            self.style,
+            text,
+            &mut previous,
+            |style, glyph| {
+                self.style = style;
+                self.push_glyph(glyph);
+            },
+        );
+        self.previous = previous;
+    }
 
-    fn push_metric(&mut self, metric: display::font::GlyphMetric) {
+    fn push_glyph(&mut self, glyph: ui::custom_font::RunGlyph) {
+        let Some(metric) = glyph.metric else {
+            self.advance_fp += 8 << 4;
+            self.right = self.right.max(fixed_ceil(self.advance_fp));
+            return;
+        };
+        self.advance_fp += glyph.kern_fp;
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
         self.advance_fp += metric.advance_fp as i32;
-    }
-
-    fn push_fallback(&mut self) {
-        self.advance_fp += 8 << 4;
-        self.right = self.right.max(fixed_ceil(self.advance_fp));
     }
 
     fn push_piece(&mut self, join_fp: i32, piece: &InkPiece, style: FontStyle) {
@@ -4776,12 +4809,16 @@ impl CustomLineInkCursor {
         self.right = self.right.max(piece.right(end));
         self.advance_fp = end;
         self.style = style;
+        if piece.last.is_some() {
+            self.previous = piece.last;
+        }
     }
 
     fn push_object(&mut self, width: u16) {
         let left = fixed_round(self.advance_fp);
         self.right = self.right.max(left.saturating_add(width as i16));
         self.advance_fp += i32::from(width) << 4;
+        self.previous = None;
     }
 
     fn width(&self) -> i16 {
@@ -4803,26 +4840,7 @@ where
         match &mut self.line_ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                crate::custom_font::for_each_metric(
-                    self.root,
-                    self.library,
-                    &mut *self.font_metrics,
-                    cursor.settings.size,
-                    cursor.settings.weight,
-                    cursor.style,
-                    text,
-                    |style, metric| {
-                        if cursor.style != style {
-                            cursor.reset_pair();
-                            cursor.style = style;
-                        }
-                        if let Some(metric) = metric {
-                            cursor.push_metric(metric);
-                        } else {
-                            cursor.push_fallback();
-                        }
-                    },
-                );
+                cursor.push_str(self.root, self.library, &mut *self.font_metrics, text);
             }
         }
     }
@@ -6097,8 +6115,10 @@ struct SinkMeasure<
     settings: TypeSettings,
     hyphenation: Hyphenation,
     custom: bool,
-    /// An SD font's space advance by style, once measured: its whole join.
+    /// An SD font's space advance by style, once measured, and the glyph
+    /// drawn for it, which the word after kerns against.
     space_advances: [i32; 4],
+    space_glyphs: [u16; 4],
     /// Its pieces count as the window's own measuring (a repair's), not
     /// the builder's (which measures every word it places).
     repairing: bool,
@@ -6127,8 +6147,24 @@ where
             custom: settings.family == FontFamily::Custom
                 && !display::font::builtin_custom_available(),
             space_advances: [0; 4],
+            space_glyphs: [b' ' as u16; 4],
             repairing: false,
         }
+    }
+
+    /// The kerning between two drawn glyphs of the SD face `style` is set
+    /// in.
+    fn kerning(&mut self, style: FontStyle, left: u16, right: u16) -> i32 {
+        crate::custom_font::kerning(
+            self.root,
+            self.library,
+            &mut *self.metrics,
+            self.settings.size,
+            self.settings.weight,
+            style,
+            left,
+            right,
+        )
     }
 
     /// One for a repair, whose pieces the bench counts.
@@ -6143,26 +6179,7 @@ where
         match ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                crate::custom_font::for_each_metric(
-                    self.root,
-                    self.library,
-                    &mut *self.metrics,
-                    cursor.settings.size,
-                    cursor.settings.weight,
-                    cursor.style,
-                    text,
-                    |style, metric| {
-                        if cursor.style != style {
-                            cursor.reset_pair();
-                            cursor.style = style;
-                        }
-                        if let Some(metric) = metric {
-                            cursor.push_metric(metric);
-                        } else {
-                            cursor.push_fallback();
-                        }
-                    },
-                );
+                cursor.push_str(self.root, self.library, &mut *self.metrics, text);
             }
         }
     }
@@ -6187,6 +6204,10 @@ where
     fn piece(&mut self, text: &str, style: FontStyle, hyphen: bool) -> InkPiece {
         let mut piece = InkPiece::default();
         if self.custom {
+            // The word's glyphs kern against each other across its soft
+            // hyphens and into its hyphen, as `InkPiece::push_char` kerns
+            // them in a built-in face.
+            let mut previous = None;
             for run in text.split(SOFT_HYPHEN).chain(hyphen.then_some("-")) {
                 crate::custom_font::for_each_metric(
                     self.root,
@@ -6196,9 +6217,17 @@ where
                     self.settings.weight,
                     style,
                     run,
-                    |_, metric| match metric {
-                        Some(metric) => piece.push_metric(&metric),
-                        None => piece.push_fallback(),
+                    &mut previous,
+                    |_, glyph| {
+                        match glyph.metric {
+                            Some(metric) => {
+                                piece.advance_fp += glyph.kern_fp;
+                                piece.push_metric(&metric);
+                            }
+                            None => piece.push_fallback(),
+                        }
+                        piece.first.get_or_insert(glyph.drawn);
+                        piece.last = Some(glyph.drawn);
                     },
                 );
             }
@@ -6222,14 +6251,32 @@ where
         if !self.custom {
             return InkPiece::join_fp(self.settings, previous_style, previous, space, style, first);
         }
-        if !space {
-            return 0;
+        // Join the way `InkPiece::join_fp` does in a built-in face. Add the
+        // space in the style before it, kerned against the glyph before,
+        // then the kerning into the piece when no style marker intervenes.
+        let mut join = 0;
+        let mut left = previous;
+        if space {
+            let index =
+                usize::from(display::font::style_marker_code(previous_style) as u8 - b'0') & 3;
+            if self.space_advances[index] == 0 {
+                let gap = self.piece(" ", previous_style, false);
+                self.space_advances[index] = gap.advance_fp.max(1);
+                self.space_glyphs[index] = gap.last.unwrap_or(b' ' as u16);
+            }
+            let gap_glyph = self.space_glyphs[index];
+            if let Some(left) = left {
+                join += self.kerning(previous_style, left, gap_glyph);
+            }
+            join += self.space_advances[index];
+            left = Some(gap_glyph);
         }
-        let index = usize::from(display::font::style_marker_code(previous_style) as u8 - b'0') & 3;
-        if self.space_advances[index] == 0 {
-            self.space_advances[index] = self.piece(" ", previous_style, false).advance_fp.max(1);
+        if style == previous_style {
+            if let (Some(left), Some(right)) = (left, first) {
+                join += self.kerning(previous_style, left, right);
+            }
         }
-        self.space_advances[index]
+        join
     }
 
     fn space(&mut self, style: FontStyle) -> i16 {
