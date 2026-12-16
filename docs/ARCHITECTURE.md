@@ -165,6 +165,9 @@ power_task
   asks display_task to sleep the EPD controller, then enters ESP32-C3 deep sleep
   takes GPIO3 off input_task before arming it as the wake source, so the pin
   has a single owner when it is re-materialised
+  last step before sleep, with display_task parked: the X3 holds its panel
+  pins (/RST high), and the X4 turns off the input buffer, pulls and output
+  driver on its idle panel, SPI and SD pads (unverified on hardware, #459)
 
 board_guard refuse task
   spawned INSTEAD of every task above, and only when the boot-time board probe
