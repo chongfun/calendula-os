@@ -416,6 +416,9 @@ latch and esp-hal 1.1.1 SYSTIMER high-word workarounds. These register writes
 and shared RTC access were validated on X3 hardware. The X3 needs all three
 power-domain holds (XTAL, RTC regulator and memory) and 1.30 V sleep bias;
 removing any of the three holds caused a freeze or reboot in ablation tests.
+Four `light-sleep-trial-*` features each add one of upstream's analog
+power-downs to this config, for A/B measurement on the X3 (#457). None has
+run on hardware and none may ship. `fw-c3/Cargo.toml` describes each one.
 
 **X3 hardware verification:** the X3 completed button, storage, Wi-Fi upload,
 USB reconnect, deep-sleep/wake, and timebase checks. Across 149.9 s elapsed,
