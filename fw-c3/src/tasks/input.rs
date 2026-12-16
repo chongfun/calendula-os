@@ -9,9 +9,10 @@ use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcPin};
 use esp_hal::gpio::Input;
 #[cfg(not(feature = "device-x3"))]
 use esp_hal::peripherals::GPIO0;
-use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
+use esp_hal::peripherals::{ADC1, APB_SARADC, GPIO1, GPIO2};
 #[cfg(feature = "device-x3")]
-use portable_atomic::{AtomicU32, Ordering};
+use portable_atomic::AtomicU32;
+use portable_atomic::{AtomicBool, Ordering};
 
 type BoardAdc = ADC1<'static>;
 type BoardAdcDriver = Adc<'static, BoardAdc, esp_hal::Blocking>;
@@ -50,6 +51,18 @@ const RAW_LOG_TICKS: u8 = 67;
 // sampling cost input jitter and standing I2C traffic for a value the UI
 // hysteresis-holds anyway. Buttons still sample every tick.
 const BATTERY_SAMPLE_TICKS: u32 = 200;
+/// Values of `APB_SARADC.CTRL.XPD_SAR_FORCE`, which powers the SAR ADC's
+/// analog front end. ESP-IDF's `adc_ll` uses the same three.
+const XPD_SAR_BY_FSM: u8 = 0b00;
+const XPD_SAR_FORCE_OFF: u8 = 0b10;
+const XPD_SAR_FORCE_ON: u8 = 0b11;
+/// Wait between powering the front end and starting a conversion. This is
+/// upstream's value (marigold-os 49acfdd9), tried there on the X4 only.
+/// The code spins for this wait, because a timer round trip costs more.
+const SAR_SETTLE_US: u32 = 10;
+/// Set when the Wi-Fi session starts. That session ends in a reset, so
+/// nothing clears this.
+static RADIO_UP: AtomicBool = AtomicBool::new(false);
 /// X3 battery telemetry, packed `GAUGE_VALID | percent << 16 | mv`, written
 /// by the thread-executor `battery_run` task and read lock-free by the
 /// interrupt-priority input loop — the gauge's clock-stretched I2C reads
@@ -107,6 +120,8 @@ const SIDE_LAYOUT: SideLayout = SideLayout::PrevNext;
 #[embassy_executor::task]
 pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     esp_println::println!("input: started");
+    // esp-hal's `Adc::new` leaves the front end forced on for good.
+    sar_adc_power_off();
 
     let mut power_edge = PowerEdge::new();
     let mut nav_stable = StableButton::<FAST_PRESS>::new();
@@ -148,11 +163,8 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         }
         battery_ticks = (battery_ticks + 1) % BATTERY_SAMPLE_TICKS;
         let (battery_mv, raw_percent, aux, battery_valid) = battery;
-        let sample = RawSample {
-            aux,
-            nav: read_adc(&mut adc, &mut pins.nav_pin).await,
-            page: read_adc(&mut adc, &mut pins.page_pin).await,
-        };
+        let (nav, page) = sample_ladders(&mut adc, &mut pins).await;
+        let sample = RawSample { aux, nav, page };
         if RAW_LOG_ENABLED {
             raw_log_ticks = raw_log_ticks.wrapping_add(1);
             if raw_log_ticks >= RAW_LOG_TICKS {
@@ -498,7 +510,76 @@ fn map_hardware(button: HardwareButton) -> Button {
     }
 }
 
+/// Powers the SAR front end and waits for it to settle. This task keeps it
+/// off between sampling bursts, so every conversion must sit between this
+/// and [`sar_adc_power_off`].
+fn sar_adc_power_on() {
+    #[allow(unsafe_code)]
+    // SAFETY: `xpd_sar_force` is a 2-bit field, and 0b11 forces power on.
+    APB_SARADC::regs()
+        .ctrl()
+        .modify(|_, w| unsafe { w.xpd_sar_force().bits(XPD_SAR_FORCE_ON) });
+    esp_hal::delay::Delay::new().delay_micros(SAR_SETTLE_US);
+}
+
+fn sar_adc_power_off() {
+    // During a Wi-Fi session the hardware state machine gets the front end
+    // back, so a forced off cannot block the radio's own use of the SAR.
+    let mode = if RADIO_UP.load(Ordering::Relaxed) {
+        XPD_SAR_BY_FSM
+    } else {
+        XPD_SAR_FORCE_OFF
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `xpd_sar_force` is a 2-bit field. 0b00 leaves power to the
+    // hardware state machine and 0b10 forces it off.
+    APB_SARADC::regs()
+        .ctrl()
+        .modify(|_, w| unsafe { w.xpd_sar_force().bits(mode) });
+}
+
+/// Hands the SAR front end to the hardware state machine before the radio
+/// starts, without waiting for the next poll to do it. The Wi-Fi task calls
+/// this once.
+pub(crate) fn hand_sar_to_radio() {
+    RADIO_UP.store(true, Ordering::Relaxed);
+    // The input task runs at interrupt priority, so it cannot run inside
+    // this critical section. This leaves a burst in flight alone. The
+    // burst ends in `sar_adc_power_off`, which now sees `RADIO_UP`.
+    critical_section::with(|_| {
+        let ctrl = APB_SARADC::regs().ctrl();
+        if ctrl.read().xpd_sar_force().bits() == XPD_SAR_FORCE_OFF {
+            #[allow(unsafe_code)]
+            // SAFETY: `xpd_sar_force` is a 2-bit field, and 0b00 leaves
+            // power to the hardware state machine.
+            ctrl.modify(|_, w| unsafe { w.xpd_sar_force().bits(XPD_SAR_BY_FSM) });
+        }
+    });
+}
+
+/// Reads both ladders in one powered burst.
+async fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) {
+    sar_adc_power_on();
+    let nav = read_adc_powered(adc, &mut pins.nav_pin).await;
+    let page = read_adc_powered(adc, &mut pins.page_pin).await;
+    sar_adc_power_off();
+    (nav, page)
+}
+
+/// Reads one pin, powering the front end for just that conversion.
 async fn read_adc<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
+where
+    P: esp_hal::analog::adc::AdcChannel,
+    CS: AdcCalScheme<BoardAdc>,
+{
+    sar_adc_power_on();
+    let value = read_adc_powered(adc, pin).await;
+    sar_adc_power_off();
+    value
+}
+
+/// Runs one conversion. The caller has powered the front end.
+async fn read_adc_powered<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
 where
     P: esp_hal::analog::adc::AdcChannel,
     CS: AdcCalScheme<BoardAdc>,

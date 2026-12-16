@@ -397,6 +397,13 @@ assertion, avoiding a busy loop on held buttons; USB D+ does not signal input.
 The hook restores pin input/interrupt settings and clears its latched
 GPIO status on wake.
 
+The input task powers the SAR ADC's analog front end only around each
+sampling burst. esp-hal's `Adc::new` leaves `APB_SARADC.CTRL.XPD_SAR_FORCE`
+forced on, so the task forces it off when it starts. Each burst is power on,
+a 10 us settle, the conversions and power off, so the front end is off
+through every light sleep. A Wi-Fi session hands it to the hardware state
+machine instead, so the radio's own use of the SAR is not blocked.
+
 Light sleep pauses the SYSTIMER backing `embassy_time::Instant` and the TIMG0
 RTOS alarm. After waking, the hook measures RTC elapsed microseconds, advances
 SYSTIMER by the portion it missed, and fires TIMG0's alarm so all Embassy
