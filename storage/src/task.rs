@@ -490,6 +490,8 @@ impl StorageTask {
         let epoch_before = sd_library.catalog_epoch();
         if !scan_books_after_flush(
             card,
+            #[cfg(feature = "touch-ui")]
+            host,
             sd_library,
             &mut self.pending_progress,
             #[cfg(feature = "touch-ui")]
@@ -3228,6 +3230,8 @@ pub fn handle_storage_command(
             let toc_window = book_build::CatalogTocWindow::capture(sd_library);
             if !scan_books_after_flush(
                 card,
+                #[cfg(feature = "touch-ui")]
+                host,
                 sd_library,
                 pending_progress,
                 #[cfg(feature = "touch-ui")]
@@ -5122,8 +5126,10 @@ pub fn restore_saved_state(
 /// scan borrows the text arena and drops the resident pages, after which the
 /// reader's page has no anchor and its place record cannot be written. False
 /// when the write was refused, which leaves it owed and the pages resident.
+#[cfg_attr(feature = "touch-ui", expect(clippy::too_many_arguments))] // Scan, progress flush and required touch reply share the owner.
 fn scan_books_after_flush(
     card: &mut impl Card,
+    #[cfg(feature = "touch-ui")] host: &mut impl Host,
     sd_library: &mut ReaderStore,
     pending_progress: &mut Option<AppStateRecord>,
     #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
@@ -5178,6 +5184,20 @@ fn scan_books_after_flush(
                         waiting.index = row as u16;
                     }
                     if moved || rebound.is_none() {
+                        // The wait is about to stop, so a later background
+                        // slice cannot send its usual mismatch reply. Settle
+                        // it now even if the app misses the Scanned event.
+                        // Type relayouts have their own tagged reply in
+                        // retire_relayout_after_scan.
+                        #[cfg(feature = "touch-ui")]
+                        if !waiting.stopped && waiting.relayout_request_id.is_none() {
+                            host.send_required(&LibraryEvent::BookOpenFailed {
+                                book_id,
+                                catalog_mismatch: true,
+                                catalog_epoch: Some(sd_library.catalog_epoch()),
+                                request_tag: 0,
+                            });
+                        }
                         // A move retires the old locator's pagination; a
                         // refused rebind likewise cannot resolve the anchor.
                         // Stop asking, but do not release the persistence hold
