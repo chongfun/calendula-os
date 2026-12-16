@@ -2384,9 +2384,12 @@ book: its title is the visual anchor, with a restrained menu down the side for C
 Library, Sync, and Settings.
 Reading mode keeps the page quiet: tiny book title, rendered-screen count within
 the chapter, symbolic battery, and a thin whole-book progress bar. Home shows a
-small battery percentage because it is a status surface. GPIO0 is sampled as the
-current rough battery source using a 2:1 divider assumption and a simple
-3300-4200 mV LiPo percentage curve.
+small battery percentage because it is a status surface. On the X4, GPIO0 is
+the rough battery source, read through a 2:1 divider assumption. Each sample is
+the median of five conversions, smoothed against the earlier samples (three
+parts old to one part new) and mapped to a percentage through a 14-point Li-Po
+discharge curve (`app_core::battery`). The curve is upstream's and was not
+measured on our units. The X3 reads voltage and percentage from its fuel gauge.
 
 A reader who falls asleep on a reading page wakes onto it. When the sleep marker
 records that deep sleep began on `AppView::Reading`, the app task boots with

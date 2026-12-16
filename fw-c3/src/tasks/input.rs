@@ -255,11 +255,36 @@ async fn release_power_button(pins: &mut InputPins) -> bool {
 /// `valid` is false on the X3 until `battery_run` caches its first real
 /// gauge reading; the X4's direct ADC read is always valid. On an I2C error
 /// the X3 keeps reporting the last cached reading rather than a spurious 0%.
+///
+/// The X4 takes the median of five conversions, smooths it against the
+/// earlier samples, and maps the result through a Li-Po discharge curve.
+/// Its `aux_raw` is the median, before smoothing.
 #[cfg(not(feature = "device-x3"))]
 async fn read_power(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u8, u16, bool) {
-    let aux = read_adc(adc, &mut pins.aux_pin).await;
-    (battery_mv(aux), battery_percent(aux), aux, true)
+    use portable_atomic::Ordering::Relaxed;
+
+    let mut readings = [0u16; 5];
+    for reading in &mut readings {
+        *reading = read_adc(adc, &mut pins.aux_pin).await;
+    }
+    let aux = app_core::battery::median5(readings);
+    let stored = SMOOTHED_BATTERY.load(Relaxed);
+    let previous = (stored & BATTERY_SMOOTHED != 0).then_some(stored as u16);
+    let mv = app_core::battery::smooth_mv(previous, battery_mv(aux));
+    SMOOTHED_BATTERY.store(BATTERY_SMOOTHED | u32::from(mv), Relaxed);
+    (mv, app_core::battery::lipo_percent(mv), aux, true)
 }
+
+/// The X4's smoothed battery voltage between samples, `BATTERY_SMOOTHED | mv`,
+/// zero until the first one. Only the input task touches it. Nothing clears
+/// it: sampling never pauses while the chip runs, and deep sleep and the
+/// Wi-Fi session both end in a reset.
+#[cfg(not(feature = "device-x3"))]
+static SMOOTHED_BATTERY: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+/// Set in [`SMOOTHED_BATTERY`] once it holds a sample. The voltage occupies
+/// bits 0..16, so bit 16 is free.
+#[cfg(not(feature = "device-x3"))]
+const BATTERY_SMOOTHED: u32 = 1 << 16;
 
 #[cfg(feature = "device-x3")]
 async fn read_power(_adc: &mut BoardAdcDriver, _pins: &mut InputPins) -> (u16, u8, u16, bool) {
@@ -371,16 +396,10 @@ fn emit(button: Option<Button>, battery_percent: u8, repeated: bool) {
 }
 
 /// The X4 senses battery through a 2x divider on the aux ADC. The X3 reads
-/// true voltage from its gauge, so these live only in the X4 build.
+/// true voltage from its gauge, so this lives only in the X4 build.
 #[cfg(not(feature = "device-x3"))]
 fn battery_mv(aux_mv: u16) -> u16 {
     aux_mv.saturating_mul(2)
-}
-
-#[cfg(not(feature = "device-x3"))]
-fn battery_percent(aux_mv: u16) -> u8 {
-    let mv = battery_mv(aux_mv).clamp(3300, 4200);
-    (((mv - 3300) as u32 * 100) / 900) as u8
 }
 
 /// Log a press the scenario injected, in the shape a real one takes plus
