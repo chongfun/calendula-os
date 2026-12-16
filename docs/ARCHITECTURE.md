@@ -1181,6 +1181,37 @@ line, with its paragraph-start flag cleared, so `BlockRecord` does not grow.
 These retire cache v52 and earlier (cache v53, `CONT.BIN` v7, content stream
 v17, layout v29).
 
+A book build reads the book's stylesheets into a bounded rule table
+(`proto::epub::CssRules`). A rule is 8 bytes: a 40-bit hash of its selector
+and a packed `CssStyle`. The table matches three selector forms, which are a
+tag, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
+an attribute test or an id is left out, because cutting it down to its last
+part would style elements it does not name. Rules inside `@media` and other
+at-rule blocks are left out too. Declarations go through the tokenizer and
+cascade the `style` attribute uses, so a stylesheet and an attribute agree on
+what a value means, and the attribute goes over the stylesheet. The table,
+its parse buffers and the path scratch its loader needs are 4 KB carved from
+the XHTML scratch between the inflate window (now 11 KB) and the line window,
+so they cost no static RAM and nothing on the stack, and about 380 rules fit.
+A full table drops later rules.
+
+The block parser reads a chapter's `<link rel="stylesheet">` elements and
+`<style>` text while it skips the `<head>`. At `<body>` it compares a hash of
+the links with the one the table was loaded from. When they match, the chapter
+goes on and costs no extra card read. When they differ, the parser stops with
+`XhtmlError::StylesheetsWanted` before any block. The build then reads each
+linked stylesheet through the table's stream parser
+(`book_build::load_stylesheets`) and starts the chapter again. That costs the
+chapter's first window a second time, and one entry lookup and read for each
+stylesheet. Consecutive chapters that link the same stylesheets share one
+load. The table does not outlive a build step, since the next step reuses
+the scratch, so each step loads it again at its first chapter that links any.
+A chapter that links none leaves the table in place and unused. A stylesheet
+that is missing, damaged or over 256 KB is left out, and the chapter keeps its
+text. Rules from a chapter's own `<style>` are appended after the linked ones
+and dropped when the next chapter starts. In this table `text-align` sets a
+block's alignment.
+
 A chapter is a spine item, and a long one paginates into several sections. The
 builder closes the current section and opens the next when its in-RAM arena
 fills, where the text budget (16 KB) is the binding limit for prose, well ahead

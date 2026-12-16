@@ -12,9 +12,8 @@ use proto::cache::{
 };
 use proto::library_path::BookRoot;
 use proto::epub::{
-    attr_value, load_epub_package, parse_css_text_align, tag_name_is,
-    xhtml_blocks_to_sink, CssRules, EpubPackage, SpineItem, Token, XhtmlBlockSink, XhtmlError,
-    XmlCursor, ZipArchive, ZipEntry,
+    load_epub_package, xhtml_blocks_to_sink, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
+    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_LINKS,
 };
 use proto::text::{TextAlign, TextRole};
 use std::env;
@@ -144,8 +143,8 @@ fn preview_epub(
     )
     .map_err(|err| format!("epub package: {err:?}"))?;
 
-    let mut css_rules = CssRules::new();
-    load_css_rules(&zip, &package, &mut css_rules);
+    let mut css_table = vec![0u8; CSS_TABLE_BYTES];
+    let mut css_rules = CssRules::new(&mut css_table);
 
     if let Some(path) = cover_bin {
         write_cover_cache_file(&zip, &package, path)?;
@@ -187,7 +186,7 @@ fn preview_epub(
             continue;
         };
         let mut sink = PreviewSink::new(&mut lines);
-        xhtml_blocks_to_sink(xhtml, Some(&css_rules), &mut sink)
+        chapter_blocks(&zip, &path, xhtml, &mut css_rules, &mut sink)
             .map_err(|err| format!("xhtml: {err:?}"))?;
         if paginate(&lines).len() >= page_limit {
             break;
@@ -315,54 +314,51 @@ fn read_zip_entry(zip: &ZipArchive<'_>, entry: ZipEntry<'_>) -> Result<Vec<u8>, 
     Ok(output)
 }
 
-fn load_css_rules(zip: &ZipArchive<'_>, package: &EpubPackage<'_>, rules: &mut CssRules) {
-    rules.clear();
-    let Ok(opf_entry) = zip.find(package.opf_path) else {
-        return;
-    };
-    let Ok(opf_bytes) = read_zip_entry(zip, opf_entry) else {
-        return;
-    };
-    let Ok(opf_text) = std::str::from_utf8(&opf_bytes) else {
-        return;
-    };
+/// The room the device's book build lends its rule table.
+const CSS_TABLE_BYTES: usize = 4096 - 2 * MAX_ENTRY_NAME_BYTES;
 
-    let mut cursor = XmlCursor::new(opf_text);
-    let mut in_manifest = false;
-    while let Some(token) = cursor.next_token() {
-        match token {
-            Token::Start(tag) if tag_name_is(tag, "manifest") => {
-                in_manifest = !tag.ends_with('/');
-            }
-            Token::End(tag) if tag_name_is(tag, "manifest") => {
-                in_manifest = false;
-            }
-            Token::Start(tag) if in_manifest && tag_name_is(tag, "item") => {
-                let Some(href) = attr_value(tag, "href") else {
-                    continue;
-                };
-                let media_type = attr_value(tag, "media-type").unwrap_or("");
-                let is_css = media_type.eq_ignore_ascii_case("text/css")
-                    || media_type.to_ascii_lowercase().contains("css")
-                    || href.to_ascii_lowercase().ends_with(".css");
-                if !is_css {
-                    continue;
-                }
-                let path = resolve_epub_href(package.opf_path, href);
-                let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
-                    continue;
-                };
-                let Ok(bytes) = read_zip_entry(zip, entry) else {
-                    continue;
-                };
-                let Ok(css) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                parse_css_text_align(css, rules);
-            }
-            _ => {}
+/// Parses the chapter at ZIP path `path` as the device's build does: when it
+/// links stylesheets the rule table does not hold, they are loaded and the
+/// chapter is parsed again.
+fn chapter_blocks(
+    zip: &ZipArchive<'_>,
+    path: &str,
+    xhtml: &str,
+    rules: &mut CssRules<'_>,
+    sink: &mut impl XhtmlBlockSink,
+) -> Result<(), XhtmlError> {
+    match xhtml_blocks_to_sink(xhtml, Some(&mut *rules), sink) {
+        Err(XhtmlError::StylesheetsWanted) => {
+            load_linked_stylesheets(zip, path, rules);
+            xhtml_blocks_to_sink(xhtml, Some(rules), sink)
         }
+        outcome => outcome,
     }
+}
+
+/// Fills `rules` from the stylesheets the chapter at `chapter_path` links.
+/// One that is missing or unreadable is left out.
+fn load_linked_stylesheets(zip: &ZipArchive<'_>, chapter_path: &str, rules: &mut CssRules<'_>) {
+    let mut path = [0u8; MAX_ENTRY_NAME_BYTES];
+    rules.begin_load();
+    for index in 0..MAX_STYLESHEET_LINKS {
+        let Some(href) = rules.linked_href(index) else {
+            break;
+        };
+        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, &mut path)
+        else {
+            continue;
+        };
+        let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
+            continue;
+        };
+        let Ok(bytes) = read_zip_entry(zip, entry) else {
+            continue;
+        };
+        rules.feed(&bytes);
+        rules.end_sheet();
+    }
+    rules.finish_load();
 }
 
 #[derive(Clone, Copy)]
@@ -2456,111 +2452,81 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn load_css_rules_populates_css_alignment() {
-        let container = br#"<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
-        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata>
-  <manifest>
-    <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
-    <item id="css" href="style.css" media-type="text/css"/>
-  </manifest>
-  <spine><itemref idref="c1"/></spine>
-</package>"#;
-        let xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#;
-        let css = b".center { text-align: center; }";
-        let zip_bytes = test_zip(&[
-            ("META-INF/container.xml", container),
-            ("OEBPS/content.opf", opf),
-            ("OEBPS/chap1.xhtml", xhtml),
-            ("OEBPS/style.css", css),
-        ]);
-        let zip = ZipArchive::new(&zip_bytes).expect("valid zip");
+    /// A sink that keeps each paragraph's text and alignment.
+    #[derive(Default)]
+    struct AlignSink {
+        text: String,
+        done: Vec<(String, TextAlign)>,
+    }
 
-        let mut container_scratch = vec![0u8; 8192];
-        let mut opf_scratch = vec![0u8; 128 * 1024];
-        let mut opf_arena = vec![0u8; 60 * 1024];
-        let package = load_epub_package(
-            &zip_bytes,
-            &mut container_scratch,
-            &mut opf_scratch,
-            &mut opf_arena,
-            BookId(1),
-            "test.epub",
-        )
-        .expect("valid package");
-
-        let mut rules = CssRules::new();
-        load_css_rules(&zip, &package, &mut rules);
-
-        assert_eq!(
-            rules.alignment_for(r#"p class="center""#),
-            Some(TextAlign::Center)
-        );
-        assert_eq!(rules.alignment_for(r#"p class="unknown""#), None);
+    impl XhtmlBlockSink for AlignSink {
+        fn push_block(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            _style: proto::text::FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.text.push_str(text);
+            if paragraph_end && !self.text.is_empty() {
+                self.done.push((std::mem::take(&mut self.text), align));
+            }
+            Ok(())
+        }
     }
 
     #[test]
-    fn load_css_rules_ignores_unreferenced_css_and_accepts_uppercase_extension() {
-        let container = br#"<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
-        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata>
-  <manifest>
-    <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
-    <item id="style" href="style.css" media-type="text/css"/>
-    <item id="upper" href="UPPER.CSS" media-type="text/css"/>
-  </manifest>
-  <spine><itemref idref="c1"/></spine>
-</package>"#;
-        let xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#;
-        let css = b".center { text-align: center; }";
-        let upper_css = b".upper { text-align: justify; }";
-        let unused_css = b".center { text-align: left; }";
+    fn a_chapter_is_styled_by_the_stylesheets_it_links() {
+        let chapter = |href: &str| {
+            format!(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+<link rel="stylesheet" href="{href}"/></head>
+<body><p class="mid">Middle</p><p class="upper">Upper</p></body></html>"#
+            )
+        };
+        let one = chapter("../styles/style.css");
+        let two = chapter("../styles/UPPER.CSS");
+        let three = chapter("../styles/gone.css");
         let zip_bytes = test_zip(&[
-            ("META-INF/container.xml", container),
-            ("OEBPS/content.opf", opf),
-            ("OEBPS/chap1.xhtml", xhtml),
-            ("OEBPS/style.css", css),
-            ("OEBPS/UPPER.CSS", upper_css),
-            ("OEBPS/unused.css", unused_css),
+            ("OEBPS/text/chap1.xhtml", one.as_bytes()),
+            ("OEBPS/text/chap2.xhtml", two.as_bytes()),
+            ("OEBPS/text/chap3.xhtml", three.as_bytes()),
+            ("OEBPS/styles/style.css", b".mid { text-align: center; }"),
+            ("OEBPS/styles/UPPER.CSS", b".upper { text-align: left; }"),
+            // Linked by no chapter, so it styles none.
+            ("OEBPS/styles/unused.css", b".mid { text-align: left; }"),
         ]);
         let zip = ZipArchive::new(&zip_bytes).expect("valid zip");
-
-        let mut container_scratch = vec![0u8; 8192];
-        let mut opf_scratch = vec![0u8; 128 * 1024];
-        let mut opf_arena = vec![0u8; 60 * 1024];
-        let package = load_epub_package(
-            &zip_bytes,
-            &mut container_scratch,
-            &mut opf_scratch,
-            &mut opf_arena,
-            BookId(1),
-            "test.epub",
-        )
-        .expect("valid package");
-
-        let mut rules = CssRules::new();
-        load_css_rules(&zip, &package, &mut rules);
-
-        // Referenced style.css should take effect and NOT be overwritten by unreferenced unused.css.
+        let mut table = vec![0u8; CSS_TABLE_BYTES];
+        let mut rules = CssRules::new(&mut table);
+        let mut aligns = |path: &str, xhtml: &str| {
+            let mut sink = AlignSink::default();
+            chapter_blocks(&zip, path, xhtml, &mut rules, &mut sink).expect("parses");
+            sink.done
+        };
+        let found = |middle, upper| {
+            vec![
+                ("Middle".to_string(), middle),
+                ("Upper".to_string(), upper),
+            ]
+        };
         assert_eq!(
-            rules.alignment_for(r#"p class="center""#),
-            Some(TextAlign::Center)
+            aligns("OEBPS/text/chap1.xhtml", &one),
+            found(TextAlign::Center, TextAlign::Justify)
         );
-        // Uppercase extension UPPER.CSS referenced in manifest should be loaded.
         assert_eq!(
-            rules.alignment_for(r#"p class="upper""#),
-            Some(TextAlign::Justify)
+            aligns("OEBPS/text/chap2.xhtml", &two),
+            found(TextAlign::Justify, TextAlign::Left)
+        );
+        assert_eq!(
+            aligns("OEBPS/text/chap3.xhtml", &three),
+            found(TextAlign::Justify, TextAlign::Justify)
+        );
+        assert_eq!(
+            aligns("OEBPS/text/chap1.xhtml", &one),
+            found(TextAlign::Center, TextAlign::Justify)
         );
     }
 }

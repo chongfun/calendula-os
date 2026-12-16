@@ -2080,6 +2080,9 @@ pub enum EpubError {
 pub enum XhtmlError {
     TooManyRuns,
     NestingTooDeep,
+    /// The chapter links stylesheets its rule table does not hold. Nothing
+    /// has been pushed: load them and parse the chapter again.
+    StylesheetsWanted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2340,86 +2343,11 @@ pub trait EpubTocSink {
     fn push_toc(&mut self, title: &str, href: &str, level: u8) -> Result<(), TocError>;
 }
 
-pub const MAX_CSS_RULES: usize = 96;
+mod css;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CssRule {
-    pub selector: heapless::String<64>,
-    pub align: TextAlign,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CssRules {
-    pub rules: Vec<CssRule, MAX_CSS_RULES>,
-}
-
-impl CssRules {
-    pub const fn new() -> Self {
-        Self { rules: Vec::new() }
-    }
-
-    pub fn clear(&mut self) {
-        self.rules.clear();
-    }
-
-    pub fn push_text_align(&mut self, selector: &str, align: TextAlign) {
-        let selector = selector.trim();
-        if !selector_is_supported(selector) {
-            return;
-        }
-        let mut stored = heapless::String::<64>::new();
-        if stored.push_str(selector).is_err() {
-            return;
-        }
-        if let Some(rule) = self
-            .rules
-            .iter_mut()
-            .find(|rule| rule.selector.as_str() == stored.as_str())
-        {
-            rule.align = align;
-            return;
-        }
-        let _ = self.rules.push(CssRule {
-            selector: stored,
-            align,
-        });
-    }
-
-    pub fn alignment_for(&self, tag: &str) -> Option<TextAlign> {
-        let tag_name = tag_local_name(tag)?;
-        let mut result = self.align_for_selector(tag_name);
-        if let Some(classes) = attr_value(tag, "class") {
-            for class in classes.split_ascii_whitespace() {
-                let mut selector = heapless::String::<64>::new();
-                if selector.push('.').is_ok() && selector.push_str(class).is_ok() {
-                    result = self.align_for_selector(selector.as_str()).or(result);
-                }
-                selector.clear();
-                if selector.push_str(tag_name).is_ok()
-                    && selector.push('.').is_ok()
-                    && selector.push_str(class).is_ok()
-                {
-                    result = self.align_for_selector(selector.as_str()).or(result);
-                }
-            }
-        }
-        result
-    }
-
-    fn align_for_selector(&self, selector: &str) -> Option<TextAlign> {
-        self.rules
-            .iter()
-            .rev()
-            .find(|rule| rule.selector.as_str().eq_ignore_ascii_case(selector))
-            .map(|rule| rule.align)
-    }
-}
-
-impl Default for CssRules {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use css::{
+    CssRules, CssStyle, CssTableState, CSS_RULE_BYTES, CSS_WORK_BYTES, MAX_STYLESHEET_LINKS,
+};
 
 impl From<ZipError> for EpubError {
     fn from(value: ZipError) -> Self {
@@ -3920,7 +3848,7 @@ fn overflow_item_may_be_reading(tag: &str, is_fallback: bool) -> bool {
 
 pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
     xhtml: &str,
-    css: Option<&CssRules>,
+    css: Option<&mut CssRules<'_>>,
     output: &mut Vec<TextBlock<BLOCK_LEN>, BLOCKS>,
 ) -> Result<(), XhtmlError> {
     output.clear();
@@ -4013,20 +3941,27 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
     xhtml_blocks_to_sink(xhtml, css, &mut sink)
 }
 
+/// The blocks of one chapter. With a rule table, a chapter that links
+/// stylesheets the table does not hold stops with
+/// [`XhtmlError::StylesheetsWanted`] before any block: load them and parse
+/// again.
 pub fn xhtml_blocks_to_sink(
     xhtml: &str,
-    css: Option<&CssRules>,
+    mut css: Option<&mut CssRules<'_>>,
     sink: &mut impl XhtmlBlockSink,
 ) -> Result<(), XhtmlError> {
     let body_required = xhtml.contains("<body") || xhtml.contains(":body");
     let mut parser = XhtmlBlockStreamParser::new(!body_required);
+    if let Some(css) = css.as_deref_mut() {
+        css.begin_chapter(true);
+    }
     let mut cursor = XmlCursor::new(xhtml);
     while let Some(token) = cursor.next_token() {
         match token {
-            Token::Start(tag) => parser.handle_start(tag, css, sink)?,
-            Token::End(tag) => parser.handle_end(tag, sink)?,
-            Token::Text(text) => parser.handle_text(text, sink)?,
-            Token::Cdata(text) => parser.handle_cdata(text, sink)?,
+            Token::Start(tag) => parser.handle_start(tag, css.as_deref_mut(), sink)?,
+            Token::End(tag) => parser.end_event(tag, css.as_deref_mut(), sink)?,
+            Token::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true)?,
+            Token::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false)?,
         }
     }
     parser.finish(sink)
@@ -4062,6 +3997,11 @@ pub struct XhtmlBlockStreamParser {
     /// The open block's start tag floats it left: an image in it goes to
     /// [`XhtmlBlockSink::push_floated_image`].
     float_left_block: bool,
+    /// Inside the skipped `<head>`, where stylesheet links and `<style>`
+    /// elements are read.
+    in_head: bool,
+    /// Inside a `<style>` of the head: its text is a stylesheet.
+    in_style: bool,
     /// Open `<sup>` elements: digits inside take their superscript forms.
     sup_depth: u8,
     /// Open `<pre>` elements: text inside keeps its line breaks and spacing.
@@ -4131,6 +4071,8 @@ impl XhtmlBlockStreamParser {
             stream_offset: 0,
             svg_image_pending: false,
             float_left_block: false,
+            in_head: false,
+            in_style: false,
             sup_depth: 0,
             pre_depth: 0,
             pre_line_open: false,
@@ -4146,13 +4088,77 @@ impl XhtmlBlockStreamParser {
         self.stream_offset
     }
 
+    /// A text or CDATA event from the tokenizer: a stylesheet when it is
+    /// inside a `<style>` of the head, and the chapter's text otherwise.
+    pub fn text_event(
+        &mut self,
+        text: &str,
+        css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+        decode_entities: bool,
+    ) -> Result<(), XhtmlError> {
+        if self.in_style {
+            match css {
+                Some(css) if decode_entities => feed_style_text(css, text),
+                Some(css) => css.feed(text.as_bytes()),
+                None => {}
+            }
+            return Ok(());
+        }
+        if decode_entities {
+            self.handle_text(text, sink)
+        } else {
+            self.handle_cdata(text, sink)
+        }
+    }
+
+    /// An end tag from the tokenizer.
+    pub fn end_event(
+        &mut self,
+        tag: &str,
+        css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if self.in_style && tag_name_is(tag, "style") {
+            self.in_style = false;
+            if let Some(css) = css {
+                css.end_sheet();
+            }
+        }
+        self.handle_end(tag, sink)
+    }
+
+    /// A start tag inside the skipped `<head>`.
+    fn head_start(&mut self, tag: &str, css: Option<&mut CssRules<'_>>) {
+        let Some(css) = css else {
+            return;
+        };
+        if tag_name_is(tag, "link") {
+            let rel = attr_value(tag, "rel").unwrap_or("");
+            let has = |word: &str| {
+                rel.split_ascii_whitespace()
+                    .any(|found| found.eq_ignore_ascii_case(word))
+            };
+            // An alternate stylesheet is one the reader would have to pick.
+            if has("stylesheet") && !has("alternate") {
+                css.link(attr_value(tag, "href").unwrap_or(""));
+            }
+        } else if tag_name_is(tag, "style") && !tag.trim_end().ends_with('/') {
+            self.in_style = attr_value(tag, "type")
+                .is_none_or(|kind| kind.trim().eq_ignore_ascii_case("text/css"));
+        }
+    }
+
     pub fn handle_start(
         &mut self,
         tag: &str,
-        css: Option<&CssRules>,
+        mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         if self.skip_depth > 0 {
+            if self.in_head {
+                self.head_start(tag, css.as_deref_mut());
+            }
             if self.svg_image_pending && tag_name_is(tag, "image") {
                 if let Some(href) = svg_image_href(tag) {
                     self.svg_image_pending = false;
@@ -4174,6 +4180,12 @@ impl XhtmlBlockStreamParser {
         }
         let self_closing = tag.trim_end().ends_with('/');
         if tag_name_is(tag, "body") {
+            if let Some(css) = css.as_deref_mut().filter(|_| !self_closing) {
+                // Nothing pushed yet means the caller can still start over.
+                if !css.begin_body(self.stream_offset == 0) {
+                    return Err(XhtmlError::StylesheetsWanted);
+                }
+            }
             self.in_body = !self_closing;
             return Ok(());
         }
@@ -4189,6 +4201,7 @@ impl XhtmlBlockStreamParser {
             if !tag_is_void(tag) {
                 self.skip_tag = tag_local_name(tag).map(bounded_skip_name);
                 self.skip_depth = self.skip_depth.saturating_add(1);
+                self.in_head = tag_name_is(tag, "head");
                 self.svg_image_pending =
                     self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
             }
@@ -4197,6 +4210,7 @@ impl XhtmlBlockStreamParser {
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
+        let style = element_style(tag, css.as_deref());
         let prev_role = self.role;
         let prev_align = self.align;
         let prev_bold_depth = self.bold_depth;
@@ -4210,7 +4224,7 @@ impl XhtmlBlockStreamParser {
             self.flush(sink)?;
             if self.table_depth < self.table_align_stack.len() {
                 self.table_align_stack[self.table_depth] =
-                    table_align_for_tag(tag, css).unwrap_or(TextAlign::Justify);
+                    table_align_for_tag(tag, style).unwrap_or(TextAlign::Justify);
                 self.table_depth += 1;
             }
         } else if tag_name_is(tag, "td") || tag_name_is(tag, "th") {
@@ -4263,7 +4277,7 @@ impl XhtmlBlockStreamParser {
             }
             // Only a sink that keeps images in their lines asks.
             self.float_left_block = sink.wants_inline_images() && tag_floats_left(tag);
-            self.align = block_align_for_tag(tag, css)
+            self.align = block_align_for_tag(tag, style)
                 .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
                 .unwrap_or(TextAlign::Justify);
             if tag_name_is(tag, "pre") {
@@ -4297,7 +4311,7 @@ impl XhtmlBlockStreamParser {
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
-            self.align = block_align_for_tag(tag, css).unwrap_or(TextAlign::Left);
+            self.align = block_align_for_tag(tag, style).unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
@@ -4345,6 +4359,8 @@ impl XhtmlBlockStreamParser {
             if self.skip_depth == 0 {
                 self.skip_tag = None;
                 self.svg_image_pending = false;
+                self.in_head = false;
+                self.in_style = false;
             }
             return Ok(());
         }
@@ -4972,18 +4988,20 @@ impl StreamingXmlTokenizer {
         self.finish(&mut |event| parser.handle(event, sink))
     }
 
+    /// Feeds a chapter's next bytes. The caller starts each chapter with
+    /// [`CssRules::begin_chapter`] when it passes a rule table.
     pub fn feed_xhtml_blocks(
         &mut self,
         bytes: &[u8],
         parser: &mut XhtmlBlockStreamParser,
-        css: Option<&CssRules>,
+        mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.feed(bytes, &mut |event| match event {
-            TokEvent::StartTag(tag) => parser.handle_start(tag, css, sink),
-            TokEvent::EndTag(tag) => parser.handle_end(tag, sink),
-            TokEvent::Text(text) => parser.handle_text(text, sink),
-            TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
+            TokEvent::StartTag(tag) => parser.handle_start(tag, css.as_deref_mut(), sink),
+            TokEvent::EndTag(tag) => parser.end_event(tag, css.as_deref_mut(), sink),
+            TokEvent::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true),
+            TokEvent::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false),
             TokEvent::TagOverflow(_) => Ok(()),
         })
     }
@@ -5618,24 +5636,6 @@ impl ByteStream for SliceByteStream<'_> {
     }
 }
 
-pub fn parse_css_text_align(css: &str, rules: &mut CssRules) {
-    let mut cursor = 0usize;
-    while let Some(open_rel) = css[cursor..].find('{') {
-        let selector_text = css[cursor..cursor + open_rel].trim();
-        let body_start = cursor + open_rel + 1;
-        let Some(close_rel) = css[body_start..].find('}') else {
-            break;
-        };
-        let body = &css[body_start..body_start + close_rel];
-        if let Some(align) = parse_text_align_property(body) {
-            for selector in selector_text.split(',') {
-                rules.push_text_align(selector, align);
-            }
-        }
-        cursor = body_start + close_rel + 1;
-    }
-}
-
 pub fn tag_name_is(tag: &str, expected: &str) -> bool {
     tag_local_name(tag)
         .map(|name| name.eq_ignore_ascii_case(expected))
@@ -5814,10 +5814,30 @@ fn style_hides(tag: &str) -> bool {
 /// names and keywords match case-insensitively and through escapes (`n\one`);
 /// and a declaration CSS would drop (`display:` with no `:`) is dropped up to
 /// its `;` outside any block.
-fn style_declarations(style: &str, mut found: impl FnMut(StyleDeclaration)) {
-    let mut tokens = CssTokens {
-        input: CssInput { rest: style },
-    };
+fn style_declarations(style: &str, found: impl FnMut(StyleDeclaration)) {
+    declarations_in(
+        CssInput {
+            rest: style,
+            raw: false,
+        },
+        found,
+    );
+}
+
+/// [`style_declarations`] for a declaration block of a stylesheet, where
+/// `&` is only a character.
+fn sheet_declarations(block: &str, found: impl FnMut(StyleDeclaration)) {
+    declarations_in(
+        CssInput {
+            rest: block,
+            raw: true,
+        },
+        found,
+    );
+}
+
+fn declarations_in(input: CssInput<'_>, mut found: impl FnMut(StyleDeclaration)) {
+    let mut tokens = CssTokens { input };
     loop {
         match tokens.next() {
             None => return,
@@ -5855,8 +5875,88 @@ fn style_declarations(style: &str, mut found: impl FnMut(StyleDeclaration)) {
 enum StyleProperty {
     Display,
     Visibility,
-    /// Resets every property, these two included.
+    /// Resets every property.
     All,
+    TextAlign,
+    FontStyle,
+    FontWeight,
+    TextIndent,
+    WhiteSpace,
+    Margin,
+    MarginTop,
+    MarginBottom,
+}
+
+impl StyleProperty {
+    fn named(name: &str) -> Option<Self> {
+        const NAMES: [(&str, StyleProperty); 11] = [
+            ("display", StyleProperty::Display),
+            ("visibility", StyleProperty::Visibility),
+            ("all", StyleProperty::All),
+            ("text-align", StyleProperty::TextAlign),
+            ("font-style", StyleProperty::FontStyle),
+            ("font-weight", StyleProperty::FontWeight),
+            ("text-indent", StyleProperty::TextIndent),
+            ("white-space", StyleProperty::WhiteSpace),
+            ("margin", StyleProperty::Margin),
+            ("margin-top", StyleProperty::MarginTop),
+            ("margin-bottom", StyleProperty::MarginBottom),
+        ];
+        NAMES
+            .iter()
+            .find(|(known, _)| name.eq_ignore_ascii_case(known))
+            .map(|(_, property)| *property)
+    }
+
+    fn is_margin(self) -> bool {
+        matches!(self, Self::Margin | Self::MarginTop | Self::MarginBottom)
+    }
+
+    /// Whether the value is numbers or lengths, which the scan then keeps.
+    fn takes_numbers(self) -> bool {
+        self.is_margin() || matches!(self, Self::FontWeight | Self::TextIndent)
+    }
+}
+
+/// The most numbers a value takes (`margin: 1em 0 2em 0`).
+const STYLE_VALUE_NUMBERS: usize = 4;
+
+/// A number or length in a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CssNumber {
+    /// Thousandths, saturated. An exponent is not applied, so only a unit
+    /// other than `Other` makes the size mean anything past zero or not.
+    milli: i32,
+    unit: CssUnit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CssUnit {
+    None,
+    /// `em`, `rem` and `lh`: about a line each.
+    Em,
+    /// `ex` and `ch`: about half a line each.
+    Ex,
+    Px,
+    Pt,
+    Percent,
+    Other,
+}
+
+impl CssNumber {
+    /// Whether a margin this long reads as a gap between scenes: a line and
+    /// a half or more, where a paragraph's own spacing is a line or less.
+    fn is_scene_gap(self) -> bool {
+        let least = match self.unit {
+            CssUnit::Em => 1_500,
+            CssUnit::Ex => 3_000,
+            CssUnit::Px => 20_000,
+            CssUnit::Pt => 15_000,
+            CssUnit::Percent => 4_000,
+            CssUnit::None | CssUnit::Other => return false,
+        };
+        self.milli >= least
+    }
 }
 
 /// The most keywords a `display` value takes (`inline flow-root list-item`).
@@ -5870,7 +5970,10 @@ enum StyleValue {
     /// Holds a substitution function (`var()`, `env()`, `attr()`, `if()`),
     /// so CSS accepts it when parsing and decides it only once substituted.
     Substituted,
-    /// Anything else, which is not a `display` or `visibility` value.
+    /// One to [`STYLE_VALUE_NUMBERS`] numbers or lengths, for a property
+    /// that takes them. A margin's `auto` is a zero here.
+    Numbers(heapless::Vec<CssNumber, STYLE_VALUE_NUMBERS>),
+    /// Anything else, which no property read here takes.
     Other,
 }
 
@@ -5979,61 +6082,239 @@ fn visibility_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool
     }
 }
 
-/// One property's winners so far: whether its last valid declaration hides,
+/// One property's winners so far: the value of its last valid declaration,
 /// and the same for its last valid `!important` one.
-#[derive(Clone, Copy, Default)]
-struct StyleWinner {
-    normal: Option<bool>,
-    important: Option<bool>,
+#[derive(Clone, Copy)]
+struct Winner<T> {
+    normal: Option<T>,
+    important: Option<T>,
 }
 
-impl StyleWinner {
-    fn hides(self) -> bool {
-        self.important.or(self.normal).unwrap_or(false)
+impl<T> Default for Winner<T> {
+    fn default() -> Self {
+        Self {
+            normal: None,
+            important: None,
+        }
     }
 }
 
+impl<T: Copy> Winner<T> {
+    fn set(&mut self, important: bool, value: T) {
+        if important {
+            self.important = Some(value);
+        } else {
+            self.normal = Some(value);
+        }
+    }
+
+    fn get(self) -> Option<T> {
+        self.important.or(self.normal)
+    }
+}
+
+/// How an element's text keeps the white space of its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssWhiteSpace {
+    /// Runs of white space collapse and lines wrap.
+    Normal,
+    /// Line breaks and spaces are kept (`pre`, `pre-wrap`, `break-spaces`).
+    Pre,
+    /// Line breaks are kept and spaces collapse (`pre-line`).
+    PreLine,
+}
+
+/// The declarations of one block, settled property by property. A winner of
+/// `Some(None)` is a declaration CSS keeps whose value this reader cannot
+/// know (a CSS-wide keyword, or a substitution): it unsets the property.
 #[derive(Default)]
 struct StyleCascade {
-    display: StyleWinner,
-    visibility: StyleWinner,
+    display: Winner<bool>,
+    visibility: Winner<bool>,
+    align: Winner<Option<TextAlign>>,
+    italic: Winner<Option<bool>>,
+    bold: Winner<Option<bool>>,
+    unindented: Winner<Option<bool>>,
+    white_space: Winner<Option<CssWhiteSpace>>,
+    gap_before: Winner<Option<bool>>,
+    gap_after: Winner<Option<bool>>,
+}
+
+/// A one-keyword value: `known` maps the keyword, and a CSS-wide keyword is
+/// kept as unknown. `None` when CSS drops the declaration.
+fn keyword_value<T>(
+    words: &[heapless::String<STYLE_WORD_BYTES>],
+    known: impl Fn(&str) -> Option<T>,
+) -> Option<Option<T>> {
+    let [word] = words else {
+        return None;
+    };
+    match known(word.as_str()) {
+        Some(value) => Some(Some(value)),
+        None => css_wide_keyword(word).then_some(None),
+    }
+}
+
+fn text_align_keyword(word: &str) -> Option<TextAlign> {
+    match word {
+        "left" | "start" => Some(TextAlign::Left),
+        // Until the page can set a line to the right.
+        "right" | "end" => Some(TextAlign::Left),
+        "center" => Some(TextAlign::Center),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
+    }
+}
+
+fn font_style_keyword(word: &str) -> Option<bool> {
+    match word {
+        "italic" | "oblique" => Some(true),
+        "normal" => Some(false),
+        _ => None,
+    }
+}
+
+fn font_weight_keyword(word: &str) -> Option<bool> {
+    match word {
+        "bold" | "bolder" => Some(true),
+        "normal" | "lighter" => Some(false),
+        _ => None,
+    }
+}
+
+fn white_space_keyword(word: &str) -> Option<CssWhiteSpace> {
+    match word {
+        "normal" | "nowrap" => Some(CssWhiteSpace::Normal),
+        "pre" | "pre-wrap" | "break-spaces" => Some(CssWhiteSpace::Pre),
+        "pre-line" => Some(CssWhiteSpace::PreLine),
+        _ => None,
+    }
+}
+
+/// A declaration's value: unknown when it holds a substitution, which CSS
+/// keeps and resolves later, and else what `read` makes of it.
+fn declared<T>(substituted: bool, read: impl FnOnce() -> Option<Option<T>>) -> Option<Option<T>> {
+    if substituted {
+        Some(None)
+    } else {
+        read()
+    }
 }
 
 impl StyleCascade {
     fn apply(&mut self, declaration: &StyleDeclaration) {
-        let hides = match &declaration.value {
-            // Unresolved here. Showing the element is the safer guess: hiding
-            // would drop text a reader may need.
-            StyleValue::Substituted => Some(false),
-            StyleValue::Keywords(words) => match declaration.property {
-                StyleProperty::Display => display_hides(words),
-                StyleProperty::Visibility => visibility_hides(words),
-                StyleProperty::All => all_hides(words),
-            },
-            StyleValue::Other => None,
+        let important = declaration.important;
+        let words = match &declaration.value {
+            StyleValue::Keywords(words) => words.as_slice(),
+            _ => &[],
         };
-        let Some(hides) = hides else {
-            return;
+        let numbers = match &declaration.value {
+            StyleValue::Numbers(numbers) => numbers.as_slice(),
+            _ => &[],
         };
-        let set = |winner: &mut StyleWinner| {
-            if declaration.important {
-                winner.important = Some(hides);
-            } else {
-                winner.normal = Some(hides);
-            }
-        };
+        let substituted = declaration.value == StyleValue::Substituted;
+        // A CSS-wide keyword alone, which every property takes.
+        let wide = || keyword_value::<bool>(words, |_| None);
         match declaration.property {
-            StyleProperty::Display => set(&mut self.display),
-            StyleProperty::Visibility => set(&mut self.visibility),
+            // An unknown `display` or `visibility` shows the element, the
+            // safer guess: hiding would drop text a reader may need.
+            StyleProperty::Display => {
+                if let Some(hides) = declared(substituted, || display_hides(words).map(Some)) {
+                    self.display.set(important, hides.unwrap_or(false));
+                }
+            }
+            StyleProperty::Visibility => {
+                if let Some(hides) = declared(substituted, || visibility_hides(words).map(Some)) {
+                    self.visibility.set(important, hides.unwrap_or(false));
+                }
+            }
             StyleProperty::All => {
-                set(&mut self.display);
-                set(&mut self.visibility);
+                if substituted || all_hides(words).is_some() {
+                    self.display.set(important, false);
+                    self.visibility.set(important, false);
+                    self.align.set(important, None);
+                    self.italic.set(important, None);
+                    self.bold.set(important, None);
+                    self.unindented.set(important, None);
+                    self.white_space.set(important, None);
+                    self.gap_before.set(important, None);
+                    self.gap_after.set(important, None);
+                }
+            }
+            StyleProperty::TextAlign => {
+                let align = declared(substituted, || keyword_value(words, text_align_keyword));
+                if let Some(align) = align {
+                    self.align.set(important, align);
+                }
+            }
+            StyleProperty::FontStyle => {
+                let italic = declared(substituted, || keyword_value(words, font_style_keyword));
+                if let Some(italic) = italic {
+                    self.italic.set(important, italic);
+                }
+            }
+            StyleProperty::FontWeight => {
+                let bold = declared(substituted, || match numbers {
+                    // A weight is a plain number from 1 to 1000.
+                    [weight] => (weight.unit == CssUnit::None
+                        && (1_000..=1_000_000).contains(&weight.milli))
+                    .then_some(Some(weight.milli >= 600_000)),
+                    _ => keyword_value(words, font_weight_keyword),
+                });
+                if let Some(bold) = bold {
+                    self.bold.set(important, bold);
+                }
+            }
+            StyleProperty::TextIndent => {
+                let unindented = declared(substituted, || match numbers {
+                    // A hanging first line is nearer to none than to the
+                    // reader's own indent.
+                    [indent] => Some(Some(indent.milli <= 0)),
+                    _ => wide(),
+                });
+                if let Some(unindented) = unindented {
+                    self.unindented.set(important, unindented);
+                }
+            }
+            StyleProperty::WhiteSpace => {
+                let space = declared(substituted, || keyword_value(words, white_space_keyword));
+                if let Some(space) = space {
+                    self.white_space.set(important, space);
+                }
+            }
+            StyleProperty::MarginTop | StyleProperty::MarginBottom => {
+                let gap = declared(substituted, || match numbers {
+                    [margin] => Some(Some(margin.is_scene_gap())),
+                    _ => wide(),
+                });
+                if let Some(gap) = gap {
+                    if declaration.property == StyleProperty::MarginTop {
+                        self.gap_before.set(important, gap);
+                    } else {
+                        self.gap_after.set(important, gap);
+                    }
+                }
+            }
+            StyleProperty::Margin => {
+                // Top, then right, bottom and left, each defaulting to the
+                // side across from it.
+                let sides = declared(substituted, || match numbers {
+                    [all] | [all, _] => Some(Some((*all, *all))),
+                    [top, _, bottom] | [top, _, bottom, _] => Some(Some((*top, *bottom))),
+                    _ => keyword_value(words, |_| None),
+                });
+                if let Some(sides) = sides {
+                    self.gap_before
+                        .set(important, sides.map(|(top, _)| top.is_scene_gap()));
+                    self.gap_after
+                        .set(important, sides.map(|(_, bottom)| bottom.is_scene_gap()));
+                }
             }
         }
     }
 
     fn hides(&self) -> bool {
-        self.display.hides() || self.visibility.hides()
+        self.display.get().unwrap_or(false) || self.visibility.get().unwrap_or(false)
     }
 }
 
@@ -6043,10 +6324,13 @@ impl StyleCascade {
 #[derive(Default)]
 struct StyleValueScan {
     words: heapless::Vec<heapless::String<STYLE_WORD_BYTES>, STYLE_VALUE_WORDS>,
+    numbers: heapless::Vec<CssNumber, STYLE_VALUE_NUMBERS>,
     other: bool,
     substituted: bool,
     /// 1 after a `!`, 2 after `! important`.
     priority: u8,
+    /// The value is a margin's, where `auto` is a length of zero.
+    margin: bool,
 }
 
 impl StyleValueScan {
@@ -6078,6 +6362,13 @@ impl StyleValueScan {
             self.other = true;
             return;
         };
+        if self.margin && word.eq_ignore_ascii_case("auto") {
+            self.push_number(CssNumber {
+                milli: 0,
+                unit: CssUnit::None,
+            });
+            return;
+        }
         let mut lower = heapless::String::new();
         for ch in word.chars() {
             // Same capacity, and lowercasing ASCII keeps every length.
@@ -6093,6 +6384,17 @@ impl StyleValueScan {
         self.other = true;
     }
 
+    fn number(&mut self, number: CssNumber) {
+        self.settle_priority();
+        self.push_number(number);
+    }
+
+    fn push_number(&mut self, number: CssNumber) {
+        if self.numbers.push(number).is_err() {
+            self.other = true;
+        }
+    }
+
     fn finish(mut self, property: StyleProperty) -> StyleDeclaration {
         let important = self.priority == 2;
         if self.priority == 1 {
@@ -6100,8 +6402,14 @@ impl StyleValueScan {
         }
         let value = if self.substituted {
             StyleValue::Substituted
-        } else if self.other || self.words.is_empty() {
+        } else if self.other || (self.words.is_empty() == self.numbers.is_empty()) {
             StyleValue::Other
+        } else if self.words.is_empty() {
+            if property.takes_numbers() {
+                StyleValue::Numbers(self.numbers)
+            } else {
+                StyleValue::Other
+            }
         } else {
             StyleValue::Keywords(self.words)
         };
@@ -6135,6 +6443,7 @@ enum CssToken {
     Colon,
     Semicolon,
     Bang,
+    Number(CssNumber),
     /// `(`, `[` or `{`.
     Open(char),
     Close(char),
@@ -6148,13 +6457,18 @@ enum CssToken {
 #[derive(Clone)]
 struct CssInput<'a> {
     rest: &'a str,
+    /// The text of a stylesheet, where an entity is not decoded.
+    raw: bool,
 }
 
 impl CssInput<'_> {
     fn decoded(&mut self) -> Option<char> {
         // `decode_html_entity` reads `&nbsp;` as a space for text, but CSS
         // takes U+00A0 as a name character: `none&nbsp;` is no `none`.
-        let (ch, advance) = if self.rest.starts_with("&nbsp;") {
+        let (ch, advance) = if self.raw {
+            let ch = self.rest.chars().next()?;
+            (ch, ch.len_utf8())
+        } else if self.rest.starts_with("&nbsp;") {
             ('\u{a0}', "&nbsp;".len())
         } else if let Some(decoded) = decode_html_entity(self.rest) {
             (
@@ -6282,14 +6596,8 @@ impl CssTokens<'_> {
                 }
                 CssToken::Other
             }
-            ch if ch.is_ascii_digit() => {
-                self.number();
-                CssToken::Other
-            }
-            '+' | '-' | '.' if self.starts_number(ch) => {
-                self.number();
-                CssToken::Other
-            }
+            ch if ch.is_ascii_digit() => CssToken::Number(self.number(ch)),
+            '+' | '-' | '.' if self.starts_number(ch) => CssToken::Number(self.number(ch)),
             ch => {
                 let (second, third) = self.input.peek2();
                 if css_starts_ident(Some(ch), second, third) {
@@ -6464,23 +6772,46 @@ impl CssTokens<'_> {
         }
     }
 
-    fn number(&mut self) {
-        let digits = |input: &mut CssInput<'_>| {
-            while input.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                input.next();
-            }
-        };
-        digits(&mut self.input);
-        if let (Some('.'), Some(ch)) = self.input.peek2() {
-            if ch.is_ascii_digit() {
-                self.input.next();
-                digits(&mut self.input);
-            }
+    /// The rest of a number whose first character, `first`, is consumed:
+    /// its value in thousandths and its unit.
+    fn number(&mut self, first: char) -> CssNumber {
+        let mut whole = 0i32;
+        let mut fraction = 0i32;
+        let mut fraction_digits = 0u8;
+        let mut in_fraction = first == '.';
+        if let Some(digit) = first.to_digit(10) {
+            whole = digit as i32;
         }
+        loop {
+            match self.input.peek2() {
+                (Some(ch), _) if ch.is_ascii_digit() => {
+                    let digit = ch.to_digit(10).unwrap_or(0) as i32;
+                    if !in_fraction {
+                        whole = whole.saturating_mul(10).saturating_add(digit);
+                    } else if fraction_digits < 3 {
+                        fraction = fraction * 10 + digit;
+                        fraction_digits += 1;
+                    }
+                }
+                (Some('.'), Some(ch)) if !in_fraction && ch.is_ascii_digit() => {
+                    in_fraction = true;
+                }
+                _ => break,
+            }
+            self.input.next();
+        }
+        for _ in fraction_digits..3 {
+            fraction *= 10;
+        }
+        let mut milli = whole.saturating_mul(1000).saturating_add(fraction);
+        if first == '-' {
+            milli = -milli;
+        }
+        let mut exponent = false;
         let mut ahead = self.input.clone();
         if matches!(ahead.next(), Some('e' | 'E')) {
             let (sign, digit) = ahead.peek2();
-            let exponent = match sign {
+            exponent = match sign {
                 Some('+' | '-') => digit.is_some_and(|ch| ch.is_ascii_digit()),
                 Some(ch) => ch.is_ascii_digit(),
                 None => false,
@@ -6490,16 +6821,41 @@ impl CssTokens<'_> {
                     ahead.next();
                 }
                 self.input = ahead;
-                digits(&mut self.input);
+                while self.input.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.input.next();
+                }
             }
         }
         let (first, second) = self.input.peek2();
         let third = self.input.clone().nth(2);
-        if css_starts_ident(first, second, third) {
-            self.name(None);
+        let mut unit = if css_starts_ident(first, second, third) {
+            let mut word: CssWord = Some(heapless::String::new());
+            self.name(Some(&mut word));
+            let named = |names: &[&str]| {
+                word.as_deref()
+                    .is_some_and(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+            };
+            if named(&["em", "rem", "lh"]) {
+                CssUnit::Em
+            } else if named(&["ex", "ch"]) {
+                CssUnit::Ex
+            } else if named(&["px"]) {
+                CssUnit::Px
+            } else if named(&["pt"]) {
+                CssUnit::Pt
+            } else {
+                CssUnit::Other
+            }
         } else if first == Some('%') {
             self.input.next();
+            CssUnit::Percent
+        } else {
+            CssUnit::None
+        };
+        if exponent {
+            unit = CssUnit::Other;
         }
+        CssNumber { milli, unit }
     }
 
     fn next_non_space(&mut self) -> Option<CssToken> {
@@ -6572,28 +6928,26 @@ impl CssTokens<'_> {
     }
 
     /// The rest of a declaration named `name`, consumed through its `;`: the
-    /// declaration, when it is a `display`, `visibility` or `all` one CSS
-    /// keeps.
+    /// declaration, when it is of a [`StyleProperty`] and CSS keeps it.
     fn declaration(&mut self, name: CssWord) -> Option<StyleDeclaration> {
-        let property = match name.as_deref() {
-            Some(name) if name.eq_ignore_ascii_case("display") => StyleProperty::Display,
-            Some(name) if name.eq_ignore_ascii_case("visibility") => StyleProperty::Visibility,
-            Some(name) if name.eq_ignore_ascii_case("all") => StyleProperty::All,
-            _ => {
-                self.drop_declaration(Some(CssToken::Other));
-                return None;
-            }
+        let Some(property) = name.as_deref().and_then(StyleProperty::named) else {
+            self.drop_declaration(Some(CssToken::Other));
+            return None;
         };
         let token = self.next_non_space();
         if !matches!(token, Some(CssToken::Colon)) {
             self.drop_declaration(token);
             return None;
         }
-        let mut value = StyleValueScan::default();
+        let mut value = StyleValueScan {
+            margin: property.is_margin(),
+            ..StyleValueScan::default()
+        };
         loop {
             match self.next_non_space() {
                 None | Some(CssToken::Semicolon) => return Some(value.finish(property)),
                 Some(CssToken::Bang) => value.bang(),
+                Some(CssToken::Number(number)) => value.number(number),
                 Some(CssToken::Ident(word)) => value.ident(word),
                 Some(CssToken::Function(name)) => {
                     value.other();
@@ -6720,26 +7074,58 @@ fn tag_is_italic(tag: &str) -> bool {
         || tag_name_is(tag, "samp")
 }
 
-fn block_align_for_tag(tag: &str, css: Option<&CssRules>) -> Option<TextAlign> {
+/// Feeds the text of a `<style>` element outside a CDATA section, where an
+/// entity stands for its character: a serializer may write `>` as `&gt;`.
+fn feed_style_text(css: &mut CssRules<'_>, text: &str) {
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        css.feed(&rest.as_bytes()[..amp]);
+        let tail = &rest[amp..];
+        match (decode_html_entity(tail), tail.find(';')) {
+            (Some(ch), Some(end)) => {
+                css.feed(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                rest = &tail[end + 1..];
+            }
+            _ => {
+                css.feed(b"&");
+                rest = &tail[1..];
+            }
+        }
+    }
+    css.feed(rest.as_bytes());
+}
+
+/// What the book's stylesheets and the element's own `style` attribute say
+/// of the element `tag` opens. The attribute goes over the stylesheets.
+fn element_style(tag: &str, css: Option<&CssRules<'_>>) -> CssStyle {
+    let sheet = css.map(|rules| rules.style_for(tag)).unwrap_or_default();
+    let Some(style) = attr_value(tag, "style") else {
+        return sheet;
+    };
+    let mut cascade = StyleCascade::default();
+    style_declarations(style, |declaration| cascade.apply(&declaration));
+    sheet.overlay(css::cascade_style(&cascade))
+}
+
+fn block_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
     if tag_contains_attr_value(tag, "align", "center")
         || tag_contains_class_word(tag, "center")
         || tag_contains_class_word(tag, "centered")
         || tag_contains_class_word(tag, "title")
-        || tag_contains_style_value(tag, "text-align", "center")
     {
         Some(TextAlign::Center)
     } else {
-        css.and_then(|rules| rules.alignment_for(tag))
+        style.align()
     }
 }
 
-fn table_align_for_tag(tag: &str, css: Option<&CssRules>) -> Option<TextAlign> {
+fn table_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
     if tag_contains_style_value(tag, "margin-left", "auto")
         && tag_contains_style_value(tag, "margin-right", "auto")
     {
         Some(TextAlign::Center)
     } else {
-        block_align_for_tag(tag, css)
+        block_align_for_tag(tag, style)
     }
 }
 
@@ -6749,40 +7135,6 @@ fn current_table_align(stack: &[TextAlign; 4], depth: usize) -> Option<TextAlign
     } else {
         Some(stack[depth.min(stack.len()) - 1])
     }
-}
-
-fn selector_is_supported(selector: &str) -> bool {
-    !selector.is_empty()
-        && !selector
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(*byte, b'+' | b'>' | b'[' | b':' | b'#' | b'~' | b'*' | b' '))
-}
-
-fn parse_text_align_property(body: &str) -> Option<TextAlign> {
-    for declaration in body.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("text-align") {
-            continue;
-        }
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("center") {
-            return Some(TextAlign::Center);
-        }
-        if value.eq_ignore_ascii_case("left")
-            || value.eq_ignore_ascii_case("right")
-            || value.eq_ignore_ascii_case("start")
-            || value.eq_ignore_ascii_case("end")
-        {
-            return Some(TextAlign::Left);
-        }
-        if value.eq_ignore_ascii_case("justify") {
-            return Some(TextAlign::Justify);
-        }
-    }
-    None
 }
 
 fn tag_contains_attr_value(tag: &str, attr: &str, value: &str) -> bool {
@@ -8825,6 +9177,265 @@ mod tests {
             .expect("finishes");
         assert_eq!(whole.done, streamed.done, "streamed");
         whole.done
+    }
+
+    /// A book's stylesheets by ZIP path, and the rule table a build keeps
+    /// from one of its chapters to the next.
+    struct StyledBook {
+        sheets: StdVec<(&'static str, &'static str)>,
+        table: StdVec<u8>,
+        state: CssTableState,
+        /// Times a chapter stopped for its stylesheets.
+        loads: usize,
+    }
+
+    impl StyledBook {
+        fn new(sheets: &[(&'static str, &'static str)]) -> Self {
+            Self {
+                sheets: sheets.to_vec(),
+                table: std::vec![0; 2048],
+                state: CssTableState::default(),
+                loads: 0,
+            }
+        }
+
+        fn load(&mut self, rules: &mut CssRules<'_>) {
+            self.loads += 1;
+            rules.begin_load();
+            for index in 0..MAX_STYLESHEET_LINKS {
+                let Some(href) = rules.linked_href(index) else {
+                    break;
+                };
+                let sheet = self.sheets.iter().find(|(path, _)| *path == href);
+                if let Some((_, css)) = sheet {
+                    // Cut where a card read might cut it.
+                    for chunk in css.as_bytes().chunks(7) {
+                        rules.feed(chunk);
+                    }
+                    rules.end_sheet();
+                }
+            }
+            rules.finish_load();
+        }
+
+        /// The paragraphs of the book's next chapter, as a build parses
+        /// it: streamed, and started over once when it wants stylesheets.
+        fn chapter(&mut self, xhtml: &str) -> StdVec<Paragraph> {
+            let mut table = core::mem::take(&mut self.table);
+            let mut rules = CssRules::resume(&mut table, self.state);
+            let mut loaded = false;
+            let done = loop {
+                let mut sink = ParagraphSink::default();
+                let mut tokenizer = StreamingXmlTokenizer::new();
+                let mut parser = XhtmlBlockStreamParser::new(false);
+                rules.begin_chapter(!loaded);
+                let fed = xhtml.as_bytes().chunks(5).try_for_each(|chunk| {
+                    tokenizer.feed_xhtml_blocks(chunk, &mut parser, Some(&mut rules), &mut sink)
+                });
+                match fed {
+                    Ok(()) => {
+                        tokenizer
+                            .finish_xhtml_blocks(&mut parser, &mut sink)
+                            .expect("finishes");
+                        break sink.done;
+                    }
+                    Err(XhtmlError::StylesheetsWanted) => {
+                        assert!(rules.wants_stylesheets());
+                        assert!(sink.done.is_empty() && sink.open.is_none());
+                        assert!(!loaded, "asked twice");
+                        loaded = true;
+                        self.load(&mut rules);
+                    }
+                    Err(err) => panic!("{err:?}"),
+                }
+            };
+            // The whole-document front end, from the table as it now is.
+            let mut whole = ParagraphSink::default();
+            xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut whole).expect("parses");
+            assert_eq!(whole.done, done, "whole document");
+            self.state = rules.state();
+            self.table = table;
+            done
+        }
+    }
+
+    fn chapter_with_head(head: &str, body: &str) -> std::string::String {
+        std::format!("<html><head><title>T</title>{head}</head><body>{body}</body></html>")
+    }
+
+    fn aligns(paragraphs: &[Paragraph]) -> StdVec<(&str, TextAlign)> {
+        paragraphs
+            .iter()
+            .map(|paragraph| (paragraph.text.as_str(), paragraph.align))
+            .collect()
+    }
+
+    #[test]
+    fn a_linked_stylesheet_aligns_the_elements_it_names() {
+        let mut book = StyledBook::new(&[(
+            "../css/book.css",
+            "p { text-align: left } .mid { text-align: center }\n\
+             p.full { text-align: justify } h2.full { text-align: center }\n\
+             div p { text-align: center }",
+        )]);
+        let chapter = chapter_with_head(
+            "<link href=\"../css/book.css\" rel=\"stylesheet\" type=\"text/css\"/>",
+            "<p>one</p><p class=\"mid\">two</p><p class=\"x full\">three</p>\
+             <div class=\"mid\">four</div><div><p>five</p></div>\
+             <p class=\"mid\" style=\"text-align: justify\">six</p>\
+             <p class=\"mid\" style=\"color: red\">seven</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&chapter)),
+            [
+                ("one", TextAlign::Left),
+                ("two", TextAlign::Center),
+                ("three", TextAlign::Justify),
+                ("four", TextAlign::Center),
+                // A selector with a combinator is not cut down to `p`.
+                ("five", TextAlign::Left),
+                ("six", TextAlign::Justify),
+                ("seven", TextAlign::Center),
+            ]
+        );
+        assert_eq!(book.loads, 1);
+    }
+
+    #[test]
+    fn stylesheets_load_once_for_chapters_that_link_the_same_ones() {
+        let mut book = StyledBook::new(&[
+            ("a.css", ".mid { text-align: center }"),
+            ("b.css", ".mid { text-align: left }"),
+        ]);
+        let linking = |hrefs: &[&str]| {
+            let head: std::string::String = hrefs
+                .iter()
+                .map(|href| std::format!("<link rel=\"stylesheet\" href=\"{href}\"/>"))
+                .collect();
+            chapter_with_head(&head, "<p class=\"mid\">text</p>")
+        };
+        let align = |book: &mut StyledBook, hrefs: &[&str]| book.chapter(&linking(hrefs))[0].align;
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 1);
+        // No links: the table is kept and not used.
+        assert_eq!(align(&mut book, &[]), TextAlign::Justify);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 1);
+        // Other links, and the later stylesheet goes over the earlier.
+        assert_eq!(align(&mut book, &["a.css", "b.css"]), TextAlign::Left);
+        assert_eq!(align(&mut book, &["b.css", "a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 3);
+        // A stylesheet the book does not hold is asked for once.
+        assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
+        assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
+        assert_eq!(book.loads, 4);
+    }
+
+    #[test]
+    fn a_style_element_styles_its_own_chapter() {
+        let mut book = StyledBook::new(&[("a.css", ".mid { text-align: left }")]);
+        let styled = chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"a.css\"/>\
+             <style type=\"text/css\">/* <![CDATA[ */ .mid { text-align: center } \
+             p.own { text-align: left } /* ]]> */</style>\
+             <style type=\"text/x-other\">.own { text-align: center }</style>\
+             <style>div &gt; p { text-align: center } p &amp; { } &#x2e;ent { text-align: center }</style>\
+             <style>.late{text-align:center}</style>",
+            "<p class=\"mid\">one</p><p class=\"own\">two</p><p class=\"late\">three</p>\
+             <div><p>four</p></div><p class=\"ent\">five</p>",
+        );
+        let expected = [
+            ("one", TextAlign::Center),
+            ("two", TextAlign::Left),
+            ("three", TextAlign::Center),
+            // `div &gt; p` is `div > p`, which the table leaves out.
+            ("four", TextAlign::Justify),
+            ("five", TextAlign::Center),
+        ];
+        assert_eq!(aligns(&book.chapter(&styled)), expected);
+        // The next chapter has the linked rules and none of those.
+        let plain = chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"a.css\"/>",
+            "<p class=\"mid\">one</p><p class=\"own\">two</p><p class=\"late\">three</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&plain)),
+            [
+                ("one", TextAlign::Left),
+                ("two", TextAlign::Justify),
+                ("three", TextAlign::Justify),
+            ]
+        );
+        assert_eq!(aligns(&book.chapter(&styled)), expected);
+        assert_eq!(book.loads, 1);
+    }
+
+    #[test]
+    fn only_a_stylesheet_link_in_the_head_is_followed() {
+        let mut book = StyledBook::new(&[("a.css", ".mid { text-align: center }")]);
+        for head in [
+            "<link rel=\"alternate stylesheet\" href=\"a.css\"/>",
+            "<link rel=\"icon\" href=\"a.css\"/>",
+            "<link href=\"a.css\"/>",
+            "<link rel=\"stylesheet\"/>",
+            "<link rel=\"stylesheet\" href=\"\"/>",
+        ] {
+            let chapter = chapter_with_head(head, "<p class=\"mid\">text</p>");
+            assert_eq!(
+                book.chapter(&chapter)[0].align,
+                TextAlign::Justify,
+                "{head}"
+            );
+        }
+        let in_body = chapter_with_head(
+            "",
+            "<link rel=\"stylesheet\" href=\"a.css\"/>\
+             <style>.mid { text-align: center }</style><p class=\"mid\">text</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&in_body)),
+            [("text", TextAlign::Justify)]
+        );
+        assert_eq!(book.loads, 0);
+        let open_form = chapter_with_head(
+            "<link rel=\"StyleSheet\" href=\"a.css\"></link>",
+            "<p class=\"mid\">text</p>",
+        );
+        assert_eq!(book.chapter(&open_form)[0].align, TextAlign::Center);
+    }
+
+    #[test]
+    fn damaged_stylesheets_leave_the_chapter_its_text() {
+        for css in [
+            "",
+            "}}}}",
+            "{{{{",
+            ".mid { text-align: center",
+            ".mid { text-align: center } /* open",
+            ".mid { text-align: \"center }",
+            "@media screen { .mid { text-align: center }",
+            "\u{feff}\0\\",
+            ".mid { text-align: center } \\",
+        ] {
+            let mut book = StyledBook::new(&[("a.css", css)]);
+            let chapter = chapter_with_head(
+                "<link rel=\"stylesheet\" href=\"a.css\"/>",
+                "<p class=\"mid\">text</p><p>more</p>",
+            );
+            let found = book.chapter(&chapter);
+            assert_eq!(found.len(), 2, "{css:?}");
+            assert_eq!(found[1].align, TextAlign::Justify, "{css:?}");
+        }
+        // A `<style>` that never closes takes the rest of the head with it
+        // and the body still reads.
+        let mut book = StyledBook::new(&[]);
+        let found = book.chapter(
+            "<html><head><style>.mid { text-align: center </head>\
+             <body><p class=\"mid\">text</p></body></html>",
+        );
+        assert_eq!(aligns(&found), [("text", TextAlign::Justify)]);
     }
 
     #[test]
@@ -13243,7 +13854,13 @@ mod style_reference {
         let tag = attribute_tag(css);
         let mut found = Vec::new();
         style_declarations(attr_value(&tag, "style").unwrap(), |declaration| {
-            found.push(declaration)
+            // The reference reads these three.
+            if matches!(
+                declaration.property,
+                StyleProperty::Display | StyleProperty::Visibility | StyleProperty::All
+            ) {
+                found.push(declaration)
+            }
         });
         found
     }

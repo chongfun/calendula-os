@@ -8,9 +8,10 @@ use proto::anchor::decode_progression;
 use proto::book::BookId;
 use proto::cache::{BookV2SectionRecord, ContentImageKind, CONTENT_HEADER_BYTES};
 use proto::epub::{
-    parse_opf_streamed, strip_fragment, Epub3NavStreamParser, EpubTocSink, EpubZipOps,
-    NcxStreamParser, OwnedZipEntry, ReadAt, StreamingXmlTokenizer, TocError, XhtmlBlockSink,
-    XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream, MAX_ENTRY_NAME_BYTES,
+    parse_opf_streamed, strip_fragment, CssRules, CssTableState, Epub3NavStreamParser, EpubTocSink,
+    EpubZipOps, NcxStreamParser, OwnedZipEntry, ReadAt, StreamingXmlTokenizer, TocError,
+    XhtmlBlockSink, XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream,
+    MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_LINKS,
 };
 use proto::hyphen::{word_breaks, Hyphenation, WordBreak, MAX_WORD_BREAKS};
 use proto::image::paragraph::ImageParagraphSink;
@@ -2499,9 +2500,9 @@ fn fault_for(error: ReaderCacheError) -> ReaderFault {
         ReaderCacheError::Epub(EpubError::TooManySpineItems | EpubError::MetadataTooLarge) => {
             ReaderFault::TooLarge
         }
-        ReaderCacheError::Xhtml(XhtmlError::TooManyRuns | XhtmlError::NestingTooDeep) => {
-            ReaderFault::TooLarge
-        }
+        ReaderCacheError::Xhtml(
+            XhtmlError::TooManyRuns | XhtmlError::NestingTooDeep | XhtmlError::StylesheetsWanted,
+        ) => ReaderFault::TooLarge,
         ReaderCacheError::Utf8 | ReaderCacheError::MissingSpine => ReaderFault::Damaged,
         ReaderCacheError::NoBodyText => ReaderFault::NoText,
         ReaderCacheError::SectionRead | ReaderCacheError::IndexWrite => ReaderFault::Card,
@@ -3049,6 +3050,10 @@ where
         Some(_) => files::ContentCapture::disabled(stage_buf, source_identity),
     };
 
+    // Which stylesheets the rule table holds, from one chapter of this step
+    // to the next.
+    let mut css_state = CssTableState::default();
+
     // The SECTIONS directory stays open for the whole spine walk; every
     // section flush is one file open instead of a four-level dir walk.
     //
@@ -3108,9 +3113,15 @@ where
                 return Ok(Some(spine_u16));
             }
             walked_this_step += 1;
-            let (xhtml_window, line_window_scratch) = scratch
+            // The rule table sits between the two windows, where no chapter
+            // of this step writes over it. A later step starts from
+            // `CssTableState::default()` and loads it again.
+            let (xhtml_window, rest) = scratch
                 .xhtml
-                .split_at_mut(READER_XHTML_SCRATCH - LINE_WINDOW_BYTES);
+                .split_at_mut(READER_XHTML_SCRATCH - LINE_WINDOW_BYTES - CSS_SCRATCH_BYTES);
+            let (css_scratch, line_window_scratch) = rest.split_at_mut(CSS_SCRATCH_BYTES);
+            let (css_paths, css_table) = css_scratch.split_at_mut(CSS_PATH_BYTES);
+            let mut css = CssRules::resume(css_table, css_state);
             let mut sink = LibraryBlockSink::begin_spine(
                 &mut *library,
                 root,
@@ -3150,32 +3161,65 @@ where
                     spine_u16,
                 )
             });
-            let (read_result, finished) = match lookup.as_mut() {
-                Some(lookup) => {
-                    let mut image_sink =
-                        ImageParagraphSink::new(&mut capture_sink, lookup, &mut image_pending[..]);
-                    let (read, finished) = stream_chapter(
+            let mut stylesheets_loaded = false;
+            let (read_result, finished) = loop {
+                let outcome = match lookup.as_mut() {
+                    Some(lookup) => {
+                        let mut image_sink = ImageParagraphSink::new(
+                            &mut capture_sink,
+                            lookup,
+                            &mut image_pending[..],
+                        );
+                        let (read, finished) = stream_chapter(
+                            &mut zip,
+                            xhtml_entry,
+                            scratch.compressed,
+                            xhtml_window,
+                            &mut *scratch.zip_inflate,
+                            &mut parse_error,
+                            &mut css,
+                            !stylesheets_loaded,
+                            &mut image_sink,
+                        );
+                        if parse_error == Some(XhtmlError::StylesheetsWanted) {
+                            (read, finished)
+                        } else {
+                            // Ends the chapter: images still held go out as
+                            // blocks.
+                            (read, finished.and_then(|()| image_sink.finish()))
+                        }
+                    }
+                    None => stream_chapter(
                         &mut zip,
                         xhtml_entry,
                         scratch.compressed,
                         xhtml_window,
                         &mut *scratch.zip_inflate,
                         &mut parse_error,
-                        &mut image_sink,
-                    );
-                    // Ends the chapter: images still held go out as blocks.
-                    (read, finished.and_then(|()| image_sink.finish()))
+                        &mut css,
+                        !stylesheets_loaded,
+                        &mut capture_sink,
+                    ),
+                };
+                if parse_error != Some(XhtmlError::StylesheetsWanted) || stylesheets_loaded {
+                    break outcome;
                 }
-                None => stream_chapter(
+                // The chapter stopped at its `<body>` with nothing pushed.
+                // It starts over once its stylesheets are in the table.
+                parse_error = None;
+                stylesheets_loaded = true;
+                load_stylesheets(
                     &mut zip,
-                    xhtml_entry,
+                    xhtml_path.as_str(),
+                    &mut css,
+                    css_paths,
+                    scratch.header,
                     scratch.compressed,
                     xhtml_window,
                     &mut *scratch.zip_inflate,
-                    &mut parse_error,
-                    &mut capture_sink,
-                ),
+                )?;
             };
+            css_state = css.state();
             if lookup.as_ref().is_some_and(|lookup| lookup.card_failed()) {
                 // The image index failed to read or write: a storage fault,
                 // retried as one, not the chapter's text running out.
@@ -4399,7 +4443,10 @@ fn file_name(value: &str) -> &str {
 /// first decoded window, mirroring the whole-document contains() check.
 /// Returns how the read ended and, for a read that reached the end, how the
 /// parser's finish did; a parse error on the way is left in `parse_error`
-/// and the read reports `Inflate`.
+/// and the read reports `Inflate`. With `reload_stylesheets`, that error is
+/// [`XhtmlError::StylesheetsWanted`] when the chapter links stylesheets `css`
+/// does not hold. Nothing has reached `sink` then.
+#[allow(clippy::too_many_arguments)]
 fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     zip: &mut Z,
     entry: OwnedZipEntry,
@@ -4407,17 +4454,20 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     window: &mut [u8],
     inflate: &mut ZipInflateScratch,
     parse_error: &mut Option<XhtmlError>,
+    css: &mut CssRules<'_>,
+    reload_stylesheets: bool,
     sink: &mut S,
 ) -> (Result<(), proto::epub::ZipError>, Result<(), XhtmlError>) {
     let mut tokenizer = StreamingXmlTokenizer::new();
     let mut parser: Option<XhtmlBlockStreamParser> = None;
+    css.begin_chapter(reload_stylesheets);
     let read = zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk| {
         let parser = parser.get_or_insert_with(|| {
             let has_body = bytes_contain(chunk, b"<body") || bytes_contain(chunk, b":body");
             XhtmlBlockStreamParser::new(!has_body)
         });
         tokenizer
-            .feed_xhtml_blocks(chunk, parser, None, sink)
+            .feed_xhtml_blocks(chunk, parser, Some(&mut *css), sink)
             .map_err(|err| {
                 *parse_error = Some(err);
                 proto::epub::ZipError::Inflate
@@ -4428,6 +4478,73 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
         _ => Ok(()),
     };
     (read, finished)
+}
+
+/// What the spine walk lends the rule table out of the XHTML scratch.
+const CSS_SCRATCH_BYTES: usize = 4096;
+/// The head of that: a resolved stylesheet path, and the name scratch its
+/// lookup compares against. The ZIP name scratch itself is the image
+/// lookup's while a chapter streams.
+const CSS_PATH_BYTES: usize = 2 * MAX_ENTRY_NAME_BYTES;
+/// A larger stylesheet is not read: the load runs inside a step that page
+/// turns wait on.
+const MAX_STYLESHEET_BYTES: u32 = 256 * 1024;
+
+/// Fills `css` from the stylesheets the chapter at `chapter_path` links. A
+/// stylesheet that is missing, too large or damaged is left out, and only a
+/// storage fault fails the load.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_stylesheets<Z: EpubZipOps>(
+    zip: &mut Z,
+    chapter_path: &str,
+    css: &mut CssRules<'_>,
+    paths: &mut [u8],
+    header: &mut [u8; READER_HEADER_SCRATCH],
+    compressed: &mut [u8],
+    window: &mut [u8],
+    inflate: &mut ZipInflateScratch,
+) -> Result<(), proto::epub::ZipError> {
+    let (path, name) = paths.split_at_mut(paths.len() / 2);
+    css.begin_load();
+    for index in 0..MAX_STYLESHEET_LINKS {
+        let Some(href) = css.linked_href(index) else {
+            break;
+        };
+        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, path) else {
+            continue;
+        };
+        let entry = match zip.find_entry(path, header, name) {
+            Ok(entry) => entry,
+            Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            Err(err) => {
+                slog!("epub: stylesheet {} not found ({:?})", path, err);
+                continue;
+            }
+        };
+        if entry.uncompressed_size > MAX_STYLESHEET_BYTES {
+            slog!(
+                "epub: stylesheet {} skipped ({} B)",
+                path,
+                entry.uncompressed_size
+            );
+            continue;
+        }
+        let read = zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk| {
+            css.feed(chunk);
+            Ok(())
+        });
+        css.end_sheet();
+        match read {
+            Ok(()) => {}
+            Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            // A damaged member: the rules read before the damage stay.
+            Err(err) => slog!("epub: stylesheet {} unreadable ({:?})", path, err),
+        }
+    }
+    css.finish_load();
+    slog!("epub: stylesheets loaded, {} rule(s)", css.len());
+    Ok(())
 }
 
 /// A book's file on the card, read at offsets within the open's read budget.

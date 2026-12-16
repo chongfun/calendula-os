@@ -4,7 +4,7 @@ mod support;
 
 use app_core::{AppView, Button};
 use display::font::FontStyle;
-use support::{epub_with_body, Card, Device};
+use support::{epub_with_body, epub_with_files, Card, Device};
 use ui::reading::ReadingBlocks;
 
 const BOOK: &str = "Emphasis.epub";
@@ -150,4 +150,113 @@ fn preformatted_lines_and_note_references_reach_the_page() {
     device.app.font_size = display::font::FontSize::Large;
     open_book(&mut device);
     check(laid_lines(&device), "replayed at another size");
+}
+
+/// The page's lines without their style markers, each with its alignment.
+fn aligned_lines(device: &Device) -> Vec<(String, proto::text::TextAlign)> {
+    laid_lines(device)
+        .into_iter()
+        .map(|(text, align, _)| {
+            let mut plain = String::new();
+            let mut chars = text.chars();
+            while let Some(ch) = chars.next() {
+                if ch == display::font::STYLE_MARKER {
+                    chars.next();
+                } else {
+                    plain.push(ch);
+                }
+            }
+            (plain, align)
+        })
+        .collect()
+}
+
+/// A chapter takes its alignment from the stylesheets it links, found from
+/// the chapter's own folder, and from its own `<style>`. Chapters that link
+/// the same stylesheet, one that links another, one that links none and one
+/// whose stylesheet is missing each read as their own links say.
+#[test]
+fn linked_stylesheets_align_each_chapter_that_links_them() {
+    use proto::text::TextAlign;
+
+    const BOOK_CSS: &str = r#"<link rel="stylesheet" type="text/css" href="../css/book.css"/>"#;
+    const BODY: &str = r#"<p class="mid">Middle.</p><p class="side">Side.</p><p>Prose.</p>"#;
+    let both = format!(r#"{BOOK_CSS}<link rel="stylesheet" href="../css/more%20rules.css"/>"#);
+    let own = format!("{BOOK_CSS}<style>.side {{ text-align: center }}</style>");
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_files(
+            "Emphasis",
+            &[
+                (BOOK_CSS, BODY),
+                (BOOK_CSS, BODY),
+                ("", BODY),
+                (&both, BODY),
+                (r#"<link rel="stylesheet" href="../css/gone.css"/>"#, BODY),
+                (&own, BODY),
+            ],
+            &[
+                (
+                    "css/book.css",
+                    "@charset \"utf-8\";\n/* The book. */\n\
+                     p { text-align: justify; margin: 0 }\n\
+                     .mid { text-align: center }\n.side { text-align: left }\n",
+                ),
+                ("css/more rules.css", "p.mid { text-align: left }"),
+            ],
+            23,
+        ),
+    );
+    let styled = [
+        ("Middle.", TextAlign::Center),
+        ("Side.", TextAlign::Left),
+        ("Prose.", TextAlign::Justify),
+    ];
+    let plain = [
+        ("Middle.", TextAlign::Justify),
+        ("Side.", TextAlign::Justify),
+        ("Prose.", TextAlign::Justify),
+    ];
+    let more = [
+        ("Middle.", TextAlign::Left),
+        ("Side.", TextAlign::Left),
+        ("Prose.", TextAlign::Justify),
+    ];
+    let own = [
+        ("Middle.", TextAlign::Center),
+        ("Side.", TextAlign::Center),
+        ("Prose.", TextAlign::Justify),
+    ];
+    let chapters = [styled, styled, plain, more, plain, own];
+    let check = |device: &mut Device, when: &str| {
+        for (index, expected) in chapters.iter().enumerate() {
+            let expected: Vec<(String, TextAlign)> = expected
+                .iter()
+                .map(|(text, align)| (text.to_string(), *align))
+                .collect();
+            assert_eq!(
+                aligned_lines(device),
+                expected,
+                "{when}: chapter {}",
+                index + 1
+            );
+            device.turn(1);
+        }
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    check(&mut device, "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    device.app.font_size = display::font::FontSize::Large;
+    open_book(&mut device);
+    device.settle();
+    // The book opens where it was left, at its last chapter.
+    for _ in 0..chapters.len() {
+        device.press(Button::PagePrevious);
+    }
+    check(&mut device, "replayed at another size");
 }

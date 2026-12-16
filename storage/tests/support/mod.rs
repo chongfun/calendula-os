@@ -847,6 +847,73 @@ pub fn epub_with_body(title: &str, body: &str, seed: u32) -> Vec<u8> {
     ])
 }
 
+/// An EPUB whose chapters sit in `OEBPS/text/`, each with its own `<head>`
+/// content and body, beside `files` at the paths given under `OEBPS/`: for
+/// scenarios about what a chapter links.
+pub fn epub_with_files(
+    title: &str,
+    chapters: &[(&str, &str)],
+    files: &[(&str, &str)],
+    seed: u32,
+) -> Vec<u8> {
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut toc = String::new();
+    for n in 1..=chapters.len() {
+        manifest.push_str(&format!(
+            r#"<item id="ch{n}" href="text/ch{n}.xhtml" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="ch{n}"/>"#));
+        toc.push_str(&format!(
+            r#"<li><a href="text/ch{n}.xhtml">Chapter {n}</a></li>"#
+        ));
+    }
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:{seed}</dc:identifier><dc:title>{title}</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>{manifest}</manifest>
+  <spine>{spine}</spine>
+</package>"#
+    );
+    let nav = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>{title}</title></head>
+<body><nav epub:type="toc"><ol>{toc}</ol></nav></body></html>"#
+    );
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("mimetype".into(), b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml".into(),
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#
+                .to_vec(),
+        ),
+        ("OEBPS/content.opf".into(), opf.into_bytes()),
+        ("OEBPS/nav.xhtml".into(), nav.into_bytes()),
+    ];
+    for (n, (head, body)) in chapters.iter().enumerate() {
+        let n = n + 1;
+        let chapter = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter {n}</title>{head}</head><body>{body}</body></html>"#
+        );
+        entries.push((format!("OEBPS/text/ch{n}.xhtml"), chapter.into_bytes()));
+    }
+    for (path, text) in files {
+        entries.push((format!("OEBPS/{path}"), text.as_bytes().to_vec()));
+    }
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.clone()))
+        .collect();
+    zip(&entries)
+}
+
 // ---------------------------------------------------------------------------
 // The firmware's side of the storage task
 // ---------------------------------------------------------------------------

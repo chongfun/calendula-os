@@ -1,0 +1,1240 @@
+//! The rule table a book build fills from the book's stylesheets.
+//!
+//! A rule is the hash of a selector and a packed [`CssStyle`]. The table and
+//! the buffers its parser needs sit in memory the caller lends, so a build
+//! holds neither on its stack. Declarations go through the same tokenizer
+//! and cascade as an inline `style` attribute.
+
+use super::{
+    attr_value, sheet_declarations, tag_local_name, CssWhiteSpace, StyleCascade, TextAlign,
+};
+
+/// What stylesheets and a `style` attribute say of one element, as far as
+/// the reader follows it. Every property is unset until a rule sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CssStyle(u32);
+
+const ALIGN: (u32, u32) = (0, 0b111);
+const ITALIC: (u32, u32) = (3, 0b11);
+const BOLD: (u32, u32) = (5, 0b11);
+const DISPLAY: (u32, u32) = (7, 0b11);
+const VISIBILITY: (u32, u32) = (9, 0b11);
+const UNINDENTED: (u32, u32) = (11, 0b11);
+const WHITE_SPACE: (u32, u32) = (13, 0b11);
+const GAP_BEFORE: (u32, u32) = (15, 0b11);
+const GAP_AFTER: (u32, u32) = (17, 0b11);
+const FIELDS: [(u32, u32); 9] = [
+    ALIGN,
+    ITALIC,
+    BOLD,
+    DISPLAY,
+    VISIBILITY,
+    UNINDENTED,
+    WHITE_SPACE,
+    GAP_BEFORE,
+    GAP_AFTER,
+];
+
+impl CssStyle {
+    const fn field(self, (shift, mask): (u32, u32)) -> u32 {
+        (self.0 >> shift) & mask
+    }
+
+    fn set(&mut self, (shift, mask): (u32, u32), value: u32) {
+        self.0 = (self.0 & !(mask << shift)) | ((value & mask) << shift);
+    }
+
+    /// A yes-or-no property: 0 is unset, 1 no and 2 yes.
+    fn flag(self, field: (u32, u32)) -> Option<bool> {
+        match self.field(field) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn set_flag(&mut self, field: (u32, u32), value: Option<Option<bool>>) {
+        if let Some(Some(value)) = value {
+            self.set(field, 1 + u32::from(value));
+        }
+    }
+
+    /// This style with every property `over` sets taken from `over`.
+    #[must_use]
+    pub fn overlay(mut self, over: CssStyle) -> CssStyle {
+        for field in FIELDS {
+            let value = over.field(field);
+            if value != 0 {
+                self.set(field, value);
+            }
+        }
+        self
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn align(self) -> Option<TextAlign> {
+        match self.field(ALIGN) {
+            1 => Some(TextAlign::Left),
+            2 => Some(TextAlign::Center),
+            3 => Some(TextAlign::Justify),
+            _ => None,
+        }
+    }
+
+    pub fn italic(self) -> Option<bool> {
+        self.flag(ITALIC)
+    }
+
+    pub fn bold(self) -> Option<bool> {
+        self.flag(BOLD)
+    }
+
+    /// Whether `display` or `visibility` leaves the element out.
+    pub fn hides(self) -> bool {
+        self.flag(DISPLAY) == Some(true) || self.flag(VISIBILITY) == Some(true)
+    }
+
+    /// Whether `text-indent` leaves the paragraph's first line unindented.
+    pub fn unindented(self) -> Option<bool> {
+        self.flag(UNINDENTED)
+    }
+
+    pub fn white_space(self) -> Option<CssWhiteSpace> {
+        match self.field(WHITE_SPACE) {
+            1 => Some(CssWhiteSpace::Normal),
+            2 => Some(CssWhiteSpace::Pre),
+            3 => Some(CssWhiteSpace::PreLine),
+            _ => None,
+        }
+    }
+
+    /// Whether the top margin is tall enough to read as a scene break.
+    pub fn gap_before(self) -> Option<bool> {
+        self.flag(GAP_BEFORE)
+    }
+
+    /// Whether the bottom margin is tall enough to read as a scene break.
+    pub fn gap_after(self) -> Option<bool> {
+        self.flag(GAP_AFTER)
+    }
+
+    fn to_bytes(self) -> [u8; 3] {
+        let bytes = self.0.to_le_bytes();
+        [bytes[0], bytes[1], bytes[2]]
+    }
+
+    fn from_bytes(bytes: [u8; 3]) -> Self {
+        Self(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+    }
+}
+
+/// The style one settled declaration block gives.
+pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
+    let mut style = CssStyle::default();
+    if let Some(Some(align)) = cascade.align.get() {
+        let value = match align {
+            TextAlign::Left => 1,
+            TextAlign::Center => 2,
+            TextAlign::Justify => 3,
+        };
+        style.set(ALIGN, value);
+    }
+    style.set_flag(ITALIC, cascade.italic.get());
+    style.set_flag(BOLD, cascade.bold.get());
+    style.set_flag(DISPLAY, cascade.display.get().map(Some));
+    style.set_flag(VISIBILITY, cascade.visibility.get().map(Some));
+    style.set_flag(UNINDENTED, cascade.unindented.get());
+    if let Some(Some(space)) = cascade.white_space.get() {
+        let value = match space {
+            CssWhiteSpace::Normal => 1,
+            CssWhiteSpace::Pre => 2,
+            CssWhiteSpace::PreLine => 3,
+        };
+        style.set(WHITE_SPACE, value);
+    }
+    style.set_flag(GAP_BEFORE, cascade.gap_before.get());
+    style.set_flag(GAP_AFTER, cascade.gap_after.get());
+    style
+}
+
+/// One rule: five bytes of selector hash, high byte first so that rules
+/// sort as bytes, and three of style.
+pub const CSS_RULE_BYTES: usize = 8;
+const HASH_BYTES: usize = 5;
+
+/// The longest selector kept. A longer one is not a tag and a class.
+const SELECTOR_BYTES: usize = 64;
+/// The selectors of one rule, as their hashes.
+const PENDING_BYTES: usize = 24 * HASH_BYTES;
+/// The longest declaration read. A longer one is dropped whole, and none
+/// of the properties read here is that long.
+const DECLARATION_BYTES: usize = 160;
+/// The staged `href`s of one chapter's stylesheet links.
+const LINK_BYTES: usize = 384;
+/// The most stylesheets one chapter loads.
+pub const MAX_STYLESHEET_LINKS: usize = 6;
+
+/// What the parser's buffers take from the memory lent to [`CssRules`]. The
+/// rest holds rules.
+pub const CSS_WORK_BYTES: usize = SELECTOR_BYTES + PENDING_BYTES + DECLARATION_BYTES + LINK_BYTES;
+
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new() -> Self {
+        Self(FNV_BASIS)
+    }
+
+    fn byte(self, byte: u8) -> Self {
+        Self((self.0 ^ u64::from(byte)).wrapping_mul(FNV_PRIME))
+    }
+
+    fn bytes(self, bytes: &[u8]) -> Self {
+        bytes.iter().fold(self, |hash, byte| hash.byte(*byte))
+    }
+
+    /// Selectors match without regard to ASCII case, as the reader's other
+    /// class and tag tests do.
+    fn lower(self, bytes: &[u8]) -> Self {
+        bytes
+            .iter()
+            .fold(self, |hash, byte| hash.byte(byte.to_ascii_lowercase()))
+    }
+
+    /// Folded to the forty bits a rule keeps.
+    fn selector(self) -> [u8; HASH_BYTES] {
+        let folded = (self.0 ^ (self.0 >> 40)) & 0xFF_FFFF_FFFF;
+        let bytes = folded.to_be_bytes();
+        [bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+    }
+}
+
+/// The hash of a selector this table matches: a tag, `.class` or
+/// `tag.class`. `None` for anything else, a combinator or a pseudo-class
+/// included, which would match more elements than it should if it were cut
+/// down to its last part.
+fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
+    // A stylesheet may open with a byte order mark.
+    let selector = selector.trim_ascii();
+    let selector = selector.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(selector);
+    let name_byte =
+        |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | 0x80..);
+    let mut parts = selector.splitn(2, |byte| *byte == b'.');
+    let tag = parts.next()?;
+    let class = parts.next();
+    let named = tag.iter().all(name_byte)
+        && class.is_none_or(|class| !class.is_empty() && class.iter().all(name_byte));
+    (named && !selector.is_empty()).then(|| Fnv::new().lower(selector).selector())
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SheetMode {
+    /// Before a rule's `{`: its selectors, or an at-rule's prelude.
+    #[default]
+    Prelude,
+    /// Inside a style rule's declarations.
+    Block,
+    /// Inside a block that is not read: an at-rule's.
+    Skip,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Lexical {
+    #[default]
+    Code,
+    Comment,
+    /// A string, and the quote that ends it.
+    String(u8),
+}
+
+/// Where the stylesheet parser stands between two chunks.
+#[derive(Default)]
+struct SheetState {
+    mode: SheetMode,
+    lexical: Lexical,
+    previous: u8,
+    escaped: bool,
+    at_rule: bool,
+    /// Open `{` in a skipped block, or nested inside a declaration block.
+    depth: u8,
+    /// Open `(` and `[`.
+    nested: u8,
+    selector_len: u8,
+    selector_long: bool,
+    pending_len: u8,
+    declaration_len: u8,
+    declaration_long: bool,
+    cascade: StyleCascade,
+}
+
+/// What survives of a table between two chapters of one build step: enough
+/// to pick it up again over the same memory with [`CssRules::resume`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CssTableState {
+    linked: u16,
+    source: u64,
+}
+
+/// A bounded table of style rules over lent memory, filled from a
+/// chapter's linked stylesheets and its own `<style>` elements.
+///
+/// The linked rules are kept from chapter to chapter and marked with a hash
+/// of the links they came from. The block parser names a chapter's links
+/// through [`CssRules::link`] and asks at `<body>` whether the table is
+/// theirs. When it is not, the parse stops before any block, the caller
+/// loads the stylesheets and parses the chapter again.
+pub struct CssRules<'a> {
+    buf: &'a mut [u8],
+    /// Rules from linked stylesheets, sorted by hash.
+    linked: u16,
+    /// Rules from the chapter's own `<style>` elements, after the linked
+    /// ones, in source order.
+    own: u16,
+    /// The hash of the links the linked rules came from; 0 for none.
+    source: u64,
+    link_hash: u64,
+    link_count: u8,
+    links_len: u16,
+    /// The linked rules are this chapter's.
+    active: bool,
+    wanted: bool,
+    reload: bool,
+    into_own: bool,
+    sheet: SheetState,
+}
+
+impl<'a> CssRules<'a> {
+    /// An empty table over `buf`. With less than [`CSS_WORK_BYTES`] and one
+    /// rule's room it holds nothing and matches nothing.
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self::resume(buf, CssTableState::default())
+    }
+
+    /// The table [`CssRules::state`] described, over the same memory with
+    /// nothing written to it since.
+    pub fn resume(buf: &'a mut [u8], state: CssTableState) -> Self {
+        let mut rules = Self {
+            buf,
+            linked: 0,
+            own: 0,
+            source: 0,
+            link_hash: FNV_BASIS,
+            link_count: 0,
+            links_len: 0,
+            active: false,
+            wanted: false,
+            reload: true,
+            into_own: true,
+            sheet: SheetState::default(),
+        };
+        if usize::from(state.linked) <= rules.capacity() {
+            rules.linked = state.linked;
+            rules.source = state.source;
+        }
+        rules
+    }
+
+    pub fn state(&self) -> CssTableState {
+        CssTableState {
+            linked: self.linked,
+            source: self.source,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.len().saturating_sub(CSS_WORK_BYTES) / CSS_RULE_BYTES
+    }
+
+    /// Where the parser's buffers start.
+    fn work(&self) -> usize {
+        self.capacity() * CSS_RULE_BYTES
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.linked) + usize::from(self.own)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Starts a chapter: its own rules and links are the last one's no
+    /// longer. With `reload` off the parse never stops for stylesheets, for
+    /// a caller that cannot load them or has just done so.
+    pub fn begin_chapter(&mut self, reload: bool) {
+        self.reload = reload;
+        self.own = 0;
+        self.link_hash = FNV_BASIS;
+        self.link_count = 0;
+        self.links_len = 0;
+        self.active = false;
+        self.wanted = false;
+        self.into_own = true;
+        self.sheet = SheetState::default();
+    }
+
+    /// A stylesheet the chapter links, in document order.
+    pub fn link(&mut self, href: &str) {
+        if href.is_empty() {
+            return;
+        }
+        self.link_hash = Fnv(self.link_hash).bytes(href.as_bytes()).byte(0xFF).0;
+        self.link_count = self.link_count.saturating_add(1);
+        let start = self.work() + SELECTOR_BYTES + PENDING_BYTES + DECLARATION_BYTES;
+        let at = start + usize::from(self.links_len);
+        let end = at + 1 + href.len();
+        let (Ok(len), true) = (
+            u8::try_from(href.len()),
+            end <= start + LINK_BYTES && usize::from(self.link_count) <= MAX_STYLESHEET_LINKS,
+        ) else {
+            return;
+        };
+        let Some(slot) = self.buf.get_mut(at..end) else {
+            return;
+        };
+        slot[0] = len;
+        slot[1..].copy_from_slice(href.as_bytes());
+        self.links_len += 1 + u16::from(len);
+    }
+
+    /// The chapter's body starts, so every link has been named. `false`
+    /// when the linked rules are another chapter's and the caller should
+    /// load this one's and parse again, which it can only do while nothing
+    /// has been pushed (`may_restart`). Otherwise the chapter goes on
+    /// without linked rules.
+    pub fn begin_body(&mut self, may_restart: bool) -> bool {
+        self.active = self.link_count > 0 && self.source == self.link_hash;
+        self.wanted = self.link_count > 0 && !self.active && may_restart && self.reload;
+        !self.wanted
+    }
+
+    /// Whether the last parse stopped for this chapter's stylesheets.
+    pub fn wants_stylesheets(&self) -> bool {
+        self.wanted
+    }
+
+    /// The `index`th staged link of the chapter, as its `href` was written.
+    pub fn linked_href(&self, index: usize) -> Option<&str> {
+        let start = self.work() + SELECTOR_BYTES + PENDING_BYTES + DECLARATION_BYTES;
+        let staged = self.buf.get(start..start + usize::from(self.links_len))?;
+        let mut rest = staged;
+        for _ in 0..index {
+            let len = usize::from(*rest.first()?);
+            rest = rest.get(1 + len..)?;
+        }
+        let len = usize::from(*rest.first()?);
+        core::str::from_utf8(rest.get(1..1 + len)?).ok()
+    }
+
+    /// Empties the table for the stylesheets the chapter links. Feed each
+    /// with [`CssRules::feed`] and end it with [`CssRules::end_sheet`], then
+    /// call [`CssRules::finish_load`].
+    pub fn begin_load(&mut self) {
+        self.linked = 0;
+        self.own = 0;
+        self.source = 0;
+        self.into_own = false;
+        self.sheet = SheetState::default();
+    }
+
+    /// Marks the linked rules as the ones the chapter's links name. A
+    /// stylesheet that was missing or unreadable leaves them short, and
+    /// they are still this chapter's: it is not looked for again.
+    pub fn finish_load(&mut self) {
+        self.source = self.link_hash;
+        self.into_own = true;
+        self.sheet = SheetState::default();
+    }
+
+    /// Ends a stylesheet. A rule it left open is dropped.
+    pub fn end_sheet(&mut self) {
+        self.sheet = SheetState::default();
+    }
+
+    /// The next bytes of a stylesheet, cut anywhere.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.capacity() == 0 {
+            return;
+        }
+        for &byte in bytes {
+            self.sheet_byte(byte);
+        }
+    }
+
+    fn sheet_byte(&mut self, byte: u8) {
+        let previous = core::mem::replace(&mut self.sheet.previous, byte);
+        match self.sheet.lexical {
+            Lexical::Comment => {
+                if previous == b'*' && byte == b'/' {
+                    self.sheet.lexical = Lexical::Code;
+                    self.sheet.previous = b' ';
+                }
+                return;
+            }
+            Lexical::String(quote) => {
+                self.keep(byte);
+                if self.sheet.escaped {
+                    self.sheet.escaped = false;
+                } else if byte == b'\\' {
+                    self.sheet.escaped = true;
+                } else if byte == quote || byte == b'\n' {
+                    self.sheet.lexical = Lexical::Code;
+                }
+                return;
+            }
+            Lexical::Code => {}
+        }
+        if self.sheet.escaped {
+            self.sheet.escaped = false;
+            // An escaped `/` opens no comment.
+            self.sheet.previous = 0;
+            self.keep(byte);
+            return;
+        }
+        match byte {
+            b'*' if previous == b'/' => {
+                self.drop_kept_slash();
+                self.sheet.lexical = Lexical::Comment;
+                self.sheet.previous = 0;
+                return;
+            }
+            b'\\' => {
+                self.sheet.escaped = true;
+                self.keep(byte);
+                return;
+            }
+            b'"' | b'\'' => {
+                self.sheet.lexical = Lexical::String(byte);
+                self.keep(byte);
+                return;
+            }
+            _ => {}
+        }
+        match self.sheet.mode {
+            SheetMode::Prelude => self.prelude_byte(byte),
+            SheetMode::Block => self.block_byte(byte),
+            SheetMode::Skip => match byte {
+                b'{' => self.sheet.depth = self.sheet.depth.saturating_add(1),
+                b'}' => {
+                    self.sheet.depth = self.sheet.depth.saturating_sub(1);
+                    if self.sheet.depth == 0 {
+                        self.sheet.mode = SheetMode::Prelude;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn prelude_byte(&mut self, byte: u8) {
+        match byte {
+            b'{' => {
+                if self.sheet.at_rule {
+                    // `@media`, `@font-face`, `@page` and the rest: which
+                    // of their rules apply cannot be told here.
+                    self.sheet.mode = SheetMode::Skip;
+                    self.sheet.depth = 1;
+                    self.sheet.pending_len = 0;
+                } else {
+                    self.end_selector();
+                    self.sheet.mode = SheetMode::Block;
+                    self.sheet.depth = 0;
+                    self.sheet.cascade = StyleCascade::default();
+                    self.sheet.declaration_len = 0;
+                    self.sheet.declaration_long = false;
+                }
+                self.sheet.at_rule = false;
+                self.sheet.nested = 0;
+                self.sheet.selector_len = 0;
+                self.sheet.selector_long = false;
+            }
+            b';' | b'}' => {
+                // The end of an at-rule with no block, or a stray close.
+                self.sheet.at_rule = false;
+                self.sheet.nested = 0;
+                self.sheet.selector_len = 0;
+                self.sheet.selector_long = false;
+                self.sheet.pending_len = 0;
+            }
+            b',' if !self.sheet.at_rule && self.sheet.nested == 0 => self.end_selector(),
+            b'@' if self.sheet.selector_len == 0 && !self.sheet.selector_long => {
+                self.sheet.at_rule = true;
+            }
+            _ => {
+                match byte {
+                    b'(' | b'[' => self.sheet.nested = self.sheet.nested.saturating_add(1),
+                    b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
+                    _ => {}
+                }
+                self.keep(byte);
+            }
+        }
+    }
+
+    fn block_byte(&mut self, byte: u8) {
+        match byte {
+            b'{' => {
+                // A nested rule, which is not this element's.
+                self.sheet.depth = self.sheet.depth.saturating_add(1);
+            }
+            b'}' if self.sheet.depth > 0 => {
+                self.sheet.depth -= 1;
+                if self.sheet.depth == 0 {
+                    self.sheet.declaration_len = 0;
+                    self.sheet.declaration_long = false;
+                    self.sheet.nested = 0;
+                }
+            }
+            b'}' => {
+                self.end_declaration();
+                self.end_rule();
+                self.sheet.mode = SheetMode::Prelude;
+            }
+            _ if self.sheet.depth > 0 => {}
+            b';' if self.sheet.nested == 0 => self.end_declaration(),
+            _ => {
+                match byte {
+                    b'(' | b'[' => self.sheet.nested = self.sheet.nested.saturating_add(1),
+                    b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
+                    _ => {}
+                }
+                self.keep(byte);
+            }
+        }
+    }
+
+    /// Keeps a byte of the selector or the declaration in hand.
+    fn keep(&mut self, byte: u8) {
+        let work = self.work();
+        let (start, room, len, long) = match self.sheet.mode {
+            SheetMode::Prelude if !self.sheet.at_rule => (
+                work,
+                SELECTOR_BYTES,
+                &mut self.sheet.selector_len,
+                &mut self.sheet.selector_long,
+            ),
+            SheetMode::Block if self.sheet.depth == 0 => (
+                work + SELECTOR_BYTES + PENDING_BYTES,
+                DECLARATION_BYTES,
+                &mut self.sheet.declaration_len,
+                &mut self.sheet.declaration_long,
+            ),
+            _ => return,
+        };
+        if *long || (*len == 0 && byte.is_ascii_whitespace()) {
+            return;
+        }
+        match self.buf.get_mut(start + usize::from(*len)) {
+            Some(slot) if usize::from(*len) < room => {
+                *slot = byte;
+                *len += 1;
+            }
+            _ => *long = true,
+        }
+    }
+
+    /// Takes back the `/` kept before the `*` that showed it opened a
+    /// comment.
+    fn drop_kept_slash(&mut self) {
+        let (len, long) = match self.sheet.mode {
+            SheetMode::Prelude if !self.sheet.at_rule => {
+                (&mut self.sheet.selector_len, self.sheet.selector_long)
+            }
+            SheetMode::Block if self.sheet.depth == 0 => {
+                (&mut self.sheet.declaration_len, self.sheet.declaration_long)
+            }
+            _ => return,
+        };
+        if !long {
+            *len = len.saturating_sub(1);
+        }
+    }
+
+    fn end_selector(&mut self) {
+        let work = self.work();
+        let len = usize::from(core::mem::take(&mut self.sheet.selector_len));
+        let long = core::mem::take(&mut self.sheet.selector_long);
+        self.sheet.nested = 0;
+        let hash = self
+            .buf
+            .get(work..work + len)
+            .filter(|_| !long)
+            .and_then(selector_hash);
+        let Some(hash) = hash else {
+            return;
+        };
+        let at = work + SELECTOR_BYTES + usize::from(self.sheet.pending_len);
+        if usize::from(self.sheet.pending_len) + HASH_BYTES > PENDING_BYTES {
+            return;
+        }
+        if let Some(slot) = self.buf.get_mut(at..at + HASH_BYTES) {
+            slot.copy_from_slice(&hash);
+            self.sheet.pending_len += HASH_BYTES as u8;
+        }
+    }
+
+    fn end_declaration(&mut self) {
+        let start = self.work() + SELECTOR_BYTES + PENDING_BYTES;
+        let len = usize::from(core::mem::take(&mut self.sheet.declaration_len));
+        let long = core::mem::take(&mut self.sheet.declaration_long);
+        self.sheet.nested = 0;
+        if long || self.sheet.pending_len == 0 {
+            return;
+        }
+        let text = self
+            .buf
+            .get(start..start + len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok());
+        if let Some(text) = text {
+            let cascade = &mut self.sheet.cascade;
+            sheet_declarations(text, |declaration| cascade.apply(&declaration));
+        }
+    }
+
+    fn end_rule(&mut self) {
+        let style = cascade_style(&self.sheet.cascade);
+        let pending = usize::from(core::mem::take(&mut self.sheet.pending_len));
+        if style.is_empty() {
+            return;
+        }
+        let start = self.work() + SELECTOR_BYTES;
+        for at in (start..start + pending).step_by(HASH_BYTES) {
+            let mut hash = [0u8; HASH_BYTES];
+            match self.buf.get(at..at + HASH_BYTES) {
+                Some(bytes) => hash.copy_from_slice(bytes),
+                None => return,
+            }
+            self.insert(hash, style);
+        }
+    }
+
+    fn rule(&self, index: usize) -> Option<([u8; HASH_BYTES], CssStyle)> {
+        let bytes = self
+            .buf
+            .get(index * CSS_RULE_BYTES..(index + 1) * CSS_RULE_BYTES)?;
+        let mut hash = [0u8; HASH_BYTES];
+        hash.copy_from_slice(bytes.get(..HASH_BYTES)?);
+        let style = CssStyle::from_bytes([
+            *bytes.get(HASH_BYTES)?,
+            *bytes.get(HASH_BYTES + 1)?,
+            *bytes.get(HASH_BYTES + 2)?,
+        ]);
+        Some((hash, style))
+    }
+
+    fn write_rule(&mut self, index: usize, hash: [u8; HASH_BYTES], style: CssStyle) {
+        if let Some(bytes) = self
+            .buf
+            .get_mut(index * CSS_RULE_BYTES..(index + 1) * CSS_RULE_BYTES)
+        {
+            bytes[..HASH_BYTES].copy_from_slice(&hash);
+            bytes[HASH_BYTES..].copy_from_slice(&style.to_bytes());
+        }
+    }
+
+    /// Where `hash` sits among the linked rules, or where it would go.
+    fn find_linked(&self, hash: [u8; HASH_BYTES]) -> Result<usize, usize> {
+        let (mut low, mut high) = (0usize, usize::from(self.linked));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.rule(middle).map(|(found, _)| found.cmp(&hash)) {
+                Some(core::cmp::Ordering::Equal) => return Ok(middle),
+                Some(core::cmp::Ordering::Less) => low = middle + 1,
+                _ => high = middle,
+            }
+        }
+        Err(low)
+    }
+
+    fn find_own(&self, hash: [u8; HASH_BYTES]) -> Option<usize> {
+        let first = usize::from(self.linked);
+        (first..first + usize::from(self.own))
+            .find(|index| self.rule(*index).is_some_and(|(found, _)| found == hash))
+    }
+
+    /// Adds a rule. A later rule for the same selector goes over the
+    /// earlier one, property by property. A full table drops the rule.
+    fn insert(&mut self, hash: [u8; HASH_BYTES], style: CssStyle) {
+        let existing = if self.into_own {
+            self.find_own(hash).ok_or(self.len())
+        } else {
+            self.find_linked(hash)
+        };
+        match existing {
+            Ok(index) => {
+                if let Some((_, under)) = self.rule(index) {
+                    self.write_rule(index, hash, under.overlay(style));
+                }
+            }
+            Err(index) => {
+                let len = self.len();
+                if len >= self.capacity() {
+                    return;
+                }
+                self.buf.copy_within(
+                    index * CSS_RULE_BYTES..len * CSS_RULE_BYTES,
+                    (index + 1) * CSS_RULE_BYTES,
+                );
+                self.write_rule(index, hash, style);
+                if self.into_own {
+                    self.own += 1;
+                } else {
+                    self.linked += 1;
+                }
+            }
+        }
+    }
+
+    fn lookup(&self, hash: [u8; HASH_BYTES]) -> CssStyle {
+        let linked = if self.active {
+            self.find_linked(hash).ok()
+        } else {
+            None
+        };
+        let rule = |index: Option<usize>| {
+            index
+                .and_then(|index| self.rule(index))
+                .map(|(_, style)| style)
+        };
+        rule(linked)
+            .unwrap_or_default()
+            .overlay(rule(self.find_own(hash)).unwrap_or_default())
+    }
+
+    /// What the table says of the element `tag` opens: its tag's rule, then
+    /// for each of its classes the `.class` rule and the `tag.class` rule,
+    /// each over the ones before.
+    pub fn style_for(&self, tag: &str) -> CssStyle {
+        if self.own == 0 && (!self.active || self.linked == 0) {
+            return CssStyle::default();
+        }
+        let Some(name) = tag_local_name(tag) else {
+            return CssStyle::default();
+        };
+        let tag_hash = Fnv::new().lower(name.as_bytes());
+        let mut style = self.lookup(tag_hash.selector());
+        if let Some(classes) = attr_value(tag, "class") {
+            for class in classes.split_ascii_whitespace() {
+                let class = class.as_bytes();
+                let any = Fnv::new().byte(b'.').lower(class);
+                let tagged = tag_hash.byte(b'.').lower(class);
+                style = style
+                    .overlay(self.lookup(any.selector()))
+                    .overlay(self.lookup(tagged.selector()));
+            }
+        }
+        style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::vec;
+
+    /// A table over `buf` that holds `css` as the one stylesheet its
+    /// chapter links, fed `step` bytes at a time.
+    fn loaded<'a>(buf: &'a mut [u8], css: &str, step: usize) -> CssRules<'a> {
+        let mut rules = CssRules::new(buf);
+        rules.begin_chapter(true);
+        rules.link("book.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        for chunk in css.as_bytes().chunks(step) {
+            rules.feed(chunk);
+        }
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(true);
+        rules.link("book.css");
+        assert!(rules.begin_body(true));
+        rules
+    }
+
+    fn sheet_style(css: &str, tag: &str) -> CssStyle {
+        let mut buf = vec![0u8; 2048];
+        let whole = loaded(&mut buf, css, css.len().max(1)).style_for(tag);
+        // Fed a byte at a time, the same rules.
+        let mut buf = vec![0u8; 2048];
+        let streamed = loaded(&mut buf, css, 1).style_for(tag);
+        assert_eq!(streamed, whole, "streamed: {css}");
+        whole
+    }
+
+    /// The style a declaration block gives, through a stylesheet rule.
+    fn declared(block: &str) -> CssStyle {
+        sheet_style(&std::format!("p {{ {block} }}"), "p")
+    }
+
+    #[test]
+    fn a_rule_matches_its_tag_class_or_both() {
+        let css = "p { text-align: left }\n.c, h2.c { text-align: center }\n\
+                   p.j { text-align: justify } div.j { font-style: italic }";
+        assert_eq!(sheet_style(css, "p").align(), Some(TextAlign::Left));
+        assert_eq!(
+            sheet_style(css, "p class=\"c\"").align(),
+            Some(TextAlign::Center)
+        );
+        assert_eq!(
+            sheet_style(css, "P class=\"x C\"").align(),
+            Some(TextAlign::Center)
+        );
+        assert_eq!(
+            sheet_style(css, "p class=\"c j\"").align(),
+            Some(TextAlign::Justify)
+        );
+        assert_eq!(sheet_style(css, "span class=\"j\""), CssStyle::default());
+        assert_eq!(sheet_style(css, "div class=\"j\"").italic(), Some(true));
+        assert_eq!(sheet_style(css, "html:p").align(), Some(TextAlign::Left));
+    }
+
+    #[test]
+    fn selectors_the_table_cannot_match_are_left_out() {
+        for selector in [
+            "div p",
+            "div > p",
+            "p:first-child",
+            "p::first-line",
+            "#p",
+            "p#id",
+            "p[lang]",
+            "*",
+            "p.a.b",
+            "p + p",
+            "p ~ p",
+            ".",
+            "p.",
+            "",
+        ] {
+            let css =
+                std::format!("{selector} {{ font-style: italic }} em {{ font-weight: bold }}");
+            assert_eq!(
+                sheet_style(&css, "p class=\"a b id\" id=\"id\"").italic(),
+                None,
+                "{selector}"
+            );
+            // The rule after it still reads.
+            assert_eq!(sheet_style(&css, "em").bold(), Some(true), "{selector}");
+        }
+        // One selector of a list is left out and the others stay.
+        let css = "div p, .a, p:hover { font-style: italic }";
+        assert_eq!(sheet_style(css, "p").italic(), None);
+        assert_eq!(sheet_style(css, "p class=\"a\"").italic(), Some(true));
+    }
+
+    #[test]
+    fn comments_strings_and_at_rules_hold_no_rules() {
+        let css = "\u{feff}@charset \"utf-8\";\n@import url(\"a;b.css\");\n\
+                   @namespace epub \"http://www.idpf.org/2007/ops\";\n\
+                   \\/* { font-weight: bold } em { font-weight: bold } */\n\
+                   /* p { font-style: italic } */\n\
+                   @font-face { font-family: \"x}\"; src: url(x.ttf) }\n\
+                   @media (max-width: 4em) { p { font-weight: bold } .a { font-weight: bold } }\n\
+                   @page { margin: 3em }\n\
+                   p { content: \"}; font-style: italic; {\"; text-align: center; }\n\
+                   .a { background: url(data:image/png;base64,AAAA) ; font-style : ITALIC }\n\
+                   .b { font-style: italic; & span { font-weight: bold } text-align: center }\n\
+                   .c { font-style/**/: /* x */ italic }";
+        let p = sheet_style(css, "p");
+        assert_eq!(
+            (p.italic(), p.bold(), p.align(), p.gap_before()),
+            (None, None, Some(TextAlign::Center), None)
+        );
+        let a = sheet_style(css, "p class=\"a\"");
+        assert_eq!((a.italic(), a.bold()), (Some(true), None));
+        let b = sheet_style(css, "div class=\"b\"");
+        assert_eq!((b.italic(), b.bold()), (Some(true), None));
+        assert_eq!(sheet_style(css, "div class=\"c\"").italic(), Some(true));
+        // An escaped `/` opens no comment, so the rule after it reads.
+        assert_eq!(sheet_style(css, "em").bold(), Some(true));
+    }
+
+    #[test]
+    fn a_later_rule_goes_over_an_earlier_one_by_property() {
+        let css = ".a { font-style: italic; text-align: center }\n\
+                   .a { text-align: left }\n\
+                   p.a { font-style: normal }";
+        let span = sheet_style(css, "span class=\"a\"");
+        assert_eq!(
+            (span.italic(), span.align()),
+            (Some(true), Some(TextAlign::Left))
+        );
+        let p = sheet_style(css, "p class=\"a\"");
+        assert_eq!(
+            (p.italic(), p.align()),
+            (Some(false), Some(TextAlign::Left))
+        );
+    }
+
+    #[test]
+    fn a_block_settles_each_property_as_css_does() {
+        assert_eq!(
+            declared("font-style: italic; font-style: normal").italic(),
+            Some(false)
+        );
+        assert_eq!(
+            declared("font-style: italic !important; font-style: normal").italic(),
+            Some(true)
+        );
+        // A value CSS drops leaves the one before it.
+        assert_eq!(
+            declared("font-style: italic; font-style: 3").italic(),
+            Some(true)
+        );
+        assert_eq!(
+            declared("font-style: italic; font-style: x y").italic(),
+            Some(true)
+        );
+        // A CSS-wide keyword or a substitution is kept and unknown.
+        assert_eq!(
+            declared("font-style: italic; font-style: inherit").italic(),
+            None
+        );
+        assert_eq!(
+            declared("font-style: italic; font-style: var(--x)").italic(),
+            None
+        );
+        assert_eq!(declared("font-style: italic; all: unset").italic(), None);
+        assert_eq!(declared("font-style: oblique").italic(), Some(true));
+        assert_eq!(declared("font-style: oblique 10deg").italic(), None);
+    }
+
+    #[test]
+    fn font_weight_reads_keywords_and_numbers() {
+        for (value, bold) in [
+            ("bold", Some(true)),
+            ("bolder", Some(true)),
+            ("normal", Some(false)),
+            ("lighter", Some(false)),
+            ("700", Some(true)),
+            ("600", Some(true)),
+            ("599.5", Some(false)),
+            ("400", Some(false)),
+            ("1", Some(false)),
+            ("0", None),
+            ("1001", None),
+            ("700px", None),
+            ("-700", None),
+            ("heavy", None),
+            ("bold bold", None),
+        ] {
+            assert_eq!(
+                declared(&std::format!("font-weight: {value}")).bold(),
+                bold,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_align_white_space_and_hidden_read_their_keywords() {
+        assert_eq!(
+            declared("text-align: CENTER").align(),
+            Some(TextAlign::Center)
+        );
+        assert_eq!(declared("text-align: start").align(), Some(TextAlign::Left));
+        assert_eq!(
+            declared("text-align: justify").align(),
+            Some(TextAlign::Justify)
+        );
+        assert_eq!(declared("text-align: middle").align(), None);
+        for (value, space) in [
+            ("pre", Some(CssWhiteSpace::Pre)),
+            ("pre-wrap", Some(CssWhiteSpace::Pre)),
+            ("break-spaces", Some(CssWhiteSpace::Pre)),
+            ("pre-line", Some(CssWhiteSpace::PreLine)),
+            ("normal", Some(CssWhiteSpace::Normal)),
+            ("nowrap", Some(CssWhiteSpace::Normal)),
+            ("inherit", None),
+            ("keep", None),
+        ] {
+            assert_eq!(
+                declared(&std::format!("white-space: {value}")).white_space(),
+                space,
+                "{value}"
+            );
+        }
+        assert!(declared("display: none").hides());
+        assert!(declared("visibility: hidden").hides());
+        assert!(declared("display: none; visibility: visible").hides());
+        assert!(!declared("display: none; display: block").hides());
+        assert!(!declared("display: block").hides());
+    }
+
+    #[test]
+    fn text_indent_is_unindented_at_zero_or_less() {
+        for (value, unindented) in [
+            ("0", Some(true)),
+            ("0em", Some(true)),
+            ("0.0px", Some(true)),
+            ("+0", Some(true)),
+            ("-1em", Some(true)),
+            ("1.5em", Some(false)),
+            ("0.001em", Some(false)),
+            (".5em", Some(false)),
+            ("5%", Some(false)),
+            ("1em hanging", None),
+            ("none", None),
+            ("inherit", None),
+        ] {
+            assert_eq!(
+                declared(&std::format!("text-indent: {value}")).unindented(),
+                unindented,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_margin_of_a_line_and_a_half_is_a_scene_gap() {
+        let gaps = |block: &str| {
+            let style = declared(block);
+            (style.gap_before(), style.gap_after())
+        };
+        assert_eq!(gaps("margin-top: 2em"), (Some(true), None));
+        assert_eq!(gaps("margin-top: 1.5em"), (Some(true), None));
+        assert_eq!(gaps("margin-top: 1.49em"), (Some(false), None));
+        assert_eq!(gaps("margin-top: 1em"), (Some(false), None));
+        assert_eq!(gaps("margin-bottom: 30px"), (None, Some(true)));
+        assert_eq!(gaps("margin-bottom: 12pt"), (None, Some(false)));
+        assert_eq!(
+            gaps("margin-top: 3ex; margin-bottom: 5%"),
+            (Some(true), Some(true))
+        );
+        assert_eq!(gaps("margin-top: 2"), (Some(false), None));
+        assert_eq!(gaps("margin-top: 2cm"), (Some(false), None));
+        assert_eq!(gaps("margin-top: auto"), (Some(false), None));
+        assert_eq!(gaps("margin-top: -2em"), (Some(false), None));
+        assert_eq!(gaps("margin-top: 2em; margin-top: 0"), (Some(false), None));
+        assert_eq!(gaps("margin-top: 2em; margin-top: inherit"), (None, None));
+        assert_eq!(gaps("margin-top: 2em 1em"), (None, None));
+        // The shorthand: one value, two, three and four.
+        assert_eq!(gaps("margin: 2em"), (Some(true), Some(true)));
+        assert_eq!(gaps("margin: 2em auto"), (Some(true), Some(true)));
+        assert_eq!(gaps("margin: 2em 0 0"), (Some(true), Some(false)));
+        assert_eq!(gaps("margin: 0 0 2em 0"), (Some(false), Some(true)));
+        assert_eq!(gaps("margin: 1em 2em 1em 2em"), (Some(false), Some(false)));
+        assert_eq!(gaps("margin: 1em 1em 1em 1em 1em"), (None, None));
+        assert_eq!(
+            gaps("margin: 2em; margin-bottom: 0"),
+            (Some(true), Some(false))
+        );
+        assert_eq!(gaps("margin: 2e0em"), (Some(false), Some(false)));
+    }
+
+    #[test]
+    fn a_long_declaration_or_selector_is_dropped_whole() {
+        let long = "x".repeat(400);
+        let css = std::format!(
+            "p {{ font-family: {long}; font-style: italic; background: url({long}) }}\n\
+             {long} {{ font-weight: bold }}\n\
+             {long}, em {{ font-weight: bold }}"
+        );
+        let p = sheet_style(&css, "p");
+        assert_eq!((p.italic(), p.bold()), (Some(true), None));
+        assert_eq!(sheet_style(&css, "em").bold(), Some(true));
+        // A declaration cut by the buffer does not read as a shorter one.
+        let css = std::format!("p {{ font-style: italic {long} }}");
+        assert_eq!(sheet_style(&css, "p").italic(), None);
+    }
+
+    #[test]
+    fn a_full_or_tiny_table_drops_rules_and_keeps_its_bounds() {
+        let mut css = std::string::String::new();
+        for index in 0..600 {
+            css.push_str(&std::format!(".c{index} {{ font-style: italic }}\n"));
+        }
+        let mut buf = vec![0u8; CSS_WORK_BYTES + 100 * CSS_RULE_BYTES];
+        let rules = loaded(&mut buf, &css, 64);
+        assert_eq!(rules.len(), 100);
+        let found = (0..600)
+            .filter(|index| {
+                rules
+                    .style_for(&std::format!("p class=\"c{index}\""))
+                    .italic()
+                    == Some(true)
+            })
+            .count();
+        assert_eq!(found, 100);
+        for size in [0, 1, CSS_RULE_BYTES, CSS_WORK_BYTES - 1, CSS_WORK_BYTES + 7] {
+            let mut buf = vec![0u8; size];
+            let rules = loaded(&mut buf, &css, 64);
+            assert!(rules.is_empty(), "{size}");
+            assert_eq!(rules.style_for("p class=\"c1\""), CssStyle::default());
+        }
+    }
+
+    #[test]
+    fn linked_rules_are_kept_for_chapters_with_the_same_links() {
+        let mut buf = vec![0u8; 2048];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        rules.link("../css/book.css");
+        rules.link("");
+        rules.link("extra.css");
+        assert!(!rules.begin_body(true), "nothing is loaded yet");
+        assert!(rules.wants_stylesheets());
+        assert_eq!(rules.linked_href(0), Some("../css/book.css"));
+        assert_eq!(rules.linked_href(1), Some("extra.css"));
+        assert_eq!(rules.linked_href(2), None);
+        rules.begin_load();
+        rules.feed(b".i { font-style: italic }");
+        rules.end_sheet();
+        // The second stylesheet is missing: nothing is fed for it.
+        rules.finish_load();
+        let state = rules.state();
+
+        // The next chapter, over the same memory.
+        let mut rules = CssRules::resume(&mut buf, state);
+        rules.begin_chapter(true);
+        assert_eq!(rules.style_for("p class=\"i\""), CssStyle::default());
+        rules.link("../css/book.css");
+        rules.link("extra.css");
+        assert!(rules.begin_body(true), "the same links");
+        assert_eq!(rules.style_for("p class=\"i\"").italic(), Some(true));
+
+        // A chapter with no links leaves the table alone and unused.
+        rules.begin_chapter(true);
+        assert!(rules.begin_body(true));
+        assert_eq!(rules.style_for("p class=\"i\""), CssStyle::default());
+
+        // Other links want their own, unless blocks are already out.
+        rules.begin_chapter(true);
+        rules.link("other.css");
+        assert!(rules.begin_body(false));
+        assert!(!rules.wants_stylesheets());
+        assert_eq!(rules.style_for("p class=\"i\""), CssStyle::default());
+        rules.begin_chapter(true);
+        rules.link("other.css");
+        assert!(!rules.begin_body(true));
+    }
+
+    #[test]
+    fn more_links_than_the_table_stages_are_still_one_set() {
+        let mut buf = vec![0u8; 2048];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        for index in 0..MAX_STYLESHEET_LINKS + 2 {
+            rules.link(&std::format!("s{index}.css"));
+        }
+        assert!(!rules.begin_body(true));
+        assert!(rules.linked_href(MAX_STYLESHEET_LINKS - 1).is_some());
+        assert_eq!(rules.linked_href(MAX_STYLESHEET_LINKS), None);
+        rules.begin_load();
+        rules.finish_load();
+        rules.begin_chapter(true);
+        for index in 0..MAX_STYLESHEET_LINKS + 2 {
+            rules.link(&std::format!("s{index}.css"));
+        }
+        assert!(rules.begin_body(true));
+    }
+}
