@@ -1193,7 +1193,7 @@ fn library_footer(
     touch_hint: bool,
 ) {
     let hint = if touch_hint {
-        "tap gutter or here for book actions"
+        LIBRARY_TOUCH_HINT
     } else {
         "page-back opens book actions"
     };

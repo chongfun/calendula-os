@@ -5169,9 +5169,8 @@ fn scan_books_after_flush(
                     // never to whatever took the old catalog index.
                     let identity = sd_library.loaded_book_identity(book_id);
                     let moved = identity.is_some_and(|id| id != waiting.source_identity);
-                    let rebound = row.filter(|&row| {
-                        sd_library.loaded_reader_row(book_id) == Some(row)
-                    });
+                    let rebound =
+                        row.filter(|&row| sd_library.loaded_reader_row(book_id) == Some(row));
                     if let Some(identity) = identity {
                         waiting.source_identity = identity;
                     }

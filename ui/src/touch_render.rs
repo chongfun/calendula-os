@@ -5995,6 +5995,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn touch_catalog_refresh_footer_replaces_library_footer_cleanly() {
         for orientation in ALL_ORIENTATIONS {
