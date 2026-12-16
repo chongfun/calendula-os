@@ -1109,6 +1109,18 @@ the reader layout config (bit 15, zero for justified), so switching it
 rebuilds books, and caches built before the setting existed stay valid under
 Justified.
 
+A body paragraph opens with a first-line indent unless it follows a heading, a
+block quote or a scene break. Then it opens flush left
+(`ui::reading::suppresses_following_indent`). A scene break is a centered
+paragraph of marks alone, with no letter or digit and no image
+(`is_scene_break_text`), so the rule needs no list of ornaments. The line
+builder asks the question of the block it stored last, wraps the opening line
+at the full measure and clears the stored paragraph-start flag. A section's
+first block therefore draws flush left without seeing the section before it,
+and the builder remembers the answer across a section flush. Host fixtures
+that hold whole paragraphs get the same answer from
+`block_first_line_indent`. Layout v29 retires caches built before the rule.
+
 The firmware still ships one built-in catalog entry as a fallback, but the
 board I/O task owns the shared SPI bus while it scans FAT16/FAT32
 microSD cards for EPUBs under `/books` and then the card root. X4 SD pins are

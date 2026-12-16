@@ -1222,7 +1222,10 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// block's text is an image token and a line's text may carry inline image
 /// tokens placed as unbreakable units; sections built with images as alt
 /// text retire.
-const READER_LAYOUT_VERSION: u16 = 28;
+/// v29: the paragraph after a heading, a block quote or a scene break opens
+/// flush left, so its first line wraps at the full measure and its
+/// paragraph-start flag is clear.
+const READER_LAYOUT_VERSION: u16 = 29;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must
@@ -1376,9 +1379,57 @@ pub fn paragraph_indent(size: FontSize) -> i16 {
     }
 }
 
+/// Whether `text` is a scene break: a line of ornament and nothing else,
+/// such as `* * *`, `***`, `---`, a lone dash or a fleuron. The rule is
+/// general: at least one mark, and no letter or digit. Whitespace and
+/// style markers do not count either way, and a line holding an inline
+/// image is not a break.
+pub fn is_scene_break_text(text: &str) -> bool {
+    let mut marks = false;
+    for piece in inline_pieces(text) {
+        let InlinePiece::Text(run) = piece else {
+            return false;
+        };
+        let mut chars = run.chars();
+        while let Some(ch) = chars.next() {
+            if ch == STYLE_MARKER {
+                // The marker's code is a digit, and not text.
+                chars.next();
+            } else if ch.is_alphanumeric() {
+                return false;
+            } else if !ch.is_whitespace() {
+                marks = true;
+            }
+        }
+    }
+    marks
+}
+
+/// Whether the body paragraph after block `index` opens flush left: the
+/// block is a heading line, a block quote line, or a centered scene break
+/// that is a paragraph of its own. The line builder asks this of the block
+/// it stored last and clears the opening line's paragraph-start flag, so a
+/// section's first block draws flush left too.
+pub fn suppresses_following_indent(source: &impl ReadingBlocks, index: usize) -> bool {
+    let Some(record) = source.block(index) else {
+        return false;
+    };
+    match record.role {
+        TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3 | TextRole::BlockQuote => true,
+        TextRole::Body => {
+            record.align == TextAlign::Center
+                && !record.is_image()
+                && source.paragraph_end(index)
+                && (index == 0 || source.paragraph_end(index - 1))
+                && is_scene_break_text(source.block_text(index))
+        }
+    }
+}
+
 /// The first-line indent block `index` draws with, or 0 when it takes none:
-/// non-Body roles, centered text, and continuation lines of a paragraph that
-/// wrapped or carried across a section boundary all stay flush left.
+/// non-Body roles, centered text, continuation lines of a paragraph that
+/// wrapped or carried across a section boundary, and the paragraph after a
+/// heading, a block quote or a scene break all stay flush left.
 pub fn block_first_line_indent(source: &impl ReadingBlocks, index: usize) -> i16 {
     let Some(record) = source.block(index) else {
         return 0;
@@ -1386,6 +1437,7 @@ pub fn block_first_line_indent(source: &impl ReadingBlocks, index: usize) -> i16
     if matches!(record.role, TextRole::Body)
         && matches!(record.align, TextAlign::Left | TextAlign::Justify)
         && source.paragraph_start(index)
+        && !(index > 0 && suppresses_following_indent(source, index - 1))
     {
         paragraph_indent(source.type_settings().size)
     } else {
@@ -2589,6 +2641,8 @@ mod tests {
         roles: &'a [TextRole],
         aligns: &'a [TextAlign],
         ends: &'a [bool],
+        /// Block texts; a block past the end has none.
+        texts: &'a [&'a str],
     }
 
     impl ReadingBlocks for IndentBlocks<'_> {
@@ -2606,8 +2660,8 @@ mod tests {
                 image_height: 0,
             })
         }
-        fn block_text(&self, _index: usize) -> &str {
-            ""
+        fn block_text(&self, index: usize) -> &str {
+            self.texts.get(index).copied().unwrap_or("")
         }
         fn block_style(&self, _index: usize) -> FontStyle {
             FontStyle::Regular
@@ -3422,6 +3476,7 @@ mod tests {
             // block 0 opens (index 0); block 1 continues it (0 did not end a
             // paragraph); block 2 opens (1 ended one); the rest each open.
             ends: &[false, true, true, true, true, true],
+            texts: &[],
         };
         let indent = paragraph_indent(FontSize::Medium);
         assert_eq!(block_first_line_indent(&blocks, 0), indent, "opening line");
@@ -3430,6 +3485,104 @@ mod tests {
         assert_eq!(block_first_line_indent(&blocks, 3), 0, "heading");
         assert_eq!(block_first_line_indent(&blocks, 4), 0, "centered body");
         assert_eq!(block_first_line_indent(&blocks, 5), 0, "blockquote");
+    }
+
+    #[test]
+    fn flush_left_opening_paragraphs_follow_headings_breaks_and_blockquotes() {
+        use TextAlign::{Center, Justify, Left};
+        use TextRole::{BlockQuote, Body, Heading2, Heading3};
+        let blocks = IndentBlocks {
+            roles: &[
+                Heading2, Body, Body, Body, Body, Body, BlockQuote, BlockQuote, Body, Heading3,
+                Heading3, Body, Body, Body, Body, Body, Body,
+            ],
+            aligns: &[
+                Center, Justify, Justify, Justify, Center, Left, Left, Left, Justify, Center,
+                Center, Left, Center, Justify, Center, Center, Justify,
+            ],
+            ends: &[
+                true, false, true, true, true, true, false, true, true, false, true, true, true,
+                true, false, true, true,
+            ],
+            texts: &[
+                "Chapter",
+                "Opens flush",
+                "and goes on.",
+                "A second paragraph.",
+                "* * *",
+                "After the break.",
+                "A quoted line",
+                "of two.",
+                "After the quote.",
+                "A heading",
+                "of two lines",
+                "After the heading.",
+                "A centered line of words.",
+                "After the words.",
+                "Verse that ends",
+                "...",
+                "After the verse.",
+            ],
+        };
+        let indent = paragraph_indent(FontSize::Medium);
+        let expected = [
+            (1, 0, "after a heading"),
+            (2, 0, "its continuation"),
+            (3, indent, "the paragraph after that"),
+            (5, 0, "after a scene break"),
+            (8, 0, "after a block quote"),
+            (11, 0, "after a two-line heading"),
+            (13, indent, "after centered words"),
+            (16, indent, "after a centered paragraph ending in marks"),
+        ];
+        for (index, want, what) in expected {
+            assert_eq!(block_first_line_indent(&blocks, index), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn scene_breaks_are_lines_of_marks_alone() {
+        let styled = |text: &str| {
+            let mut line = std::string::String::new();
+            line.push(STYLE_MARKER);
+            line.push(style_marker_code(FontStyle::Bold));
+            line.push_str(text);
+            line
+        };
+        for text in [
+            "* * *",
+            "***",
+            "---",
+            "\u{2014}",
+            "\u{2022} \u{2022} \u{2022}",
+            "\u{2766}",
+            "~",
+            "\u{2026}",
+            styled("* * *").as_str(),
+        ] {
+            assert!(is_scene_break_text(text), "{text:?}");
+        }
+        let mut token = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+        let image = proto::image::token::encode_inline_image_token(
+            InlineImageToken {
+                slot: 1,
+                width: 20,
+                height: 20,
+            },
+            &mut token,
+        );
+        for text in [
+            "",
+            "   ",
+            "Chapter 2",
+            "* 1 *",
+            "II",
+            "- the end -",
+            styled("").as_str(),
+            image,
+        ] {
+            assert!(!is_scene_break_text(text), "{text:?}");
+        }
     }
 
     #[test]
