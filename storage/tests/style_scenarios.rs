@@ -28,13 +28,12 @@ fn open_book(device: &mut Device) {
 }
 
 /// Matching text alone would also pass after a fallback to parsing the EPUB.
-/// These fixtures are stored ZIPs with a local header in the first block.
 fn reopen_resized(card: &Card) -> Device {
     let mut device = Device::wake(card);
     device.app.font_size = display::font::FontSize::Large;
-    let reads = card.disk.trace_reads(|| open_book(&mut device));
-    assert!(reads.contains(&proto::cache::CONTENT_MAGIC.to_le_bytes()));
-    assert!(!reads.contains(b"PK\x03\x04"), "reopened the EPUB");
+    let reads = card.disk.trace_book_reads(|| open_book(&mut device));
+    assert!(reads.content, "did not read CONT.BIN");
+    assert!(!reads.xhtml, "read chapter payloads from the EPUB");
     device
 }
 
@@ -113,7 +112,8 @@ fn preformatted_lines_and_note_references_reach_the_page() {
         ),
     );
     let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let cold = card.disk.trace_book_reads(|| open_book(&mut device));
+    assert!(cold.xhtml, "cold open should read the chapter");
     let expected = [
         ("See the note\u{b9}\u{2074} here.", TextAlign::Justify, true),
         ("first line", TextAlign::Left, false),

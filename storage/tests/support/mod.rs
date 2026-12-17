@@ -40,8 +40,6 @@ const PART_START_BLOCK: u32 = 64;
 #[derive(Debug)]
 pub struct DiskError;
 
-type BlockPrefix = [u8; 4];
-
 impl core::fmt::Display for DiskError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "disk error")
@@ -51,6 +49,13 @@ impl core::fmt::Display for DiskError {
 impl std::error::Error for DiskError {}
 
 type MagicReadArm = Option<([u8; 4], u32)>;
+
+/// Signatures in the content cache and the stored XHTML of test EPUBs.
+#[derive(Clone, Copy, Default)]
+pub struct BookReads {
+    pub content: bool,
+    pub xhtml: bool,
+}
 
 /// An SD card's blocks in RAM, shared between the device and the computer
 /// that edits it while the device is off.
@@ -63,7 +68,7 @@ pub struct Disk {
     land_failing: Rc<Cell<bool>>,
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
-    read_prefixes: Rc<RefCell<Option<Vec<BlockPrefix>>>>,
+    book_reads: Rc<Cell<Option<BookReads>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
@@ -136,11 +141,11 @@ impl Disk {
         self.refuse_write_magic.set(magic);
     }
 
-    /// Record block signatures during an operation without injecting faults.
-    pub fn trace_reads(&self, operation: impl FnOnce()) -> Vec<[u8; 4]> {
-        self.read_prefixes.replace(Some(Vec::new()));
+    /// Observe the source of a book open without injecting card faults.
+    pub fn trace_book_reads(&self, operation: impl FnOnce()) -> BookReads {
+        self.book_reads.set(Some(BookReads::default()));
         operation();
-        self.read_prefixes.take().unwrap()
+        self.book_reads.take().unwrap()
     }
 
     /// Refuse any read whose block payload begins with `magic`.
@@ -186,8 +191,16 @@ impl BlockDevice for Disk {
         for (i, block) in blocks.iter_mut().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             block.copy_from_slice(&bytes[at..at + BLOCK_BYTES]);
-            if let Some(prefixes) = self.read_prefixes.borrow_mut().as_mut() {
-                prefixes.push(block.contents[..4].try_into().unwrap());
+            if let Some(mut reads) = self.book_reads.get() {
+                let magic = proto::cache::CONTENT_MAGIC.to_le_bytes();
+                reads.content |= block.contents.starts_with(&magic);
+                // The fixture ZIPs store their XHTML uncompressed. Check two
+                // tags so a sector boundary through one cannot hide a read.
+                reads.xhtml |= block
+                    .contents
+                    .windows(6)
+                    .any(|w| w == b"<html " || w == b"<body>");
+                self.book_reads.set(Some(reads));
             }
         }
         if self
@@ -286,7 +299,7 @@ impl Card {
                 land_failing: Rc::new(Cell::new(false)),
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
-                read_prefixes: Rc::default(),
+                book_reads: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
                 refuse_write_magic: Rc::new(Cell::new(None)),
