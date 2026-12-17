@@ -843,6 +843,7 @@ impl OpenSequence {
             front_buttons: pointer.front_buttons,
             alignment: self.type_settings.alignment as u8,
             image_mode: pointer.image_mode,
+            margins: self.type_settings.margins as u8,
             frontlight_available: pointer.frontlight_available,
             frontlight_brightness: pointer.frontlight_brightness,
             frontlight_warmth: pointer.frontlight_warmth,
@@ -1338,6 +1339,7 @@ mod tests {
         family: FontFamily::Literata,
         alignment: display::font::Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     };
 
     fn persisted(book_id: u32, chapter: u16, screen: u32) -> PersistedAppState {
@@ -1355,6 +1357,7 @@ mod tests {
             front_buttons: 8,
             alignment: 0,
             image_mode: 0,
+            margins: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_warmth: 0,

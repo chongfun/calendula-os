@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 use display::epd::RefreshMode;
-use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, TypeSettings};
+use display::font::{
+    Alignment, FontFamily, FontSize, FontWeight, LineSpacing, Margins, TypeSettings,
+};
 
 /// The X4's battery estimate: an ADC voltage filtered and mapped to a charge.
 pub mod battery;
@@ -16,16 +18,16 @@ pub mod storage_loop;
 /// Pure single-contact touch gesture recognizer shared by firmware and emulators.
 pub mod touch;
 
-pub const SETTINGS_ITEMS: u8 = 9;
-pub const SETTINGS_ITEMS_WITH_FRONTLIGHT: u8 = 11;
+pub const SETTINGS_ITEMS: u8 = 10;
+pub const SETTINGS_ITEMS_WITH_FRONTLIGHT: u8 = 12;
 
-/// Discrete frontlight brightness percentages cycled on row 9 of Settings
+/// Discrete frontlight brightness percentages cycled on row 10 of Settings
 /// when the board provides a frontlight.
 pub const FRONTLIGHT_LEVELS: [u8; 6] = [0, 10, 25, 50, 75, 100];
 /// Brightness percentage used when toggling the frontlight on from `0` if no
 /// prior non-zero level has been remembered in this session.
 pub const DEFAULT_FRONTLIGHT_TOGGLE_BRIGHTNESS: u8 = 25;
-/// Discrete frontlight warmth percentages cycled on row 10 of Settings
+/// Discrete frontlight warmth percentages cycled on row 11 of Settings
 /// when the board provides a frontlight (`0` = cool, `100` = warm).
 pub const FRONTLIGHT_WARMTHS: [u8; 5] = [0, 25, 50, 75, 100];
 
@@ -108,13 +110,17 @@ pub const fn touch_settings_visible_rows(portrait: bool) -> usize {
 
 /// Number of settings offered by the selected interaction model.
 pub const fn settings_item_count_for_model(frontlight_available: bool, touch_first: bool) -> u8 {
-    settings_item_count(frontlight_available) - touch_first as u8
+    settings_item_count(frontlight_available) - 2 * touch_first as u8
 }
 
 /// Map a displayed Settings row to its stable legacy/semantic key index.
 /// TouchFirst omits Front buttons without renumbering the persisted settings.
+/// It omits Margins too: its Type sheet has them, and its portrait list is
+/// full without them.
 pub const fn settings_row_index(row: usize, touch_first: bool) -> usize {
-    if touch_first && row >= 7 {
+    if touch_first && row >= 8 {
+        row + 2
+    } else if touch_first && row >= 7 {
         row + 1
     } else {
         row
@@ -561,6 +567,7 @@ impl RefreshPlanner {
             || request.font_weight != last.font_weight
             || request.font_family != last.font_family
             || request.alignment != last.alignment
+            || request.margins != last.margins
             || request.image_mode != last.image_mode
         {
             return RefreshMode::FastClean;
@@ -673,6 +680,7 @@ impl RefreshPlanner {
             font_weight: type_settings.weight,
             font_family: type_settings.family,
             alignment: type_settings.alignment,
+            margins: type_settings.margins,
             footer_percent,
             #[cfg(feature = "touch-ui")]
             touch_reading_hub: last.touch_reading_hub.with_book_unreadable(false),
@@ -884,8 +892,9 @@ pub enum SettingKey {
     Orientation = 6,
     FrontButtons = 7,
     ImageMode = 8,
-    FrontlightBrightness = 9,
-    FrontlightWarmth = 10,
+    Margins = 9,
+    FrontlightBrightness = 10,
+    FrontlightWarmth = 11,
 }
 
 /// Explicit target value for a [`SettingKey`].
@@ -901,6 +910,7 @@ pub enum SettingValue {
     Orientation(DisplayOrientation),
     FrontButtons(FrontButtons),
     ImageMode(ImageMode),
+    Margins(Margins),
     FrontlightBrightness(u8),
     FrontlightWarmth(u8),
 }
@@ -918,8 +928,9 @@ pub const fn setting_key_for_row(row: usize, frontlight_available: bool) -> Opti
         6 => Some(SettingKey::Orientation),
         7 => Some(SettingKey::FrontButtons),
         8 => Some(SettingKey::ImageMode),
-        9 if frontlight_available => Some(SettingKey::FrontlightBrightness),
-        10 if frontlight_available => Some(SettingKey::FrontlightWarmth),
+        9 => Some(SettingKey::Margins),
+        10 if frontlight_available => Some(SettingKey::FrontlightBrightness),
+        11 if frontlight_available => Some(SettingKey::FrontlightWarmth),
         _ => None,
     }
 }
@@ -1133,6 +1144,7 @@ pub struct RenderRequest {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
+    pub margins: Margins,
     pub image_mode: ImageMode,
     pub frontlight_available: bool,
     pub frontlight_brightness: u8,
@@ -1205,6 +1217,7 @@ impl RenderRequest {
             family: self.font_family,
             alignment: self.alignment,
             suppress_images: self.image_mode == ImageMode::Suppress,
+            margins: self.margins,
         }
     }
 
@@ -2185,6 +2198,8 @@ pub struct BookOpenRollback {
     #[cfg(feature = "touch-ui")]
     pub alignment: Alignment,
     #[cfg(feature = "touch-ui")]
+    pub margins: Margins,
+    #[cfg(feature = "touch-ui")]
     pub image_mode: ImageMode,
 }
 
@@ -2605,6 +2620,7 @@ fn departing_record(previous: &ReaderState, next: &ReaderState) -> PersistedAppS
         font_family: now.font_family,
         front_buttons: now.front_buttons,
         alignment: now.alignment,
+        margins: now.margins,
         image_mode: now.image_mode,
         frontlight_available: now.frontlight_available,
         frontlight_brightness: now.frontlight_brightness,
@@ -3183,6 +3199,7 @@ pub enum LibraryEvent {
         front_buttons: u8,
         alignment: u8,
         image_mode: u8,
+        margins: u8,
     },
     /// The saved reading settings, sent when the saved book is no longer in
     /// the catalog. Without them the next save writes the defaults over the
@@ -3197,6 +3214,7 @@ pub enum LibraryEvent {
         front_buttons: u8,
         alignment: u8,
         image_mode: u8,
+        margins: u8,
     },
     /// Saved dual-channel frontlight brightness and warmth loaded from
     /// `/READER/LIGHTA.BIN` / `LIGHTB.BIN`.
@@ -3972,6 +3990,7 @@ pub struct PersistedAppState {
     pub front_buttons: u8,
     pub alignment: u8,
     pub image_mode: u8,
+    pub margins: u8,
     pub frontlight_available: bool,
     pub frontlight_brightness: u8,
     pub frontlight_warmth: u8,
@@ -4058,6 +4077,7 @@ pub struct ReaderState {
     pub font_weight: FontWeight,
     pub font_family: FontFamily,
     pub alignment: Alignment,
+    pub margins: Margins,
     pub image_mode: ImageMode,
     pub custom_font_available: bool,
     pub frontlight_available: bool,
@@ -4163,6 +4183,7 @@ impl ReaderState {
             | ((is_portrait(self.orientation) as u16) << 11)
             | ((self.alignment as u16) << 12)
             | ((matches!(self.image_mode, ImageMode::Suppress) as u16) << 13)
+            | ((self.margins as u16) << 14)
     }
 
     /// Record that `page` was counted under the settings in hand.
@@ -4200,6 +4221,7 @@ impl ReaderState {
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
             alignment: Alignment::Justified,
+            margins: Margins::Narrow,
             image_mode: ImageMode::Display,
             custom_font_available: false,
             frontlight_available: false,
@@ -5068,6 +5090,7 @@ impl ReaderState {
         front_buttons: u8,
         alignment: u8,
         image_mode: u8,
+        margins: u8,
     ) {
         if let Some(orientation) = display_orientation_from_u8(reading_orientation) {
             self.orientation = orientation;
@@ -5099,6 +5122,9 @@ impl ReaderState {
         }
         if let Some(mode) = image_mode_from_u8(image_mode) {
             self.image_mode = mode;
+        }
+        if let Some(margins) = Margins::from_u8(margins) {
+            self.margins = margins;
         }
     }
 
@@ -5615,6 +5641,7 @@ impl ReaderState {
                 front_buttons,
                 alignment,
                 image_mode,
+                margins,
             } => {
                 self.book_id = book_id;
                 #[cfg(feature = "touch-ui")]
@@ -5659,6 +5686,7 @@ impl ReaderState {
                     front_buttons,
                     alignment,
                     image_mode,
+                    margins,
                 );
             }
             LibraryEvent::SettingsRestored {
@@ -5671,6 +5699,7 @@ impl ReaderState {
                 front_buttons,
                 alignment,
                 image_mode,
+                margins,
             } => {
                 self.read_request_pending = false;
                 self.adopt_saved_settings(
@@ -5683,6 +5712,7 @@ impl ReaderState {
                     front_buttons,
                     alignment,
                     image_mode,
+                    margins,
                 );
             }
             LibraryEvent::FrontlightRestored { brightness, warmth } => {
@@ -5830,6 +5860,7 @@ impl ReaderState {
             font_weight: self.font_weight,
             font_family: self.font_family,
             alignment: self.alignment,
+            margins: self.margins,
             image_mode: self.image_mode,
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
@@ -5884,6 +5915,7 @@ impl ReaderState {
             front_buttons: self.front_buttons as u8,
             alignment: self.alignment as u8,
             image_mode: self.image_mode as u8,
+            margins: self.margins as u8,
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
             frontlight_warmth: self.frontlight_warmth,
@@ -5900,6 +5932,7 @@ impl ReaderState {
             family: self.font_family,
             alignment: self.alignment,
             suppress_images: self.image_mode == ImageMode::Suppress,
+            margins: self.margins,
         }
     }
 
@@ -5986,6 +6019,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             alignment: self.alignment,
             #[cfg(feature = "touch-ui")]
+            margins: self.margins,
+            #[cfg(feature = "touch-ui")]
             image_mode: self.image_mode,
         }
     }
@@ -6066,6 +6101,7 @@ impl ReaderState {
                     rollback.font_family
                 };
             self.alignment = rollback.alignment;
+            self.margins = rollback.margins;
             self.image_mode = rollback.image_mode;
             if rollback.font_family == FontFamily::Custom
                 && !self.custom_font_available
@@ -6927,7 +6963,7 @@ impl ReaderState {
         if self.view == AppView::Settings {
             return frontlight_allowed
                 && (self.input_model != UiInputModel::TouchFirst
-                    || key != SettingKey::FrontButtons);
+                    || !matches!(key, SettingKey::FrontButtons | SettingKey::Margins));
         }
         if self.view == AppView::Reading && self.reading_overlay == ReadingOverlay::TouchTypeSheet {
             let sd_ok = !ReaderSource::from_book_id(self.book_id).is_sd()
@@ -6948,6 +6984,7 @@ impl ReaderState {
                         | SettingKey::FontWeight
                         | SettingKey::LineSpacing
                         | SettingKey::Alignment
+                        | SettingKey::Margins
                 );
         }
         false
@@ -7880,11 +7917,18 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
                 ImageMode::Suppress => ImageMode::Display,
             };
         }
-        9 if state.frontlight_available => {
+        9 => {
+            state.margins = match state.margins {
+                Margins::Narrow => Margins::Book,
+                Margins::Book => Margins::Wide,
+                Margins::Wide => Margins::Narrow,
+            };
+        }
+        10 if state.frontlight_available => {
             let next_brightness = next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS);
             state = state.set_frontlight_brightness(next_brightness);
         }
-        10 if state.frontlight_available => {
+        11 if state.frontlight_available => {
             let next_warmth = next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS);
             state = state.set_frontlight_warmth(next_warmth);
         }
@@ -7944,6 +7988,7 @@ fn apply_setting_value(
         (SettingKey::ImageMode, SettingValue::ImageMode(image_mode)) => {
             state.image_mode = image_mode;
         }
+        (SettingKey::Margins, SettingValue::Margins(margins)) => state.margins = margins,
         (SettingKey::FrontlightBrightness, SettingValue::FrontlightBrightness(b))
             if state.frontlight_available =>
         {
@@ -8777,6 +8822,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(
@@ -9081,10 +9127,14 @@ mod tests {
         // Under `touch-ui` (S3), adding `input_model: UiInputModel` and
         // `touch_viewport_start: u16` increases `RenderRequest` by one 8-byte
         // alignment word (112 -> 120 bytes), while keeping C3 at 112 bytes.
+        //
+        // The one byte of `margins` starts a new word on both: 112 -> 120 on
+        // C3 and 120 -> 128 under `touch-ui`. The channel pays 32 bytes and
+        // the planner 8.
         #[cfg(not(feature = "touch-ui"))]
-        assert_eq!(core::mem::size_of::<RenderRequest>(), 112);
-        #[cfg(feature = "touch-ui")]
         assert_eq!(core::mem::size_of::<RenderRequest>(), 120);
+        #[cfg(feature = "touch-ui")]
+        assert_eq!(core::mem::size_of::<RenderRequest>(), 128);
         assert!(
             core::mem::size_of::<PersistedAppState>() < core::mem::size_of::<WifiCredentials>(),
             "the departing state has outgrown the credentials variant",
@@ -9898,6 +9948,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
             // The browse answers. Each settles a `LibraryBrowse` wait, and a
             // dropped one leaves the Library rail held on a press nothing
@@ -12182,6 +12233,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesLeft as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(restored.font_size, FontSize::Large);
@@ -12323,6 +12375,7 @@ mod tests {
                 front_buttons: 1,
                 alignment: 1,
                 image_mode: 1,
+                margins: 0,
             },
         );
         // Every field differs from the boot default, or adopting it proves nothing.
@@ -12367,6 +12420,7 @@ mod tests {
             front_buttons: 0,
             alignment: 0,
             image_mode: 0,
+            margins: 0,
         }
         .must_be_delivered());
     }
@@ -12737,6 +12791,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.book_id, ReaderSource::sd(2).book_id());
@@ -12787,6 +12842,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.selection, home_selection);
@@ -12867,6 +12923,16 @@ mod tests {
         let state = press(state, Button::Next);
         assert_eq!(state.selection, 8);
         let state = press(state, Button::Next);
+        assert_eq!(state.selection, 9);
+        assert_eq!(state.margins, Margins::Narrow);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Book);
+        assert_eq!(state.type_settings().margins, Margins::Book);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Wide);
+        let state = press(state, Button::Confirm);
+        assert_eq!(state.margins, Margins::Narrow);
+        let state = press(state, Button::Next);
         assert_eq!(state.selection, 0, "selection wraps after the last row");
     }
 
@@ -12874,17 +12940,17 @@ mod tests {
     fn settings_frontlight_rows_gate_on_board_capability() {
         let mut state = ReaderState::boot().with_frontlight_available(true);
         state.view = AppView::Settings;
-        state.selection = 8;
+        state.selection = 9;
 
         let state = press(state, Button::Next);
-        assert_eq!(state.selection, 9);
+        assert_eq!(state.selection, 10);
         let state = press(state, Button::Confirm);
         assert_eq!(state.frontlight_brightness, 10);
         let state = press(state, Button::Confirm);
         assert_eq!(state.frontlight_brightness, 25);
 
         let state = press(state, Button::Next);
-        assert_eq!(state.selection, 10);
+        assert_eq!(state.selection, 11);
         let state = press(state, Button::Confirm);
         assert_eq!(state.frontlight_warmth, 25);
         let state = press(state, Button::Confirm);
@@ -12901,7 +12967,7 @@ mod tests {
         assert_eq!(persisted.frontlight_warmth, 50);
 
         let state = press(state, Button::Next);
-        assert_eq!(state.selection, 0, "wraps after row 10");
+        assert_eq!(state.selection, 0, "wraps after row 11");
 
         let restored = state.apply_library_event(
             CTX,
@@ -13151,6 +13217,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.book_id, 2);
@@ -13210,6 +13277,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(state.book_id, book_b);
@@ -13350,6 +13418,7 @@ mod tests {
             front_buttons: FrontButtons::PagesRight as u8,
             alignment: 0,
             image_mode: 0,
+            margins: 0,
         };
         let woken = ReaderState::boot_into_reading().apply_library_event(CTX, restored);
         assert_eq!(woken.view, AppView::Reading);
@@ -13382,6 +13451,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(builtin.view, AppView::Home);
@@ -14186,6 +14256,7 @@ mod tests {
             front_buttons: 0,
             alignment: 0,
             image_mode: 0,
+            margins: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_warmth: 0,
@@ -15189,12 +15260,12 @@ mod tests {
                 frame_epoch: 0,
                 action: touch::UiAction::ListRow {
                     view: AppView::Settings,
-                    row: 9,
+                    row: 10,
                     toggle_expand: false,
                 },
             },
         );
-        assert_eq!(lit.selection, 9);
+        assert_eq!(lit.selection, 10);
         assert_eq!(lit.frontlight_brightness, 10);
     }
 
@@ -15216,10 +15287,10 @@ mod tests {
         );
         assert_eq!(on_default.battery_percent, 90);
 
-        // Selecting 75% in Settings (row 9 = Frontlight) remembers 75% across toggle off -> on.
+        // Selecting 75% in Settings (row 10 = Frontlight) remembers 75% across toggle off -> on.
         let mut settings = on_default;
         settings.view = AppView::Settings;
-        settings.selection = 9;
+        settings.selection = 10;
         let bright = press(press(settings, Button::Confirm), Button::Confirm);
         assert_eq!(bright.frontlight_brightness, 75);
 
@@ -15299,6 +15370,154 @@ mod tests {
             planner.mode_for(reading_state.render_request(RenderKind::Page)),
             RefreshMode::FastClean
         );
+    }
+
+    #[test]
+    fn margins_setting_cycles_persists_restores_and_changes_the_layout() {
+        let mut state = ReaderState::boot();
+        state.view = AppView::Settings;
+        state.selection = 9;
+        let narrow_stamp = state.layout_stamp();
+        assert_eq!(state.margins, Margins::Narrow);
+        assert_eq!(state.persisted().margins, Margins::Narrow as u8);
+
+        let book = press(state, Button::Confirm);
+        assert_eq!(book.margins, Margins::Book);
+        assert_eq!(book.persisted().margins, Margins::Book as u8);
+        assert_eq!(book.render_request(RenderKind::Page).margins, Margins::Book);
+        assert_eq!(book.type_settings().margins, Margins::Book);
+        let wide = press(book, Button::Confirm);
+        assert_eq!(wide.margins, Margins::Wide);
+        assert_eq!(wide.persisted().margins, Margins::Wide as u8);
+
+        // Each value repaginates, so each has its own stamp.
+        assert_ne!(book.layout_stamp(), narrow_stamp);
+        assert_ne!(wide.layout_stamp(), narrow_stamp);
+        assert_ne!(wide.layout_stamp(), book.layout_stamp());
+        let narrow = press(wide, Button::Confirm);
+        assert_eq!(narrow.margins, Margins::Narrow);
+        assert_eq!(narrow.layout_stamp(), narrow_stamp);
+
+        let saved = |margins| LibraryEvent::SettingsRestored {
+            reading_orientation: 0,
+            refresh_policy: 0,
+            font_size: FontSize::Medium as u8,
+            line_spacing: LineSpacing::Normal as u8,
+            font_weight: 0,
+            font_family: 0,
+            front_buttons: 0,
+            alignment: 0,
+            image_mode: 0,
+            margins,
+        };
+        let restored = ReaderState::boot().apply_library_event(CTX, saved(Margins::Wide as u8));
+        assert_eq!(restored.margins, Margins::Wide);
+        // A value this build does not know leaves the setting alone.
+        assert_eq!(
+            restored.apply_library_event(CTX, saved(3)).margins,
+            Margins::Wide
+        );
+
+        let mut planner = RefreshPlanner::new();
+        let mut reading_state = reading(0, 0, 1);
+        planner.record_render(
+            reading_state.render_request(RenderKind::Page),
+            RefreshMode::Full,
+        );
+        reading_state.margins = Margins::Book;
+        assert_eq!(
+            planner.mode_for(reading_state.render_request(RenderKind::Page)),
+            RefreshMode::FastClean
+        );
+    }
+
+    #[test]
+    fn a_margin_change_in_settings_reopens_the_book_at_its_place() {
+        let mut home = reading(0, 3, 120);
+        home.stamp_page_layout();
+        home.view = AppView::Home;
+        home.selection = 0;
+        // The current page was counted under Narrow, then Settings set Wide.
+        home.margins = Margins::Wide;
+
+        let back = press(home, Button::Confirm);
+        assert_eq!(back.view, AppView::Reading);
+        match storage_command_for_transition(&home, &back, 17) {
+            Some(StorageCommand::OpenBook {
+                resolve_place,
+                type_settings,
+                ..
+            }) => {
+                assert!(resolve_place);
+                assert_eq!(type_settings.margins, Margins::Wide);
+            }
+            other => panic!("expected an open that resolves the place, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_type_sheet_sets_margins_and_touch_settings_leaves_them_out() {
+        let mut state = reading(0, 3, 120);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.stamp_page_layout();
+        assert!(state.can_adjust_touch_setting(SettingKey::Margins));
+
+        let set = |state: ReaderState, margins| {
+            state.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::SetSetting {
+                        key: SettingKey::Margins,
+                        value: SettingValue::Margins(margins),
+                    },
+                    frame_epoch: 0,
+                },
+            )
+        };
+        let wide = set(state, Margins::Wide);
+        assert_eq!(wide.view, AppView::Reading);
+        assert_eq!(wide.margins, Margins::Wide);
+        assert_eq!(wide.page, 120);
+        match storage_command_for_transition(&state, &wide, 17) {
+            Some(StorageCommand::OpenBook {
+                previous: Some(departing),
+                resolve_place,
+                type_settings,
+                ..
+            }) => {
+                assert_eq!(departing.margins, Margins::Narrow as u8);
+                assert!(resolve_place);
+                assert_eq!(type_settings.margins, Margins::Wide);
+            }
+            other => panic!("expected an open that resolves the place, got {other:?}"),
+        }
+        // A reopen that fails puts the margins back.
+        let rolled_back = wide.restore_after_failed_open(state.open_rollback());
+        assert_eq!(rolled_back.margins, Margins::Narrow);
+
+        // The touch Settings list has no Margins row and takes no change.
+        let mut settings = state;
+        settings.view = AppView::Settings;
+        settings.reading_overlay = ReadingOverlay::None;
+        assert!(!settings.can_adjust_touch_setting(SettingKey::Margins));
+        assert_eq!(set(settings, Margins::Wide).margins, Margins::Narrow);
+        for frontlight in [false, true] {
+            assert_eq!(
+                touch_settings_row_for_key(SettingKey::Margins, frontlight),
+                None
+            );
+            let rows = usize::from(settings_item_count_for_model(frontlight, true));
+            for row in 0..rows {
+                let key = setting_key_for_row(settings_row_index(row, true), frontlight);
+                assert!(key.is_some());
+                assert!(!matches!(
+                    key,
+                    Some(SettingKey::Margins | SettingKey::FrontButtons)
+                ));
+            }
+        }
     }
 
     #[test]
@@ -16593,6 +16812,7 @@ mod tests {
             SettingKey::FontWeight,
             SettingKey::LineSpacing,
             SettingKey::Alignment,
+            SettingKey::Margins,
         ] {
             assert!(state.can_adjust_touch_setting(key));
         }
@@ -17032,6 +17252,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         state.input_model = UiInputModel::TouchFirst;
@@ -17529,6 +17750,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(restored.view, AppView::Reading);
@@ -17566,6 +17788,7 @@ mod tests {
                 front_buttons: FrontButtons::PagesRight as u8,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(stale_restored.catalog_epoch, 7);
@@ -17595,6 +17818,7 @@ mod tests {
                     front_buttons: FrontButtons::PagesRight as u8,
                     alignment: 0,
                     image_mode: 0,
+                    margins: 0,
                 },
             )
         };
@@ -18731,6 +18955,7 @@ mod tests {
                 front_buttons: pending.front_buttons as u8,
                 alignment: pending.alignment as u8,
                 image_mode: pending.image_mode as u8,
+                margins: 0,
             },
         );
         assert!(!restored.touch_relayout_pending);

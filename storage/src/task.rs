@@ -4803,7 +4803,10 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
         font_weight: state.font_weight,
         font_family: state.font_family,
         front_buttons: state.front_buttons,
-        alignment: proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
+        alignment: proto::nvm::pack_margins(
+            proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
+            state.margins,
+        ),
         source_hash,
         source_size,
         // Freshly derived from the active entry, so always the current
@@ -4859,6 +4862,7 @@ fn settings_restored(record: &AppStateRecord) -> LibraryEvent {
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
+        margins: proto::nvm::unpack_margins(record.alignment),
     }
 }
 
@@ -5025,6 +5029,7 @@ pub fn restore_saved_state(
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
+        margins: proto::nvm::unpack_margins(record.alignment),
     });
 }
 

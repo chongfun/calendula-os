@@ -139,6 +139,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -245,6 +246,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -309,6 +311,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -416,6 +419,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(gated_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -500,6 +504,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -680,6 +685,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -1616,6 +1622,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));

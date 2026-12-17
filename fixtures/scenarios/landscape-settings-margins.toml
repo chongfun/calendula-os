@@ -1,0 +1,46 @@
+# Settings in landscape shows eight rows. Walking down to Margins scrolls
+# the window to rows two through nine, and one change sets book.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+# Portrait to buttons-below landscape. This hold maps keys directly.
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 9
+orientation = "landscape-bottom"
+margins = "Book"
+last_refresh = "FastClean"

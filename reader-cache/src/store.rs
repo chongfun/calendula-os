@@ -276,6 +276,7 @@ const ZERO_TYPE_SETTINGS: TypeSettings = TypeSettings {
     family: FontFamily::Literata,
     alignment: display::font::Alignment::Justified,
     suppress_images: false,
+    margins: display::font::Margins::Narrow,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -716,7 +717,7 @@ pub struct ReaderStore {
     /// crossing, so this token keeps the map from being re-read from disk
     /// except on a new book, a repaginating settings change, or a custom pack
     /// replacement.
-    pub(crate) chapter_start_token: (u32, u32, u16, u64),
+    pub(crate) chapter_start_token: (u32, u32, u32, u64),
     pub(crate) chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
     /// Current chapter and its title, resolved by the firmware from
     /// `chapter_start` + the reading page on each section load, for the
@@ -993,7 +994,7 @@ impl ReaderStore {
     }
 
     pub fn page_box(&self) -> ui::reading::PageBox {
-        ui::reading::PageBox::for_portrait(self.portrait)
+        ui::reading::PageBox::for_layout(self.portrait, self.type_settings.margins)
     }
 
     /// Adopt a new reading layout — type settings plus the page box — and
@@ -2065,7 +2066,7 @@ impl ReaderStore {
     }
 
     /// The token identity the resident chapter start-page map was built for.
-    pub fn chapter_start_token(&self) -> (u32, u32, u16, u64) {
+    pub fn chapter_start_token(&self) -> (u32, u32, u32, u64) {
         self.chapter_start_token
     }
 

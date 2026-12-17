@@ -31,7 +31,8 @@ books.
   WebP, and PNGs or JPEGs the decoders do not take, show their alt text
 - **Typography you control** — Literata or Merriweather, plus an optional custom
   typeface from the SD card; three sizes, two weights, three line spacings, and
-  an Alignment setting (Justified with English hyphenation, or Left)
+  an Alignment setting (Justified with English hyphenation, or Left), and
+  three side margins
 - **Portrait or landscape** — both landscape holds; front buttons swappable
 - **Whole-book pagination cache** — paginates once, reopens in tens of ms; a
   first open publishes pages progressively so you can start reading immediately.

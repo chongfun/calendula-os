@@ -1273,6 +1273,8 @@ pub fn sleep_request_from_saved_state(
             proto::nvm::unpack_alignment_and_image_mode(record.alignment).0,
         )
         .unwrap_or(display::font::Alignment::Justified),
+        margins: display::font::Margins::from_u8(proto::nvm::unpack_margins(record.alignment))
+            .unwrap_or(display::font::Margins::Narrow),
         image_mode: app_core::image_mode_from_u8(
             proto::nvm::unpack_alignment_and_image_mode(record.alignment).1,
         )
@@ -1428,6 +1430,7 @@ pub fn open_loading_plate_request_for_touch_display(
                         font_weight: type_settings.weight,
                         font_family: type_settings.family,
                         alignment: type_settings.alignment,
+                        margins: type_settings.margins,
                         reading_overlay: app_core::ReadingOverlay::TouchTypeSheet,
                         touch_reading_hub: last
                             .touch_reading_hub
@@ -1461,6 +1464,7 @@ pub fn pending_type_plate_reads_card(
         font_weight: loaded_settings.weight,
         font_family: loaded_settings.family,
         alignment: loaded_settings.alignment,
+        margins: loaded_settings.margins,
         ..request
     };
     (

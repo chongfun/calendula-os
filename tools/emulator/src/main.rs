@@ -1246,7 +1246,13 @@ impl Emulator {
             display::font::LineSpacing::Relaxed => 12,
         };
         let orient_num = if portrait { 10 } else { 9 };
-        (size_num * space_num * orient_num).max(1)
+        // Count margins in tenths. Narrow does not change the count.
+        let margins_num = match ts.margins {
+            display::font::Margins::Narrow => 10,
+            display::font::Margins::Book => 11,
+            display::font::Margins::Wide => 12,
+        };
+        (size_num * space_num * orient_num * margins_num / 10).max(1)
     }
 
     fn record_loaded_layout(
@@ -1342,6 +1348,7 @@ impl Emulator {
                     family: pending.rollback.font_family,
                     alignment: pending.rollback.alignment,
                     suppress_images: pending.rollback.image_mode == app_core::ImageMode::Suppress,
+                    margins: pending.rollback.margins,
                 };
                 let source_scale = Self::relayout_scale_num(
                     source_ts,
@@ -6542,13 +6549,33 @@ mod tests {
                             value: SettingValue::FontSize(FontSize::Medium),
                         })
             }));
-            // Tapping non-actionable sheet area (header left of Close, active segment) produces 0 refreshes.
+            // Tapping non-actionable sheet area (the title left of the Settings link, an active
+            // segment) produces 0 refreshes.
             let close_b = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            let link_b = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            assert!(
+                link_b.x + link_b.w <= close_b.x,
+                "the link sits left of Close"
+            );
+            // Medium is the active size, between the Small and Large targets.
+            let small_b = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Small),
+            );
+            let large_b = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
             let fw = emu.framebuffer().frame_width() as u16;
             let r_noop = emu.refresh_count();
             for (sx, sy) in [
-                (close_b.x.saturating_sub(40), close_b.y + close_b.h / 2),
-                (close_b.x.saturating_sub(24), close_b.y + close_b.h + 24),
+                (link_b.x.saturating_sub(40), link_b.y + link_b.h / 2),
+                (
+                    (small_b.x + large_b.x + large_b.w) / 2,
+                    small_b.y + small_b.h / 2,
+                ),
             ] {
                 emu.touch_down(sx, sy, clock, None);
                 clock += 40;
@@ -10790,35 +10817,46 @@ mod tests {
             DisplayOrientation::LandscapeButtonsBottom
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 9);
+        assert_landscape_footer(&emu, 7, 10);
         let top_row_typeface = row_pixels(&emu, 0);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 9);
+        assert_landscape_footer(&emu, 8, 10);
         let bottom_row_front_buttons = row_pixels(&emu, 7);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_landscape_footer(&emu, 9, 10);
         let bottom_row_images = row_pixels(&emu, 7);
         assert_ne!(
             bottom_row_images, bottom_row_front_buttons,
             "stepping to row 8 must scroll to reveal Images"
         );
 
-        // Wraparound forward (8 -> 0) and backward (0 -> 8).
+        // Margins is the last row.
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
+        let bottom_row_margins = row_pixels(&emu, 7);
+        assert_ne!(
+            bottom_row_margins, bottom_row_images,
+            "stepping to row 9 must scroll to reveal Margins"
+        );
+
+        // Wraparound forward (9 -> 0) and backward (0 -> 9).
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 9);
+        assert_landscape_footer(&emu, 1, 10);
         assert_eq!(row_pixels(&emu, 0), top_row_typeface);
 
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
-        assert_eq!(row_pixels(&emu, 7), bottom_row_images);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
+        assert_eq!(row_pixels(&emu, 7), bottom_row_margins);
 
         // Move back to Orientation (row 6) -> LandscapeButtonsTop.
+        press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         assert_eq!(emu.state().selection, 6);
@@ -10828,24 +10866,29 @@ mod tests {
             DisplayOrientation::LandscapeButtonsTop
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 9);
+        assert_landscape_footer(&emu, 7, 10);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 9);
+        assert_landscape_footer(&emu, 8, 10);
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_landscape_footer(&emu, 9, 10);
+
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
 
         // Wraparound in LandscapeButtonsTop.
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 9);
+        assert_landscape_footer(&emu, 1, 10);
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
 
         // Rotate back to PortraitButtonsLeft and verify indicator is omitted.
+        press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         assert_eq!(emu.state().selection, 6);

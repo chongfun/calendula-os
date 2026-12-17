@@ -46,7 +46,8 @@ const HEADING_CX: i16 = 480;
 const FOOTER_RIGHT: i16 = WIDTH as i16 - 24;
 const ROW_STEP: i16 = 56;
 const FIRST_ROW_Y: i16 = 118;
-const SETTINGS_ROW_STEP: i16 = 45;
+// Keep the portrait preview area large enough after adding the Margins row.
+const SETTINGS_ROW_STEP: i16 = 40;
 const LANDSCAPE_SETTINGS_ROW_STEP: i16 = 40;
 #[cfg(feature = "touch-ui")]
 pub(crate) const MIRRORED_RAIL_X: u16 = 620;
@@ -2357,10 +2358,9 @@ fn render_settings(
     dash_key(fb, layout, 3, "next", false, hit_map);
     heading(fb, layout, "Settings");
 
-    // Portrait fits all settings rows (9 without frontlight, 11 with
-    // frontlight) at `SETTINGS_ROW_STEP`; landscape scrolls an eight-row
-    // window at `LANDSCAPE_SETTINGS_ROW_STEP` so the last row clears the
-    // position footer cleanly on both X4 and X3.
+    // Portrait fits all settings rows (10 without frontlight, 12 with
+    // frontlight) and preserves room for the typography preview. Landscape
+    // scrolls an eight-row window above the position footer.
     let row_step = if layout.portrait {
         SETTINGS_ROW_STEP
     } else {
@@ -2368,7 +2368,7 @@ fn render_settings(
     };
     let mut brightness_buf = [0u8; 8];
     let mut warmth_buf = [0u8; 8];
-    let rows: [(&str, &str); 11] = [
+    let rows: [(&str, &str); 12] = [
         (
             "Typeface",
             font_family_label(shell.font_family, shell.custom_font_name),
@@ -2381,6 +2381,7 @@ fn render_settings(
         ("Orientation", orientation_label(shell.orientation)),
         ("Front buttons", front_buttons_label(shell.front_pages_left)),
         ("Images", image_mode_label(shell.image_mode)),
+        ("Margins", margins_label(shell.margins)),
         (
             "Frontlight",
             frontlight_brightness_label(shell.frontlight_brightness, &mut brightness_buf),
@@ -2435,6 +2436,7 @@ fn render_settings(
             family: shell.font_family,
             alignment: shell.alignment,
             suppress_images: false,
+            margins: shell.margins,
         };
         let _ = draw_settings_preview_builtin(fb, bounds, settings);
     } else if total_rows > visible_rows {
@@ -2499,6 +2501,7 @@ pub const fn settings_preview_type(
         family: request.font_family,
         alignment: request.alignment,
         suppress_images: false,
+        margins: request.margins,
     }
 }
 
@@ -3384,6 +3387,14 @@ pub(crate) fn font_weight_label(weight: display::font::FontWeight) -> &'static s
     }
 }
 
+pub(crate) fn margins_label(margins: display::font::Margins) -> &'static str {
+    match margins {
+        display::font::Margins::Narrow => "narrow",
+        display::font::Margins::Book => "book",
+        display::font::Margins::Wide => "wide",
+    }
+}
+
 pub(crate) fn alignment_label(alignment: display::font::Alignment) -> &'static str {
     match alignment {
         display::font::Alignment::Justified => "justified",
@@ -3450,6 +3461,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(rule(restored), FALLBACK, "not measured yet");
@@ -3547,6 +3559,7 @@ mod tests {
                 front_buttons: 0,
                 alignment: 0,
                 image_mode: 0,
+                margins: 0,
             },
         );
         assert_eq!(
@@ -4542,6 +4555,7 @@ mod tests {
             font_family: Default::default(),
             alignment: Default::default(),
             image_mode: UiImageMode::Display,
+            margins: display::font::Margins::Narrow,
             custom_font_name: "",
             frontlight_available: false,
             frontlight_brightness: 0,
@@ -5934,29 +5948,30 @@ mod tests {
         assert_eq!(tap(&map, ls_x1 + 10, row1_y), None);
         fb.set_frame(frame_for(UiOrientation::PortraitButtonsLeft));
 
-        // Portrait Settings exposes 9 rows without frontlight and 11 with frontlight.
+        // Portrait Settings exposes 10 rows without frontlight and 12 with frontlight.
         shell.view = UiView::Settings;
         shell.frontlight_available = false;
         render_shell_with_hit_map(&mut fb, &shell, &mut map);
         assert_eq!(
-            tap(&map, 200, (118 + 8 * SETTINGS_ROW_STEP) as u16),
+            tap(&map, 200, (118 + 9 * SETTINGS_ROW_STEP) as u16),
             Some(UiAction::ListRow {
                 view: app_core::AppView::Settings,
-                row: 8,
+                row: 9,
                 toggle_expand: false,
             })
         );
-        assert_eq!(tap(&map, 200, (118 + 9 * SETTINGS_ROW_STEP) as u16), None);
+        assert_eq!(tap(&map, 200, (118 + 10 * SETTINGS_ROW_STEP) as u16), None);
         shell.frontlight_available = true;
         render_shell_with_hit_map(&mut fb, &shell, &mut map);
         assert_eq!(
-            tap(&map, 200, (118 + 10 * SETTINGS_ROW_STEP) as u16),
+            tap(&map, 200, (118 + 11 * SETTINGS_ROW_STEP) as u16),
             Some(UiAction::ListRow {
                 view: app_core::AppView::Settings,
-                row: 10,
+                row: 11,
                 toggle_expand: false,
             })
         );
+        assert_eq!(tap(&map, 200, (118 + 12 * SETTINGS_ROW_STEP) as u16), None);
 
         // Landscape BezelKeys Settings uses LANDSCAPE_SETTINGS_ROW_STEP and keeps row 7 above the footer.
         let mut ls_settings = shell;
@@ -7715,6 +7730,7 @@ mod tests {
                             family: shell.font_family,
                             alignment: shell.alignment,
                             suppress_images: false,
+                            margins: shell.margins,
                         };
                         hline(
                             &mut fb_expected,
@@ -7735,7 +7751,7 @@ mod tests {
                         continue;
                     }
 
-                    // Landscape Settings overflows (9 or 11 rows vs 8 visible) and shows "– n of m –".
+                    // Landscape Settings overflows (10 or 12 rows vs 8 visible) and shows "– n of m –".
                     fb_expected.clear(true);
                     position_footer(&mut fb_expected, layout, sel + 1, total);
 
@@ -7965,6 +7981,7 @@ mod tests {
                     family: display::font::FontFamily::Literata,
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
+                    margins: display::font::Margins::Narrow,
                 };
                 let small_left = display::font::TypeSettings {
                     alignment: display::font::Alignment::Left,
@@ -8010,6 +8027,7 @@ mod tests {
                     family: display::font::FontFamily::Merriweather,
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
+                    margins: display::font::Margins::Narrow,
                 };
                 let mut fb_lr = Framebuffer::new();
                 fb_lr.set_frame(FbFrame::Portrait);

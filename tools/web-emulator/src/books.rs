@@ -138,7 +138,7 @@ impl ReadingBlocks for BookStore {
     }
 
     fn page_box(&self) -> PageBox {
-        PageBox::for_portrait(self.portrait)
+        PageBox::for_layout(self.portrait, self.settings.margins)
     }
 }
 
@@ -221,7 +221,7 @@ impl BookStore {
             let record = self.blocks[index].record;
             let indent = block_first_line_indent(self, index);
             let font = body_font(self.settings, self.blocks[index].style);
-            let page_box = PageBox::for_portrait(self.portrait);
+            let page_box = PageBox::for_layout(self.portrait, self.settings.margins);
             let max_width = page_box.right
                 - if record.align == TextAlign::Center {
                     page_box.left

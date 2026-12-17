@@ -790,9 +790,10 @@ impl WebEmulator {
         self.store.as_ref().is_some_and(|store| {
             store.type_settings() == self.state.type_settings()
                 && ReadingBlocks::page_box(store)
-                    == ui::reading::PageBox::for_portrait(app_core::is_portrait(
-                        self.state.orientation,
-                    ))
+                    == ui::reading::PageBox::for_layout(
+                        app_core::is_portrait(self.state.orientation),
+                        self.state.margins,
+                    )
         })
     }
 
@@ -962,6 +963,7 @@ impl WebEmulator {
                 front_buttons: self.state.front_buttons as u8,
                 alignment: self.state.alignment as u8,
                 image_mode: self.state.image_mode as u8,
+                margins: self.state.margins as u8,
             },
         );
     }
@@ -989,6 +991,7 @@ impl WebEmulator {
                 front_buttons: snapshot[9] as u8,
                 alignment,
                 image_mode,
+                margins: proto::nvm::unpack_margins(snapshot[10] as u8),
             },
         );
         let book_index = ReaderSource::from_book_id(snapshot[0])
@@ -1036,9 +1039,12 @@ impl WebEmulator {
             u32::from(persisted.font_weight),
             u32::from(persisted.font_family),
             u32::from(persisted.front_buttons),
-            u32::from(proto::nvm::pack_alignment_and_image_mode(
-                persisted.alignment,
-                persisted.image_mode,
+            u32::from(proto::nvm::pack_margins(
+                proto::nvm::pack_alignment_and_image_mode(
+                    persisted.alignment,
+                    persisted.image_mode,
+                ),
+                persisted.margins,
             )),
         ];
     }
@@ -2173,6 +2179,56 @@ mod tests {
         go_home(&mut emu, &mut now);
         press(&mut emu, &mut now, &[Button::Confirm]);
         assert_eq!(emu.state.page, page, "back on the page it started on");
+    }
+
+    /// The snapshot stores the margins in the word that holds alignment and
+    /// image mode. A book laid out under one margin is stale under another.
+    #[test]
+    fn snapshot_round_trips_margins_and_a_change_relays_the_book() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for margins in [
+            display::font::Margins::Narrow,
+            display::font::Margins::Book,
+            display::font::Margins::Wide,
+        ] {
+            let mut emu = booted();
+            emu.state.alignment = display::font::Alignment::Left;
+            emu.state.margins = margins;
+            emu.refresh_snapshot();
+            assert_eq!(
+                proto::nvm::unpack_margins(emu.snapshot[10] as u8),
+                margins as u8
+            );
+
+            let mut reloaded = booted();
+            reloaded.restore(emu.snapshot);
+            assert_eq!(reloaded.state.margins, margins);
+            assert_eq!(reloaded.state.alignment, display::font::Alignment::Left);
+        }
+
+        let mut emu = booted();
+        let mut now = 0.0;
+        open_root_row(&mut emu, &mut now, 0);
+        let book = reading_shelf_index(&emu);
+        assert!(emu.store_ready_for(book));
+        let narrow_pages = emu.state.sd_page_count;
+
+        go_home(&mut emu, &mut now);
+        press(&mut emu, &mut now, &[Button::Next; 10]);
+        assert_eq!(emu.state.view, AppView::Settings);
+        press(&mut emu, &mut now, &[Button::Confirm, Button::Confirm]);
+        assert_eq!(emu.state.margins, display::font::Margins::Wide);
+        assert!(!emu.layout_current(), "a Narrow layout is stale under Wide");
+
+        go_home(&mut emu, &mut now);
+        press(&mut emu, &mut now, &[Button::Confirm]);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert!(emu.store_ready_for(book), "laid out again under Wide");
+        assert!(
+            emu.state.sd_page_count > narrow_pages,
+            "{} pages under Wide after {narrow_pages}",
+            emu.state.sd_page_count
+        );
     }
 
     #[test]
