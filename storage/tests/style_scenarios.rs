@@ -27,6 +27,17 @@ fn open_book(device: &mut Device) {
     assert_eq!(device.app.view, AppView::Reading);
 }
 
+/// Matching text alone would also pass after a fallback to parsing the EPUB.
+/// These fixtures are stored ZIPs with a local header in the first block.
+fn reopen_resized(card: &Card) -> Device {
+    let mut device = Device::wake(card);
+    device.app.font_size = display::font::FontSize::Large;
+    let reads = card.disk.trace_reads(|| open_book(&mut device));
+    assert!(reads.contains(&proto::cache::CONTENT_MAGIC.to_le_bytes()));
+    assert!(!reads.contains(b"PK\x03\x04"), "reopened the EPUB");
+    device
+}
+
 /// A line that opens in plain text starts its drawing in Regular, though it
 /// goes on into emphasis. Taking the first marker anywhere in the line drew
 /// the plain opening words in the style of the later run, and a bold run made
@@ -96,7 +107,7 @@ fn preformatted_lines_and_note_references_reach_the_page() {
         &epub_with_body(
             "Emphasis",
             "<p>See the note<sup>14</sup> here.</p>\
-             <pre>\nfirst line\n    second  line\n\nlast\n</pre>\
+             <pre>\nfirst line\n    second  line\n\nlast\n*****\n**&#27;***\n</pre>\
              <p>Prose after.</p>",
             11,
         ),
@@ -113,6 +124,8 @@ fn preformatted_lines_and_note_references_reach_the_page() {
         ),
         ("\u{a0}", TextAlign::Left, false),
         ("last", TextAlign::Left, false),
+        ("*****", TextAlign::Left, false),
+        ("*****", TextAlign::Left, false),
         ("Prose after.", TextAlign::Justify, true),
     ];
     let check = |built: Vec<(String, TextAlign, bool)>, when: &str| {
@@ -146,9 +159,7 @@ fn preformatted_lines_and_note_references_reach_the_page() {
 
     // Another size lays the captured blocks out again without the parser.
     device.sleep();
-    let mut device = Device::wake(&card);
-    device.app.font_size = display::font::FontSize::Large;
-    open_book(&mut device);
+    let device = reopen_resized(&card);
     check(laid_lines(&device), "replayed at another size");
 }
 
@@ -250,9 +261,7 @@ fn linked_stylesheets_align_each_chapter_that_links_them() {
     check(&mut device, "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    device.app.font_size = display::font::FontSize::Large;
-    open_book(&mut device);
+    let mut device = reopen_resized(&card);
     device.settle();
     // The book opens where it was left, at its last chapter.
     for _ in 0..chapters.len() {
@@ -316,9 +325,7 @@ fn class_styles_reach_the_page() {
     check(&device, "loaded from the cache");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    device.app.font_size = display::font::FontSize::Large;
-    open_book(&mut device);
+    let device = reopen_resized(&card);
     check(&device, "replayed at another size");
 }
 
@@ -376,8 +383,6 @@ fn indents_kept_lines_and_scene_breaks_reach_the_page() {
     check(&device, "loaded from the cache");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    device.app.font_size = display::font::FontSize::Large;
-    open_book(&mut device);
+    let device = reopen_resized(&card);
     check(&device, "replayed at another size");
 }

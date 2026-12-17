@@ -1162,24 +1162,26 @@ old reading anchors (content stream v10).
 
 Three more tags shape book text. `cite` is italic, as `em` is. A digit inside
 `sup` is stored as its superscript character, so a note reference reads as
-one. The shipped faces and the SD font packs carry glyphs for the superscripts
-1, 2 and 3 only (they sit in Latin-1), so `BitmapFont::metric` and `glyph`
-return the 16px apparatus face's plain digit for the other seven, raised by a
-third of the body baseline (`display::font::raised_digit`). Measuring and
-drawing both look glyphs up there, so they use the same digit. A font pack
-takes that digit too. Its metric carries `RAISED_DIGIT_OFFSET` in place of a
+one. The shipped faces have glyphs for superscripts 1, 2 and 3. For a missing
+superscript, measurement and drawing use the corresponding digit from the
+16px apparatus face, raised by a third of the body baseline
+(`display::font::raised_digit`). The pack builder writes an empty metric when
+a source font lacks one of the three Latin-1 superscripts. Older packs with a
+placeholder glyph in those slots need rebuilding to use the fallback.
+The reader marks a raised digit with `RAISED_DIGIT_OFFSET` in place of a
 pack offset, and the draw path blits the built-in bitmap for it. Text inside
 `pre` keeps its line breaks and spacing. Each source line is a paragraph of
 its own, left aligned, with no first-line indent. A space that opens a line or
 follows another space is stored as a no-break space, which the layout neither
 collapses nor breaks at, and a tab is four spaces. A line wider than the page
 wraps at its spaces as prose does. It is not clipped, because a clipped line
-loses text on a 480px page. The parser hands an unindented block to
-`XhtmlBlockSink::push_unindented_block`. `CONT.BIN` marks it in record flag
-bit 6, and the layout sink stores the line the way it stores a drop cap's
-line, with its paragraph-start flag cleared, so `BlockRecord` does not grow.
-These retire cache v52 and earlier (cache v53, `CONT.BIN` v7, content stream
-v17, layout v29).
+loses text on a 480px page. `XhtmlBlockSink::push_text_run` carries the
+paragraph mode through pending images and their alt text. In `CONT.BIN`, bit 6
+suppresses the first-line indent and bit 7 preserves literal lines through
+replay. Literal lines still drop control characters but skip prose cleanup,
+including the rewrite of decorative separators. This keeps `BlockRecord` the
+same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v30 retire
+older captures and pages.
 
 A book build reads the book's stylesheets into a bounded rule table
 (`proto::epub::CssRules`). A rule is 8 bytes: a 40-bit hash of its selector
@@ -1198,26 +1200,29 @@ A full table drops later rules.
 The block parser reads a chapter's `<link rel="stylesheet">` elements and
 `<style>` text while it skips the `<head>`. At `<body>` it compares a hash of
 the chapter's ZIP directory and links with the one the table was loaded from.
-When they match, the chapter
-goes on and costs no extra card read. When they differ, the parser stops with
+When they match, parsing continues without an extra card read. Otherwise
+the parser stops with
 `XhtmlError::StylesheetsWanted` before any block. The build then reads each
 linked stylesheet through the table's stream parser
 (`book_build::load_stylesheets`) and starts the chapter again. That costs the
 chapter's first window a second time, and one entry lookup and read for each
 stylesheet. Consecutive chapters in the same directory that use the same
-links share one load. The table does not outlive a build step, since the next step reuses
-the scratch, so each step loads it again at its first chapter that links any.
-A chapter that links none leaves the table in place and unused. A stylesheet
-that is missing, damaged or over 256 KB is left out, and the chapter keeps its
-text. Rules from a chapter's own `<style>` are appended after the linked ones
+links share one load. The next build step reuses the scratch and reloads
+the first linked stylesheet it encounters. A chapter with no links leaves
+the table in place and unused. The loader checks both the declared size
+and the decoded byte count against a 256 KiB limit. Before each file, it
+copies the occupied rules into part of the idle chapter window. A failed
+read or size mismatch restores the previous rules, including any selectors
+the damaged file had overwritten. Rules from a chapter's own `<style>` are appended after the linked ones
 and dropped when the next chapter starts.
 
 An element's style is its stylesheet rules with its `style` attribute over
 them. `font-style` and `font-weight` set italic and bold for the element's
 text, and `normal` takes either back inside an element that set it. A heading
 keeps its bold whatever the book says. `text-align` applies to a block
-element and to the blocks inside it, as it inherits in CSS. Headings stay
-centered. `TextAlign::Right` is the fourth alignment: a right-aligned line
+element and to the blocks inside it. Inheritance begins at the body.
+Tables inherit alignment unless the table or row specifies its own.
+Headings stay centered. `TextAlign::Right` is the fourth alignment: a right-aligned line
 wraps in the full column, takes no first-line indent and is drawn so that its
 ink ends at the right margin. The cache stores it as align byte 3.
 `display: none` and `visibility: hidden` from a rule hide an element the way

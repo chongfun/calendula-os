@@ -1260,7 +1260,9 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// v29: a paragraph may be stored unindented (preformatted lines and
 /// `text-indent: 0`), lines may be right aligned, and a superscript digit
 /// the face lacks measures as the raised digit drawn for it, not as `?`.
-const READER_LAYOUT_VERSION: u16 = 29;
+/// v30: preformatted text bypasses prose cleanup and inline images can
+/// start a paragraph without an indent.
+const READER_LAYOUT_VERSION: u16 = 30;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must

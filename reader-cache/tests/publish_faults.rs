@@ -1759,7 +1759,7 @@ fn capture_through_spine(root: &Dir<'_>, last: u16) {
             proto::text::FontStyle::Regular,
             TextAlign::Left,
             true,
-            false,
+            proto::text::TextMode::Prose,
             0,
         );
         capture.spine_end(spine);

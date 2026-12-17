@@ -6206,6 +6206,7 @@ where
         alt: &str,
         leading_space: bool,
         drop_cap: bool,
+        mode: proto::text::TextMode,
         run: (
             proto::text::TextRole,
             proto::text::FontStyle,
@@ -6241,7 +6242,7 @@ where
                 image: kind,
                 leading_space,
                 drop_cap,
-                unindented: false,
+                mode,
             },
             &mut header,
         )
@@ -6269,7 +6270,7 @@ where
         style: proto::text::FontStyle,
         align: proto::text::TextAlign,
         paragraph_end: bool,
-        unindented: bool,
+        mode: proto::text::TextMode,
         logical_offset: u32,
     ) {
         if self.file.is_none() {
@@ -6297,7 +6298,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
-                unindented,
+                mode,
             },
             &mut header,
         )
@@ -6330,7 +6331,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
-                unindented: false,
+                mode: proto::text::TextMode::Prose,
                 paragraph_end: false,
                 spine_end: true,
             },

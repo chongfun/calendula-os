@@ -7,8 +7,11 @@
 
 use super::{
     attr_value, sheet_declarations, tag_local_name, CssMargin, CssWhiteSpace, StyleCascade,
-    TextAlign,
+    TextAlign, ZipError,
 };
+
+/// Maximum decoded bytes per linked stylesheet on device and in preview.
+pub const MAX_STYLESHEET_BYTES: u32 = 256 * 1024;
 
 /// What stylesheets and a `style` attribute say of one element, as far as
 /// the reader follows it. Every property is unset until a rule sets it.
@@ -45,7 +48,7 @@ impl CssStyle {
         self.0 = (self.0 & !(mask << shift)) | ((value & mask) << shift);
     }
 
-    /// A yes-or-no property: 0 is unset, 1 no and 2 yes.
+    /// A flag: 0 undeclared, 1 no, 2 yes, 3 reset to the inherited value.
     fn flag(self, field: (u32, u32)) -> Option<bool> {
         match self.field(field) {
             1 => Some(false),
@@ -55,8 +58,8 @@ impl CssStyle {
     }
 
     fn set_flag(&mut self, field: (u32, u32), value: Option<Option<bool>>) {
-        if let Some(Some(value)) = value {
-            self.set(field, 1 + u32::from(value));
+        if let Some(value) = value {
+            self.set(field, value.map_or(3, |flag| 1 + u32::from(flag)));
         }
     }
 
@@ -287,6 +290,10 @@ enum Lexical {
     #[default]
     Code,
     Comment,
+    /// After url( and any whitespace, until a quote or an unquoted URL.
+    UrlStart,
+    /// An unquoted URL, including bad-URL remnants, up to unescaped ')'.
+    Url,
     /// A string, and the quote that ends it.
     String(u8),
 }
@@ -295,6 +302,8 @@ enum Lexical {
 #[derive(Default)]
 struct SheetState {
     mode: SheetMode,
+    /// ASCII name prefix at a token boundary: 0, u, ur, url, or other.
+    url_prefix: u8,
     lexical: Lexical,
     previous: u8,
     escaped: bool,
@@ -497,6 +506,45 @@ impl<'a> CssRules<'a> {
         self.sheet = SheetState::default();
     }
 
+    /// Load a linked sheet transactionally. A late decode error can follow
+    /// complete rules, including replacements for earlier selectors. Save
+    /// only the occupied rule bytes in the caller's spare decode window.
+    pub fn read_linked_sheet(
+        &mut self,
+        size: u32,
+        backup: &mut [u8],
+        read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), ZipError>) -> Result<(), ZipError>,
+    ) -> Result<(), ZipError> {
+        if size > MAX_STYLESHEET_BYTES {
+            return Err(ZipError::OutputTooSmall);
+        }
+        let linked = self.linked;
+        let used = usize::from(linked) * CSS_RULE_BYTES;
+        let saved = backup.get_mut(..used).ok_or(ZipError::OutputTooSmall)?;
+        saved.copy_from_slice(&self.buf[..used]);
+        let mut remaining = size as usize;
+        let result = read(&mut |chunk| {
+            remaining = remaining
+                .checked_sub(chunk.len())
+                .ok_or(ZipError::OutputTooSmall)?;
+            self.feed(chunk);
+            Ok(())
+        })
+        .and_then(|()| {
+            if remaining == 0 {
+                Ok(())
+            } else {
+                Err(ZipError::Inflate)
+            }
+        });
+        self.end_sheet();
+        if result.is_err() {
+            self.buf[..used].copy_from_slice(saved);
+            self.linked = linked;
+        }
+        result
+    }
+
     /// Ends a stylesheet. A rule it left open is dropped.
     pub fn end_sheet(&mut self) {
         self.sheet = SheetState::default();
@@ -527,6 +575,29 @@ impl<'a> CssRules<'a> {
                 }
                 return;
             }
+            Lexical::UrlStart if byte.is_ascii_whitespace() => {
+                self.keep(byte);
+                return;
+            }
+            Lexical::UrlStart if matches!(byte, b'"' | b'\'') => {
+                self.sheet.lexical = Lexical::String(byte);
+                self.keep(byte);
+                return;
+            }
+            Lexical::UrlStart | Lexical::Url => {
+                self.sheet.lexical = Lexical::Url;
+                self.sheet.previous = 0;
+                if self.sheet.escaped {
+                    self.sheet.escaped = false;
+                } else if byte == b'\\' {
+                    self.sheet.escaped = true;
+                } else if byte == b')' {
+                    self.sheet.lexical = Lexical::Code;
+                    self.sheet.nested = self.sheet.nested.saturating_sub(1);
+                }
+                self.keep(byte);
+                return;
+            }
             Lexical::String(quote) => {
                 self.keep(byte);
                 if self.sheet.escaped {
@@ -546,6 +617,20 @@ impl<'a> CssRules<'a> {
             self.sheet.previous = 0;
             self.keep(byte);
             return;
+        }
+        // The braces, comment delimiters and semicolons inside an
+        // unquoted url() are data, even when split across input windows.
+        if self.sheet.mode == SheetMode::Block && self.sheet.depth == 0 {
+            if byte == b'(' && self.sheet.url_prefix == 3 {
+                self.sheet.lexical = Lexical::UrlStart;
+            }
+            self.sheet.url_prefix = match (self.sheet.url_prefix, byte.to_ascii_lowercase()) {
+                (0, b'u') => 1,
+                (1, b'r') => 2,
+                (2, b'l') => 3,
+                (_, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'\\' | 0x80..) => 4,
+                _ => 0,
+            };
         }
         match byte {
             b'*' if previous == b'/' => {
@@ -1017,6 +1102,30 @@ mod tests {
     }
 
     #[test]
+    fn url_contents_cannot_close_a_rule() {
+        for url in [
+            "url(a}b)",
+            "URL( a{b;c)",
+            "url(a/*b)",
+            r"url(a\)}b)",
+            r#"url("a}b")"#,
+        ] {
+            let style = declared(&std::format!("background: {url}; font-style: italic"));
+            assert_eq!(style.italic(), Some(true), "{url}");
+        }
+    }
+
+    #[test]
+    fn resets_survive_rule_storage_and_overlay() {
+        for reset in ["font-style: unset", "font-style: inherit", "all: unset"] {
+            let css = std::format!(".note {{ font-style: italic }} .note {{ {reset} }}");
+            assert_eq!(sheet_style(&css, "p class='note'").italic(), None);
+        }
+        let css = ".note { font-style: italic } .note { text-align: right }";
+        assert_eq!(sheet_style(css, "p class='note'").italic(), Some(true));
+    }
+
+    #[test]
     fn comments_do_not_join_css_tokens() {
         for block in [
             "dis/**/play: none",
@@ -1278,6 +1387,47 @@ mod tests {
             assert!(rules.is_empty(), "{size}");
             assert_eq!(rules.style_for("p class=\"c1\""), CssStyle::default());
         }
+    }
+
+    #[test]
+    fn failed_sheets_restore_insertions_and_overwrites() {
+        let mut buf = vec![0; 2048];
+        let mut backup = vec![0; 2048];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        rules.link("book.css");
+        rules.begin_load();
+        let first = b"p { font-style: italic }";
+        rules
+            .read_linked_sheet(first.len() as u32, &mut backup, |emit| emit(first))
+            .expect("first sheet");
+        let bad = b"p { display: none } div { display: none }";
+        for error in [ZipError::Inflate, ZipError::Io] {
+            let result = rules.read_linked_sheet(bad.len() as u32, &mut backup, |emit| {
+                emit(bad)?;
+                Err(error)
+            });
+            assert_eq!(result, Err(error));
+        }
+        let short = rules.read_linked_sheet(bad.len() as u32 + 1, &mut backup, |emit| emit(bad));
+        assert_eq!(short, Err(ZipError::Inflate));
+        let limit = MAX_STYLESHEET_BYTES;
+        let result = rules.read_linked_sheet(limit, &mut backup, |emit| {
+            emit(bad)?;
+            emit(&vec![b' '; limit as usize - bad.len()])?;
+            emit(b"x")
+        });
+        assert_eq!(result, Err(ZipError::OutputTooSmall));
+        let result = rules.read_linked_sheet(limit + 1, &mut backup, |_| panic!("oversized"));
+        assert_eq!(result, Err(ZipError::OutputTooSmall));
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("book.css");
+        assert!(rules.begin_body(true));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.style_for("p").italic(), Some(true));
+        assert!(!rules.style_for("p").hides());
+        assert!(!rules.style_for("div").hides());
     }
 
     #[test]

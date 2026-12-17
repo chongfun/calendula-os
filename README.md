@@ -25,6 +25,9 @@ books.
 ### Reading
 
 - **EPUB 2 & 3** — native table of contents for each (EPUB 3 nav, NCX fallback)
+- **Book styles** — supports a subset of EPUB stylesheets for emphasis,
+  alignment, indentation and spacing. Preformatted lines keep their spacing
+  when you change text size
 - **Pictures** — PNG and JPEG images in a book, as blocks or inside a line,
   decoded on the device into 1-bit halftones while you read: the page you are
   on first, then the pages around it, then the rest of the book. SVG, GIF and

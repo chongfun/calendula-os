@@ -24,6 +24,16 @@ pub enum TextAlign {
     Right,
 }
 
+/// How a paragraph is laid out before wrapping. Preformatted lines also
+/// take no indent, but their literal text must survive prose cleanup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextMode {
+    #[default]
+    Prose,
+    Unindented,
+    Preformatted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextBlock<const N: usize> {
     pub text: heapless::String<N>,

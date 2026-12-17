@@ -109,7 +109,12 @@ impl BitmapFont {
                 return Some(direct);
             }
         }
-        self.codepoints.binary_search(&codepoint).ok()
+        let index = self.codepoints.binary_search(&codepoint).ok()?;
+        // A custom pack compiled into the firmware can have an empty slot.
+        if superscript_digit_value(codepoint).is_some() && self.metrics.get(index)?.len == 0 {
+            return None;
+        }
+        Some(index)
     }
 
     pub fn metric(&self, codepoint: u16) -> Option<GlyphMetric> {

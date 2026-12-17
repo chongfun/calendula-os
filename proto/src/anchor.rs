@@ -60,7 +60,9 @@
 // v17: digits in `<sup>` take their superscript forms, `<pre>` keeps its
 // lines and spacing, and stylesheets hide text and add scene breaks, so
 // blocks and offsets move.
-pub const CONTENT_STREAM_VERSION: u8 = 17;
+// v18: body styles, damaged sheets and space-only preformatted runs can
+// change which text blocks reach the sink and their byte offsets.
+pub const CONTENT_STREAM_VERSION: u8 = 18;
 
 /// A place in a book, independent of how the book is laid out.
 ///

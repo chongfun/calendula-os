@@ -1,5 +1,5 @@
 use crate::book::{BookId, BookMeta, BookSource, ChapterMeta, CoverStatus};
-use crate::text::{FontStyle, TextAlign, TextBlock, TextRole};
+use crate::text::{FontStyle, TextAlign, TextBlock, TextMode, TextRole};
 use heapless::Vec;
 use miniz_oxide::inflate::core::decompress_with_limit;
 use miniz_oxide::inflate::core::inflate_flags::{
@@ -2109,17 +2109,17 @@ pub trait XhtmlBlockSink {
         logical_offset: u32,
     ) -> Result<(), XhtmlError>;
 
-    /// As [`XhtmlBlockSink::push_block`], for a block of a paragraph that
-    /// takes no first-line indent: a preformatted line, or a paragraph its
-    /// stylesheet gives `text-indent: 0`. The default lays it out as any
-    /// other block, which is right for a sink that does not indent.
-    fn push_unindented_block(
+    /// A text run with its paragraph's layout mode. Sinks that neither
+    /// indent nor rewrite prose can consume it as an ordinary block.
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_run(
         &mut self,
         text: &str,
         role: TextRole,
         style: FontStyle,
         align: TextAlign,
         paragraph_end: bool,
+        _mode: TextMode,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
         self.push_block(text, role, style, align, paragraph_end, logical_offset)
@@ -2236,6 +2236,7 @@ pub trait XhtmlBlockSink {
         image: crate::image::token::ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: FontStyle,
         align: TextAlign,
@@ -2245,6 +2246,7 @@ pub trait XhtmlBlockSink {
             image,
             leading_space,
             drop_cap,
+            mode,
             role,
             style,
             align,
@@ -2346,7 +2348,8 @@ pub trait EpubTocSink {
 mod css;
 
 pub use css::{
-    CssRules, CssStyle, CssTableState, CSS_RULE_BYTES, CSS_WORK_BYTES, MAX_STYLESHEET_LINKS,
+    CssRules, CssStyle, CssTableState, CSS_RULE_BYTES, CSS_WORK_BYTES, MAX_STYLESHEET_BYTES,
+    MAX_STYLESHEET_LINKS,
 };
 
 impl From<ZipError> for EpubError {
@@ -4292,6 +4295,19 @@ impl XhtmlBlockStreamParser {
                 }
             }
             self.in_body = !self_closing;
+            if self.in_body {
+                // Only resolve linked rules after the restart check. The
+                // body is the inheritance root and needs no element frame.
+                let style = element_style(tag, css.as_deref());
+                self.in_body = !style.hides() && !tag_is_hidden_by_attribute(tag);
+                let own = self.block_style(tag, style);
+                self.italic_depth = u8::from(style.italic() == Some(true));
+                self.bold_depth = u8::from(style.bold() == Some(true));
+                self.inherited_align = own.align;
+                self.align = own.align.unwrap_or(TextAlign::Justify);
+                self.css_white_space = own.white_space;
+                self.unindented = own.unindented.unwrap_or(false);
+            }
             return Ok(());
         }
         // Inside the body an element's style is its stylesheet rules with
@@ -4340,8 +4356,9 @@ impl XhtmlBlockStreamParser {
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
             if self.table_depth < self.table_align_stack.len() {
-                self.table_align_stack[self.table_depth] =
-                    table_align_for_tag(tag, style).unwrap_or(TextAlign::Justify);
+                self.table_align_stack[self.table_depth] = table_align_for_tag(tag, style)
+                    .or(self.inherited_align)
+                    .unwrap_or(TextAlign::Justify);
                 self.table_depth += 1;
             }
         } else if tag_name_is(tag, "td") || tag_name_is(tag, "th") {
@@ -4825,7 +4842,11 @@ impl XhtmlBlockStreamParser {
             style: style_for(self.bold_depth, self.italic_depth),
             align,
             // A line the book broke itself is not a paragraph's first.
-            unindented: self.unindented || white_space != CssWhiteSpace::Normal,
+            mode: match white_space {
+                CssWhiteSpace::Pre | CssWhiteSpace::PreLine => TextMode::Preformatted,
+                CssWhiteSpace::Normal if self.unindented => TextMode::Unindented,
+                CssWhiteSpace::Normal => TextMode::Prose,
+            },
         }
     }
 
@@ -4951,7 +4972,9 @@ impl XhtmlBlockStreamParser {
             .chars()
             .next_back()
             .is_some_and(|ch| ch == ' ' || ch == NO_BREAK_SPACE);
-        let ch = if !self.pre_line_open || after_space {
+        // A style boundary may leave an empty run in the middle of a
+        // line. Keep its space even if the next tag immediately flushes it.
+        let ch = if !self.pre_line_open || self.block.is_empty() || after_space {
             NO_BREAK_SPACE
         } else {
             ' '
@@ -7686,7 +7709,7 @@ struct BlockRun {
     role: TextRole,
     style: FontStyle,
     align: TextAlign,
-    unindented: bool,
+    mode: TextMode,
 }
 
 impl BlockRun {
@@ -7695,7 +7718,7 @@ impl BlockRun {
             role,
             style,
             align,
-            unindented: false,
+            mode: TextMode::Prose,
         }
     }
 }
@@ -7708,11 +7731,15 @@ fn push_run_at(
     run: BlockRun,
     paragraph_end: bool,
 ) -> Result<(), XhtmlError> {
-    if run.unindented {
-        sink.push_unindented_block(text, run.role, run.style, run.align, paragraph_end, *offset)?;
-    } else {
-        sink.push_block(text, run.role, run.style, run.align, paragraph_end, *offset)?;
-    }
+    sink.push_text_run(
+        text,
+        run.role,
+        run.style,
+        run.align,
+        paragraph_end,
+        run.mode,
+        *offset,
+    )?;
     *offset = offset.saturating_add(crate::anchor::block_stream_len(text.len()));
     Ok(())
 }
@@ -9550,16 +9577,17 @@ mod tests {
             Ok(())
         }
 
-        fn push_unindented_block(
+        fn push_text_run(
             &mut self,
             text: &str,
             _role: TextRole,
             style: FontStyle,
             align: TextAlign,
             paragraph_end: bool,
+            mode: TextMode,
             _logical_offset: u32,
         ) -> Result<(), XhtmlError> {
-            self.push(text, style, align, paragraph_end, true);
+            self.push(text, style, align, paragraph_end, mode != TextMode::Prose);
             Ok(())
         }
     }
@@ -9990,6 +10018,42 @@ mod tests {
     }
 
     #[test]
+    fn body_and_tables_inherit_styles_after_stylesheet_restart() {
+        let mut book = StyledBook::new(&[("a.css", "body { font-style: italic }")]);
+        let chapter = r#"<html><head><link rel="stylesheet" href="a.css"/></head>
+            <body style="text-align:right; text-indent:0"><p>Text</p><table><tr><td>A</td></tr>
+            <tr style="text-align:left"><td>B</td></tr></table>
+            <table style="text-align:center"><tr><td>C</td></tr></table></body></html>"#;
+        let found = book.chapter(chapter);
+        assert_eq!(book.loads, 1);
+        assert_eq!(
+            aligns(&found),
+            [
+                ("Text", TextAlign::Right),
+                ("A", TextAlign::Right),
+                ("B", TextAlign::Left),
+                ("C", TextAlign::Center),
+            ]
+        );
+        assert!(found
+            .iter()
+            .all(|p| p.style == FontStyle::Italic && p.unindented));
+        let found = paragraphs(
+            r#"<body style="font-style:italic; text-align:right"><p>Text</p></body>"#,
+        );
+        assert_eq!(
+            found,
+            [paragraph("Text", FontStyle::Italic, TextAlign::Right, false)]
+        );
+    }
+
+    #[test]
+    fn pre_preserves_spaces_across_empty_style_runs() {
+        let found = paragraphs("<body><pre>a<em> </em>b<strong>  </strong>c</pre></body>");
+        assert_eq!(texts(&found), ["a\u{a0}b\u{a0}\u{a0}c"]);
+    }
+
+    #[test]
     fn text_align_reaches_the_blocks_inside_the_element_that_sets_it() {
         let found = styled_runs(
             ".r { text-align: right } .c { text-align: center } .e { text-align: end }",
@@ -10237,10 +10301,7 @@ mod tests {
             r#"<p>Visible</p><p class="visible">Still visible</p>"#,
         );
         assert_eq!(texts(&found), ["Visible", "Still visible"]);
-        let chapter = chapter_with_head(
-            "<style>p { dis/**/play: none }</style>",
-            "<p>Visible</p>",
-        );
+        let chapter = chapter_with_head("<style>p { dis/**/play: none }</style>", "<p>Visible</p>");
         let mut book = StyledBook::new(&[]);
         assert_eq!(texts(&book.chapter(&chapter)), ["Visible"]);
     }

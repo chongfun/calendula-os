@@ -13,9 +13,9 @@ use proto::cache::{
 use proto::library_path::BookRoot;
 use proto::epub::{
     load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
-    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_LINKS,
+    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES, MAX_STYLESHEET_LINKS,
 };
-use proto::text::{TextAlign, TextRole};
+use proto::text::{TextAlign, TextMode, TextRole};
 use std::env;
 use std::fs::{create_dir_all, read, File};
 use std::io::{BufWriter, Write};
@@ -352,9 +352,17 @@ fn load_linked_stylesheets(zip: &ZipArchive<'_>, chapter_path: &str, rules: &mut
         let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
             continue;
         };
+        if entry.uncompressed_size > MAX_STYLESHEET_BYTES
+            || (entry.compression_method == 0 && entry.compressed_size != entry.uncompressed_size)
+        {
+            continue;
+        }
         let Ok(bytes) = read_zip_entry(zip, entry) else {
             continue;
         };
+        if bytes.len() != entry.uncompressed_size as usize {
+            continue;
+        }
         rules.feed(&bytes);
         rules.end_sheet();
     }
@@ -436,6 +444,27 @@ impl XhtmlBlockSink for PreviewSink<'_> {
         paragraph_end: bool,
         _logical_offset: u32,
     ) -> Result<(), XhtmlError> {
+        self.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            TextMode::Prose,
+            _logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        _logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
         push_styled_fragment(
             self,
             text,
@@ -443,6 +472,7 @@ impl XhtmlBlockSink for PreviewSink<'_> {
             role,
             align,
             paragraph_end,
+            mode,
         );
         Ok(())
     }
@@ -455,6 +485,7 @@ fn push_styled_fragment(
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    mode: TextMode,
 ) {
     if sink.dropping_paragraph {
         if paragraph_end {
@@ -476,7 +507,7 @@ fn push_styled_fragment(
         }
         return;
     }
-    if !sanitize_preview_block(&mut normalized) {
+    if mode != TextMode::Preformatted && !sanitize_preview_block(&mut normalized) {
         sink.dropping_paragraph = !paragraph_end;
         sink.pending_space = false;
         if paragraph_end {
@@ -485,8 +516,12 @@ fn push_styled_fragment(
         return;
     }
 
-    normalize_decorative_separator(&mut normalized);
-    let align = block_align_for(align, &normalized, role);
+    let align = if mode == TextMode::Preformatted {
+        align
+    } else {
+        normalize_decorative_separator(&mut normalized);
+        block_align_for(align, &normalized, role)
+    };
     let x = reader_x_for(role);
     let max_x = READER_RIGHT_X;
 
@@ -2479,6 +2514,30 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn literal_lines_and_oversized_sheets_match_the_device() {
+        let mut sheet = b"p { display: none }".to_vec();
+        sheet.resize(MAX_STYLESHEET_BYTES as usize + 1, b' ');
+        let bytes = test_zip(&[("a.css", &sheet)]);
+        let zip = ZipArchive::new(&bytes).expect("zip");
+        let mut table = vec![0; CSS_TABLE_BYTES];
+        let mut rules = CssRules::new(&mut table);
+        let mut lines = PreviewLines::new();
+        chapter_blocks(
+            &zip,
+            "ch.xhtml",
+            r#"<html><head><link rel="stylesheet" href="a.css"/></head><body><pre>**&#27;***</pre><p>*****</p></body></html>"#,
+            &mut rules,
+            &mut PreviewSink::new(&mut lines),
+        )
+        .expect("chapter");
+        assert_eq!(lines.lines.len(), 2);
+        assert_eq!(styled_text_snapshot(&lines.lines[0].text), "*****");
+        assert_eq!(lines.lines[0].align, TextAlign::Left);
+        assert_eq!(styled_text_snapshot(&lines.lines[1].text), "* * *");
+        assert_eq!(lines.lines[1].align, TextAlign::Center);
     }
 
     #[test]

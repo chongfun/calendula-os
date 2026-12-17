@@ -315,7 +315,12 @@ fn metric(
         .checked_add((index * FONT_PACK_METRIC_BYTES) as u32)?;
     let mut bytes = [0u8; FONT_PACK_METRIC_BYTES];
     reader.read_records(offset, core::slice::from_mut(&mut bytes))?;
-    Some(decode_metric(&bytes))
+    let metric = decode_metric(&bytes);
+    // A fixed superscript slot may be empty even in a full metric table.
+    if metric.len == 0 && display::font::superscript_digit_value(codepoint).is_some() {
+        return None;
+    }
+    Some(metric)
 }
 
 pub fn decode_metric(bytes: &MetricRecord) -> GlyphMetric {
@@ -482,6 +487,22 @@ mod tests {
             out.push_str(text);
         }
         out
+    }
+
+    #[test]
+    fn only_empty_superscript_slots_use_the_raised_digit() {
+        let regular = face(0, METRICS_OFFSET);
+        let mut pack = FakePack::with_faces(&[regular]);
+        for ch in ['¹', '²', '³'] {
+            let index = font_pack_codepoint_index(ch as u16).unwrap();
+            let native = metric_for_char(&mut FakeReader(&pack), regular, ch).unwrap();
+            assert_eq!(native.offset, index as u32);
+            let at = METRICS_OFFSET as usize + index * FONT_PACK_METRIC_BYTES;
+            pack.bytes[at..at + FONT_PACK_METRIC_BYTES].fill(0);
+            let raised = metric_for_char(&mut FakeReader(&pack), regular, ch).unwrap();
+            assert_eq!(raised.offset, RAISED_DIGIT_OFFSET);
+            assert!(raised.len > 0);
+        }
     }
 
     /// The regression this whole path exists for: once a face's ASCII range

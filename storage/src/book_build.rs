@@ -11,7 +11,7 @@ use proto::epub::{
     parse_opf_streamed, strip_fragment, CssRules, CssTableState, Epub3NavStreamParser, EpubTocSink,
     EpubZipOps, NcxStreamParser, OwnedZipEntry, ReadAt, StreamingXmlTokenizer, TocError,
     XhtmlBlockSink, XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream,
-    MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_LINKS,
+    MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES, MAX_STYLESHEET_LINKS,
 };
 use proto::hyphen::{word_breaks, Hyphenation, WordBreak, MAX_WORD_BREAKS};
 use proto::image::paragraph::ImageParagraphSink;
@@ -22,7 +22,7 @@ use proto::image::token::{
 };
 use proto::library_path::{BookRoot, LibraryPath};
 use proto::nvm::AppStateRecord;
-use proto::text::{TextAlign, TextRole};
+use proto::text::{TextAlign, TextMode, TextRole};
 use reader_cache::files;
 use reader_cache::files::{BookIndexLoadResult, CacheLoadResult};
 use reader_cache::layout;
@@ -3540,27 +3540,25 @@ where
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
-        self.capture.push_block_record(
-            self.spine_index,
+        self.push_text_run(
             text,
             role,
             style,
             align,
             paragraph_end,
-            false,
+            TextMode::Prose,
             logical_offset,
-        );
-        self.inner
-            .push_block(text, role, style, align, paragraph_end, logical_offset)
+        )
     }
 
-    fn push_unindented_block(
+    fn push_text_run(
         &mut self,
         text: &str,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
         paragraph_end: bool,
+        mode: TextMode,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
         self.capture.push_block_record(
@@ -3570,11 +3568,11 @@ where
             style,
             align,
             paragraph_end,
-            true,
+            mode,
             logical_offset,
         );
         self.inner
-            .push_unindented_block(text, role, style, align, paragraph_end, logical_offset)
+            .push_text_run(text, role, style, align, paragraph_end, mode, logical_offset)
     }
 
     fn push_image_block(
@@ -3590,6 +3588,7 @@ where
             alt,
             false,
             false,
+            TextMode::Prose,
             (
                 TextRole::Body,
                 proto::text::FontStyle::Regular,
@@ -3605,6 +3604,7 @@ where
         image: ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
@@ -3617,6 +3617,7 @@ where
             "",
             leading_space,
             drop_cap,
+            mode,
             (role, style, align),
             logical_offset,
         );
@@ -3624,6 +3625,7 @@ where
             image,
             leading_space,
             drop_cap,
+            mode,
             role,
             style,
             align,
@@ -3939,20 +3941,13 @@ where
             );
             while let Some((record, text)) = group.next_block()? {
                 let pushed = match record.image {
-                    ContentImageKind::None if record.unindented => sink.push_unindented_block(
+                    ContentImageKind::None => sink.push_text_run(
                         text,
                         record.role,
                         record.style,
                         record.align,
                         record.paragraph_end,
-                        record.logical_offset,
-                    ),
-                    ContentImageKind::None => sink.push_block(
-                        text,
-                        record.role,
-                        record.style,
-                        record.align,
-                        record.paragraph_end,
+                        record.mode,
                         record.logical_offset,
                     ),
                     ContentImageKind::Block => {
@@ -3967,6 +3962,7 @@ where
                             image,
                             record.leading_space,
                             record.drop_cap,
+                            record.mode,
                             record.role,
                             record.style,
                             record.align,
@@ -4484,9 +4480,6 @@ const CSS_SCRATCH_BYTES: usize = 4096;
 /// lookup compares against. The ZIP name scratch itself is the image
 /// lookup's while a chapter streams.
 const CSS_PATH_BYTES: usize = 2 * MAX_ENTRY_NAME_BYTES;
-/// A larger stylesheet is not read: the load runs inside a step that page
-/// turns wait on.
-const MAX_STYLESHEET_BYTES: u32 = 256 * 1024;
 
 /// Fills `css` from the stylesheets the chapter at `chapter_path` links. A
 /// stylesheet that is missing, too large or damaged is left out, and only a
@@ -4504,6 +4497,9 @@ fn load_stylesheets<Z: EpubZipOps>(
     inflate: &mut ZipInflateScratch,
 ) -> Result<(), proto::epub::ZipError> {
     let (path, name) = paths.split_at_mut(paths.len() / 2);
+    // The chapter has stopped. Lend part of its idle inflate window to
+    // the rollback copy, leaving the rest for stylesheet decoding.
+    let (backup, window) = window.split_at_mut(CSS_SCRATCH_BYTES);
     css.begin_load();
     for index in 0..MAX_STYLESHEET_LINKS {
         let Some(href) = css.linked_href(index) else {
@@ -4520,7 +4516,9 @@ fn load_stylesheets<Z: EpubZipOps>(
                 continue;
             }
         };
-        if entry.uncompressed_size > MAX_STYLESHEET_BYTES {
+        if entry.uncompressed_size > MAX_STYLESHEET_BYTES
+            || (entry.compression_method == 0 && entry.compressed_size != entry.uncompressed_size)
+        {
             slog!(
                 "epub: stylesheet {} skipped ({} B)",
                 path,
@@ -4528,15 +4526,12 @@ fn load_stylesheets<Z: EpubZipOps>(
             );
             continue;
         }
-        let read = zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk| {
-            css.feed(chunk);
-            Ok(())
+        let read = css.read_linked_sheet(entry.uncompressed_size, backup, |emit| {
+            zip.read_entry_to_sink(entry, compressed, window, inflate, emit)
         });
-        css.end_sheet();
         match read {
             Ok(()) => {}
             Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
-            // A damaged member: the rules read before the damage stay.
             Err(err) => slog!("epub: stylesheet {} unreadable ({:?})", path, err),
         }
     }
@@ -5137,7 +5132,7 @@ where
         style: proto::text::FontStyle,
         align: TextAlign,
         paragraph_end: bool,
-        unindented: bool,
+        mode: TextMode,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
         if self.stopped {
@@ -5154,7 +5149,7 @@ where
             role,
             align,
             paragraph_end,
-            unindented,
+            mode,
         );
         self.flush_if_full();
         Ok(())
@@ -5200,29 +5195,22 @@ where
             style,
             align,
             paragraph_end,
-            false,
+            TextMode::Prose,
             logical_offset,
         )
     }
 
-    fn push_unindented_block(
+    fn push_text_run(
         &mut self,
         text: &str,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
         paragraph_end: bool,
+        mode: TextMode,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
-        self.push_text_block(
-            text,
-            role,
-            style,
-            align,
-            paragraph_end,
-            true,
-            logical_offset,
-        )
+        self.push_text_block(text, role, style, align, paragraph_end, mode, logical_offset)
     }
 
     fn push_image_block(
@@ -5290,6 +5278,7 @@ where
         image: ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
@@ -5324,7 +5313,7 @@ where
                 height,
             },
             leading_space,
-            drop_cap,
+            drop_cap || mode != TextMode::Prose,
             role,
             preview_style_for_proto_style(style, role),
             align,
@@ -5354,7 +5343,7 @@ fn place_inline_image<
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     image: InlineImageToken,
     mut leading_space: bool,
-    drop_cap: bool,
+    unindented: bool,
     role: TextRole,
     style: FontStyle,
     align: TextAlign,
@@ -5375,7 +5364,7 @@ fn place_inline_image<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
-        if drop_cap {
+        if unindented {
             sink.line_unindented = true;
         }
     }
@@ -5469,7 +5458,7 @@ fn push_styled_preview_fragment<
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
-    unindented: bool,
+    mode: TextMode,
 ) where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -5499,7 +5488,8 @@ fn push_styled_preview_fragment<
         }
         return;
     }
-    if !sanitize_preview_block(&mut normalized) {
+    let preformatted = mode == TextMode::Preformatted;
+    if !preformatted && !sanitize_preview_block(&mut normalized) {
         sink.dropping_paragraph = !paragraph_end;
         sink.pending_space = false;
         if paragraph_end {
@@ -5508,11 +5498,13 @@ fn push_styled_preview_fragment<
         return;
     }
 
-    normalize_decorative_separator(&mut normalized);
-    let align = ui::reading::effective_align(
-        block_align_for(align, normalized.as_str(), role),
-        sink.library.type_settings(),
-    );
+    let align = if preformatted {
+        align
+    } else {
+        normalize_decorative_separator(&mut normalized);
+        block_align_for(align, normalized.as_str(), role)
+    };
+    let align = ui::reading::effective_align(align, sink.library.type_settings());
     let page_box = sink.library.page_box();
     let x = page_box.x_for(role);
     let max_x = page_box.right;
@@ -5535,7 +5527,7 @@ fn push_styled_preview_fragment<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
-        if unindented {
+        if mode != TextMode::Prose {
             // Store this line as a drop cap's line. It opens its paragraph
             // and is not indented. A line further in is not indented anyway.
             sink.line_unindented = true;

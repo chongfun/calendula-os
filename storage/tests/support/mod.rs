@@ -40,6 +40,8 @@ const PART_START_BLOCK: u32 = 64;
 #[derive(Debug)]
 pub struct DiskError;
 
+type BlockPrefix = [u8; 4];
+
 impl core::fmt::Display for DiskError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "disk error")
@@ -61,6 +63,7 @@ pub struct Disk {
     land_failing: Rc<Cell<bool>>,
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
+    read_prefixes: Rc<RefCell<Option<Vec<BlockPrefix>>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
@@ -133,6 +136,13 @@ impl Disk {
         self.refuse_write_magic.set(magic);
     }
 
+    /// Record block signatures during an operation without injecting faults.
+    pub fn trace_reads(&self, operation: impl FnOnce()) -> Vec<[u8; 4]> {
+        self.read_prefixes.replace(Some(Vec::new()));
+        operation();
+        self.read_prefixes.take().unwrap()
+    }
+
     /// Refuse any read whose block payload begins with `magic`.
     pub fn refuse_reads_with_magic(&self, magic: Option<[u8; 4]>) {
         self.refuse_read_magic.set(magic);
@@ -176,6 +186,9 @@ impl BlockDevice for Disk {
         for (i, block) in blocks.iter_mut().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             block.copy_from_slice(&bytes[at..at + BLOCK_BYTES]);
+            if let Some(prefixes) = self.read_prefixes.borrow_mut().as_mut() {
+                prefixes.push(block.contents[..4].try_into().unwrap());
+            }
         }
         if self
             .refuse_read_magic
@@ -273,6 +286,7 @@ impl Card {
                 land_failing: Rc::new(Cell::new(false)),
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
+                read_prefixes: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
                 refuse_write_magic: Rc::new(Cell::new(None)),

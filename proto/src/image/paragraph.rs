@@ -27,7 +27,7 @@
 
 use crate::epub::{alt_is_initial, image_alt_text, XhtmlBlockSink, XhtmlError};
 use crate::image::token::{ContentImage, IMAGE_ALT_MAX_BYTES, IMAGE_TOKEN_MARK};
-use crate::text::{FontStyle, TextAlign, TextRole};
+use crate::text::{FontStyle, TextAlign, TextMode, TextRole};
 
 /// What the book's image index says of an image a chapter names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,8 +322,9 @@ pub struct ImageParagraphSink<'a, S: XhtmlBlockSink + ?Sized> {
     /// The paragraph in hand's role, style and alignment, from its last
     /// run, for images that go inside its lines.
     run: (TextRole, FontStyle, TextAlign),
-    /// The block being pushed came unindented, and goes on that way.
-    unindented: bool,
+    /// The paragraph mode also applies to images and alt text ahead of
+    /// the first visible text run.
+    mode: TextMode,
 }
 
 impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
@@ -339,7 +340,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             paragraph_has_text: false,
             trailing_space: false,
             run: (TextRole::Body, FontStyle::Regular, TextAlign::Justify),
-            unindented: false,
+            mode: TextMode::Prose,
         }
     }
 
@@ -367,13 +368,8 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         paragraph_end: bool,
         offset: u32,
     ) -> Result<(), XhtmlError> {
-        if self.unindented {
-            self.inner
-                .push_unindented_block(text, role, style, align, paragraph_end, offset)?;
-        } else {
-            self.inner
-                .push_block(text, role, style, align, paragraph_end, offset)?;
-        }
+        self.inner
+            .push_text_run(text, role, style, align, paragraph_end, self.mode, offset)?;
         if has_visible_text(text) {
             self.paragraph_has_text = true;
             self.run = (role, style, align);
@@ -453,6 +449,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                         image,
                         leading_space,
                         false,
+                        self.mode,
                         role,
                         style,
                         align,
@@ -467,12 +464,13 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     let text = core::str::from_utf8(&text[..len]).unwrap_or("");
                     let trimmed = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
                     if !trimmed.is_empty() {
-                        self.inner.push_block(
+                        self.inner.push_text_run(
                             trimmed,
                             role,
                             FontStyle::Italic,
                             align,
                             false,
+                            self.mode,
                             offset,
                         )?;
                     }
@@ -583,6 +581,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                         image,
                         record.leading_space && !carried,
                         carried && record.drop_cap,
+                        self.mode,
                         role,
                         style,
                         align,
@@ -594,22 +593,24 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     if text.is_empty() {
                         Ok(())
                     } else {
-                        self.inner.push_block(
+                        self.inner.push_text_run(
                             text,
                             role,
                             FontStyle::Italic,
                             align,
                             false,
+                            self.mode,
                             record.offset,
                         )
                     }
                 }
-                Held::Spacing => self.inner.push_block(
+                Held::Spacing => self.inner.push_text_run(
                     text,
                     record.role,
                     record.style,
                     record.align,
                     false,
+                    self.mode,
                     record.offset,
                 ),
             };
@@ -686,6 +687,28 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
+        self.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            TextMode::Prose,
+            logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.mode = mode;
         if self.pending.is_empty() {
             return self.forward_text(text, role, style, align, paragraph_end, logical_offset);
         }
@@ -713,21 +736,6 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
             self.commit_pending_blocks()?;
         }
         self.forward_text(text, role, style, align, paragraph_end, logical_offset)
-    }
-
-    fn push_unindented_block(
-        &mut self,
-        text: &str,
-        role: TextRole,
-        style: FontStyle,
-        align: TextAlign,
-        paragraph_end: bool,
-        logical_offset: u32,
-    ) -> Result<(), XhtmlError> {
-        self.unindented = true;
-        let pushed = self.push_block(text, role, style, align, paragraph_end, logical_offset);
-        self.unindented = false;
-        pushed
     }
 
     fn push_image(
@@ -808,6 +816,22 @@ mod tests {
             Ok(())
         }
 
+        fn push_text_run(
+            &mut self,
+            text: &str,
+            role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            mode: TextMode,
+            offset: u32,
+        ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Prose {
+                self.0.push(format!("{mode:?} text {text:?}"));
+            }
+            self.push_block(text, role, style, align, paragraph_end, offset)
+        }
+
         fn push_image_block(
             &mut self,
             image: ContentImage,
@@ -826,11 +850,15 @@ mod tests {
             image: ContentImage,
             leading_space: bool,
             drop_cap: bool,
+            mode: TextMode,
             role: TextRole,
             style: FontStyle,
             align: TextAlign,
             offset: u32,
         ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Prose {
+                self.0.push(format!("{mode:?} image"));
+            }
             self.0.push(format!(
                 "inline slot={} {}x{} space={leading_space} cap={drop_cap} {role:?} {style:?} {align:?} @{offset}",
                 image.slot, image.width, image.height
@@ -957,6 +985,27 @@ mod tests {
                 "block slot=3 40x30 alt=\"\" @1",
                 "text \" \" Body Regular Justify end=true @2",
                 "text \"Gone & lost\" Body Italic Center end=true @4",
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_images_alt_text_and_spacing_share_the_paragraph_mode() {
+        let log = events(
+            r#"<body><p style="text-indent:0"><img src="gone.png" alt="Alpha"/> <img src="a.png"/> beta</p></body>"#,
+        );
+        let modes: Vec<_> = log
+            .iter()
+            .filter(|event| event.starts_with("Unindented"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                r#"Unindented text "Alpha""#,
+                r#"Unindented text " ""#,
+                "Unindented image",
+                r#"Unindented text " beta""#,
             ]
         );
     }
