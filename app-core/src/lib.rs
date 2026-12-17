@@ -4,6 +4,8 @@
 use display::epd::RefreshMode;
 use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing, TypeSettings};
 
+/// The X4's battery estimate: an ADC voltage filtered and mapped to a charge.
+pub mod battery;
 /// Where the reader is in the library's folder tree.
 pub mod browse;
 /// The resistive button ladders, shared by the input task and the boot-time
