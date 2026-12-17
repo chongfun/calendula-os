@@ -1116,8 +1116,9 @@ paragraph of marks alone, with no letter or digit and no image
 (`is_scene_break_text`), so the rule needs no list of ornaments. The line
 builder asks the question of the block it stored last, wraps the opening line
 at the full measure and clears the stored paragraph-start flag. A section's
-first block therefore draws flush left without seeing the section before it,
-and the builder remembers the answer across a section flush. Host fixtures
+first block therefore draws with its stored indent decision without consulting
+the section before it: flush left only when the stored flag suppresses the
+indent. The builder remembers the answer across a section flush. Host fixtures
 that hold whole paragraphs get the same answer from
 `block_first_line_indent`. Layout v29 retires caches built before the rule.
 
@@ -1127,8 +1128,12 @@ hangs by three quarters of its advance and a closing quote by half
 (`hanging_overhang_for_advance`). The cap is `MAX_HANGING_OVERHANG`, which
 equals `READER_WRAP_SAFETY` (4 px). The wrap limit sits that far inside the
 page box, so hung ink stays inside the box on both panels and in both
-orientations. A line that ends in an inline image hangs nothing. The rule
-belongs to drawing alone (`hung_justify_extra`). Wrap points do not move, and
+orientations. The built-in word-by-word draw also measures its rounded run
+positions: if they would overrun the box, it draws with a continuous
+fixed-point pen instead. SD-font justification always retains that pen,
+including across spaces, style changes and inline images. A line that ends
+in an inline image hangs nothing. The rule belongs to drawing alone
+(`hung_justify_extra`). Wrap points do not move, and
 the builder still judges a line by `justify_extra`, so the lines it calls
 justified are the lines the page justifies. Every draw path applies the rule:
 the stored-line path, the inline-image path, the whole-paragraph path the

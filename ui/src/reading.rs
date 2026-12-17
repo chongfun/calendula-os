@@ -1046,12 +1046,13 @@ pub fn draw_justified_inline_line(
 ) -> i16 {
     let gaps = justify_gap_count(text);
     let natural = inline_line_ink_width(text, settings, default_style);
+    let overhang = hanging_overhang(text, settings, default_style);
     let Some(extra) = hung_justify_extra(
         justify_inline_extra(x, natural, right, gaps),
         x + natural,
         right,
         gaps,
-        hanging_overhang(text, settings, default_style),
+        overhang,
     ) else {
         return draw_inline_styled_line(
             fb,
@@ -1064,6 +1065,23 @@ pub fn draw_justified_inline_line(
             draw_image,
         );
     };
+    if overhang > 0
+        && rounded_styled_ink_right(text, settings, default_style, x, gaps, extra, Some(images))
+            > right
+    {
+        return draw_fractional_justified_line(
+            fb,
+            text,
+            |style| body_font(settings, style),
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            Some(images),
+            draw_image,
+        );
+    }
     let per_gap = extra / gaps as i16;
     let mut remainder = extra % gaps as i16;
     let mut cursor_x = x;
@@ -1472,7 +1490,7 @@ pub fn is_scene_break_text(text: &str) -> bool {
 /// block is a heading line, a block quote line, or a centered scene break
 /// that is a paragraph of its own. The line builder asks this of the block
 /// it stored last and clears the opening line's paragraph-start flag, so a
-/// section's first block draws flush left too.
+/// section's first block retains its stored indent decision.
 pub fn suppresses_following_indent(source: &impl ReadingBlocks, index: usize) -> bool {
     let Some(record) = source.block(index) else {
         return false;
@@ -1483,7 +1501,7 @@ pub fn suppresses_following_indent(source: &impl ReadingBlocks, index: usize) ->
             record.align == TextAlign::Center
                 && !record.is_image()
                 && source.paragraph_end(index)
-                && (index == 0 || source.paragraph_end(index - 1))
+                && source.paragraph_start(index)
                 && is_scene_break_text(source.block_text(index))
         }
     }
@@ -2261,6 +2279,162 @@ pub fn hung_justify_extra(
     }
 }
 
+/// Measure the rounded word/run positions used by the existing justified
+/// drawers. A glyph's bearing can put ink past the pen, so count both.
+struct RoundedLineInk {
+    pen: i16,
+    right: i16,
+}
+
+impl RoundedLineInk {
+    fn new(x: i16) -> Self {
+        Self { pen: x, right: x }
+    }
+
+    fn push_run(&mut self, font: &BitmapFont, text: &str) {
+        let mut ink = InkCursor::new();
+        for ch in text.chars() {
+            ink.push_char(font, ch);
+        }
+        self.right = self.right.max(self.pen + ink.right);
+        self.pen += fixed_round(ink.advance_fp);
+    }
+
+    fn push_styled_word(
+        &mut self,
+        settings: TypeSettings,
+        word: &str,
+        mut style: FontStyle,
+        images: Option<&InlineImages>,
+    ) {
+        for piece in inline_pieces(word) {
+            let run = match piece {
+                InlinePiece::Image(token) => {
+                    let width =
+                        images.map_or(token.width, |images| images.place(token, self.pen, 0).width);
+                    self.pen += width as i16;
+                    self.right = self.right.max(self.pen);
+                    continue;
+                }
+                InlinePiece::Text(run) => run,
+            };
+            let mut start = 0;
+            let mut chars = run.char_indices();
+            while let Some((index, ch)) = chars.next() {
+                if ch != STYLE_MARKER {
+                    continue;
+                }
+                self.push_run(body_font(settings, style), &run[start..index]);
+                if let Some((code_index, code)) = chars.next() {
+                    style = style_from_marker_code(code).unwrap_or(style);
+                    start = code_index + code.len_utf8();
+                } else {
+                    start = index + ch.len_utf8();
+                }
+            }
+            self.push_run(body_font(settings, style), &run[start..]);
+        }
+    }
+}
+
+/// Does the word-by-word drawer, including its separately rounded spaces
+/// and the requested slack, fit? Keep its usual spacing where it fits.
+fn rounded_styled_ink_right(
+    text: &str,
+    settings: TypeSettings,
+    default_style: FontStyle,
+    x: i16,
+    gaps: usize,
+    extra: i16,
+    images: Option<&InlineImages>,
+) -> i16 {
+    let mut ink = RoundedLineInk::new(x);
+    let per_gap = extra / gaps as i16;
+    let mut remainder = extra % gaps as i16;
+    walk_styled_words(text, default_style, |step| {
+        match step {
+            StyledWordStep::Word(word, style) => {
+                ink.push_styled_word(settings, word, style, images);
+            }
+            StyledWordStep::Gap(style) => {
+                ink.pen += word_space_width(settings, style) + per_gap;
+                if remainder > 0 {
+                    ink.pen += 1;
+                    remainder -= 1;
+                }
+            }
+        }
+        true
+    });
+    ink.right
+}
+
+/// A hanging line whose rounded word-by-word draw would overrun the box
+/// instead keeps a fixed-point pen across the whole line. This matches
+/// InkCursor's glyph positions, including the kerning across spaces and
+/// the pair reset at style changes/images. With nonnegative slack, every
+/// glyph moves at most the total extra, so the natural ink bound plus
+/// that extra bounds the final ink too.
+#[allow(clippy::too_many_arguments)]
+fn draw_fractional_justified_line(
+    fb: &mut Framebuffer,
+    text: &str,
+    font_for: impl Fn(FontStyle) -> &'static BitmapFont,
+    default_style: FontStyle,
+    x: i16,
+    baseline_y: i16,
+    gaps: usize,
+    extra: i16,
+    images: Option<&InlineImages>,
+    draw_image: &mut dyn FnMut(&mut Framebuffer, &ReaderImage<'_>),
+) -> i16 {
+    let mut pen = i32::from(x) << 4;
+    let mut previous = None;
+    let mut style = default_style;
+    let mut slack = GapSlack::new(extra, gaps);
+    let per_gap = extra / gaps as i16;
+    let mut offset = 0;
+    for piece in inline_pieces(text) {
+        let run = match piece {
+            InlinePiece::Image(token) => {
+                if let Some(images) = images {
+                    let image = images.place(token, fixed_round(pen), baseline_y);
+                    draw_image(fb, &image);
+                    pen += i32::from(image.width) << 4;
+                }
+                previous = None;
+                offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
+                continue;
+            }
+            InlinePiece::Text(run) => run,
+        };
+        let mut chars = run.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == STYLE_MARKER {
+                if let Some((_, code)) = chars.next() {
+                    style = style_from_marker_code(code).unwrap_or(style);
+                    previous = None;
+                }
+                continue;
+            }
+            display::font::draw_char_fp(
+                fb,
+                font_for(style),
+                ch,
+                &mut pen,
+                &mut previous,
+                baseline_y,
+                false,
+            );
+            if closes_word_gap(text.as_bytes(), offset + index) {
+                pen += i32::from(per_gap + slack.step()) << 4;
+            }
+        }
+        offset += run.len();
+    }
+    fixed_round(pen)
+}
+
 /// Draw one stored line justified to `right`: the leftover width is spread
 /// across its inter-word spaces (earlier gaps take the remainder pixels),
 /// and a light last mark hangs past the limit ([`hung_justify_extra`]).
@@ -2277,15 +2451,32 @@ pub fn draw_justified_styled_line(
     let gaps = justify_gap_count(text);
     let natural = styled_text_ink_width(text, settings, default_style);
     let space = word_space_width(settings, default_style);
+    let overhang = hanging_overhang(text, settings, default_style);
     let Some(extra) = hung_justify_extra(
         justify_extra(x, natural, right, gaps, space),
         x + natural,
         right,
         gaps,
-        hanging_overhang(text, settings, default_style),
+        overhang,
     ) else {
         return draw_styled_line(fb, settings, text, x, baseline_y, default_style);
     };
+    if overhang > 0
+        && rounded_styled_ink_right(text, settings, default_style, x, gaps, extra, None) > right
+    {
+        return draw_fractional_justified_line(
+            fb,
+            text,
+            |style| body_font(settings, style),
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            None,
+            &mut |_, _| {},
+        );
+    }
     let per_gap = extra / gaps as i16;
     let mut remainder = extra % gaps as i16;
     let mut cursor_x = x;
@@ -2626,6 +2817,35 @@ fn draw_justified_line(
         hanging_overhang_for_advance(ch, advance)
     });
     let extra = if room >= 0 { room + overhang } else { 0 };
+    if overhang > 0 && room >= 0 {
+        let mut ink = RoundedLineInk::new(x);
+        let mut slack = GapSlack::new(extra, gap_count);
+        let per_gap = extra / gap_count as i16;
+        for (index, word) in line.split(' ').enumerate() {
+            if index > 0 {
+                ink.pen += measure_text(font, " ") as i16;
+                if !word.is_empty() {
+                    ink.pen += per_gap + slack.step();
+                }
+            }
+            ink.push_run(font, word);
+        }
+        if ink.right > max_x {
+            draw_fractional_justified_line(
+                fb,
+                line,
+                |_| font,
+                FontStyle::Regular,
+                x,
+                baseline_y,
+                gap_count,
+                extra,
+                None,
+                &mut |_, _| {},
+            );
+            return;
+        }
+    }
     draw_line_with_extra(fb, font, line, x, baseline_y, gap_count, extra);
 }
 
@@ -3706,6 +3926,23 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_centered_paragraph_tail_is_not_a_scene_break() {
+        let mut source = ImageBlocks::new(&[None, None], TypeSettings::DEFAULT, PageBox::LANDSCAPE);
+        source.blocks[0].0.align = TextAlign::Center;
+        source.blocks[0].1 = "—".into();
+        source.ends = std::vec![true, true];
+        source.starts = Some(std::vec![false, true]);
+        assert!(!suppresses_following_indent(&source, 0));
+        assert_eq!(
+            block_first_line_indent(&source, 1),
+            paragraph_indent(source.settings.size)
+        );
+        source.starts = Some(std::vec![true, true]);
+        assert!(suppresses_following_indent(&source, 0));
+        assert_eq!(block_first_line_indent(&source, 1), 0);
+    }
+
+    #[test]
     fn scene_breaks_are_lines_of_marks_alone() {
         let styled = |text: &str| {
             let mut line = std::string::String::new();
@@ -4275,6 +4512,85 @@ mod tests {
             let moved = end - natural_end;
             assert!((moved - (slack + overhang)).abs() <= 1, "{text:?}: {moved}");
         }
+    }
+
+    #[test]
+    fn hanging_punctuation_stays_inside_the_box_despite_word_rounding() {
+        let settings = TypeSettings::DEFAULT;
+        let style = FontStyle::Regular;
+        let font = body_font(settings, style);
+        let (x, baseline) = (8, 60);
+        let images = InlineImages {
+            column: 700,
+            rows: 20,
+            alt_font: font,
+        };
+        let mut token = [0; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+        let image = proto::image::token::encode_inline_image_token(
+            InlineImageToken {
+                slot: 1,
+                width: 20,
+                height: 20,
+            },
+            &mut token,
+        );
+        let mut overflow_cases = [0; 2];
+        // Many short words accumulate rounding in the old drawer. Use
+        // deliberately near-full lines on both panels without depending
+        // on one board's page-box width.
+        for count in 12..=24 {
+            let words = std::vec!["Vo"; count].join(" ");
+            for (text, inline) in [
+                (std::format!("{words}."), false),
+                (std::format!("{image} {words}."), true),
+            ] {
+                let natural = inline_line_ink_width(&text, settings, style);
+                let right = x + natural + 6 + READER_WRAP_SAFETY;
+                let mut fb = Framebuffer::new();
+                if right >= fb.frame_width() as i16 - 4 {
+                    continue;
+                }
+                let gaps = justify_gap_count(&text);
+                let overhang = hanging_overhang(&text, settings, style);
+                assert!(overhang > 0);
+                if rounded_styled_ink_right(
+                    &text,
+                    settings,
+                    style,
+                    x,
+                    gaps,
+                    6 + overhang,
+                    inline.then_some(&images),
+                ) <= right
+                {
+                    continue;
+                }
+                overflow_cases[usize::from(inline)] += 1;
+                if inline {
+                    draw_justified_inline_line(
+                        &mut fb,
+                        settings,
+                        &images,
+                        &text,
+                        x,
+                        baseline,
+                        right,
+                        style,
+                        &mut |_, _| {},
+                    );
+                } else {
+                    draw_justified_styled_line(&mut fb, settings, &text, x, baseline, right, style);
+                    assert!(ink_right_edge(&fb) <= right, "stored line: {text}");
+                    let mut fb = Framebuffer::new();
+                    draw_justified_line(&mut fb, font, &text, x, baseline, right, false);
+                    assert!(ink_right_edge(&fb) <= right, "wrapped line: {text}");
+                    assert!(ink_right_edge(&fb) > right - READER_WRAP_SAFETY);
+                }
+                let edge = ink_right_edge(&fb);
+                assert!((right - READER_WRAP_SAFETY + 1..=right).contains(&edge));
+            }
+        }
+        assert!(overflow_cases.into_iter().all(|count| count > 0));
     }
 
     /// A paragraph drawn whole, as the host fixtures hold it, hangs the

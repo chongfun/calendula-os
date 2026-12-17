@@ -4870,8 +4870,12 @@ where
     /// index through the shared incremental cursor — O(1) per line.
     fn note_block_appended(&mut self) {
         let index = self.library.block_count() - 1;
-        self.page_overflowed |=
-            layout::place_appended_block(self.library, &mut self.page_cursor, index);
+        self.page_overflowed = layout::place_appended_block(
+            self.library,
+            &mut self.page_cursor,
+            index,
+            self.page_overflowed,
+        );
     }
 
     /// Take `source_len` bytes of a word into the line in progress, and the

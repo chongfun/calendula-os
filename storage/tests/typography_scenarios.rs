@@ -102,9 +102,16 @@ fn a_paragraph_after_a_heading_a_break_or_a_quote_opens_flush_left() {
 
     // Read back from the card, not the build's RAM.
     device.sleep();
+    let built_writes = card.disk.section_header_writes();
+    assert!(built_writes > 0, "the initial build writes a section");
     let mut device = Device::wake(&card);
     open_book(&mut device, BOOK);
     check(&device.store, "loaded from the cache");
+    assert_eq!(
+        card.disk.section_header_writes(),
+        built_writes,
+        "reopening must not rebuild a section"
+    );
 }
 
 /// A section's first block cannot see the block before it, which is in the
@@ -286,9 +293,19 @@ fn built_pages_strand_no_heading_and_no_single_line() {
 
     // Read back from the card, from the place the walk reached.
     device.sleep();
+    let built_writes = card.disk.section_header_writes();
+    assert!(
+        built_writes >= built.0 as u64,
+        "the forward walk caches its sections"
+    );
     let mut device = Device::wake(&card);
     open_book(&mut device, BOOK);
     let loaded = walk(&mut device, Button::PagePrevious, "loaded from the cache");
     assert!(loaded.0 >= 3, "the way back must span sections: {loaded:?}");
     assert!(loaded.2 * 5 >= loaded.1, "{loaded:?}");
+    assert_eq!(
+        card.disk.section_header_writes(),
+        built_writes,
+        "reopening and walking backward must not rebuild sections"
+    );
 }

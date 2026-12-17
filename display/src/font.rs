@@ -463,21 +463,44 @@ pub fn draw_text(
     let mut cursor_fp = (x as i32) << 4;
     let mut previous = None;
     for ch in text.chars() {
-        let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
-        let drawn = if font.glyph(codepoint).is_some() {
-            codepoint
-        } else {
-            b'?' as u16
-        };
-        if let Some(left) = previous {
-            cursor_fp += font.kerning_adjust_fp(left, drawn) as i32;
-        }
-        let x = fixed_round(cursor_fp);
-        let (advance_fp, drawn) = draw_glyph(fb, font, codepoint, x, baseline_y, white);
-        cursor_fp += advance_fp as i32;
-        previous = Some(drawn);
+        draw_char_fp(
+            fb,
+            font,
+            ch,
+            &mut cursor_fp,
+            &mut previous,
+            baseline_y,
+            white,
+        );
     }
     fixed_round(cursor_fp)
+}
+
+/// Draw a glyph at a subpixel pen, retaining the advance and kerning pair
+/// for callers that insert justification slack between glyphs.
+#[inline]
+pub fn draw_char_fp(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    ch: char,
+    cursor_fp: &mut i32,
+    previous: &mut Option<u16>,
+    baseline_y: i16,
+    white: bool,
+) {
+    let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+    let drawn = if font.glyph(codepoint).is_some() {
+        codepoint
+    } else {
+        b'?' as u16
+    };
+    if let Some(left) = *previous {
+        *cursor_fp += font.kerning_adjust_fp(left, drawn) as i32;
+    }
+    let x = fixed_round(*cursor_fp);
+    let (advance_fp, drawn) = draw_glyph(fb, font, codepoint, x, baseline_y, white);
+    *cursor_fp += advance_fp as i32;
+    *previous = Some(drawn);
 }
 
 pub fn measure_text(font: &BitmapFont, text: &str) -> u16 {

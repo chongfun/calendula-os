@@ -120,17 +120,18 @@ pub fn rebuild_toc_page_targets(library: &mut ReaderStore) {
 }
 
 /// Mirror the block just appended into the page index through the shared
-/// cursor, and answer whether the page records overflowed. A page the block
-/// opens takes its offset from the page's first line, which is an earlier
-/// line when the block pulled lines along.
+/// cursor, and preserve the latched overflow state across appends. A page
+/// the block opens takes its offset from the page's first line, which is an
+/// earlier line when the block pulled lines along.
 pub fn place_appended_block(
     library: &mut ReaderStore,
     cursor: &mut PageIndexCursor,
     index: usize,
+    already_overflowed: bool,
 ) -> bool {
     let placement = cursor.place_next_block(library, index);
     let block_spine = &library.block_spine;
-    let mut overflowed = false;
+    let mut overflowed = already_overflowed;
     let before = library.page_count;
     apply_block_placement(
         placement,
