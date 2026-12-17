@@ -279,7 +279,6 @@ fn demo_model<'a>(
             title,
             author,
             progress_permille: progress_permille(request),
-            cover: None,
         },
         library_status: if library_entries.is_empty() {
             UiLibraryStatus::Empty

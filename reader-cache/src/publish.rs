@@ -43,22 +43,6 @@ use embedded_sdmmc::{Directory, TimeSource};
 /// finishes is never short-changed.
 const INDEX_PUBLISH_SECTIONS: usize = 16;
 
-/// What one publish did, for a caller that wants to report it.
-///
-/// The cover comes back rather than being loaded by the caller because adopting
-/// `COVER.BIN` into the store is *publication*, not telemetry: `selected_cover`
-/// gates the Library and sleep renders on it, so a path that publishes without
-/// it leaves a readable book with no cover. That is exactly what happened when
-/// the cover load was moved out to the firmware's reporting helper — the
-/// progressive first open never called it, so a book stayed coverless until its
-/// background walk finished.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PublishReport {
-    pub outcome: BookPublishOutcome,
-    /// `None` when the publish failed before the cover was reached.
-    pub cover: Option<files::CoverLoadResult>,
-}
-
 /// What the publish tail could not do. Deliberately narrow: these are the only
 /// two failures this module can produce, so the firmware's wider build-error
 /// enum converts from it rather than being reused here.
@@ -85,15 +69,9 @@ pub enum BookPublishOutcome {
 }
 
 /// The shared publish tail of a section-cache build: write BOOK.BIN, adopt the
-/// index into the store, load the requested section, refresh chapter tracking,
-/// and adopt the cover. Used by the progressive first open, the completed EPUB
-/// build, and the CONT.BIN replay path.
-///
-/// It reports rather than prints. The ready and bench lines live in the
-/// firmware, which owns the clock and the SD counters — dropping those arguments
-/// is what let this function move to a crate a host can test. The cover is the
-/// one thing that did *not* go with them: adopting it is publication, not
-/// telemetry, and every caller needs it (see [`PublishReport`]).
+/// index, load the requested section, and refresh chapter tracking. Adopt
+/// anything a view reads after a publish here, so the provisional publish of
+/// a progressive open gets it too.
 #[expect(clippy::too_many_arguments)] // Every argument is a distinct input to one write; a struct would exist only for this call.
 pub fn publish_book_cache<
     D,
@@ -114,7 +92,7 @@ pub fn publish_book_cache<
     // missing pages — if any — are missing for good and no rebuild would find
     // them.
     resume_spine: u16,
-) -> PublishReport
+) -> BookPublishOutcome
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -136,10 +114,7 @@ where
             book_partial,
             resume_spine,
         ) {
-            return PublishReport {
-                outcome: BookPublishOutcome::IndexWriteFailed,
-                cover: None,
-            };
+            return BookPublishOutcome::IndexWriteFailed;
         }
         true
     };
@@ -176,10 +151,7 @@ where
         CacheLoadResult::Hit { .. }
     );
     if !hit {
-        return PublishReport {
-            outcome: BookPublishOutcome::SectionReadFailed,
-            cover: None,
-        };
+        return BookPublishOutcome::SectionReadFailed;
     }
     layout::rebuild_toc_page_targets(library);
     refresh_chapter_tracking(
@@ -189,13 +161,7 @@ where
         requested_global_page.min(total_pages.saturating_sub(1)),
         library,
     );
-    // Adopting the cover belongs here, on every successful publish, including
-    // the provisional one a progressive open makes.
-    let cover = files::load_v2_cover_cache(root, cache_key, library);
-    PublishReport {
-        outcome: BookPublishOutcome::Ready,
-        cover: Some(cover),
-    }
+    BookPublishOutcome::Ready
 }
 
 /// Publish the provisional book a suspended first open has built: the reader
@@ -238,7 +204,7 @@ where
         // book at whatever it reached.
         next_spine,
     );
-    match published.outcome {
+    match published {
         BookPublishOutcome::Ready => Ok(()),
         // Both failures are the completed build's, verbatim: a provisional
         // publish writes the same BOOK.BIN through the same path, so a

@@ -4,8 +4,8 @@ use display::font::{FontFamily, FontSize, FontStyle, FontWeight, LineSpacing, Ty
 use heapless::String;
 use proto::anchor::ContentAnchor;
 use proto::cache::{
-    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES, COVER_BYTES,
-    COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH, TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
+    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES,
+    TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
 };
 use proto::image::token::IMAGE_TOKEN_MAX_BYTES;
 use proto::text::{TextAlign, TextRole};
@@ -421,13 +421,6 @@ pub struct BrowseCheckpoint {
     title_revision: u32,
 }
 
-pub struct ReaderCover<'a> {
-    pub width: u16,
-    pub height: u16,
-    pub stride: u16,
-    pub bits: &'a [u8; COVER_BYTES],
-}
-
 pub struct TocItem<'a> {
     pub title: &'a str,
     pub level: u8,
@@ -665,10 +658,6 @@ pub struct ReaderStore {
     pub(crate) author: String<64>,
     pub(crate) fault: ReaderFault,
     pub(crate) cache_key: String<CACHE_KEY_BYTES>,
-    pub(crate) cover_ready: bool,
-    pub(crate) cover_width: u16,
-    pub(crate) cover_height: u16,
-    pub(crate) cover_bits: [u8; COVER_BYTES],
     pub(crate) cached_spine: u16,
     pub(crate) section_partial: bool,
     pub(crate) section_ends_spine: bool,
@@ -846,10 +835,6 @@ impl ReaderStore {
             author: String::new(),
             fault: ReaderFault::Unknown,
             cache_key: String::new(),
-            cover_ready: false,
-            cover_width: 0,
-            cover_height: 0,
-            cover_bits: [0; COVER_BYTES],
             cached_spine: 0,
             section_partial: false,
             section_ends_spine: false,
@@ -910,13 +895,11 @@ impl ReaderStore {
     /// Restore the non-zero defaults the all-zero [`Self::new`] const cannot
     /// carry, mutating the static in place (never a stack copy of the ~52 KB
     /// store). Called exactly once, right after `SD_LIBRARY.take()`, so no
-    /// reader ever observes the `ZERO_*` stand-ins: cover dimensions, the
+    /// reader ever observes the `ZERO_*` stand-ins: the
     /// default type settings, the -1 spine sentinel in unused TOC slots, the
     /// Justify align of unused blocks, and the paragraph-end default that
     /// `clear_lines` also maintains.
     pub fn init_runtime_defaults(&mut self) {
-        self.cover_width = COVER_WIDTH as u16;
-        self.cover_height = COVER_HEIGHT as u16;
         self.type_settings = TypeSettings::DEFAULT;
         for record in self.toc.iter_mut() {
             *record = EMPTY_TOC_RECORD;
@@ -1831,27 +1814,6 @@ impl ReaderStore {
     /// changes or its cache goes away.
     pub fn clear_toc_total(&mut self) {
         self.toc_total = 0;
-    }
-
-    pub fn clear_cover(&mut self) {
-        self.cover_ready = false;
-        self.cover_width = COVER_WIDTH as u16;
-        self.cover_height = COVER_HEIGHT as u16;
-        self.cover_bits.fill(0);
-    }
-
-    /// Expose the cover buffer for direct file reads. The cover is marked
-    /// not-ready until [`Self::finish_cover_load`] validates it, so a failed
-    /// read can never leave a half-written cover visible.
-    pub(crate) fn cover_bits_mut(&mut self) -> &mut [u8; COVER_BYTES] {
-        self.cover_ready = false;
-        &mut self.cover_bits
-    }
-
-    pub(crate) fn finish_cover_load(&mut self, width: u16, height: u16) {
-        self.cover_width = width;
-        self.cover_height = height;
-        self.cover_ready = true;
     }
 
     pub fn truncate_lines(&mut self, first: usize) {
@@ -3050,8 +3012,8 @@ impl ReaderStore {
 
     /// The catalog row the reader is on, if any. Read-only from outside: the
     /// only writer is [`Self::set_current_index`], which declines an index past
-    /// the catalog total, and bypassing that check is how `selected_cover` and
-    /// the Library window end up pointing at a row that does not exist.
+    /// the catalog total, and bypassing that check is how the Library window
+    /// ends up pointing at a row that does not exist.
     pub fn current_index(&self) -> Option<usize> {
         self.current_index
     }
@@ -3110,21 +3072,6 @@ impl ReaderStore {
             .and_then(|index| self.catalog_entry(index))
             .map(|entry| (entry.display_label.as_str(), ""))
             .unwrap_or((fallback_title, fallback_author))
-    }
-
-    pub fn selected_cover(&self, book_id: u32) -> Option<ReaderCover<'_>> {
-        if !ReaderSource::from_book_id(book_id).is_sd()
-            || self.current_index != Self::selected_book_index(book_id)
-            || !self.cover_ready
-        {
-            return None;
-        }
-        Some(ReaderCover {
-            width: self.cover_width,
-            height: self.cover_height,
-            stride: COVER_STRIDE as u16,
-            bits: &self.cover_bits,
-        })
     }
 
     pub fn reader_status(&self) -> BookLoadStatus {

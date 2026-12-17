@@ -85,7 +85,7 @@ mod publish {
         total_pages: u32,
         book_partial: bool,
         resume_spine: u16,
-    ) -> reader_cache::publish::PublishReport
+    ) -> reader_cache::publish::BookPublishOutcome
     where
         D: embedded_sdmmc::BlockDevice,
         T: embedded_sdmmc::TimeSource,
@@ -478,9 +478,7 @@ fn new_store() -> Box<ReaderStore> {
     let mut store = Box::new(ReaderStore::new());
     store.set_cache_key(KEY);
     // A one-book catalog. `set_current_index` silently declines an index past
-    // the catalog total, and `selected_cover` compares against `current_index`,
-    // so without this the cover assertions below would pass or fail for reasons
-    // that have nothing to do with the cover.
+    // the catalog total, so without this a load would leave no current row.
     store.set_catalog_total(1);
     store
 }
@@ -640,9 +638,8 @@ fn write_stray_file(root: &Dir<'_>, name: &str) {
     });
 }
 
-/// Lay down a valid COVER.BIN for the book, the way a completed build does.
-/// There is no public writer for it, so this encodes the header and body
-/// directly — which also means the test is pinning the format the loader reads.
+/// Lay down a valid COVER.BIN for the book, as the host preview tool does.
+/// The firmware neither writes nor reads one. It only clears it with the book.
 fn write_cover(root: &Dir<'_>) {
     let dir = files::open_v2_book_dir(root, &OWNER).expect("book cache dir");
     let file = dir
@@ -665,6 +662,21 @@ fn write_cover(root: &Dir<'_>) {
     file.write(&[0xA5u8; COVER_BYTES])
         .expect("write cover bits");
     file.flush().expect("flush cover");
+}
+
+/// Lay down a landscape picture pack of opaque bytes: a book-level file a
+/// carry moves with the batch before the index, and whose header it does not
+/// re-bind.
+fn write_picture_pack(root: &Dir<'_>) {
+    let dir = files::open_v2_book_dir(root, &OWNER).expect("book cache dir");
+    let file = dir
+        .open_file_in_dir(
+            proto::image::pack::LANDSCAPE_PACK_FILE,
+            embedded_sdmmc::Mode::ReadWriteCreateOrTruncate,
+        )
+        .expect("create the picture pack");
+    file.write(&[0xA5u8; 8 * 1024]).expect("write pack bytes");
+    file.flush().expect("flush pack");
 }
 
 // ---------------------------------------------------------------------------
@@ -734,17 +746,10 @@ fn a_failed_final_index_write_restores_the_reader_and_keeps_their_sections() {
         false,
         0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::IndexWriteFailed);
-    assert_eq!(outcome.cover, None, "a failed publish reaches no cover");
+    assert_eq!(outcome, BookPublishOutcome::IndexWriteFailed);
 
-    let tail = publish::finish_background_walk(
-        &root,
-        &OWNER,
-        IDENTITY,
-        reader_page,
-        outcome.outcome,
-        &mut store,
-    );
+    let tail =
+        publish::finish_background_walk(&root, &OWNER, IDENTITY, reader_page, outcome, &mut store);
     assert_eq!(
         tail,
         Err(PublishError::IndexWrite),
@@ -1267,7 +1272,7 @@ fn a_clean_publish_leaves_the_requested_page_resident() {
     let outcome = publish::publish_book_cache(
         &root, &OWNER, IDENTITY, requested, &mut store, &records, pages, false, 0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert_eq!(store.advertised_page_count(), pages);
@@ -1314,7 +1319,7 @@ fn a_rebuild_with_fewer_sections_prunes_the_stranded_tail() {
         false,
         0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
     assert!(sections_still_on_card(&root, 5));
 
@@ -1334,7 +1339,7 @@ fn a_rebuild_with_fewer_sections_prunes_the_stranded_tail() {
         false,
         0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert!(
@@ -1379,7 +1384,7 @@ fn a_suspended_walk_keeps_the_sections_past_its_frontier() {
         // Non-zero: this walk is suspended at spine 2 and will resume.
         2,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert!(
@@ -1416,7 +1421,7 @@ fn the_prune_leaves_names_it_does_not_recognise() {
         false,
         0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert!(
@@ -1475,51 +1480,74 @@ fn a_refused_delete_does_not_strand_the_orphans_behind_it() {
     );
 }
 
-/// Invariant: a progressive first open adopts the cover, like every other
-/// successful publish.
-///
-/// The regression this pins: the crate extraction moved the `COVER.BIN` load out
-/// of `publish_book_cache` and into the firmware's reporting helper. That helper
-/// only runs on the *final* publish, so a progressively opened book had no cover
-/// until its background walk finished — and `selected_cover` gates the Library
-/// and sleep renders on it, so backing out of the book or sleeping mid-build
-/// rendered without a cover that was already sitting on the card. With the
-/// indefinite step retry, a long card outage could hold that state for minutes.
-///
-/// Adopting the cover is publication, not telemetry, so it belongs on the path
-/// every publish takes.
+/// Invariant: a progressive first open resolves its chapters, like every
+/// other successful publish. This fails if a step of the publish tail moves to
+/// a helper that runs on the final publish only.
 #[test]
-fn a_progressive_first_open_adopts_the_cover() {
+fn a_progressive_first_open_resolves_its_chapters() {
     let disk = new_card();
     let mgr = open_mgr(&disk);
     let root = open_root(&mgr);
     let mut store = new_store();
 
     let records = build_book(&root, &mut store, 3);
-    write_cover(&root);
 
-    // Only the first section is published, as a suspended walk would leave it.
-    let first = &records[..1];
-    let pages = total_pages(first);
+    // The chapter list an open writes before its walk begins: one chapter per
+    // spine item, in TOC.BIN and resident.
+    const TITLES: [&str; 3] = ["One", "Two", "Three"];
+    let mut toc = [[0u8; proto::cache::TOC_CHAPTER_RECORD_BYTES]; 3];
+    for (spine, (title, slot)) in TITLES.iter().zip(toc.iter_mut()).enumerate() {
+        let record = proto::cache::toc_chapter_record(title, 1, spine as i16);
+        proto::cache::encode_toc_chapter(&record, slot).expect("encode chapter");
+    }
+    assert!(files::write_v2_toc_file(
+        &root,
+        &OWNER,
+        IDENTITY,
+        TITLES.len(),
+        toc.as_flattened()
+    ));
+
+    // Only the first two sections are published, as a suspended walk would
+    // leave them, and the reader asks for a page in the second.
+    let reached = &records[..2];
+    let pages = total_pages(reached);
+    let requested = records[1].start_page;
+    assert_ne!(
+        requested, 0,
+        "the second chapter must not start on page zero"
+    );
 
     store.begin_book_load();
+    for (spine, title) in TITLES.iter().enumerate() {
+        assert!(store.push_toc_record(title, 1, spine as i16));
+    }
     let result = publish::publish_first_open(
-        &root, &OWNER, IDENTITY, 0, &mut store, first, pages,
+        &root, &OWNER, IDENTITY, requested, &mut store, reached, pages,
         // Non-zero: the walk is coming back for the rest.
-        1,
+        2,
     );
     assert_eq!(result, Ok(()), "the provisional publish should succeed");
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert!(
-        store.covers_global_page(0, 0),
+        store.covers_global_page(0, requested),
         "the requested page must be resident after a provisional publish"
     );
-    assert!(
-        store
-            .selected_cover(app_core::ReaderSource::sd(0).book_id())
-            .is_some(),
-        "the cover must be available before the background walk finishes"
+    assert_eq!(
+        store.toc_item(1).map(|item| item.page),
+        Some(requested + 1),
+        "a chapter the walk has reached must show its page before the walk finishes"
+    );
+    assert_eq!(
+        store.toc_item(2).map(|item| item.page),
+        Some(0),
+        "a chapter past the frontier has no page yet"
+    );
+    assert_eq!(
+        (store.current_chapter(), store.current_chapter_title()),
+        (1, "Two"),
+        "the reader's chapter must be named before the walk finishes"
     );
 }
 
@@ -2500,7 +2528,7 @@ fn a_third_layout_the_card_would_not_make_room_for_stays_off_the_fast_path() {
     );
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
     assert_eq!(
-        outcome.outcome,
+        outcome,
         BookPublishOutcome::Ready,
         "the reader asked for this book and gets it"
     );
@@ -5438,16 +5466,17 @@ fn identity_at(owner: &proto::cache::CacheOwner<'_>) -> (u32, u32) {
     )
 }
 
-/// A published book under `OWNER`: three sections, an index and a cover, so the
-/// carry moves exactly five entries. Returns the records and the page total.
+/// A published book under `OWNER`: three sections, an index and a picture
+/// pack, so the carry moves exactly five entries. Returns the records and the
+/// page total.
 fn published_book(root: &Dir<'_>, store: &mut ReaderStore) -> (Vec<BookV2SectionRecord>, u32) {
     let records = build_book(root, store, 3);
-    write_cover(root);
+    write_picture_pack(root);
     let pages = total_pages(&records);
     store.begin_book_load();
     let outcome =
         publish::publish_book_cache(root, &OWNER, IDENTITY, 0, store, &records, pages, false, 0);
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
     (records, pages)
 }
@@ -5475,7 +5504,7 @@ fn carried_names_for(sections: u16) -> Vec<(bool, String)> {
     for name in [
         proto::cache::CACHE_CONTENT_FILE,
         proto::cache::CACHE_TOC_FILE,
-        proto::cache::CACHE_COVER_FILE,
+        proto::image::pack::LANDSCAPE_PACK_FILE,
         proto::cache::CACHE_BOOK_FILE,
     ] {
         names.push((false, name.to_string()));
@@ -5703,7 +5732,7 @@ fn a_proven_move_carries_the_pagination_by_entry() {
 
     let before = carried_clusters(&root, KEY);
     let present_before = before.iter().filter(|c| c.is_some()).count();
-    assert_eq!(present_before, 5, "three sections, an index and a cover");
+    assert_eq!(present_before, 5, "three sections, an index and a pack");
     let writes_before = disk.writes.get();
     let digest = hashed(b"the book");
 
@@ -5799,13 +5828,13 @@ fn a_carry_of_many_sections_walks_per_batch_not_per_file() {
     let root = open_root(&mgr);
     let mut store = new_store();
     let records = build_book(&root, &mut store, SECTIONS);
-    write_cover(&root);
+    write_picture_pack(&root);
     let pages = total_pages(&records);
     store.begin_book_load();
     let outcome = publish::publish_book_cache(
         &root, &OWNER, IDENTITY, 0, &mut store, &records, pages, false, 0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     let (reads, writes) = (disk.read_blocks.get(), disk.write_blocks.get());
@@ -5829,7 +5858,7 @@ fn a_carry_of_many_sections_walks_per_batch_not_per_file() {
     assert_eq!(
         carried.moved as usize,
         SECTIONS + 2,
-        "the sections, index and cover"
+        "the sections, index and pack"
     );
     assert_eq!(carried.restamped as usize, SECTIONS + 1);
     assert_loads_under(
@@ -6088,12 +6117,12 @@ fn published_book_of(
     sections: usize,
 ) -> (Vec<BookV2SectionRecord>, u32) {
     let records = build_book(root, store, sections);
-    write_cover(root);
+    write_picture_pack(root);
     let pages = total_pages(&records);
     store.begin_book_load();
     let outcome =
         publish::publish_book_cache(root, &OWNER, IDENTITY, 0, store, &records, pages, false, 0);
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
     (records, pages)
 }
@@ -6286,7 +6315,7 @@ fn a_carry_torn_inside_any_directory_entry_is_finished_by_the_retry() {
                     assert_eq!(
                         after.iter().flatten().count(),
                         SECTIONS + 2,
-                        "{context}: the retry brought the sections, the index and the cover across"
+                        "{context}: the retry brought the sections, the index and the pack across"
                     );
                     assert!(
                         carried_clusters_for(&root, KEY, sections)
@@ -6459,6 +6488,169 @@ fn an_adoption_over_a_torn_carry_unlinks_before_it_empties() {
         assert!(
             chain_is_allocated(&root, cluster),
             "the adoption freed a chain the destination holds"
+        );
+    }
+}
+
+/// First cluster of the `COVER.BIN` under `key`, or `None` when it has none.
+fn cover_cluster(root: &Dir<'_>, key: &str) -> Option<embedded_sdmmc::ClusterId> {
+    book_dir_by_key(root, key).and_then(|dir| cluster_of(&dir, CACHE_COVER_FILE))
+}
+
+/// A carry leaves a cover sidecar where it is, since nothing reads one, and
+/// the departed directory's clear frees it with its chain.
+#[test]
+fn a_carry_leaves_the_cover_for_the_departed_sides_clear() {
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    let mut store = new_store();
+    published_book(&root, &mut store);
+    write_cover(&root);
+    let cover = cover_cluster(&root, KEY).expect("the cover is on the card");
+
+    files::carry_pagination(
+        &root,
+        &OWNER,
+        &NOW,
+        hashed(b"the book"),
+        IDENTITY,
+        identity_at(&NOW),
+    )
+    .expect("the carry is not refused")
+    .expect("there was something to carry");
+
+    assert_eq!(cover_cluster(&root, NOW.key), None, "the cover moved");
+    assert_eq!(
+        cover_cluster(&root, KEY),
+        Some(cover),
+        "the cover stays under the departed key"
+    );
+
+    assert!(files::release_book_dir_claim(&root, KEY));
+    assert!(
+        files::empty_cache_dir(&root, KEY),
+        "the departed side clears"
+    );
+    assert_eq!(cover_cluster(&root, KEY), None);
+    assert!(
+        !chain_is_allocated(&root, cover),
+        "the clear left the cover's chain allocated"
+    );
+}
+
+/// A card as firmware that carried the cover left it, cut between linking
+/// the cover under the new key and unlinking it from the old: both markers
+/// stand and `COVER.BIN` is under both keys on one chain. `moved` chooses how
+/// far the rest of the carry got. Returns the card and the shared chain.
+fn older_cut_carry_sharing_a_cover(
+    moved: &dyn Fn(&Dir<'_>) -> bool,
+) -> (SharedDisk, embedded_sdmmc::ClusterId) {
+    let disk = torn_carry_where(
+        &|root, store| {
+            published_book(root, store);
+            write_cover(root);
+        },
+        &|root| {
+            marker_present(root, KEY, FORWARD_MARKER)
+                && marker_present(root, NOW.key, BACK_MARKER)
+                && moved(root)
+        },
+    );
+    // This firmware's carry left the cover behind. Link it the way the older
+    // one did: a batched move, cut once the link has landed.
+    let before = disk.data.borrow().clone();
+    for probe in 0..16u32 {
+        disk.data.borrow_mut().clone_from(&before);
+        {
+            let mgr = open_mgr(&disk);
+            let root = open_root(&mgr);
+            let old = book_dir_by_key(&root, KEY).expect("the departed directory");
+            let new = book_dir_by_key(&root, NOW.key).expect("the destination");
+            let base = disk.writes.get();
+            arm_write_fault(&disk, base, probe, true);
+            let _ = old.move_files_in_dir(&new, &[CACHE_COVER_FILE]);
+            if !write_fault_fired(&disk, base, probe, true) {
+                break;
+            }
+        }
+        let mgr = open_mgr(&disk);
+        let root = open_root(&mgr);
+        if let (Some(old), Some(new)) = (cover_cluster(&root, KEY), cover_cluster(&root, NOW.key)) {
+            assert_eq!(old, new, "the cover is under both keys on different chains");
+            return (disk, old);
+        }
+    }
+    panic!("no cut left the cover under both keys");
+}
+
+/// Finishing a carry older firmware left cut unlinks the cover it shared from
+/// the departed side before the markers go. Otherwise the departed side's
+/// clear would free a chain the destination still names. Checked with the
+/// rest of the carry barely begun and with all of it moved.
+#[test]
+fn finishing_an_older_cut_carry_unlinks_the_cover_it_shared() {
+    let barely_begun: &dyn Fn(&Dir<'_>) -> bool = &|_| true;
+    let all_moved: &dyn Fn(&Dir<'_>) -> bool =
+        &|root| carried_clusters(root, KEY).iter().all(Option::is_none);
+    for (context, moved) in [("barely begun", barely_begun), ("all moved", all_moved)] {
+        let (disk, cover) = older_cut_carry_sharing_a_cover(moved);
+        let mgr = open_mgr(&disk);
+        let root = open_root(&mgr);
+
+        files::carry_pagination(
+            &root,
+            &OWNER,
+            &NOW,
+            hashed(b"the book"),
+            IDENTITY,
+            identity_at(&NOW),
+        )
+        .unwrap_or_else(|denied| panic!("{context}: the retry was refused: {denied:?}"));
+
+        assert!(
+            !marker_present(&root, KEY, FORWARD_MARKER)
+                && !marker_present(&root, NOW.key, BACK_MARKER),
+            "{context}: the retry settled the carry"
+        );
+        assert_eq!(
+            cover_cluster(&root, KEY),
+            None,
+            "{context}: the departed side still names the shared cover"
+        );
+        assert_eq!(cover_cluster(&root, NOW.key), Some(cover), "{context}");
+
+        assert!(files::release_book_dir_claim(&root, KEY));
+        assert!(files::empty_cache_dir(&root, KEY), "{context}");
+        assert!(
+            chain_is_allocated(&root, cover),
+            "{context}: clearing the departed side freed the destination's cover"
+        );
+
+        // Clearing the book still deletes the cover.
+        assert!(files::release_book_dir_claim(&root, NOW.key));
+        assert!(files::empty_cache_dir(&root, NOW.key), "{context}");
+        assert!(!chain_is_allocated(&root, cover), "{context}");
+    }
+}
+
+/// Clearing either side of that carry before anything finishes it follows the
+/// marker and unlinks the shared cover, leaving the other side its chain.
+#[test]
+fn clearing_a_side_of_an_older_cut_carry_spares_the_cover_it_shared() {
+    for (first, second) in [(KEY, NOW.key), (NOW.key, KEY)] {
+        let (disk, cover) = older_cut_carry_sharing_a_cover(&|_| true);
+        let mgr = open_mgr(&disk);
+        let root = open_root(&mgr);
+
+        assert!(files::release_book_dir_claim(&root, first));
+        assert!(files::empty_cache_dir(&root, first), "{first} clears");
+
+        assert_eq!(cover_cluster(&root, first), None);
+        assert_eq!(cover_cluster(&root, second), Some(cover));
+        assert!(
+            chain_is_allocated(&root, cover),
+            "clearing {first} freed the cover {second} still names"
         );
     }
 }
@@ -6813,7 +7005,7 @@ fn published_book_under(
     store.begin_book_load();
     let outcome =
         publish::publish_book_cache(root, owner, identity, 0, store, &records, pages, false, 0);
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
     (records, pages)
 }
@@ -7772,7 +7964,7 @@ fn a_finished_build_reclaims_old_firmware_sections() {
     let outcome = publish::publish_book_cache(
         &root, &OWNER, IDENTITY, 0, &mut store, &records, pages, false, 0,
     );
-    assert_eq!(outcome.outcome, BookPublishOutcome::Ready);
+    assert_eq!(outcome, BookPublishOutcome::Ready);
     store.finish_book_load(0, 0, BookLoadStatus::Ready);
 
     assert_eq!(
