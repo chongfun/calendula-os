@@ -4972,9 +4972,7 @@ impl XhtmlBlockStreamParser {
             .chars()
             .next_back()
             .is_some_and(|ch| ch == ' ' || ch == NO_BREAK_SPACE);
-        // A style boundary may leave an empty run in the middle of a
-        // line. Keep its space even if the next tag immediately flushes it.
-        let ch = if !self.pre_line_open || self.block.is_empty() || after_space {
+        let ch = if !self.pre_line_open || after_space {
             NO_BREAK_SPACE
         } else {
             ' '
@@ -5049,6 +5047,12 @@ impl XhtmlBlockStreamParser {
 
     fn flush_continue(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         let run = self.run();
+        // Preserve a space-only style run without binding ordinary words
+        // that follow a style change to the preceding word.
+        if self.white_space() == CssWhiteSpace::Pre && self.block.as_str() == " " {
+            self.block.clear();
+            return push_run_at(sink, &mut self.stream_offset, "\u{a0}", run, false);
+        }
         flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)
     }
 
@@ -10038,19 +10042,23 @@ mod tests {
         assert!(found
             .iter()
             .all(|p| p.style == FontStyle::Italic && p.unindented));
-        let found = paragraphs(
-            r#"<body style="font-style:italic; text-align:right"><p>Text</p></body>"#,
-        );
+        let found =
+            paragraphs(r#"<body style="font-style:italic; text-align:right"><p>Text</p></body>"#);
         assert_eq!(
             found,
-            [paragraph("Text", FontStyle::Italic, TextAlign::Right, false)]
+            [paragraph(
+                "Text",
+                FontStyle::Italic,
+                TextAlign::Right,
+                false
+            )]
         );
     }
 
     #[test]
     fn pre_preserves_spaces_across_empty_style_runs() {
         let found = paragraphs("<body><pre>a<em> </em>b<strong>  </strong>c</pre></body>");
-        assert_eq!(texts(&found), ["a\u{a0}b\u{a0}\u{a0}c"]);
+        assert_eq!(texts(&found), ["a\u{a0}b \u{a0}c"]);
     }
 
     #[test]

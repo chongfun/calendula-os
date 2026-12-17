@@ -530,12 +530,10 @@ impl<'a> CssRules<'a> {
             self.feed(chunk);
             Ok(())
         })
-        .and_then(|()| {
-            if remaining == 0 {
-                Ok(())
-            } else {
-                Err(ZipError::Inflate)
-            }
+        .and(if remaining == 0 {
+            Ok(())
+        } else {
+            Err(ZipError::Inflate)
         });
         self.end_sheet();
         if result.is_err() {

@@ -186,8 +186,8 @@ pub const CONTENT_MAGIC: u32 = 0x5834_434E; // X4CN
                                             // v7: a text record may be unindented (record flag bit 6) and right
                                             // aligned (align byte 3), and the parser reads `cite`, `sup`, `pre` and
                                             // the book's stylesheets, so v6 streams hold other blocks.
-// v8: preformatted text keeps its literal content (bit 7), and inline
-// images carry the paragraph mode too.
+                                            // v8: preformatted text keeps its literal content (bit 7), and inline
+                                            // images carry the paragraph mode too.
 pub const CONTENT_VERSION: u16 = 8;
 pub const CONTENT_HEADER_BYTES: usize = 24;
 pub const CONTENT_RECORD_HEADER_BYTES: usize = 12;

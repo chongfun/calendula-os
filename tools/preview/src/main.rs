@@ -13,7 +13,8 @@ use proto::cache::{
 use proto::library_path::BookRoot;
 use proto::epub::{
     load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
-    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES, MAX_STYLESHEET_LINKS,
+    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES,
+    MAX_STYLESHEET_LINKS,
 };
 use proto::text::{TextAlign, TextMode, TextRole};
 use std::env;

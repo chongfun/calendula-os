@@ -3571,8 +3571,15 @@ where
             mode,
             logical_offset,
         );
-        self.inner
-            .push_text_run(text, role, style, align, paragraph_end, mode, logical_offset)
+        self.inner.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            mode,
+            logical_offset,
+        )
     }
 
     fn push_image_block(
@@ -5210,7 +5217,15 @@ where
         mode: TextMode,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
-        self.push_text_block(text, role, style, align, paragraph_end, mode, logical_offset)
+        self.push_text_block(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            mode,
+            logical_offset,
+        )
     }
 
     fn push_image_block(
