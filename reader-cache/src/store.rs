@@ -4205,9 +4205,10 @@ mod tests {
         );
     }
 
-    /// When a re-placed last block opens a new page, that page adopts the
-    /// line's offset. A paragraph gap alone cannot do that (the gap is not
-    /// ink), so the retroactive change here is a forced break.
+    /// The layout rebuilds the page index when the last block's placement
+    /// changes late, and a page the block opens adopts the line's offset.
+    /// A paragraph gap alone cannot open a page (the gap is not ink), so
+    /// the late change here is a forced break.
     #[test]
     fn a_block_moved_by_a_late_break_takes_its_offset_along() {
         let mut store = Box::new(ReaderStore::new());
@@ -4227,6 +4228,128 @@ mod tests {
             Some(ContentAnchor::at(4, 515)),
             "and the page opens where that line opens"
         );
+    }
+
+    /// A line named a paragraph's last after it opened a page is a widow.
+    /// The line before it moves to that page, and the page opens where the
+    /// moved line does.
+    #[test]
+    fn a_line_marked_last_after_it_opened_a_page_takes_the_line_before_along() {
+        let mut store = Box::new(ReaderStore::new());
+        let mut cursor = ui::reading::PageIndexCursor::start(store.page_box());
+        // Push one paragraph a line at a time until a line opens a page.
+        let mut lines = 0usize;
+        while store.page_count < 2 {
+            assert!(store.push_line_block(
+                "a line of the paragraph",
+                FontStyle::Regular,
+                TextRole::Body,
+                TextAlign::Left,
+                false,
+                ContentAnchor::at(4, 100 * lines as u32),
+            ));
+            crate::layout::place_appended_block(&mut store, &mut cursor, lines, false);
+            lines += 1;
+        }
+        let last = lines - 1;
+        assert_eq!(store.page_first_block(1), last, "the line opened the page");
+        assert_eq!(
+            store.page_anchor(1),
+            Some(ContentAnchor::at(4, 100 * last as u32))
+        );
+
+        store.mark_last_block_paragraph_end();
+        assert_eq!(
+            crate::layout::replace_last_block(&mut store, &mut cursor, last),
+            Some(false),
+            "the placement changed and the index was rebuilt"
+        );
+        assert_eq!(store.page_count, 2);
+        assert_eq!(
+            store.page_first_block(1),
+            last - 1,
+            "two lines open the page"
+        );
+        assert_eq!(store.pages[0].block_count as usize, last - 1);
+        assert_eq!(
+            store.page_anchor(1),
+            Some(ContentAnchor::at(4, 100 * (last as u32 - 1)))
+        );
+        // The same mark on a line that stays put rebuilds nothing.
+        assert!(store.push_line_block(
+            "the next paragraph",
+            FontStyle::Regular,
+            TextRole::Body,
+            TextAlign::Left,
+            false,
+            ContentAnchor::at(4, 100 * lines as u32),
+        ));
+        crate::layout::place_appended_block(&mut store, &mut cursor, lines, false);
+        store.mark_last_block_paragraph_end();
+        assert_eq!(
+            crate::layout::replace_last_block(&mut store, &mut cursor, lines),
+            None
+        );
+        let pages = store.pages[..store.page_count].to_vec();
+        crate::layout::rebuild_page_index(&mut store);
+        assert_eq!(&store.pages[..store.page_count], &pages[..]);
+    }
+
+    #[test]
+    fn incremental_appends_do_not_change_recorded_pages_after_overflow() {
+        let mut store = Box::new(ReaderStore::new());
+        let mut cursor = ui::reading::PageIndexCursor::start(store.page_box());
+        let mut overflowed = false;
+        // Fill the page table with forced one-line pages, then open an
+        // unrecorded page without exhausting the block arena.
+        for index in 0..=MAX_READER_PAGES {
+            push_line(&mut store, 4, "short page", index as u32 * 100);
+            store.block_page_break_before[index] = index > 0;
+            overflowed =
+                crate::layout::place_appended_block(&mut store, &mut cursor, index, overflowed);
+        }
+        assert!(overflowed);
+        assert_eq!(store.page_count, MAX_READER_PAGES);
+        let recorded = store.pages.to_vec();
+        let offsets = store.page_offset;
+
+        // Fill the unrecorded page with a paragraph. On overflow name the
+        // incoming line its last: it must pull the preceding line along.
+        let mut pulled = false;
+        for index in MAX_READER_PAGES + 1..store.blocks.len() {
+            assert!(store.push_line_block(
+                "a line of the paragraph",
+                FontStyle::Regular,
+                TextRole::Body,
+                TextAlign::Left,
+                false,
+                ContentAnchor::at(4, index as u32 * 100),
+            ));
+            let mut probe = cursor;
+            if matches!(
+                probe.place_next_block(&*store, index),
+                ui::reading::BlockPlacement::NewPage { .. }
+            ) {
+                store.mark_last_block_paragraph_end();
+                probe = cursor;
+                pulled = matches!(
+                    probe.place_next_block(&*store, index),
+                    ui::reading::BlockPlacement::NewPage { pulled: 1 }
+                );
+            }
+            overflowed =
+                crate::layout::place_appended_block(&mut store, &mut cursor, index, overflowed);
+            assert!(overflowed);
+            assert_eq!(&store.pages[..], &recorded[..]);
+            assert_eq!(store.page_offset, offsets);
+            if pulled {
+                break;
+            }
+        }
+        assert!(pulled, "the test must exercise a pull past the page table");
+        assert!(crate::layout::rebuild_page_index(&mut store).1);
+        assert_eq!(&store.pages[..], &recorded[..]);
+        assert_eq!(store.page_offset, offsets);
     }
 
     /// Lay a book out as pages, the way a build does: each entry is one

@@ -22,12 +22,14 @@ enum SyntheticGlyphs {
     Oversized,
     Tall,
     Blank,
+    Fractional,
 }
 
 fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs) -> Vec<u8> {
     let oversized = matches!(glyphs, SyntheticGlyphs::Oversized);
     let tall = matches!(glyphs, SyntheticGlyphs::Tall);
     let blank = matches!(glyphs, SyntheticGlyphs::Blank);
+    let fractional = matches!(glyphs, SyntheticGlyphs::Fractional);
     let (medium_height, medium_baseline) = match glyphs {
         SyntheticGlyphs::Oversized => (250, 220),
         SyntheticGlyphs::Tall => (36, 30),
@@ -88,7 +90,7 @@ fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs)
         let mut face_bitmap_len = 0u32;
 
         for code in 0x20u8..=0x7Eu8 {
-            let (width, height, advance_px) = if code == b' ' {
+            let (mut width, height, advance_px) = if code == b' ' {
                 (0u8, 0u8, (size_px / 4).max(4))
             } else {
                 let w = ((size_px / 2) + (code % 3)).min(16);
@@ -100,6 +102,26 @@ fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs)
                     (size_px * 2 / 3).max(8)
                 };
                 (w, h, w + 2)
+            };
+            let advance_fp = if fractional {
+                match code {
+                    b'a' => {
+                        width = 5;
+                        88
+                    }
+                    b'W' => {
+                        width = 18;
+                        296
+                    }
+                    b'.' => {
+                        width = 3;
+                        48
+                    }
+                    b' ' => 40,
+                    _ => u16::from(advance_px) << 4,
+                }
+            } else {
+                u16::from(advance_px) << 4
             };
             let row_bytes = (width as usize).div_ceil(8);
             let len = row_bytes * usize::from(height);
@@ -125,7 +147,6 @@ fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs)
             } else {
                 -(height as i8)
             };
-            let advance_fp = u16::from(advance_px) << 4;
             let mut m = [0u8; FONT_PACK_METRIC_BYTES];
             m[0..4].copy_from_slice(&offset_in_face.to_le_bytes());
             m[4..6].copy_from_slice(&(len as u16).to_le_bytes());
@@ -689,4 +710,95 @@ fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_positi
         Some(woken.store.local_page_for_global(woken.app.page)),
         "the cold-wake page must contain the pre-relayout content anchor"
     );
+}
+
+/// Fractional advances can accumulate more than the entire hanging
+/// reserve when each word and space starts at a rounded coordinate.
+#[test]
+fn custom_font_justification_preserves_fractional_advances() {
+    use display::font::{FontStyle, TypeSettings};
+    use proto::anchor::ContentAnchor;
+    use proto::cache::PageRecord;
+    use proto::image::token::{
+        encode_inline_image_token, InlineImageToken, INLINE_IMAGE_TOKEN_BYTES,
+    };
+    use proto::text::{TextAlign, TextRole};
+
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF0,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device.store.set_layout(
+        TypeSettings {
+            family: FontFamily::Custom,
+            ..TypeSettings::DEFAULT
+        },
+        true,
+    );
+    let right = device.store.page_box().right;
+    let mut token = [0; INLINE_IMAGE_TOKEN_BYTES];
+    let image = encode_inline_image_token(
+        InlineImageToken {
+            slot: 1,
+            width: 22,
+            height: 20,
+        },
+        &mut token,
+    );
+    // Both natural measures are exactly 460 px: the X4 wrap limit.
+    // X3 has room to justify them farther, and exercises the same drift.
+    for (line, inline) in [
+        (format!("W{}.", ["aaaa"; 18].join(" ")), false),
+        (format!("{image} W{}.", ["aaaa"; 17].join(" ")), true),
+    ] {
+        device.store.clear_lines();
+        assert!(device.store.push_line_block(
+            &line,
+            FontStyle::Regular,
+            TextRole::Body,
+            TextAlign::Justify,
+            false,
+            ContentAnchor::at(0, 0),
+        ));
+        device.store.mark_last_block_unindented();
+        if inline {
+            device.store.mark_last_block_inline_images(20);
+        }
+        let mut fb = Framebuffer::new();
+        fb.set_frame(FbFrame::Portrait);
+        let mut metrics = MetricCache::new();
+        let mut images_drawn = 0;
+        assert!(
+            card.session(|root| storage::custom_font::draw_reading_page_body(
+                root,
+                &mut fb,
+                &device.store,
+                &mut metrics,
+                PageRecord {
+                    first_block: 0,
+                    block_count: 1,
+                },
+                |_, _| images_drawn += 1,
+            ))
+        );
+        assert_eq!(images_drawn, usize::from(inline));
+        let edge = (0..fb.frame_width())
+            .rev()
+            .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+            .expect("the custom font draws ink") as i16
+            + 1;
+        assert!(
+            (right - ui::reading::READER_WRAP_SAFETY + 1..=right).contains(&edge),
+            "inline={inline}: hung ink ends at {edge}, page edge {right}"
+        );
+    }
 }

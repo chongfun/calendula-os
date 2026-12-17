@@ -484,41 +484,29 @@ where
         let space = self
             .styled_ink_width(" x", size, weight, default_style)
             .saturating_sub(self.styled_ink_width("x", size, weight, default_style));
-        let Some(extra) = ui::reading::justify_extra(x, natural, right, gaps, space) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_extra(x, natural, right, gaps, space),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_styled_line(fb, text, size, weight, default_style, x, baseline_y);
         };
-        let per_gap = extra / gaps as i16;
-        let mut remainder = extra % gaps as i16;
-        let mut cursor_x = x;
-        let completed = ui::reading::walk_styled_words(text, default_style, |step| {
-            let next = match step {
-                ui::reading::StyledWordStep::Word(word, style) => {
-                    self.draw_styled_line(fb, word, size, weight, style, cursor_x, baseline_y)
-                }
-                ui::reading::StyledWordStep::Gap(style) => self
-                    .draw_text(fb, " ", size, weight, style, cursor_x, baseline_y)
-                    .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
-                        step_x
-                    }),
-            };
-            match next {
-                Some(next_x) => {
-                    cursor_x = next_x;
-                    true
-                }
-                None => false,
-            }
-        });
-        if completed {
-            Some(cursor_x)
-        } else {
-            None
-        }
+        self.draw_fractional_justified_line(
+            fb,
+            text,
+            size,
+            weight,
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            None,
+            &mut |_, _| {},
+        )
     }
 
     /// A line holding inline images, aligned as its record says: justified
@@ -592,7 +580,14 @@ where
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
         let natural = self.inline_ink_width(text, size, weight, default_style);
-        let Some(extra) = ui::reading::justify_inline_extra(x, natural, right, gaps) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_inline_extra(x, natural, right, gaps),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_inline_styled_line(
                 fb,
                 images,
@@ -605,34 +600,75 @@ where
                 draw_image,
             );
         };
+        self.draw_fractional_justified_line(
+            fb,
+            text,
+            size,
+            weight,
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            Some(images),
+            draw_image,
+        )
+    }
+
+    /// Draw the same glyph advances that CustomInkCursor measures. Keep
+    /// the subpixel pen through spaces, style changes and inline objects;
+    /// rounding each word separately can exceed the page's hanging reserve.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fractional_justified_line(
+        &mut self,
+        fb: &mut Framebuffer,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        mut style: FontStyle,
+        x: i16,
+        baseline_y: i16,
+        gaps: usize,
+        extra: i16,
+        images: Option<&ui::reading::InlineImages>,
+        draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
+    ) -> Option<i16> {
+        let mut pen = i32::from(x) << 4;
         let per_gap = extra / gaps as i16;
         let mut remainder = extra % gaps as i16;
-        let mut cursor_x = x;
-        let completed = ui::reading::walk_styled_words(text, default_style, |step| {
-            let next = match step {
-                ui::reading::StyledWordStep::Word(word, style) => self.draw_inline_styled_line(
-                    fb, images, word, size, weight, style, cursor_x, baseline_y, draw_image,
-                ),
-                ui::reading::StyledWordStep::Gap(style) => self
-                    .draw_text(fb, " ", size, weight, style, cursor_x, baseline_y)
-                    .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
-                        step_x
-                    }),
-            };
-            match next {
-                Some(next_x) => {
-                    cursor_x = next_x;
-                    true
+        let mut offset = 0;
+        for piece in inline_pieces(text) {
+            let run = match piece {
+                InlinePiece::Image(token) => {
+                    let image = images?.place(token, fixed_round(pen), baseline_y);
+                    draw_image(fb, &image);
+                    pen += i32::from(image.width) << 4;
+                    offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
+                    continue;
                 }
-                None => false,
+                InlinePiece::Text(run) => run,
+            };
+            let mut chars = run.char_indices();
+            while let Some((index, ch)) = chars.next() {
+                if ch == STYLE_MARKER {
+                    if let Some((_, code)) = chars.next() {
+                        style = display::font::style_from_marker_code(code).unwrap_or(style);
+                    }
+                    continue;
+                }
+                let face = custom_face(self.source, size, weight, style)?;
+                let metric = self.metric_for_char(face, ch)?;
+                self.draw_glyph_bitmap(fb, face, metric, fixed_round(pen), baseline_y)?;
+                pen += i32::from(metric.advance_fp);
+                if ui::reading::closes_word_gap(text.as_bytes(), offset + index) {
+                    let slack = per_gap + i16::from(remainder > 0);
+                    remainder = (remainder - 1).max(0);
+                    pen += i32::from(slack) << 4;
+                }
             }
-        });
-        completed.then_some(cursor_x)
+            offset += run.len();
+        }
+        Some(fixed_round(pen))
     }
 
     /// `draw_styled_line` for a line holding inline images: the style
@@ -736,6 +772,24 @@ where
             }
         }
         ink.width()
+    }
+
+    /// `ui::reading::hanging_overhang` in this face: the pixels the line's
+    /// last mark hangs past the wrap limit when the line is justified.
+    fn hanging_overhang(
+        &mut self,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        default_style: FontStyle,
+    ) -> i16 {
+        let Some((ch, style)) = ui::reading::hanging_tail(text, default_style) else {
+            return 0;
+        };
+        let advance = custom_face(self.source, size, weight, style)
+            .and_then(|face| self.metric_for_char(face, ch))
+            .map_or(0, |metric| fixed_round(metric.advance_fp as i32));
+        ui::reading::hanging_overhang_for_advance(ch, advance)
     }
 
     fn styled_ink_width(

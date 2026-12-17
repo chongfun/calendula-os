@@ -63,11 +63,11 @@ pub fn rebuild_page_index(library: &mut ReaderStore) -> (PageIndexCursor, bool) 
     let mut overflowed = false;
     for index in 0..library.block_count {
         let placement = cursor.place_next_block(library, index);
-        let spine = library.block_spine.get(index).copied().unwrap_or(0);
+        let block_spine = &library.block_spine;
         apply_block_placement(
             placement,
             index,
-            spine,
+            |block| block_spine.get(block).copied().unwrap_or(0),
             &mut library.pages,
             &mut library.page_spine,
             &mut library.page_count,
@@ -120,65 +120,49 @@ pub fn rebuild_toc_page_targets(library: &mut ReaderStore) {
 }
 
 /// Mirror the block just appended into the page index through the shared
-/// incremental cursor — O(1) per line, the streaming counterpart of
-/// [`rebuild_page_index`].
-///
-/// Exists so the three fields a placement touches (`pages`, `page_spine`,
-/// `page_count`) stay inside this crate: a caller that borrows all three at once
-/// can leave the index describing a different arena than the one it holds.
-/// Returns whether the page records overflowed their capacity.
+/// cursor, and preserve the latched overflow state across appends. A page
+/// the block opens takes its offset from the page's first line, which is an
+/// earlier line when the block pulled lines along.
 pub fn place_appended_block(
     library: &mut ReaderStore,
     cursor: &mut PageIndexCursor,
     index: usize,
+    already_overflowed: bool,
 ) -> bool {
     let placement = cursor.place_next_block(library, index);
-    let spine = library.block_spine.get(index).copied().unwrap_or(0);
-    let mut overflowed = false;
+    let block_spine = &library.block_spine;
+    let mut overflowed = already_overflowed;
+    let before = library.page_count;
     apply_block_placement(
         placement,
         index,
-        spine,
+        |block| block_spine.get(block).copied().unwrap_or(0),
         &mut library.pages,
         &mut library.page_spine,
         &mut library.page_count,
         &mut overflowed,
     );
+    if library.page_count > before {
+        let first = library.pages[library.page_count - 1].first_block as usize;
+        let offset = library.block_offset.get(first).copied().unwrap_or(0);
+        library.set_last_page_offset(offset);
+    }
     overflowed
 }
 
-/// Re-place just the last block after `mark_last_block_paragraph_end` grew it.
-/// The gap it grew by is not ink, so the block stays on its page and what
-/// moves is the running `y` the next block is placed against; the decision is
-/// re-taken all the same, and a `NewPage` answer is mirrored into the records
-/// as a full rebuild would arrive at it. Returns whether the records
-/// overflowed.
+/// Place the last block again after `mark_last_block_paragraph_end` grew it.
+/// A changed placement (the mark made the block a widow) rebuilds the page
+/// index with the full walk and adopts its cursor. Returns whether the
+/// rebuilt records overflowed, or `None` when nothing was rebuilt.
 pub fn replace_last_block(
     library: &mut ReaderStore,
     cursor: &mut PageIndexCursor,
     index: usize,
-) -> bool {
-    let placement = cursor.replace_last_block(library, index);
-    if placement != ui::reading::BlockPlacement::NewPage {
-        return false;
+) -> Option<bool> {
+    if !cursor.replace_last_block(library, index) {
+        return None;
     }
-    let spine = library.block_spine.get(index).copied().unwrap_or(0);
-    let mut overflowed = false;
-    let before = library.page_count;
-    ui::reading::apply_last_block_move(
-        index,
-        spine,
-        &mut library.pages,
-        &mut library.page_spine,
-        &mut library.page_count,
-        &mut overflowed,
-    );
-    // The move can open a page, and the moved block is the only thing on it,
-    // so that is where the page opens. The walk that sets offsets as pages
-    // open has already been past this one.
-    if library.page_count > before {
-        let offset = library.block_offset.get(index).copied().unwrap_or(0);
-        library.set_last_page_offset(offset);
-    }
-    overflowed
+    let (rebuilt, overflowed) = rebuild_page_index(library);
+    *cursor = rebuilt;
+    Some(overflowed)
 }

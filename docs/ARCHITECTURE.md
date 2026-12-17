@@ -1109,6 +1109,37 @@ the reader layout config (bit 15, zero for justified), so switching it
 rebuilds books, and caches built before the setting existed stay valid under
 Justified.
 
+A body paragraph opens with a first-line indent unless it follows a heading, a
+block quote or a scene break. Then it opens flush left
+(`ui::reading::suppresses_following_indent`). A scene break is a centered
+paragraph of marks alone, with no letter or digit and no image
+(`is_scene_break_text`), so the rule needs no list of ornaments. The line
+builder asks the question of the block it stored last, wraps the opening line
+at the full measure and clears the stored paragraph-start flag. A section's
+first block therefore draws with its stored indent decision without consulting
+the section before it: flush left only when the stored flag suppresses the
+indent. The builder remembers the answer across a section flush. Host fixtures
+that hold whole paragraphs get the same answer from
+`block_first_line_indent`. Layout v29 retires caches built before the rule.
+
+A justified line that ends in a light mark hangs it past the wrap limit, so
+the right edge of the text reads as straight. A period, a comma or a hyphen
+hangs by three quarters of its advance and a closing quote by half
+(`hanging_overhang_for_advance`). The cap is `MAX_HANGING_OVERHANG`, which
+equals `READER_WRAP_SAFETY` (4 px). The wrap limit sits that far inside the
+page box, so hung ink stays inside the box on both panels and in both
+orientations. The built-in word-by-word draw also measures its rounded run
+positions: if they would overrun the box, it draws with a continuous
+fixed-point pen instead. SD-font justification always retains that pen,
+including across spaces, style changes and inline images. A line that ends
+in an inline image hangs nothing. The rule belongs to drawing alone
+(`hung_justify_extra`). Wrap points do not move, and
+the builder still judges a line by `justify_extra`, so the lines it calls
+justified are the lines the page justifies. Every draw path applies the rule:
+the stored-line path, the inline-image path, the whole-paragraph path the
+host fixtures use, and the SD font paths in `storage::custom_font`, which
+measure the mark in their own face.
+
 The firmware still ships one built-in catalog entry as a fallback, but the
 board I/O task owns the shared SPI bus while it scans FAT16/FAT32
 microSD cards for EPUBs under `/books` and then the card root. X4 SD pins are
@@ -1201,6 +1232,35 @@ so a page record is drawable by construction. Layout v20 retired indexes from
 before the cursor followed it, which had charged the gap and placed such a
 heading a page late. Layout v21 retires lines measured with a Regular fallback
 for unknown style-marker codes, since drawing retains the running face.
+
+A block that overflows can take blocks from the foot of the page along, so the
+page ends early (`BlockPlacement::NewPage { pulled }`). There are three cases.
+An orphan: the block continues a paragraph whose opening line is the last on
+the page, and that line moves too. A widow: the block is a paragraph's last
+line, and the line before it moves too, unless that would leave the
+paragraph's opening line alone. A stranded heading: heading lines at the foot
+of the page, after those moves, go with the text they introduce. The moved
+blocks and the new one must fit a fresh page, and the page that closes must
+keep a block that is not a heading, or nothing moves. A forced break moves
+nothing. Only single lines of body or quote text count as paragraph lines, so
+a host fixture's whole-paragraph blocks are moved only as the text under a
+heading. A figure's caption is stored as an ordinary paragraph, so no rule
+keeps it with its image.
+
+The cursor decides this as it places the block and does not read later blocks. The
+build stays incremental: a page is final once the next page opens, so a
+section still seals at a page boundary, and a walk of one section's blocks
+arrives at the records the build wrote. A pull does
+not cross a section start, because the page that closes is always in the same
+arena as the block that closes it. A page takes its offset from its first
+block (`layout::place_appended_block`), which is an earlier line after a pull.
+One input arrives late. The builder marks a paragraph's end after the line is
+placed when the paragraph ends on an empty line in hand. That mark can make
+the placed line a widow, so `PageIndexCursor::replace_last_block` decides
+again from the state it kept, and a changed answer rebuilds the
+section's page index with the full walk. If the line was carried into a new
+section before the mark arrived, the line before it is already sealed and the
+widow stays. Layout v29 retires indexes from before these rules.
 
 Each section header carries a `font_config` that packs `READER_LAYOUT_VERSION`
 with the type size and spacing it was paginated under. A loaded section whose

@@ -4583,6 +4583,10 @@ struct LibraryBlockSink<
     pub(crate) hyphen_run: u8,
     pub(crate) line_hyphenated: bool,
     pub(crate) line_unindented: bool,
+    /// Whether the block before the arena's first sets the paragraph after
+    /// it flush left (`ui::reading::suppresses_following_indent`). That
+    /// block is in a section already written, so a flush records the answer.
+    flush_left_after_written: bool,
     stopped: bool,
     target_pages: usize,
     generate_toc_from_headings: bool,
@@ -4662,6 +4666,7 @@ where
             hyphen_run: 0,
             line_hyphenated: false,
             line_unindented: false,
+            flush_left_after_written: false,
             stopped: false,
             target_pages,
             generate_toc_from_headings,
@@ -4818,19 +4823,37 @@ where
                     .get(self.library.block_count().wrapping_sub(1))
                     .copied()
                     .unwrap_or(true))
+            && !self.follows_indent_suppressor()
+    }
+
+    /// Whether the line in hand follows a heading, a block quote or a scene
+    /// break, after which a paragraph opens flush left. Asked of the stored
+    /// block the page will ask (`ui::reading::block_first_line_indent`), so
+    /// the wrap and the drawing agree.
+    fn follows_indent_suppressor(&self) -> bool {
+        match self.library.block_count().checked_sub(1) {
+            Some(last) => ui::reading::suppresses_following_indent(&*self.library, last),
+            None => self.flush_left_after_written,
+        }
+    }
+
+    /// Records, before the arena gives up block `last` and those before it,
+    /// what [`Self::follows_indent_suppressor`] will need of it.
+    fn remember_written_tail(&mut self, last: usize) {
+        self.flush_left_after_written =
+            ui::reading::suppresses_following_indent(&*self.library, last);
     }
 
     /// Mirror the block just appended (at `block_count - 1`) into the page
     /// index through the shared incremental cursor — O(1) per line.
     fn note_block_appended(&mut self) {
         let index = self.library.block_count() - 1;
-        let pages_before = self.library.page_count();
-        self.page_overflowed |=
-            layout::place_appended_block(self.library, &mut self.page_cursor, index);
-        if self.library.page_count() > pages_before {
-            // Set anchor offset for the newly opened page.
-            self.library.set_last_page_offset(self.line_offset);
-        }
+        self.page_overflowed = layout::place_appended_block(
+            self.library,
+            &mut self.page_cursor,
+            index,
+            self.page_overflowed,
+        );
     }
 
     /// Take `source_len` bytes of a word into the line in progress, and the
@@ -4849,14 +4872,15 @@ where
             .min(self.block_len);
     }
 
-    /// Bounded fix-up for `mark_last_block_paragraph_end`: the mark grows
-    /// the last block by its trailing paragraph gap after placement, so
-    /// re-place just that block. The gap is not charged against the page
-    /// edge, so the block stays put and the running `y` moves; a `NewPage`
-    /// answer is still mirrored, exactly as a full rebuild would.
+    /// Place the last block again after `mark_last_block_paragraph_end`
+    /// grows it by its paragraph gap. A mark that makes the block a widow
+    /// rebuilds the page index.
     fn note_last_block_grew(&mut self, index: usize) {
-        self.page_overflowed |=
-            layout::replace_last_block(self.library, &mut self.page_cursor, index);
+        if let Some(overflowed) =
+            layout::replace_last_block(self.library, &mut self.page_cursor, index)
+        {
+            self.page_overflowed = overflowed;
+        }
     }
 
     fn reset_page_cursor(&mut self) {
@@ -4872,6 +4896,9 @@ where
     fn flush_section(&mut self, partial: bool, carry_incomplete: bool) -> bool {
         self.window.forget_lines();
         if self.library.block_count() == 0 || self.library.page_count() == 0 {
+            if let Some(last) = self.library.block_count().checked_sub(1) {
+                self.remember_written_tail(last);
+            }
             self.library.clear_lines();
             self.reset_page_cursor();
             return true;
@@ -4944,6 +4971,7 @@ where
                 if let Some(tail) = trimmed {
                     self.library.restore_trimmed(tail);
                 }
+                self.remember_written_tail(cut - 1);
                 self.library.carry_last_page(cut);
                 // Full rebuild on the carry path: the carried blocks were
                 // rebased, so re-derive the page records and adopt the
@@ -4953,6 +4981,7 @@ where
                 self.page_overflowed = overflowed;
             }
             None => {
+                self.remember_written_tail(full_blocks - 1);
                 self.library.clear_lines();
                 self.reset_page_cursor();
             }
@@ -6254,9 +6283,8 @@ where
             let changed = count > 0 && !sink.library.block_paragraph_end[count - 1];
             sink.library.mark_last_block_paragraph_end();
             if changed {
-                // Height-only change: the trailing paragraph gap grew the
-                // last block after it was placed, so re-place just that
-                // block instead of rebuilding the whole page index.
+                // The mark grew the last block after it was placed and
+                // may have made it a widow, so place that block again.
                 sink.note_last_block_grew(count - 1);
             }
         }
@@ -6267,6 +6295,10 @@ where
     let role = sink.line_role;
     let align = sink.line_align;
     let style = layout::opening_line_style(line.as_str());
+    // Asked before the push, which may flush the block it asks about.
+    let flush_left = matches!(role, TextRole::Body)
+        && matches!(align, TextAlign::Left | TextAlign::Justify)
+        && sink.follows_indent_suppressor();
     if sink.generate_toc_from_headings
         && !sink.generated_toc_for_spine
         && matches!(
@@ -6314,7 +6346,8 @@ where
             proto::anchor::ContentAnchor::at(sink.spine_index, sink.line_offset),
         );
     }
-    if pushed && sink.library.block_count() > appended_from {
+    let appended = pushed && sink.library.block_count() > appended_from;
+    if appended {
         // The line's images mark the record before the page cursor
         // measures it: a line holding images is taller.
         if sink.line_image_height > 0 {
@@ -6325,8 +6358,10 @@ where
         // only an actual append advances the page cursor.
         sink.note_block_appended();
     }
-    if sink.line_unindented {
-        if pushed {
+    if sink.line_unindented || flush_left {
+        // Only a line that was stored: after a push that stored nothing the
+        // last block is an earlier line.
+        if appended {
             sink.library.mark_last_block_unindented();
         }
         sink.line_unindented = false;

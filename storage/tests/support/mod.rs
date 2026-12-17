@@ -56,6 +56,7 @@ type MagicReadArm = Option<([u8; 4], u32)>;
 pub struct Disk {
     bytes: Rc<RefCell<Vec<u8>>>,
     writes: Rc<Cell<u64>>,
+    section_header_writes: Rc<Cell<u64>>,
     refuse_writes: Rc<Cell<u32>>,
     fail_after: Rc<Cell<Option<u32>>>,
     land_failing: Rc<Cell<bool>>,
@@ -74,6 +75,11 @@ impl Disk {
     /// rebuilt without relying on log lines.
     pub fn writes(&self) -> u64 {
         self.writes.get()
+    }
+
+    /// Writes of a section-cache header, not book-index or progress writes.
+    pub fn section_header_writes(&self) -> u64 {
+        self.section_header_writes.get()
     }
 
     /// Refuse the next `count` write commands, landing nothing, as a card
@@ -193,6 +199,22 @@ impl BlockDevice for Disk {
     }
 
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), DiskError> {
+        // Section and book caches share a magic. Only section headers
+        // encode the fixed viewport here, alongside live block/page counts.
+        let headers = blocks
+            .iter()
+            .filter(|block| {
+                proto::cache::decode_section_v2_header(&block.contents).is_ok_and(|header| {
+                    header.viewport_width == 800
+                        && header.viewport_height == 480
+                        && header.source_size > 0
+                        && header.block_count > 0
+                        && header.page_count > 0
+                })
+            })
+            .count();
+        self.section_header_writes
+            .set(self.section_header_writes.get() + headers as u64);
         if self
             .refuse_write_magic
             .get()
@@ -268,6 +290,7 @@ impl Card {
             disk: Disk {
                 bytes: Rc::new(RefCell::new(image)),
                 writes: Rc::new(Cell::new(0)),
+                section_header_writes: Rc::new(Cell::new(0)),
                 refuse_writes: Rc::new(Cell::new(0)),
                 fail_after: Rc::new(Cell::new(None)),
                 land_failing: Rc::new(Cell::new(false)),
