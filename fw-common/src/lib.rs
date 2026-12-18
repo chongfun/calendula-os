@@ -21,6 +21,7 @@ pub mod app_desc;
 pub mod bench;
 #[cfg(feature = "bench-selftest")]
 pub mod bench_selftest;
+pub mod board;
 pub mod catalog;
 pub mod channels;
 pub mod log;
