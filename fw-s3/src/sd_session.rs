@@ -16,55 +16,11 @@ use fw_common::{
     DISPLAY_COMMANDS, POWER_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS, UPLOAD_RETURNS,
     UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
 };
-use storage::card::{CountingDevice, NoProgress, SessionProgress, StaticTime, StorageTransport};
+use storage::card::{CountingDevice, NoProgress, StaticTime, StorageTransport};
 
-pub(crate) use storage::card::SessionError as SdSessionError;
-
-// Temporary X4 Pro adapter until `board/x4_pro.rs` extraction in the next commit.
-pub(crate) trait SessionPainter {
-    fn paint(&mut self, percent: u8);
-}
-
-pub(crate) struct BusProgress<'p> {
-    painter: &'p mut dyn SessionPainter,
-}
-
-impl SessionProgress<crate::sdmmc::SdmmcBus> for BusProgress<'_> {
-    fn now_ms(&mut self) -> u64 {
-        Instant::now().as_millis()
-    }
-
-    fn report(&mut self, _device: &mut crate::sdmmc::SdmmcCard<'_>, percent: u8) {
-        self.painter.paint(percent);
-    }
-}
-
-storage::impl_transport_card!(
-    pub(crate) FwCard,
-    crate::sdmmc::SdmmcBus,
-    crate::sdmmc::SdmmcCard
-);
-
-pub(crate) fn card(bus: &mut crate::sdmmc::SdmmcBus) -> FwCard<'_, NoProgress> {
-    FwCard::new(bus)
-}
-
-pub(crate) fn card_reporting<'a>(
-    bus: &'a mut crate::sdmmc::SdmmcBus,
-    painter: &'a mut BusProgress<'a>,
-) -> FwCard<'a, BusProgress<'a>> {
-    FwCard::reporting(bus, painter)
-}
-
-pub(crate) fn bus_progress<'a>(painter: &'a mut dyn SessionPainter) -> BusProgress<'a> {
-    BusProgress { painter }
-}
-
-pub(crate) fn with_root<R>(
-    bus: &mut crate::sdmmc::SdmmcBus,
-    f: impl for<'a> FnOnce(&storage::card::Root<'a, CountingDevice<crate::sdmmc::SdmmcCard<'a>>>) -> R,
-) -> Result<R, SdSessionError> {
-    FwCard::new(bus).with_root(f)
+/// Paints progress onto a panel during a storage session (`Rescan`).
+pub(crate) trait DisplayPainter<P: ?Sized> {
+    fn paint(&mut self, panel: &mut P, percent: u8);
 }
 
 pub(crate) async fn upload_session<T: StorageTransport, F: FrontlightControl>(
