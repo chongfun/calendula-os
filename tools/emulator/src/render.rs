@@ -341,6 +341,7 @@ mod tests {
                 request_tag: 0,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         state.view = app_core::AppView::Chapters;

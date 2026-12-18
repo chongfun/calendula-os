@@ -19,13 +19,13 @@ advance_ms = 40
 [[steps]]
 touch = "down"
 x = 220
-y = 380
+y = 350
 advance_ms = 100
 
 [[steps]]
 touch = "up"
 x = 220
-y = 380
+y = 350
 advance_ms = 40
 
 # Tap landscape left rail slot 0 (Back -> Home)

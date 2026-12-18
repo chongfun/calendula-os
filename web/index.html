@@ -674,8 +674,11 @@
   const BTN = { power: 0, back: 1, ok: 2, prev: 3, next: 4, pagePrev: 5, pageNext: 6 };
   const SAVE_KEY = board + "-progress-v1";
   // Each book's own reading place, kept apart from SAVE_KEY so a save from
-  // before places existed still restores.
-  const PLACES_KEY = board + "-places-v1";
+  // before places existed still restores. `-places-v2` stores source stream
+  // offsets (and tagged pending v1 indices); `-places-v1` is read once when
+  // `-places-v2` is absent and never overwritten, preserving rollback saves.
+  const PLACES_KEY = board + "-places-v2";
+  const LEGACY_PLACES_KEY = board + "-places-v1";
   const ORIENTATION_BUTTONS_TOP = 1;
   const ORIENTATION_PORTRAIT_LEFT = 2;
   const ORIENTATION_PORTRAIT_RIGHT = 3;
@@ -824,14 +827,30 @@
 
   // Restore each book's reading place, then the shelf position, saved by a
   // previous visit. The emulator drops any place it cannot use.
+  let restoredV2Places = false;
   try {
     const places = JSON.parse(localStorage.getItem(PLACES_KEY));
     if (Array.isArray(places)) {
+      restoredV2Places = true;
       places.forEach((anchor, index) => {
-        if (Number.isInteger(anchor) && anchor >= 0) wasm.x4_restore_place(index, anchor);
+        if (Number.isInteger(anchor) && anchor >= 0 && anchor <= 0xFFFFFFFF) {
+          wasm.x4_restore_place(index, anchor);
+        }
       });
     }
-  } catch (_) { /* no places yet */ }
+  } catch (_) { /* no v2 places yet */ }
+  if (!restoredV2Places && typeof wasm.x4_restore_legacy_place === "function") {
+    try {
+      const legacyPlaces = JSON.parse(localStorage.getItem(LEGACY_PLACES_KEY));
+      if (Array.isArray(legacyPlaces)) {
+        legacyPlaces.forEach((block, index) => {
+          if (Number.isInteger(block) && block >= 0 && block <= 0xFFFF) {
+            wasm.x4_restore_legacy_place(index, block);
+          }
+        });
+      }
+    } catch (_) { /* no legacy places yet */ }
+  }
   try {
     const saved = JSON.parse(localStorage.getItem(SAVE_KEY));
     if (Array.isArray(saved) && saved.length >= 8 && saved.length <= 11) {

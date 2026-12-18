@@ -1246,7 +1246,13 @@ impl Emulator {
             display::font::LineSpacing::Relaxed => 12,
         };
         let orient_num = if portrait { 10 } else { 9 };
-        (size_num * space_num * orient_num).max(1)
+        // Count margins in tenths. Narrow does not change the count.
+        let margins_num = match ts.margins {
+            display::font::Margins::Narrow => 10,
+            display::font::Margins::Book => 11,
+            display::font::Margins::Wide => 12,
+        };
+        (size_num * space_num * orient_num * margins_num / 10).max(1)
     }
 
     fn record_loaded_layout(
@@ -1342,6 +1348,7 @@ impl Emulator {
                     family: pending.rollback.font_family,
                     alignment: pending.rollback.alignment,
                     suppress_images: pending.rollback.image_mode == app_core::ImageMode::Suppress,
+                    margins: pending.rollback.margins,
                 };
                 let source_scale = Self::relayout_scale_num(
                     source_ts,
@@ -1414,6 +1421,7 @@ impl Emulator {
             request_tag: pending.request_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
     }
 
@@ -3017,6 +3025,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         assert_eq!(
@@ -4958,6 +4967,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         one.input(Button::Confirm);
         one.input(Button::Confirm);
@@ -5002,6 +5012,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         ten.input(Button::Confirm);
         ten.input(Button::Confirm);
@@ -5313,6 +5324,7 @@ mod tests {
             request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_touch_hit_map_invariants(&emu, "Reading bare portrait");
 
@@ -5405,6 +5417,7 @@ mod tests {
             request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let land_hub_btn = find_target_rect(
             &emu,
@@ -5601,6 +5614,7 @@ mod tests {
             request_tag: emu.sd_open_pending.expect("open pending").1,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_open = find_target_rect(
             &emu,
@@ -5638,6 +5652,7 @@ mod tests {
             request_tag: jump_tag.wrapping_add(1),
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         emu.sync_event(app_core::SyncEvent::Connected([192, 168, 1, 2]));
         emu.set_input_model(UiInputModel::BezelKeys);
@@ -5660,6 +5675,7 @@ mod tests {
             request_tag: jump_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(!emu.touch_open_pending());
         assert_eq!(emu.refresh_count(), r_before_jump + 1);
@@ -5758,6 +5774,7 @@ mod tests {
             request_tag: retry_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(!emu.touch_open_pending());
         assert_eq!(emu.state().chapter, 2);
@@ -5796,6 +5813,7 @@ mod tests {
             request_tag: prev_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         // Sleep cancels an optimistic jump, and its late reply cannot settle
@@ -5835,6 +5853,7 @@ mod tests {
             request_tag: canceled_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         let r_loading = emu.refresh_count();
         emu.library_event(late);
@@ -5867,6 +5886,7 @@ mod tests {
             request_tag: prev_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.refresh_count(), r_loading);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
@@ -5884,6 +5904,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
         let r_settled = emu.refresh_count();
@@ -5902,6 +5923,7 @@ mod tests {
             request_tag: prev_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.refresh_count(), r_settled);
         assert_eq!(emu.state().chapter, origin.chapter);
@@ -5941,6 +5963,7 @@ mod tests {
             request_tag: contents_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::OriginRestored,
+            layout_stamp: None,
         });
         assert!(emu.pending_touch_jump().is_none());
         assert_eq!(emu.state().view, AppView::Reading);
@@ -6006,6 +6029,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         // A refused cross-book open restores the actual prior book/view,
@@ -6059,6 +6083,7 @@ mod tests {
             request_tag: tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         // 1. Unreadable Hub jump -> Home -> Retry -> BookOpenUnreadable clears Loading to Error so Home works.
@@ -6120,6 +6145,7 @@ mod tests {
             request_tag: tag2,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_open = find_target_rect(
             &emu,
@@ -6175,6 +6201,7 @@ mod tests {
             request_tag: cancelled_open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.refresh_count(), r_home);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Loading);
@@ -6229,6 +6256,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         emu.set_input_model(UiInputModel::TouchFirst);
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
@@ -6498,6 +6526,7 @@ mod tests {
                 request_tag: open_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             assert_eq!(emu.state().view, AppView::Reading);
             assert_eq!(emu.state().orientation, orientation);
@@ -6542,13 +6571,33 @@ mod tests {
                             value: SettingValue::FontSize(FontSize::Medium),
                         })
             }));
-            // Tapping non-actionable sheet area (header left of Close, active segment) produces 0 refreshes.
+            // Tapping non-actionable sheet area (the title left of the Settings link, an active
+            // segment) produces 0 refreshes.
             let close_b = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            let link_b = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+            assert!(
+                link_b.x + link_b.w <= close_b.x,
+                "the link sits left of Close"
+            );
+            // Medium is the active size, between the Small and Large targets.
+            let small_b = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Small),
+            );
+            let large_b = find_setting_rect(
+                &emu,
+                SettingKey::FontSize,
+                SettingValue::FontSize(FontSize::Large),
+            );
             let fw = emu.framebuffer().frame_width() as u16;
             let r_noop = emu.refresh_count();
             for (sx, sy) in [
-                (close_b.x.saturating_sub(40), close_b.y + close_b.h / 2),
-                (close_b.x.saturating_sub(24), close_b.y + close_b.h + 24),
+                (link_b.x.saturating_sub(40), link_b.y + link_b.h / 2),
+                (
+                    (small_b.x + large_b.x + large_b.w) / 2,
+                    small_b.y + small_b.h / 2,
+                ),
             ] {
                 emu.touch_down(sx, sy, clock, None);
                 clock += 40;
@@ -6689,6 +6738,7 @@ mod tests {
                 request_tag: return_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             assert_eq!(emu.state().view, AppView::Reading);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
@@ -6803,6 +6853,7 @@ mod tests {
                     request_tag: open_tag,
                     place_pending: false,
                     jump_landing: app_core::JumpLanding::Chosen,
+                    layout_stamp: None,
                 });
                 assert_eq!(emu.state().view, AppView::Reading);
                 assert_eq!(emu.state().chapter, 1);
@@ -6903,6 +6954,7 @@ mod tests {
                     request_tag: return_tag,
                     place_pending: false,
                     jump_landing: app_core::JumpLanding::Chosen,
+                    layout_stamp: None,
                 });
                 assert_eq!(emu.state().view, AppView::Reading);
                 assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
@@ -7185,6 +7237,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         let hub_btn =
@@ -7227,6 +7280,7 @@ mod tests {
             request_tag: reopen_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.state().page, large_page);
         assert_eq!(emu.state().sd_total_pages, 0);
@@ -7247,6 +7301,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.state().sd_total_pages, large_total);
         assert!(matches!(
@@ -7299,6 +7354,7 @@ mod tests {
             request_tag: tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(matches!(
             emu.canonical_place.get(&book_id),
@@ -7317,6 +7373,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(matches!(
             emu.canonical_place.get(&book_id),
@@ -7363,6 +7420,7 @@ mod tests {
                 request_tag: tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             if !complete {
                 assert!(matches!(
@@ -7382,6 +7440,7 @@ mod tests {
                     request_tag: 0,
                     place_pending: false,
                     jump_landing: app_core::JumpLanding::Chosen,
+                    layout_stamp: None,
                 });
             }
             assert!(matches!(
@@ -7420,6 +7479,7 @@ mod tests {
             request_tag: tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.state().sd_total_pages, 0);
         assert!(matches!(
@@ -7506,6 +7566,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         emu_partial.library_event(LibraryEvent::Loaded {
             book_id,
@@ -7520,6 +7581,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(
             emu_partial
@@ -7568,6 +7630,7 @@ mod tests {
             request_tag: open_tag_g,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         emu_partial_grow.library_event(LibraryEvent::Loaded {
             book_id: book_g,
@@ -7582,6 +7645,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(
             emu_partial_grow
@@ -7614,6 +7678,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(emu_partial_grow
             .layout_pages
@@ -7668,6 +7733,7 @@ mod tests {
             request_tag: open_tag_c,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_c = find_target_rect(
             &emu_partial_clamp,
@@ -7726,6 +7792,7 @@ mod tests {
             request_tag: open_tag2,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(!emu_partial_uncached.layout_pages.contains_key(&(
             emu_partial_uncached.state().book_id,
@@ -7813,6 +7880,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         let hub_btn =
@@ -7858,6 +7926,7 @@ mod tests {
             request_tag: pending_tag,
             place_pending: true,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.pending_reader_reply(), Some((book_id, pending_tag)));
         assert!(emu.state().touch_relayout_pending);
@@ -7908,6 +7977,7 @@ mod tests {
             request_tag: pending_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.refresh_count(), r_before + 2);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
@@ -7987,6 +8057,7 @@ mod tests {
             request_tag: reopen_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_btn =
             find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
@@ -8050,6 +8121,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.state().view, AppView::Reading);
         assert_eq!(emu.state().chapter, 135);
@@ -8113,6 +8185,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
 
         let hub_btn =
@@ -8232,6 +8305,7 @@ mod tests {
                 request_tag: tag_p,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             emu_p.home_tap();
             let settings_p = find_target_rect(&emu_p, UiAction::OpenView(AppView::Settings));
@@ -8261,6 +8335,7 @@ mod tests {
                 request_tag: tag_re,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             let hub_p = find_target_rect(
                 &emu_p,
@@ -8319,6 +8394,7 @@ mod tests {
             request_tag: tag_s,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_s = find_target_rect(
             &emu_scan,
@@ -8394,6 +8470,7 @@ mod tests {
             request_tag: stale_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu_scan.state().font_size, FontSize::Medium);
         assert_eq!(emu_scan.state().page, 9);
@@ -8448,6 +8525,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
         tap_center(&mut emu, hub, &mut clock);
@@ -8508,6 +8586,7 @@ mod tests {
             request_tag: open_g,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_g = find_target_rect(
             &emu_grow,
@@ -8538,6 +8617,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu_grow.state().page, 52);
         let med_g = find_setting_rect(
@@ -8588,6 +8668,7 @@ mod tests {
             request_tag: open_c,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         emu_clamp.home_tap();
         let settings_c = find_target_rect(&emu_clamp, UiAction::OpenView(AppView::Settings));
@@ -8618,6 +8699,7 @@ mod tests {
             request_tag: large_open_c,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert!(matches!(
             emu_clamp.canonical_place.get(&book_c),
@@ -8691,6 +8773,7 @@ mod tests {
             request_tag: open_ch,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let mut updated_ch = [0u16; app_core::MAX_SD_CHAPTERS];
         updated_ch[1] = 10;
@@ -8708,6 +8791,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let base_ch = emu_ch.base_layout_pages.get(&book_ch).unwrap().1;
         assert_eq!(base_ch[1], 10);
@@ -8746,6 +8830,7 @@ mod tests {
             request_tag: open_u,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_u = find_target_rect(
             &emu_unk,
@@ -8826,6 +8911,7 @@ mod tests {
             request_tag: open_m,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_m = find_target_rect(
             &emu_many,
@@ -8879,6 +8965,7 @@ mod tests {
             request_tag: open_r,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub_r = find_target_rect(
             &emu_rt,
@@ -8910,6 +8997,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let med_r = find_setting_rect(
             &emu_rt,
@@ -8962,6 +9050,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
         tap_center(&mut emu, hub, &mut clock);
@@ -8990,6 +9079,7 @@ mod tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         assert_eq!(emu.state().page, 20);
         // Switch back to Medium (16 pages), then return to Large:
@@ -9052,6 +9142,7 @@ mod tests {
             request_tag: open_tag,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         });
         let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
         tap_center(&mut emu, hub, &mut clock);
@@ -9150,6 +9241,7 @@ mod tests {
                 request_tag: open_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             assert_eq!(emu.state().view, AppView::Reading);
             assert_eq!(emu.state().chapter, 1);
@@ -9446,6 +9538,7 @@ mod tests {
                 request_tag: open_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             assert_eq!(emu.state().view, AppView::Reading);
 
@@ -9811,6 +9904,7 @@ mod tests {
                 request_tag: open_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
             assert_eq!(emu.state().view, AppView::Reading);
 
@@ -10046,6 +10140,7 @@ mod tests {
                 request_tag: 0,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
 
             let press = |emu: &mut Emulator, logical: Button| {
@@ -10074,6 +10169,7 @@ mod tests {
                     current_chapter: emu.state().chapter,
                     chapter_pages,
                     chapter_subsections,
+                    layout_stamp: None,
                 });
             };
             enter_chapters(&mut emu);
@@ -10359,6 +10455,7 @@ mod tests {
                 request_tag: 0,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
 
             let press = |emu: &mut Emulator, logical: Button| {
@@ -10387,6 +10484,7 @@ mod tests {
                     current_chapter: emu.state().chapter,
                     chapter_pages,
                     chapter_subsections,
+                    layout_stamp: None,
                 });
             };
 
@@ -10559,6 +10657,7 @@ mod tests {
                 request_tag: 0,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             });
 
             enter_chapters(&mut emu);
@@ -10790,35 +10889,46 @@ mod tests {
             DisplayOrientation::LandscapeButtonsBottom
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 9);
+        assert_landscape_footer(&emu, 7, 10);
         let top_row_typeface = row_pixels(&emu, 0);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 9);
+        assert_landscape_footer(&emu, 8, 10);
         let bottom_row_front_buttons = row_pixels(&emu, 7);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_landscape_footer(&emu, 9, 10);
         let bottom_row_images = row_pixels(&emu, 7);
         assert_ne!(
             bottom_row_images, bottom_row_front_buttons,
             "stepping to row 8 must scroll to reveal Images"
         );
 
-        // Wraparound forward (8 -> 0) and backward (0 -> 8).
+        // Margins is the last row.
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
+        let bottom_row_margins = row_pixels(&emu, 7);
+        assert_ne!(
+            bottom_row_margins, bottom_row_images,
+            "stepping to row 9 must scroll to reveal Margins"
+        );
+
+        // Wraparound forward (9 -> 0) and backward (0 -> 9).
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 9);
+        assert_landscape_footer(&emu, 1, 10);
         assert_eq!(row_pixels(&emu, 0), top_row_typeface);
 
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
-        assert_eq!(row_pixels(&emu, 7), bottom_row_images);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
+        assert_eq!(row_pixels(&emu, 7), bottom_row_margins);
 
         // Move back to Orientation (row 6) -> LandscapeButtonsTop.
+        press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         assert_eq!(emu.state().selection, 6);
@@ -10828,24 +10938,29 @@ mod tests {
             DisplayOrientation::LandscapeButtonsTop
         );
         assert_eq!(emu.state().selection, 6);
-        assert_landscape_footer(&emu, 7, 9);
+        assert_landscape_footer(&emu, 7, 10);
 
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 7);
-        assert_landscape_footer(&emu, 8, 9);
+        assert_landscape_footer(&emu, 8, 10);
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_landscape_footer(&emu, 9, 10);
+
+        press(&mut emu, Button::Next);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
 
         // Wraparound in LandscapeButtonsTop.
         press(&mut emu, Button::Next);
         assert_eq!(emu.state().selection, 0);
-        assert_landscape_footer(&emu, 1, 9);
+        assert_landscape_footer(&emu, 1, 10);
         press(&mut emu, Button::Previous);
-        assert_eq!(emu.state().selection, 8);
-        assert_landscape_footer(&emu, 9, 9);
+        assert_eq!(emu.state().selection, 9);
+        assert_landscape_footer(&emu, 10, 10);
 
         // Rotate back to PortraitButtonsLeft and verify indicator is omitted.
+        press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         press(&mut emu, Button::Previous);
         assert_eq!(emu.state().selection, 6);

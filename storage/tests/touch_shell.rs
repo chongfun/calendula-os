@@ -785,6 +785,7 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
         request_tag: 0,
         place_pending: true,
         jump_landing: app_core::JumpLanding::Chosen,
+        layout_stamp: None,
     };
     device.app = device
         .app
@@ -840,6 +841,7 @@ fn touch_hub_pending_place_resolution_sync_refusal_and_unavailable_toc() {
         request_tag: 0,
         place_pending: false,
         jump_landing: app_core::JumpLanding::Chosen,
+        layout_stamp: None,
     };
     device.app = device
         .app

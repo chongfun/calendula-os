@@ -248,6 +248,28 @@ impl Alignment {
     }
 }
 
+/// The reading page's side margins, behind the Margins setting. `Narrow`
+/// is an 8-pixel inset and the default. `Book` and `Wide` move both text
+/// edges in for a shorter line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Margins {
+    #[default]
+    Narrow,
+    Book,
+    Wide,
+}
+
+impl Margins {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Narrow),
+            1 => Some(Self::Book),
+            2 => Some(Self::Wide),
+            _ => None,
+        }
+    }
+}
+
 /// The reader type settings that change page layout. Carried from the app
 /// reducer through storage commands into the cache build, so pagination,
 /// cached sections, and drawing always agree on one set.
@@ -259,6 +281,7 @@ pub struct TypeSettings {
     pub family: FontFamily,
     pub alignment: Alignment,
     pub suppress_images: bool,
+    pub margins: Margins,
 }
 
 impl TypeSettings {
@@ -269,6 +292,7 @@ impl TypeSettings {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: Margins::Narrow,
     };
 }
 

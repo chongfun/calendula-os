@@ -18,6 +18,19 @@ pub const fn unpack_alignment_and_image_mode(byte: u8) -> (u8, u8) {
     (byte & 1, (byte >> 1) & 3)
 }
 
+/// Adds the reading margins (bits 3..=4) to the packed `alignment` byte of
+/// [`AppStateRecord`]. Earlier firmware writes 0 there, which is `Narrow`,
+/// the inset it draws with. `1` is `Book` and `2` is `Wide`.
+pub const fn pack_margins(byte: u8, margins: u8) -> u8 {
+    (byte & !(3 << 3)) | ((margins & 3) << 3)
+}
+
+/// Reads the reading margins from the packed `alignment` byte of
+/// [`AppStateRecord`].
+pub const fn unpack_margins(byte: u8) -> u8 {
+    (byte >> 3) & 3
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppStateRecord {
     pub book_id: u32,
@@ -547,7 +560,9 @@ pub struct PlacePage {
 /// zero when none is in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageLayout {
-    pub font_config: u16,
+    /// The high 16 bits are zero under Narrow margins. The record keeps
+    /// them in the byte that flags the page, above the flag.
+    pub font_config: u32,
     pub custom_font_identity: u64,
 }
 
@@ -562,6 +577,9 @@ impl PlaceRecord {
     const V1_VERSION: u8 = 1;
     const CHECKSUM_AT: usize = 52;
     const V1_CHECKSUM_AT: usize = 37;
+    /// The largest value the config's high half can take in the seven bits
+    /// above the page flag.
+    const CONFIG_HIGH_MAX: u32 = 0x7F;
 
     pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
         let mut out = [0u8; Self::ENCODED_LEN];
@@ -578,11 +596,15 @@ impl PlaceRecord {
             out[33..35].copy_from_slice(&progression.to_le_bytes());
         }
         if let Some(position) = self.position {
-            out[35] = 1;
-            out[36..38].copy_from_slice(&position.chapter.to_le_bytes());
-            out[38..42].copy_from_slice(&position.page.to_le_bytes());
-            out[42..44].copy_from_slice(&position.layout.font_config.to_le_bytes());
-            out[44..52].copy_from_slice(&position.layout.custom_font_identity.to_le_bytes());
+            let config = position.layout.font_config;
+            debug_assert!(config >> 16 <= Self::CONFIG_HIGH_MAX);
+            if config >> 16 <= Self::CONFIG_HIGH_MAX {
+                out[35] = 1 | (((config >> 16) & Self::CONFIG_HIGH_MAX) << 1) as u8;
+                out[36..38].copy_from_slice(&position.chapter.to_le_bytes());
+                out[38..42].copy_from_slice(&position.page.to_le_bytes());
+                out[42..44].copy_from_slice(&(config as u16).to_le_bytes());
+                out[44..52].copy_from_slice(&position.layout.custom_font_identity.to_le_bytes());
+            }
         }
         let sum = checksum(&out[..Self::CHECKSUM_AT]);
         out[Self::CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
@@ -603,6 +625,10 @@ impl PlaceRecord {
     ///
     /// A version 1 record still reads, with no page: its anchor is as good as
     /// one written now, and the page-keyed fallback is lost to a move.
+    ///
+    /// Firmware from before the Margins setting reads the page only when its
+    /// flag byte is exactly 1. A page saved with side margins sets higher
+    /// bits there, so that firmware opens the book by its anchor.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < Self::V1_ENCODED_LEN
             || &bytes[..4] != Self::MAGIC
@@ -633,14 +659,15 @@ impl PlaceRecord {
                 byte_size: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
             },
             progression: (bytes[32] == 1).then(|| u16::from_le_bytes([bytes[33], bytes[34]])),
-            position: (bytes[4] == Self::VERSION && bytes[35] == 1).then(|| {
+            position: (bytes[4] == Self::VERSION && bytes[35] & 1 == 1).then(|| {
                 let mut font = [0u8; 8];
                 font.copy_from_slice(&bytes[44..52]);
                 PlacePage {
                     chapter: u16::from_le_bytes([bytes[36], bytes[37]]),
                     page: u32::from_le_bytes([bytes[38], bytes[39], bytes[40], bytes[41]]),
                     layout: PageLayout {
-                        font_config: u16::from_le_bytes([bytes[42], bytes[43]]),
+                        font_config: u32::from(u16::from_le_bytes([bytes[42], bytes[43]]))
+                            | (u32::from(bytes[35] >> 1) << 16),
                         custom_font_identity: u64::from_le_bytes(font),
                     },
                 }
@@ -1107,6 +1134,76 @@ mod tests {
             FrontlightRecord::decode(&encoded[..FrontlightRecord::ENCODED_LEN - 1]),
             None
         );
+    }
+
+    #[test]
+    fn app_state_alignment_byte_carries_margins_beside_alignment_and_image_mode() {
+        for align in 0..=1u8 {
+            for mode in 0..=2u8 {
+                for margins in 0..=2u8 {
+                    let mut rec = record();
+                    rec.alignment =
+                        pack_margins(pack_alignment_and_image_mode(align, mode), margins);
+                    let decoded = AppStateRecord::decode(&rec.encode()).expect("record decodes");
+                    assert_eq!(
+                        unpack_alignment_and_image_mode(decoded.alignment),
+                        (align, mode)
+                    );
+                    assert_eq!(unpack_margins(decoded.alignment), margins);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn app_state_records_from_before_margins_decode_as_narrow() {
+        for align in 0..=1u8 {
+            for mode in 0..=2u8 {
+                let mut rec = record();
+                rec.alignment = pack_alignment_and_image_mode(align, mode);
+                let decoded = AppStateRecord::decode(&rec.encode()).expect("record decodes");
+                assert_eq!(unpack_margins(decoded.alignment), 0);
+            }
+        }
+        // Earlier firmware repacks the byte from the two fields it knows.
+        let (align, mode) = unpack_alignment_and_image_mode(pack_margins(0b101, 2));
+        assert_eq!(pack_alignment_and_image_mode(align, mode), 0b101);
+    }
+
+    #[test]
+    fn place_record_keeps_a_page_saved_with_side_margins() {
+        let id = crate::identity::BookId::from_bytes([
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        ])
+        .unwrap();
+        let place = |font_config| PlaceRecord {
+            id,
+            anchor: crate::anchor::ContentAnchor::at(5, 1234),
+            source: PlaceSource { byte_size: 987_654 },
+            progression: None,
+            position: Some(PlacePage {
+                chapter: 3,
+                page: 45,
+                layout: PageLayout {
+                    font_config,
+                    custom_font_identity: 7,
+                },
+            }),
+        };
+
+        // A Narrow page encodes to the bytes earlier firmware writes and reads.
+        let narrow = place(0x1466).encode();
+        assert_eq!(narrow[35], 1);
+        assert_eq!(PlaceRecord::decode(&narrow), Some(place(0x1466)));
+
+        for high in [1u32, 2, 0x0A, 0x7F] {
+            let config = (high << 16) | 0x146E;
+            let bytes = place(config).encode();
+            assert_eq!(PlaceRecord::decode(&bytes), Some(place(config)));
+            // Earlier firmware takes the page only from a flag byte of 1.
+            assert_ne!(bytes[35], 1);
+            assert_eq!(bytes[35] & 1, 1);
+        }
     }
 
     #[test]

@@ -822,13 +822,14 @@ library events, restore events, orientation, refresh policy, and render requests
 from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
-(keeping C3 builds unchanged on `BezelKeys` with `RenderRequest` at 112 bytes;
-`touch-ui` builds pack `input_model`, `touch_viewport_start`, and five
-single-byte shell metadata fields `touch_return_origin`,
-`touch_home_continue`, `custom_font_available`, `touch_library_in_folder`, and
-`touch_reading_hub` (`TouchReadingHubCaps`) inside existing struct padding so
-`RenderRequest` stays 120 bytes and `LibraryEvent` carries `place_pending: bool`
-at 412 bytes while C3 stays 408 bytes,
+(keeping C3 builds on `BezelKeys` with `RenderRequest` at 120 bytes after
+adding `margins`; `touch-ui` builds pack `input_model`,
+`touch_viewport_start`, and five single-byte shell metadata fields
+`touch_return_origin`, `touch_home_continue`, `custom_font_available`,
+`touch_library_in_folder`, and `touch_reading_hub` (`TouchReadingHubCaps`)
+inside existing struct padding so `RenderRequest` stays 128 bytes and
+`LibraryEvent` carries `place_pending: bool`, `jump_landing`, and
+`layout_stamp: Option<LayoutStamp>` at 412 bytes on both C3 and S3,
 while `fw-s3` activates `TouchFirst` via `board::INPUT_MODEL` on both cold boot
 and wake-into-reading before initial restore/render), a 1-byte
 `ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
@@ -863,7 +864,8 @@ and by capacitive `HomeTap` dismissing the hub before returning Home). Tapping e
 page in all four orientations on both X4 and X3 with direct controls for all five typography
 settings (`FontFamily` displaying the loaded custom font name when present, `FontSize` as three
 directly selectable `A` glyphs across Small/Medium/Large, `FontWeight`, `LineSpacing` as three
-directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`; touch
+directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`, and
+the reading `Margins` as Narrow/Book/Wide, which the touch `Settings` list leaves out; touch
 `Settings` shares the same `FontSize` and `LineSpacing` visual pickers and renders `Orientation`
 as three direct device illustrations marking the button edge for portrait, buttons down, and buttons
 up—normalizing restored `PortraitButtonsRight` to portrait without adding a fourth option and
@@ -1143,6 +1145,16 @@ the stored-line path, the inline-image path, the whole-paragraph path the
 host fixtures use, and the SD font paths in `storage::custom_font`, which
 measure the mark in their own face.
 
+The Margins setting moves both sides of the text in by the same amount
+(`PageBox::for_layout`). Narrow is the 8 px inset from before the setting.
+Book is 40 px in landscape and 24 px in portrait, and Wide is 72 px and
+40 px, on every board. The top and bottom of the page stay where they are.
+Pictures keep the frame column, which has the Narrow inset, at every margin
+(`PageBox::frame_box`). A picture block is fitted and centered in it and an
+inline image is sized by it, so the stored decodes fit every margin. An
+inline image wider than a margined line stands on a line of its own and may
+run into the right margin.
+
 The firmware still ships one built-in catalog entry as a fallback, but the
 board I/O task owns the shared SPI bus while it scans FAT16/FAT32
 microSD cards for EPUBs under `/books` and then the card root. X4 SD pins are
@@ -1274,6 +1286,19 @@ reparse, but only for a section that ends its spine item and, re-walked, starts
 at and fills the pages its index record names. The layout key leaves spacing
 out of the file name, and a section that fills mid-item ends at a page break
 that spacing moves, so another spacing's file of that name may hold other text.
+
+The config is 32 bits in the section and book headers, written across the old
+16-bit field and the zero word that followed it. Narrow margins leave the high
+half zero, so a header from before the setting reads as the same config and
+stays valid. Book and Wide put the margins in bits 16 and 17 and the type size
+in bits 18 and 19, and set the old size field to 3, a code no size uses, so
+firmware from before the setting rejects those files and rebuilds them. The
+layout key has no spare bit and leaves the margins out. Every margin of a
+layout shares its file names, and a margin change replays those files in
+place from `CONT.BIN` without reading the EPUB. A place saved under another
+margin is found by its content anchor, since its page stamp no longer matches.
+`PlaceRecord` stores the config's high half in the seven bits above its page
+flag (byte 35).
 
 Cache paths use FAT 8.3-safe names because `embedded-sdmmc` operates on short
 file names in the firmware path.
@@ -2285,8 +2310,11 @@ monotonic clock in, and simulates e-ink refresh behavior (fast updates redraw
 with ghosting only; fast-clean flickers once; full runs inversion passes).
 Reading progress persists in localStorage through the same
 `PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses. Each
-book also keeps its own place, saved under a second key: the first block of
-the page last read, so a font or orientation change lands on the same text.
+book also keeps its own place under `board + "-places-v2"`: the source stream
+offset of the first line on the page last read, so a font, margin, or
+orientation change lands on the same text even inside a multi-page paragraph.
+When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
+restored lazily per book without overwriting `-places-v1`.
 
 Parity boundary: everything rendered by the shared crates tracks firmware
 changes automatically. The firmware shell (`fw-c3/`) is not compiled; the wasm
@@ -2294,9 +2322,9 @@ crate carries small stand-ins for it:
 
 - a fake SD layer: eight public-domain books in a small folder tree, fetched
   by the page at runtime from `tools/web-emulator/books/*.txt` (regenerated by
-  `books/convert.py`), parsed into `BlockRecord`s and paginated with the real
-  `ui::reading` walk. `library.rs` lists each folder as the device lists a
-  directory: books, then folders, each in natural order
+  `books/convert.py`), wrapped into single-line `BlockRecord`s and paginated
+  with the real `ui::reading` walk. `library.rs` lists each folder as the
+  device lists a directory: books, then folders, each in natural order
 - a scripted Wi-Fi session ending at `SyncEvent::Serving`
 - the storage task's Library answers: the root listing after the boot scan,
   `RowIsBook` for a book row, a `FolderListed` for entering or leaving a
@@ -2340,9 +2368,10 @@ The firmware now has the e-reader surfaces as explicit app state:
   Back reloads the page being read, even beyond that table.
 - `Settings`: cycles rows -- typeface, type size, type weight, line spacing,
   paragraph alignment, refresh policy, `DisplayOrientation`, front-button
-  layout, and `Images` (`display` / `placeholder` / `suppress`), plus
-  board-gated frontlight brightness and warmth on X4 Pro (`11` total rows
-  on X4 Pro, `9` on X4/X3). Portrait shows all rows and omits the position
+  layout, `Images` (`display` / `placeholder` / `suppress`), and `Margins`
+  (`narrow` / `book` / `wide`, bits `3..=4` of `AppStateRecord` byte `31`),
+  plus board-gated frontlight brightness and warmth on X4 Pro (`12` total rows
+  on X4 Pro, `10` on X4/X3). Portrait shows all rows and omits the position
   indicator; landscape scrolls an eight-row window and shows the selected
   row position (`– n of m –`) in the footer whenever more rows exist than fit.
   In portrait `BezelKeys` mode, the space between the
@@ -2350,7 +2379,8 @@ The firmware now has the e-reader surfaces as explicit app state:
   selected reading typeface, size, weight, line spacing, and alignment
   (drawing SD `CUSTOM.FNT` when selected and falling back to built-in faces
   if the pack cannot produce a bounded, nonblank preview with nonoverlapping
-  lines, without opening the active book).
+  lines, without opening the active book). The rows use a 40-pixel step to
+  preserve space for this preview with the additional Margins row.
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 

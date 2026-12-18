@@ -10,7 +10,7 @@
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
     draw_text, family_weighted, fixed_ceil, fixed_round, measure_text, style_from_marker_code,
-    BitmapFont, FontSize, FontStyle, LineSpacing, TypeSettings, STYLE_MARKER,
+    BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings, STYLE_MARKER,
 };
 use proto::cache::{BlockRecord, PageRecord};
 use proto::image::fit_inside;
@@ -54,6 +54,43 @@ impl PageBox {
             Self::PORTRAIT
         } else {
             Self::LANDSCAPE
+        }
+    }
+
+    /// The text box for an orientation under the Margins setting. Both sides
+    /// move in to [`Self::horizontal_inset`]. The top and bottom stay, so a
+    /// page holds the same rows at every setting.
+    pub const fn for_layout(portrait: bool, margins: Margins) -> Self {
+        let frame = Self::for_portrait(portrait);
+        let moved = Self::horizontal_inset(portrait, margins) - READER_LEFT_X;
+        Self {
+            left: frame.left + moved,
+            right: frame.right - moved,
+            ..frame
+        }
+    }
+
+    /// Pixels from each side of the frame to the text, on every board.
+    /// Portrait takes less than landscape, as its line is already short.
+    pub const fn horizontal_inset(portrait: bool, margins: Margins) -> i16 {
+        match (portrait, margins) {
+            (_, Margins::Narrow) => READER_LEFT_X,
+            (false, Margins::Book) => 40,
+            (false, Margins::Wide) => 72,
+            (true, Margins::Book) => 24,
+            (true, Margins::Wide) => 40,
+        }
+    }
+
+    /// This box widened back to the `Narrow` inset. Pictures are fitted to
+    /// this column and drawn in it, so a decoded picture on the card stays
+    /// valid when Margins changes. A wide picture runs into the margins.
+    pub const fn frame_box(self) -> Self {
+        let moved = self.left - READER_LEFT_X;
+        Self {
+            left: READER_LEFT_X,
+            right: self.right + moved,
+            ..self
         }
     }
 
@@ -217,10 +254,14 @@ const fn tallest_ink_above_baseline(size: FontSize) -> i16 {
 /// shape, and never larger than the source. So an image block is never
 /// taller than a page, and pagination cannot stall on one.
 ///
+/// The column is the frame's ([`PageBox::frame_box`]), so the size is the
+/// same at every Margins setting.
+///
 /// Layout calls this once per image and orientation, stores the result in
 /// the block (height in the record, width in its token), and the decoder
 /// emits exactly that size.
 pub fn fit_image(page_box: PageBox, src_w: u32, src_h: u32) -> (u16, u16) {
+    let page_box = page_box.frame_box();
     let column = (page_box.right - page_box.left).max(1) as u32;
     let rows = (page_box.bottom - page_box.top - IMAGE_GAPS_MAX).max(1) as u32;
     let (width, height) = fit_inside(src_w, src_h, column, rows);
@@ -262,6 +303,9 @@ const _: () = assert!(INLINE_IMAGE_INSET - READER_WRAP_SAFETY >= 24);
 /// narrowest line, keeping its shape, and never larger than the source.
 /// Like [`fit_image`], it depends only on the page box.
 pub fn fit_inline_image(page_box: PageBox, src_w: u32, src_h: u32) -> (u16, u16) {
+    // Size inline images by the frame column. An image wider than a
+    // margined text line stands alone and runs into the right margin.
+    let page_box = page_box.frame_box();
     let column = (page_box.right - page_box.left - INLINE_IMAGE_INSET).max(1) as u32;
     let (width, height) = fit_inside(src_w, src_h, column, u32::from(INLINE_IMAGE_MAX_HEIGHT));
     (width as u16, height as u16)
@@ -704,7 +748,8 @@ pub fn for_each_page_image(
     page: PageRecord,
     mut visit: impl FnMut(u16, u16, u16) -> bool,
 ) {
-    let column = (source.page_box().right - source.page_box().left).max(0) as u16;
+    let frame_box = source.page_box().frame_box();
+    let column = (frame_box.right - frame_box.left).max(0) as u16;
     for_each_drawable_block(source, page, |block| {
         if let Some(image) = block.image {
             return image
@@ -733,7 +778,8 @@ fn inline_image_size(token: InlineImageToken, column: u16, rows: u16) -> (u16, u
 }
 
 /// An image block's image, for a block starting at row `top`: centred in
-/// the column by the width its token records, below the top gap.
+/// the frame column ([`PageBox::frame_box`]) by the width its token
+/// records, below the top gap.
 fn place_image<'a>(
     settings: TypeSettings,
     page_box: PageBox,
@@ -741,14 +787,15 @@ fn place_image<'a>(
     record: BlockRecord,
     text: &'a str,
 ) -> ReaderImage<'a> {
-    let column = (page_box.right - page_box.left).max(0) as u16;
+    let frame_box = page_box.frame_box();
+    let column = (frame_box.right - frame_box.left).max(0) as u16;
     let token = decode_image_token(text);
     let width = token.map_or(column, |token| token.width.min(column));
     ReaderImage {
-        x: page_box.left + ((column - width) / 2) as i16,
+        x: frame_box.left + ((column - width) / 2) as i16,
         y: top + image_top_gap(settings),
         width,
-        height: image_rows(page_box, record) as u16,
+        height: image_rows(frame_box, record) as u16,
         slot: token.map(|token| token.slot),
         alt: token.map_or("", |token| token.alt),
         alt_font: body_font(settings, FontStyle::Italic),
@@ -920,6 +967,8 @@ pub fn draw_reading_page_body_while(
 #[derive(Clone, Copy)]
 pub struct InlineImages {
     pub column: u16,
+    /// The frame column's right edge. No image is drawn past it.
+    pub right: i16,
     pub rows: u16,
     pub alt_font: &'static BitmapFont,
 }
@@ -927,9 +976,10 @@ pub struct InlineImages {
 impl InlineImages {
     /// For a line whose record [`BlockRecord::has_inline_images`].
     pub fn for_line(source: &impl ReadingBlocks, record: BlockRecord) -> Self {
-        let page_box = source.page_box();
+        let frame_box = source.page_box().frame_box();
         Self {
-            column: (page_box.right - page_box.left).max(0) as u16,
+            column: (frame_box.right - frame_box.left).max(0) as u16,
+            right: frame_box.right,
             rows: inline_rows(record) as u16,
             alt_font: body_font(source.type_settings(), FontStyle::Italic),
         }
@@ -937,10 +987,12 @@ impl InlineImages {
 
     /// The image `token` names, drawn from column `x` with its bottom row
     /// just above `baseline`, so it stands on the line as its text does.
+    /// An image too wide for a line with side margins starts left of `x`,
+    /// so it ends at the frame column's right edge.
     pub fn place(&self, token: InlineImageToken, x: i16, baseline: i16) -> ReaderImage<'static> {
         let (width, height) = inline_image_size(token, self.column, self.rows);
         ReaderImage {
-            x,
+            x: x.min(self.right.saturating_sub(width as i16)),
             y: baseline.saturating_sub(height as i16),
             width,
             height,
@@ -1340,7 +1392,8 @@ const _: () = assert!(
 /// left alignment in bit 15 (zero for justified, so caches built before the
 /// setting existed stay valid). Size, weight, family, the page box, image
 /// suppression, and alignment all change wrap points, so a change in any
-/// forces a full rebuild.
+/// forces a full rebuild. Side margins extend the config past these 16
+/// bits: see [`reader_layout_config`].
 // Compile-time check that type setting variants fit within their allotted bit widths.
 const _: () = {
     const fn families() -> u16 {
@@ -1365,21 +1418,47 @@ const _: () = {
             LineSpacing::Compact | LineSpacing::Normal | LineSpacing::Relaxed => 3,
         }
     }
+    const fn margins() -> u16 {
+        match Margins::Narrow {
+            Margins::Narrow | Margins::Book | Margins::Wide => 3,
+        }
+    }
     assert!(spacings() <= 4, "line spacing has bits 0 and 1");
-    assert!(sizes() <= 4, "font size has bits 2 and 3");
+    assert!(
+        sizes() <= 3,
+        "size code 3 in bits 2 and 3 marks side margins"
+    );
     assert!(weights() <= 2, "font weight has bit 4 alone");
     assert!(families() <= 4, "font family has bits 5 and 6");
+    assert!(margins() <= 4, "margins have bits 16 and 17");
 };
 
-pub fn reader_layout_config(settings: TypeSettings, portrait: bool) -> u16 {
-    ((settings.alignment as u16) << 15)
-        | ((settings.suppress_images as u16) << 13)
-        | ((READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT) << 8)
-        | ((portrait as u16) << 7)
-        | ((settings.family as u16) << 5)
-        | ((settings.weight as u16) << 4)
-        | ((settings.size as u16) << 2)
-        | settings.spacing as u16
+/// The size code a config with side margins carries in bits 2-3, where no
+/// font size encodes. Firmware from before the Margins setting reads only
+/// the low 16 bits, so it sees a size it does not have and rebuilds.
+const MARGINS_SIZE_CODE: u32 = 3;
+
+/// The layout a cache was paginated under, as its headers store it. The low
+/// 16 bits are laid out as above. `Narrow` margins leave the high 16 zero,
+/// as every header from before the setting has them. `Book` and `Wide` put
+/// the margins in bits 16-17 and the size in bits 18-19.
+pub fn reader_layout_config(settings: TypeSettings, portrait: bool) -> u32 {
+    let (size, high) = match settings.margins {
+        Margins::Narrow => (settings.size as u32, 0),
+        margins => (
+            MARGINS_SIZE_CODE,
+            margins as u32 | ((settings.size as u32) << 2),
+        ),
+    };
+    (high << 16)
+        | ((settings.alignment as u32) << 15)
+        | ((settings.suppress_images as u32) << 13)
+        | (((READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT) as u32) << 8)
+        | ((portrait as u32) << 7)
+        | ((settings.family as u32) << 5)
+        | ((settings.weight as u32) << 4)
+        | (size << 2)
+        | settings.spacing as u32
 }
 
 /// Key identifying layout parameters that affect line wrapping: font size,
@@ -1388,8 +1467,14 @@ pub fn reader_layout_config(settings: TypeSettings, portrait: bool) -> u16 {
 ///
 /// Line spacing and layout version are omitted: spacing does not change line
 /// wrapping, and version bumps invalidate cache headers directly.
+///
+/// Margins are omitted too. The key has no free bit, so every margin of a
+/// layout shares its file names, and the header config tells them apart.
 pub fn layout_key(settings: TypeSettings, portrait: bool) -> u8 {
-    (((reader_layout_config(settings, portrait) >> 2) & 0x3F) as u8)
+    (settings.size as u8)
+        | ((settings.weight as u8) << 2)
+        | ((settings.family as u8) << 3)
+        | ((portrait as u8) << 5)
         | ((settings.alignment as u8) << 6)
         | ((settings.suppress_images as u8) << 7)
 }
@@ -3171,6 +3256,7 @@ mod tests {
                                     spacing,
                                     alignment: display::font::Alignment::Justified,
                                     suppress_images: false,
+                                    margins: display::font::Margins::Narrow,
                                 })
                             })
                     })
@@ -4129,6 +4215,7 @@ mod tests {
                             family: families[l],
                             alignment: display::font::Alignment::Justified,
                             suppress_images: false,
+                            margins: display::font::Margins::Narrow,
                         };
                         l += 1;
                     }
@@ -4199,33 +4286,185 @@ mod tests {
         }
     }
 
-    #[test]
-    fn layout_configs_are_distinct_per_type_settings_and_page_box() {
-        let mut seen = [0u16; 8 * ALL_SETTINGS.len()];
-        let mut index = 0;
-        for portrait in [false, true] {
-            for alignment in [
+    const ALL_MARGINS: [Margins; 3] = [Margins::Narrow, Margins::Book, Margins::Wide];
+
+    /// Every setting the layout config and key carry, with `margins`.
+    fn every_layout(margins: Margins) -> impl Iterator<Item = (TypeSettings, bool)> {
+        [false, true].into_iter().flat_map(move |portrait| {
+            [
                 display::font::Alignment::Justified,
                 display::font::Alignment::Left,
-            ] {
-                for suppress_images in [false, true] {
-                    for settings in ALL_SETTINGS.iter() {
+            ]
+            .into_iter()
+            .flat_map(move |alignment| {
+                [false, true].into_iter().flat_map(move |suppress_images| {
+                    ALL_SETTINGS.iter().map(move |settings| {
                         let settings = TypeSettings {
                             alignment,
                             suppress_images,
+                            margins,
                             ..*settings
                         };
-                        let config = reader_layout_config(settings, portrait);
-                        assert!(
-                            !seen[..index].contains(&config),
-                            "duplicate layout config {config} for {settings:?} portrait={portrait}"
-                        );
-                        seen[index] = config;
-                        index += 1;
-                    }
+                        (settings, portrait)
+                    })
+                })
+            })
+        })
+    }
+
+    /// The config as it was computed before the Margins setting.
+    fn config_before_margins(settings: TypeSettings, portrait: bool) -> u16 {
+        ((settings.alignment as u16) << 15)
+            | ((settings.suppress_images as u16) << 13)
+            | ((READER_LAYOUT_VERSION + PANEL_LAYOUT_SALT) << 8)
+            | ((portrait as u16) << 7)
+            | ((settings.family as u16) << 5)
+            | ((settings.weight as u16) << 4)
+            | ((settings.size as u16) << 2)
+            | settings.spacing as u16
+    }
+
+    /// The key as it was computed before the Margins setting.
+    fn key_before_margins(settings: TypeSettings, portrait: bool) -> u8 {
+        (((config_before_margins(settings, portrait) >> 2) & 0x3F) as u8)
+            | ((settings.alignment as u8) << 6)
+            | ((settings.suppress_images as u8) << 7)
+    }
+
+    #[test]
+    fn layout_configs_are_distinct_per_type_settings_and_page_box() {
+        let mut seen = std::vec::Vec::new();
+        for margins in ALL_MARGINS {
+            for (settings, portrait) in every_layout(margins) {
+                let config = reader_layout_config(settings, portrait);
+                assert!(
+                    !seen.contains(&config),
+                    "duplicate layout config {config} for {settings:?} portrait={portrait}"
+                );
+                seen.push(config);
+            }
+        }
+        assert_eq!(seen.len(), 3 * 8 * ALL_SETTINGS.len());
+    }
+
+    #[test]
+    fn narrow_layout_configs_and_keys_predate_the_margins_setting() {
+        // Caches built before the setting carry these configs under these
+        // file names. A reader on Narrow keeps reading them.
+        for (settings, portrait) in every_layout(Margins::Narrow) {
+            assert_eq!(
+                reader_layout_config(settings, portrait),
+                u32::from(config_before_margins(settings, portrait)),
+                "{settings:?} portrait={portrait}"
+            );
+            assert_eq!(
+                layout_key(settings, portrait),
+                key_before_margins(settings, portrait)
+            );
+        }
+    }
+
+    #[test]
+    fn side_margins_share_the_layout_key_and_mark_the_config() {
+        let mut before = std::vec::Vec::new();
+        for (settings, portrait) in every_layout(Margins::Narrow) {
+            before.push(config_before_margins(settings, portrait));
+        }
+        for margins in [Margins::Book, Margins::Wide] {
+            for (settings, portrait) in every_layout(margins) {
+                let narrow = TypeSettings {
+                    margins: Margins::Narrow,
+                    ..settings
+                };
+                // The key has no bit for margins, so the file names stay.
+                assert_eq!(layout_key(settings, portrait), layout_key(narrow, portrait));
+
+                let config = reader_layout_config(settings, portrait);
+                // Firmware from before the setting reads the low half. No
+                // config it computes equals one with side margins.
+                assert!(!before.contains(&(config as u16)), "{settings:?}");
+                assert_eq!((config >> 16) & 3, margins as u32);
+                assert_eq!((config >> 18) & 3, settings.size as u32);
+                assert_eq!(config >> 20, 0);
+                // Spacing alone still sits in bits 0 and 1, which the
+                // section loader masks off to reuse wrapped lines.
+                let compact = TypeSettings {
+                    spacing: LineSpacing::Compact,
+                    ..settings
+                };
+                assert_eq!(
+                    config & !0b11,
+                    reader_layout_config(compact, portrait) & !0b11
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_box_moves_both_sides_in_for_each_margin() {
+        let frame = [PageBox::LANDSCAPE, PageBox::PORTRAIT];
+        for (portrait, insets) in [(false, [8, 40, 72]), (true, [8, 24, 40])] {
+            let frame = frame[portrait as usize];
+            assert_eq!(PageBox::for_portrait(portrait), frame);
+            for (margins, inset) in ALL_MARGINS.into_iter().zip(insets) {
+                let page_box = PageBox::for_layout(portrait, margins);
+                assert_eq!(PageBox::horizontal_inset(portrait, margins), inset);
+                assert_eq!(page_box.left, inset);
+                assert_eq!(page_box.right, frame.right + READER_LEFT_X - inset);
+                assert_eq!((page_box.top, page_box.bottom), (frame.top, frame.bottom));
+                assert_eq!(page_box.frame_box(), frame);
+            }
+            assert_eq!(PageBox::for_layout(portrait, Margins::Narrow), frame);
+            assert_eq!(frame.frame_box(), frame);
+        }
+    }
+
+    #[test]
+    fn pictures_fit_the_frame_column_at_every_margin() {
+        for portrait in [false, true] {
+            let frame = PageBox::for_portrait(portrait);
+            for margins in ALL_MARGINS {
+                let page_box = PageBox::for_layout(portrait, margins);
+                for (src_w, src_h) in [(1, 1), (640, 900), (1600, 900), (5000, 3), (3, 5000)] {
+                    assert_eq!(
+                        fit_image(page_box, src_w, src_h),
+                        fit_image(frame, src_w, src_h)
+                    );
+                    assert_eq!(
+                        fit_inline_image(page_box, src_w, src_h),
+                        fit_inline_image(frame, src_w, src_h)
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_inline_image_wider_than_a_margined_line_stays_on_the_page() {
+        let settings = TypeSettings {
+            margins: Margins::Wide,
+            ..TypeSettings::DEFAULT
+        };
+        let page_box = PageBox::for_layout(false, Margins::Wide);
+        let frame = page_box.frame_box();
+        // A banner fitted to the frame's narrowest line is wider than the
+        // text line between Wide margins.
+        let (width, height) = fit_inline_image(page_box, 4000, 60);
+        assert!(i16::try_from(width).unwrap() > page_box.right - page_box.left);
+        let line = inline_text("{0}", &[(4, width, height)]);
+        let source = inline_blocks(
+            &[(line, TextAlign::Left, false, height)],
+            settings,
+            page_box,
+        );
+        let page = page_record_at(&source, 0);
+        let mut drawn = std::vec::Vec::new();
+        let mut fb = Framebuffer::new();
+        draw_reading_page_body(&mut fb, &source, page, |_, image| {
+            drawn.push((image.x, image.width));
+        });
+        assert_eq!(drawn, [(frame.right - width as i16, width)]);
+        assert!(drawn[0].0 >= frame.left);
     }
 
     #[test]
@@ -4458,6 +4697,7 @@ mod tests {
         let regular = FontStyle::Regular;
         let images = InlineImages {
             column: 700,
+            right: PageBox::LANDSCAPE.right,
             rows: 20,
             alt_font: body_font(settings, FontStyle::Italic),
         };
@@ -4522,6 +4762,7 @@ mod tests {
         let (x, baseline) = (8, 60);
         let images = InlineImages {
             column: 700,
+            right: PageBox::LANDSCAPE.right,
             rows: 20,
             alt_font: font,
         };

@@ -97,7 +97,7 @@ impl ReadingBlocks for FixtureBlocks {
     }
 
     fn page_box(&self) -> PageBox {
-        PageBox::for_portrait(self.portrait)
+        PageBox::for_layout(self.portrait, self.settings.margins)
     }
 }
 
@@ -492,6 +492,7 @@ fn reading_page_bodies_match_goldens_large_relaxed() {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     });
     let default_pages = paginate_block_pages(&fixture(TypeSettings::DEFAULT));
     let pages = paginate_block_pages(&source);
@@ -516,6 +517,7 @@ fn reading_page_bodies_match_goldens_heavy() {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     });
     assert_page_matches_golden(&source, 0, "reading-page-heavy-0");
 }
@@ -532,6 +534,7 @@ fn reading_page_bodies_match_goldens_merriweather() {
         family: FontFamily::Merriweather,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     });
     assert_page_matches_golden(&source, 0, "reading-page-merriweather-0");
 }
@@ -578,6 +581,7 @@ fn reading_specimen_pages_match_goldens_merriweather() {
         family: FontFamily::Merriweather,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     });
     let pages = paginate_block_pages(&source);
     assert!(pages > 1, "specimen should span several pages, got {pages}");
@@ -628,6 +632,7 @@ fn small_compact_paginates_no_worse_than_default() {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: display::font::Margins::Narrow,
     });
     let default_pages = paginate_block_pages(&fixture(TypeSettings::DEFAULT));
     let pages = paginate_block_pages(&source);
@@ -662,6 +667,105 @@ fn portrait_reading_surface_matches_golden() {
         "reading-portrait-surface-0",
         "portrait reading surface",
     );
+}
+
+/// Breaks the fixture's line of styled runs in two where the page box is
+/// too narrow for it, as the firmware sink would: styled text reaches the
+/// cache as single lines, so `rewrap` leaves it alone.
+fn wrap_styled_line(source: &mut FixtureBlocks) {
+    let page_box = ReadingBlocks::page_box(source);
+    let Some(index) = source
+        .blocks
+        .iter()
+        .position(|block| block.text.contains("Mixed runs:"))
+    else {
+        return;
+    };
+    let width = block_first_line_indent(source, index)
+        + ui::reading::styled_text_ink_width(
+            &source.blocks[index].text,
+            source.settings,
+            FontStyle::Regular,
+        );
+    if page_box.left + width <= page_box.right {
+        return;
+    }
+    let line = |runs: &[(FontStyle, &str)], first: bool| FixtureBlock {
+        record: record(TextRole::Body, TextAlign::Justify, 1),
+        text: styled(runs),
+        style: FontStyle::Regular,
+        page_break_before: false,
+        paragraph_end: !first,
+        paragraph_start: Some(first),
+    };
+    source.blocks.splice(
+        index..=index,
+        [
+            line(
+                &[
+                    (FontStyle::Regular, "Mixed runs:"),
+                    (FontStyle::Italic, "slanted words"),
+                ],
+                true,
+            ),
+            line(
+                &[
+                    (FontStyle::Bold, "heavy words"),
+                    (FontStyle::Regular, "and plain again."),
+                ],
+                false,
+            ),
+        ],
+    );
+}
+
+/// The default page between Book and Wide margins, in both page boxes.
+/// The tests above pin the Narrow page. Each wider margin shortens the
+/// line, so the fixture needs at least as many pages. This test pins page 0.
+#[test]
+fn reading_surfaces_match_goldens_at_each_margin() {
+    use display::font::Margins;
+
+    for portrait in [false, true] {
+        let narrow = if portrait {
+            portrait_fixture()
+        } else {
+            fixture(TypeSettings::DEFAULT)
+        };
+        let mut fewest = paginate_block_pages(&narrow);
+        let orientation = if portrait { "portrait" } else { "landscape" };
+        for (margins, name) in [(Margins::Book, "book"), (Margins::Wide, "wide")] {
+            let mut source = fixture(TypeSettings {
+                margins,
+                ..TypeSettings::DEFAULT
+            });
+            source.portrait = portrait;
+            wrap_styled_line(&mut source);
+            rewrap(&mut source);
+            let page_box = ReadingBlocks::page_box(&source);
+            assert_eq!(page_box, PageBox::for_layout(portrait, margins));
+            let pages = paginate_block_pages(&source);
+            assert!(
+                pages >= fewest,
+                "{name} {orientation}: {pages} pages after {fewest}"
+            );
+            fewest = pages;
+
+            let page = page_record_at(&source, 0);
+            let mut fb = Framebuffer::new();
+            if portrait {
+                fb.set_frame(display::fb::FbFrame::Portrait);
+                fb.clear(true);
+            }
+            draw_reading_page_body(&mut fb, &source, page, draw_image_placeholder);
+            draw_reading_page_counter(&mut fb, &format!("1/{pages}"));
+            assert_frame_matches_golden(
+                &fb,
+                &format!("reading-margins-{name}-{orientation}-0"),
+                &format!("{name} margins, {orientation}"),
+            );
+        }
+    }
 }
 
 /// The same pixels under a different encoding still match: a `png` encoder
@@ -1093,4 +1197,58 @@ fn image_pages_match_goldens() {
             );
         }
     }
+}
+
+/// A picture between Wide margins keeps the frame column: the size it was
+/// fitted to under Narrow and the same place on the page, with the text
+/// lines moved in around it.
+#[test]
+fn image_page_keeps_the_frame_column_between_wide_margins() {
+    use display::fb::FbFrame;
+    use display::font::Margins;
+
+    let narrow = image_fixture(true);
+    let mut source = image_fixture(true);
+    source.settings.margins = Margins::Wide;
+    rewrap(&mut source);
+    let pages = paginate_block_pages(&source);
+    assert_eq!(pages, paginate_block_pages(&narrow));
+
+    let placed = |source: &FixtureBlocks| {
+        let mut fb = Framebuffer::new();
+        fb.set_frame(FbFrame::Portrait);
+        fb.clear(true);
+        let mut images = Vec::new();
+        draw_reading_page_body(&mut fb, source, page_record_at(source, 1), |_, image| {
+            images.push((image.x, image.y, image.width, image.height));
+        });
+        (fb, images)
+    };
+    let (_, narrow_images) = placed(&narrow);
+    let (mut fb, images) = placed(&source);
+    assert_eq!(images, narrow_images);
+    assert_eq!(images.len(), 1);
+    let text_column = {
+        let page_box = ReadingBlocks::page_box(&source);
+        page_box.right - page_box.left
+    };
+    assert!(
+        images[0].2 as i16 > text_column,
+        "the fitted marker is wider than the text between Wide margins"
+    );
+    for &image in &images {
+        assert_text_clears_image(&fb, image, false, source.settings);
+    }
+    ui::reading::for_each_drawable_block(&source, page_record_at(&source, 1), |block| {
+        if let Some(image) = block.image {
+            draw_marker(&mut fb, &image);
+        }
+        true
+    });
+    draw_reading_page_counter(&mut fb, &format!("2/{pages}"));
+    assert_frame_matches_golden(
+        &fb,
+        "reading-margins-wide-image-portrait-1",
+        "portrait image page between Wide margins",
+    );
 }

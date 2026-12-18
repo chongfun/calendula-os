@@ -4105,7 +4105,7 @@ fn read_reindex_section<
 >(
     file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source_identity: (u32, u32),
-    want_config: u16,
+    want_config: u32,
     want_font: u64,
 ) -> Option<(SectionV2Header, u32)>
 where

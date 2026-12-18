@@ -706,6 +706,291 @@ fn cycle_images_setting(device: &mut Device, expected: app_core::ImageMode) {
     assert_eq!(device.app.view, AppView::Home);
 }
 
+fn cycle_margins_setting(device: &mut Device, expected: display::font::Margins) {
+    while device.app.view != AppView::Home {
+        device.press(Button::Back);
+    }
+    device.press(Button::Next);
+    assert_eq!(device.app.view, AppView::Settings);
+    for _ in 0..9 {
+        device.press(Button::Next);
+    }
+    assert_eq!(device.app.selection, 9, "row 9 is Margins");
+    device.press(Button::Confirm);
+    assert_eq!(device.app.margins, expected);
+    device.press(Button::Back);
+    assert_eq!(device.app.view, AppView::Home);
+}
+
+/// The text of the page on screen, its blocks joined by spaces.
+fn page_text(device: &Device) -> String {
+    let store: &reader_cache::store::ReaderStore = &device.store;
+    let page = reader_cache::layout::ReaderPagePlan::new(store, device.app.page).page();
+    (page.first_block as usize..page.first_block as usize + page.block_count as usize)
+        .map(|index| store.block_text(index))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The widest line in the resident section, measured as the page draws it.
+fn widest_line(store: &reader_cache::store::ReaderStore) -> i16 {
+    let settings = store.type_settings();
+    let page_box = store.page_box();
+    (0..store.block_count())
+        .filter(|&index| !store.block(index).expect("block").is_image())
+        .map(|index| {
+            let record = store.block(index).expect("block");
+            let x =
+                page_box.x_for(record.role) + ui::reading::block_first_line_indent(store, index);
+            let text = store.block_text(index);
+            let style = store.block_style(index);
+            x + ui::reading::inline_line_ink_width(text, settings, style) - page_box.left
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The pictures on the page on screen: each one's slot and drawn size.
+fn page_pictures(device: &Device) -> Vec<(u16, u16, u16)> {
+    let store: &reader_cache::store::ReaderStore = &device.store;
+    let page = reader_cache::layout::ReaderPagePlan::new(store, device.app.page).page();
+    let mut pictures = Vec::new();
+    ui::reading::for_each_page_image(store, page, |slot, width, height| {
+        pictures.push((slot, width, height));
+        true
+    });
+    pictures
+}
+
+/// A margin change re-wraps the book under the same layout key, from the
+/// captured content and not from the EPUB. The place holds, the pictures
+/// keep their size and their decoded pack, and Narrow comes back as it was.
+#[test]
+fn a_margin_change_rewraps_in_place_and_keeps_the_place_and_the_pictures() {
+    use display::font::Margins;
+    use ui::reading::PageBox;
+
+    let card = Card::blank();
+    card.put(HOME, &picture_book());
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    let portrait = device.store.portrait();
+    let key = device.store.layout_key();
+    let narrow_pages = device.store.advertised_page_count();
+    let narrow_widest = widest_line(&device.store);
+    let narrow_plates = page_pictures(&device);
+    assert_eq!(narrow_plates.len(), 1, "chapter 1 opens on its plate");
+    let dir = cache_dir(&card);
+    let sections = format!("{dir}/SECTIONS");
+    let files = card.list(&sections);
+    assert!(!files.is_empty());
+    let pack_path = format!("{dir}/{}", pack_file(portrait));
+    let pack = card.read(&pack_path).expect("decoded pictures");
+
+    while !page_text(&device).contains("Paragraph 0 of chapter 2") {
+        assert!(device.app.page + 1 < narrow_pages, "chapter 2 prose found");
+        device.press(Button::Next);
+        device.settle();
+    }
+
+    // The EPUB starts with a ZIP local header. Refusing that read fails any
+    // build that goes back to the book.
+    card.disk.refuse_reads_with_magic(Some(*b"PK\x03\x04"));
+
+    let mut pages = narrow_pages;
+    let mut widest = narrow_widest;
+    for margins in [Margins::Book, Margins::Wide] {
+        cycle_margins_setting(&mut device, margins);
+        device.press(Button::Confirm);
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+        assert_eq!(device.store.type_settings().margins, margins);
+        let page_box = PageBox::for_layout(portrait, margins);
+        assert_eq!(device.store.page_box(), page_box);
+        assert_eq!(device.store.layout_key(), key);
+        assert_eq!(
+            card.list(&sections),
+            files,
+            "the layout's files are rebuilt in place"
+        );
+        assert!(
+            page_text(&device).contains("Paragraph 0 of chapter 2"),
+            "{margins:?} keeps the place: {}",
+            page_text(&device)
+        );
+
+        let now = device.store.advertised_page_count();
+        assert!(now >= pages, "{margins:?}: {now} pages after {pages}");
+        pages = now;
+        let now_widest = widest_line(&device.store);
+        assert!(now_widest <= page_box.right - page_box.left);
+        assert!(now_widest < widest, "{margins:?} shortens the line");
+        widest = now_widest;
+    }
+
+    assert!(pages > narrow_pages, "{pages} pages after {narrow_pages}");
+
+    // The plate on the first page keeps its size and its decoded bytes.
+    while device.app.page > 0 {
+        device.press(Button::Previous);
+        device.settle();
+    }
+    assert_eq!(page_pictures(&device), narrow_plates);
+    assert_eq!(card.read(&pack_path).as_ref(), Some(&pack));
+
+    cycle_margins_setting(&mut device, Margins::Narrow);
+    device.press(Button::Confirm);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert_eq!(device.store.page_box(), PageBox::for_portrait(portrait));
+    assert_eq!(device.store.layout_key(), key);
+    assert_eq!(device.store.advertised_page_count(), narrow_pages);
+    assert_eq!(card.list(&sections), files);
+    assert_eq!(card.read(&pack_path).as_ref(), Some(&pack));
+    card.disk.refuse_reads_with_magic(None);
+}
+
+/// Margins saved with the settings come back on the next wake.
+#[test]
+fn saved_margins_come_back_on_wake() {
+    use display::font::Margins;
+
+    let card = Card::blank();
+    card.put(HOME, &picture_book());
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    cycle_margins_setting(&mut device, Margins::Book);
+    cycle_margins_setting(&mut device, Margins::Wide);
+    device.press(Button::Confirm);
+    device.settle();
+    let wide_pages = device.store.advertised_page_count();
+    device.sleep();
+
+    let mut device = Device::wake(&card);
+    assert_eq!(device.app.margins, Margins::Wide);
+    device.press(Button::Confirm);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert_eq!(device.store.type_settings().margins, Margins::Wide);
+    assert_eq!(device.store.advertised_page_count(), wide_pages);
+}
+
+/// A background build finishing under the previous margins after the reader
+/// selected Book in Settings must not stamp Book onto the old page number:
+/// Continue must still resolve the saved content anchor under Book margins.
+#[test]
+fn background_loaded_after_margin_change_still_resolves_saved_anchor() {
+    use display::font::Margins;
+
+    let card = Card::blank();
+    card.put(HOME, &support::epub("Background Margins", 10, 41));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.point_at(BOOK);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(
+        device.store.book_index_is_partial(),
+        "initial open must stay partial so a background build runs later"
+    );
+
+    // Move deep enough into Chapter 1 that Book margins shift the page number.
+    for _ in 0..6 {
+        device.press_only(Button::Next);
+        device.run_queued();
+    }
+    let narrow_page = device.app.page;
+    assert_eq!(narrow_page, 6);
+    let anchor_first_block = reader_cache::layout::ReaderPagePlan::new(&device.store, narrow_page)
+        .page()
+        .first_block as usize;
+    let anchor_line = device.store.block_text(anchor_first_block).to_owned();
+    let marker = anchor_line
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!marker.is_empty());
+    let narrow_stamp =
+        app_core::LayoutStamp::for_settings(device.store.type_settings(), device.store.portrait())
+            .raw();
+    assert_eq!(device.app.page_layout, Some(narrow_stamp));
+
+    // Back to Home -> Settings -> change Margins to Book, staying in Settings
+    // without running background slices yet.
+    while device.app.view != AppView::Home {
+        device.press_only(Button::Back);
+        device.run_queued();
+    }
+    device.press_only(Button::Next);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Settings);
+    for _ in 0..9 {
+        device.press_only(Button::Next);
+        device.run_queued();
+    }
+    assert_eq!(device.app.selection, 9);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.margins, Margins::Book);
+    assert_eq!(device.app.page_layout, Some(narrow_stamp));
+
+    // Finish the background build under Narrow while Settings holds Book.
+    for _ in 0..500 {
+        if !device.store.book_index_is_partial() {
+            break;
+        }
+        device.step_background();
+    }
+    assert!(
+        !device.store.book_index_is_partial(),
+        "background build completed"
+    );
+    assert!(device.app.sd_total_pages > 0);
+    assert_eq!(device.app.page, narrow_page);
+    assert_eq!(
+        device.app.page_layout,
+        Some(narrow_stamp),
+        "background Loaded from Narrow must not stamp Book"
+    );
+    let app_core::StorageCommand::OpenBook { resolve_place, .. } =
+        app_core::open_book_command(&device.app, 0, 1, None, None, None)
+    else {
+        panic!("expected OpenBook");
+    };
+    assert!(
+        resolve_place,
+        "Continue must resolve the saved content anchor under Book margins"
+    );
+
+    // Return Home and press Continue: storage rebuilds under Book and lands
+    // on the page holding the same text, not literal Narrow page 6.
+    device.press_only(Button::Back);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Home);
+    device.press(Button::Confirm);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.store.type_settings().margins, Margins::Book);
+    let book_stamp =
+        app_core::LayoutStamp::for_settings(device.store.type_settings(), device.store.portrait())
+            .raw();
+    assert_eq!(device.app.page_layout, Some(book_stamp));
+    assert_ne!(
+        device.app.page, narrow_page,
+        "Book margins should move the anchor off literal page {narrow_page}"
+    );
+    let landed_text = page_text(&device);
+    assert!(
+        landed_text.contains(&marker),
+        "resolved Book page {} should hold text from Narrow page {narrow_page} ({marker:?}), got {landed_text:?}",
+        device.app.page
+    );
+}
+
 fn read_single_image_status(device: &mut Device, path: &str) -> proto::image::index::DecodeStatus {
     use storage::card::Card as _;
     let portrait = device.store.portrait();
