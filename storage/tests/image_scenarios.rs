@@ -877,6 +877,120 @@ fn saved_margins_come_back_on_wake() {
     assert_eq!(device.store.advertised_page_count(), wide_pages);
 }
 
+/// A background build finishing under the previous margins after the reader
+/// selected Book in Settings must not stamp Book onto the old page number:
+/// Continue must still resolve the saved content anchor under Book margins.
+#[test]
+fn background_loaded_after_margin_change_still_resolves_saved_anchor() {
+    use display::font::Margins;
+
+    let card = Card::blank();
+    card.put(HOME, &support::epub("Background Margins", 10, 41));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.point_at(BOOK);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(
+        device.store.book_index_is_partial(),
+        "initial open must stay partial so a background build runs later"
+    );
+
+    // Move deep enough into Chapter 1 that Book margins shift the page number.
+    for _ in 0..6 {
+        device.press_only(Button::Next);
+        device.run_queued();
+    }
+    let narrow_page = device.app.page;
+    assert_eq!(narrow_page, 6);
+    let anchor_first_block = reader_cache::layout::ReaderPagePlan::new(&device.store, narrow_page)
+        .page()
+        .first_block as usize;
+    let anchor_line = device.store.block_text(anchor_first_block).to_owned();
+    let marker = anchor_line
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!marker.is_empty());
+    let narrow_stamp =
+        app_core::LayoutStamp::for_settings(device.store.type_settings(), device.store.portrait())
+            .raw();
+    assert_eq!(device.app.page_layout, Some(narrow_stamp));
+
+    // Back to Home -> Settings -> change Margins to Book, staying in Settings
+    // without running background slices yet.
+    while device.app.view != AppView::Home {
+        device.press_only(Button::Back);
+        device.run_queued();
+    }
+    device.press_only(Button::Next);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Settings);
+    for _ in 0..9 {
+        device.press_only(Button::Next);
+        device.run_queued();
+    }
+    assert_eq!(device.app.selection, 9);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.margins, Margins::Book);
+    assert_eq!(device.app.page_layout, Some(narrow_stamp));
+
+    // Finish the background build under Narrow while Settings holds Book.
+    for _ in 0..500 {
+        if !device.store.book_index_is_partial() {
+            break;
+        }
+        device.step_background();
+    }
+    assert!(
+        !device.store.book_index_is_partial(),
+        "background build completed"
+    );
+    assert!(device.app.sd_total_pages > 0);
+    assert_eq!(device.app.page, narrow_page);
+    assert_eq!(
+        device.app.page_layout,
+        Some(narrow_stamp),
+        "background Loaded from Narrow must not stamp Book"
+    );
+    let app_core::StorageCommand::OpenBook { resolve_place, .. } =
+        app_core::open_book_command(&device.app, 0, 1, None, None, None)
+    else {
+        panic!("expected OpenBook");
+    };
+    assert!(
+        resolve_place,
+        "Continue must resolve the saved content anchor under Book margins"
+    );
+
+    // Return Home and press Continue: storage rebuilds under Book and lands
+    // on the page holding the same text, not literal Narrow page 6.
+    device.press_only(Button::Back);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Home);
+    device.press(Button::Confirm);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.store.type_settings().margins, Margins::Book);
+    let book_stamp =
+        app_core::LayoutStamp::for_settings(device.store.type_settings(), device.store.portrait())
+            .raw();
+    assert_eq!(device.app.page_layout, Some(book_stamp));
+    assert_ne!(
+        device.app.page, narrow_page,
+        "Book margins should move the anchor off literal page {narrow_page}"
+    );
+    let landed_text = page_text(&device);
+    assert!(
+        landed_text.contains(&marker),
+        "resolved Book page {} should hold text from Narrow page {narrow_page} ({marker:?}), got {landed_text:?}",
+        device.app.page
+    );
+}
+
 fn read_single_image_status(device: &mut Device, path: &str) -> proto::image::index::DecodeStatus {
     use storage::card::Card as _;
     let portrait = device.store.portrait();

@@ -1447,6 +1447,7 @@ fn bezel_chapter_input_waits_for_the_matching_list_but_allows_mapped_back() {
         current_chapter: 0,
         chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
         chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        layout_stamp: None,
     };
     fence.on_library_event(state.view, state.book_id, &loaded(6), true);
     assert!(fence.blocks_bezel_input(&state, repeat));
@@ -3484,6 +3485,7 @@ mod frontlight_progress_tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         let mut chapters_state = ReaderState::boot();
         chapters_state.book_id = book_id;
@@ -3515,6 +3517,7 @@ mod frontlight_progress_tests {
             current_chapter: 1,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         let folded = folded.apply_library_event(ctx, matching_chapters);
         assert!(library_event_affects_view(
@@ -3607,6 +3610,7 @@ mod frontlight_progress_tests {
             current_chapter: 0,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(fence.ignore_stale_chapters_loaded(state.view, state.book_id, &stale));
         assert!(fence.blocks_physical_page_input(&state, InputEvent::button(Button::PageNext)));
@@ -3620,6 +3624,7 @@ mod frontlight_progress_tests {
             current_chapter: 0,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(!fence.ignore_stale_chapters_loaded(state.view, state.book_id, &matching));
         fence.on_library_event(state.view, state.book_id, &matching, true);
@@ -3671,6 +3676,7 @@ mod frontlight_progress_tests {
             current_chapter: 0,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -3694,6 +3700,7 @@ mod frontlight_progress_tests {
             current_chapter: 0,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -3717,6 +3724,7 @@ mod frontlight_progress_tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(!fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -3734,6 +3742,7 @@ mod frontlight_progress_tests {
             current_chapter: 3,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(!fence.ignore_stale_chapters_loaded(
             chapters_state.view,
@@ -3781,6 +3790,7 @@ mod frontlight_progress_tests {
             current_chapter: 0,
             chapter_pages: [0; MAX_SD_CHAPTERS],
             chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            layout_stamp: None,
         };
         assert!(fence.ignore_stale_chapters_loaded(AppView::Reading, book_id, &abandoned));
     }
@@ -3840,6 +3850,7 @@ mod frontlight_progress_tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(!fold_library_event(
             ctx,
@@ -4452,6 +4463,7 @@ mod frontlight_progress_tests {
             request_tag: loaded_request_tag(32),
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(!super::fold_library_event(
             ctx,
@@ -4494,6 +4506,7 @@ mod frontlight_progress_tests {
             request_tag: loaded_request_tag(33),
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(super::fold_library_event(
             ctx,
@@ -4686,6 +4699,7 @@ mod frontlight_progress_tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         let mut opening_book = None;
         let mut opening_request_tag = None;
@@ -4720,6 +4734,7 @@ mod frontlight_progress_tests {
             request_tag: 0,
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(!super::fold_library_event(
             ctx,
@@ -4971,6 +4986,7 @@ mod frontlight_progress_tests {
                 request_tag: loaded_request_tag(40),
                 place_pending: false,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
         ));
         assert_eq!(open_hold_kind, Some(OpenHoldKind::TypeRelayout));
@@ -4988,6 +5004,7 @@ mod frontlight_progress_tests {
             request_tag: loaded_request_tag(41),
             place_pending: false,
             jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
         };
         let mut finished = state;
         assert!(fold_library_event_with_relayout(
@@ -5565,6 +5582,7 @@ mod frontlight_progress_tests {
                 request_tag: tag,
                 place_pending: true,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             };
             let terminal = if terminal_unreadable {
                 crate::LibraryEvent::BookOpenUnreadable {

@@ -188,6 +188,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -360,6 +361,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(
@@ -538,6 +540,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(
@@ -729,6 +732,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(
@@ -1680,6 +1684,7 @@ mod tests {
                 request_tag: loaded_request_tag(open_id),
                 place_pending: false,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -1826,6 +1831,7 @@ mod tests {
                 request_tag: loaded_request_tag(relayout_id_1),
                 place_pending: true,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -1853,6 +1859,7 @@ mod tests {
                 request_tag: loaded_request_tag(relayout_id_1),
                 place_pending: false,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -1977,6 +1984,7 @@ mod tests {
                 request_tag: loaded_request_tag(relayout_id_sat),
                 place_pending: false,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
@@ -2091,6 +2099,7 @@ mod tests {
                 request_tag: loaded_request_tag(relayout_id_2),
                 place_pending: false,
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));

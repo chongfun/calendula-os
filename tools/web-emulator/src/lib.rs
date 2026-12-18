@@ -80,10 +80,10 @@ struct WebEmulator {
     /// The folder the Library is listing, `/`-separated from the root; the
     /// storage task's browse position.
     library_path: String,
-    /// Each shelf book's reading place, as the first block of the page the
-    /// reader was last on (`BookStore::anchor_for_page`). The device keeps
-    /// a place per book the same way, anchored so a re-layout keeps it.
-    places: [Option<u16>; SHELF.len()],
+    /// Each shelf book's reading place, as the source stream offset of the
+    /// first block on the page the reader was last on (`BookStore::anchor_for_page`).
+    /// The device keeps a place per book the same way, anchored so a re-layout keeps it.
+    places: [Option<u32>; SHELF.len()],
     /// `places` as the page saves it (`x4_places_ptr`): u32::MAX for none.
     place_words: [u32; SHELF.len()],
     ops: Vec<(f64, Op)>,
@@ -937,6 +937,10 @@ impl WebEmulator {
             // resident; it folds the event directly and always redraws.
             text_replaced: true,
             request_tag: 0,
+            layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                store.type_settings(),
+                store.portrait(),
+            )),
             place_pending: false,
             jump_landing: app_core::JumpLanding::Chosen,
         };
@@ -1004,16 +1008,19 @@ impl WebEmulator {
 
     fn refresh_place_words(&mut self) {
         for (word, place) in self.place_words.iter_mut().zip(self.places) {
-            *word = place.map_or(u32::MAX, u32::from);
+            *word = place.unwrap_or(u32::MAX);
         }
     }
 
     /// Adopt a place the page saved for shelf entry `book_index`. Anything
     /// out of range is a save from some other shelf, and is dropped.
     fn restore_place(&mut self, book_index: u32, anchor: u32) {
-        let (Ok(index), Ok(anchor)) = (usize::try_from(book_index), u16::try_from(anchor)) else {
+        let Ok(index) = usize::try_from(book_index) else {
             return;
         };
+        if anchor == u32::MAX {
+            return;
+        }
         if let Some(place) = self.places.get_mut(index) {
             *place = Some(anchor);
         }
@@ -2484,6 +2491,11 @@ mod tests {
         turn_pages(&mut emu, &mut now, 20);
         assert_eq!(emu.state.page, 20);
         let original_anchor = emu.places[0].expect("Alice's anchor saved");
+        let target_chapter = emu.state.chapter + 1;
+        assert!(
+            usize::from(target_chapter) < emu.store.as_ref().unwrap().chapters.len(),
+            "next chapter must exist"
+        );
 
         // Change typography in Settings.
         go_home(&mut emu, &mut now);
@@ -2500,7 +2512,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         assert!(emu.awaiting_resume(0));
 
-        // Before it completes, enter Chapters and select chapter 1.
+        // Before it completes, enter Chapters and select the next chapter.
         now += 100.0;
         emu.input(Button::Confirm, now);
         now += 100.0;
@@ -2512,14 +2524,17 @@ mod tests {
         now += 100.0;
         emu.input(Button::Confirm, now);
         assert_eq!(emu.state.view, AppView::Reading);
-        assert_eq!(emu.state.chapter, 2, "jumped to chapter 3");
+        assert_eq!(
+            emu.state.chapter, target_chapter,
+            "jumped to the next chapter"
+        );
 
         settle(&mut emu, now);
         let store = emu.store.as_ref().unwrap();
-        let chapter_start_page = u32::from(store.chapters[2].start_page);
+        let chapter_start_page = u32::from(store.chapters[usize::from(target_chapter)].start_page);
         assert_eq!(
             emu.state.page, chapter_start_page,
-            "must land on chapter 3 start page under the new layout"
+            "must land on the chosen chapter start page under the new layout"
         );
         let new_anchor = store.anchor_for_page(chapter_start_page);
         assert_ne!(new_anchor, original_anchor);
@@ -2539,6 +2554,11 @@ mod tests {
         turn_pages(&mut emu, &mut now, 20);
         assert_eq!(emu.state.page, 20);
         let original_anchor = emu.places[0].expect("Alice's anchor saved");
+        let target_chapter = emu.state.chapter + 1;
+        assert!(
+            usize::from(target_chapter) < emu.store.as_ref().unwrap().chapters.len(),
+            "next chapter must exist"
+        );
 
         // Change typography in Settings.
         go_home(&mut emu, &mut now);
@@ -2555,7 +2575,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         assert!(emu.awaiting_resume(0));
 
-        // Before it completes, enter Chapters and select chapter 3.
+        // Before it completes, enter Chapters and select the next chapter.
         now += 100.0;
         emu.input(Button::Confirm, now);
         now += 100.0;
@@ -2567,7 +2587,10 @@ mod tests {
         now += 100.0;
         emu.input(Button::Confirm, now);
         assert_eq!(emu.state.view, AppView::Reading);
-        assert_eq!(emu.state.chapter, 2, "jumped to chapter 3");
+        assert_eq!(
+            emu.state.chapter, target_chapter,
+            "jumped to the next chapter"
+        );
 
         // Before the chapter jump finishes loading, back out to Home.
         // In portrait Reading, Back summons the reading sheet, then exits to Home.
@@ -2585,12 +2608,12 @@ mod tests {
         // Settle the simulated loading latency.
         settle(&mut emu, now);
         let store = emu.store.as_ref().unwrap();
-        let chapter_start_page = u32::from(store.chapters[2].start_page);
+        let chapter_start_page = u32::from(store.chapters[usize::from(target_chapter)].start_page);
         assert_eq!(
             emu.state.page, chapter_start_page,
-            "must land on chapter 3 start page under the new layout"
+            "must land on the chosen chapter start page under the new layout"
         );
-        assert_eq!(emu.state.chapter, 2);
+        assert_eq!(emu.state.chapter, target_chapter);
         let new_anchor = store.anchor_for_page(chapter_start_page);
         assert_ne!(new_anchor, original_anchor);
         assert_eq!(
@@ -2660,17 +2683,25 @@ mod tests {
         press(&mut emu, &mut now, &[Button::Confirm]);
         turn_pages(&mut emu, &mut now, 10);
         let original_anchor = emu.places[0].expect("Alice's anchor saved");
+        let target_chapter = emu.state.chapter + 1;
+        assert!(
+            usize::from(target_chapter) < emu.store.as_ref().unwrap().chapters.len(),
+            "next chapter must exist"
+        );
 
-        // Open Chapters (TOC) and jump to Chapter 2. In portrait hold,
+        // Open Chapters (TOC) and jump to the next chapter. In portrait hold,
         // Confirm first summons the reading sheet, then enters Chapters.
         press(&mut emu, &mut now, &[Button::Confirm, Button::Confirm]);
         assert_eq!(emu.state.view, AppView::Chapters);
         press(&mut emu, &mut now, &[Button::Next, Button::Confirm]);
         assert_eq!(emu.state.view, AppView::Reading);
-        assert_eq!(emu.state.chapter, 1, "jumped to chapter 2");
+        assert_eq!(
+            emu.state.chapter, target_chapter,
+            "jumped to the next chapter"
+        );
 
         let store = emu.store.as_ref().unwrap();
-        let chapter_start_page = u32::from(store.chapters[1].start_page);
+        let chapter_start_page = u32::from(store.chapters[usize::from(target_chapter)].start_page);
         assert_eq!(emu.state.page, chapter_start_page);
         let new_anchor = store.anchor_for_page(chapter_start_page);
         assert_ne!(new_anchor, original_anchor);

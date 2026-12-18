@@ -717,6 +717,7 @@ fn parse_library_event(
                 request_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
         }
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {

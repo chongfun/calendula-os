@@ -3053,6 +3053,51 @@ pub enum JumpLanding {
     Fallback,
 }
 
+/// Everything that moves a page boundary, packed into one number.
+///
+/// Line spacing is in, unlike the pagination cache's own layout key: a
+/// spacing change re-walks the same wrap points, which leaves the stored
+/// pagination valid and still moves which page a given place falls on.
+pub const fn layout_stamp_for(type_settings: TypeSettings, portrait: bool) -> u16 {
+    (type_settings.family as u16)
+        | ((type_settings.size as u16) << 3)
+        | ((type_settings.weight as u16) << 6)
+        | ((type_settings.spacing as u16) << 8)
+        | ((portrait as u16) << 11)
+        | ((type_settings.alignment as u16) << 12)
+        | ((type_settings.suppress_images as u16) << 13)
+        | ((type_settings.margins as u16) << 14)
+}
+
+/// Compact non-zero encoding of a 16-bit reader layout stamp
+/// ([`layout_stamp_for`]), stored inverted (`!raw`) so `Option<LayoutStamp>`
+/// is 2 bytes and [`LibraryEvent`] stays 412 bytes on both C3 and S3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutStamp(core::num::NonZeroU16);
+
+impl LayoutStamp {
+    /// Layout stamp for the given reading settings and orientation.
+    pub const fn for_settings(type_settings: TypeSettings, portrait: bool) -> Self {
+        Self::from_raw(layout_stamp_for(type_settings, portrait))
+    }
+
+    /// Wrap a raw 16-bit stamp from [`layout_stamp_for`].
+    pub const fn from_raw(raw: u16) -> Self {
+        debug_assert!(raw != u16::MAX);
+        match core::num::NonZeroU16::new(!raw) {
+            Some(nz) => Self(nz),
+            // Bit 5 (`font_size` high bit, max 2) is always 0 in valid stamps;
+            // fall back without panicking if ever called with `u16::MAX`.
+            None => Self(core::num::NonZeroU16::MIN),
+        }
+    }
+
+    /// Recover the 16-bit stamp matching [`ReaderState::layout_stamp`].
+    pub const fn raw(self) -> u16 {
+        !self.0.get()
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryEvent {
@@ -3116,6 +3161,9 @@ pub enum LibraryEvent {
         /// Nonzero 16-bit request tag correlating an `OpenBook` answer with
         /// its in-flight hold (`0` for unsolicited or background announcements).
         request_tag: u16,
+        /// Layout stamp the storage store actually counted `pages` and
+        /// `current_chapter` under, or `None` for synthetic/scripted events.
+        layout_stamp: Option<LayoutStamp>,
         /// Under `touch-ui`, whether storage currently holds an active
         /// `PendingPlace` waiting on an unbuilt spine for this book.
         #[cfg(feature = "touch-ui")]
@@ -3139,6 +3187,9 @@ pub enum LibraryEvent {
         current_chapter: u16,
         chapter_pages: [u16; MAX_SD_CHAPTERS],
         chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+        /// Layout stamp the storage store counted `pages` under, or `None`
+        /// for synthetic/scripted events.
+        layout_stamp: Option<LayoutStamp>,
     },
     /// A book-open transaction refused to complete, so the book was never
     /// opened and the reader must go back to the one it was reading.
@@ -4171,19 +4222,23 @@ impl ReaderState {
     /// spacing change re-walks the same wrap points, which leaves the stored
     /// pagination valid and still moves which page a given place falls on.
     pub const fn layout_stamp(&self) -> u16 {
-        (self.font_family as u16)
-            | ((self.font_size as u16) << 3)
-            | ((self.font_weight as u16) << 6)
-            | ((self.line_spacing as u16) << 8)
+        layout_stamp_for(
+            TypeSettings {
+                size: self.font_size,
+                spacing: self.line_spacing,
+                weight: self.font_weight,
+                family: self.font_family,
+                alignment: self.alignment,
+                suppress_images: matches!(self.image_mode, ImageMode::Suppress),
+                margins: self.margins,
+            },
             // The page box, not which way up the device is. Both
             // landscapes share one box and both portraits the other, so
             // turning it around moves no page boundary and leaves the page in
             // hand describing the pagination it was counted under. The same
             // predicate the open sends as its `portrait` field.
-            | ((is_portrait(self.orientation) as u16) << 11)
-            | ((self.alignment as u16) << 12)
-            | ((matches!(self.image_mode, ImageMode::Suppress) as u16) << 13)
-            | ((self.margins as u16) << 14)
+            is_portrait(self.orientation),
+        )
     }
 
     /// Record that `page` was counted under the settings in hand.
@@ -5228,16 +5283,13 @@ impl ReaderState {
                 chapter_pages,
                 chapter_subsections,
                 position,
+                layout_stamp,
                 #[cfg(feature = "touch-ui")]
                 place_pending,
                 // Routing, repaint, and recovery disposition are owned by
                 // the app task, which folds the bounds regardless.
                 ..
             } => {
-                #[cfg(feature = "touch-ui")]
-                if self.book_id == book_id {
-                    self.touch_place_pending = place_pending;
-                }
                 self.apply_loaded_metadata(
                     book_id,
                     pages,
@@ -5247,6 +5299,9 @@ impl ReaderState {
                     chapter_pages,
                     chapter_subsections,
                     position,
+                    layout_stamp,
+                    #[cfg(feature = "touch-ui")]
+                    Some(place_pending),
                     true,
                 );
             }
@@ -5259,6 +5314,7 @@ impl ReaderState {
                 current_chapter,
                 chapter_pages,
                 chapter_subsections,
+                layout_stamp,
             } => {
                 #[cfg(feature = "touch-ui")]
                 let old_anchor_page = (self.input_model == UiInputModel::TouchFirst
@@ -5281,6 +5337,9 @@ impl ReaderState {
                     current_chapter,
                     chapter_pages,
                     chapter_subsections,
+                    None,
+                    layout_stamp,
+                    #[cfg(feature = "touch-ui")]
                     None,
                     false,
                 );
@@ -5764,10 +5823,24 @@ impl ReaderState {
         chapter_pages: [u16; MAX_SD_CHAPTERS],
         chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
         position: Option<u32>,
+        layout_stamp: Option<LayoutStamp>,
+        #[cfg(feature = "touch-ui")] place_pending: Option<bool>,
         clear_unreadable: bool,
     ) {
         if self.book_id != book_id {
             return;
+        }
+        let current_layout = self.layout_stamp();
+        let event_layout = layout_stamp.map(LayoutStamp::raw);
+        if let Some(stamp) = event_layout {
+            if stamp != current_layout && self.page_layout.is_some_and(|existing| existing != stamp)
+            {
+                return;
+            }
+        }
+        #[cfg(feature = "touch-ui")]
+        if let Some(pending) = place_pending {
+            self.touch_place_pending = pending;
         }
         if clear_unreadable {
             // Whatever this book could not do before, it has a page
@@ -5791,9 +5864,10 @@ impl ReaderState {
         self.page = position
             .unwrap_or(self.page)
             .min(self.sd_page_count.saturating_sub(1));
-        // Counted under the settings this open ran with, which is
-        // what makes the number comparable later.
-        self.stamp_page_layout();
+        // Counted under the layout this event ran with, which is what makes
+        // the number comparable later. Background updates from an earlier
+        // layout leave the old stamp in place so Continue resolves the place.
+        self.page_layout = Some(event_layout.unwrap_or(current_layout));
         // The firmware owns the true current chapter over the whole
         // book; adopt it so the cursor tracks past the cap that the
         // page-turn recompute (sd_chapter_for_page) saturates at.
@@ -8085,6 +8159,7 @@ mod tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
         }
     }
 
@@ -8108,6 +8183,7 @@ mod tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
         }
     }
 
@@ -8311,6 +8387,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         assert_eq!(state.sd_page_count, 20);
@@ -9932,6 +10009,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
             LibraryEvent::Restored {
                 book_id: 2,
@@ -11407,6 +11485,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         assert!(
@@ -11468,6 +11547,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             }),
             Some(book_id)
         );
@@ -11539,6 +11619,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         assert_eq!(as_loaded.page, 0, "the clamp against an empty store");
@@ -13254,6 +13335,7 @@ mod tests {
                 place_pending: false,
                 #[cfg(feature = "touch-ui")]
                 jump_landing: JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         assert_eq!(state.sd_page_count, 200);
@@ -15570,23 +15652,18 @@ mod tests {
             current_chapter: 2,
             chapter_pages,
             chapter_subsections,
+            layout_stamp: None,
         };
         assert!(event.must_be_delivered());
         assert_eq!(open_answered_for(&event), None);
-        // Under `not(touch-ui)` (C3), LibraryEvent stays strictly 408 bytes.
-        // Under `touch-ui` (S3), place_pending and jump_landing fit in
-        // one additional aligned u32 word (412 bytes).
-        #[cfg(not(feature = "touch-ui"))]
-        assert_eq!(
-            core::mem::size_of::<LibraryEvent>(),
-            408,
-            "ChaptersLoaded must not grow LibraryEvent beyond Loaded baseline"
-        );
-        #[cfg(feature = "touch-ui")]
+        // Under `not(touch-ui)` (C3), adding `layout_stamp: Option<LayoutStamp>`
+        // (2 bytes) grows `LibraryEvent` by 4 aligned bytes (408 -> 412).
+        // Under `touch-ui` (S3), it fits into the existing 2 bytes of tail
+        // padding after `place_pending` and `jump_landing`, staying 412 bytes.
         assert_eq!(
             core::mem::size_of::<LibraryEvent>(),
             412,
-            "touch-ui Loaded metadata adds at most 4 bytes over 408 B baseline"
+            "LibraryEvent stays within its 412-byte budget on both C3 and S3"
         );
 
         let mut reading = ReaderState::boot();
@@ -15629,6 +15706,7 @@ mod tests {
                 current_chapter: 0,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                layout_stamp: None,
             },
         );
         assert!(after_chapters.book_unreadable());
@@ -17007,6 +17085,7 @@ mod tests {
                 current_chapter: 2,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                layout_stamp: None,
             },
         );
         assert_eq!(loaded.selection, 2);
@@ -17192,6 +17271,7 @@ mod tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(is_stale_open_reply(
             &stale_extend,
@@ -17219,6 +17299,7 @@ mod tests {
             place_pending: false,
             #[cfg(feature = "touch-ui")]
             jump_landing: JumpLanding::Chosen,
+            layout_stamp: None,
         };
         assert!(!is_stale_open_reply(
             &matching_open,
@@ -17456,6 +17537,7 @@ mod tests {
                 current_chapter: 1,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                layout_stamp: None,
             },
         );
         assert_eq!(updated.touch_viewport_start, 11);
@@ -17473,6 +17555,7 @@ mod tests {
                 current_chapter: 1,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                layout_stamp: None,
             },
         );
         assert_eq!(shrunk.touch_viewport_start, 0);
@@ -18137,6 +18220,7 @@ mod tests {
                 current_chapter: 12,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: subs,
+                layout_stamp: None,
             },
         );
         assert_eq!(reanchored.touch_viewport_start, 0);
@@ -18162,6 +18246,7 @@ mod tests {
                 current_chapter: 12,
                 chapter_pages: [0; MAX_SD_CHAPTERS],
                 chapter_subsections: subs,
+                layout_stamp: None,
             },
         );
         assert_eq!(kept_paged.touch_viewport_start, 11);
@@ -19193,5 +19278,243 @@ mod tests {
                 assert_eq!(rotated.touch_viewport_start, 5);
             }
         }
+    }
+
+    fn loaded_with_stamp(
+        book_id: u32,
+        pages: u32,
+        complete: bool,
+        current_chapter: u16,
+        position: Option<u32>,
+        layout_stamp: Option<LayoutStamp>,
+    ) -> LibraryEvent {
+        LibraryEvent::Loaded {
+            book_id,
+            pages,
+            complete,
+            chapters: 4,
+            current_chapter,
+            chapter_pages: [0; MAX_SD_CHAPTERS],
+            chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position,
+            text_replaced: true,
+            request_tag: 0,
+            layout_stamp,
+            #[cfg(feature = "touch-ui")]
+            place_pending: false,
+            #[cfg(feature = "touch-ui")]
+            jump_landing: JumpLanding::Chosen,
+        }
+    }
+
+    #[test]
+    fn layout_stamp_round_trips_every_setting_combination() {
+        for family in [
+            FontFamily::Literata,
+            FontFamily::Merriweather,
+            FontFamily::Custom,
+        ] {
+            for size in [FontSize::Small, FontSize::Medium, FontSize::Large] {
+                for weight in [FontWeight::Normal, FontWeight::Heavy] {
+                    for spacing in [
+                        LineSpacing::Compact,
+                        LineSpacing::Normal,
+                        LineSpacing::Relaxed,
+                    ] {
+                        for alignment in [Alignment::Justified, Alignment::Left] {
+                            for suppress_images in [false, true] {
+                                for margins in [Margins::Narrow, Margins::Book, Margins::Wide] {
+                                    for portrait in [false, true] {
+                                        let settings = TypeSettings {
+                                            size,
+                                            spacing,
+                                            weight,
+                                            family,
+                                            alignment,
+                                            suppress_images,
+                                            margins,
+                                        };
+                                        let raw = layout_stamp_for(settings, portrait);
+                                        assert_ne!(raw, u16::MAX);
+                                        assert_eq!(
+                                            LayoutStamp::for_settings(settings, portrait).raw(),
+                                            raw
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_loaded_from_previous_layout_preserves_old_stamp_until_new_open_succeeds() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut base = ReaderState::boot();
+        base.view = AppView::Reading;
+        base.book_id = book_id;
+        let old_stamp =
+            LayoutStamp::for_settings(base.type_settings(), is_portrait(base.orientation));
+        base = base.apply_library_event(
+            CTX,
+            loaded_with_stamp(book_id, 200, false, 1, Some(120), Some(old_stamp)),
+        );
+        assert_eq!(base.page, 120);
+        assert_eq!(base.page_layout, Some(old_stamp.raw()));
+
+        // Change each repaginating setting in Settings (Margins, size, spacing, alignment).
+        let changed_states = [
+            ReaderState {
+                margins: Margins::Book,
+                view: AppView::Settings,
+                ..base
+            },
+            ReaderState {
+                font_size: FontSize::Large,
+                view: AppView::Settings,
+                ..base
+            },
+            ReaderState {
+                line_spacing: LineSpacing::Relaxed,
+                view: AppView::Settings,
+                ..base
+            },
+            ReaderState {
+                alignment: Alignment::Left,
+                view: AppView::Settings,
+                ..base
+            },
+        ];
+
+        for state in changed_states {
+            let new_stamp =
+                LayoutStamp::for_settings(state.type_settings(), is_portrait(state.orientation));
+            assert_ne!(old_stamp, new_stamp);
+
+            // Background build finishing under the old layout updates bounds but keeps the old stamp.
+            let after_bg = state.apply_library_event(
+                CTX,
+                loaded_with_stamp(book_id, 500, true, 1, None, Some(old_stamp)),
+            );
+            assert_eq!(after_bg.sd_page_count, 500);
+            assert_eq!(after_bg.sd_total_pages, 500);
+            assert_eq!(after_bg.page, 120);
+            assert_eq!(after_bg.page_layout, Some(old_stamp.raw()));
+
+            let StorageCommand::OpenBook { resolve_place, .. } =
+                open_book_command(&after_bg, 0, 7, None, None, None)
+            else {
+                panic!("expected OpenBook");
+            };
+            assert!(
+                resolve_place,
+                "Continue must resolve the saved anchor after an old-layout background Loaded"
+            );
+
+            // Opening under the new layout stamps the new layout once it succeeds.
+            let after_new_open = after_bg.apply_library_event(
+                CTX,
+                loaded_with_stamp(book_id, 540, true, 2, Some(145), Some(new_stamp)),
+            );
+            assert_eq!(after_new_open.page, 145);
+            assert_eq!(after_new_open.sd_page_count, 540);
+            assert_eq!(after_new_open.page_layout, Some(new_stamp.raw()));
+            let StorageCommand::OpenBook { resolve_place, .. } =
+                open_book_command(&after_new_open, 0, 8, None, None, None)
+            else {
+                panic!("expected OpenBook");
+            };
+            assert!(!resolve_place);
+        }
+    }
+
+    #[test]
+    fn same_layout_background_loaded_applies_counts_and_keeps_stamp() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut state = ReaderState::boot();
+        state.view = AppView::Reading;
+        state.book_id = book_id;
+        let stamp =
+            LayoutStamp::for_settings(state.type_settings(), is_portrait(state.orientation));
+        state = state.apply_library_event(
+            CTX,
+            loaded_with_stamp(book_id, 180, false, 0, Some(40), Some(stamp)),
+        );
+        let updated = state.apply_library_event(
+            CTX,
+            loaded_with_stamp(book_id, 420, true, 0, None, Some(stamp)),
+        );
+        assert_eq!(updated.sd_page_count, 420);
+        assert_eq!(updated.sd_total_pages, 420);
+        assert_eq!(updated.page, 40);
+        assert_eq!(updated.page_layout, Some(stamp.raw()));
+    }
+
+    #[test]
+    fn stale_layout_loaded_after_new_open_is_ignored() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut state = ReaderState::boot();
+        let narrow_stamp =
+            LayoutStamp::for_settings(state.type_settings(), is_portrait(state.orientation));
+        state.margins = Margins::Book;
+        state.view = AppView::Reading;
+        state.book_id = book_id;
+        let book_stamp =
+            LayoutStamp::for_settings(state.type_settings(), is_portrait(state.orientation));
+        state = state.apply_library_event(
+            CTX,
+            loaded_with_stamp(book_id, 540, true, 3, Some(145), Some(book_stamp)),
+        );
+
+        #[cfg_attr(not(feature = "touch-ui"), allow(unused_mut))]
+        let mut stale = loaded_with_stamp(book_id, 500, true, 1, None, Some(narrow_stamp));
+        #[cfg(feature = "touch-ui")]
+        if let LibraryEvent::Loaded { place_pending, .. } = &mut stale {
+            *place_pending = true;
+        }
+        let folded = state.apply_library_event(CTX, stale);
+        assert_eq!(folded.page, 145);
+        assert_eq!(folded.sd_page_count, 540);
+        assert_eq!(folded.chapter, 3);
+        assert_eq!(folded.page_layout, Some(book_stamp.raw()));
+        #[cfg(feature = "touch-ui")]
+        assert!(!folded.touch_place_pending);
+    }
+
+    #[test]
+    fn chapters_loaded_from_previous_layout_preserves_old_stamp() {
+        let book_id = ReaderSource::sd(0).book_id();
+        let mut state = ReaderState::boot();
+        state.view = AppView::Reading;
+        state.book_id = book_id;
+        let narrow_stamp =
+            LayoutStamp::for_settings(state.type_settings(), is_portrait(state.orientation));
+        state = state.apply_library_event(
+            CTX,
+            loaded_with_stamp(book_id, 200, false, 1, Some(90), Some(narrow_stamp)),
+        );
+        state.margins = Margins::Book;
+        state.view = AppView::Chapters;
+
+        let folded = state.apply_library_event(
+            CTX,
+            LibraryEvent::ChaptersLoaded {
+                request_id: 9,
+                book_id,
+                pages: 500,
+                complete: true,
+                chapters: 6,
+                current_chapter: 1,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                layout_stamp: Some(narrow_stamp),
+            },
+        );
+        assert_eq!(folded.sd_page_count, 500);
+        assert_eq!(folded.sd_total_pages, 500);
+        assert_eq!(folded.page_layout, Some(narrow_stamp.raw()));
     }
 }

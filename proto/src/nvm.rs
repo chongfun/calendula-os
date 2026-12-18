@@ -598,11 +598,13 @@ impl PlaceRecord {
         if let Some(position) = self.position {
             let config = position.layout.font_config;
             debug_assert!(config >> 16 <= Self::CONFIG_HIGH_MAX);
-            out[35] = 1 | (((config >> 16) & Self::CONFIG_HIGH_MAX) << 1) as u8;
-            out[36..38].copy_from_slice(&position.chapter.to_le_bytes());
-            out[38..42].copy_from_slice(&position.page.to_le_bytes());
-            out[42..44].copy_from_slice(&(config as u16).to_le_bytes());
-            out[44..52].copy_from_slice(&position.layout.custom_font_identity.to_le_bytes());
+            if config >> 16 <= Self::CONFIG_HIGH_MAX {
+                out[35] = 1 | (((config >> 16) & Self::CONFIG_HIGH_MAX) << 1) as u8;
+                out[36..38].copy_from_slice(&position.chapter.to_le_bytes());
+                out[38..42].copy_from_slice(&position.page.to_le_bytes());
+                out[42..44].copy_from_slice(&(config as u16).to_le_bytes());
+                out[44..52].copy_from_slice(&position.layout.custom_font_identity.to_le_bytes());
+            }
         }
         let sum = checksum(&out[..Self::CHECKSUM_AT]);
         out[Self::CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
