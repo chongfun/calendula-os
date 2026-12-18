@@ -1357,8 +1357,10 @@ pub fn apply_global_settings(record: &mut AppStateRecord, settings: app_core::Pe
     record.font_weight = settings.font_weight;
     record.font_family = settings.font_family;
     record.front_buttons = settings.front_buttons;
-    record.alignment =
-        proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode);
+    record.alignment = proto::nvm::pack_margins(
+        proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode),
+        settings.margins,
+    );
 }
 
 /// Writes only global device and typography settings to `STATEA`/`STATEB`,
@@ -2124,24 +2126,17 @@ pub fn clear_book_cache(card: &mut impl Card, library: &mut ReaderStore, index: 
         })
         .unwrap_or((false, false));
     // Keyed on the attempt, not the verdict. A half-finished delete leaves
-    // the resident sections, index, TOC, and cover describing files that are
-    // already gone; answering the next read from that RAM would strand the
-    // reader on a section crossing. Dropping it costs a rebuild, which is
-    // what the failed clear will need anyway.
-    if attempted {
-        if library.loaded_index == Some(index) {
-            library.forget_loaded_book();
-            library.clear_book_index();
-            library.clear_lines();
-            library.clear_toc();
-            library.clear_toc_total();
-            library.set_text_holds_toc(false);
-            library.set_reader_status(BookLoadStatus::Empty);
-        }
-        if library.current_index() == Some(index) {
-            // COVER.BIN is gone; the resident cover regenerates on rebuild.
-            library.clear_cover();
-        }
+    // the resident sections, index, and TOC describing files that are
+    // already gone, and answering the next read from that RAM would strand
+    // the reader on a section crossing. The failed clear needs a rebuild anyway.
+    if attempted && library.loaded_index == Some(index) {
+        library.forget_loaded_book();
+        library.clear_book_index();
+        library.clear_lines();
+        library.clear_toc();
+        library.clear_toc_total();
+        library.set_text_holds_toc(false);
+        library.set_reader_status(BookLoadStatus::Empty);
     }
     cleared
 }
@@ -2386,14 +2381,12 @@ where
                     requested_global_page,
                     library,
                 );
-                let cover = files::load_v2_cover_cache(root, owner, library);
                 slog!(
-                    "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={} cover={:?})",
+                    "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={})",
                     started.elapsed().as_millis(),
                     library.advertised_page_count(),
                     pages,
-                    library.toc_count(),
-                    cover
+                    library.toc_count()
                 );
                 true
             }
@@ -2433,14 +2426,12 @@ where
                         requested_global_page,
                         library,
                     );
-                    let cover = files::load_v2_cover_cache(root, owner, library);
                     slog!(
-                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={} cover={:?})",
+                        "epub: v2 {label} book cache ready after {} ms (total={} section_pages={} toc={})",
                         started.elapsed().as_millis(),
                         library.advertised_page_count(),
                         pages,
-                        library.toc_count(),
-                        cover
+                        library.toc_count()
                     );
                     true
                 }
@@ -2543,14 +2534,9 @@ enum ReaderCacheError {
     EntryNameTooLong,
 }
 
-/// Print what a completed publish did.
-///
-/// Reporting only: every argument is already-decided fact, including the cover,
-/// which the publish adopted into the store on its way through. This function
-/// deliberately touches neither the card nor the store — an earlier version
-/// loaded the cover here, which quietly made a *reporting* helper responsible
-/// for publication state, and the one publish path that does not report (the
-/// progressive first open) lost its cover as a result.
+/// Print what a completed publish did. It does not touch the card or the
+/// store. Publication state belongs to the publish itself, because the
+/// progressive first open publishes without reporting.
 #[expect(clippy::too_many_arguments)] // Telemetry glue: every argument is one field of one line.
 fn report_publish(
     cache_key: &str,
@@ -2559,19 +2545,17 @@ fn report_publish(
     spine_started: Instant,
     io_start: crate::sd_stats::Snapshot,
     section_write_micros: u64,
-    cover: Option<files::CoverLoadResult>,
     sections: usize,
     total_pages: u32,
     book_partial: bool,
 ) {
     slog!("epub: stage PublishLoaded");
     slog!(
-        "epub: {label} book cache ready after {} ms (total={} sections={} partial={} cover={:?} key {})",
+        "epub: {label} book cache ready after {} ms (total={} sections={} partial={} key {})",
         open_started.elapsed().as_millis(),
         total_pages,
         sections,
         book_partial,
-        cover,
         cache_key
     );
     let io = crate::sd_stats::snapshot().since(io_start);
@@ -2822,12 +2806,11 @@ where
         package.spine_truncated,
         package.opf_text.len()
     );
-    // A continuation keeps the labels, cover, TOC, and TOC.BIN the first step
+    // A continuation keeps the labels, TOC, and TOC.BIN the first step
     // already resolved — they describe the book, not the range built so far —
     // and goes straight back to the remaining spine items.
     if resume.is_none() {
         library.set_book_labels(package.meta.title, package.meta.author);
-        library.clear_cover();
 
         // Stream the whole chapter list into the (currently idle) xhtml
         // scratch as fixed records, then write it to TOC.BIN so the overview
@@ -3436,7 +3419,7 @@ where
             // for more; any remaining `book_partial` is permanent.
             0,
         );
-        if published.outcome == publish::BookPublishOutcome::Ready {
+        if published == publish::BookPublishOutcome::Ready {
             report_publish(
                 owner.key,
                 if continuing { "final" } else { "full" },
@@ -3444,7 +3427,6 @@ where
                 spine_started,
                 io_start,
                 section_write_micros,
-                published.cover,
                 section_count,
                 total_pages,
                 book_partial,
@@ -3461,13 +3443,13 @@ where
                 owner,
                 source_identity,
                 requested_global_page,
-                published.outcome,
+                published,
                 library,
             )
             .map(|()| None)
             .map_err(ReaderCacheError::from);
         }
-        match published.outcome {
+        match published {
             publish::BookPublishOutcome::Ready => Ok(None),
             publish::BookPublishOutcome::SectionReadFailed => {
                 // The build and index write succeeded; only the requested
@@ -3701,7 +3683,7 @@ where
         // written rather than walking, the same as the replay.
         0,
     );
-    if published.outcome != publish::BookPublishOutcome::Ready {
+    if published != publish::BookPublishOutcome::Ready {
         slog!("epub: reindex publish failed, falling back");
         return false;
     }
@@ -3792,7 +3774,6 @@ where
             if !files::load_v2_book_labels_and_toc(root, owner, source_identity, library) {
                 return Err(ReplayFail::Bail);
             }
-            library.clear_cover();
             library.set_book_has_images(header.has_images);
             slog!("epub: stage ReplayContentCache");
             let visible_page_capacity = library.page_capacity().max(1);
@@ -3849,7 +3830,7 @@ where
         // Replay is never progressive; it always publishes a whole book.
         0,
     );
-    if published.outcome == publish::BookPublishOutcome::Ready {
+    if published == publish::BookPublishOutcome::Ready {
         report_publish(
             owner.key,
             "replay",
@@ -3857,13 +3838,12 @@ where
             spine_started,
             io_start,
             section_write_micros,
-            published.cover,
             section_count,
             total_pages,
             book_partial,
         );
     }
-    if published.outcome != publish::BookPublishOutcome::Ready {
+    if published != publish::BookPublishOutcome::Ready {
         // Either failure leaves this layout's cache state unusable (a
         // truncated BOOK.BIN or an unreadable section); the full build
         // rewrites it either way. Scoped to the layout: the full build that
@@ -4754,6 +4734,10 @@ struct LibraryBlockSink<
     pub(crate) hyphen_run: u8,
     pub(crate) line_hyphenated: bool,
     pub(crate) line_unindented: bool,
+    /// Whether the block before the arena's first sets the paragraph after
+    /// it flush left (`ui::reading::suppresses_following_indent`). That
+    /// block is in a section already written, so a flush records the answer.
+    flush_left_after_written: bool,
     stopped: bool,
     target_pages: usize,
     generate_toc_from_headings: bool,
@@ -4833,6 +4817,7 @@ where
             hyphen_run: 0,
             line_hyphenated: false,
             line_unindented: false,
+            flush_left_after_written: false,
             stopped: false,
             target_pages,
             generate_toc_from_headings,
@@ -4989,19 +4974,37 @@ where
                     .get(self.library.block_count().wrapping_sub(1))
                     .copied()
                     .unwrap_or(true))
+            && !self.follows_indent_suppressor()
+    }
+
+    /// Whether the line in hand follows a heading, a block quote or a scene
+    /// break, after which a paragraph opens flush left. Asked of the stored
+    /// block the page will ask (`ui::reading::block_first_line_indent`), so
+    /// the wrap and the drawing agree.
+    fn follows_indent_suppressor(&self) -> bool {
+        match self.library.block_count().checked_sub(1) {
+            Some(last) => ui::reading::suppresses_following_indent(&*self.library, last),
+            None => self.flush_left_after_written,
+        }
+    }
+
+    /// Records, before the arena gives up block `last` and those before it,
+    /// what [`Self::follows_indent_suppressor`] will need of it.
+    fn remember_written_tail(&mut self, last: usize) {
+        self.flush_left_after_written =
+            ui::reading::suppresses_following_indent(&*self.library, last);
     }
 
     /// Mirror the block just appended (at `block_count - 1`) into the page
     /// index through the shared incremental cursor — O(1) per line.
     fn note_block_appended(&mut self) {
         let index = self.library.block_count() - 1;
-        let pages_before = self.library.page_count();
-        self.page_overflowed |=
-            layout::place_appended_block(self.library, &mut self.page_cursor, index);
-        if self.library.page_count() > pages_before {
-            // Set anchor offset for the newly opened page.
-            self.library.set_last_page_offset(self.line_offset);
-        }
+        self.page_overflowed = layout::place_appended_block(
+            self.library,
+            &mut self.page_cursor,
+            index,
+            self.page_overflowed,
+        );
     }
 
     /// Take `source_len` bytes of a word into the line in progress, and the
@@ -5020,14 +5023,15 @@ where
             .min(self.block_len);
     }
 
-    /// Bounded fix-up for `mark_last_block_paragraph_end`: the mark grows
-    /// the last block by its trailing paragraph gap after placement, so
-    /// re-place just that block. The gap is not charged against the page
-    /// edge, so the block stays put and the running `y` moves; a `NewPage`
-    /// answer is still mirrored, exactly as a full rebuild would.
+    /// Place the last block again after `mark_last_block_paragraph_end`
+    /// grows it by its paragraph gap. A mark that makes the block a widow
+    /// rebuilds the page index.
     fn note_last_block_grew(&mut self, index: usize) {
-        self.page_overflowed |=
-            layout::replace_last_block(self.library, &mut self.page_cursor, index);
+        if let Some(overflowed) =
+            layout::replace_last_block(self.library, &mut self.page_cursor, index)
+        {
+            self.page_overflowed = overflowed;
+        }
     }
 
     fn reset_page_cursor(&mut self) {
@@ -5043,6 +5047,9 @@ where
     fn flush_section(&mut self, partial: bool, carry_incomplete: bool) -> bool {
         self.window.forget_lines();
         if self.library.block_count() == 0 || self.library.page_count() == 0 {
+            if let Some(last) = self.library.block_count().checked_sub(1) {
+                self.remember_written_tail(last);
+            }
             self.library.clear_lines();
             self.reset_page_cursor();
             return true;
@@ -5115,6 +5122,7 @@ where
                 if let Some(tail) = trimmed {
                     self.library.restore_trimmed(tail);
                 }
+                self.remember_written_tail(cut - 1);
                 self.library.carry_last_page(cut);
                 // Full rebuild on the carry path: the carried blocks were
                 // rebased, so re-derive the page records and adopt the
@@ -5124,6 +5132,7 @@ where
                 self.page_overflowed = overflowed;
             }
             None => {
+                self.remember_written_tail(full_blocks - 1);
                 self.library.clear_lines();
                 self.reset_page_cursor();
             }
@@ -5379,7 +5388,10 @@ fn place_inline_image<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
-        if unindented {
+        if unindented
+            && matches!(role, TextRole::Body)
+            && matches!(align, TextAlign::Left | TextAlign::Justify)
+        {
             sink.line_unindented = true;
         }
     }
@@ -5542,7 +5554,10 @@ fn push_styled_preview_fragment<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
-        if mode != TextMode::Prose {
+        if mode != TextMode::Prose
+            && matches!(role, TextRole::Body)
+            && matches!(align, TextAlign::Left | TextAlign::Justify)
+        {
             // Store this line as a drop cap's line. It opens its paragraph
             // and is not indented. A line further in is not indented anyway.
             sink.line_unindented = true;
@@ -6479,9 +6494,8 @@ where
             let changed = count > 0 && !sink.library.block_paragraph_end[count - 1];
             sink.library.mark_last_block_paragraph_end();
             if changed {
-                // Height-only change: the trailing paragraph gap grew the
-                // last block after it was placed, so re-place just that
-                // block instead of rebuilding the whole page index.
+                // The mark grew the last block after it was placed and
+                // may have made it a widow, so place that block again.
                 sink.note_last_block_grew(count - 1);
             }
         }
@@ -6492,6 +6506,10 @@ where
     let role = sink.line_role;
     let align = sink.line_align;
     let style = layout::opening_line_style(line.as_str());
+    // Asked before the push, which may flush the block it asks about.
+    let flush_left = matches!(role, TextRole::Body)
+        && matches!(align, TextAlign::Left | TextAlign::Justify)
+        && sink.follows_indent_suppressor();
     if sink.generate_toc_from_headings
         && !sink.generated_toc_for_spine
         && matches!(
@@ -6539,7 +6557,8 @@ where
             proto::anchor::ContentAnchor::at(sink.spine_index, sink.line_offset),
         );
     }
-    if pushed && sink.library.block_count() > appended_from {
+    let appended = pushed && sink.library.block_count() > appended_from;
+    if appended {
         // The line's images mark the record before the page cursor
         // measures it: a line holding images is taller.
         if sink.line_image_height > 0 {
@@ -6550,8 +6569,10 @@ where
         // only an actual append advances the page cursor.
         sink.note_block_appended();
     }
-    if sink.line_unindented {
-        if pushed {
+    if sink.line_unindented || flush_left {
+        // Only a line that was stored: after a push that stored nothing the
+        // last block is an earlier line.
+        if appended {
             sink.library.mark_last_block_unindented();
         }
         sink.line_unindented = false;

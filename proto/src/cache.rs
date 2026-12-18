@@ -665,7 +665,10 @@ pub struct SectionV2Header {
     pub text_bytes: u32,
     pub viewport_width: u16,
     pub viewport_height: u16,
-    pub font_config: u16,
+    /// The layout config the section was paginated under. The high 16 bits
+    /// sit in bytes every earlier header wrote as zero, so an older section
+    /// reads back with its own config.
+    pub font_config: u32,
     pub custom_font_identity: u64,
     pub bytes_consumed: u32,
     pub total_bytes: u32,
@@ -691,7 +694,9 @@ pub struct BookV2Header {
     pub author_text_bytes: u32,
     pub viewport_width: u16,
     pub viewport_height: u16,
-    pub font_config: u16,
+    /// The layout config the book was paginated under, stored as the
+    /// section header stores it.
+    pub font_config: u32,
     pub custom_font_identity: u64,
     pub partial: bool,
     /// The spine item a progressive build was going to walk next when it
@@ -1424,8 +1429,7 @@ pub fn encode_section_v2_header(
     write_u32(out, 16, header.text_bytes);
     write_u16(out, 20, header.viewport_width);
     write_u16(out, 22, header.viewport_height);
-    write_u16(out, 24, header.font_config);
-    write_u16(out, 26, 0);
+    write_u32(out, 24, header.font_config);
     write_u32(out, 28, header.bytes_consumed);
     write_u32(out, 32, header.total_bytes);
     write_u32(out, 36, header.source_hash);
@@ -1452,7 +1456,7 @@ pub fn decode_section_v2_header(input: &[u8]) -> Result<SectionV2Header, CacheEr
         text_bytes: read_u32(input, 16)?,
         viewport_width: read_u16(input, 20)?,
         viewport_height: read_u16(input, 22)?,
-        font_config: read_u16(input, 24)?,
+        font_config: read_u32(input, 24)?,
         custom_font_identity: read_u64(input, 44)?,
         bytes_consumed: read_u32(input, 28)?,
         total_bytes: read_u32(input, 32)?,
@@ -1476,8 +1480,7 @@ pub fn encode_book_v2_header(header: BookV2Header, out: &mut [u8]) -> Result<usi
     write_u16(out, 26, header.resume_spine);
     write_u16(out, 28, header.viewport_width);
     write_u16(out, 30, header.viewport_height);
-    write_u16(out, 32, header.font_config);
-    write_u16(out, 34, 0);
+    write_u32(out, 32, header.font_config);
     write_u32(out, 36, header.toc_text_bytes);
     write_u32(out, 40, header.title_text_bytes);
     write_u32(out, 44, header.author_text_bytes);
@@ -1506,7 +1509,7 @@ pub fn decode_book_v2_header(input: &[u8]) -> Result<BookV2Header, CacheError> {
         author_text_bytes: read_u32(input, 44)?,
         viewport_width: read_u16(input, 28)?,
         viewport_height: read_u16(input, 30)?,
-        font_config: read_u16(input, 32)?,
+        font_config: read_u32(input, 32)?,
         custom_font_identity: read_u64(input, 48)?,
         resume_spine: read_u16(input, 26)?,
         has_images: input[7] & 1 != 0,
@@ -2992,6 +2995,66 @@ mod tests {
                 + WORD_RECORD_BYTES * 2
                 + 13
         );
+    }
+
+    /// Headers from before the config grew wrote it as 16 bits with a zero
+    /// word after it. They decode with the same config, and a config that
+    /// uses the high half shows its low half to firmware that reads 16 bits.
+    #[test]
+    fn v2_headers_keep_a_16_bit_config_and_carry_a_32_bit_one() {
+        let section = SectionV2Header {
+            source_hash: 1,
+            source_size: 2,
+            spine: 3,
+            page_count: 4,
+            block_count: 5,
+            text_bytes: 6,
+            viewport_width: 800,
+            viewport_height: 480,
+            font_config: 0x9C45,
+            custom_font_identity: 0,
+            bytes_consumed: 7,
+            total_bytes: 8,
+            partial: false,
+            ends_spine: true,
+        };
+        let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
+        encode_section_v2_header(section, &mut bytes).unwrap();
+        assert_eq!(bytes[24..28], [0x45, 0x9C, 0, 0]);
+        assert_eq!(decode_section_v2_header(&bytes).unwrap(), section);
+
+        let wide = SectionV2Header {
+            font_config: 0x0006_9C4D,
+            ..section
+        };
+        encode_section_v2_header(wide, &mut bytes).unwrap();
+        assert_eq!(bytes[24..28], [0x4D, 0x9C, 0x06, 0]);
+        assert_eq!(decode_section_v2_header(&bytes).unwrap(), wide);
+        assert_eq!(read_u32(&bytes, 28).unwrap(), 7, "the next field is whole");
+
+        let book = BookV2Header {
+            font_config: 0x9C45,
+            ..decode_book_v2_header(&{
+                let mut zeroed = [0u8; BOOK_V2_HEADER_BYTES];
+                write_u32(&mut zeroed, 0, CACHE_MAGIC);
+                write_u16(&mut zeroed, 4, CACHE_V2_VERSION);
+                zeroed
+            })
+            .unwrap()
+        };
+        let mut bytes = [0u8; BOOK_V2_HEADER_BYTES];
+        encode_book_v2_header(book, &mut bytes).unwrap();
+        assert_eq!(bytes[32..36], [0x45, 0x9C, 0, 0]);
+        assert_eq!(decode_book_v2_header(&bytes).unwrap(), book);
+
+        let wide = BookV2Header {
+            font_config: 0x0006_9C4D,
+            toc_text_bytes: 9,
+            ..book
+        };
+        encode_book_v2_header(wide, &mut bytes).unwrap();
+        assert_eq!(bytes[32..36], [0x4D, 0x9C, 0x06, 0]);
+        assert_eq!(decode_book_v2_header(&bytes).unwrap(), wide);
     }
 
     #[test]

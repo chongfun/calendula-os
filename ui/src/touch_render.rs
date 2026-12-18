@@ -26,7 +26,7 @@ use app_core::{
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
     draw_text, literata, literata_display, literata_sized, literata_small, measure_text, Alignment,
-    BitmapFont, FontFamily, FontSize, FontStyle, FontWeight, LineSpacing,
+    BitmapFont, FontFamily, FontSize, FontStyle, FontWeight, LineSpacing, Margins,
 };
 use display::render::fill_rect;
 use display::Rect;
@@ -1792,9 +1792,19 @@ const fn setting_row_label(key: SettingKey) -> &'static str {
         SettingKey::Orientation => "Orientation",
         SettingKey::FrontButtons => "Front buttons",
         SettingKey::ImageMode => "Images",
+        SettingKey::Margins => "Margins",
         SettingKey::FrontlightBrightness => "Frontlight",
         SettingKey::FrontlightWarmth => "Warmth",
     }
+}
+
+fn margins_options(current: Margins) -> [(&'static str, SettingValue, bool); 3] {
+    [
+        ("Narrow", Margins::Narrow),
+        ("Book", Margins::Book),
+        ("Wide", Margins::Wide),
+    ]
+    .map(|(label, margins)| (label, SettingValue::Margins(margins), current == margins))
 }
 
 fn draw_setting_control(
@@ -1854,6 +1864,9 @@ fn draw_setting_control(
                 ),
             ];
             draw_segments(fb, rect, key, &options, hit_map);
+        }
+        SettingKey::Margins => {
+            draw_segments(fb, rect, key, &margins_options(shell.margins), hit_map);
         }
         SettingKey::FontFamily => {
             let (prev, next) = family_neighbors(shell.font_family, shell.custom_font_available);
@@ -3122,12 +3135,13 @@ pub(crate) fn render_reading_hub(
     }
 }
 
-const TYPE_SHEET_KEYS: [SettingKey; 5] = [
+const TYPE_SHEET_KEYS: [SettingKey; 6] = [
     SettingKey::FontFamily,
     SettingKey::FontSize,
     SettingKey::FontWeight,
     SettingKey::LineSpacing,
     SettingKey::Alignment,
+    SettingKey::Margins,
 ];
 
 #[derive(Clone, Copy)]
@@ -3137,16 +3151,18 @@ struct ReadingTypeSheetLayout {
     close: Rect,
     rows_top: u16,
     row_h: u16,
-    controls: [Rect; 5],
+    controls: [Rect; 6],
+    /// The link to Settings, in the header left of Close.
     settings: Rect,
 }
 
 impl ReadingTypeSheetLayout {
     const HEADER_H: u16 = 56;
     const CLOSE_W: u16 = 96;
+    const HEADER_SETTINGS_W: u16 = 152;
+    const PORTRAIT_ROWS: u16 = TYPE_SHEET_KEYS.len() as u16;
     const CTRL_H: u16 = 56;
     const PORTRAIT_ROW_H: u16 = 64;
-    const PORTRAIT_FOOTER_H: u16 = 56;
     const LANDSCAPE_ROW_H: u16 = 101;
 
     const fn landscape_cell_rect(rows_top: u16, col_x: u16, col_end: u16, row: u16) -> Rect {
@@ -3174,7 +3190,7 @@ impl ReadingTypeSheetLayout {
         };
         let x0 = (fw.saturating_sub(card_w)) / 2;
         let card_h: u16 = if portrait {
-            Self::HEADER_H + Self::PORTRAIT_ROW_H * 5 + Self::PORTRAIT_FOOTER_H
+            Self::HEADER_H + Self::PORTRAIT_ROW_H * Self::PORTRAIT_ROWS
         } else {
             Self::HEADER_H + Self::LANDSCAPE_ROW_H * 2
         };
@@ -3187,6 +3203,12 @@ impl ReadingTypeSheetLayout {
             card_w / 2
         };
         let close = Rect::new(x0 + card_w - close_w, top, close_w, Self::HEADER_H);
+        let settings_w = if Self::HEADER_SETTINGS_W < close.x - x0 {
+            Self::HEADER_SETTINGS_W
+        } else {
+            (close.x - x0) / 2
+        };
+        let settings = Rect::new(close.x - settings_w, top, settings_w, Self::HEADER_H);
         let rows_top = top + Self::HEADER_H;
 
         if portrait {
@@ -3218,13 +3240,13 @@ impl ReadingTypeSheetLayout {
                     ctrl_w,
                     Self::CTRL_H,
                 ),
+                Rect::new(
+                    ctrl_x,
+                    rows_top + Self::PORTRAIT_ROW_H * 5 + 4,
+                    ctrl_w,
+                    Self::CTRL_H,
+                ),
             ];
-            let settings = Rect::new(
-                x0,
-                rows_top + Self::PORTRAIT_ROW_H * 5,
-                card_w,
-                Self::PORTRAIT_FOOTER_H,
-            );
             Self {
                 portrait,
                 card,
@@ -3245,8 +3267,8 @@ impl ReadingTypeSheetLayout {
                 Self::landscape_cell_rect(rows_top, c2, c3, 0),
                 Self::landscape_cell_rect(rows_top, c0, c1, 1),
                 Self::landscape_cell_rect(rows_top, c1, c2, 1),
+                Self::landscape_cell_rect(rows_top, c2, c3, 1),
             ];
-            let settings = Self::landscape_cell_rect(rows_top, c2, c3, 1);
             Self {
                 portrait,
                 card,
@@ -3369,6 +3391,10 @@ fn render_or_map_type_sheet_control(
             ];
             draw_segments_impl(fb, rect, key, &options, pending, swallow_inactive, hit_map);
         }
+        SettingKey::Margins => {
+            let options = margins_options(request.margins);
+            draw_segments_impl(fb, rect, key, &options, pending, swallow_inactive, hit_map);
+        }
         _ => {}
     }
 }
@@ -3418,7 +3444,14 @@ pub(crate) fn render_reading_type_sheet(
     } else {
         "Type"
     };
-    let title_max_w = (layout.close.x as i16 - 14 - (x0 + 20)).max(24) as usize;
+    // The Settings link is hidden while a relayout is pending, and the
+    // longer title takes its room.
+    let header_controls_x = if pending {
+        layout.close.x
+    } else {
+        layout.settings.x
+    };
+    let title_max_w = (header_controls_x as i16 - 14 - (x0 + 20)).max(24) as usize;
     draw_end_truncated(fb, header_font, title, x0 + 20, y0 + 36, title_max_w);
 
     fill_rect(
@@ -3459,53 +3492,13 @@ pub(crate) fn render_reading_type_sheet(
         );
     }
 
-    if layout.portrait {
-        hline(fb, x0 + 16, layout.settings.y as i16, w - 32);
-        draw_centered_small_caps_control(
-            fb,
-            layout.settings,
-            "",
-            "settings",
-            " \u{2192}",
-            !pending,
-        );
-    } else {
-        fill_rect(fb, layout.settings, true);
-        hline(
-            fb,
-            layout.settings.x as i16,
-            layout.settings.y as i16,
-            layout.settings.w as i16,
-        );
-        hline(
-            fb,
-            layout.settings.x as i16,
-            (layout.settings.y + layout.settings.h).saturating_sub(1) as i16,
-            layout.settings.w as i16,
-        );
+    if !pending {
         fill_rect(
             fb,
-            Rect::new(layout.settings.x, layout.settings.y, 1, layout.settings.h),
+            Rect::new(layout.settings.x, (y0 + 10) as u16, 1, 36),
             false,
         );
-        fill_rect(
-            fb,
-            Rect::new(
-                (layout.settings.x + layout.settings.w).saturating_sub(1),
-                layout.settings.y,
-                1,
-                layout.settings.h,
-            ),
-            false,
-        );
-        draw_centered_small_caps_control(
-            fb,
-            layout.settings,
-            "",
-            "settings",
-            " \u{2192}",
-            !pending,
-        );
+        draw_centered_small_caps_control(fb, layout.settings, "", "settings", " \u{2192}", true);
     }
 
     if pending {
@@ -3595,14 +3588,16 @@ pub(crate) fn populate_reading_hit_map(
             hit_map.push(HitTarget::swallow(Rect::new(
                 card.x,
                 card.y,
-                card.w.saturating_sub(sheet_layout.close.w),
+                sheet_layout.settings.x.saturating_sub(card.x),
                 ReadingTypeSheetLayout::HEADER_H,
             )));
             let mut map_opt = Some(hit_map);
             if sheet_layout.portrait {
                 let ctrl_x = sheet_layout.controls[0].x;
                 let ctrl_w = sheet_layout.controls[0].w;
-                let rows_h = ReadingTypeSheetLayout::PORTRAIT_ROW_H * 5;
+                let rows_h =
+                    ReadingTypeSheetLayout::PORTRAIT_ROW_H * ReadingTypeSheetLayout::PORTRAIT_ROWS;
+                let last = TYPE_SHEET_KEYS.len() - 1;
                 push_target(
                     &mut map_opt,
                     HitTarget::swallow(Rect::new(
@@ -3636,7 +3631,7 @@ pub(crate) fn populate_reading_hit_map(
                         sheet_layout.controls[idx],
                         &mut map_opt,
                     );
-                    if idx < 4 {
+                    if idx < last {
                         push_target(
                             &mut map_opt,
                             HitTarget::swallow(Rect::new(
@@ -3653,7 +3648,7 @@ pub(crate) fn populate_reading_hit_map(
                     &mut map_opt,
                     HitTarget::swallow(Rect::new(
                         ctrl_x,
-                        sheet_layout.controls[4].y + ReadingTypeSheetLayout::CTRL_H,
+                        sheet_layout.controls[last].y + ReadingTypeSheetLayout::CTRL_H,
                         ctrl_w,
                         ReadingTypeSheetLayout::PORTRAIT_ROW_H - 4 - ReadingTypeSheetLayout::CTRL_H,
                     )),
@@ -3738,16 +3733,19 @@ pub(crate) fn populate_reading_hit_map(
                         sheet_layout.controls[idx],
                         &mut map_opt,
                     );
-                    let gutter_x = if offset == 0 { c1 - 12 } else { c2 - 12 };
-                    push_target(
-                        &mut map_opt,
-                        HitTarget::swallow(Rect::new(
-                            gutter_x,
-                            row1_ctrl_y,
-                            24,
-                            ReadingTypeSheetLayout::CTRL_H,
-                        )),
-                    );
+                    // The last cell ends at the card edge, covered below.
+                    if offset < 2 {
+                        let gutter_x = if offset == 0 { c1 - 12 } else { c2 - 12 };
+                        push_target(
+                            &mut map_opt,
+                            HitTarget::swallow(Rect::new(
+                                gutter_x,
+                                row1_ctrl_y,
+                                24,
+                                ReadingTypeSheetLayout::CTRL_H,
+                            )),
+                        );
+                    }
                 }
             }
             if let Some(map) = map_opt {
@@ -3872,6 +3870,7 @@ mod tests {
             font_family: FontFamily::Literata,
             alignment: Alignment::Justified,
             image_mode: UiImageMode::Display,
+            margins: display::font::Margins::Narrow,
             custom_font_name: "",
             frontlight_available: false,
             frontlight_brightness: 0,
@@ -3886,7 +3885,6 @@ mod tests {
                 title: "A Very Long Victorian Naturalist Title Spanning Multiple Lines",
                 author: "Charles Darwin",
                 progress_permille: 420,
-                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &[],
@@ -4448,7 +4446,6 @@ mod tests {
                     title: "Book",
                     author: "",
                     progress_permille: 0,
-                    cover: None,
                 },
                 library_status: UiLibraryStatus::Ready,
                 library_entries: &rows,
@@ -4809,7 +4806,6 @@ mod tests {
                 title: "About This Reader",
                 author: "CalendulaOS",
                 progress_permille: 0,
-                cover: None,
             },
             library_status: UiLibraryStatus::Empty,
             library_entries: &[],
@@ -4928,7 +4924,6 @@ mod tests {
                 title: "Book",
                 author: "Author",
                 progress_permille: 0,
-                cover: None,
             },
             library_status: UiLibraryStatus::Empty,
             library_entries: &[],
@@ -5188,15 +5183,48 @@ mod tests {
                 HitResult::Outside(UiAction::DismissReadingOverlay)
             );
             // Tapping non-interactive header area inside card is swallowed.
+            // The Settings link sits in the header beside Close.
+            assert_eq!(sheet_layout.settings.y, card.y);
+            assert_eq!(
+                sheet_layout.settings.x + sheet_layout.settings.w,
+                sheet_layout.close.x
+            );
+            let header_controls_x = sheet_layout.settings.x;
             assert_eq!(
                 map.hit_test(TouchPoint::new(card.x + 12, card.y + 12)),
                 HitResult::Target(HitTarget::swallow(Rect::new(
                     card.x,
                     card.y,
-                    card.w.saturating_sub(sheet_layout.close.w),
+                    header_controls_x - card.x,
                     super::ReadingTypeSheetLayout::HEADER_H,
                 )))
             );
+            assert_eq!(
+                map.hit_test(TouchPoint::new(
+                    sheet_layout.settings.x + sheet_layout.settings.w / 2,
+                    sheet_layout.settings.y + sheet_layout.settings.h / 2,
+                )),
+                HitResult::Target(HitTarget::tap_only(
+                    sheet_layout.settings,
+                    UiAction::OpenView(AppView::Settings),
+                ))
+            );
+            // Margins has a target for each value but the one in use.
+            for (margins, offered) in [
+                (Margins::Narrow, false),
+                (Margins::Book, true),
+                (Margins::Wide, true),
+            ] {
+                assert_eq!(
+                    map.targets().iter().any(|t| t.tap
+                        == Some(UiAction::SetSetting {
+                            key: SettingKey::Margins,
+                            value: SettingValue::Margins(margins),
+                        })),
+                    offered,
+                    "{margins:?}"
+                );
+            }
 
             // Check that Close, Settings, and only non-selected / non-boundary options register targets.
             assert!(map

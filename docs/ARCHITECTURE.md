@@ -165,6 +165,9 @@ power_task
   asks display_task to sleep the EPD controller, then enters ESP32-C3 deep sleep
   takes GPIO3 off input_task before arming it as the wake source, so the pin
   has a single owner when it is re-materialised
+  last step before sleep, with display_task parked: the X3 holds its panel
+  pins (/RST high), and the X4 turns off the input buffer, pulls and output
+  driver on its idle panel, SPI and SD pads (unverified on hardware, #459)
 
 board_guard refuse task
   spawned INSTEAD of every task above, and only when the boot-time board probe
@@ -819,13 +822,14 @@ library events, restore events, orientation, refresh policy, and render requests
 from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
-(keeping C3 builds unchanged on `BezelKeys` with `RenderRequest` at 112 bytes;
-`touch-ui` builds pack `input_model`, `touch_viewport_start`, and five
-single-byte shell metadata fields `touch_return_origin`,
-`touch_home_continue`, `custom_font_available`, `touch_library_in_folder`, and
-`touch_reading_hub` (`TouchReadingHubCaps`) inside existing struct padding so
-`RenderRequest` stays 120 bytes and `LibraryEvent` carries `place_pending: bool`
-at 412 bytes while C3 stays 408 bytes,
+(keeping C3 builds on `BezelKeys` with `RenderRequest` at 120 bytes after
+adding `margins`; `touch-ui` builds pack `input_model`,
+`touch_viewport_start`, and five single-byte shell metadata fields
+`touch_return_origin`, `touch_home_continue`, `custom_font_available`,
+`touch_library_in_folder`, and `touch_reading_hub` (`TouchReadingHubCaps`)
+inside existing struct padding so `RenderRequest` stays 128 bytes and
+`LibraryEvent` carries `place_pending: bool`, `jump_landing`, and
+`layout_stamp: Option<LayoutStamp>` at 412 bytes on both C3 and S3,
 while `fw-s3` activates `TouchFirst` via `board::INPUT_MODEL` on both cold boot
 and wake-into-reading before initial restore/render), a 1-byte
 `ReadingOverlay` (`None`, `BezelSheet`, `TouchHub`, `TouchTypeSheet`) shared
@@ -860,7 +864,8 @@ and by capacitive `HomeTap` dismissing the hub before returning Home). Tapping e
 page in all four orientations on both X4 and X3 with direct controls for all five typography
 settings (`FontFamily` displaying the loaded custom font name when present, `FontSize` as three
 directly selectable `A` glyphs across Small/Medium/Large, `FontWeight`, `LineSpacing` as three
-directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`; touch
+directly selectable miniature paragraph samples across Compact/Normal/Relaxed, `Alignment`, and
+the reading `Margins` as Narrow/Book/Wide, which the touch `Settings` list leaves out; touch
 `Settings` shares the same `FontSize` and `LineSpacing` visual pickers and renders `Orientation`
 as three direct device illustrations marking the button edge for portrait, buttons down, and buttons
 up—normalizing restored `PortraitButtonsRight` to portrait without adding a fourth option and
@@ -1109,6 +1114,47 @@ the reader layout config (bit 15, zero for justified), so switching it
 rebuilds books, and caches built before the setting existed stay valid under
 Justified.
 
+A body paragraph opens with a first-line indent unless it follows a heading, a
+block quote or a scene break. Then it opens flush left
+(`ui::reading::suppresses_following_indent`). A scene break is a centered
+paragraph of marks alone, with no letter or digit and no image
+(`is_scene_break_text`), so the rule needs no list of ornaments. The line
+builder asks the question of the block it stored last, wraps the opening line
+at the full measure and clears the stored paragraph-start flag. A section's
+first block therefore draws with its stored indent decision without consulting
+the section before it: flush left only when the stored flag suppresses the
+indent. The builder remembers the answer across a section flush. Host fixtures
+that hold whole paragraphs get the same answer from
+`block_first_line_indent`. Layout v29 retires caches built before the rule.
+
+A justified line that ends in a light mark hangs it past the wrap limit, so
+the right edge of the text reads as straight. A period, a comma or a hyphen
+hangs by three quarters of its advance and a closing quote by half
+(`hanging_overhang_for_advance`). The cap is `MAX_HANGING_OVERHANG`, which
+equals `READER_WRAP_SAFETY` (4 px). The wrap limit sits that far inside the
+page box, so hung ink stays inside the box on both panels and in both
+orientations. The built-in word-by-word draw also measures its rounded run
+positions: if they would overrun the box, it draws with a continuous
+fixed-point pen instead. SD-font justification always retains that pen,
+including across spaces, style changes and inline images. A line that ends
+in an inline image hangs nothing. The rule belongs to drawing alone
+(`hung_justify_extra`). Wrap points do not move, and
+the builder still judges a line by `justify_extra`, so the lines it calls
+justified are the lines the page justifies. Every draw path applies the rule:
+the stored-line path, the inline-image path, the whole-paragraph path the
+host fixtures use, and the SD font paths in `storage::custom_font`, which
+measure the mark in their own face.
+
+The Margins setting moves both sides of the text in by the same amount
+(`PageBox::for_layout`). Narrow is the 8 px inset from before the setting.
+Book is 40 px in landscape and 24 px in portrait, and Wide is 72 px and
+40 px, on every board. The top and bottom of the page stay where they are.
+Pictures keep the frame column, which has the Narrow inset, at every margin
+(`PageBox::frame_box`). A picture block is fitted and centered in it and an
+inline image is sized by it, so the stored decodes fit every margin. An
+inline image wider than a margined line stands on a line of its own and may
+run into the right margin.
+
 The firmware still ships one built-in catalog entry as a fallback, but the
 board I/O task owns the shared SPI bus while it scans FAT16/FAT32
 microSD cards for EPUBs under `/books` and then the card root. X4 SD pins are
@@ -1180,7 +1226,7 @@ paragraph mode through pending images and their alt text. In `CONT.BIN`, bit 6
 suppresses the first-line indent and bit 7 preserves literal lines through
 replay. Literal lines still drop control characters but skip prose cleanup,
 including the rewrite of decorative separators. This keeps `BlockRecord` the
-same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v30 retire
+same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v31 retire
 older captures and pages.
 
 A book build reads the book's stylesheets into a bounded rule table
@@ -1297,6 +1343,35 @@ before the cursor followed it, which had charged the gap and placed such a
 heading a page late. Layout v21 retires lines measured with a Regular fallback
 for unknown style-marker codes, since drawing retains the running face.
 
+A block that overflows can take blocks from the foot of the page along, so the
+page ends early (`BlockPlacement::NewPage { pulled }`). There are three cases.
+An orphan: the block continues a paragraph whose opening line is the last on
+the page, and that line moves too. A widow: the block is a paragraph's last
+line, and the line before it moves too, unless that would leave the
+paragraph's opening line alone. A stranded heading: heading lines at the foot
+of the page, after those moves, go with the text they introduce. The moved
+blocks and the new one must fit a fresh page, and the page that closes must
+keep a block that is not a heading, or nothing moves. A forced break moves
+nothing. Only single lines of body or quote text count as paragraph lines, so
+a host fixture's whole-paragraph blocks are moved only as the text under a
+heading. A figure's caption is stored as an ordinary paragraph, so no rule
+keeps it with its image.
+
+The cursor decides this as it places the block and does not read later blocks. The
+build stays incremental: a page is final once the next page opens, so a
+section still seals at a page boundary, and a walk of one section's blocks
+arrives at the records the build wrote. A pull does
+not cross a section start, because the page that closes is always in the same
+arena as the block that closes it. A page takes its offset from its first
+block (`layout::place_appended_block`), which is an earlier line after a pull.
+One input arrives late. The builder marks a paragraph's end after the line is
+placed when the paragraph ends on an empty line in hand. That mark can make
+the placed line a widow, so `PageIndexCursor::replace_last_block` decides
+again from the state it kept, and a changed answer rebuilds the
+section's page index with the full walk. If the line was carried into a new
+section before the mark arrived, the line before it is already sealed and the
+widow stays. Layout v29 retires indexes from before these rules.
+
 Each section header carries a `font_config` that packs `READER_LAYOUT_VERSION`
 with the type size and spacing it was paginated under. A loaded section whose
 version or size no longer matches is invalid and forces a rebuild, so bumping
@@ -1306,6 +1381,19 @@ reparse, but only for a section that ends its spine item and, re-walked, starts
 at and fills the pages its index record names. The layout key leaves spacing
 out of the file name, and a section that fills mid-item ends at a page break
 that spacing moves, so another spacing's file of that name may hold other text.
+
+The config is 32 bits in the section and book headers, written across the old
+16-bit field and the zero word that followed it. Narrow margins leave the high
+half zero, so a header from before the setting reads as the same config and
+stays valid. Book and Wide put the margins in bits 16 and 17 and the type size
+in bits 18 and 19, and set the old size field to 3, a code no size uses, so
+firmware from before the setting rejects those files and rebuilds them. The
+layout key has no spare bit and leaves the margins out. Every margin of a
+layout shares its file names, and a margin change replays those files in
+place from `CONT.BIN` without reading the EPUB. A place saved under another
+margin is found by its content anchor, since its page stamp no longer matches.
+`PlaceRecord` stores the config's high half in the seven bits above its page
+flag (byte 35).
 
 Cache paths use FAT 8.3-safe names because `embedded-sdmmc` operates on short
 file names in the firmware path.
@@ -1714,8 +1802,12 @@ book is hashed once.
 
 The pagination moves by directory entry, through the fork's batched
 short-name `move_files_in_dir`: each resident layout's sections, sixteen
-names per batch, then the content stream, the chapter list, the cover, the
-image index and the two image packs, and `BOOK.BIN` last and alone. A batch walks each directory twice whatever
+names per batch, then the content stream, the chapter list, the
+image index and the two image packs, and `BOOK.BIN` last and alone. A cover
+sidecar (`COVER.BIN`) is not carried: nothing reads one, so it stays in the
+departed directory and is freed with it. Older firmware did carry it, and a
+carry it left cut can hold the cover under both keys on one chain, so the
+paths that settle a cut carry still unlink that name. A batch walks each directory twice whatever
 its size, where a move per name walked six times, and writes each source
 block once and each destination block twice: the new entries first under a
 free mark, then the mark lifted, so a sector the card took only the front of
@@ -1723,7 +1815,8 @@ shows a free slot or a whole entry, not a name over another file's cluster.
 The index's single move writes its entry the same way. Each batch links
 every name before unlinking any. A carry cut
 short leaves the new key with no index, and the old key with a gap the
-loader already handles. Every header but the cover's names the `(source_hash,
+loader already handles. The headers of the sections, the content stream, the
+chapter list, the image index and the book index each name the `(source_hash,
 size)` of the book's place, and loaders refuse a header for another place.
 So the carry then rewrites that one header sector per file, sections first
 and the index last: an index that reads under the new place vouches only for
@@ -2083,12 +2176,12 @@ back onto the scanned SD catalog instead of trusting a volatile list index.
 The current version 3 also persists the type settings (font size and line
 spacing).
 
-`COVER.BIN` is an optional Home-cover sidecar for the same cache key. It stores
-a tiny header followed by a 202x303, 1-bit, row-packed bitmap matching the Dock
-Clean cover slot. Firmware treats it as flat DOD data: valid records are drawn
-directly, while missing or invalid records fall back to generated cover art. The
-host preview tool can generate the sidecar from EPUB JPEG/PNG covers with
-`--cover-bin` or write it directly to a mounted SD cache path with `--sd-root`.
+`COVER.BIN` is an optional cover sidecar for the same cache key. It stores
+a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host
+preview tool writes one, from an EPUB's JPEG or PNG cover, with `--cover-bin`
+or straight to a mounted SD cache path with `--sd-root`. The firmware does not
+read it, and no screen draws a cover, so `ReaderStore` does not hold a cover buffer.
+The firmware only deletes the file with the rest of its book's cache.
 
 ### Pictures
 
@@ -2312,8 +2405,11 @@ monotonic clock in, and simulates e-ink refresh behavior (fast updates redraw
 with ghosting only; fast-clean flickers once; full runs inversion passes).
 Reading progress persists in localStorage through the same
 `PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses. Each
-book also keeps its own place, saved under a second key: the first block of
-the page last read, so a font or orientation change lands on the same text.
+book also keeps its own place under `board + "-places-v2"`: the source stream
+offset of the first line on the page last read, so a font, margin, or
+orientation change lands on the same text even inside a multi-page paragraph.
+When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
+restored lazily per book without overwriting `-places-v1`.
 
 Parity boundary: everything rendered by the shared crates tracks firmware
 changes automatically. The firmware shell (`fw-c3/`) is not compiled; the wasm
@@ -2321,9 +2417,9 @@ crate carries small stand-ins for it:
 
 - a fake SD layer: eight public-domain books in a small folder tree, fetched
   by the page at runtime from `tools/web-emulator/books/*.txt` (regenerated by
-  `books/convert.py`), parsed into `BlockRecord`s and paginated with the real
-  `ui::reading` walk. `library.rs` lists each folder as the device lists a
-  directory: books, then folders, each in natural order
+  `books/convert.py`), wrapped into single-line `BlockRecord`s and paginated
+  with the real `ui::reading` walk. `library.rs` lists each folder as the
+  device lists a directory: books, then folders, each in natural order
 - a scripted Wi-Fi session ending at `SyncEvent::Serving`
 - the storage task's Library answers: the root listing after the boot scan,
   `RowIsBook` for a book row, a `FolderListed` for entering or leaving a
@@ -2357,7 +2453,7 @@ built `.wasm` and release images are gitignored; only sources are committed.
 
 The firmware now has the e-reader surfaces as explicit app state:
 
-- `Home`: current book cover/metadata plus Continue, Library, Sync, and Settings.
+- `Home`: current book title, author and progress plus Continue, Library, Sync, and Settings.
 - `Library`: selects a book or opens settings.
 - `Reading`: owns the active book/page position.
 - `Chapters`: selects a chapter within the current book. Authored chapters
@@ -2367,10 +2463,19 @@ The firmware now has the e-reader surfaces as explicit app state:
   Back reloads the page being read, even beyond that table.
 - `Settings`: cycles rows -- typeface, type size, type weight, line spacing,
   paragraph alignment, refresh policy, `DisplayOrientation`, front-button
-  layout, and `Images` (`display` / `placeholder` / `suppress`), plus
-  board-gated frontlight brightness and warmth on X4 Pro (`11` total rows
-  on X4 Pro, `9` on X4/X3). Portrait shows all rows; landscape scrolls
-  an eight-row window.
+  layout, `Images` (`display` / `placeholder` / `suppress`), and `Margins`
+  (`narrow` / `book` / `wide`, bits `3..=4` of `AppStateRecord` byte `31`),
+  plus board-gated frontlight brightness and warmth on X4 Pro (`12` total rows
+  on X4 Pro, `10` on X4/X3). Portrait shows all rows and omits the position
+  indicator; landscape scrolls an eight-row window and shows the selected
+  row position (`– n of m –`) in the footer whenever more rows exist than fit.
+  In portrait `BezelKeys` mode, the space between the
+  last row and the bottom key strip renders a fixed preview passage in the
+  selected reading typeface, size, weight, line spacing, and alignment
+  (drawing SD `CUSTOM.FNT` when selected and falling back to built-in faces
+  if the pack cannot produce a bounded, nonblank preview with nonoverlapping
+  lines, without opening the active book). The rows use a 40-pixel step to
+  preserve space for this preview with the additional Margins row.
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
 
@@ -2402,14 +2507,17 @@ the reading posture rather than rotating independently. Calendula boots into
 the portrait hold (`PortraitButtonsLeft`) as the sole documented boot default;
 the landscape holds stay in the Settings cycle for the X4's side page buttons.
 The shared orientation enum, its persisted byte values, and the cycle order
-remain preserved for saved-state compatibility. Home is cover-led: the current
-book is the visual anchor, with a restrained menu down the side for Continue,
+remain preserved for saved-state compatibility. Home leads with the current
+book: its title is the visual anchor, with a restrained menu down the side for Continue,
 Library, Sync, and Settings.
 Reading mode keeps the page quiet: tiny book title, rendered-screen count within
 the chapter, symbolic battery, and a thin whole-book progress bar. Home shows a
-small battery percentage because it is a status surface. GPIO0 is sampled as the
-current rough battery source using a 2:1 divider assumption and a simple
-3300-4200 mV LiPo percentage curve.
+small battery percentage because it is a status surface. On the X4, GPIO0 is
+the rough battery source, read through a 2:1 divider assumption. Each sample is
+the median of five conversions, smoothed against the earlier samples (three
+parts old to one part new) and mapped to a percentage through a 14-point Li-Po
+discharge curve (`app_core::battery`). The curve is upstream's and was not
+measured on our units. The X3 reads voltage and percentage from its fuel gauge.
 
 A reader who falls asleep on a reading page wakes onto it. When the sleep marker
 records that deep sleep began on `AppView::Reading`, the app task boots with

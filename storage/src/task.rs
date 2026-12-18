@@ -730,6 +730,10 @@ impl StorageTask {
                 // where its placeholder was.
                 text_replaced: true,
                 request_tag: 0,
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                    sd_library.type_settings(),
+                    sd_library.portrait(),
+                )),
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(&self.pending_place, book_id),
                 #[cfg(feature = "touch-ui")]
@@ -1171,6 +1175,10 @@ impl StorageTask {
                             position: Some(target),
                             text_replaced: true,
                             request_tag,
+                            layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                                sd_library.type_settings(),
+                                sd_library.portrait(),
+                            )),
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(&self.pending_place, book_id),
                             #[cfg(feature = "touch-ui")]
@@ -1230,6 +1238,10 @@ impl StorageTask {
                                 position: None,
                                 text_replaced: false,
                                 request_tag,
+                                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                                    sd_library.type_settings(),
+                                    sd_library.portrait(),
+                                )),
                                 place_pending: false,
                                 jump_landing: app_core::JumpLanding::Chosen,
                             });
@@ -1734,6 +1746,10 @@ impl StorageTask {
                     position: Some(target),
                     text_replaced: true,
                     request_tag,
+                    layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                        sd_library.type_settings(),
+                        sd_library.portrait(),
+                    )),
                     #[cfg(feature = "touch-ui")]
                     place_pending: pending_place_active(&self.pending_place, pending.book_id),
                     #[cfg(feature = "touch-ui")]
@@ -1808,6 +1824,10 @@ impl StorageTask {
                 // repaint is the point of it (`background_announce`).
                 text_replaced: true,
                 request_tag,
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                    sd_library.type_settings(),
+                    sd_library.portrait(),
+                )),
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(&self.pending_place, pending.book_id),
                 #[cfg(feature = "touch-ui")]
@@ -2994,6 +3014,10 @@ fn emit_chapters_loaded(
         current_chapter: sd_library.current_chapter(),
         chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
         chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
+        layout_stamp: Some(app_core::LayoutStamp::for_settings(
+            sd_library.type_settings(),
+            sd_library.portrait(),
+        )),
     });
 }
 
@@ -3867,6 +3891,10 @@ pub fn handle_storage_command(
                             position,
                             text_replaced,
                             request_tag: app_core::loaded_request_tag(request_id),
+                            layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                                sd_library.type_settings(),
+                                sd_library.portrait(),
+                            )),
                             #[cfg(feature = "touch-ui")]
                             place_pending: pending_place_active(pending_place, book_id),
                             #[cfg(feature = "touch-ui")]
@@ -4226,6 +4254,10 @@ pub fn handle_storage_command(
                 // target or an explicitly reported recovery page.
                 text_replaced: true,
                 request_tag: app_core::loaded_request_tag(request_id),
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                    sd_library.type_settings(),
+                    sd_library.portrait(),
+                )),
                 #[cfg(feature = "touch-ui")]
                 place_pending: pending_place_active(pending_place, book_id),
                 #[cfg(feature = "touch-ui")]
@@ -4803,7 +4835,10 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
         font_weight: state.font_weight,
         font_family: state.font_family,
         front_buttons: state.front_buttons,
-        alignment: proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
+        alignment: proto::nvm::pack_margins(
+            proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
+            state.margins,
+        ),
         source_hash,
         source_size,
         // Freshly derived from the active entry, so always the current
@@ -4859,6 +4894,7 @@ fn settings_restored(record: &AppStateRecord) -> LibraryEvent {
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
+        margins: proto::nvm::unpack_margins(record.alignment),
     }
 }
 
@@ -5025,6 +5061,7 @@ pub fn restore_saved_state(
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
+        margins: proto::nvm::unpack_margins(record.alignment),
     });
 }
 

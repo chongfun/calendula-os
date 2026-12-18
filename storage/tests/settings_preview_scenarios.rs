@@ -1,0 +1,875 @@
+//! End-to-end tests for the portrait BezelKeys Settings typography preview,
+//! SD custom font rendering/fallback, and Settings exit/relayout preservation.
+
+mod support;
+
+use app_core::{AppView, Button, FrontButtons, RenderKind};
+use display::fb::{FbFrame, Framebuffer};
+use display::font::{Alignment, FontFamily, FontSize, FontWeight, LineSpacing};
+use proto::font_pack::{
+    FONT_PACK_FACE_BOLD, FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_FACE_REGULAR,
+    FONT_PACK_HEADER_BYTES, FONT_PACK_MAGIC, FONT_PACK_MAX_NAME_BYTES, FONT_PACK_METRIC_BYTES,
+    FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL, FONT_PACK_VERSION,
+};
+use storage::custom_font::{draw_settings_preview, CustomPreviewOutcome, MetricCache};
+use support::{epub, Card, Device};
+use ui::app_render::ui_orientation;
+use ui::render::{settings_preview_bounds, settings_preview_type, SettingsPreviewBounds};
+
+#[derive(Clone, Copy)]
+enum SyntheticGlyphs {
+    Normal,
+    Oversized,
+    Tall,
+    Blank,
+    Fractional,
+}
+
+fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs) -> Vec<u8> {
+    let oversized = matches!(glyphs, SyntheticGlyphs::Oversized);
+    let tall = matches!(glyphs, SyntheticGlyphs::Tall);
+    let blank = matches!(glyphs, SyntheticGlyphs::Blank);
+    let fractional = matches!(glyphs, SyntheticGlyphs::Fractional);
+    let (medium_height, medium_baseline) = match glyphs {
+        SyntheticGlyphs::Oversized => (250, 220),
+        SyntheticGlyphs::Tall => (36, 30),
+        _ => (26, 20),
+    };
+    let specs: &[(u8, u8, u8, u8, u8)] = &[
+        // (size_px, style, line_height, baseline, glyph_fill)
+        (
+            FONT_PACK_SIZE_SMALL,
+            FONT_PACK_FACE_REGULAR,
+            if oversized { 250 } else { 22 },
+            if oversized { 220 } else { 17 },
+            0xAA,
+        ),
+        (
+            FONT_PACK_SIZE_MEDIUM,
+            FONT_PACK_FACE_REGULAR,
+            medium_height,
+            medium_baseline,
+            0xFF,
+        ),
+        (
+            FONT_PACK_SIZE_MEDIUM,
+            FONT_PACK_FACE_BOLD,
+            medium_height,
+            medium_baseline,
+            0xDB,
+        ),
+        (
+            FONT_PACK_SIZE_LARGE,
+            FONT_PACK_FACE_REGULAR,
+            if oversized { 250 } else { 32 },
+            if oversized { 220 } else { 25 },
+            0xE7,
+        ),
+    ];
+
+    let metric_count = 95u32; // Printable ASCII 0x20..=0x7E
+    let face_count = specs.len() as u16;
+    let face_table_offset = FONT_PACK_HEADER_BYTES as u32;
+    let codepoints_offset =
+        face_table_offset + u32::from(face_count) * FONT_PACK_FACE_RECORD_BYTES as u32;
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(FONT_PACK_MAX_NAME_BYTES);
+    let name_offset = codepoints_offset;
+    let data_offset = name_offset + name_len as u32;
+
+    let metrics_bytes_per_face = metric_count as usize * FONT_PACK_METRIC_BYTES;
+    let mut face_records = Vec::new();
+    let mut metrics_blob = Vec::new();
+    let mut bitmaps_blob = Vec::new();
+
+    let mut cursor = data_offset;
+    for &(size_px, style, line_height, baseline, fill) in specs {
+        let metrics_offset = cursor;
+        cursor += metrics_bytes_per_face as u32;
+        let bitmap_offset = cursor;
+        let mut face_bitmap_len = 0u32;
+
+        for code in 0x20u8..=0x7Eu8 {
+            let (mut width, height, advance_px) = if code == b' ' {
+                (0u8, 0u8, (size_px / 4).max(4))
+            } else {
+                let w = ((size_px / 2) + (code % 3)).min(16);
+                let h = if oversized {
+                    220
+                } else if tall && size_px == FONT_PACK_SIZE_MEDIUM {
+                    30
+                } else {
+                    (size_px * 2 / 3).max(8)
+                };
+                (w, h, w + 2)
+            };
+            let advance_fp = if fractional {
+                match code {
+                    b'a' => {
+                        width = 5;
+                        88
+                    }
+                    b'W' => {
+                        width = 18;
+                        296
+                    }
+                    b'.' => {
+                        width = 3;
+                        48
+                    }
+                    b' ' => 40,
+                    _ => u16::from(advance_px) << 4,
+                }
+            } else {
+                u16::from(advance_px) << 4
+            };
+            let row_bytes = (width as usize).div_ceil(8);
+            let len = row_bytes * usize::from(height);
+            let offset_in_face = face_bitmap_len;
+            for r in 0..usize::from(height) {
+                for _ in 0..row_bytes {
+                    let pattern = if blank {
+                        0
+                    } else if r.is_multiple_of(2) {
+                        fill
+                    } else {
+                        !fill | 0x81
+                    };
+                    bitmaps_blob.push(pattern);
+                }
+            }
+            face_bitmap_len += len as u32;
+
+            let y_offset: i8 = if height == 0 {
+                0
+            } else if oversized {
+                -120
+            } else {
+                -(height as i8)
+            };
+            let mut m = [0u8; FONT_PACK_METRIC_BYTES];
+            m[0..4].copy_from_slice(&offset_in_face.to_le_bytes());
+            m[4..6].copy_from_slice(&(len as u16).to_le_bytes());
+            m[6] = width;
+            m[7] = height;
+            m[8] = 0u8;
+            m[9] = y_offset as u8;
+            m[10..12].copy_from_slice(&advance_fp.to_le_bytes());
+            metrics_blob.extend_from_slice(&m);
+        }
+        cursor += face_bitmap_len;
+
+        let mut rec = [0u8; FONT_PACK_FACE_RECORD_BYTES];
+        rec[0] = size_px;
+        rec[1] = style;
+        rec[2] = line_height;
+        rec[3] = baseline;
+        rec[8..12].copy_from_slice(&metrics_offset.to_le_bytes());
+        rec[12..16].copy_from_slice(&metric_count.to_le_bytes());
+        rec[16..20].copy_from_slice(&bitmap_offset.to_le_bytes());
+        rec[20..24].copy_from_slice(&face_bitmap_len.to_le_bytes());
+        face_records.extend_from_slice(&rec);
+    }
+
+    let total_len = cursor;
+    let mut header = [0u8; FONT_PACK_HEADER_BYTES];
+    header[0..4].copy_from_slice(FONT_PACK_MAGIC);
+    header[4..6].copy_from_slice(&FONT_PACK_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&(FONT_PACK_HEADER_BYTES as u16).to_le_bytes());
+    header[8..12].copy_from_slice(&total_len.to_le_bytes());
+    header[12..20].copy_from_slice(&identity.to_le_bytes());
+    header[20..22].copy_from_slice(&face_count.to_le_bytes());
+    header[22..24].copy_from_slice(&(metric_count as u16).to_le_bytes());
+    header[24..26].copy_from_slice(&(name_len as u16).to_le_bytes());
+    header[26..28].copy_from_slice(&0b0101u16.to_le_bytes());
+    header[28..32].copy_from_slice(&face_table_offset.to_le_bytes());
+    header[32..36].copy_from_slice(&codepoints_offset.to_le_bytes());
+    header[36..40].copy_from_slice(&name_offset.to_le_bytes());
+    header[40..44].copy_from_slice(&data_offset.to_le_bytes());
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&face_records);
+    out.extend_from_slice(&name_bytes[..name_len]);
+
+    // Interleave each face's metrics and bitmaps at the offsets recorded above.
+    let mut m_at = 0usize;
+    let mut b_at = 0usize;
+    for face_idx in 0..usize::from(face_count) {
+        let rec_off = face_idx * FONT_PACK_FACE_RECORD_BYTES;
+        let b_len = u32::from_le_bytes(
+            face_records[rec_off + 20..rec_off + 24]
+                .try_into()
+                .expect("bitmap len slice"),
+        ) as usize;
+        out.extend_from_slice(&metrics_blob[m_at..m_at + metrics_bytes_per_face]);
+        m_at += metrics_bytes_per_face;
+        out.extend_from_slice(&bitmaps_blob[b_at..b_at + b_len]);
+        b_at += b_len;
+    }
+    assert_eq!(out.len(), total_len as usize);
+    out
+}
+
+fn preview_pixels(fb: &Framebuffer, bounds: SettingsPreviewBounds) -> Vec<bool> {
+    let w = fb.frame_width();
+    let mut out = Vec::new();
+    for y in (bounds.rule_y + 1) as usize..=bounds.bottom as usize {
+        for x in 0..w {
+            out.push(fb.pixel(x, y));
+        }
+    }
+    out
+}
+
+fn has_black_pixel_in_rows(fb: &Framebuffer, y0: i16, y1: i16) -> bool {
+    let w = fb.frame_width();
+    (y0.max(0)..y1.max(0)).any(|y| (0..w).any(|x| !fb.pixel(x, y as usize)))
+}
+
+fn render_settings_with_card(
+    device: &Device,
+    card: &Card,
+    metrics: &mut MetricCache,
+) -> (Framebuffer, Framebuffer) {
+    let req = device.app.render_request(RenderKind::Page);
+    let mut fb_fallback = Framebuffer::new();
+    fb_fallback.set_frame(FbFrame::Portrait);
+    storage::views::render(&mut fb_fallback, req, &device.store);
+
+    let mut fb_card = Framebuffer::new();
+    fb_card.set_frame(FbFrame::Portrait);
+    storage::views::render(&mut fb_card, req, &device.store);
+    if storage::views::settings_custom_preview_on_card(req, &device.store) {
+        card.session(|root| {
+            storage::views::overlay_settings_custom_preview_from_root(
+                &mut fb_card,
+                req,
+                &device.store,
+                metrics,
+                root,
+            );
+        });
+    }
+    (fb_card, fb_fallback)
+}
+
+#[test]
+fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 2, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack("CustomSpec", 0x1234_5678_9ABC_DEF0, SyntheticGlyphs::Normal),
+    );
+
+    let mut device = Device::wake(&card);
+    assert!(device.app.custom_font_available);
+    assert!(device.store.custom_font_available());
+
+    // Home -> Next opens Settings.
+    device.press(Button::Next);
+    assert_eq!(device.app.view, AppView::Settings);
+    assert_eq!(device.app.selection, 0);
+
+    // Cycle Typeface: Literata -> Merriweather -> Custom.
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+
+    let req = device.app.render_request(RenderKind::Page);
+    assert!(storage::views::settings_custom_preview_on_card(
+        req,
+        &device.store
+    ));
+    let bounds = settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+        .expect("portrait Settings bounds");
+
+    let mut metrics = MetricCache::new();
+    let (fb_medium, fb_fallback) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_medium, bounds),
+        preview_pixels(&fb_fallback, bounds),
+        "SD CUSTOM.FNT preview must differ from built-in Literata fallback"
+    );
+    assert!(
+        !has_black_pixel_in_rows(
+            &fb_medium,
+            bounds.bottom + 1,
+            fb_medium.frame_height() as i16 - 36
+        ),
+        "SD custom preview must stay above bottom key strip"
+    );
+
+    // Type size -> Large, Type weight -> Heavy, Line spacing -> Relaxed, Alignment -> Left
+    // each update the SD preview immediately.
+    device.press(Button::Next); // selection 1: Type size
+    device.press(Button::Confirm); // Large
+    assert_eq!(device.app.font_size, FontSize::Large);
+    let (fb_large, _) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_large, bounds),
+        preview_pixels(&fb_medium, bounds),
+        "Type size change must update SD custom preview"
+    );
+
+    // Return to Medium so Medium+Heavy (Bold face in synthetic pack) is present.
+    device.press(Button::Confirm); // Small
+    let (fb_small, _) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_small, bounds),
+        preview_pixels(&fb_medium, bounds),
+        "Small size must update SD custom preview"
+    );
+    device.press(Button::Confirm); // Medium
+
+    device.press(Button::Next); // selection 2: Type weight
+    device.press(Button::Confirm); // Heavy
+    assert_eq!(device.app.font_weight, FontWeight::Heavy);
+    let (fb_heavy, _) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_heavy, bounds),
+        preview_pixels(&fb_medium, bounds),
+        "Type weight change must update SD custom preview"
+    );
+
+    device.press(Button::Next); // selection 3: Line spacing
+    device.press(Button::Confirm); // Relaxed
+    assert_eq!(device.app.line_spacing, LineSpacing::Relaxed);
+    let (fb_relaxed, _) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_relaxed, bounds),
+        preview_pixels(&fb_heavy, bounds),
+        "Line spacing change must update SD custom preview"
+    );
+
+    device.press(Button::Next); // selection 4: Alignment
+    device.press(Button::Confirm); // Left
+    assert_eq!(device.app.alignment, Alignment::Left);
+    let (fb_left, _) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_ne!(
+        preview_pixels(&fb_left, bounds),
+        preview_pixels(&fb_relaxed, bounds),
+        "Alignment change must update SD custom preview"
+    );
+
+    // Exercise the actual card overlay in both front-button layouts, including
+    // frontlight rows, and require all pixels outside the preview to stay put.
+    for frontlight in [false, true] {
+        for front_buttons in [FrontButtons::PagesLeft, FrontButtons::PagesRight] {
+            device.app.front_buttons = front_buttons;
+            device.app.frontlight_available = frontlight;
+            let req = device.app.render_request(RenderKind::Page);
+            let bounds = settings_preview_bounds(ui_orientation(req.orientation), frontlight)
+                .expect("portrait Settings bounds");
+            let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+            assert_ne!(
+                preview_pixels(&custom, bounds),
+                preview_pixels(&fallback, bounds)
+            );
+            for y in 0..custom.frame_height() {
+                for x in 0..custom.frame_width() {
+                    if y < bounds.clip_top() as usize
+                        || y > bounds.bottom as usize
+                        || x < bounds.left as usize
+                        || x >= bounds.right as usize
+                    {
+                        assert_eq!(custom.pixel(x, y), fallback.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
+    device.app.frontlight_available = req.frontlight_available;
+
+    // With the face metrics warm, search for a refused bitmap read after
+    // actual custom ink has been drawn. Mount first so directory/volume
+    // reads cannot accidentally satisfy the recovery assertion.
+    let req = device.app.render_request(RenderKind::Page);
+    let fault_at = (0..128)
+        .find(|&reads| {
+            let mut partial = Framebuffer::new();
+            storage::views::render(&mut partial, req, &device.store);
+            let outcome = card.session(|root| {
+                card.disk.refuse_read_in(Some(reads));
+                draw_settings_preview(
+                    root,
+                    &mut partial,
+                    &device.store,
+                    &mut metrics,
+                    settings_preview_type(req),
+                    bounds,
+                )
+            });
+            let consumed = !card.disk.read_refusal_armed();
+            card.disk.refuse_read_in(None);
+            consumed
+                && outcome == CustomPreviewOutcome::FailedAfterClear
+                && has_black_pixel_in_rows(&partial, bounds.clip_top(), bounds.bottom + 1)
+        })
+        .expect("a refused bitmap read after partial custom ink");
+    let mut fb_io_fail = Framebuffer::new();
+    storage::views::render(&mut fb_io_fail, req, &device.store);
+    let mut fb_io_fallback = Framebuffer::new();
+    storage::views::render(&mut fb_io_fallback, req, &device.store);
+    card.session(|root| {
+        card.disk.refuse_read_in(Some(fault_at));
+        storage::views::overlay_settings_custom_preview_from_root(
+            &mut fb_io_fail,
+            req,
+            &device.store,
+            &mut metrics,
+            root,
+        );
+        assert!(!card.disk.read_refusal_armed());
+    });
+    card.disk.refuse_read_in(None);
+    let mut fresh_metrics = MetricCache::new();
+    assert_eq!(
+        fb_io_fail.bytes(),
+        fb_io_fallback.bytes(),
+        "mid-draw SD error must restore built-in fallback without leaving partial custom ink"
+    );
+
+    // Missing CUSTOM.FNT at render time keeps the built-in fallback intact.
+    card.delete("READER/FONTS/CUSTOM.FNT");
+    let (fb_missing, fb_missing_fallback) =
+        render_settings_with_card(&device, &card, &mut fresh_metrics);
+    assert_eq!(
+        fb_missing.bytes(),
+        fb_missing_fallback.bytes(),
+        "missing CUSTOM.FNT must leave built-in fallback intact"
+    );
+
+    // Oversized custom pack whose glyphs exceed the preview box restores built-in fallback.
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack("TooTall", 0x9999_0000_0000_0001, SyntheticGlyphs::Oversized),
+    );
+    let mut device_tall = Device::wake(&card);
+    device_tall.press(Button::Next); // Settings
+    device_tall.press(Button::Confirm); // Merriweather
+    device_tall.press(Button::Confirm); // Custom (Small -> wait, default size is Medium)
+    device_tall.press(Button::Next); // Type size
+    device_tall.press(Button::Confirm); // Large
+    device_tall.press(Button::Confirm); // Small (has Regular face in our pack)
+    let mut tall_metrics = MetricCache::new();
+    let (fb_tall, fb_tall_fallback) =
+        render_settings_with_card(&device_tall, &card, &mut tall_metrics);
+    assert_eq!(
+        fb_tall.bytes(),
+        fb_tall_fallback.bytes(),
+        "custom pack with zero fitting lines must fall back to built-in preview"
+    );
+
+    #[cfg(feature = "touch-ui")]
+    {
+        let mut touch_req = req;
+        touch_req.input_model = app_core::UiInputModel::TouchFirst;
+        assert!(
+            !storage::views::settings_custom_preview_on_card(touch_req, &device.store),
+            "TouchFirst portrait Settings must not request BezelKeys custom preview"
+        );
+    }
+}
+
+#[test]
+fn overwide_custom_preview_falls_back_without_leaking_ink() {
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    let mut pack =
+        build_synthetic_font_pack("TooWide", 0x1234_5678_9ABC_DEF1, SyntheticGlyphs::Normal);
+    // Give every ASCII glyph in every face the maximum representable advance.
+    // The first word is wider than either panel even with a normal bitmap.
+    let face_count = u16::from_le_bytes([pack[20], pack[21]]) as usize;
+    for face in 0..face_count {
+        let at = FONT_PACK_HEADER_BYTES + face * FONT_PACK_FACE_RECORD_BYTES;
+        let metrics_offset = u32::from_le_bytes(pack[at + 8..at + 12].try_into().unwrap()) as usize;
+        for glyph in 0..95 {
+            let advance = metrics_offset + glyph * FONT_PACK_METRIC_BYTES + 10;
+            pack[advance..advance + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        }
+    }
+    card.put_short("READER/FONTS/CUSTOM.FNT", &pack);
+    let mut device = Device::wake(&card);
+    device.press(Button::Next);
+    device.press(Button::Confirm);
+    device.press(Button::Confirm);
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+    let req = device.app.render_request(RenderKind::Page);
+    assert!(storage::views::settings_custom_preview_on_card(
+        req,
+        &device.store
+    ));
+    let bounds = settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+        .expect("portrait Settings bounds");
+    let mut metrics = MetricCache::new();
+    let mut partial = Framebuffer::new();
+    storage::views::render(&mut partial, req, &device.store);
+    let outcome = card.session(|root| {
+        draw_settings_preview(
+            root,
+            &mut partial,
+            &device.store,
+            &mut metrics,
+            settings_preview_type(req),
+            bounds,
+        )
+    });
+    assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear);
+    let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+    assert_eq!(custom.bytes(), fallback.bytes());
+}
+
+#[test]
+fn overlapping_or_blank_custom_preview_restores_fallback() {
+    for (name, glyphs, expect_partial_ink) in [
+        ("Tall", SyntheticGlyphs::Tall, true),
+        ("Blank", SyntheticGlyphs::Blank, false),
+    ] {
+        let card = Card::blank();
+        card.make_short_folder("READER");
+        card.make_short_folder("READER/FONTS");
+        card.put_short(
+            "READER/FONTS/CUSTOM.FNT",
+            &build_synthetic_font_pack(name, 0x1234_5678_9ABC_DEF2, glyphs),
+        );
+        let mut device = Device::wake(&card);
+        device.press(Button::Next);
+        device.press(Button::Confirm);
+        device.press(Button::Confirm);
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+        assert_eq!(device.app.font_size, FontSize::Medium);
+        device.app.line_spacing = LineSpacing::Compact;
+        let req = device.app.render_request(RenderKind::Page);
+        assert!(storage::views::settings_custom_preview_on_card(
+            req,
+            &device.store
+        ));
+        let bounds =
+            settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+                .expect("portrait Settings bounds");
+        let mut metrics = MetricCache::new();
+        let mut partial = Framebuffer::new();
+        storage::views::render(&mut partial, req, &device.store);
+        let outcome = card.session(|root| {
+            draw_settings_preview(
+                root,
+                &mut partial,
+                &device.store,
+                &mut metrics,
+                settings_preview_type(req),
+                bounds,
+            )
+        });
+        assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear, "{name}");
+        assert_eq!(
+            has_black_pixel_in_rows(&partial, bounds.clip_top(), bounds.bottom + 1),
+            expect_partial_ink,
+            "{name}: the tall pack must fail after drawing its first line, the blank pack must draw no ink"
+        );
+        let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+        assert_eq!(custom.bytes(), fallback.bytes(), "{name}: restore fallback");
+
+        if matches!(glyphs, SyntheticGlyphs::Tall) {
+            // Thirty-pixel glyphs overlap at a Compact baseline advance of
+            // 25 px, but fit at Relaxed's 31 px without changing the spacing.
+            device.app.line_spacing = LineSpacing::Relaxed;
+            let req = device.app.render_request(RenderKind::Page);
+            storage::views::render(&mut partial, req, &device.store);
+            let outcome = card.session(|root| {
+                draw_settings_preview(
+                    root,
+                    &mut partial,
+                    &device.store,
+                    &mut metrics,
+                    settings_preview_type(req),
+                    bounds,
+                )
+            });
+            assert_eq!(outcome, CustomPreviewOutcome::Drawn);
+            let (custom, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+            assert_ne!(custom.bytes(), fallback.bytes());
+        }
+    }
+}
+
+#[test]
+fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_position() {
+    let card = Card::blank();
+    card.put("BOOKS/Novel.epub", &epub("Novel", 3, 7));
+
+    let mut device = Device::wake(&card);
+    // Open the book from Home and turn several pages.
+    device.press(Button::Confirm);
+    assert_eq!(device.app.view, AppView::Reading);
+    for _ in 0..4 {
+        device.press(Button::Next);
+    }
+    let saved_page = device.app.page;
+    assert!(saved_page > 0, "expected reader to advance past page 0");
+    let saved_book_id = device.app.book_id;
+    let saved_anchor = device
+        .store
+        .anchor_for_global_page(saved_page)
+        .expect("the original page has a logical anchor");
+
+    // Return Home (first Back summons the portrait sheet; second Back leaves Reading),
+    // then enter Settings.
+    device.press(Button::Back);
+    device.press(Button::Back);
+    assert_eq!(device.app.view, AppView::Home);
+    device.press(Button::Next);
+    assert_eq!(device.app.view, AppView::Settings);
+
+    let log_len_entering_settings = device.log.len();
+    let old_store_type = device.store.type_settings();
+
+    // Change Typeface, Type size, Type weight, Line spacing, and Alignment.
+    device.press(Button::Confirm); // Merriweather
+    device.press(Button::Next);
+    device.press(Button::Confirm); // Large
+    device.press(Button::Next);
+    device.press(Button::Confirm); // Heavy
+    device.press(Button::Next);
+    device.press(Button::Confirm); // Relaxed
+    device.press(Button::Next);
+    device.press(Button::Confirm); // Left
+
+    assert_eq!(device.app.view, AppView::Settings);
+    assert_eq!(device.app.book_id, saved_book_id);
+    assert_eq!(device.app.page, saved_page);
+    assert!(
+        !device.log[log_len_entering_settings..]
+            .iter()
+            .any(|e| matches!(
+                e,
+                app_core::LibraryEvent::Loaded { .. }
+                    | app_core::LibraryEvent::ChaptersLoaded { .. }
+                    | app_core::LibraryEvent::BookOpenFailed { .. }
+                    | app_core::LibraryEvent::BookOpenUnreadable { .. }
+            )),
+        "changing typography in Settings must not open or relayout the book: {:?}",
+        &device.log[log_len_entering_settings..]
+    );
+    assert_eq!(
+        device.store.type_settings(),
+        old_store_type,
+        "store layout must stay unchanged while the book remains closed in Settings"
+    );
+
+    // Leaving Settings preserves the book's closed state and saved reading position.
+    let log_len_before_exit = device.log.len();
+    device.press(Button::Back);
+    assert_eq!(device.app.view, AppView::Home);
+    assert_eq!(device.app.page, saved_page);
+    assert_eq!(device.log.len(), log_len_before_exit);
+
+    // Reopening the book from Home triggers relayout under the new settings and preserves place.
+    device.press(Button::Confirm);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(
+        device.log[log_len_before_exit..]
+            .iter()
+            .any(|e| matches!(e, app_core::LibraryEvent::Loaded { .. })),
+        "reopening the book after leaving Settings must run the OpenBook relayout path"
+    );
+    assert_eq!(device.app.font_family, FontFamily::Merriweather);
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert_eq!(device.app.font_weight, FontWeight::Heavy);
+    assert_eq!(device.app.line_spacing, LineSpacing::Relaxed);
+    assert_eq!(device.app.alignment, Alignment::Left);
+    assert_eq!(device.app.page_layout, Some(device.app.layout_stamp()));
+    assert_ne!(
+        device.app.page, saved_page,
+        "the fixture must reflow to a different page number to catch a stale page restore"
+    );
+    assert!(device.store.holds_global_page(device.app.page));
+    assert_eq!(
+        device.store.resident_page_containing(saved_anchor),
+        Some(device.store.local_page_for_global(device.app.page)),
+        "the reflowed page must contain the pre-relayout content anchor"
+    );
+
+    // Cold wake also preserves both the new Settings and the reading position.
+    device.sleep();
+    let mut woken = Device::wake(&card);
+    assert_eq!(woken.app.font_family, FontFamily::Merriweather);
+    assert_eq!(woken.app.font_size, FontSize::Large);
+    assert_eq!(woken.app.font_weight, FontWeight::Heavy);
+    assert_eq!(woken.app.line_spacing, LineSpacing::Relaxed);
+    assert_eq!(woken.app.alignment, Alignment::Left);
+    woken.press(Button::Confirm);
+    assert_eq!(woken.app.view, AppView::Reading);
+    assert!(woken.store.holds_global_page(woken.app.page));
+    assert_eq!(
+        woken.store.resident_page_containing(saved_anchor),
+        Some(woken.store.local_page_for_global(woken.app.page)),
+        "the cold-wake page must contain the pre-relayout content anchor"
+    );
+}
+
+/// Fractional advances can accumulate more than the entire hanging
+/// reserve when each word and space starts at a rounded coordinate.
+#[test]
+fn custom_font_justification_preserves_fractional_advances() {
+    use display::font::{FontStyle, TypeSettings};
+    use proto::anchor::ContentAnchor;
+    use proto::cache::PageRecord;
+    use proto::image::token::{
+        encode_inline_image_token, InlineImageToken, INLINE_IMAGE_TOKEN_BYTES,
+    };
+    use proto::text::{TextAlign, TextRole};
+
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF0,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device.store.set_layout(
+        TypeSettings {
+            family: FontFamily::Custom,
+            ..TypeSettings::DEFAULT
+        },
+        true,
+    );
+    let right = device.store.page_box().right;
+    let mut token = [0; INLINE_IMAGE_TOKEN_BYTES];
+    let image = encode_inline_image_token(
+        InlineImageToken {
+            slot: 1,
+            width: 22,
+            height: 20,
+        },
+        &mut token,
+    );
+    // Both natural measures are exactly 460 px: the X4 wrap limit.
+    // X3 has room to justify them farther, and exercises the same drift.
+    for (line, inline) in [
+        (format!("W{}.", ["aaaa"; 18].join(" ")), false),
+        (format!("{image} W{}.", ["aaaa"; 17].join(" ")), true),
+    ] {
+        device.store.clear_lines();
+        assert!(device.store.push_line_block(
+            &line,
+            FontStyle::Regular,
+            TextRole::Body,
+            TextAlign::Justify,
+            false,
+            ContentAnchor::at(0, 0),
+        ));
+        device.store.mark_last_block_unindented();
+        if inline {
+            device.store.mark_last_block_inline_images(20);
+        }
+        let mut fb = Framebuffer::new();
+        fb.set_frame(FbFrame::Portrait);
+        let mut metrics = MetricCache::new();
+        let mut images_drawn = 0;
+        assert!(
+            card.session(|root| storage::custom_font::draw_reading_page_body(
+                root,
+                &mut fb,
+                &device.store,
+                &mut metrics,
+                PageRecord {
+                    first_block: 0,
+                    block_count: 1,
+                },
+                |_, _| images_drawn += 1,
+            ))
+        );
+        assert_eq!(images_drawn, usize::from(inline));
+        let edge = (0..fb.frame_width())
+            .rev()
+            .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+            .expect("the custom font draws ink") as i16
+            + 1;
+        assert!(
+            (right - ui::reading::READER_WRAP_SAFETY + 1..=right).contains(&edge),
+            "inline={inline}: hung ink ends at {edge}, page edge {right}"
+        );
+    }
+}
+
+/// A justified custom-font line that carries a superscript digit not in the
+/// pack draws through the fractional justified path using the raised-digit
+/// fallback rather than seeking into the pack at `RAISED_DIGIT_OFFSET`.
+#[test]
+fn justified_custom_font_line_draws_missing_superscript_digit() {
+    use display::font::{FontStyle, TypeSettings};
+    use proto::anchor::ContentAnchor;
+    use proto::cache::PageRecord;
+    use proto::text::{TextAlign, TextRole};
+
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF0,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device.store.set_layout(
+        TypeSettings {
+            family: FontFamily::Custom,
+            ..TypeSettings::DEFAULT
+        },
+        true,
+    );
+    let line = format!("{} note\u{2074}.", ["aaaa"; 15].join(" "));
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &line,
+        FontStyle::Regular,
+        TextRole::Body,
+        TextAlign::Justify,
+        false,
+        ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+
+    let mut fb = Framebuffer::new();
+    fb.set_frame(FbFrame::Portrait);
+    let mut metrics = MetricCache::new();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut metrics,
+            PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        )),
+        "fractional justified line must draw the raised-digit fallback"
+    );
+    let right = device.store.page_box().right;
+    let edge = (0..fb.frame_width())
+        .rev()
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16
+        + 1;
+    assert!(
+        (right - ui::reading::READER_WRAP_SAFETY..=right).contains(&edge),
+        "justified line with raised digit ends at {edge}, page edge {right}"
+    );
+}

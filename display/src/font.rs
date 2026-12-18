@@ -255,6 +255,28 @@ impl Alignment {
     }
 }
 
+/// The reading page's side margins, behind the Margins setting. `Narrow`
+/// is an 8-pixel inset and the default. `Book` and `Wide` move both text
+/// edges in for a shorter line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Margins {
+    #[default]
+    Narrow,
+    Book,
+    Wide,
+}
+
+impl Margins {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Narrow),
+            1 => Some(Self::Book),
+            2 => Some(Self::Wide),
+            _ => None,
+        }
+    }
+}
+
 /// The reader type settings that change page layout. Carried from the app
 /// reducer through storage commands into the cache build, so pagination,
 /// cached sections, and drawing always agree on one set.
@@ -266,6 +288,7 @@ pub struct TypeSettings {
     pub family: FontFamily,
     pub alignment: Alignment,
     pub suppress_images: bool,
+    pub margins: Margins,
 }
 
 impl TypeSettings {
@@ -276,6 +299,7 @@ impl TypeSettings {
         family: FontFamily::Literata,
         alignment: Alignment::Justified,
         suppress_images: false,
+        margins: Margins::Narrow,
     };
 }
 
@@ -499,21 +523,44 @@ pub fn draw_text(
     let mut cursor_fp = (x as i32) << 4;
     let mut previous = None;
     for ch in text.chars() {
-        let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
-        let drawn = if font.glyph(codepoint).is_some() {
-            codepoint
-        } else {
-            b'?' as u16
-        };
-        if let Some(left) = previous {
-            cursor_fp += font.kerning_adjust_fp(left, drawn) as i32;
-        }
-        let x = fixed_round(cursor_fp);
-        let (advance_fp, drawn) = draw_glyph(fb, font, codepoint, x, baseline_y, white);
-        cursor_fp += advance_fp as i32;
-        previous = Some(drawn);
+        draw_char_fp(
+            fb,
+            font,
+            ch,
+            &mut cursor_fp,
+            &mut previous,
+            baseline_y,
+            white,
+        );
     }
     fixed_round(cursor_fp)
+}
+
+/// Draw a glyph at a subpixel pen, retaining the advance and kerning pair
+/// for callers that insert justification slack between glyphs.
+#[inline]
+pub fn draw_char_fp(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    ch: char,
+    cursor_fp: &mut i32,
+    previous: &mut Option<u16>,
+    baseline_y: i16,
+    white: bool,
+) {
+    let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+    let drawn = if font.glyph(codepoint).is_some() {
+        codepoint
+    } else {
+        b'?' as u16
+    };
+    if let Some(left) = *previous {
+        *cursor_fp += font.kerning_adjust_fp(left, drawn) as i32;
+    }
+    let x = fixed_round(*cursor_fp);
+    let (advance_fp, drawn) = draw_glyph(fb, font, codepoint, x, baseline_y, white);
+    *cursor_fp += advance_fp as i32;
+    *previous = Some(drawn);
 }
 
 pub fn measure_text(font: &BitmapFont, text: &str) -> u16 {

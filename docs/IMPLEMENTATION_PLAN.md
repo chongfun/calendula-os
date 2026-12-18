@@ -120,19 +120,18 @@ Current code status:
   page, line, word, and block data.
 - Firmware Files/Home/Reading now consume the shared catalog/cache model through
   the refactored `ReaderStore`. Rendering and display-task coordination use
-  ReaderStore query methods for catalog entries, active-book labels, selected
-  cover data, advertised page counts, and source identity. The current in-flash
+  ReaderStore query methods for catalog entries, active-book labels,
+  advertised page counts, and source identity. The current in-flash
   demo book remains a fallback source while SD EPUB loading is hardened.
 - The selected-book preview path has been replaced by `build_or_load_book_cache`.
   First open writes `/READER/CACHE2/E<hash>/BOOK.BIN`, builds the requested
   section into `/READER/CACHE2/E<hash>/SECTIONS/SNNN.BIN`, and renders from those
   flat records. Near-end NEXT requests a larger cached page target before
   rendering, so partial section caches can extend on demand.
-- Home can now draw a selected-book cover bitmap from
-  `/READER/CACHE2/E<hash>/COVER.BIN`. The firmware format is a fixed 202x303,
-  1-bit, row-packed DOD bitmap; if it is absent or invalid, the Dock Clean
-  fallback artwork is used. Host preview tooling can generate this cache file
-  from an EPUB cover image.
+- Host preview tooling can generate a cover sidecar,
+  `/READER/CACHE2/E<hash>/COVER.BIN`, from an EPUB cover image: a fixed
+  202x303, 1-bit, row-packed DOD bitmap. The firmware does not read it, and
+  no screen draws a cover.
 - Current limitation: partial caches for very large single-XHTML spine items
   can render the first decoded chunk, but true byte-accurate resume inside that
   same compressed member is still pending.

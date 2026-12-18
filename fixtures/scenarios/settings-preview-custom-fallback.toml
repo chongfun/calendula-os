@@ -1,0 +1,46 @@
+# Portrait BezelKeys Settings preview with custom selected but no SD pack.
+# Emulator renders the built-in fallback; actual SD glyphs are tested in storage.
+# Custom typeface, Small, Normal weight, Compact line spacing, Justified
+# alignment, and pages-right front buttons.
+custom_font = true
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 3
+orientation = "portrait-left"
+font_family = "Custom"
+font_size = "Small"
+font_weight = "Normal"
+line_spacing = "Compact"
+alignment = "Justified"
+front_buttons = "pages-right"

@@ -386,3 +386,62 @@ fn indents_kept_lines_and_scene_breaks_reach_the_page() {
     let device = reopen_resized(&card);
     check(&device, "replayed at another size");
 }
+
+/// A centered scene break styled with `text-indent: 0` still keeps its
+/// paragraph-start flag so the body paragraph after it opens flush left.
+#[test]
+fn centered_scene_break_with_zero_text_indent_keeps_following_paragraph_flush_left() {
+    use proto::text::TextAlign;
+
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_files(
+            "Breaks",
+            &[(
+                r#"<link rel="stylesheet" href="../book.css"/>"#,
+                "<p>First paragraph.</p><p class=\"break\">* * *</p><p>After the break.</p><p>Second after.</p>",
+            )],
+            &[(
+                "book.css",
+                "p { margin: 0 }\n.break { text-align: center; text-indent: 0 }\n",
+            )],
+            37,
+        ),
+    );
+    let expected = [
+        ("First paragraph.", TextAlign::Justify, true),
+        ("* * *", TextAlign::Center, false),
+        ("After the break.", TextAlign::Justify, false),
+        ("Second after.", TextAlign::Justify, true),
+    ];
+    let check = |device: &Device, when: &str| {
+        let found = laid_lines(device);
+        let expected: Vec<(String, TextAlign, bool)> = expected
+            .iter()
+            .map(|(text, align, indented)| (text.to_string(), *align, *indented))
+            .collect();
+        assert_eq!(found, expected, "{when}");
+        assert!(
+            device.store.paragraph_start(1),
+            "{when}: scene break must retain paragraph_start"
+        );
+        assert_eq!(
+            ui::reading::block_first_line_indent(&*device.store, 2),
+            0,
+            "{when}: paragraph after scene break must draw flush left"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "loaded from the cache");
+
+    device.sleep();
+    let device = reopen_resized(&card);
+    check(&device, "replayed at another size");
+}

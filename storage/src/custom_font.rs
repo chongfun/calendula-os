@@ -9,7 +9,8 @@
 
 use display::fb::Framebuffer;
 use display::font::{
-    fixed_ceil, fixed_round, FontSize, FontStyle, FontWeight, GlyphMetric, STYLE_MARKER,
+    fixed_ceil, fixed_round, Alignment, FontSize, FontStyle, FontWeight, GlyphMetric, TypeSettings,
+    STYLE_MARKER,
 };
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::cache::PageRecord;
@@ -19,7 +20,7 @@ use proto::font_pack::{
     FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
 };
 use proto::image::token::{inline_pieces, InlinePiece};
-use proto::text::TextAlign;
+use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
 use ui::custom_font::{BitmapCache, MetricRecord, PackReader, PackSource};
 
@@ -250,6 +251,142 @@ where
     ok
 }
 
+/// Result of attempting to draw the portrait Settings preview using `CUSTOM.FNT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomPreviewOutcome {
+    /// Custom font unavailable or pack could not be opened; `fb` is unchanged.
+    NotDrawn,
+    /// Preview was cleared and drawn using `CUSTOM.FNT`.
+    Drawn,
+    /// Preview area was cleared, but the pack could not draw a legible,
+    /// bounded passage; caller should restore the built-in fallback.
+    FailedAfterClear,
+}
+
+/// Draw the portrait BezelKeys Settings preview paragraph using the SD
+/// `CUSTOM.FNT` pack inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
+/// the pack cannot be opened or returning `FailedAfterClear` if I/O fails
+/// or the preview would be illegible, so the caller can restore the built-in
+/// fallback.
+// Keep the temporary bitmap cache out of the caller's stack frame.
+#[inline(never)]
+pub fn draw_settings_preview<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    fb: &mut Framebuffer,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    settings: TypeSettings,
+    bounds: ui::render::SettingsPreviewBounds,
+) -> CustomPreviewOutcome
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if !source.custom_font_available() {
+        return CustomPreviewOutcome::NotDrawn;
+    }
+    let Some(face) = custom_face(source, settings.size, settings.weight, FontStyle::Regular) else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+
+    let mut font = CustomFontFile {
+        file: &file,
+        source,
+        cache,
+        bitmaps: BitmapCache::new(),
+    };
+    ui::render::clear_settings_preview_area(fb, bounds);
+
+    let text = ui::render::SETTINGS_PREVIEW_TEXT;
+    let advance = ui::reading::line_advance(settings, TextRole::Body);
+    let descent = (i16::from(face.line_height).saturating_sub(i16::from(face.baseline))).max(8);
+    let ascent = i16::from(face.baseline);
+    let mut baseline = bounds.top + advance.max(ascent);
+    let mut cursor = 0usize;
+    let mut lines_drawn = 0usize;
+    let mut previous_ink_bottom = None;
+
+    loop {
+        let Some(next) =
+            font.next_wrapped_custom_line(text, cursor, face, bounds.left, bounds.right)
+        else {
+            return CustomPreviewOutcome::FailedAfterClear;
+        };
+        let Some((line_start, line_end, next_cursor)) = next else {
+            break;
+        };
+        let line = &text[line_start..line_end];
+        let Some(ink) = font.preview_line_metrics(line, face) else {
+            return CustomPreviewOutcome::FailedAfterClear;
+        };
+        if ink.width() + i32::from(ui::reading::READER_WRAP_SAFETY)
+            > i32::from(bounds.right - bounds.left)
+        {
+            return CustomPreviewOutcome::FailedAfterClear;
+        }
+        let (line_up, line_down) = (ink.up, ink.down);
+        if lines_drawn == 0 && baseline - line_up < bounds.clip_top() {
+            baseline = bounds.clip_top() + line_up;
+        }
+        if baseline - line_up < bounds.clip_top()
+            || baseline + descent.max(line_down) > bounds.bottom
+        {
+            break;
+        }
+        // The selected baseline advance must also separate adjacent glyph
+        // boxes, not just fit each line individually inside the preview.
+        if previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom) {
+            return CustomPreviewOutcome::FailedAfterClear;
+        }
+        let is_last_line = next_cursor >= text.len();
+        let drawn = font.draw_preview_line(
+            fb,
+            line,
+            face,
+            bounds,
+            baseline,
+            ink,
+            settings.alignment == Alignment::Justified && !is_last_line,
+        );
+        if drawn.is_none() {
+            return CustomPreviewOutcome::FailedAfterClear;
+        }
+        lines_drawn += 1;
+        previous_ink_bottom = Some(baseline + line_down);
+        baseline += advance;
+        cursor = next_cursor;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+
+    // Successful bitmap reads alone do not establish that any ink was
+    // drawn: a pack may contain entirely blank glyphs.
+    if lines_drawn > 0
+        && (bounds.clip_top()..=bounds.bottom)
+            .any(|y| (bounds.left..bounds.right).any(|x| !fb.pixel(x as usize, y as usize)))
+    {
+        CustomPreviewOutcome::Drawn
+    } else {
+        CustomPreviewOutcome::FailedAfterClear
+    }
+}
+
 struct CustomFontFile<
     'file,
     'volume,
@@ -352,41 +489,29 @@ where
         let space = self
             .styled_ink_width(" x", size, weight, default_style)
             .saturating_sub(self.styled_ink_width("x", size, weight, default_style));
-        let Some(extra) = ui::reading::justify_extra(x, natural, right, gaps, space) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_extra(x, natural, right, gaps, space),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_styled_line(fb, text, size, weight, default_style, x, baseline_y);
         };
-        let per_gap = extra / gaps as i16;
-        let mut remainder = extra % gaps as i16;
-        let mut cursor_x = x;
-        let completed = ui::reading::walk_styled_words(text, default_style, |step| {
-            let next = match step {
-                ui::reading::StyledWordStep::Word(word, style) => {
-                    self.draw_styled_line(fb, word, size, weight, style, cursor_x, baseline_y)
-                }
-                ui::reading::StyledWordStep::Gap(style) => self
-                    .draw_text(fb, " ", size, weight, style, cursor_x, baseline_y)
-                    .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
-                        step_x
-                    }),
-            };
-            match next {
-                Some(next_x) => {
-                    cursor_x = next_x;
-                    true
-                }
-                None => false,
-            }
-        });
-        if completed {
-            Some(cursor_x)
-        } else {
-            None
-        }
+        self.draw_fractional_justified_line(
+            fb,
+            text,
+            size,
+            weight,
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            None,
+            &mut |_, _| {},
+        )
     }
 
     /// A line holding inline images, aligned as its record says: justified
@@ -464,7 +589,14 @@ where
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
         let natural = self.inline_ink_width(text, size, weight, default_style);
-        let Some(extra) = ui::reading::justify_inline_extra(x, natural, right, gaps) else {
+        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let Some(extra) = ui::reading::hung_justify_extra(
+            ui::reading::justify_inline_extra(x, natural, right, gaps),
+            x + natural,
+            right,
+            gaps,
+            overhang,
+        ) else {
             return self.draw_inline_styled_line(
                 fb,
                 images,
@@ -477,34 +609,75 @@ where
                 draw_image,
             );
         };
+        self.draw_fractional_justified_line(
+            fb,
+            text,
+            size,
+            weight,
+            default_style,
+            x,
+            baseline_y,
+            gaps,
+            extra,
+            Some(images),
+            draw_image,
+        )
+    }
+
+    /// Draw the same glyph advances that CustomInkCursor measures. Keep
+    /// the subpixel pen through spaces, style changes and inline objects;
+    /// rounding each word separately can exceed the page's hanging reserve.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fractional_justified_line(
+        &mut self,
+        fb: &mut Framebuffer,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        mut style: FontStyle,
+        x: i16,
+        baseline_y: i16,
+        gaps: usize,
+        extra: i16,
+        images: Option<&ui::reading::InlineImages>,
+        draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
+    ) -> Option<i16> {
+        let mut pen = i32::from(x) << 4;
         let per_gap = extra / gaps as i16;
         let mut remainder = extra % gaps as i16;
-        let mut cursor_x = x;
-        let completed = ui::reading::walk_styled_words(text, default_style, |step| {
-            let next = match step {
-                ui::reading::StyledWordStep::Word(word, style) => self.draw_inline_styled_line(
-                    fb, images, word, size, weight, style, cursor_x, baseline_y, draw_image,
-                ),
-                ui::reading::StyledWordStep::Gap(style) => self
-                    .draw_text(fb, " ", size, weight, style, cursor_x, baseline_y)
-                    .map(|after_space| {
-                        let mut step_x = after_space + per_gap;
-                        if remainder > 0 {
-                            step_x += 1;
-                            remainder -= 1;
-                        }
-                        step_x
-                    }),
-            };
-            match next {
-                Some(next_x) => {
-                    cursor_x = next_x;
-                    true
+        let mut offset = 0;
+        for piece in inline_pieces(text) {
+            let run = match piece {
+                InlinePiece::Image(token) => {
+                    let image = images?.place(token, fixed_round(pen), baseline_y);
+                    draw_image(fb, &image);
+                    pen += i32::from(image.width) << 4;
+                    offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
+                    continue;
                 }
-                None => false,
+                InlinePiece::Text(run) => run,
+            };
+            let mut chars = run.char_indices();
+            while let Some((index, ch)) = chars.next() {
+                if ch == STYLE_MARKER {
+                    if let Some((_, code)) = chars.next() {
+                        style = display::font::style_from_marker_code(code).unwrap_or(style);
+                    }
+                    continue;
+                }
+                let face = custom_face(self.source, size, weight, style)?;
+                let metric = self.metric_for_char(face, ch)?;
+                self.draw_glyph(fb, face, ch, metric, fixed_round(pen), baseline_y)?;
+                pen += i32::from(metric.advance_fp);
+                if ui::reading::closes_word_gap(text.as_bytes(), offset + index) {
+                    let slack = per_gap + i16::from(remainder > 0);
+                    remainder = (remainder - 1).max(0);
+                    pen += i32::from(slack) << 4;
+                }
             }
-        });
-        completed.then_some(cursor_x)
+            offset += run.len();
+        }
+        Some(fixed_round(pen))
     }
 
     /// `draw_styled_line` for a line holding inline images: the style
@@ -610,6 +783,24 @@ where
         ink.width()
     }
 
+    /// `ui::reading::hanging_overhang` in this face: the pixels the line's
+    /// last mark hangs past the wrap limit when the line is justified.
+    fn hanging_overhang(
+        &mut self,
+        text: &str,
+        size: FontSize,
+        weight: FontWeight,
+        default_style: FontStyle,
+    ) -> i16 {
+        let Some((ch, style)) = ui::reading::hanging_tail(text, default_style) else {
+            return 0;
+        };
+        let advance = custom_face(self.source, size, weight, style)
+            .and_then(|face| self.metric_for_char(face, ch))
+            .map_or(0, |metric| fixed_round(metric.advance_fp as i32));
+        ui::reading::hanging_overhang_for_advance(ch, advance)
+    }
+
     fn styled_ink_width(
         &mut self,
         text: &str,
@@ -651,14 +842,27 @@ where
         for ch in text.chars() {
             let x = fixed_round(cursor_fp);
             let metric = self.metric_for_char(face, ch)?;
-            if metric.offset == ui::custom_font::RAISED_DIGIT_OFFSET {
-                draw_raised_digit(fb, face, ch, x, baseline_y);
-            } else {
-                self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)?;
-            }
+            self.draw_glyph(fb, face, ch, metric, x, baseline_y)?;
             cursor_fp += metric.advance_fp as i32;
         }
         Some(fixed_round(cursor_fp))
+    }
+
+    fn draw_glyph(
+        &mut self,
+        fb: &mut Framebuffer,
+        face: FontPackFaceRecord,
+        ch: char,
+        metric: GlyphMetric,
+        x: i16,
+        baseline_y: i16,
+    ) -> Option<()> {
+        if metric.offset == ui::custom_font::RAISED_DIGIT_OFFSET {
+            draw_raised_digit(fb, face, ch, x, baseline_y);
+            Some(())
+        } else {
+            self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)
+        }
     }
 
     fn metric_for_char(&mut self, face: FontPackFaceRecord, ch: char) -> Option<GlyphMetric> {
@@ -713,6 +917,146 @@ where
             false,
         );
         Some(())
+    }
+
+    fn next_wrapped_custom_line(
+        &mut self,
+        text: &str,
+        mut cursor: usize,
+        face: FontPackFaceRecord,
+        x: i16,
+        max_x: i16,
+    ) -> Option<Option<(usize, usize, usize)>> {
+        let bytes = text.as_bytes();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return Some(None);
+        }
+
+        let mut ink = PreviewInk::default();
+        let mut measured_to = cursor;
+        let mut scan = cursor;
+        let mut best_end = cursor;
+        let mut best_next = cursor;
+        while scan < bytes.len() {
+            while scan < bytes.len() && !bytes[scan].is_ascii_whitespace() {
+                scan += 1;
+            }
+            let word_end = scan;
+            for ch in text[measured_to..word_end].chars() {
+                ink.push(self.metric_for_char(face, ch)?);
+            }
+            measured_to = word_end;
+            if ink.width() + i32::from(ui::reading::READER_WRAP_SAFETY) > i32::from(max_x - x) {
+                // Unlike a reading page, a preview must never draw an overwide word.
+                if best_end == cursor {
+                    return None;
+                }
+                return Some(Some((cursor, best_end, best_next)));
+            }
+            best_end = word_end;
+            while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+                scan += 1;
+            }
+            best_next = scan;
+        }
+
+        Some(Some((cursor, best_end, best_next.max(best_end))))
+    }
+
+    fn preview_line_metrics(&mut self, line: &str, face: FontPackFaceRecord) -> Option<PreviewInk> {
+        let mut ink = PreviewInk::default();
+        for ch in line.chars() {
+            ink.push(self.metric_for_char(face, ch)?);
+        }
+        Some(ink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_preview_line(
+        &mut self,
+        fb: &mut Framebuffer,
+        line: &str,
+        face: FontPackFaceRecord,
+        bounds: ui::render::SettingsPreviewBounds,
+        baseline_y: i16,
+        ink: PreviewInk,
+        justified: bool,
+    ) -> Option<()> {
+        let gap_count = (0..line.len())
+            .filter(|index| ui::reading::closes_word_gap(line.as_bytes(), *index))
+            .count();
+        let extra = if justified {
+            let space = fixed_ceil(i32::from(self.metric_for_char(face, ' ')?.advance_fp));
+            ui::reading::justify_extra(
+                bounds.left,
+                i16::try_from(ink.width()).ok()?,
+                bounds.right,
+                gap_count,
+                space,
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let extra_per_gap = if gap_count == 0 {
+            0
+        } else {
+            extra / gap_count as i16
+        };
+        let mut slack = ui::reading::GapSlack::new(extra, gap_count);
+        // Preserve the fractional pen across words: rounding each word and
+        // space independently can overrun the measured right edge.
+        let mut cursor_fp = (i32::from(bounds.left) - ink.left) << 4;
+        for (index, ch) in line.char_indices() {
+            let metric = self.metric_for_char(face, ch)?;
+            let x = i16::try_from((cursor_fp + 8) >> 4).ok()?;
+            if metric.width > 0 && metric.height > 0 {
+                let left = i32::from(x) + i32::from(metric.x_offset);
+                let right = left + i32::from(metric.width);
+                if left < i32::from(bounds.left) || right > i32::from(bounds.right) {
+                    return None;
+                }
+            }
+            self.draw_glyph(fb, face, ch, metric, x, baseline_y)?;
+            cursor_fp += i32::from(metric.advance_fp);
+            if ui::reading::closes_word_gap(line.as_bytes(), index) {
+                cursor_fp += i32::from(extra_per_gap + slack.step()) << 4;
+            }
+        }
+        Some(())
+    }
+}
+
+/// The preview handles card-supplied metrics without narrowing coordinates
+/// until the line has been checked against the preview rectangle.
+#[derive(Default)]
+struct PreviewInk {
+    advance_fp: i32,
+    left: i32,
+    right: i32,
+    up: i16,
+    down: i16,
+}
+
+impl PreviewInk {
+    fn push(&mut self, metric: GlyphMetric) {
+        let x = ((self.advance_fp + 8) >> 4) + i32::from(metric.x_offset);
+        if metric.width > 0 && metric.height > 0 {
+            self.left = self.left.min(x);
+            self.right = self.right.max(x + i32::from(metric.width));
+            self.up = self.up.max(-i16::from(metric.y_offset));
+            self.down = self
+                .down
+                .max(i16::from(metric.y_offset) + i16::from(metric.height));
+        }
+        self.advance_fp += i32::from(metric.advance_fp);
+    }
+
+    fn width(&self) -> i32 {
+        self.right.max((self.advance_fp + 15) >> 4) - self.left
     }
 }
 

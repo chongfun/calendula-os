@@ -279,7 +279,6 @@ fn demo_model<'a>(
             title,
             author,
             progress_permille: progress_permille(request),
-            cover: None,
         },
         library_status: if library_entries.is_empty() {
             UiLibraryStatus::Empty
@@ -342,6 +341,7 @@ mod tests {
                 request_tag: 0,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             },
         );
         state.view = app_core::AppView::Chapters;

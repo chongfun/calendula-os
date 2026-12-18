@@ -95,6 +95,7 @@ struct Expect {
     font_family: Option<String>,
     alignment: Option<String>,
     image_mode: Option<String>,
+    margins: Option<String>,
     sleeping: Option<bool>,
     reading_sheet: Option<bool>,
     reading_overlay: Option<String>,
@@ -378,6 +379,15 @@ impl Scenario {
                 return Err(format!(
                     "expected image mode {expected:?}, got {:?}",
                     state.image_mode
+                ));
+            }
+        }
+        if let Some(margins) = &self.expect.margins {
+            let expected = parse_margins(margins)?;
+            if state.margins != expected {
+                return Err(format!(
+                    "expected margins {expected:?}, got {:?}",
+                    state.margins
                 ));
             }
         }
@@ -707,6 +717,7 @@ fn parse_library_event(
                 request_tag,
                 place_pending: false,
                 jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: None,
             })
         }
         "ChapterPage" | "chapter-page" | "chapter_page" => Ok(LibraryEvent::ChapterPage {
@@ -822,6 +833,15 @@ fn parse_alignment(value: &str) -> Result<display::font::Alignment, String> {
         "Justified" | "justified" => Ok(display::font::Alignment::Justified),
         "Left" | "left" => Ok(display::font::Alignment::Left),
         _ => Err(format!("unknown alignment: {value}")),
+    }
+}
+
+fn parse_margins(value: &str) -> Result<display::font::Margins, String> {
+    match value {
+        "Narrow" | "narrow" => Ok(display::font::Margins::Narrow),
+        "Book" | "book" => Ok(display::font::Margins::Book),
+        "Wide" | "wide" => Ok(display::font::Margins::Wide),
+        _ => Err(format!("unknown margins: {value}")),
     }
 }
 

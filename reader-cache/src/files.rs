@@ -6,17 +6,17 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::anchor::ContentAnchor;
 use proto::cache::{
-    book_v2_title_offset, decode_block, decode_book_v2_header, decode_book_v2_section,
-    decode_cover_header, decode_page, decode_section_v2_header, decode_toc, decode_toc_chapter,
-    decode_toc_file_header, encode_block, encode_book_v2_header, encode_book_v2_section,
-    encode_content_header, encode_content_record_header, encode_page, encode_section_v2_header,
-    encode_toc, encode_toc_file_header, section_file_name, BookV2Header, BookV2SectionRecord,
-    ContentHeader, ContentImageKind, ContentRecordHeader, SectionV2Header, TocFileHeader,
-    BLOCK_ANCHOR_BYTES, BLOCK_RECORD_BYTES, BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES,
-    CACHE_BOOK_FILE, CACHE_CONTENT_FILE, CACHE_COVER_FILE, CACHE_ROOT_DIR, CACHE_SECTIONS_DIR,
+    book_v2_title_offset, decode_block, decode_book_v2_header, decode_book_v2_section, decode_page,
+    decode_section_v2_header, decode_toc, decode_toc_chapter, decode_toc_file_header, encode_block,
+    encode_book_v2_header, encode_book_v2_section, encode_content_header,
+    encode_content_record_header, encode_page, encode_section_v2_header, encode_toc,
+    encode_toc_file_header, section_file_name, BookV2Header, BookV2SectionRecord, ContentHeader,
+    ContentImageKind, ContentRecordHeader, SectionV2Header, TocFileHeader, BLOCK_ANCHOR_BYTES,
+    BLOCK_RECORD_BYTES, BOOK_V2_HEADER_BYTES, BOOK_V2_SECTION_RECORD_BYTES, CACHE_BOOK_FILE,
+    CACHE_CONTENT_FILE, CACHE_COVER_FILE, CACHE_ROOT_DIR, CACHE_SECTIONS_DIR,
     CACHE_SECTION_FILE_BYTES, CACHE_STATE_FILE, CACHE_TOC_FILE, CACHE_V2_DIR, CONTENT_HEADER_BYTES,
-    CONTENT_RECORD_HEADER_BYTES, COVER_HEADER_BYTES, PAGE_ANCHOR_BYTES, PAGE_RECORD_BYTES,
-    SECTION_V2_HEADER_BYTES, TOC_CHAPTER_RECORD_BYTES, TOC_FILE_HEADER_BYTES, TOC_RECORD_BYTES,
+    CONTENT_RECORD_HEADER_BYTES, PAGE_ANCHOR_BYTES, PAGE_RECORD_BYTES, SECTION_V2_HEADER_BYTES,
+    TOC_CHAPTER_RECORD_BYTES, TOC_FILE_HEADER_BYTES, TOC_RECORD_BYTES,
 };
 use proto::font_pack::{
     decode_font_pack_name, FontPackFaceRecord, FontPackHeader, FONT_PACK_DIR,
@@ -298,13 +298,6 @@ pub enum BookIndexLoadResult {
         /// see `app_core::storage_loop::partial_index_is_usable`.
         unfinished: bool,
     },
-    Miss,
-    Invalid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoverLoadResult {
-    Hit,
     Miss,
     Invalid,
 }
@@ -1108,20 +1101,24 @@ const FORWARD_MARKER_EXT: &str = "MVD";
 /// a sweep resolves the same twins whichever directory it reaches first.
 const BACK_MARKER_EXT: &str = "LNK";
 
-/// The book-level files a carry moves, in order: the content stream, the
-/// chapter list, the cover, the image index and both image packs, then the
-/// index. The index goes last because it makes a set present, so a cut
-/// before it leaves nothing to load. A spool a cut decode left
-/// (`SPOOL.TMP`) is not carried; the departed directory's reclaim frees it.
-const CARRIED_FILES: [&str; 7] = [
+/// The book-level files a carry moves, in order, the index last: it makes a
+/// set present, so a cut before it leaves nothing to load. A cut decode's
+/// spool (`SPOOL.TMP`) and a cover sidecar (`COVER.BIN`) are not carried.
+/// The departed directory's reclaim frees them.
+const CARRIED_FILES: [&str; 6] = [
     CACHE_CONTENT_FILE,
     CACHE_TOC_FILE,
-    CACHE_COVER_FILE,
     proto::image::index::IMAGE_INDEX_FILE,
     proto::image::pack::LANDSCAPE_PACK_FILE,
     proto::image::pack::PORTRAIT_PACK_FILE,
     CACHE_BOOK_FILE,
 ];
+
+/// Names older firmware carried and this one leaves behind. A carry it left
+/// cut can hold one under both keys on one chain, so every path that settles
+/// a cut carry still unlinks it. Those paths run only under a marker, so a
+/// clean carry spends nothing on it.
+const LEGACY_CARRIED_FILES: [&str; 1] = [CACHE_COVER_FILE];
 
 /// What one proven move did for the pagination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2058,7 +2055,7 @@ where
         Ok(Some(other)) => other,
         Err(()) => return false,
     };
-    for name in CARRIED_FILES {
+    for name in CARRIED_FILES.into_iter().chain(LEGACY_CARRIED_FILES) {
         if unlink_if_twin(book, &other, name).is_err() {
             return false;
         }
@@ -2141,9 +2138,9 @@ where
         }
         ClaimState::Fault => return Err(ClaimDenied::Fault),
     }
-    match read_marker(&from, FORWARD_MARKER_EXT) {
-        MarkerRead::Absent => {}
-        MarkerRead::Present(key) if key.as_str() == now.key => {}
+    let resumed = match read_marker(&from, FORWARD_MARKER_EXT) {
+        MarkerRead::Absent => false,
+        MarkerRead::Present(key) if key.as_str() == now.key => true,
         // A cut carry to another key, then a second move. Settle the names
         // shared with that earlier destination and let this book rebuild.
         MarkerRead::Present(key) => {
@@ -2155,6 +2152,19 @@ where
             return Ok(None);
         }
         MarkerRead::Fault => return Err(ClaimDenied::Fault),
+    };
+    // The carry being finished may be older firmware's, which moved names
+    // this one does not. Unlink any still shared before the markers go.
+    if resumed {
+        match open_book_dir_by_key(root, now.key) {
+            Ok(Some(to)) => {
+                for name in LEGACY_CARRIED_FILES {
+                    unlink_if_twin(&from, &to, name).map_err(|_| ClaimDenied::Fault)?;
+                }
+            }
+            Ok(None) => {}
+            Err(()) => return Err(ClaimDenied::Fault),
+        }
     }
     // This directory was the destination of an unsettled carry. Unlink the
     // shared names from that earlier directory first, or the new key would
@@ -3192,41 +3202,6 @@ where
     proto::nvm::WifiCredentialsRecord::decode(&bytes[..len])
 }
 
-pub fn load_v2_cover_cache<
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    owner: &proto::cache::CacheOwner<'_>,
-    library: &mut ReaderStore,
-) -> CoverLoadResult
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    with_v2_cover_file(root, owner, Mode::ReadOnly, |file| {
-        let mut header_bytes = [0u8; COVER_HEADER_BYTES];
-        if read_exact_file(file, &mut header_bytes).is_err() {
-            return CoverLoadResult::Invalid;
-        }
-        let Ok(header) = decode_cover_header(&header_bytes) else {
-            return CoverLoadResult::Invalid;
-        };
-        // Read straight into the store's cover buffer: a stack copy here is
-        // an ~8 KB frame on a path that already runs near the stack floor.
-        if read_exact_file(file, library.cover_bits_mut()).is_err() {
-            library.clear_cover();
-            return CoverLoadResult::Invalid;
-        }
-        library.finish_cover_load(header.width, header.height);
-        CoverLoadResult::Hit
-    })
-    .unwrap_or(CoverLoadResult::Miss)
-}
-
 /// Read just the book's total page count from the V2 index header,
 /// without loading any section records. Used at boot restore so the Home
 /// progress bar has a denominator before the book is opened. Returns 0 if the
@@ -4130,7 +4105,7 @@ fn read_reindex_section<
 >(
     file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source_identity: (u32, u32),
-    want_config: u16,
+    want_config: u32,
     want_font: u64,
 ) -> Option<(SectionV2Header, u32)>
 where
@@ -7068,28 +7043,6 @@ where
         !records.is_empty() && file.write(records).is_ok() || records.is_empty()
     })
     .unwrap_or(false)
-}
-
-fn with_v2_cover_file<
-    R,
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
->(
-    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    owner: &proto::cache::CacheOwner<'_>,
-    mode: Mode,
-    f: impl for<'a> FnOnce(&File<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>) -> R,
-) -> Option<R>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    let book_dir = open_v2_book_dir(root, owner)?;
-    let file = book_dir.open_file_in_dir(CACHE_COVER_FILE, mode).ok()?;
-    Some(f(&file))
 }
 
 fn load_v2_section_body<

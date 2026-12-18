@@ -1,0 +1,44 @@
+# The Margins row, below Images: the cursor walks down to it and two
+# changes take it from narrow through book to wide.
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Settings"
+selection = 9
+margins = "Wide"
+last_refresh = "FastClean"

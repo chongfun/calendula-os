@@ -266,6 +266,8 @@ async fn enter_sleep(
                 let mut button = take_wake_button().await;
                 #[cfg(feature = "device-x3")]
                 hold_display_pins_for_deep_sleep();
+                #[cfg(not(feature = "device-x3"))]
+                isolate_idle_pads_for_deep_sleep();
                 // A bench scenario has to come back on its own: nothing can
                 // reach a sleeping device but a reset, and a reset is a
                 // reboot rather than a wake.
@@ -447,6 +449,46 @@ fn hold_display_pins_for_deep_sleep() {
     rtc_cntl
         .dig_pad_hold()
         .modify(|r, w| unsafe { w.bits(r.bits() | HOLD_DIG_MASK) });
+}
+
+/// Turns off the input buffer, pulls and output driver on the X4's idle
+/// digital pads so they do not leak in deep sleep. Call it only once the
+/// display task has parked, with no `.await` before the sleep. It leaves /RST
+/// floating, which is unverified for a panel that stays powered (#459).
+#[cfg(not(feature = "device-x3"))]
+#[allow(unsafe_code)]
+fn isolate_idle_pads_for_deep_sleep() {
+    /// `SIG_GPIO_OUT_IDX`: the pad follows the GPIO output register and its
+    /// output enable, with no peripheral signal routed to it.
+    const GPIO_SIMPLE_OUTPUT: u32 = 128;
+    /// IO_MUX function 1 is plain GPIO on every C3 pad.
+    const PIN_FUNC_GPIO: u8 = 1;
+    // Panel D/C 4, /RST 5, BUSY 6, /CS 21, SPI MISO 7, SCK 8, MOSI 10, SD /CS
+    // 12 and the unused U0RXD 20: upstream's list (`marigold-os #40`). Keep
+    // out the ADC pins (0 to 2), Power wake (3), the boot strap (9), flash
+    // (11, 14 to 17), the power latch (13) and USB (18, 19).
+    const IDLE_PADS: [usize; 9] = [4, 5, 6, 7, 8, 10, 12, 20, 21];
+
+    let io_mux = esp_hal::peripherals::IO_MUX::regs();
+    let gpio = esp_hal::peripherals::GPIO::regs();
+    let mut pad_mask = 0u32;
+    for pad in IDLE_PADS {
+        pad_mask |= 1 << pad;
+        // SAFETY: 128 is a valid `out_sel` and clears the invert and
+        // output-enable overrides. The pad's driver is done with it: the
+        // display task is parked and the chip resets on wake.
+        gpio.func_out_sel_cfg(pad)
+            .write(|w| unsafe { w.bits(GPIO_SIMPLE_OUTPUT) });
+        io_mux.gpio(pad).modify(|_, w| {
+            let w = w.fun_ie().clear_bit();
+            let w = w.fun_wpu().clear_bit().fun_wpd().clear_bit();
+            // SAFETY: 1 fits the 3-bit `mcu_sel` field and selects GPIO.
+            unsafe { w.mcu_sel().bits(PIN_FUNC_GPIO) }
+        });
+    }
+    // SAFETY: write-one-to-clear, so only the output enables of the pads
+    // above change.
+    gpio.enable_w1tc().write(|w| unsafe { w.bits(pad_mask) });
 }
 
 // Captured after an untethered run, when USB is reattached.

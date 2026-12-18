@@ -18,7 +18,7 @@ use reader_cache::store::{
 };
 use ui::{
     app_render::{self, UiRenderModel},
-    UiBook, UiCover, UiLibraryRow, UiLibraryStatus, UiTocItem,
+    UiBook, UiLibraryRow, UiLibraryStatus, UiTocItem,
 };
 
 /// Decoupled from the 128-entry event/resident caps: the overview reads the
@@ -222,6 +222,20 @@ pub fn custom_face_on_card(request: RenderRequest, sd_library: &ReaderStore) -> 
         && sd_library.custom_font_available()
 }
 
+/// Whether `request` previews the SD-card custom typeface in portrait
+/// BezelKeys Settings.
+pub fn settings_custom_preview_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        return false;
+    }
+    request.view == AppView::Settings
+        && app_core::is_portrait(request.orientation)
+        && request.font_family == FontFamily::Custom
+        && !display::font::builtin_custom_available()
+        && sd_library.custom_font_available()
+}
+
 /// Whether a render of `request` draws from the card, inside an SD session:
 /// a reading page set in a custom face read from the card, or one whose
 /// blocks include images. Every other render draws from RAM ([`render`]).
@@ -384,6 +398,50 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
     let _ = finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map);
 }
 
+/// Replace the portrait Settings preview area with the SD `CUSTOM.FNT` face
+/// when available, restoring the built-in fallback if drawing fails after
+/// clearing the preview region.
+pub fn overlay_settings_custom_preview_from_root<
+    D,
+    T,
+    const ND: usize,
+    const NF: usize,
+    const NV: usize,
+>(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
+    root: &Directory<'_, D, T, ND, NF, NV>,
+) where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    if !settings_custom_preview_on_card(request, sd_library) {
+        return;
+    }
+    let Some(bounds) = ui::render::settings_preview_bounds(
+        app_render::ui_orientation(request.orientation),
+        request.frontlight_available,
+    ) else {
+        return;
+    };
+    fb.set_frame(app_render::fb_frame(request.orientation));
+    let settings = ui::render::settings_preview_type(request);
+    if crate::custom_font::draw_settings_preview(
+        root,
+        fb,
+        sd_library,
+        font_metrics,
+        settings,
+        bounds,
+    ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
+    {
+        ui::render::clear_settings_preview_area(fb, bounds);
+        let _ = ui::render::draw_settings_preview_builtin(fb, bounds, settings);
+    }
+}
+
 pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &ReaderStore) {
     let mut library_entries = [UiLibraryRow {
         name: "",
@@ -476,14 +534,6 @@ pub fn ui_model<'a>(
             title,
             author,
             progress_permille: book_progress_permille(request),
-            cover: sd_library
-                .selected_cover(request.book_id)
-                .map(|cover| UiCover {
-                    width: cover.width,
-                    height: cover.height,
-                    stride: cover.stride,
-                    bits: cover.bits,
-                }),
         },
         library_status: ui_library_status(sd_library.status)
             .while_relisting(sd_library.title_fallback_pending()),
@@ -1223,6 +1273,8 @@ pub fn sleep_request_from_saved_state(
             proto::nvm::unpack_alignment_and_image_mode(record.alignment).0,
         )
         .unwrap_or(display::font::Alignment::Justified),
+        margins: display::font::Margins::from_u8(proto::nvm::unpack_margins(record.alignment))
+            .unwrap_or(display::font::Margins::Narrow),
         image_mode: app_core::image_mode_from_u8(
             proto::nvm::unpack_alignment_and_image_mode(record.alignment).1,
         )
@@ -1378,6 +1430,7 @@ pub fn open_loading_plate_request_for_touch_display(
                         font_weight: type_settings.weight,
                         font_family: type_settings.family,
                         alignment: type_settings.alignment,
+                        margins: type_settings.margins,
                         reading_overlay: app_core::ReadingOverlay::TouchTypeSheet,
                         touch_reading_hub: last
                             .touch_reading_hub
@@ -1411,6 +1464,7 @@ pub fn pending_type_plate_reads_card(
         font_weight: loaded_settings.weight,
         font_family: loaded_settings.family,
         alignment: loaded_settings.alignment,
+        margins: loaded_settings.margins,
         ..request
     };
     (

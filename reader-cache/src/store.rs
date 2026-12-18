@@ -4,8 +4,8 @@ use display::font::{FontFamily, FontSize, FontStyle, FontWeight, LineSpacing, Ty
 use heapless::String;
 use proto::anchor::ContentAnchor;
 use proto::cache::{
-    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES, COVER_BYTES,
-    COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH, TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
+    BlockRecord, BookV2SectionRecord, PageRecord, TocRecord, CACHE_KEY_BYTES,
+    TOC_CHAPTER_RECORD_BYTES, TOC_CHAPTER_TITLE_BYTES,
 };
 use proto::image::token::IMAGE_TOKEN_MAX_BYTES;
 use proto::text::{TextAlign, TextRole};
@@ -276,6 +276,7 @@ const ZERO_TYPE_SETTINGS: TypeSettings = TypeSettings {
     family: FontFamily::Literata,
     alignment: display::font::Alignment::Justified,
     suppress_images: false,
+    margins: display::font::Margins::Narrow,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -419,13 +420,6 @@ pub struct BrowseCheckpoint {
     counts: upload_store::library::RowCounts,
     title_range: Option<(u16, u16)>,
     title_revision: u32,
-}
-
-pub struct ReaderCover<'a> {
-    pub width: u16,
-    pub height: u16,
-    pub stride: u16,
-    pub bits: &'a [u8; COVER_BYTES],
 }
 
 pub struct TocItem<'a> {
@@ -665,10 +659,6 @@ pub struct ReaderStore {
     pub(crate) author: String<64>,
     pub(crate) fault: ReaderFault,
     pub(crate) cache_key: String<CACHE_KEY_BYTES>,
-    pub(crate) cover_ready: bool,
-    pub(crate) cover_width: u16,
-    pub(crate) cover_height: u16,
-    pub(crate) cover_bits: [u8; COVER_BYTES],
     pub(crate) cached_spine: u16,
     pub(crate) section_partial: bool,
     pub(crate) section_ends_spine: bool,
@@ -727,7 +717,7 @@ pub struct ReaderStore {
     /// crossing, so this token keeps the map from being re-read from disk
     /// except on a new book, a repaginating settings change, or a custom pack
     /// replacement.
-    pub(crate) chapter_start_token: (u32, u32, u16, u64),
+    pub(crate) chapter_start_token: (u32, u32, u32, u64),
     pub(crate) chapter_subsections: [u8; MAX_SD_CHAPTER_SUBSECTIONS / 8],
     /// Current chapter and its title, resolved by the firmware from
     /// `chapter_start` + the reading page on each section load, for the
@@ -846,10 +836,6 @@ impl ReaderStore {
             author: String::new(),
             fault: ReaderFault::Unknown,
             cache_key: String::new(),
-            cover_ready: false,
-            cover_width: 0,
-            cover_height: 0,
-            cover_bits: [0; COVER_BYTES],
             cached_spine: 0,
             section_partial: false,
             section_ends_spine: false,
@@ -910,13 +896,11 @@ impl ReaderStore {
     /// Restore the non-zero defaults the all-zero [`Self::new`] const cannot
     /// carry, mutating the static in place (never a stack copy of the ~52 KB
     /// store). Called exactly once, right after `SD_LIBRARY.take()`, so no
-    /// reader ever observes the `ZERO_*` stand-ins: cover dimensions, the
+    /// reader ever observes the `ZERO_*` stand-ins: the
     /// default type settings, the -1 spine sentinel in unused TOC slots, the
     /// Justify align of unused blocks, and the paragraph-end default that
     /// `clear_lines` also maintains.
     pub fn init_runtime_defaults(&mut self) {
-        self.cover_width = COVER_WIDTH as u16;
-        self.cover_height = COVER_HEIGHT as u16;
         self.type_settings = TypeSettings::DEFAULT;
         for record in self.toc.iter_mut() {
             *record = EMPTY_TOC_RECORD;
@@ -1010,7 +994,7 @@ impl ReaderStore {
     }
 
     pub fn page_box(&self) -> ui::reading::PageBox {
-        ui::reading::PageBox::for_portrait(self.portrait)
+        ui::reading::PageBox::for_layout(self.portrait, self.type_settings.margins)
     }
 
     /// Adopt a new reading layout — type settings plus the page box — and
@@ -1833,27 +1817,6 @@ impl ReaderStore {
         self.toc_total = 0;
     }
 
-    pub fn clear_cover(&mut self) {
-        self.cover_ready = false;
-        self.cover_width = COVER_WIDTH as u16;
-        self.cover_height = COVER_HEIGHT as u16;
-        self.cover_bits.fill(0);
-    }
-
-    /// Expose the cover buffer for direct file reads. The cover is marked
-    /// not-ready until [`Self::finish_cover_load`] validates it, so a failed
-    /// read can never leave a half-written cover visible.
-    pub(crate) fn cover_bits_mut(&mut self) -> &mut [u8; COVER_BYTES] {
-        self.cover_ready = false;
-        &mut self.cover_bits
-    }
-
-    pub(crate) fn finish_cover_load(&mut self, width: u16, height: u16) {
-        self.cover_width = width;
-        self.cover_height = height;
-        self.cover_ready = true;
-    }
-
     pub fn truncate_lines(&mut self, first: usize) {
         if first >= self.block_count {
             return;
@@ -2103,7 +2066,7 @@ impl ReaderStore {
     }
 
     /// The token identity the resident chapter start-page map was built for.
-    pub fn chapter_start_token(&self) -> (u32, u32, u16, u64) {
+    pub fn chapter_start_token(&self) -> (u32, u32, u32, u64) {
         self.chapter_start_token
     }
 
@@ -3050,8 +3013,8 @@ impl ReaderStore {
 
     /// The catalog row the reader is on, if any. Read-only from outside: the
     /// only writer is [`Self::set_current_index`], which declines an index past
-    /// the catalog total, and bypassing that check is how `selected_cover` and
-    /// the Library window end up pointing at a row that does not exist.
+    /// the catalog total, and bypassing that check is how the Library window
+    /// ends up pointing at a row that does not exist.
     pub fn current_index(&self) -> Option<usize> {
         self.current_index
     }
@@ -3110,21 +3073,6 @@ impl ReaderStore {
             .and_then(|index| self.catalog_entry(index))
             .map(|entry| (entry.display_label.as_str(), ""))
             .unwrap_or((fallback_title, fallback_author))
-    }
-
-    pub fn selected_cover(&self, book_id: u32) -> Option<ReaderCover<'_>> {
-        if !ReaderSource::from_book_id(book_id).is_sd()
-            || self.current_index != Self::selected_book_index(book_id)
-            || !self.cover_ready
-        {
-            return None;
-        }
-        Some(ReaderCover {
-            width: self.cover_width,
-            height: self.cover_height,
-            stride: COVER_STRIDE as u16,
-            bits: &self.cover_bits,
-        })
     }
 
     pub fn reader_status(&self) -> BookLoadStatus {
@@ -4258,9 +4206,10 @@ mod tests {
         );
     }
 
-    /// When a re-placed last block opens a new page, that page adopts the
-    /// line's offset. A paragraph gap alone cannot do that (the gap is not
-    /// ink), so the retroactive change here is a forced break.
+    /// The layout rebuilds the page index when the last block's placement
+    /// changes late, and a page the block opens adopts the line's offset.
+    /// A paragraph gap alone cannot open a page (the gap is not ink), so
+    /// the late change here is a forced break.
     #[test]
     fn a_block_moved_by_a_late_break_takes_its_offset_along() {
         let mut store = Box::new(ReaderStore::new());
@@ -4280,6 +4229,128 @@ mod tests {
             Some(ContentAnchor::at(4, 515)),
             "and the page opens where that line opens"
         );
+    }
+
+    /// A line named a paragraph's last after it opened a page is a widow.
+    /// The line before it moves to that page, and the page opens where the
+    /// moved line does.
+    #[test]
+    fn a_line_marked_last_after_it_opened_a_page_takes_the_line_before_along() {
+        let mut store = Box::new(ReaderStore::new());
+        let mut cursor = ui::reading::PageIndexCursor::start(store.page_box());
+        // Push one paragraph a line at a time until a line opens a page.
+        let mut lines = 0usize;
+        while store.page_count < 2 {
+            assert!(store.push_line_block(
+                "a line of the paragraph",
+                FontStyle::Regular,
+                TextRole::Body,
+                TextAlign::Left,
+                false,
+                ContentAnchor::at(4, 100 * lines as u32),
+            ));
+            crate::layout::place_appended_block(&mut store, &mut cursor, lines, false);
+            lines += 1;
+        }
+        let last = lines - 1;
+        assert_eq!(store.page_first_block(1), last, "the line opened the page");
+        assert_eq!(
+            store.page_anchor(1),
+            Some(ContentAnchor::at(4, 100 * last as u32))
+        );
+
+        store.mark_last_block_paragraph_end();
+        assert_eq!(
+            crate::layout::replace_last_block(&mut store, &mut cursor, last),
+            Some(false),
+            "the placement changed and the index was rebuilt"
+        );
+        assert_eq!(store.page_count, 2);
+        assert_eq!(
+            store.page_first_block(1),
+            last - 1,
+            "two lines open the page"
+        );
+        assert_eq!(store.pages[0].block_count as usize, last - 1);
+        assert_eq!(
+            store.page_anchor(1),
+            Some(ContentAnchor::at(4, 100 * (last as u32 - 1)))
+        );
+        // The same mark on a line that stays put rebuilds nothing.
+        assert!(store.push_line_block(
+            "the next paragraph",
+            FontStyle::Regular,
+            TextRole::Body,
+            TextAlign::Left,
+            false,
+            ContentAnchor::at(4, 100 * lines as u32),
+        ));
+        crate::layout::place_appended_block(&mut store, &mut cursor, lines, false);
+        store.mark_last_block_paragraph_end();
+        assert_eq!(
+            crate::layout::replace_last_block(&mut store, &mut cursor, lines),
+            None
+        );
+        let pages = store.pages[..store.page_count].to_vec();
+        crate::layout::rebuild_page_index(&mut store);
+        assert_eq!(&store.pages[..store.page_count], &pages[..]);
+    }
+
+    #[test]
+    fn incremental_appends_do_not_change_recorded_pages_after_overflow() {
+        let mut store = Box::new(ReaderStore::new());
+        let mut cursor = ui::reading::PageIndexCursor::start(store.page_box());
+        let mut overflowed = false;
+        // Fill the page table with forced one-line pages, then open an
+        // unrecorded page without exhausting the block arena.
+        for index in 0..=MAX_READER_PAGES {
+            push_line(&mut store, 4, "short page", index as u32 * 100);
+            store.block_page_break_before[index] = index > 0;
+            overflowed =
+                crate::layout::place_appended_block(&mut store, &mut cursor, index, overflowed);
+        }
+        assert!(overflowed);
+        assert_eq!(store.page_count, MAX_READER_PAGES);
+        let recorded = store.pages.to_vec();
+        let offsets = store.page_offset;
+
+        // Fill the unrecorded page with a paragraph. On overflow name the
+        // incoming line its last: it must pull the preceding line along.
+        let mut pulled = false;
+        for index in MAX_READER_PAGES + 1..store.blocks.len() {
+            assert!(store.push_line_block(
+                "a line of the paragraph",
+                FontStyle::Regular,
+                TextRole::Body,
+                TextAlign::Left,
+                false,
+                ContentAnchor::at(4, index as u32 * 100),
+            ));
+            let mut probe = cursor;
+            if matches!(
+                probe.place_next_block(&*store, index),
+                ui::reading::BlockPlacement::NewPage { .. }
+            ) {
+                store.mark_last_block_paragraph_end();
+                probe = cursor;
+                pulled = matches!(
+                    probe.place_next_block(&*store, index),
+                    ui::reading::BlockPlacement::NewPage { pulled: 1 }
+                );
+            }
+            overflowed =
+                crate::layout::place_appended_block(&mut store, &mut cursor, index, overflowed);
+            assert!(overflowed);
+            assert_eq!(&store.pages[..], &recorded[..]);
+            assert_eq!(store.page_offset, offsets);
+            if pulled {
+                break;
+            }
+        }
+        assert!(pulled, "the test must exercise a pull past the page table");
+        assert!(crate::layout::rebuild_page_index(&mut store).1);
+        assert_eq!(&store.pages[..], &recorded[..]);
+        assert_eq!(store.page_offset, offsets);
     }
 
     /// Lay a book out as pages, the way a build does: each entry is one

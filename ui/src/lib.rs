@@ -96,19 +96,10 @@ impl UiLibraryStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UiCover<'a> {
-    pub width: u16,
-    pub height: u16,
-    pub stride: u16,
-    pub bits: &'a [u8],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiBook<'a> {
     pub title: &'a str,
     pub author: &'a str,
     pub progress_permille: u16,
-    pub cover: Option<UiCover<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +159,7 @@ pub struct UiShell<'a> {
     pub font_weight: display::font::FontWeight,
     pub font_family: display::font::FontFamily,
     pub alignment: display::font::Alignment,
+    pub margins: display::font::Margins,
     pub image_mode: UiImageMode,
     pub custom_font_name: &'a str,
     pub frontlight_available: bool,
@@ -259,6 +251,7 @@ mod tests {
             font_weight: Default::default(),
             font_family: Default::default(),
             alignment: Default::default(),
+            margins: Default::default(),
             image_mode: Default::default(),
             custom_font_name: "",
             frontlight_available: false,
@@ -274,7 +267,6 @@ mod tests {
                 title: "",
                 author: "",
                 progress_permille: 0,
-                cover: None,
             },
             library_status: UiLibraryStatus::NotScanned,
             library_entries: &[],

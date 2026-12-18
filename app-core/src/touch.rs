@@ -2915,9 +2915,9 @@ mod tests {
         assert!(core::mem::size_of::<UiAction>() <= 4);
         assert_eq!(core::mem::size_of::<crate::StorageCommand>(), 100);
         #[cfg(feature = "touch-ui")]
-        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 120);
+        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 128);
         #[cfg(not(feature = "touch-ui"))]
-        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 112);
+        assert_eq!(core::mem::size_of::<crate::RenderRequest>(), 120);
     }
 
     #[cfg(feature = "touch-ui")]
