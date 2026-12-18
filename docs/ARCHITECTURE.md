@@ -98,7 +98,7 @@ flowchart TD
 - Messages are small `Copy` values. Bulk bytes stay in caller-owned buffers.
 - Power requests display sleep through `display_task`; it never touches SPI.
 - Hardware assumptions live in one of two places:
-  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board.rs` / `fw-s3/src/main.rs` (for S3 X4 Pro).
+  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) for S3 boards.
   - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8279_x4`, `probe`).
 
 ## Workspace
@@ -110,18 +110,22 @@ hal-ext/   MCU-neutral embedded-hal / embedded-hal-async drivers
            (bq27220, cw2017, bm8563, gt911, spi_dma including EpdBus::rst_mut
            and EpdBus::wait_uc_idle_high); no ESP dependency
 fw-common/ shared #![no_std] firmware seams (app::run, channels/holders, app_desc,
-           log, bench, bench_selftest, pad, upload, catalog, wifi_server, and
-           `touch-ui`-gated touch_frame / touch_input coherent hit-map seams); no heap or ESP dependency
+           log, bench, bench_selftest, pad, upload, catalog, wifi_server,
+           board (`BoardCapabilities`, `FrontlightControl`, `DigitalButton`,
+           `TouchPollResult`), and `touch-ui`-gated touch_frame / touch_input
+           coherent hit-map seams); no heap or ESP dependency
 fw-c3/     C3 boot, Embassy executor, task wiring, board-owned peripherals,
            wake/sleep pin handoff (WAKE_PIN_REQUESTS, WAKE_PIN_HANDOFF,
            SYNC_LOANS), and C3 board/EPD probes (touch-ui disabled)
-fw-s3/     ESP32-S3 X4 Pro runtime crate in its own Cargo workspace (panel probe,
-           runtime X4ControllerVariant ssd1677/uc8279-x4 flush + `.dram2_prev_fb`,
+fw-s3/     ESP32-S3 runtime crate in its own Cargo workspace; board-specific
+           wiring lives in `fw-s3/src/board/{mod,x4_pro}.rs` and X4 Pro's
+           1-bit SDMMC transport lives in `fw-s3/src/sdmmc.rs` behind
+           `storage::card::StorageTransport` (panel probe, runtime
+           X4ControllerVariant ssd1677/uc8279-x4 flush + `.dram2_prev_fb`,
            LEDC frontlight + LIGHTA/B, InterruptExecutor<2> input on FROM_CPU_INTR2
            with I2C Bm8563/Cw2017/Gt911 + HitMap-routed touch and idle-sleep veto,
-           1-bit SDMMC storage/cache, one-way Wi-Fi loan/sync, FWUPDX4P.BIN OTA
-           updater, GPIO3 deep sleep; omit `-C force-frame-pointers` on Xtensa to
-           preserve stack alignment)
+           one-way Wi-Fi loan/sync, FWUPDX4P.BIN OTA updater, GPIO3 deep sleep;
+           omit `-C force-frame-pointers` on Xtensa to preserve stack alignment)
 ui/        shared shell rendering plus ui::reading, the reader page-plan seam
            (page bounds, ink measurement, wrapping) used by fw and host tools
 proto/     bounded book/storage/text/cache models, ZIP/EPUB/XHTML parser
