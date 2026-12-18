@@ -10,12 +10,12 @@ use proto::cache::{
     cache_key_from, encode_cover_header, source_hash_at, CoverCacheHeader, CACHE_COVER_FILE,
     CACHE_DIR, CACHE_ROOT_DIR, COVER_BYTES, COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH,
 };
-use proto::library_path::BookRoot;
 use proto::epub::{
     load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
     XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES,
     MAX_STYLESHEET_LINKS,
 };
+use proto::library_path::BookRoot;
 use proto::text::{TextAlign, TextMode, TextRole};
 use std::env;
 use std::fs::{create_dir_all, read, File};
@@ -346,8 +346,7 @@ fn load_linked_stylesheets(zip: &ZipArchive<'_>, chapter_path: &str, rules: &mut
         let Some(href) = rules.linked_href(index) else {
             break;
         };
-        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, &mut path)
-        else {
+        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, &mut path) else {
             continue;
         };
         let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
@@ -495,7 +494,8 @@ fn push_styled_fragment(
         }
         return;
     }
-    let (mut normalized, starts_with_space, ends_with_space) = normalize_text(text);
+    let preformatted = mode == TextMode::Preformatted;
+    let (mut normalized, starts_with_space, ends_with_space) = normalize_text(text, preformatted);
     // Mirrors the firmware sink: an empty run (`</p>` after a style run, or a
     // fragment whose only bytes were dropped control characters) is not a
     // rejected boilerplate paragraph. Keep its surrounding space and flush the
@@ -508,7 +508,7 @@ fn push_styled_fragment(
         }
         return;
     }
-    if mode != TextMode::Preformatted && !sanitize_preview_block(&mut normalized) {
+    if !preformatted && !sanitize_preview_block(&mut normalized) {
         sink.dropping_paragraph = !paragraph_end;
         sink.pending_space = false;
         if paragraph_end {
@@ -517,7 +517,7 @@ fn push_styled_fragment(
         return;
     }
 
-    let align = if mode == TextMode::Preformatted {
+    let align = if preformatted {
         align
     } else {
         normalize_decorative_separator(&mut normalized);
@@ -537,14 +537,15 @@ fn push_styled_fragment(
 
     let mut first_word = true;
     for word in normalized.split_ascii_whitespace() {
-        let attach = is_leading_punctuation_word(word) && !sink.line.is_empty();
+        let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
         let leading_space = !sink.line.is_empty()
             && !attach
             && (sink.pending_space || !first_word || starts_with_space);
         let mut candidate = sink.line.clone();
         append_styled_word(&mut candidate, word, style, leading_space);
         if !sink.line.is_empty()
-            && styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style) + x
+            && styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style)
+                + x
                 + READER_WRAP_SAFETY
                 > max_x
         {
@@ -1847,7 +1848,12 @@ fn stroke_rect_direct(fb: &mut Framebuffer, x: u16, y: u16, w: u16, h: u16) {
 /// Creates or overwrites `{name}.pbm`, `{name}.png`, and a presentation PNG in
 /// `out`: `-upright.png` for Home, Library, Settings, or Wireless, otherwise
 /// `-panel.png`. Propagates file and PNG encoding errors; earlier files remain.
-fn write_shell_preview(out: &Path, name: &str, view: UiView, selection: u16) -> std::io::Result<()> {
+fn write_shell_preview(
+    out: &Path,
+    name: &str,
+    view: UiView,
+    selection: u16,
+) -> std::io::Result<()> {
     let mut fb = Framebuffer::new();
     // Rows rather than paths: the Library lists a folder now, and a row is
     // a name plus whether entering it goes deeper.
@@ -2133,13 +2139,21 @@ fn block_align_for(run_align: TextAlign, block: &str, role: TextRole) -> TextAli
     }
 }
 
-fn normalize_text(text: &str) -> (String, bool, bool) {
+fn normalize_text(text: &str, preformatted: bool) -> (String, bool, bool) {
     let mut output = String::new();
     let mut previous_space = true;
     let mut starts_with_space = false;
     let mut ends_with_space = false;
     for raw_ch in text.chars() {
-        let ch = if raw_ch == '\u{3000}' { ' ' } else { raw_ch };
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
         if ch.is_ascii_whitespace() {
             if output.is_empty() {
                 starts_with_space = true;
@@ -2390,26 +2404,36 @@ mod tests {
     #[test]
     fn preview_sink_keeps_spacing_and_paragraph_state_across_dropped_controls() {
         assert_eq!(
-            normalize_text("\u{1b} word"),
+            normalize_text("\u{1b} word", false),
             (String::from("word"), true, false)
         );
         assert_eq!(
-            normalize_text("word \u{1b}"),
+            normalize_text("word \u{1b}", false),
             (String::from("word"), false, true)
         );
-        assert_eq!(normalize_text(" \u{1b} "), (String::new(), true, true));
-        assert_eq!(normalize_text("\u{1b}"), (String::new(), false, false));
         assert_eq!(
-            normalize_text("\u{00AD}\u{200B}\u{200E}\u{200F}"),
+            normalize_text(" \u{1b} ", false),
+            (String::new(), true, true)
+        );
+        assert_eq!(
+            normalize_text("\u{1b}", false),
             (String::new(), false, false)
         );
         assert_eq!(
-            normalize_text("A\u{200E}B\u{200F}C"),
+            normalize_text("\u{00AD}\u{200B}\u{200E}\u{200F}", false),
+            (String::new(), false, false)
+        );
+        assert_eq!(
+            normalize_text("A\u{200E}B\u{200F}C", false),
             (String::from("ABC"), false, false)
         );
         assert_eq!(
-            normalize_text("A\u{3000}B"),
+            normalize_text("A\u{3000}B", false),
             (String::from("A B"), false, false)
+        );
+        assert_eq!(
+            normalize_text("\u{3000}x", true),
+            (String::from("\u{00A0}x"), false, false)
         );
 
         let mut lines = PreviewLines::new();
@@ -2570,12 +2594,8 @@ mod tests {
             chapter_blocks(&zip, path, xhtml, &mut rules, &mut sink).expect("parses");
             sink.done
         };
-        let found = |middle, upper| {
-            vec![
-                ("Middle".to_string(), middle),
-                ("Upper".to_string(), upper),
-            ]
-        };
+        let found =
+            |middle, upper| vec![("Middle".to_string(), middle), ("Upper".to_string(), upper)];
         assert_eq!(
             aligns("OEBPS/text/chap1.xhtml", &one),
             found(TextAlign::Center, TextAlign::Justify)
@@ -2592,5 +2612,23 @@ mod tests {
             aligns("OEBPS/text/chap1.xhtml", &one),
             found(TextAlign::Center, TextAlign::Justify)
         );
+    }
+
+    #[test]
+    fn preview_sink_preserves_preformatted_ideographic_and_punctuation_spaces() {
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(
+            "<pre>\u{3000}x\na , b\na <em>, b</em></pre>",
+            None,
+            &mut sink,
+        )
+        .expect("pre parses");
+        let rendered: Vec<String> = lines
+            .lines
+            .iter()
+            .map(|line| styled_text_snapshot(&line.text))
+            .collect();
+        assert_eq!(rendered, vec!["\u{00A0}x", "a , b", "a [italic], b"]);
     }
 }

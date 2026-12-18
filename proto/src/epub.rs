@@ -185,6 +185,7 @@ fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
 
 pub struct ZipStream<'a, R> {
     reader: R,
+    archive_len: u32,
     central_offset: u32,
     central_size: u32,
     entry_count: u16,
@@ -672,6 +673,7 @@ where
         };
         Ok(Self {
             reader,
+            archive_len: len,
             central_offset,
             central_size,
             entry_count,
@@ -945,6 +947,10 @@ where
         header_scratch: &mut [u8; 46],
         name_scratch: &mut [u8],
     ) -> Result<bool, ZipError> {
+        let name_at = local_header_offset
+            .checked_add(30)
+            .filter(|&end| end <= self.archive_len)
+            .ok_or(ZipError::BadLocalHeader)?;
         let header = &mut header_scratch[..30];
         read_exact_at(&mut self.reader, local_header_offset, header)?;
         if read_u32(header, 0)? != 0x0403_4b50 {
@@ -954,11 +960,13 @@ where
         if name_len != name.len() || name_len > name_scratch.len() {
             return Ok(false);
         }
-        read_exact_at(
-            &mut self.reader,
-            local_header_offset + 30,
-            &mut name_scratch[..name_len],
-        )?;
+        if name_at
+            .checked_add(name_len as u32)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
+        read_exact_at(&mut self.reader, name_at, &mut name_scratch[..name_len])?;
         Ok(&name_scratch[..name_len] == name.as_bytes())
     }
 
@@ -1131,6 +1139,13 @@ where
     }
 
     fn entry_payload_offset(&mut self, entry: OwnedZipEntry) -> Result<u32, ZipError> {
+        if entry
+            .local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
         let mut header = [0u8; 30];
         read_exact_at(&mut self.reader, entry.local_header_offset, &mut header)?;
         if read_u32(&header, 0)? != 0x0403_4b50 {
@@ -1138,10 +1153,22 @@ where
         }
         let name_len = read_u16(&header, 26)? as u32;
         let extra_len = read_u16(&header, 28)? as u32;
-        entry
+        let payload_offset = entry
             .local_header_offset
             .checked_add(30 + name_len + extra_len)
-            .ok_or(ZipError::BadLocalHeader)
+            .ok_or(ZipError::BadLocalHeader)?;
+        let payload_len = if entry.compression_method == 0 {
+            entry.uncompressed_size
+        } else {
+            entry.compressed_size
+        };
+        if payload_offset
+            .checked_add(payload_len)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
+        Ok(payload_offset)
     }
 }
 
@@ -3934,6 +3961,48 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
             self.pending_space = text.chars().next_back().map(is_html_space).unwrap_or(false);
             result
         }
+
+        fn push_text_run(
+            &mut self,
+            text: &str,
+            role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            mode: TextMode,
+            logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Preformatted {
+                return self.push_block(text, role, style, align, paragraph_end, logical_offset);
+            }
+            let mut rest = text;
+            if self.continuation_open {
+                if let Some(last) = self.output.last_mut() {
+                    if self.pending_space && !last.text.ends_with(' ') && !rest.starts_with(' ') {
+                        let _ = last.text.push(' ');
+                    }
+                    let used = append_literal_until_full(&mut last.text, rest);
+                    rest = &rest[used..];
+                }
+            }
+            let mut result = Ok(());
+            while !rest.is_empty() {
+                let mut owned = heapless::String::<BLOCK_LEN>::new();
+                let used = append_literal_until_full(&mut owned, rest);
+                if used == 0 {
+                    result = Err(XhtmlError::TooManyRuns);
+                    break;
+                }
+                rest = &rest[used..];
+                result = push_owned_block(owned, role, style, align, self.output);
+                if result.is_err() {
+                    break;
+                }
+            }
+            self.continuation_open = !paragraph_end;
+            self.pending_space = false;
+            result
+        }
     }
 
     let mut sink = VecSink {
@@ -4413,7 +4482,10 @@ impl XhtmlBlockStreamParser {
                 .or(self.inherited_align)
                 .unwrap_or(TextAlign::Justify);
             if tag_name_is(tag, "pre") {
-                self.pre_depth = self.pre_depth.saturating_add(1);
+                self.pre_depth = self
+                    .pre_depth
+                    .checked_add(1)
+                    .ok_or(XhtmlError::NestingTooDeep)?;
                 self.pre_has_lines = false;
                 self.pre_after_cr = false;
                 own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
@@ -4453,7 +4525,10 @@ impl XhtmlBlockStreamParser {
             self.flush_continue(sink)?;
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "sup") {
-            self.sup_depth = self.sup_depth.saturating_add(1);
+            self.sup_depth = self
+                .sup_depth
+                .checked_add(1)
+                .ok_or(XhtmlError::NestingTooDeep)?;
         }
         // XML empty elements have both an opening and a closing effect.
         // Hidden/void skips returned above without opening any state, while
@@ -6543,6 +6618,12 @@ impl<T: Copy> Winner<T> {
     fn get(self) -> Option<T> {
         self.important.or(self.normal)
     }
+
+    fn settled(self) -> Option<(T, bool)> {
+        self.important
+            .map(|value| (value, true))
+            .or_else(|| self.normal.map(|value| (value, false)))
+    }
 }
 
 /// How an element's text keeps the white space of its source.
@@ -7675,6 +7756,17 @@ fn append_owned_text_until_full<const N: usize>(
 
 fn append_text_until_full<const N: usize>(out: &mut heapless::String<N>, text: &str) -> usize {
     append_owned_text_until_full_inner(out, text, false)
+}
+
+fn append_literal_until_full<const N: usize>(out: &mut heapless::String<N>, text: &str) -> usize {
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        if out.push(ch).is_err() {
+            break;
+        }
+        used = index + ch.len_utf8();
+    }
+    used
 }
 
 fn is_leading_punctuation_char(ch: char) -> bool {
@@ -11058,6 +11150,37 @@ mod tests {
             Err(XhtmlError::NestingTooDeep)
         );
         assert!(sink.fragments.is_empty());
+    }
+
+    #[test]
+    fn xhtml_sup_and_pre_nesting_overflow_fail_closed() {
+        for tag in ["sup", "pre"] {
+            let mut parser = XhtmlBlockStreamParser::new(true);
+            let mut sink = RecordingSink {
+                fragments: StdVec::new(),
+            };
+            for _ in 0..u8::MAX {
+                parser.handle_start(tag, None, &mut sink).unwrap();
+            }
+            assert_eq!(
+                parser.handle_start(tag, None, &mut sink),
+                Err(XhtmlError::NestingTooDeep),
+                "{tag} overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn vec_sink_preserves_preformatted_spaces_across_runs() {
+        let mut blocks = heapless::Vec::<TextBlock<128>, 8>::new();
+        xhtml_text_blocks_with_css(
+            "<body><pre>a <em> b</em>\na <em>, b</em></pre></body>",
+            None,
+            &mut blocks,
+        )
+        .expect("pre parses");
+        let texts: StdVec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["a  b", "a , b"]);
     }
 
     #[test]

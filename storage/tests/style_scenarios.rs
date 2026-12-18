@@ -445,3 +445,104 @@ fn centered_scene_break_with_zero_text_indent_keeps_following_paragraph_flush_le
     let device = reopen_resized(&card);
     check(&device, "replayed at another size");
 }
+
+/// Preformatted lines keep leading ideographic spaces (as no-break spaces)
+/// and literal spaces before punctuation across styled runs, both on first
+/// build and through cache and resize replay.
+#[test]
+fn preformatted_ideographic_space_and_punctuation_spacing_reach_the_page() {
+    use proto::text::TextAlign;
+
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body(
+            "PreSpacing",
+            "<pre>\u{3000}x\na , b\na <em>, b</em></pre>",
+            41,
+        ),
+    );
+    let expected = [
+        ("\u{a0}x", TextAlign::Left, false),
+        ("a , b", TextAlign::Left, false),
+        ("a , b", TextAlign::Left, false),
+    ];
+    let check = |device: &Device, when: &str| {
+        let plain: Vec<(String, TextAlign, bool)> = laid_lines(device)
+            .into_iter()
+            .map(|(text, align, indented)| {
+                let mut clean = String::new();
+                let mut chars = text.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == display::font::STYLE_MARKER {
+                        chars.next();
+                    } else {
+                        clean.push(ch);
+                    }
+                }
+                (clean, align, indented)
+            })
+            .collect();
+        let expected: Vec<(String, TextAlign, bool)> = expected
+            .iter()
+            .map(|(text, align, indented)| (text.to_string(), *align, *indented))
+            .collect();
+        assert_eq!(plain, expected, "{when}");
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "as built");
+
+    device.sleep();
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "loaded from the cache");
+
+    device.sleep();
+    let device = reopen_resized(&card);
+    check(&device, "replayed at another size");
+}
+
+/// A linked stylesheet whose ZIP central-directory local header offset points
+/// past the end of the archive is skipped as malformed rather than aborting
+/// the book build with a card I/O fault.
+#[test]
+fn out_of_range_stylesheet_entry_is_skipped_without_failing_book_open() {
+    let mut epub = epub_with_files(
+        "DamagedCss",
+        &[(
+            r#"<link rel="stylesheet" href="../css/bad.css"/>"#,
+            "<p>Readable chapter.</p>",
+        )],
+        &[("css/bad.css", "p { font-style: italic }")],
+        43,
+    );
+    // Locate the central-directory header for "OEBPS/css/bad.css" and move
+    // its local_header_offset past the archive's end.
+    let needle = b"OEBPS/css/bad.css";
+    let eocd = epub
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("EOCD");
+    let cd_start = u32::from_le_bytes(epub[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let cd_rel = epub[cd_start..eocd]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("central directory entry for bad.css");
+    let header_at = cd_start + cd_rel - 46;
+    assert_eq!(&epub[header_at..header_at + 4], b"PK\x01\x02");
+    let past_eof = (epub.len() as u32) + 128;
+    epub[header_at + 42..header_at + 46].copy_from_slice(&past_eof.to_le_bytes());
+
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    assert_eq!(
+        aligned_lines(&device),
+        vec![(
+            "Readable chapter.".to_string(),
+            proto::text::TextAlign::Justify
+        )]
+    );
+}

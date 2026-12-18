@@ -18,16 +18,16 @@ pub const MAX_STYLESHEET_BYTES: u32 = 256 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CssStyle(u32);
 
-const ALIGN: (u32, u32) = (0, 0b111);
-const ITALIC: (u32, u32) = (3, 0b11);
-const BOLD: (u32, u32) = (5, 0b11);
-const DISPLAY: (u32, u32) = (7, 0b11);
-const VISIBILITY: (u32, u32) = (9, 0b11);
-const UNINDENTED: (u32, u32) = (11, 0b11);
-const WHITE_SPACE: (u32, u32) = (13, 0b11);
-const MARGIN_BEFORE: (u32, u32) = (15, 0b11);
-const MARGIN_AFTER: (u32, u32) = (17, 0b11);
-const FIELDS: [(u32, u32); 9] = [
+const ALIGN: (u32, u32, u32) = (0, 0b111, 22);
+const ITALIC: (u32, u32, u32) = (3, 0b11, 23);
+const BOLD: (u32, u32, u32) = (5, 0b11, 24);
+const DISPLAY: (u32, u32, u32) = (7, 0b11, 25);
+const VISIBILITY: (u32, u32, u32) = (9, 0b11, 26);
+const UNINDENTED: (u32, u32, u32) = (11, 0b11, 27);
+const WHITE_SPACE: (u32, u32, u32) = (13, 0b111, 28);
+const MARGIN_BEFORE: (u32, u32, u32) = (16, 0b111, 29);
+const MARGIN_AFTER: (u32, u32, u32) = (19, 0b111, 30);
+const FIELDS: [(u32, u32, u32); 9] = [
     ALIGN,
     ITALIC,
     BOLD,
@@ -40,16 +40,22 @@ const FIELDS: [(u32, u32); 9] = [
 ];
 
 impl CssStyle {
-    const fn field(self, (shift, mask): (u32, u32)) -> u32 {
+    const fn field(self, (shift, mask, _): (u32, u32, u32)) -> u32 {
         (self.0 >> shift) & mask
     }
 
-    fn set(&mut self, (shift, mask): (u32, u32), value: u32) {
-        self.0 = (self.0 & !(mask << shift)) | ((value & mask) << shift);
+    const fn is_important(self, (_, _, imp): (u32, u32, u32)) -> bool {
+        (self.0 >> imp) & 1 != 0
+    }
+
+    fn set_prop(&mut self, (shift, mask, imp): (u32, u32, u32), value: u32, important: bool) {
+        self.0 = (self.0 & !(mask << shift) & !(1 << imp))
+            | ((value & mask) << shift)
+            | (u32::from(value != 0 && important) << imp);
     }
 
     /// A flag: 0 undeclared, 1 no, 2 yes, 3 reset to the inherited value.
-    fn flag(self, field: (u32, u32)) -> Option<bool> {
+    fn flag(self, field: (u32, u32, u32)) -> Option<bool> {
         match self.field(field) {
             1 => Some(false),
             2 => Some(true),
@@ -57,19 +63,27 @@ impl CssStyle {
         }
     }
 
-    fn set_flag(&mut self, field: (u32, u32), value: Option<Option<bool>>) {
-        if let Some(value) = value {
-            self.set(field, value.map_or(3, |flag| 1 + u32::from(flag)));
+    fn set_flag(&mut self, field: (u32, u32, u32), value: Option<(Option<bool>, bool)>) {
+        if let Some((value, important)) = value {
+            self.set_prop(
+                field,
+                value.map_or(3, |flag| 1 + u32::from(flag)),
+                important,
+            );
         }
     }
 
-    /// This style with every property `over` sets taken from `over`.
+    /// This style with every property `over` sets taken from `over`, keeping
+    /// an earlier `!important` declaration over a later normal one.
     #[must_use]
     pub fn overlay(mut self, over: CssStyle) -> CssStyle {
         for field in FIELDS {
             let value = over.field(field);
             if value != 0 {
-                self.set(field, value);
+                let important = over.is_important(field);
+                if important || !self.is_important(field) {
+                    self.set_prop(field, value, important);
+                }
             }
         }
         self
@@ -126,7 +140,7 @@ impl CssStyle {
         self.margin(MARGIN_AFTER)
     }
 
-    fn margin(self, field: (u32, u32)) -> Option<CssMargin> {
+    fn margin(self, field: (u32, u32, u32)) -> Option<CssMargin> {
         match self.field(field) {
             1 => Some(CssMargin::None),
             2 => Some(CssMargin::Paragraph),
@@ -135,14 +149,16 @@ impl CssStyle {
         }
     }
 
-    fn set_margin(&mut self, field: (u32, u32), margin: Option<Option<CssMargin>>) {
-        let value = match margin {
-            Some(Some(CssMargin::None)) => 1,
-            Some(Some(CssMargin::Paragraph)) => 2,
-            Some(Some(CssMargin::Scene)) => 3,
-            _ => return,
-        };
-        self.set(field, value);
+    fn set_margin(&mut self, field: (u32, u32, u32), margin: Option<(Option<CssMargin>, bool)>) {
+        if let Some((margin, important)) = margin {
+            let value = match margin {
+                Some(CssMargin::None) => 1,
+                Some(CssMargin::Paragraph) => 2,
+                Some(CssMargin::Scene) => 3,
+                None => 4,
+            };
+            self.set_prop(field, value, important);
+        }
     }
 
     /// This style as a rule for a bare tag gives it. Such a rule is the
@@ -150,59 +166,72 @@ impl CssStyle {
     /// indent away nor makes a scene break.
     fn as_tag_default(mut self) -> CssStyle {
         if self.unindented() == Some(true) {
-            self.set(UNINDENTED, 0);
+            self.set_prop(UNINDENTED, 0, false);
         }
         for side in [MARGIN_BEFORE, MARGIN_AFTER] {
             if self.margin(side) == Some(CssMargin::Scene) {
-                self.set(side, 2);
+                self.set_prop(side, 2, false);
             }
         }
         self
     }
 
-    fn to_bytes(self) -> [u8; 3] {
-        let bytes = self.0.to_le_bytes();
-        [bytes[0], bytes[1], bytes[2]]
+    fn to_bytes(self) -> [u8; 4] {
+        self.0.to_le_bytes()
     }
 
-    fn from_bytes(bytes: [u8; 3]) -> Self {
-        Self(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+    fn from_bytes(bytes: [u8; 4]) -> Self {
+        Self(u32::from_le_bytes(bytes))
     }
 }
 
 /// The style one settled declaration block gives.
 pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
     let mut style = CssStyle::default();
-    if let Some(Some(align)) = cascade.align.get() {
+    if let Some((align, important)) = cascade.align.settled() {
         let value = match align {
-            TextAlign::Left => 1,
-            TextAlign::Center => 2,
-            TextAlign::Justify => 3,
-            TextAlign::Right => 4,
+            Some(TextAlign::Left) => 1,
+            Some(TextAlign::Center) => 2,
+            Some(TextAlign::Justify) => 3,
+            Some(TextAlign::Right) => 4,
+            None => 5,
         };
-        style.set(ALIGN, value);
+        style.set_prop(ALIGN, value, important);
     }
-    style.set_flag(ITALIC, cascade.italic.get());
-    style.set_flag(BOLD, cascade.bold.get());
-    style.set_flag(DISPLAY, cascade.display.get().map(Some));
-    style.set_flag(VISIBILITY, cascade.visibility.get().map(Some));
-    style.set_flag(UNINDENTED, cascade.unindented.get());
-    if let Some(Some(space)) = cascade.white_space.get() {
+    style.set_flag(ITALIC, cascade.italic.settled());
+    style.set_flag(BOLD, cascade.bold.settled());
+    style.set_flag(
+        DISPLAY,
+        cascade
+            .display
+            .settled()
+            .map(|(hides, important)| (Some(hides), important)),
+    );
+    style.set_flag(
+        VISIBILITY,
+        cascade
+            .visibility
+            .settled()
+            .map(|(hides, important)| (Some(hides), important)),
+    );
+    style.set_flag(UNINDENTED, cascade.unindented.settled());
+    if let Some((space, important)) = cascade.white_space.settled() {
         let value = match space {
-            CssWhiteSpace::Normal => 1,
-            CssWhiteSpace::Pre => 2,
-            CssWhiteSpace::PreLine => 3,
+            Some(CssWhiteSpace::Normal) => 1,
+            Some(CssWhiteSpace::Pre) => 2,
+            Some(CssWhiteSpace::PreLine) => 3,
+            None => 4,
         };
-        style.set(WHITE_SPACE, value);
+        style.set_prop(WHITE_SPACE, value, important);
     }
-    style.set_margin(MARGIN_BEFORE, cascade.margin_before.get());
-    style.set_margin(MARGIN_AFTER, cascade.margin_after.get());
+    style.set_margin(MARGIN_BEFORE, cascade.margin_before.settled());
+    style.set_margin(MARGIN_AFTER, cascade.margin_after.settled());
     style
 }
 
 /// One rule: five bytes of selector hash, high byte first so that rules
-/// sort as bytes, and three of style.
-pub const CSS_RULE_BYTES: usize = 8;
+/// sort as bytes, and four of style.
+pub const CSS_RULE_BYTES: usize = 9;
 const HASH_BYTES: usize = 5;
 
 /// The longest selector kept. A longer one is not a tag and a class.
@@ -283,6 +312,8 @@ enum SheetMode {
     Block,
     /// Inside a block that is not read: an at-rule's.
     Skip,
+    /// Nesting depth exceeded the counter; ignore the rest of this sheet.
+    Overflow,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -558,7 +589,20 @@ impl<'a> CssRules<'a> {
         }
     }
 
+    fn overflow_sheet(&mut self) {
+        self.sheet.mode = SheetMode::Overflow;
+        self.sheet.at_rule = false;
+        self.sheet.selector_len = 0;
+        self.sheet.selector_long = false;
+        self.sheet.pending_len = 0;
+        self.sheet.declaration_len = 0;
+        self.sheet.declaration_long = false;
+    }
+
     fn sheet_byte(&mut self, byte: u8) {
+        if self.sheet.mode == SheetMode::Overflow {
+            return;
+        }
         let previous = core::mem::replace(&mut self.sheet.previous, byte);
         match self.sheet.lexical {
             Lexical::Comment => {
@@ -662,7 +706,13 @@ impl<'a> CssRules<'a> {
             SheetMode::Prelude => self.prelude_byte(byte),
             SheetMode::Block => self.block_byte(byte),
             SheetMode::Skip => match byte {
-                b'{' => self.sheet.depth = self.sheet.depth.saturating_add(1),
+                b'{' => {
+                    let Some(next) = self.sheet.depth.checked_add(1) else {
+                        self.overflow_sheet();
+                        return;
+                    };
+                    self.sheet.depth = next;
+                }
                 b'}' => {
                     self.sheet.depth = self.sheet.depth.saturating_sub(1);
                     if self.sheet.depth == 0 {
@@ -671,6 +721,7 @@ impl<'a> CssRules<'a> {
                 }
                 _ => {}
             },
+            SheetMode::Overflow => {}
         }
     }
 
@@ -710,7 +761,13 @@ impl<'a> CssRules<'a> {
             }
             _ => {
                 match byte {
-                    b'(' | b'[' => self.sheet.nested = self.sheet.nested.saturating_add(1),
+                    b'(' | b'[' => {
+                        let Some(next) = self.sheet.nested.checked_add(1) else {
+                            self.overflow_sheet();
+                            return;
+                        };
+                        self.sheet.nested = next;
+                    }
                     b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
                     _ => {}
                 }
@@ -723,7 +780,11 @@ impl<'a> CssRules<'a> {
         match byte {
             b'{' => {
                 // A nested rule, which is not this element's.
-                self.sheet.depth = self.sheet.depth.saturating_add(1);
+                let Some(next) = self.sheet.depth.checked_add(1) else {
+                    self.overflow_sheet();
+                    return;
+                };
+                self.sheet.depth = next;
             }
             b'}' if self.sheet.depth > 0 => {
                 self.sheet.depth -= 1;
@@ -742,7 +803,13 @@ impl<'a> CssRules<'a> {
             b';' if self.sheet.nested == 0 => self.end_declaration(),
             _ => {
                 match byte {
-                    b'(' | b'[' => self.sheet.nested = self.sheet.nested.saturating_add(1),
+                    b'(' | b'[' => {
+                        let Some(next) = self.sheet.nested.checked_add(1) else {
+                            self.overflow_sheet();
+                            return;
+                        };
+                        self.sheet.nested = next;
+                    }
                     b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
                     _ => {}
                 }
@@ -866,6 +933,7 @@ impl<'a> CssRules<'a> {
             *bytes.get(HASH_BYTES)?,
             *bytes.get(HASH_BYTES + 1)?,
             *bytes.get(HASH_BYTES + 2)?,
+            *bytes.get(HASH_BYTES + 3)?,
         ]);
         Some((hash, style))
     }
@@ -1379,7 +1447,13 @@ mod tests {
             })
             .count();
         assert_eq!(found, 100);
-        for size in [0, 1, CSS_RULE_BYTES, CSS_WORK_BYTES - 1, CSS_WORK_BYTES + 7] {
+        for size in [
+            0,
+            1,
+            CSS_RULE_BYTES,
+            CSS_WORK_BYTES - 1,
+            CSS_WORK_BYTES + CSS_RULE_BYTES - 1,
+        ] {
             let mut buf = vec![0u8; size];
             let rules = loaded(&mut buf, &css, 64);
             assert!(rules.is_empty(), "{size}");
@@ -1491,5 +1565,108 @@ mod tests {
             rules.link(&std::format!("s{index}.css"));
         }
         assert!(rules.begin_body(true));
+    }
+
+    #[test]
+    fn important_declarations_survive_later_normal_rules() {
+        let css = "\
+            .note { font-style: italic !important; text-align: right !important; white-space: pre !important; margin-top: 2em !important }\n\
+            .note { font-style: normal; text-align: left; white-space: normal; margin-top: 0 }\n\
+            .hide { display: block !important; margin-bottom: 2em !important }\n\
+            .hide { display: none; margin-bottom: 0 }";
+        let note = sheet_style(css, "p class=\"note\"");
+        assert_eq!(note.italic(), Some(true));
+        assert_eq!(note.align(), Some(TextAlign::Right));
+        assert_eq!(note.white_space(), Some(CssWhiteSpace::Pre));
+        assert_eq!(note.margin_before(), Some(CssMargin::Scene));
+
+        let hide = sheet_style(css, "p class=\"hide\"");
+        assert!(!hide.hides());
+        assert_eq!(hide.margin_after(), Some(CssMargin::Scene));
+
+        // A later !important overrides an earlier !important.
+        let overridden = sheet_style(
+            ".note { font-style: italic !important; display: block !important }\n\
+             .note { font-style: normal !important; display: none !important }",
+            "p class=\"note\"",
+        );
+        assert_eq!(overridden.italic(), Some(false));
+        assert!(overridden.hides());
+    }
+
+    #[test]
+    fn resets_clear_non_flag_properties_across_rules() {
+        let css = "\
+            .note { text-align: right; white-space: pre; margin-top: 2em; margin-bottom: 2em }\n\
+            .note { all: unset }";
+        let note = sheet_style(css, "p class=\"note\"");
+        assert_eq!(note.align(), None);
+        assert_eq!(note.white_space(), None);
+        assert_eq!(note.margin_before(), None);
+        assert_eq!(note.margin_after(), None);
+
+        for (prop, reset) in [
+            ("text-align: right", "text-align: unset"),
+            ("text-align: right", "text-align: inherit"),
+            ("white-space: pre", "white-space: unset"),
+            ("margin-top: 2em", "margin-top: unset"),
+            ("margin-bottom: 2em", "margin-bottom: inherit"),
+        ] {
+            let css = std::format!(".x {{ {prop} }} .x {{ {reset} }}");
+            let style = sheet_style(&css, "p class=\"x\"");
+            assert_eq!(style.align(), None, "{reset}");
+            assert_eq!(style.white_space(), None, "{reset}");
+            assert_eq!(style.margin_before(), None, "{reset}");
+            assert_eq!(style.margin_after(), None, "{reset}");
+        }
+    }
+
+    #[test]
+    fn nesting_overflow_fails_closed_for_the_rest_of_the_sheet() {
+        let opens = 256usize;
+        let closes = 255usize;
+
+        let mut media = std::string::String::from("em { font-style: italic }\n");
+        for _ in 0..opens {
+            media.push_str("@media print { ");
+        }
+        for _ in 0..closes {
+            media.push_str("} ");
+        }
+        media.push_str("p { display: none }");
+        let rules_media = {
+            let mut buf = vec![0u8; 4096];
+            let r = loaded(&mut buf, &media, media.len());
+            assert_eq!(r.style_for("em").italic(), Some(true));
+            assert!(!r.style_for("p").hides());
+            r.len()
+        };
+        assert_eq!(rules_media, 1);
+
+        let mut block = std::string::String::from("em { font-style: italic }\n.x { ");
+        for _ in 0..opens {
+            block.push('{');
+        }
+        for _ in 0..closes {
+            block.push('}');
+        }
+        block.push_str("} p { display: none }");
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(&mut buf, &block, 17);
+        assert_eq!(r.style_for("em").italic(), Some(true));
+        assert!(!r.style_for("p").hides());
+
+        let mut parens = std::string::String::from("em { font-style: italic }\n");
+        for _ in 0..opens {
+            parens.push('(');
+        }
+        for _ in 0..closes {
+            parens.push(')');
+        }
+        parens.push_str(" {} p { display: none }");
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(&mut buf, &parens, 17);
+        assert_eq!(r.style_for("em").italic(), Some(true));
+        assert!(!r.style_for("p").hides());
     }
 }

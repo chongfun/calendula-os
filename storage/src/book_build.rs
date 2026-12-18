@@ -5497,11 +5497,16 @@ fn push_styled_preview_fragment<
         }
         return;
     }
+    let preformatted = mode == TextMode::Preformatted;
     let mut normalized = String::<MAX_READER_BLOCK_TEXT>::new();
     // A book with images writes image tokens into its lines, so its own
     // text loses the mark a token starts with.
-    let (starts_with_space, ends_with_space) =
-        push_normalized_decoded(text, &mut normalized, sink.library.book_has_images());
+    let (starts_with_space, ends_with_space) = push_normalized_decoded(
+        text,
+        &mut normalized,
+        sink.library.book_has_images(),
+        preformatted,
+    );
     trim_trailing_space(&mut normalized);
     // An empty run (`</p>` after a style run, or a fragment whose only bytes
     // were dropped control characters) is not a rejected boilerplate paragraph:
@@ -5515,7 +5520,6 @@ fn push_styled_preview_fragment<
         }
         return;
     }
-    let preformatted = mode == TextMode::Preformatted;
     if !preformatted && !sanitize_preview_block(&mut normalized) {
         sink.dropping_paragraph = !paragraph_end;
         sink.pending_space = false;
@@ -5576,7 +5580,7 @@ fn push_styled_preview_fragment<
         let may_hyphenate = justified_body && !(paragraph_end && words.peek().is_none());
         if justified_body {
             // First, as it may take back the lines before it.
-            let space = spaced && !is_leading_punctuation_word(word);
+            let space = spaced && (preformatted || !is_leading_punctuation_word(word));
             let placement = WindowPlacement {
                 role,
                 align,
@@ -5586,7 +5590,7 @@ fn push_styled_preview_fragment<
             };
             window_word(sink, word, style, space, may_hyphenate, placement);
         }
-        let attach = is_leading_punctuation_word(word) && !sink.line.is_empty();
+        let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
         let mut leading_space = !sink.line.is_empty() && !attach && spaced;
         let mut piece = word;
         while let Placement::Continue(rest) = place_word_piece(
@@ -6711,12 +6715,21 @@ fn push_normalized_decoded<const N: usize>(
     text: &str,
     out: &mut String<N>,
     drop_object_marks: bool,
+    preformatted: bool,
 ) -> (bool, bool) {
     let mut previous_space = true;
     let mut starts_with_space = false;
     let mut ends_with_space = false;
     for raw_ch in text.chars() {
-        let ch = if raw_ch == '\u{3000}' { ' ' } else { raw_ch };
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
         if drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK {
             continue;
         }
@@ -7062,7 +7075,7 @@ mod tests {
 
     fn normalized(text: &str) -> String<128> {
         let mut out = String::new();
-        push_normalized_decoded(text, &mut out, false);
+        push_normalized_decoded(text, &mut out, false, false);
         out
     }
 
@@ -7084,28 +7097,28 @@ mod tests {
         // non-empty block.
         let mut out = String::<32>::new();
         assert_eq!(
-            push_normalized_decoded("\u{1b} word", &mut out, false),
+            push_normalized_decoded("\u{1b} word", &mut out, false, false),
             (true, false)
         );
         assert_eq!(out.as_str(), "word");
         out.clear();
         assert_eq!(
-            push_normalized_decoded("word \u{1b}", &mut out, false),
+            push_normalized_decoded("word \u{1b}", &mut out, false, false),
             (false, true)
         );
         out.clear();
         assert_eq!(
-            push_normalized_decoded(" \u{1b} ", &mut out, false),
+            push_normalized_decoded(" \u{1b} ", &mut out, false, false),
             (true, true)
         );
         assert!(out.is_empty());
         assert_eq!(
-            push_normalized_decoded("\u{1b}", &mut out, false),
+            push_normalized_decoded("\u{1b}", &mut out, false, false),
             (false, false)
         );
         assert!(out.is_empty());
         assert_eq!(
-            push_normalized_decoded("\u{200B}\u{200E}\u{200F}\u{FEFF}", &mut out, false),
+            push_normalized_decoded("\u{200B}\u{200E}\u{200F}\u{FEFF}", &mut out, false, false),
             (false, false)
         );
         assert!(out.is_empty());
