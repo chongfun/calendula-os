@@ -400,18 +400,16 @@ GPIO status on wake.
 The input task powers the SAR ADC's analog front end only around each sampling
 burst. esp-hal's `Adc::new` leaves `APB_SARADC.CTRL.XPD_SAR_FORCE` forced on,
 so the task forces it off when it starts. Each burst is power on, a 10 us
-settle, one conversion the task drops, the conversions and power off, so the
-front end is off through every light sleep. The 10 us is upstream's, tried on
-an X4 only, and the dropped conversion keeps the first one after power on out
-of the readings. A Wi-Fi session hands the SAR to the hardware state machine
-instead, so the radio's own use of the SAR is not blocked. The task spins for
-each conversion, which takes less time than a timer round trip, and gives up
-after 500 us. If a ladder read times out, that ladder skips the poll and keeps
-its debounce state, so a stall neither presses nor releases a key. The X4's
-five battery conversions share one burst, and if one times out the task keeps
-the last battery sample. esp-hal 1.1.1 refuses every other channel until a
-stalled conversion's result is read, so the next conversion first starts the
-stalled one again and reads it out, dropping the value.
+settle, the conversions and power off, so the front end is off through every
+light sleep. A Wi-Fi session hands it to the hardware state machine instead,
+so the radio's own use of the SAR is not blocked. The task spins for each
+conversion, which takes less time than a timer round trip, and gives up after
+500 us. If a ladder read times out, that ladder skips the poll and keeps its
+debounce state, so a stall neither presses nor releases a key. The X4's five
+battery conversions share one burst, and if one times out the task keeps the
+last battery sample. esp-hal 1.1.1 refuses every other channel until a stalled
+conversion's result is read, so the next conversion first starts the stalled
+one again and reads it out, dropping the value.
 
 Light sleep pauses the SYSTIMER backing `embassy_time::Instant` and the TIMG0
 RTOS alarm. After waking, the hook measures RTC elapsed microseconds, advances
