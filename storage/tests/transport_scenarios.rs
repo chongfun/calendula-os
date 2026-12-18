@@ -1,0 +1,367 @@
+mod support;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx, Mode};
+use storage::card::{
+    with_transport_session, NoProgress, SessionError, SessionProgress, StorageTransport,
+};
+use storage::sd_stats;
+use support::{Card as RamCard, Disk, DiskError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusOwner {
+    Panel,
+    Sd,
+}
+
+struct MockSharedBus {
+    owner: Rc<Cell<BusOwner>>,
+    clock_hz: Rc<Cell<u32>>,
+    sd_cs_low: Rc<Cell<bool>>,
+    acquire_calls: u32,
+    release_calls: u32,
+    invalidate_calls: u32,
+    warm: bool,
+    fail_acquire: bool,
+    disk: Disk,
+}
+
+impl MockSharedBus {
+    fn new(disk: Disk) -> Self {
+        Self {
+            owner: Rc::new(Cell::new(BusOwner::Panel)),
+            clock_hz: Rc::new(Cell::new(16_000_000)),
+            sd_cs_low: Rc::new(Cell::new(false)),
+            acquire_calls: 0,
+            release_calls: 0,
+            invalidate_calls: 0,
+            warm: false,
+            fail_acquire: false,
+            disk,
+        }
+    }
+}
+
+struct MockSharedDevice<'a> {
+    disk: &'a Disk,
+    owner: &'a Cell<BusOwner>,
+    clock_hz: &'a Cell<u32>,
+    sd_cs_low: &'a Cell<bool>,
+}
+
+impl MockSharedDevice<'_> {
+    fn paint_panel_on_lent_bus(&mut self, percent: u8, painted: &mut Vec<(u8, BusOwner, u32)>) {
+        // Switching to the panel must deselect SD CS and leave SD clock before
+        // running panel SPI, then restore SD clock afterward.
+        assert_eq!(self.owner.get(), BusOwner::Sd);
+        assert!(!self.sd_cs_low.get());
+        self.owner.set(BusOwner::Panel);
+        self.clock_hz.set(16_000_000);
+        painted.push((percent, self.owner.get(), self.clock_hz.get()));
+        self.owner.set(BusOwner::Sd);
+        self.clock_hz.set(20_000_000);
+    }
+}
+
+impl BlockDevice for MockSharedDevice<'_> {
+    type Error = DiskError;
+
+    fn read(&self, blocks: &mut [Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        assert_eq!(self.owner.get(), BusOwner::Sd);
+        assert_eq!(self.clock_hz.get(), 20_000_000);
+        self.sd_cs_low.set(true);
+        let res = self.disk.read(blocks, start_block_idx);
+        self.sd_cs_low.set(false);
+        res
+    }
+
+    fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        assert_eq!(self.owner.get(), BusOwner::Sd);
+        assert_eq!(self.clock_hz.get(), 20_000_000);
+        self.sd_cs_low.set(true);
+        let res = self.disk.write(blocks, start_block_idx);
+        self.sd_cs_low.set(false);
+        res
+    }
+
+    fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+        self.disk.num_blocks()
+    }
+}
+
+impl StorageTransport for MockSharedBus {
+    type Device<'a>
+        = MockSharedDevice<'a>
+    where
+        Self: 'a;
+
+    fn is_warm(&self) -> bool {
+        self.warm
+    }
+
+    fn invalidate_card(&mut self) {
+        self.invalidate_calls += 1;
+        self.warm = false;
+    }
+
+    fn acquire_device(&mut self) -> Result<Self::Device<'_>, SessionError> {
+        self.acquire_calls += 1;
+        self.owner.set(BusOwner::Sd);
+        self.clock_hz.set(400_000);
+        if self.fail_acquire {
+            return Err(SessionError::CardInit);
+        }
+        self.warm = true;
+        self.clock_hz.set(20_000_000);
+        Ok(MockSharedDevice {
+            disk: &self.disk,
+            owner: &self.owner,
+            clock_hz: &self.clock_hz,
+            sd_cs_low: &self.sd_cs_low,
+        })
+    }
+
+    fn release_device(&mut self) {
+        self.release_calls += 1;
+        self.sd_cs_low.set(false);
+        self.owner.set(BusOwner::Panel);
+        self.clock_hz.set(16_000_000);
+    }
+}
+
+struct MockPanelProgress {
+    now: u64,
+    painted: Vec<(u8, BusOwner, u32)>,
+}
+
+impl SessionProgress<MockSharedBus> for MockPanelProgress {
+    fn now_ms(&mut self) -> u64 {
+        self.now
+    }
+
+    fn report(&mut self, device: &mut MockSharedDevice<'_>, percent: u8) {
+        device.paint_panel_on_lent_bus(percent, &mut self.painted);
+    }
+}
+
+struct MockIndependentBus {
+    disk: Disk,
+    warm: bool,
+    fail_first_warm_read: bool,
+    acquire_calls: u32,
+    release_calls: u32,
+    invalidate_calls: u32,
+}
+
+impl MockIndependentBus {
+    fn new(disk: Disk) -> Self {
+        Self {
+            disk,
+            warm: false,
+            fail_first_warm_read: false,
+            acquire_calls: 0,
+            release_calls: 0,
+            invalidate_calls: 0,
+        }
+    }
+}
+
+struct MockIndependentDevice<'a> {
+    disk: &'a Disk,
+    fail_reads: bool,
+}
+
+impl BlockDevice for MockIndependentDevice<'_> {
+    type Error = DiskError;
+
+    fn read(&self, blocks: &mut [Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        if self.fail_reads {
+            return Err(DiskError);
+        }
+        self.disk.read(blocks, start_block_idx)
+    }
+
+    fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        self.disk.write(blocks, start_block_idx)
+    }
+
+    fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+        self.disk.num_blocks()
+    }
+}
+
+impl StorageTransport for MockIndependentBus {
+    type Device<'a>
+        = MockIndependentDevice<'a>
+    where
+        Self: 'a;
+
+    fn is_warm(&self) -> bool {
+        self.warm
+    }
+
+    fn invalidate_card(&mut self) {
+        self.invalidate_calls += 1;
+        self.warm = false;
+    }
+
+    fn acquire_device(&mut self) -> Result<Self::Device<'_>, SessionError> {
+        self.acquire_calls += 1;
+        let fail_reads = self.warm && self.fail_first_warm_read;
+        self.fail_first_warm_read = false;
+        self.warm = true;
+        Ok(MockIndependentDevice {
+            disk: &self.disk,
+            fail_reads,
+        })
+    }
+
+    fn release_device(&mut self) {
+        self.release_calls += 1;
+    }
+}
+
+storage::impl_transport_card!(
+    MockIndependentCard,
+    MockIndependentBus,
+    MockIndependentDevice
+);
+storage::impl_transport_card!(MockSharedCard, MockSharedBus, MockSharedDevice);
+
+fn read_via_generic_card<C: storage::card::Card>(card: &mut C, file: &str) -> Vec<u8> {
+    card.with_root(|root| {
+        let books = root.open_dir("BOOKS").expect("open BOOKS");
+        let f = books
+            .open_file_in_dir(file, Mode::ReadOnly)
+            .expect("open file");
+        let mut buf = [0u8; 32];
+        let n = f.read(&mut buf).expect("read file");
+        buf[..n].to_vec()
+    })
+    .expect("generic Card::with_root succeeds")
+}
+
+#[test]
+fn independent_bus_warm_reuse_and_single_cold_retry() {
+    let ram = RamCard::blank();
+    ram.make_short_folder("BOOKS");
+    ram.put_short("BOOKS/HELLO.TXT", b"hello calendula");
+
+    let mut bus = MockIndependentBus::new(ram.disk.clone());
+    let before = sd_stats::snapshot();
+    let mut closure_runs = 0u32;
+
+    // Cold first open populates warm state and reads the file.
+    let contents = MockIndependentCard::new(&mut bus)
+        .with_root(|root| {
+            closure_runs += 1;
+            let books = root.open_dir("BOOKS").expect("open BOOKS");
+            let f = books
+                .open_file_in_dir("HELLO.TXT", Mode::ReadOnly)
+                .expect("open HELLO.TXT");
+            let mut buf = [0u8; 32];
+            let n = f.read(&mut buf).expect("read HELLO.TXT");
+            buf[..n].to_vec()
+        })
+        .expect("cold open succeeds");
+    assert_eq!(contents, b"hello calendula");
+    assert_eq!(closure_runs, 1);
+    assert!(bus.is_warm());
+    assert_eq!(bus.acquire_calls, 1);
+    assert_eq!(bus.release_calls, 1);
+    assert_eq!(bus.invalidate_calls, 0);
+
+    let after = sd_stats::snapshot().since(before);
+    assert!(after.read_calls > 0);
+    assert!(after.read_blocks > 0);
+
+    // Warm open that fails during volume/root open retries cold exactly once
+    // and runs the user closure only after the cold open succeeds.
+    bus.fail_first_warm_read = true;
+    let second = MockIndependentCard::new(&mut bus)
+        .with_root(|root| {
+            closure_runs += 1;
+            let books = root.open_dir("BOOKS").expect("open BOOKS");
+            let f = books
+                .open_file_in_dir("HELLO.TXT", Mode::ReadOnly)
+                .expect("open HELLO.TXT");
+            f.length()
+        })
+        .expect("cold retry succeeds");
+    assert_eq!(second, b"hello calendula".len() as u32);
+    assert_eq!(closure_runs, 2);
+    assert!(bus.is_warm());
+    assert_eq!(bus.acquire_calls, 3);
+    assert_eq!(bus.release_calls, 3);
+    assert_eq!(bus.invalidate_calls, 1);
+
+    // Generic `Card` trait path also works cleanly through `impl_transport_card!`.
+    assert_eq!(
+        read_via_generic_card(&mut MockIndependentCard::new(&mut bus), "HELLO.TXT"),
+        b"hello calendula"
+    );
+    assert_eq!(bus.release_calls, 4);
+
+    // Generic `with_transport_session` also works directly across transports.
+    let direct_len = with_transport_session(&mut bus, None::<&mut NoProgress>, |root, _| {
+        let books = root.open_dir("BOOKS").expect("open BOOKS");
+        books
+            .open_file_in_dir("HELLO.TXT", Mode::ReadOnly)
+            .expect("open HELLO.TXT")
+            .length()
+    })
+    .expect("direct transport session succeeds");
+    assert_eq!(direct_len, b"hello calendula".len() as u32);
+    assert_eq!(bus.release_calls, 5);
+}
+
+#[test]
+fn shared_bus_progress_lends_and_restores_bus_even_on_errors() {
+    let ram = RamCard::blank();
+    ram.make_short_folder("BOOKS");
+    ram.put_short("BOOKS/A.BIN", b"epub-bytes");
+
+    let mut bus = MockSharedBus::new(ram.disk.clone());
+    let mut progress = MockPanelProgress {
+        now: 123,
+        painted: Vec::new(),
+    };
+
+    let found = MockSharedCard::reporting(&mut bus, &mut progress)
+        .with_root_reporting(|root, sink| {
+            assert_eq!(sink.now_ms(), 123);
+            sink.report(25);
+            let books = root.open_dir("BOOKS").expect("open BOOKS");
+            let exists = books.open_file_in_dir("A.BIN", Mode::ReadOnly).is_ok();
+            sink.report(100);
+            exists
+        })
+        .expect("reporting session succeeds");
+
+    assert!(found);
+    assert_eq!(
+        progress.painted,
+        vec![
+            (25, BusOwner::Panel, 16_000_000),
+            (100, BusOwner::Panel, 16_000_000),
+        ]
+    );
+    assert_eq!(bus.owner.get(), BusOwner::Panel);
+    assert_eq!(bus.clock_hz.get(), 16_000_000);
+    assert!(!bus.sd_cs_low.get());
+    assert_eq!(bus.release_calls, 1);
+
+    // A CardInit failure still invokes release_device to restore panel bus
+    // routing and clock.
+    bus.fail_acquire = true;
+    let err = MockSharedCard::new(&mut bus).with_root(|_| ()).unwrap_err();
+    assert_eq!(err, SessionError::CardInit);
+    assert_eq!(bus.owner.get(), BusOwner::Panel);
+    assert_eq!(bus.clock_hz.get(), 16_000_000);
+    assert!(!bus.sd_cs_low.get());
+    // Cold retry fires once because `warm` was true from the first session.
+    assert_eq!(bus.invalidate_calls, 1);
+    assert_eq!(bus.release_calls, 3);
+}
