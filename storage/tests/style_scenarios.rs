@@ -546,3 +546,121 @@ fn out_of_range_stylesheet_entry_is_skipped_without_failing_book_open() {
         )]
     );
 }
+
+#[test]
+fn overwide_preformatted_token_wraps_within_page_bounds() {
+    use display::font::{FontSize, TypeSettings};
+    use proto::text::TextRole;
+    use ui::reading::{styled_text_ink_width, ReadingBlocks, READER_WRAP_SAFETY};
+
+    let hashes = "#".repeat(384);
+    let body = format!("<pre>{hashes}</pre>");
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Emphasis", &body, 44),
+    );
+
+    let check = |device: &Device, font_size: FontSize, when: &str| {
+        let store = &*device.store;
+        let page = store.page_box();
+        let settings = TypeSettings {
+            size: font_size,
+            ..TypeSettings::DEFAULT
+        };
+        let limit = page.right - page.x_for(TextRole::Body) - READER_WRAP_SAFETY;
+        assert!(store.block_count() > 1, "{when}: expected wrapped lines");
+        let mut joined = String::new();
+        for i in 0..store.block_count() {
+            let text = store.block_text(i);
+            let width = styled_text_ink_width(text, settings, store.block_style(i));
+            assert!(
+                width <= limit,
+                "{when}: line {i} width {width} exceeds {limit}"
+            );
+            joined.push_str(text);
+        }
+        assert_eq!(joined, hashes, "{when}");
+    };
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, FontSize::Medium, "initial open");
+
+    let mut reopened = Device::wake(&card);
+    open_book(&mut reopened);
+    check(&reopened, FontSize::Medium, "cache reload");
+
+    let resized = reopen_resized(&card);
+    check(&resized, FontSize::Large, "resized replay");
+}
+
+#[test]
+fn preformatted_spaces_survive_inline_style_boundaries() {
+    let body = "<pre>a <em> b</em></pre>";
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Emphasis", body, 45),
+    );
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("a \x1b1\u{a0}b".to_string(), FontStyle::Regular)],
+            "{when}"
+        );
+    };
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    let mut reopened = Device::wake(&card);
+    open_book(&mut reopened);
+    check(&reopened, "cache reload");
+
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn stylesheet_read_budget_exhaustion_does_not_fail_book_open() {
+    let pad = " ".repeat(160 * 1024);
+    let css = format!(".late {{ font-style: italic }}\n{pad}");
+    let head_a = r#"<link rel="stylesheet" href="../css/a.css"/>"#;
+    let head_b = r#"<link rel="stylesheet" href="../css/b.css"/>"#;
+    let chapters: Vec<(&str, &str)> = (0..15)
+        .map(|i| {
+            let head = if i % 2 == 0 { head_a } else { head_b };
+            (head, r#"<p class="late">Late.</p>"#)
+        })
+        .collect();
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_files(
+            "BudgetedCss",
+            &chapters,
+            &[("css/a.css", &css), ("css/b.css", &css)],
+            46,
+        ),
+    );
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    assert_eq!(
+        lines(&device),
+        vec![("\x1b1Late.".to_string(), FontStyle::Italic)],
+        "chapter 1 should apply its stylesheet before budget exhaustion"
+    );
+
+    for _ in 0..14 {
+        device.turn(1);
+    }
+    assert_eq!(
+        lines(&device),
+        vec![("Late.".to_string(), FontStyle::Regular)],
+        "chapter 15 must remain readable even after the stylesheet read budget expires"
+    );
+}

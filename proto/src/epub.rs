@@ -1138,6 +1138,12 @@ where
         .map(|(len, complete, _)| (len, complete))
     }
 
+    /// Reader handle, so callers can adjust caller-owned read budgets around
+    /// optional phases without closing the archive.
+    pub fn reader_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
     fn entry_payload_offset(&mut self, entry: OwnedZipEntry) -> Result<u32, ZipError> {
         if entry
             .local_header_offset
@@ -2206,11 +2212,18 @@ pub trait XhtmlBlockSink {
     /// [`XhtmlBlockSink::wants_svg_images`] says so. The parser has already
     /// ended the open paragraph. `href` is the raw `href` or `xlink:href`,
     /// as `src` is for [`XhtmlBlockSink::push_image`]; an svg image has no
-    /// alt. Answers as `push_image` does. The default pushes nothing and
-    /// takes nothing: an svg image never had a placeholder, so one that
-    /// cannot be shown leaves no trace.
-    fn push_svg_image(&mut self, href: &str, logical_offset: u32) -> Result<u32, XhtmlError> {
-        let _ = (href, logical_offset);
+    /// alt. When `scene_break_before` is true, a visible image consumes and
+    /// emits that break before itself; a hidden/missing image returns `Ok(0)`
+    /// without consuming it. Answers as `push_image` does. The default pushes
+    /// nothing and takes nothing: an svg image never had a placeholder, so one
+    /// that cannot be shown leaves no trace.
+    fn push_svg_image(
+        &mut self,
+        href: &str,
+        logical_offset: u32,
+        scene_break_before: bool,
+    ) -> Result<u32, XhtmlError> {
+        let _ = (href, logical_offset, scene_break_before);
         Ok(0)
     }
 
@@ -4176,6 +4189,9 @@ pub struct XhtmlBlockStreamParser {
     /// The last preformatted character was a carriage return, whose line
     /// feed is the same line break.
     pre_after_cr: bool,
+    /// The last preformatted character emitted was a space (`' '` or NBSP),
+    /// carried across inline style runs so consecutive spaces stay separate.
+    pre_after_space: bool,
 }
 
 const NO_BREAK_SPACE: char = '\u{00A0}';
@@ -4252,6 +4268,7 @@ impl XhtmlBlockStreamParser {
             pre_line_open: false,
             pre_has_lines: false,
             pre_after_cr: false,
+            pre_after_space: false,
         }
     }
 
@@ -4314,12 +4331,13 @@ impl XhtmlBlockStreamParser {
                     .any(|found| found.eq_ignore_ascii_case(word))
             };
             // An alternate stylesheet is one the reader would have to pick.
-            if has("stylesheet") && !has("alternate") {
+            if has("stylesheet") && !has("alternate") && media_applies(attr_value(tag, "media")) {
                 css.link(attr_value(tag, "href").unwrap_or(""));
             }
         } else if tag_name_is(tag, "style") && !tag.trim_end().ends_with('/') {
             self.in_style = attr_value(tag, "type")
-                .is_none_or(|kind| kind.trim().eq_ignore_ascii_case("text/css"));
+                .is_none_or(|kind| kind.trim().eq_ignore_ascii_case("text/css"))
+                && media_applies(attr_value(tag, "media"));
         }
     }
 
@@ -4337,10 +4355,25 @@ impl XhtmlBlockStreamParser {
                 if let Some(href) = svg_image_href(tag) {
                     self.svg_image_pending = false;
                     self.flush(sink)?;
-                    let taken = sink.push_svg_image(href, self.stream_offset)?;
+                    let pending_break = self.pending_scene_break();
+                    let taken = sink.push_svg_image(href, self.stream_offset, pending_break)?;
                     self.stream_offset = self.stream_offset.saturating_add(taken);
                     if taken > 0 {
-                        self.settle_insets();
+                        if pending_break {
+                            let before = self.opened_scene_before;
+                            self.forget_margins();
+                            self.scene_margin_before = before;
+                        } else if self.margins_changed {
+                            self.settle_insets();
+                            let before = core::mem::take(&mut self.opened_scene_before);
+                            self.opened_scene_after = false;
+                            self.closed_scene_after = false;
+                            self.margins_changed = false;
+                            self.scene_margin_before = before;
+                        }
+                        if !self.in_heading() {
+                            self.text_since_break = true;
+                        }
                     }
                 }
             }
@@ -4405,13 +4438,14 @@ impl XhtmlBlockStreamParser {
                 self.skip_depth = self.skip_depth.saturating_add(1);
                 self.in_head = tag_name_is(tag, "head");
                 self.svg_image_pending =
-                    self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
+                    !hidden && self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
             }
             return Ok(());
         }
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
+        let can_frame = self_closing || usize::from(self.frame_count) < self.frames.len();
         let mut own = BlockStyle::default();
         let prev_role = self.role;
         let prev_align = self.align;
@@ -4476,6 +4510,9 @@ impl XhtmlBlockStreamParser {
             // Only a sink that keeps images in their lines asks.
             self.float_left_block = sink.wants_inline_images() && tag_floats_left(tag);
             own = self.block_style(tag, style);
+            if !can_frame {
+                own.align = None;
+            }
             self.align = own
                 .align
                 .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
@@ -4488,6 +4525,7 @@ impl XhtmlBlockStreamParser {
                     .ok_or(XhtmlError::NestingTooDeep)?;
                 self.pre_has_lines = false;
                 self.pre_after_cr = false;
+                self.pre_after_space = false;
                 own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
             }
             if tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section") {
@@ -4516,6 +4554,9 @@ impl XhtmlBlockStreamParser {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
             own = self.block_style(tag, style);
+            if !can_frame {
+                own.align = None;
+            }
             self.align = own.align.unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
@@ -4633,6 +4674,14 @@ impl XhtmlBlockStreamParser {
         }
     }
 
+    fn pending_scene_break(&self) -> bool {
+        self.margins_changed
+            && ((self.opened_scene_before && !self.scene_margin_before)
+                || (self.closed_scene_after && !self.opened_scene_after))
+            && self.text_since_break
+            && !self.in_heading()
+    }
+
     /// Settles, at the first text or picture after a paragraph opened or
     /// closed, whether a scene break goes before it. A margin is a scene's
     /// only next to a paragraph without it. One that every paragraph has is
@@ -4739,6 +4788,7 @@ impl XhtmlBlockStreamParser {
             self.css_white_space = white_space;
             self.pre_has_lines = false;
             self.pre_after_cr = false;
+            self.pre_after_space = false;
         }
         if let Some(unindented) = unindented {
             self.unindented = unindented;
@@ -4776,6 +4826,9 @@ impl XhtmlBlockStreamParser {
             if self.inherited_align != frame.inherited_align {
                 self.inherited_align = frame.inherited_align;
                 self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
+            }
+            if self.css_white_space != frame.white_space {
+                self.pre_after_space = false;
             }
             self.css_white_space = frame.white_space;
             self.unindented = frame.unindented;
@@ -5031,6 +5084,7 @@ impl XhtmlBlockStreamParser {
                     self.before_text(sink)?;
                     self.pre_line_open = true;
                     self.pre_has_lines = true;
+                    self.pre_after_space = false;
                     if !self.push_text_char(self.sup_char(ch), sink)? {
                         break;
                     }
@@ -5041,17 +5095,13 @@ impl XhtmlBlockStreamParser {
     }
 
     fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        let after_space = self
-            .block
-            .as_str()
-            .chars()
-            .next_back()
-            .is_some_and(|ch| ch == ' ' || ch == NO_BREAK_SPACE);
+        let after_space = self.pre_after_space;
         let ch = if !self.pre_line_open || after_space {
             NO_BREAK_SPACE
         } else {
             ' '
         };
+        self.pre_after_space = true;
         let _ = self.push_text_char(ch, sink)?;
         Ok(())
     }
@@ -5080,6 +5130,7 @@ impl XhtmlBlockStreamParser {
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.float_left_block = false;
         self.pre_line_open = false;
+        self.pre_after_space = false;
         let run = self.run();
         flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
     }
@@ -5095,6 +5146,7 @@ impl XhtmlBlockStreamParser {
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.end_run_before_image(sink)?;
+        self.pre_after_space = false;
         let taken = if self.float_left_block {
             sink.push_floated_image(src, alt, self.stream_offset)?
         } else {
@@ -5150,6 +5202,43 @@ impl XhtmlBlockStreamParser {
         }
         false
     }
+}
+
+/// Returns whether a stylesheet's `media` attribute applies to the reader
+/// screen. Omitted or empty `media` applies unconditionally.
+fn media_applies(media: Option<&str>) -> bool {
+    let Some(media) = media else {
+        return true;
+    };
+    let media = media.trim();
+    if media.is_empty() {
+        return true;
+    }
+    media.split(',').any(|query| {
+        let mut tokens = query.trim().split_ascii_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        if first.eq_ignore_ascii_case("not") {
+            let Some(kind) = tokens.next() else {
+                return false;
+            };
+            let kind = kind.split('(').next().unwrap_or("");
+            !kind.is_empty()
+                && !kind.eq_ignore_ascii_case("all")
+                && !kind.eq_ignore_ascii_case("screen")
+        } else {
+            let kind = if first.eq_ignore_ascii_case("only") {
+                tokens.next().unwrap_or("")
+            } else {
+                first
+            };
+            let kind = kind.split('(').next().unwrap_or("");
+            kind.is_empty()
+                || kind.eq_ignore_ascii_case("all")
+                || kind.eq_ignore_ascii_case("screen")
+        }
+    })
 }
 
 /// Skip-tag names are stored owned (streaming input has no stable slice
@@ -9200,9 +9289,17 @@ mod tests {
                 self.0.push(std::format!("image {src:?} {alt:?}"));
                 Ok(1)
             }
-            fn push_svg_image(&mut self, href: &str, _: u32) -> Result<u32, XhtmlError> {
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if scene_break_before {
+                    self.0.push("text \"* * *\" true".into());
+                }
                 self.0.push(std::format!("svg image {href:?}"));
-                Ok(1)
+                Ok(if scene_break_before { 7 } else { 1 })
             }
             fn wants_svg_images(&self) -> bool {
                 true
@@ -9302,9 +9399,21 @@ mod tests {
                     .push(std::format!("floated image {src:?} {alt:?} @{offset}"));
                 Ok(1)
             }
-            fn push_svg_image(&mut self, href: &str, offset: u32) -> Result<u32, XhtmlError> {
-                self.0.push(std::format!("svg image {href:?} @{offset}"));
-                Ok(1)
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                offset: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                let mut img_offset = offset;
+                if scene_break_before {
+                    self.0
+                        .push(std::format!("text \"* * *\" Regular true @{offset}"));
+                    img_offset += 6;
+                }
+                self.0
+                    .push(std::format!("svg image {href:?} @{img_offset}"));
+                Ok(if scene_break_before { 7 } else { 1 })
             }
             fn wants_svg_images(&self) -> bool {
                 true
@@ -11180,7 +11289,186 @@ mod tests {
         )
         .expect("pre parses");
         let texts: StdVec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
-        assert_eq!(texts, ["a  b", "a , b"]);
+        assert_eq!(texts, ["a \u{a0}b", "a , b"]);
+    }
+
+    #[test]
+    fn recording_sink_preserves_preformatted_space_across_inline_runs() {
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        xhtml_blocks_to_sink("<body><pre>a <em> b</em></pre></body>", None, &mut sink)
+            .expect("pre parses");
+        let frags: StdVec<(&str, FontStyle, bool)> = sink
+            .fragments
+            .iter()
+            .map(|(text, _, style, _, end)| (text.as_str(), *style, *end))
+            .collect();
+        assert_eq!(
+            frags,
+            [
+                ("a ", FontStyle::Regular, false),
+                ("\u{00A0}b", FontStyle::Italic, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn stylesheet_media_attribute_filters_non_screen_styles() {
+        let xhtml = concat!(
+            "<html><head>",
+            "<link rel=\"stylesheet\" href=\"print.css\" media=\"print\"/>",
+            "<link rel=\"stylesheet\" href=\"screen.css\" media=\"screen\"/>",
+            "<link rel=\"stylesheet\" href=\"both.css\" media=\"print, screen\"/>",
+            "<link rel=\"stylesheet\" href=\"all.css\" media=\"all\"/>",
+            "<link rel=\"stylesheet\" href=\"neg.css\" media=\"not print\"/>",
+            "<link rel=\"stylesheet\" href=\"plain.css\"/>",
+            "<style media=\"print\">.sprint { display: none }</style>",
+            "<style media=\"screen\">.sscreen { font-style: italic }</style>",
+            "</head><body>",
+            "<p class=\"p\">P</p>",
+            "<p class=\"sc\">SC</p>",
+            "<p class=\"b\">B</p>",
+            "<p class=\"a\">A</p>",
+            "<p class=\"n\">N</p>",
+            "<p class=\"pl\">PL</p>",
+            "<p class=\"sprint\">SP</p>",
+            "<p class=\"sscreen\">SS</p>",
+            "</body></html>",
+        );
+        let mut book = StyledBook::new(&[
+            ("print.css", ".p { display: none }"),
+            ("screen.css", ".sc { font-weight: bold }"),
+            ("both.css", ".b { font-style: italic }"),
+            ("all.css", ".a { text-align: center }"),
+            ("neg.css", ".n { font-weight: bold }"),
+            ("plain.css", ".pl { font-style: italic }"),
+        ]);
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["P", "SC", "B", "A", "N", "PL", "SP", "SS"]);
+        assert_eq!(found[1].style, FontStyle::Bold);
+        assert_eq!(found[2].style, FontStyle::Italic);
+        assert_eq!(found[3].align, TextAlign::Center);
+        assert_eq!(found[4].style, FontStyle::Bold);
+        assert_eq!(found[5].style, FontStyle::Italic);
+        assert_eq!(found[7].style, FontStyle::Italic);
+    }
+
+    #[test]
+    fn alignment_override_skips_closing_reset_when_frames_are_exhausted() {
+        let xhtml = concat!(
+            "<body>",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<p style=\"text-align: left\">Inside</p>",
+            "<p>After</p>",
+            "</div></div></div></div></div></div></div></div>",
+            "</body>",
+        );
+        let found = styled_paragraphs("", xhtml);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "Inside");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "After");
+        assert_eq!(found[1].align, TextAlign::Right);
+    }
+
+    #[test]
+    fn hidden_svg_suppresses_nested_image_and_scene_break_waits_for_visible_svg() {
+        #[derive(Default)]
+        struct SvgSink {
+            show_svg: bool,
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("text {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if !self.show_svg {
+                    return Ok(0);
+                }
+                if scene_break_before {
+                    self.events
+                        .push(std::string::String::from("break-before-svg"));
+                }
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(if scene_break_before { 7 } else { 1 })
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+
+        // Hidden svg must not emit image; visible svg after pending break settles break first.
+        let mut shown = SvgSink {
+            show_svg: true,
+            events: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<html><head><style>.hide { display: none } .gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><svg class=\"hide\"><image href=\"hidden.png\"/></svg>\
+             <div class=\"gap\"><svg><image href=\"shown.png\"/></svg></div></body></html>",
+            Some(&mut rules),
+            &mut shown,
+        )
+        .expect("parses");
+        assert_eq!(
+            shown.events,
+            [
+                "text \"Before\" true",
+                "break-before-svg",
+                "svg \"shown.png\""
+            ]
+        );
+
+        // When push_svg_image returns Ok(0) (missing image), the break stays pending for text.
+        let mut missing = SvgSink {
+            show_svg: false,
+            events: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<html><head><style>.hide { display: none } .gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><div class=\"gap\"><svg><image href=\"gone.png\"/></svg></div>\
+             <p>After</p></body></html>",
+            Some(&mut rules),
+            &mut missing,
+        )
+        .expect("parses");
+        assert_eq!(
+            missing.events,
+            [
+                "text \"Before\" true",
+                "text \"* * *\" true",
+                "text \"After\" true"
+            ]
+        );
     }
 
     #[test]

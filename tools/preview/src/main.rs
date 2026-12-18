@@ -538,26 +538,64 @@ fn push_styled_fragment(
     let mut first_word = true;
     for word in normalized.split_ascii_whitespace() {
         let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
-        let leading_space = !sink.line.is_empty()
+        let mut leading_space = !sink.line.is_empty()
             && !attach
             && (sink.pending_space || !first_word || starts_with_space);
-        let mut candidate = sink.line.clone();
-        append_styled_word(&mut candidate, word, style, leading_space);
-        if !sink.line.is_empty()
-            && styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style)
+        let mut rest = word;
+        while !rest.is_empty() {
+            let mut candidate = sink.line.clone();
+            append_styled_word(&mut candidate, rest, style, leading_space);
+            if styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style)
                 + x
                 + READER_WRAP_SAFETY
-                > max_x
-        {
-            flush_preview_line(sink, false);
-            append_styled_word(&mut sink.line, word, style, false);
-        } else {
-            sink.line = candidate;
+                <= max_x
+            {
+                sink.line = candidate;
+                sink.line_role = role;
+                sink.line_align = align;
+                sink.line_style = style;
+                sink.pending_space = false;
+                break;
+            }
+            if !sink.line.is_empty() {
+                flush_preview_line(sink, false);
+                leading_space = false;
+                continue;
+            }
+            if !preformatted {
+                sink.line = candidate;
+                sink.line_role = role;
+                sink.line_align = align;
+                sink.line_style = style;
+                sink.pending_space = false;
+                break;
+            }
+            let mut split_at = 0usize;
+            for (index, ch) in rest.char_indices() {
+                let next_end = index + ch.len_utf8();
+                let mut probe = String::new();
+                append_styled_word(&mut probe, &rest[..next_end], style, false);
+                if index > 0
+                    && styled_text_ink_width(&probe, TypeSettings::DEFAULT, style)
+                        + x
+                        + READER_WRAP_SAFETY
+                        > max_x
+                {
+                    break;
+                }
+                split_at = next_end;
+            }
+            append_styled_word(&mut sink.line, &rest[..split_at], style, false);
+            sink.line_role = role;
+            sink.line_align = align;
+            sink.line_style = style;
+            sink.pending_space = false;
+            rest = &rest[split_at..];
+            if !rest.is_empty() {
+                flush_preview_line(sink, false);
+                leading_space = false;
+            }
         }
-        sink.line_role = role;
-        sink.line_align = align;
-        sink.line_style = style;
-        sink.pending_space = false;
         first_word = false;
     }
 
@@ -2630,5 +2668,36 @@ mod tests {
             .map(|line| styled_text_snapshot(&line.text))
             .collect();
         assert_eq!(rendered, vec!["\u{00A0}x", "a , b", "a [italic], b"]);
+    }
+
+    #[test]
+    fn preview_sink_wraps_overwide_preformatted_tokens_on_empty_lines() {
+        let long = "W".repeat(256);
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(&format!("<pre>{long}</pre>"), None, &mut sink)
+            .expect("pre parses");
+        assert!(lines.lines.len() > 1, "expected wrapped lines");
+        let limit = READER_RIGHT_X - reader_x_for(TextRole::Body) - READER_WRAP_SAFETY;
+        let mut joined = String::new();
+        for (i, line) in lines.lines.iter().enumerate() {
+            let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style);
+            assert!(
+                width <= limit,
+                "line {i} width {width} exceeds preview limit {limit}"
+            );
+            joined.push_str(&styled_text_snapshot(&line.text).replace("[regular]", ""));
+        }
+        assert_eq!(joined, long);
+
+        let mut spaced = PreviewLines::new();
+        let mut spaced_sink = PreviewSink::new(&mut spaced);
+        proto::epub::xhtml_blocks_to_sink("<pre>a <em> b</em></pre>", None, &mut spaced_sink)
+            .expect("pre parses");
+        assert_eq!(spaced.lines.len(), 1);
+        assert_eq!(
+            styled_text_snapshot(&spaced.lines[0].text),
+            "a [italic]\u{00A0}b"
+        );
     }
 }

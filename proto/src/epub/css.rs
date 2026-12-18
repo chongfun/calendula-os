@@ -229,10 +229,14 @@ pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
     style
 }
 
-/// One rule: five bytes of selector hash, high byte first so that rules
-/// sort as bytes, and four of style.
-pub const CSS_RULE_BYTES: usize = 9;
+/// One rule: five bytes of selector hash, two bytes of source order, high
+/// byte first so that rules sort as bytes, and four of style.
+pub const CSS_RULE_BYTES: usize = 11;
 const HASH_BYTES: usize = 5;
+const ORDER_BYTES: usize = 2;
+const STYLE_OFFSET: usize = HASH_BYTES + ORDER_BYTES;
+const OWN_ORDER_BASE: u16 = 0x8000;
+const MAX_MATCHED_RULES: usize = 32;
 
 /// The longest selector kept. A longer one is not a tag and a class.
 const SELECTOR_BYTES: usize = 64;
@@ -329,6 +333,17 @@ enum Lexical {
     String(u8),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CssEscape {
+    #[default]
+    None,
+    Start,
+    Hex {
+        digits: u8,
+        value: u32,
+    },
+}
+
 /// Where the stylesheet parser stands between two chunks.
 #[derive(Default)]
 struct SheetState {
@@ -338,6 +353,7 @@ struct SheetState {
     lexical: Lexical,
     previous: u8,
     escaped: bool,
+    escape: CssEscape,
     at_rule: bool,
     /// Open `{` in a skipped block, or nested inside a declaration block.
     depth: u8,
@@ -356,6 +372,7 @@ struct SheetState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CssTableState {
     linked: u16,
+    linked_order: u16,
     source: u64,
 }
 
@@ -369,11 +386,13 @@ pub struct CssTableState {
 /// loads the stylesheets and parses the chapter again.
 pub struct CssRules<'a> {
     buf: &'a mut [u8],
-    /// Rules from linked stylesheets, sorted by hash.
+    /// Rules from linked stylesheets, sorted by (hash, order).
     linked: u16,
     /// Rules from the chapter's own `<style>` elements, after the linked
     /// ones, in source order.
     own: u16,
+    linked_order: u16,
+    own_order: u16,
     /// The hash of the directory and links the linked rules came from; 0 for none.
     source: u64,
     link_hash: u64,
@@ -401,6 +420,8 @@ impl<'a> CssRules<'a> {
             buf,
             linked: 0,
             own: 0,
+            linked_order: 0,
+            own_order: OWN_ORDER_BASE,
             source: 0,
             link_hash: FNV_BASIS,
             link_count: 0,
@@ -411,8 +432,9 @@ impl<'a> CssRules<'a> {
             into_own: true,
             sheet: SheetState::default(),
         };
-        if usize::from(state.linked) <= rules.capacity() {
+        if usize::from(state.linked) <= rules.capacity() && state.linked_order <= OWN_ORDER_BASE {
             rules.linked = state.linked;
+            rules.linked_order = state.linked_order;
             rules.source = state.source;
         }
         rules
@@ -421,6 +443,7 @@ impl<'a> CssRules<'a> {
     pub fn state(&self) -> CssTableState {
         CssTableState {
             linked: self.linked,
+            linked_order: self.linked_order,
             source: self.source,
         }
     }
@@ -454,6 +477,7 @@ impl<'a> CssRules<'a> {
     pub fn begin_chapter_at(&mut self, reload: bool, chapter_path: &str) {
         self.reload = reload;
         self.own = 0;
+        self.own_order = OWN_ORDER_BASE;
         let directory = chapter_path.rsplit_once('/').map_or("", |(dir, _)| dir);
         self.link_hash = Fnv::new().bytes(directory.as_bytes()).byte(0xFF).0;
         self.link_count = 0;
@@ -523,6 +547,8 @@ impl<'a> CssRules<'a> {
     pub fn begin_load(&mut self) {
         self.linked = 0;
         self.own = 0;
+        self.linked_order = 0;
+        self.own_order = OWN_ORDER_BASE;
         self.source = 0;
         self.into_own = false;
         self.sheet = SheetState::default();
@@ -550,6 +576,7 @@ impl<'a> CssRules<'a> {
             return Err(ZipError::OutputTooSmall);
         }
         let linked = self.linked;
+        let linked_order = self.linked_order;
         let used = usize::from(linked) * CSS_RULE_BYTES;
         let saved = backup.get_mut(..used).ok_or(ZipError::OutputTooSmall)?;
         saved.copy_from_slice(&self.buf[..used]);
@@ -570,6 +597,7 @@ impl<'a> CssRules<'a> {
         if result.is_err() {
             self.buf[..used].copy_from_slice(saved);
             self.linked = linked;
+            self.linked_order = linked_order;
         }
         result
     }
@@ -591,12 +619,35 @@ impl<'a> CssRules<'a> {
 
     fn overflow_sheet(&mut self) {
         self.sheet.mode = SheetMode::Overflow;
+        self.sheet.url_prefix = 0;
+        self.sheet.escape = CssEscape::None;
         self.sheet.at_rule = false;
         self.sheet.selector_len = 0;
         self.sheet.selector_long = false;
         self.sheet.pending_len = 0;
         self.sheet.declaration_len = 0;
         self.sheet.declaration_long = false;
+    }
+
+    fn advance_url_prefix(&mut self, lower: u8) {
+        self.sheet.url_prefix = match (self.sheet.url_prefix, lower) {
+            (0, b'u') => 1,
+            (1, b'r') => 2,
+            (2, b'l') => 3,
+            (_, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | 0x80..) => 4,
+            _ => 0,
+        };
+    }
+
+    fn finish_hex_escape(&mut self, value: u32) {
+        let lower = match char::from_u32(value) {
+            Some(ch) if ch.is_ascii() => (value as u8).to_ascii_lowercase(),
+            Some(_) => 0x80,
+            None => 0,
+        };
+        self.advance_url_prefix(lower);
+        self.sheet.previous = 0;
+        self.sheet.escape = CssEscape::None;
     }
 
     fn sheet_byte(&mut self, byte: u8) {
@@ -614,6 +665,7 @@ impl<'a> CssRules<'a> {
                     }
                     self.sheet.lexical = Lexical::Code;
                     self.sheet.previous = b' ';
+                    self.sheet.url_prefix = 0;
                 }
                 return;
             }
@@ -635,7 +687,6 @@ impl<'a> CssRules<'a> {
                     self.sheet.escaped = true;
                 } else if byte == b')' {
                     self.sheet.lexical = Lexical::Code;
-                    self.sheet.nested = self.sheet.nested.saturating_sub(1);
                 }
                 self.keep(byte);
                 return;
@@ -648,31 +699,63 @@ impl<'a> CssRules<'a> {
                     self.sheet.escaped = true;
                 } else if byte == quote || byte == b'\n' {
                     self.sheet.lexical = Lexical::Code;
+                    self.sheet.url_prefix = 0;
                 }
                 return;
             }
             Lexical::Code => {}
         }
-        if self.sheet.escaped {
-            self.sheet.escaped = false;
-            // An escaped `/` opens no comment.
-            self.sheet.previous = 0;
+        match self.sheet.escape {
+            CssEscape::Start => {
+                self.sheet.escape = CssEscape::None;
+                if matches!(byte, b'\n' | b'\r' | b'\x0c') {
+                    // A newline ends an invalid escape and acts as whitespace.
+                } else if let Some(digit) = (byte as char).to_digit(16) {
+                    self.sheet.escape = CssEscape::Hex {
+                        digits: 1,
+                        value: digit,
+                    };
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                } else {
+                    self.advance_url_prefix(byte.to_ascii_lowercase());
+                    // An escaped `/` opens no comment.
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                }
+            }
+            CssEscape::Hex { digits, value } => {
+                if let Some(digit) = (byte as char).to_digit(16) {
+                    let next = (value << 4) | digit;
+                    if digits + 1 >= 6 {
+                        self.finish_hex_escape(next);
+                    } else {
+                        self.sheet.escape = CssEscape::Hex {
+                            digits: digits + 1,
+                            value: next,
+                        };
+                        self.sheet.previous = 0;
+                    }
+                    self.keep(byte);
+                    return;
+                }
+                self.finish_hex_escape(value);
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                    self.keep(byte);
+                    return;
+                }
+            }
+            CssEscape::None => {}
+        }
+        // The braces, comment delimiters and semicolons inside an unquoted
+        // url() are data in every scanner mode, even across input chunks.
+        if byte == b'(' && self.sheet.url_prefix == 3 {
+            self.sheet.lexical = Lexical::UrlStart;
+            self.sheet.url_prefix = 0;
             self.keep(byte);
             return;
-        }
-        // The braces, comment delimiters and semicolons inside an
-        // unquoted url() are data, even when split across input windows.
-        if self.sheet.mode == SheetMode::Block && self.sheet.depth == 0 {
-            if byte == b'(' && self.sheet.url_prefix == 3 {
-                self.sheet.lexical = Lexical::UrlStart;
-            }
-            self.sheet.url_prefix = match (self.sheet.url_prefix, byte.to_ascii_lowercase()) {
-                (0, b'u') => 1,
-                (1, b'r') => 2,
-                (2, b'l') => 3,
-                (_, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'\\' | 0x80..) => 4,
-                _ => 0,
-            };
         }
         match byte {
             b'*' if previous == b'/' => {
@@ -688,20 +771,23 @@ impl<'a> CssRules<'a> {
                 }
                 self.sheet.lexical = Lexical::Comment;
                 self.sheet.previous = 0;
+                self.sheet.url_prefix = 0;
                 return;
             }
             b'\\' => {
-                self.sheet.escaped = true;
+                self.sheet.escape = CssEscape::Start;
                 self.keep(byte);
                 return;
             }
             b'"' | b'\'' => {
                 self.sheet.lexical = Lexical::String(byte);
+                self.sheet.url_prefix = 0;
                 self.keep(byte);
                 return;
             }
             _ => {}
         }
+        self.advance_url_prefix(byte.to_ascii_lowercase());
         match self.sheet.mode {
             SheetMode::Prelude => self.prelude_byte(byte),
             SheetMode::Block => self.block_byte(byte),
@@ -923,103 +1009,152 @@ impl<'a> CssRules<'a> {
         }
     }
 
-    fn rule(&self, index: usize) -> Option<([u8; HASH_BYTES], CssStyle)> {
+    fn rule(&self, index: usize) -> Option<([u8; HASH_BYTES], u16, CssStyle)> {
         let bytes = self
             .buf
             .get(index * CSS_RULE_BYTES..(index + 1) * CSS_RULE_BYTES)?;
         let mut hash = [0u8; HASH_BYTES];
         hash.copy_from_slice(bytes.get(..HASH_BYTES)?);
+        let order = u16::from_be_bytes([*bytes.get(HASH_BYTES)?, *bytes.get(HASH_BYTES + 1)?]);
         let style = CssStyle::from_bytes([
-            *bytes.get(HASH_BYTES)?,
-            *bytes.get(HASH_BYTES + 1)?,
-            *bytes.get(HASH_BYTES + 2)?,
-            *bytes.get(HASH_BYTES + 3)?,
+            *bytes.get(STYLE_OFFSET)?,
+            *bytes.get(STYLE_OFFSET + 1)?,
+            *bytes.get(STYLE_OFFSET + 2)?,
+            *bytes.get(STYLE_OFFSET + 3)?,
         ]);
-        Some((hash, style))
+        Some((hash, order, style))
     }
 
-    fn write_rule(&mut self, index: usize, hash: [u8; HASH_BYTES], style: CssStyle) {
+    fn write_rule(&mut self, index: usize, hash: [u8; HASH_BYTES], order: u16, style: CssStyle) {
         if let Some(bytes) = self
             .buf
             .get_mut(index * CSS_RULE_BYTES..(index + 1) * CSS_RULE_BYTES)
         {
             bytes[..HASH_BYTES].copy_from_slice(&hash);
-            bytes[HASH_BYTES..].copy_from_slice(&style.to_bytes());
+            bytes[HASH_BYTES..STYLE_OFFSET].copy_from_slice(&order.to_be_bytes());
+            bytes[STYLE_OFFSET..].copy_from_slice(&style.to_bytes());
         }
     }
 
-    /// Where `hash` sits among the linked rules, or where it would go.
-    fn find_linked(&self, hash: [u8; HASH_BYTES]) -> Result<usize, usize> {
+    /// First index among the linked rules with `(found_hash, found_order) >= (hash, order)`.
+    fn lower_bound_linked(&self, hash: [u8; HASH_BYTES], order: u16) -> usize {
         let (mut low, mut high) = (0usize, usize::from(self.linked));
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.rule(middle).map(|(found, _)| found.cmp(&hash)) {
-                Some(core::cmp::Ordering::Equal) => return Ok(middle),
+            match self
+                .rule(middle)
+                .map(|(found_hash, found_order, _)| (found_hash, found_order).cmp(&(hash, order)))
+            {
                 Some(core::cmp::Ordering::Less) => low = middle + 1,
                 _ => high = middle,
             }
         }
-        Err(low)
+        low
     }
 
-    fn find_own(&self, hash: [u8; HASH_BYTES]) -> Option<usize> {
-        let first = usize::from(self.linked);
-        (first..first + usize::from(self.own))
-            .find(|index| self.rule(*index).is_some_and(|(found, _)| found == hash))
-    }
-
-    /// Adds a rule. A later rule for the same selector goes over the
-    /// earlier one, property by property. A full table drops the rule.
+    /// Adds a rule, keeping source order across distinct selectors. An
+    /// immediately adjacent duplicate for the same selector merges in place
+    /// instead of spending another slot. A full table drops the rule.
     fn insert(&mut self, hash: [u8; HASH_BYTES], style: CssStyle) {
-        let existing = if self.into_own {
-            self.find_own(hash).ok_or(self.len())
-        } else {
-            self.find_linked(hash)
-        };
-        match existing {
-            Ok(index) => {
-                if let Some((_, under)) = self.rule(index) {
-                    self.write_rule(index, hash, under.overlay(style));
+        if self.into_own {
+            let first = usize::from(self.linked);
+            let end = first + usize::from(self.own);
+            if let Some(last_idx) = end.checked_sub(1).filter(|&i| i >= first) {
+                if let Some((last_hash, last_order, under)) = self.rule(last_idx) {
+                    if last_hash == hash && last_order.checked_add(1) == Some(self.own_order) {
+                        self.write_rule(last_idx, hash, last_order, under.overlay(style));
+                        return;
+                    }
                 }
             }
-            Err(index) => {
-                let len = self.len();
-                if len >= self.capacity() {
+            let len = self.len();
+            if len >= self.capacity() || self.own_order == u16::MAX {
+                return;
+            }
+            let order = self.own_order;
+            self.own_order += 1;
+            self.write_rule(len, hash, order, style);
+            self.own += 1;
+            return;
+        }
+        let next_pos = self.lower_bound_linked(hash, self.linked_order);
+        if let Some(prev) = next_pos.checked_sub(1) {
+            if let Some((prev_hash, prev_order, under)) = self.rule(prev) {
+                if prev_hash == hash && prev_order.checked_add(1) == Some(self.linked_order) {
+                    self.write_rule(prev, hash, prev_order, under.overlay(style));
                     return;
                 }
-                self.buf.copy_within(
-                    index * CSS_RULE_BYTES..len * CSS_RULE_BYTES,
-                    (index + 1) * CSS_RULE_BYTES,
-                );
-                self.write_rule(index, hash, style);
-                if self.into_own {
-                    self.own += 1;
-                } else {
-                    self.linked += 1;
+            }
+        }
+        let len = self.len();
+        if len >= self.capacity() || self.linked_order >= OWN_ORDER_BASE {
+            return;
+        }
+        let order = self.linked_order;
+        self.linked_order += 1;
+        self.buf.copy_within(
+            next_pos * CSS_RULE_BYTES..len * CSS_RULE_BYTES,
+            (next_pos + 1) * CSS_RULE_BYTES,
+        );
+        self.write_rule(next_pos, hash, order, style);
+        self.linked += 1;
+    }
+
+    fn collect_matches(
+        &self,
+        hash: [u8; HASH_BYTES],
+        out: &mut [(u16, CssStyle); MAX_MATCHED_RULES],
+        count: &mut usize,
+    ) {
+        if self.active {
+            let mut i = self.lower_bound_linked(hash, 0);
+            let linked = usize::from(self.linked);
+            while i < linked {
+                let Some((found_hash, order, style)) = self.rule(i) else {
+                    break;
+                };
+                if found_hash != hash {
+                    break;
+                }
+                if *count < out.len() {
+                    out[*count] = (order, style);
+                    *count += 1;
+                }
+                i += 1;
+            }
+        }
+        let first = usize::from(self.linked);
+        for i in first..first + usize::from(self.own) {
+            if let Some((found_hash, order, style)) = self.rule(i) {
+                if found_hash == hash && *count < out.len() {
+                    out[*count] = (order, style);
+                    *count += 1;
                 }
             }
         }
     }
 
-    fn lookup(&self, hash: [u8; HASH_BYTES]) -> CssStyle {
-        let linked = if self.active {
-            self.find_linked(hash).ok()
-        } else {
-            None
-        };
-        let rule = |index: Option<usize>| {
-            index
-                .and_then(|index| self.rule(index))
-                .map(|(_, style)| style)
-        };
-        rule(linked)
-            .unwrap_or_default()
-            .overlay(rule(self.find_own(hash)).unwrap_or_default())
+    fn resolve_matches(
+        mut style: CssStyle,
+        matches: &mut [(u16, CssStyle); MAX_MATCHED_RULES],
+        count: usize,
+    ) -> CssStyle {
+        let slice = &mut matches[..count];
+        slice.sort_unstable_by_key(|&(order, _)| order);
+        let mut last_order = None;
+        for &(order, rule_style) in slice.iter() {
+            if last_order != Some(order) {
+                style = style.overlay(rule_style);
+                last_order = Some(order);
+            }
+        }
+        style
     }
 
     /// What the table says of the element `tag` opens: its tag's rule as
-    /// the book's default, then for each of its classes the `.class` rule
-    /// and the `tag.class` rule, each over the ones before.
+    /// the book's default, then every `.class` rule and finally every
+    /// `tag.class` rule, each in stylesheet source order regardless of class
+    /// attribute order.
     pub fn style_for(&self, tag: &str) -> CssStyle {
         if self.own == 0 && (!self.active || self.linked == 0) {
             return CssStyle::default();
@@ -1028,16 +1163,26 @@ impl<'a> CssRules<'a> {
             return CssStyle::default();
         };
         let tag_hash = Fnv::new().lower(name.as_bytes());
-        let mut style = self.lookup(tag_hash.selector()).as_tag_default();
+        let mut matches = [(0u16, CssStyle::default()); MAX_MATCHED_RULES];
+        let mut count = 0;
+        self.collect_matches(tag_hash.selector(), &mut matches, &mut count);
+        let mut style =
+            Self::resolve_matches(CssStyle::default(), &mut matches, count).as_tag_default();
+
         if let Some(classes) = attr_value(tag, "class") {
+            count = 0;
             for class in classes.split_ascii_whitespace() {
-                let class = class.as_bytes();
-                let any = Fnv::new().byte(b'.').lower(class);
-                let tagged = tag_hash.byte(b'.').lower(class);
-                style = style
-                    .overlay(self.lookup(any.selector()))
-                    .overlay(self.lookup(tagged.selector()));
+                let any = Fnv::new().byte(b'.').lower(class.as_bytes());
+                self.collect_matches(any.selector(), &mut matches, &mut count);
             }
+            style = Self::resolve_matches(style, &mut matches, count);
+
+            count = 0;
+            for class in classes.split_ascii_whitespace() {
+                let tagged = tag_hash.byte(b'.').lower(class.as_bytes());
+                self.collect_matches(tagged.selector(), &mut matches, &mut count);
+            }
+            style = Self::resolve_matches(style, &mut matches, count);
         }
         style
     }
@@ -1668,5 +1813,47 @@ mod tests {
         let r = loaded(&mut buf, &parens, 17);
         assert_eq!(r.style_for("em").italic(), Some(true));
         assert!(!r.style_for("p").hides());
+    }
+
+    #[test]
+    fn url_tokens_in_skipped_blocks_and_escaped_url_names_stay_balanced() {
+        let mut buf = vec![0u8; 4096];
+        for css in [
+            "@media print { p { background: url(a}}b); } p { font-style: italic } } p { font-weight: bold }",
+            "p { background: u\\72l(a}}b); font-weight: bold }",
+            "@media print { p { background: u\\72 l(a}}b); } } p { font-weight: bold }",
+        ] {
+            let r = loaded(&mut buf, css, 3);
+            assert_ne!(
+                r.style_for("p").italic(),
+                Some(true),
+                "inner rule leaked in {css}"
+            );
+            assert_eq!(
+                r.style_for("p").bold(),
+                Some(true),
+                "following rule missed in {css}"
+            );
+        }
+    }
+
+    #[test]
+    fn specificity_and_source_order_beat_html_class_order() {
+        let mut buf = vec![0u8; 4096];
+        let css = "\
+            p.note { display: block } \
+            .plain { display: none } \
+            .a { font-style: italic; text-align: right } \
+            .b { font-style: normal } \
+            .a { text-align: left }";
+        let r = loaded(&mut buf, css, 11);
+        for tag in [r#"p class="note plain""#, r#"p class="plain note""#] {
+            assert!(!r.style_for(tag).hides(), "tag={tag}");
+        }
+        for tag in [r#"p class="a b""#, r#"p class="b a""#] {
+            let style = r.style_for(tag);
+            assert_eq!(style.italic(), Some(false), "tag={tag}");
+            assert_eq!(style.align(), Some(TextAlign::Left), "tag={tag}");
+        }
     }
 }

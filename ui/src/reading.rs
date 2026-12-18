@@ -9,8 +9,9 @@
 
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
-    draw_text, family_weighted, fixed_ceil, fixed_round, measure_text, style_from_marker_code,
-    BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings, STYLE_MARKER,
+    draw_char_fp, draw_text, family_weighted, fixed_ceil, fixed_round, measure_text,
+    style_from_marker_code, BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings,
+    STYLE_MARKER,
 };
 use proto::cache::{BlockRecord, PageRecord};
 use proto::image::fit_inside;
@@ -2167,42 +2168,29 @@ pub fn draw_styled_line(
     baseline_y: i16,
     default_style: FontStyle,
 ) -> i16 {
-    let mut cursor_x = x;
-    let mut run_start = 0usize;
+    let mut cursor_fp = i32::from(x) << 4;
+    let mut previous = None;
     let mut style = default_style;
-    let mut iter = text.char_indices().peekable();
-    while let Some((index, ch)) = iter.next() {
-        if ch != STYLE_MARKER {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == STYLE_MARKER {
+            if let Some(code) = chars.next() {
+                style = style_from_marker_code(code).unwrap_or(style);
+                previous = None;
+            }
             continue;
         }
-        if run_start < index {
-            cursor_x = draw_text(
-                fb,
-                body_font(settings, style),
-                &text[run_start..index],
-                cursor_x,
-                baseline_y,
-                false,
-            );
-        }
-        if let Some((code_index, code)) = iter.next() {
-            style = style_from_marker_code(code).unwrap_or(style);
-            run_start = code_index + code.len_utf8();
-        } else {
-            run_start = index + ch.len_utf8();
-        }
-    }
-    if run_start < text.len() {
-        cursor_x = draw_text(
+        draw_char_fp(
             fb,
             body_font(settings, style),
-            &text[run_start..],
-            cursor_x,
+            ch,
+            &mut cursor_fp,
+            &mut previous,
             baseline_y,
             false,
         );
     }
-    cursor_x
+    fixed_round(cursor_fp)
 }
 
 /// Inter-word gaps in a stored line: ASCII spaces before more text. A
@@ -5991,6 +5979,46 @@ mod tests {
                     "{settings:?} at {word:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn draw_styled_line_right_aligned_mixed_styles_stay_within_page_right() {
+        let mut text = std::string::String::new();
+        for i in 0..12 {
+            let style = if i % 2 == 0 {
+                FontStyle::Regular
+            } else {
+                FontStyle::Bold
+            };
+            text.push(STYLE_MARKER);
+            text.push(style_marker_code(style));
+            text.push_str("AT");
+        }
+        let page_box = PageBox::for_portrait(true);
+        for font_size in [
+            display::font::FontSize::Medium,
+            display::font::FontSize::Large,
+        ] {
+            let settings = TypeSettings {
+                size: font_size,
+                ..TypeSettings::DEFAULT
+            };
+            let width = styled_text_ink_width(&text, settings, FontStyle::Regular);
+            let x = (page_box.right - width).max(page_box.x_for(TextRole::Body));
+            let mut fb = Framebuffer::new();
+            fb.set_frame(FbFrame::Portrait);
+            draw_styled_line(&mut fb, settings, &text, x, 80, FontStyle::Regular);
+            let edge = (0..fb.frame_width())
+                .rev()
+                .find(|&px| (0..120).any(|py| !fb.pixel(px, py)))
+                .expect("draws ink") as i16
+                + 1;
+            assert!(
+                edge <= page_box.right,
+                "{font_size:?}: rightmost ink {edge} exceeded page_box.right {}",
+                page_box.right
+            );
         }
     }
 }

@@ -429,44 +429,22 @@ where
         x: i16,
         baseline_y: i16,
     ) -> Option<i16> {
-        let mut cursor_x = x;
-        let mut run_start = 0usize;
+        let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
-        let mut iter = text.char_indices().peekable();
-        while let Some((index, ch)) = iter.next() {
-            if ch != STYLE_MARKER {
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == STYLE_MARKER {
+                if let Some(code) = chars.next() {
+                    style = display::font::style_from_marker_code(code).unwrap_or(style);
+                }
                 continue;
             }
-            if run_start < index {
-                cursor_x = self.draw_text(
-                    fb,
-                    &text[run_start..index],
-                    size,
-                    weight,
-                    style,
-                    cursor_x,
-                    baseline_y,
-                )?;
-            }
-            if let Some((code_index, code)) = iter.next() {
-                style = display::font::style_from_marker_code(code).unwrap_or(style);
-                run_start = code_index + code.len_utf8();
-            } else {
-                run_start = index + ch.len_utf8();
-            }
+            let face = custom_face(self.source, size, weight, style)?;
+            let metric = self.metric_for_char(face, ch)?;
+            self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
+            cursor_fp += i32::from(metric.advance_fp);
         }
-        if run_start < text.len() {
-            cursor_x = self.draw_text(
-                fb,
-                &text[run_start..],
-                size,
-                weight,
-                style,
-                cursor_x,
-                baseline_y,
-            )?;
-        }
-        Some(cursor_x)
+        Some(fixed_round(cursor_fp))
     }
 
     /// Justified counterpart of `draw_styled_line`, spreading the leftover

@@ -760,7 +760,12 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         true
     }
 
-    fn push_svg_image(&mut self, href: &str, logical_offset: u32) -> Result<u32, XhtmlError> {
+    fn push_svg_image(
+        &mut self,
+        href: &str,
+        logical_offset: u32,
+        scene_break_before: bool,
+    ) -> Result<u32, XhtmlError> {
         if !self.pending.is_empty() {
             // Only a drop cap carried ahead is still held: the parser ended
             // the paragraph before the svg. An image follows it, so it
@@ -770,10 +775,24 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         match self.lookup.look_up(href) {
             Lookup::Stop => Err(XhtmlError::TooManyRuns),
             Lookup::Shown { image, .. } => {
-                self.inner.push_image_block(image, "", logical_offset)?;
+                let mut offset = logical_offset;
+                let mut taken = 1;
+                if scene_break_before {
+                    self.inner.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        offset,
+                    )?;
+                    offset = offset.saturating_add(6);
+                    taken = 7;
+                }
+                self.inner.push_image_block(image, "", offset)?;
                 self.paragraph_has_text = false;
                 self.trailing_space = false;
-                Ok(1)
+                Ok(taken)
             }
             // An svg image never had a placeholder.
             Lookup::Missing => Ok(0),
@@ -1216,5 +1235,33 @@ mod tests {
             Some(2)
         }));
         assert!(!pending.push(spacing, |_| Some(2)));
+    }
+
+    #[test]
+    fn svg_image_consumes_scene_break_only_when_visible() {
+        assert_eq!(
+            events(
+                r#"<body><p style="margin-bottom: 2em">Before</p><svg><image href="plate.png"/></svg><p>After</p></body>"#
+            ),
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "text \"Before\" Body Regular Justify end=true @1",
+                "text \"* * *\" Body Regular Center end=true @9",
+                "block slot=4 640x900 alt=\"\" @15",
+                "text \"\" Body Regular Justify end=true @16",
+                "text \"After\" Body Regular Justify end=true @17",
+            ]
+        );
+        assert_eq!(
+            events(
+                r#"<body><p style="margin-bottom: 2em">Before</p><svg><image href="gone.png"/></svg><p>After</p></body>"#
+            ),
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "text \"Before\" Body Regular Justify end=true @1",
+                "text \"* * *\" Body Regular Center end=true @10",
+                "text \"After\" Body Regular Justify end=true @16",
+            ]
+        );
     }
 }

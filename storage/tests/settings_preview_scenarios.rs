@@ -873,3 +873,73 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
         "justified line with raised digit ends at {edge}, page edge {right}"
     );
 }
+
+#[test]
+fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 1, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF2,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device
+        .store
+        .set_layout(display::font::TypeSettings::DEFAULT, true);
+
+    let mut line = String::new();
+    for i in 0..12 {
+        let style = if i % 2 == 0 {
+            display::font::FontStyle::Regular
+        } else {
+            display::font::FontStyle::Bold
+        };
+        line.push(display::font::STYLE_MARKER);
+        line.push(display::font::style_marker_code(style));
+        line.push_str("Wa");
+    }
+    assert!(device.store.push_line_block(
+        &line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+
+    let mut fb = Framebuffer::new();
+    fb.set_frame(FbFrame::Portrait);
+    let mut metrics = MetricCache::new();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut metrics,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        )),
+        "right-aligned mixed-style custom font line must draw"
+    );
+    let right = ui::reading::ReadingBlocks::page_box(&*device.store).right;
+    let edge = (0..fb.frame_width())
+        .rev()
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16
+        + 1;
+    assert!(
+        edge <= right,
+        "right-aligned custom font line ends at {edge}, page edge {right}"
+    );
+}

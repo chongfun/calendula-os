@@ -1230,8 +1230,8 @@ same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v31 retire
 older captures and pages.
 
 A book build reads the book's stylesheets into a bounded rule table
-(`proto::epub::CssRules`). A rule is 9 bytes: a 40-bit hash of its selector
-and a packed `CssStyle`. The table matches three selector forms, which are a
+(`proto::epub::CssRules`). A rule is 11 bytes: a 40-bit hash of its selector,
+a 16-bit source order and a packed `CssStyle`. The table matches three selector forms, which are a
 tag, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
 an attribute test or an id is left out, because cutting it down to its last
 part would style elements it does not name. Rules inside `@media` and other
@@ -1240,7 +1240,7 @@ cascade the `style` attribute uses, so a stylesheet and an attribute agree on
 what a value means, and the attribute goes over the stylesheet. The table,
 its parse buffers and the path scratch its loader needs are 4 KB carved from
 the XHTML scratch between the inflate window (now 11 KB) and the line window,
-so they cost no static RAM and nothing on the stack, and about 315 rules fit.
+so they cost no static RAM and nothing on the stack, and about 275 rules fit.
 A full table drops later rules.
 
 The block parser reads a chapter's `<link rel="stylesheet">` elements and

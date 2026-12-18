@@ -44,6 +44,8 @@ use ui::reading::{
 const EPUB_READ_AT_CHUNK_BYTES: usize = 8192;
 const EPUB_OPEN_READ_OP_LIMIT: u32 = 65_536;
 const EPUB_OPEN_READ_BYTE_LIMIT: u32 = 64 * 1024 * 1024;
+const EPUB_STYLESHEET_READ_OP_LIMIT: u32 = 2_048;
+const EPUB_STYLESHEET_READ_BYTE_LIMIT: u32 = 2 * 1024 * 1024;
 
 /// How long one background build step may hold the display task before it
 /// hands back to renders and page turns.
@@ -2656,6 +2658,8 @@ where
         read_bytes: 0,
         max_read_ops: EPUB_OPEN_READ_OP_LIMIT,
         max_read_bytes: EPUB_OPEN_READ_BYTE_LIMIT,
+        stylesheet_read_ops: 0,
+        stylesheet_read_bytes: 0,
         read_budget_exceeded: false,
     };
     let zip = ZipStream::new(reader, scratch.tail)?;
@@ -2732,7 +2736,7 @@ fn build_or_load_epub_cache_from_zip<
     scratch: ZipBuildScratch<'_>,
 ) -> Result<Option<(BookBuildResume, proto::progress::JobProgress)>, ReaderCacheError>
 where
-    Z: EpubZipOps,
+    Z: EpubZipOps + StylesheetReadBudgetZip,
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
@@ -3190,7 +3194,8 @@ where
                 // It starts over once its stylesheets are in the table.
                 parse_error = None;
                 stylesheets_loaded = true;
-                load_stylesheets(
+                let budget = zip.enter_stylesheet_budget();
+                let load_result = load_stylesheets(
                     &mut zip,
                     xhtml_path.as_str(),
                     &mut css,
@@ -3199,7 +3204,9 @@ where
                     scratch.compressed,
                     xhtml_window,
                     &mut *scratch.zip_inflate,
-                )?;
+                );
+                zip.leave_stylesheet_budget(budget);
+                load_result?;
             };
             css_state = css.state();
             if lookup.as_ref().is_some_and(|lookup| lookup.card_failed()) {
@@ -4008,7 +4015,7 @@ fn load_epub_toc<Z>(
     scratch: TocScratch<'_>,
 ) -> usize
 where
-    Z: EpubZipOps,
+    Z: EpubZipOps + StylesheetReadBudgetZip,
 {
     library.clear_toc();
     // Small reusable window for inflate output. The streaming tokenizer
@@ -4498,6 +4505,10 @@ fn load_stylesheets<Z: EpubZipOps>(
         let entry = match zip.find_entry(path, header, name) {
             Ok(entry) => entry,
             Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            Err(proto::epub::ZipError::ReadBudgetExceeded) => {
+                slog!("epub: stylesheet {} budget exceeded", path);
+                break;
+            }
             Err(err) => {
                 slog!("epub: stylesheet {} not found ({:?})", path, err);
                 continue;
@@ -4519,6 +4530,10 @@ fn load_stylesheets<Z: EpubZipOps>(
         match read {
             Ok(()) => {}
             Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            Err(proto::epub::ZipError::ReadBudgetExceeded) => {
+                slog!("epub: stylesheet {} budget exceeded", path);
+                break;
+            }
             Err(err) => slog!("epub: stylesheet {} unreadable ({:?})", path, err),
         }
     }
@@ -4545,6 +4560,16 @@ pub(crate) struct SdFileReadAt<
     read_bytes: u32,
     max_read_ops: u32,
     max_read_bytes: u32,
+    stylesheet_read_ops: u32,
+    stylesheet_read_bytes: u32,
+    read_budget_exceeded: bool,
+}
+
+struct ReadBudgetSnapshot {
+    read_ops: u32,
+    read_bytes: u32,
+    max_read_ops: u32,
+    max_read_bytes: u32,
     read_budget_exceeded: bool,
 }
 
@@ -4563,8 +4588,36 @@ where
             read_bytes: 0,
             max_read_ops: EPUB_OPEN_READ_OP_LIMIT,
             max_read_bytes: EPUB_OPEN_READ_BYTE_LIMIT,
+            stylesheet_read_ops: 0,
+            stylesheet_read_bytes: 0,
             read_budget_exceeded: false,
         }
+    }
+
+    fn enter_stylesheet_budget(&mut self) -> ReadBudgetSnapshot {
+        let saved = ReadBudgetSnapshot {
+            read_ops: self.read_ops,
+            read_bytes: self.read_bytes,
+            max_read_ops: self.max_read_ops,
+            max_read_bytes: self.max_read_bytes,
+            read_budget_exceeded: self.read_budget_exceeded,
+        };
+        self.read_ops = self.stylesheet_read_ops;
+        self.read_bytes = self.stylesheet_read_bytes;
+        self.max_read_ops = EPUB_STYLESHEET_READ_OP_LIMIT;
+        self.max_read_bytes = EPUB_STYLESHEET_READ_BYTE_LIMIT;
+        self.read_budget_exceeded = false;
+        saved
+    }
+
+    fn leave_stylesheet_budget(&mut self, saved: ReadBudgetSnapshot) {
+        self.stylesheet_read_ops = self.read_ops;
+        self.stylesheet_read_bytes = self.read_bytes;
+        self.read_ops = saved.read_ops;
+        self.read_bytes = saved.read_bytes;
+        self.max_read_ops = saved.max_read_ops;
+        self.max_read_bytes = saved.max_read_bytes;
+        self.read_budget_exceeded = saved.read_budget_exceeded;
     }
 
     /// An idle metadata probe gets much smaller ZIP I/O limits than a book open.
@@ -4573,6 +4626,32 @@ where
         reader.max_read_ops = 2_048;
         reader.max_read_bytes = 4 * 1024 * 1024;
         reader
+    }
+}
+
+trait StylesheetReadBudgetZip {
+    fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        None
+    }
+
+    fn leave_stylesheet_budget(&mut self, _saved: Option<ReadBudgetSnapshot>) {}
+}
+
+impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
+    StylesheetReadBudgetZip
+    for ZipStream<'_, SdFileReadAt<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        Some(self.reader_mut().enter_stylesheet_budget())
+    }
+
+    fn leave_stylesheet_budget(&mut self, saved: Option<ReadBudgetSnapshot>) {
+        if let Some(saved) = saved {
+            self.reader_mut().leave_stylesheet_budget(saved);
+        }
     }
 }
 
@@ -5602,6 +5681,7 @@ fn push_styled_preview_fragment<
                 align,
                 leading_space,
                 may_hyphenate,
+                preformatted,
                 x,
                 indent,
                 max_x,
@@ -5637,6 +5717,7 @@ struct WordPlacement {
     align: TextAlign,
     leading_space: bool,
     may_hyphenate: bool,
+    preformatted: bool,
     x: i16,
     indent: i16,
     max_x: i16,
@@ -5670,6 +5751,7 @@ where
         align,
         leading_space,
         may_hyphenate,
+        preformatted,
         x,
         indent,
         max_x,
@@ -5677,13 +5759,25 @@ where
     let kept_len = sink.line.len();
     let kept_ink = sink.line_ink;
     let line_was_empty = sink.line.is_empty();
+    let x_eff = if sink.line_takes_indent() {
+        x + indent
+    } else {
+        x
+    };
+    let limit = max_x - READER_WRAP_SAFETY;
     if append_styled_word(&mut sink.line, piece, style, sink.line_style, leading_space).is_err() {
         // The line's text buffer is full: the piece starts the next line.
         sink.line.truncate(kept_len);
-        flush_styled_preview_line(sink, false);
         if line_was_empty {
+            if preformatted {
+                sink.window.clear();
+                if let Some(rest) = split_preformatted_piece(sink, piece, placement, x_eff, limit) {
+                    return Placement::Continue(rest);
+                }
+            }
             return Placement::Done;
         }
+        flush_styled_preview_line(sink, false);
         return Placement::Continue(piece);
     }
     let mut measure = String::<MAX_READER_BLOCK_TEXT>::new();
@@ -5699,12 +5793,6 @@ where
     // flushed yet: the previous block still closes a paragraph. Once the
     // first line flushes (as a non-end block) this goes false and the
     // continuation lines wrap at the full width.
-    let x_eff = if sink.line_takes_indent() {
-        x + indent
-    } else {
-        x
-    };
-    let limit = max_x - READER_WRAP_SAFETY;
     if sink.line_ink_width() + x_eff <= limit {
         sink.note_word_placed(piece.len(), true, line_was_empty);
         sink.line_role = role;
@@ -5743,6 +5831,15 @@ where
         }
     }
     if line_was_empty {
+        if preformatted {
+            if let Some(rest) = split_preformatted_piece(sink, piece, placement, x_eff, limit) {
+                if windowed {
+                    let head_len = piece.len() - rest.len();
+                    sink.window.advance_piece(head_len);
+                }
+                return Placement::Continue(rest);
+            }
+        }
         // Wider than any line and unbreakable: it overflows, as before.
         let _ = append_styled_word(&mut sink.line, piece, style, sink.line_style, leading_space);
         if windowed {
@@ -5935,6 +6032,71 @@ where
     sink.window.advance_piece(item.tail_start);
     wrap_line(sink);
     Some(&piece[item.tail_start..])
+}
+
+/// Splits an overwide preformatted token on an empty line at the last
+/// character boundary that fits inside `limit` and the line buffer.
+#[inline(never)]
+fn split_preformatted_piece<
+    'w,
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    piece: &'w str,
+    placement: WordPlacement,
+    x_eff: i16,
+    limit: i16,
+) -> Option<&'w str>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut scratch = String::<MAX_READER_BLOCK_TEXT>::new();
+    if placement.style != sink.line_style {
+        append_style_marker(&mut scratch, placement.style).ok()?;
+    }
+    let kept_ink = sink.line_ink;
+    sink.push_line_ink_str(scratch.as_str());
+    let mut encoded = [0u8; 4];
+    let mut split_at = 0usize;
+    for (index, ch) in piece.char_indices() {
+        if ch == SOFT_HYPHEN {
+            split_at = index + ch.len_utf8();
+            continue;
+        }
+        let ch_str = ch.encode_utf8(&mut encoded);
+        if scratch.push_str(ch_str).is_err() {
+            break;
+        }
+        sink.push_line_ink_str(ch_str);
+        if index > 0 && sink.line_ink_width() + x_eff > limit {
+            break;
+        }
+        split_at = index + ch.len_utf8();
+    }
+    sink.line_ink = kept_ink;
+    if split_at == 0 || split_at >= piece.len() {
+        return None;
+    }
+    append_styled_word(
+        &mut sink.line,
+        &piece[..split_at],
+        placement.style,
+        sink.line_style,
+        false,
+    )
+    .ok()?;
+    sink.note_word_placed(split_at, false, true);
+    sink.line_role = placement.role;
+    sink.line_align = placement.align;
+    sink.line_style = placement.style;
+    sink.pending_space = false;
+    wrap_line(sink);
+    Some(&piece[split_at..])
 }
 
 fn append_styled_word<const N: usize>(
