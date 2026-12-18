@@ -100,6 +100,9 @@ pub struct Chapter {
 /// firmware's cache-invalidate-on-layout-config path.
 pub struct BookStore {
     blocks: Vec<Block>,
+    /// Source stream offset of each parsed whole block (v1 paragraph index),
+    /// allowing one-time migration of legacy `-places-v1` block indices.
+    source_block_offsets: Vec<u32>,
     settings: TypeSettings,
     portrait: bool,
     pub pages: Vec<PageRecord>,
@@ -156,6 +159,7 @@ impl BookStore {
     pub fn build(text: &str, settings: TypeSettings, portrait: bool) -> Self {
         let mut store = Self {
             blocks: Vec::new(),
+            source_block_offsets: Vec::new(),
             settings,
             portrait,
             pages: Vec::new(),
@@ -201,6 +205,14 @@ impl BookStore {
                 .is_some_and(|block| block.source_offset <= anchor)
         });
         begun.saturating_sub(1) as u32
+    }
+
+    /// Convert a legacy v1 paragraph block index to its source stream offset.
+    /// Returns `None` if `block_index` is out of range for this book.
+    pub fn offset_for_legacy_block(&self, block_index: u16) -> Option<u32> {
+        self.source_block_offsets
+            .get(usize::from(block_index))
+            .copied()
     }
 
     pub fn chapter_for_page(&self, page: u32) -> u16 {
@@ -285,6 +297,7 @@ impl BookStore {
                 }
             }
             if slices.is_empty() {
+                self.source_block_offsets.push(base_offset);
                 self.blocks.push(Block {
                     record: sb.record,
                     text: sb.text,
@@ -295,6 +308,8 @@ impl BookStore {
                 });
                 continue;
             }
+            let block_offset = base_offset.saturating_add(slices[0].0 as u32);
+            self.source_block_offsets.push(block_offset);
             let remaining = usize::from(u16::MAX) - self.blocks.len();
             let emit_count = slices.len().min(remaining);
             for (i, (start, end)) in slices.into_iter().take(emit_count).enumerate() {
@@ -592,5 +607,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_block_indices_map_to_source_offsets() {
+        let body = "\
+# Chapter One
+
+First paragraph with enough words to wrap across multiple lines on the portrait screen so block indices diverge from line indices.
+
+> A quoted aside that also wraps across more than a single line.
+
+~ Verse line one
+~ Verse line two
+
+***
+
+Second paragraph after the scene break.
+";
+        let store = BookStore::build(body, TypeSettings::DEFAULT, true);
+        // Legacy v1 blocks:
+        // 0: Heading1 "# Chapter One"
+        // 1: Body "First paragraph..."
+        // 2: BlockQuote "A quoted aside..."
+        // 3: Verse line 1
+        // 4: Verse line 2
+        // 5: Stanza gap " "
+        // 6: Scene break "***"
+        // 7: Body "Second paragraph..."
+        let expected_starts = [
+            "Chapter One",
+            "First paragraph",
+            "A quoted aside",
+            "Verse line one",
+            "Verse line two",
+            " ",
+            "* * *",
+            "Second paragraph",
+        ];
+        assert_eq!(store.source_block_offsets.len(), expected_starts.len());
+        for (legacy_idx, prefix) in expected_starts.iter().enumerate() {
+            let offset = store
+                .offset_for_legacy_block(legacy_idx as u16)
+                .expect("legacy block mapped");
+            let first_line_idx = store
+                .blocks
+                .iter()
+                .position(|b| b.source_offset == offset)
+                .expect("opening line block exists");
+            assert!(
+                store.block_text(first_line_idx).starts_with(prefix),
+                "legacy block {legacy_idx} -> {:?} did not start with {prefix:?}",
+                store.block_text(first_line_idx)
+            );
+        }
+        assert_eq!(store.offset_for_legacy_block(8), None);
     }
 }

@@ -2310,9 +2310,11 @@ monotonic clock in, and simulates e-ink refresh behavior (fast updates redraw
 with ghosting only; fast-clean flickers once; full runs inversion passes).
 Reading progress persists in localStorage through the same
 `PersistedAppState`/`LibraryEvent::Restored` shape the firmware uses. Each
-book also keeps its own place, saved under a second key: the source stream
+book also keeps its own place under `board + "-places-v2"`: the source stream
 offset of the first line on the page last read, so a font, margin, or
 orientation change lands on the same text even inside a multi-page paragraph.
+When `-places-v2` is absent, legacy `-places-v1` paragraph block indices are
+restored lazily per book without overwriting `-places-v1`.
 
 Parity boundary: everything rendered by the shared crates tracks firmware
 changes automatically. The firmware shell (`fw-c3/`) is not compiled; the wasm

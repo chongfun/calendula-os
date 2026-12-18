@@ -36,6 +36,10 @@ const INK: [u8; 3] = [22, 22, 20];
 const OPEN_BOOK_MS: f64 = 650.0;
 const REOPEN_BOOK_MS: f64 = 180.0;
 
+/// High-bit tag marking an unmigrated legacy v1 paragraph block index inside
+/// the `-places-v2` word array until that book is opened and hydrated.
+const LEGACY_PLACE_TAG: u32 = 0x8000_0000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadStatus {
     Empty,
@@ -84,6 +88,9 @@ struct WebEmulator {
     /// first block on the page the reader was last on (`BookStore::anchor_for_page`).
     /// The device keeps a place per book the same way, anchored so a re-layout keeps it.
     places: [Option<u32>; SHELF.len()],
+    /// Unmigrated legacy v1 paragraph block indices restored from `-places-v1`
+    /// or carried tagged in `-places-v2` until each book is hydrated.
+    legacy_places: [Option<u16>; SHELF.len()],
     /// `places` as the page saves it (`x4_places_ptr`): u32::MAX for none.
     place_words: [u32; SHELF.len()],
     ops: Vec<(f64, Op)>,
@@ -126,6 +133,7 @@ impl WebEmulator {
             wanted_book: None,
             library_path: String::new(),
             places: [None; SHELF.len()],
+            legacy_places: [None; SHELF.len()],
             place_words: [u32::MAX; SHELF.len()],
             ops: Vec::new(),
             frame_seq: 0,
@@ -439,6 +447,9 @@ impl WebEmulator {
                             }) {
                                 *place = Some(store.anchor_for_page(previous.page));
                             }
+                        }
+                        if let Some(legacy) = self.legacy_places.get_mut(usize::from(book_index)) {
+                            *legacy = None;
                         }
                         self.cached_layouts.insert((
                             book_index,
@@ -850,6 +861,9 @@ impl WebEmulator {
                 return;
             }
             *place = Some(store.anchor_for_page(self.state.page));
+            if let Some(legacy) = self.legacy_places.get_mut(usize::from(book_index)) {
+                *legacy = None;
+            }
         }
     }
 
@@ -877,6 +891,7 @@ impl WebEmulator {
     /// from the page; false while the fetch is still in flight.
     fn hydrate_book_metadata(&mut self, book_index: u16) -> bool {
         if self.store_ready_for(book_index) {
+            self.migrate_legacy_place(book_index);
             self.cached_layouts.insert((
                 book_index,
                 self.state.type_settings(),
@@ -894,12 +909,27 @@ impl WebEmulator {
         ));
         self.store_book = Some(book_index);
         self.load_status = LoadStatus::Ready;
+        self.migrate_legacy_place(book_index);
         self.cached_layouts.insert((
             book_index,
             self.state.type_settings(),
             app_core::is_portrait(self.state.orientation),
         ));
         true
+    }
+
+    /// Translate any pending legacy v1 paragraph block index for `book_index`
+    /// into a source stream offset once `self.store` is built.
+    fn migrate_legacy_place(&mut self, book_index: u16) {
+        let idx = usize::from(book_index);
+        let Some(block) = self.legacy_places.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        if self.places[idx].is_none() {
+            if let Some(store) = self.store.as_ref() {
+                self.places[idx] = store.offset_for_legacy_block(block);
+            }
+        }
     }
 
     fn apply_loaded_metadata(&mut self, book_index: u16, resume: bool, chapter: Option<u16>) {
@@ -1007,22 +1037,54 @@ impl WebEmulator {
     }
 
     fn refresh_place_words(&mut self) {
-        for (word, place) in self.place_words.iter_mut().zip(self.places) {
-            *word = place.unwrap_or(u32::MAX);
+        for ((word, place), legacy) in self
+            .place_words
+            .iter_mut()
+            .zip(self.places)
+            .zip(self.legacy_places)
+        {
+            *word = match (place, legacy) {
+                (Some(offset), _) => {
+                    debug_assert!(offset < LEGACY_PLACE_TAG);
+                    offset
+                }
+                (None, Some(block)) => LEGACY_PLACE_TAG | u32::from(block),
+                (None, None) => u32::MAX,
+            };
         }
     }
 
-    /// Adopt a place the page saved for shelf entry `book_index`. Anything
-    /// out of range is a save from some other shelf, and is dropped.
+    /// Adopt a v2 place word saved for shelf entry `book_index` (`-places-v2`).
+    /// Tagged values carry unmigrated v1 block indices; untagged values are
+    /// source stream offsets. Out-of-range or reserved words are dropped.
     fn restore_place(&mut self, book_index: u32, anchor: u32) {
         let Ok(index) = usize::try_from(book_index) else {
             return;
         };
-        if anchor == u32::MAX {
+        if index >= SHELF.len() || anchor == u32::MAX {
             return;
         }
-        if let Some(place) = self.places.get_mut(index) {
-            *place = Some(anchor);
+        if anchor & LEGACY_PLACE_TAG != 0 {
+            if let Ok(block) = u16::try_from(anchor & !LEGACY_PLACE_TAG) {
+                self.legacy_places[index] = Some(block);
+                self.places[index] = None;
+            }
+        } else {
+            self.places[index] = Some(anchor);
+            self.legacy_places[index] = None;
+        }
+    }
+
+    /// Adopt a legacy v1 paragraph block index saved for shelf entry
+    /// `book_index` (`-places-v1`), deferred until that book is hydrated.
+    fn restore_legacy_place(&mut self, book_index: u32, block_index: u32) {
+        let (Ok(index), Ok(block)) = (usize::try_from(book_index), u16::try_from(block_index))
+        else {
+            return;
+        };
+        if let Some(slot) = self.legacy_places.get_mut(index) {
+            *slot = Some(block);
+            self.places[index] = None;
         }
     }
 
@@ -1834,10 +1896,16 @@ pub extern "C" fn x4_place_count() -> u32 {
     SHELF.len() as u32
 }
 
-/// Restore one word of a saved `x4_places_ptr`.
+/// Restore one word of a saved `x4_places_ptr` (`-places-v2`).
 #[no_mangle]
 pub extern "C" fn x4_restore_place(book_index: u32, anchor: u32) {
     emulator().restore_place(book_index, anchor);
+}
+
+/// Restore one word of a legacy v1 paragraph-index places array (`-places-v1`).
+#[no_mangle]
+pub extern "C" fn x4_restore_legacy_place(book_index: u32, block_index: u32) {
+    emulator().restore_legacy_place(book_index, block_index);
 }
 
 #[no_mangle]
@@ -3982,5 +4050,105 @@ mod tests {
         assert!(!emu.sleeping);
         assert!(!emu.state.touch_relayout_pending);
         assert_eq!(emu.state.font_size, FontSize::Medium);
+    }
+
+    #[test]
+    fn legacy_v1_places_migrate_lazily_and_do_not_double_convert() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        const ALICE_SHELF: usize = 0;
+        const CAROL_SHELF: usize = 1;
+        let alice_store = BookStore::build(BODIES[ALICE_SHELF], TypeSettings::DEFAULT, true);
+        let carol_store = BookStore::build(BODIES[CAROL_SHELF], TypeSettings::DEFAULT, true);
+        // Pick later-chapter paragraph block indices where paragraph index << byte offset.
+        let alice_legacy_block: u16 = 80;
+        let alice_expected_offset = alice_store
+            .offset_for_legacy_block(alice_legacy_block)
+            .expect("alice block 80 exists");
+        assert!(
+            alice_expected_offset > u32::from(alice_legacy_block) * 10,
+            "offset {alice_expected_offset} must diverge strongly from block index {alice_legacy_block}"
+        );
+        let alice_expected_page = alice_store.page_for_anchor(alice_expected_offset);
+        assert!(
+            alice_store.page_for_anchor(u32::from(alice_legacy_block)) < alice_expected_page,
+            "unmigrated block index as byte offset would land on an earlier page"
+        );
+
+        let carol_legacy_block: u16 = 120;
+        let carol_expected_offset = carol_store
+            .offset_for_legacy_block(carol_legacy_block)
+            .expect("carol block 120 exists");
+        let carol_expected_page = carol_store.page_for_anchor(carol_expected_offset);
+        assert!(
+            carol_store.page_for_anchor(u32::from(carol_legacy_block)) < carol_expected_page,
+            "unmigrated block index as byte offset would land on an earlier page"
+        );
+
+        // Initial upgrade visit: host loads `-places-v1` via restore_legacy_place
+        // and `-progress-v1` via restore(snapshot), as index.html does on boot.
+        let mut prior = booted();
+        prior.refresh_snapshot();
+        let mut snapshot = prior.snapshot;
+        // Set a differing page in the snapshot to prove Continue resolves from
+        // the migrated v1 block index rather than the snapshot page.
+        snapshot[2] = 5;
+
+        let mut emu = WebEmulator::boot();
+        emu.restore_legacy_place(ALICE_SHELF as u32, u32::from(alice_legacy_block));
+        emu.restore_legacy_place(CAROL_SHELF as u32, u32::from(carol_legacy_block));
+        emu.restore(snapshot);
+        let mut now = settle(&mut emu, 0.0);
+
+        // Continue into Alice: Alice lands on the migrated paragraph page and
+        // Carol stays tagged as a pending v1 block index until opened.
+        press(&mut emu, &mut now, &[Button::Confirm]);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert_eq!(emu.state.page, alice_expected_page);
+        assert_eq!(emu.places[ALICE_SHELF], Some(alice_expected_offset));
+        assert_eq!(emu.legacy_places[ALICE_SHELF], None);
+        assert_eq!(emu.places[CAROL_SHELF], None);
+        assert_eq!(emu.legacy_places[CAROL_SHELF], Some(carol_legacy_block));
+
+        emu.refresh_place_words();
+        assert_eq!(emu.place_words[ALICE_SHELF], alice_expected_offset);
+        assert!(emu.place_words[ALICE_SHELF] < LEGACY_PLACE_TAG);
+        assert_eq!(
+            emu.place_words[CAROL_SHELF],
+            LEGACY_PLACE_TAG | u32::from(carol_legacy_block)
+        );
+        emu.refresh_snapshot();
+
+        // Reload browser: host restores ONLY `-places-v2` via restore_place.
+        let mut reloaded = WebEmulator::boot();
+        for (index, &word) in emu.place_words.iter().enumerate() {
+            reloaded.restore_place(index as u32, word);
+        }
+        reloaded.restore(emu.snapshot);
+        now = settle(&mut reloaded, 9000.0);
+        // Alice must NOT double-convert and must stay on the exact same page/offset.
+        assert_eq!(reloaded.places[ALICE_SHELF], Some(alice_expected_offset));
+        assert_eq!(reloaded.state.page, alice_expected_page);
+
+        // Now open Carol: Carol migrates once from its tagged v1 block index.
+        open_root_row(&mut reloaded, &mut now, CAROL_ROW);
+        assert_eq!(reloaded.state.page, carol_expected_page);
+        assert_eq!(reloaded.places[CAROL_SHELF], Some(carol_expected_offset));
+        assert_eq!(reloaded.legacy_places[CAROL_SHELF], None);
+        reloaded.refresh_place_words();
+        assert_eq!(reloaded.place_words[CAROL_SHELF], carol_expected_offset);
+    }
+
+    #[test]
+    fn restore_place_drops_invalid_and_reserved_words() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = WebEmulator::boot();
+        let initial_places = emu.places;
+        emu.restore_place(0, u32::MAX);
+        emu.restore_place(1, LEGACY_PLACE_TAG | 0x1_0000);
+        emu.restore_place(SHELF.len() as u32, 123);
+        emu.restore_legacy_place(1, u32::from(u16::MAX) + 1);
+        emu.restore_legacy_place(SHELF.len() as u32, 5);
+        assert_eq!(emu.places, initial_places);
+        assert_eq!(emu.legacy_places, [None; SHELF.len()]);
     }
 }
