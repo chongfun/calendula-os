@@ -1,8 +1,6 @@
 use core::task::Waker;
 
-use crate::display_flush::{self, Epd};
-use crate::frontlight::Frontlight;
-use crate::sdmmc::SdmmcBus;
+use crate::board::{BoardFrontlight, BoardMedia, BoardPanel};
 use app_core::storage_loop::{
     loop_arm, owed_work, owed_work_delay_ms, Drained, LoopArm, OpenAction, OpenSequence, OwedWork,
     SleepAction, SleepRefusal, SleepSequence,
@@ -75,9 +73,8 @@ pub(crate) fn init_epub_scratch() -> &'static mut ReaderCacheScratch<'static> {
 
 #[embassy_executor::task]
 pub async fn run(
-    mut epd: Epd,
-    mut sdmmc_bus: SdmmcBus,
-    mut frontlight: Frontlight,
+    mut media: BoardMedia,
+    mut frontlight: BoardFrontlight,
     mut woke_on_sleep_screen: Option<crate::sleep_marker::SleepScreen>,
     probe_diag: crate::epd_probe::ProbeDiag,
     scratch: &'static mut ReaderCacheScratch<'static>,
@@ -112,9 +109,9 @@ pub async fn run(
         ConstStaticCell::new(ui::hit_map::HitMap::EMPTY);
     let hit_map = DISPLAY_HIT_MAP.take();
 
-    match crate::sd_session::with_root(&mut sdmmc_bus, |root| {
-        crate::ota_update::apply_pending_update(root)
-    }) {
+    #[allow(clippy::redundant_closure)]
+    // Generic `fn` item cannot coerce directly to `for<'a> FnOnce`.
+    match media.with_root(|root| crate::ota_update::apply_pending_update(root)) {
         Ok(outcome) if outcome.needs_reset() => {
             esp_println::println!("s3-display: {:?}; resetting", outcome);
             embassy_time::Timer::after(Duration::from_millis(50)).await;
@@ -124,7 +121,7 @@ pub async fn run(
         Err(err) => esp_println::println!("s3-display: ota check skipped: {:?}", err),
     }
 
-    crate::probe_report::write(&mut crate::sd_session::card(&mut sdmmc_bus), &probe_diag);
+    crate::probe_report::write(&mut media.card(), &probe_diag);
 
     #[cfg(feature = "ota-selftest")]
     if crate::ota_update::run_selftest() {
@@ -253,7 +250,6 @@ pub async fn run(
                     if let Some(owed) = owed_rescan.take() {
                         let portrait = last_portrait(&refresh_planner);
                         let mut painter = RescanPainter {
-                            epd: &mut epd,
                             fb,
                             prev_fb,
                             refresh_planner: &mut refresh_planner,
@@ -261,14 +257,9 @@ pub async fn run(
                             request_id: owed.request_id(),
                             waker: own_waker().await,
                         };
-                        let mut progress = crate::sd_session::bus_progress(&mut painter);
-                        storage_task.rescan(
-                            owed,
-                            &mut crate::sd_session::card_reporting(&mut sdmmc_bus, &mut progress),
-                            &mut FwHost,
-                            sd_library,
-                            portrait,
-                        );
+                        media.with_reporting_card(&mut painter, |card| {
+                            storage_task.rescan(owed, card, &mut FwHost, sd_library, portrait);
+                        });
                     }
                 }
                 Some(OwedWork::BuildSlice)
@@ -279,7 +270,7 @@ pub async fn run(
                             )) =>
                 {
                     storage_task.background_step(
-                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                        &mut media.card(),
                         &mut FwHost,
                         sd_library,
                         font_metrics,
@@ -336,7 +327,7 @@ pub async fn run(
                                 rows,
                             );
                             storage::library_sd::ensure_folder_viewport(
-                                &mut crate::sd_session::card(&mut sdmmc_bus),
+                                &mut media.card(),
                                 sd_library,
                                 start,
                                 rows,
@@ -344,7 +335,7 @@ pub async fn run(
                             );
                         } else {
                             storage::library_sd::ensure_folder_page(
-                                &mut crate::sd_session::card(&mut sdmmc_bus),
+                                &mut media.card(),
                                 sd_library,
                                 request.selection,
                                 portrait,
@@ -354,7 +345,7 @@ pub async fn run(
                         if let Some(index) = ReaderStore::selected_book_index(request.book_id) {
                             if content_context_changed {
                                 storage::library_sd::load_active_entry(
-                                    &mut crate::sd_session::card(&mut sdmmc_bus),
+                                    &mut media.card(),
                                     sd_library,
                                     index,
                                 );
@@ -362,7 +353,7 @@ pub async fn run(
                             if request.view == AppView::Chapters && sd_library.text_holds_toc() {
                                 if request.input_model == app_core::UiInputModel::TouchFirst {
                                     book_build::ensure_toc_viewport(
-                                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                                        &mut media.card(),
                                         sd_library,
                                         index,
                                         usize::from(request.touch_viewport_start),
@@ -372,7 +363,7 @@ pub async fn run(
                                     );
                                 } else {
                                     book_build::ensure_toc_window(
-                                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                                        &mut media.card(),
                                         sd_library,
                                         index,
                                         request.selection as usize,
@@ -401,7 +392,7 @@ pub async fn run(
 
                 let layout_start = Instant::now();
                 if !render_reader_from_card(
-                    &mut sdmmc_bus,
+                    &mut media,
                     fb,
                     request,
                     sd_library,
@@ -415,7 +406,7 @@ pub async fn run(
                         && crate::views::settings_custom_preview_on_card(request, sd_library)
                     {
                         render_settings_custom_preview_from_card(
-                            &mut sdmmc_bus,
+                            &mut media,
                             fb,
                             request,
                             sd_library,
@@ -427,7 +418,7 @@ pub async fn run(
 
                 if !refresh_planner.screen_on() && refresh_planner.last_request().is_none() {
                     esp_println::println!("s3-display: wake init start");
-                    if let Err(err) = display_flush::init_panel(&mut epd).await {
+                    if let Err(err) = media.init_panel().await {
                         esp_println::println!("s3-display: wake init failed={:?}", err);
                         refresh_planner.record_failure();
                         if is_restore {
@@ -470,7 +461,7 @@ pub async fn run(
                 let flushed = if skipped {
                     Ok(mode)
                 } else {
-                    display_flush::flush(&mut epd, fb, prev_fb, mode, false, false).await
+                    media.flush(fb, prev_fb, mode, false, false).await
                 };
 
                 if let Ok(effective_mode) = flushed {
@@ -500,7 +491,7 @@ pub async fn run(
                     }
                     let chapter_cursor = if request.view == AppView::Reading {
                         book_build::track_reading_chapter(
-                            &mut crate::sd_session::card(&mut sdmmc_bus),
+                            &mut media.card(),
                             request.page,
                             sd_library,
                         )
@@ -544,7 +535,7 @@ pub async fn run(
                             mode,
                             flush_ms,
                         );
-                        let _ = display_flush::prestage_frame(&mut epd, prev_fb).await;
+                        let _ = media.prestage_frame(prev_fb).await;
                     }
                 } else {
                     refresh_planner.record_failure();
@@ -595,7 +586,7 @@ pub async fn run(
                                     );
                                     let owed = storage_task.handle(
                                         command,
-                                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                                        &mut media.card(),
                                         &mut FwHost,
                                         sd_library,
                                         font_metrics,
@@ -614,10 +605,8 @@ pub async fn run(
                             },
                         },
                         SleepAction::FlushProgress => {
-                            let stored = storage_task.flush_pending_progress(
-                                &mut crate::sd_session::card(&mut sdmmc_bus),
-                                sd_library,
-                            );
+                            let stored =
+                                storage_task.flush_pending_progress(&mut media.card(), sd_library);
                             sleep.flushed(stored);
                         }
                         SleepAction::Refuse(refusal) => break Some(refusal),
@@ -650,7 +639,7 @@ pub async fn run(
 
                 let panel_ready =
                     if !refresh_planner.screen_on() && refresh_planner.last_request().is_none() {
-                        match display_flush::init_panel(&mut epd).await {
+                        match media.init_panel().await {
                             Ok(()) => true,
                             Err(err) => {
                                 esp_println::println!("s3-display: sleep init err={:?}", err);
@@ -666,7 +655,7 @@ pub async fn run(
                     .or(held_restore.pending())
                     .or_else(|| {
                         sleep_request_from_saved_state(
-                            &mut crate::sd_session::card(&mut sdmmc_bus),
+                            &mut media.card(),
                             sd_library,
                             storage_task.pending_progress.as_ref(),
                             true,
@@ -733,15 +722,9 @@ pub async fn run(
                 };
                 let sleep_flush_start = Instant::now();
                 let sleep_frame_settled = if panel_ready {
-                    match display_flush::flush(
-                        &mut epd,
-                        fb,
-                        prev_fb,
-                        RefreshMode::Full,
-                        false,
-                        true,
-                    )
-                    .await
+                    match media
+                        .flush(fb, prev_fb, RefreshMode::Full, false, true)
+                        .await
                     {
                         Ok(_) => {
                             prev_fb.copy_from(fb);
@@ -761,7 +744,7 @@ pub async fn run(
                     sleep_flush_start.elapsed().as_millis(),
                     Instant::now().as_millis(),
                 );
-                let panel_slept = display_flush::sleep_panel(&mut epd).await.is_ok();
+                let panel_slept = media.sleep_panel().await.is_ok();
                 bench_log!(
                     "bench: sleep phase=deep ok={} t_ms={}",
                     panel_slept,
@@ -783,20 +766,15 @@ pub async fn run(
                         sleep_start.elapsed().as_millis(),
                         Instant::now().as_millis(),
                     );
-                    epd.rst_mut().set_high();
-                    epd.rst_mut().set_pad_hold(true);
-                    let sd_pwr = sdmmc_bus.power_pin_mut();
-                    sd_pwr.set_high();
-                    sd_pwr.set_pad_hold(true);
+                    media.arm_sleep_holds();
 
                     send_display_event(&DisplayEvent::Asleep);
                     send_required_power_event(PowerEvent::DisplayAsleep(generation)).await;
                     // The power task may wait arbitrarily long for Power
-                    // release. Retain both GPIO holds throughout that wait.
+                    // release. Retain board holds throughout that wait.
                     let resume_reason = park_until_resumed(generation).await;
 
-                    epd.rst_mut().set_pad_hold(false);
-                    sdmmc_bus.power_pin_mut().set_pad_hold(false);
+                    media.release_sleep_holds();
                     let restored = frontlight_tracker.exit_sleep_and_restore(
                         request.map(|req| (req.frontlight_brightness, req.frontlight_warmth)),
                         fw_common::latest_frontlight_pwm(),
@@ -849,12 +827,9 @@ pub async fn run(
             }
             Either5::Second(command) => match loop_arm(&command, sync_session) {
                 LoopArm::UploadSession => {
-                    let new_sleep = crate::sd_session::upload_session(
-                        &mut sdmmc_bus,
-                        &mut frontlight,
-                        &mut frontlight_tracker,
-                    )
-                    .await;
+                    let new_sleep = media
+                        .upload_session(&mut frontlight, &mut frontlight_tracker)
+                        .await;
                     let live = fw_common::latest_frontlight_pwm();
                     if let Some((brightness, warmth)) = frontlight_tracker.sync_from_live(live) {
                         frontlight.set(brightness, warmth);
@@ -884,7 +859,7 @@ pub async fn run(
                         );
                         match open_loading_plate_request_for_touch_display(
                             &command,
-                            &mut crate::sd_session::card(&mut sdmmc_bus),
+                            &mut media.card(),
                             sd_library,
                             &refresh_planner,
                             relayout_dismissed,
@@ -899,7 +874,7 @@ pub async fn run(
                                 let _ = shown_has_images;
                                 shown_has_images = false;
                                 flush_plate(
-                                    &mut epd,
+                                    media.panel_mut(),
                                     fb,
                                     prev_fb,
                                     &mut refresh_planner,
@@ -918,7 +893,7 @@ pub async fn run(
                                     sd_library,
                                 );
                                 if !render_reader_from_card(
-                                    &mut sdmmc_bus,
+                                    &mut media,
                                     fb,
                                     loading_request,
                                     sd_library,
@@ -937,7 +912,7 @@ pub async fn run(
                                 if !fw_common::is_type_relayout_dismissed(request_id) {
                                     shown_has_images = shows_images;
                                     flush_plate(
-                                        &mut epd,
+                                        media.panel_mut(),
                                         fb,
                                         prev_fb,
                                         &mut refresh_planner,
@@ -958,7 +933,7 @@ pub async fn run(
                     );
                     let owed = storage_task.handle(
                         command,
-                        &mut crate::sd_session::card(&mut sdmmc_bus),
+                        &mut media.card(),
                         &mut FwHost,
                         sd_library,
                         font_metrics,
@@ -976,7 +951,7 @@ pub async fn run(
                                     rows,
                                 );
                                 storage::library_sd::ensure_folder_viewport(
-                                    &mut crate::sd_session::card(&mut sdmmc_bus),
+                                    &mut media.card(),
                                     sd_library,
                                     start,
                                     rows,
@@ -984,7 +959,7 @@ pub async fn run(
                                 );
                             } else {
                                 storage::library_sd::ensure_folder_page(
-                                    &mut crate::sd_session::card(&mut sdmmc_bus),
+                                    &mut media.card(),
                                     sd_library,
                                     note.selection,
                                     portrait,
@@ -992,7 +967,7 @@ pub async fn run(
                             }
                             crate::views::render_with_hit_map(fb, note, sd_library, hit_map);
                             flush_plate(
-                                &mut epd,
+                                media.panel_mut(),
                                 fb,
                                 prev_fb,
                                 &mut refresh_planner,
@@ -1029,7 +1004,7 @@ fn sanitize_held_restore_request(mut req: RenderRequest) -> RenderRequest {
 }
 
 async fn flush_plate(
-    epd: &mut Epd,
+    panel: &mut BoardPanel,
     fb: &Framebuffer,
     prev_fb: &mut Framebuffer,
     refresh_planner: &mut RefreshPlanner,
@@ -1067,10 +1042,7 @@ async fn flush_plate(
     } else {
         fw_common::invalidate_touch_frame();
     }
-    if display_flush::flush(epd, fb, prev_fb, mode, false, false)
-        .await
-        .is_ok()
-    {
+    if panel.flush(fb, prev_fb, mode, false, false).await.is_ok() {
         publish_plate(hit_map);
         if request.view == AppView::Reading {
             refresh_planner.record_loading_plate(request, mode);
@@ -1078,14 +1050,13 @@ async fn flush_plate(
             refresh_planner.record_render_showing(request, mode, false);
         }
         prev_fb.copy_from(fb);
-        let _ = display_flush::prestage_frame(epd, prev_fb).await;
+        let _ = panel.prestage_frame(prev_fb).await;
     } else {
         refresh_planner.record_failure();
     }
 }
 
 struct RescanPainter<'a> {
-    epd: &'a mut Epd,
     fb: &'a mut Framebuffer,
     prev_fb: &'a mut Framebuffer,
     refresh_planner: &'a mut RefreshPlanner,
@@ -1094,8 +1065,8 @@ struct RescanPainter<'a> {
     waker: Waker,
 }
 
-impl crate::sd_session::SessionPainter for RescanPainter<'_> {
-    fn paint(&mut self, percent: u8) {
+impl crate::sd_session::DisplayPainter<BoardPanel> for RescanPainter<'_> {
+    fn paint(&mut self, panel: &mut BoardPanel, percent: u8) {
         let Some(request) = self.refresh_planner.rescan_progress_frame(percent) else {
             return;
         };
@@ -1104,7 +1075,7 @@ impl crate::sd_session::SessionPainter for RescanPainter<'_> {
         ui::app_render::rescan_plate_hit_map(request, self.hit_map);
         poll_to_completion(
             flush_plate(
-                self.epd,
+                panel,
                 self.fb,
                 self.prev_fb,
                 self.refresh_planner,
@@ -1155,7 +1126,7 @@ async fn park_until_resumed(generation: u32) -> SleepResume {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn render_reader_from_card(
-    bus: &mut SdmmcBus,
+    media: &mut BoardMedia,
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
@@ -1181,45 +1152,47 @@ fn render_reader_from_card(
         if !custom {
             return false;
         }
-        return crate::sd_session::with_root(bus, |root| {
+        return media
+            .with_root(|root| {
+                crate::views::render_reader_from_root_with_hit_map(
+                    fb,
+                    request,
+                    sd_library,
+                    font_metrics,
+                    root,
+                    &mut [],
+                    true,
+                    hit_map,
+                );
+            })
+            .is_ok();
+    };
+    let band = scratch.image_band();
+    media
+        .with_root(|root| {
             crate::views::render_reader_from_root_with_hit_map(
                 fb,
                 request,
                 sd_library,
                 font_metrics,
                 root,
-                &mut [],
-                true,
+                band,
+                custom,
                 hit_map,
             );
         })
-        .is_ok();
-    };
-    let band = scratch.image_band();
-    crate::sd_session::with_root(bus, |root| {
-        crate::views::render_reader_from_root_with_hit_map(
-            fb,
-            request,
-            sd_library,
-            font_metrics,
-            root,
-            band,
-            custom,
-            hit_map,
-        );
-    })
-    .is_ok()
+        .is_ok()
 }
 
 #[inline(never)]
 fn render_settings_custom_preview_from_card(
-    bus: &mut SdmmcBus,
+    media: &mut BoardMedia,
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut storage::custom_font::MetricCache,
 ) {
-    let _ = crate::sd_session::with_root(bus, |root| {
+    let _ = media.with_root(|root| {
         crate::views::overlay_settings_custom_preview_from_root(
             fb,
             request,
