@@ -2159,6 +2159,22 @@ on the card; a decode that stops part way (a press, a card fault) leaves an
 orphan tail that nothing points at, and a pack filled mostly by orphans is
 started afresh.
 
+The gray rows a decoder hands over are dithered by `proto::image::dither`:
+levels stretched so that 240 and lighter are white, then serpentine
+Floyd-Steinberg, with the error carried in two rows of `i16` cells from the
+same scratch. Three alternatives from marigold-os sit behind cargo features,
+off by default, for a comparison on the panel's glass:
+`dither-tone-curve` (a 256-byte table in flash that lifts shadows and
+midtones), `dither-atkinson` (Atkinson's kernel, in the same two rows) and
+`dither-sharpen` (a three-tap horizontal sharpen). They are independent and
+`fw-c3` and `fw-s3` forward them. A build's choice is
+`DitherPipeline::BUILD`, and its id rides in the high byte of the image index
+version and the cache version, zero for the default. So a card written with
+another pipeline has each book laid out and its pictures decoded again when
+the book is next opened, and stored bits of two pipelines never share a pack.
+`tools/dither-compare.sh` renders pictures through all eight pipelines on the
+host, at the fitted size and with the firmware's decoders, and times them.
+
 Decodes are scheduled by the storage task. An open or a chapter jump decodes
 the images of the page it is about to announce first, giving way to a press
 or a newer request (the page is then announced as it is, placeholders and

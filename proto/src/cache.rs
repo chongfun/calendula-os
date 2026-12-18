@@ -85,8 +85,17 @@ pub const CACHE_VERSION: u16 = 2;
 // Bumped 51 -> 52 alongside IMAGE_INDEX_VERSION 3 -> 4 so previously cached
 // DC-only progressive entries (marked Decoded in v3) rebuild cleanly as
 // DecodedFast / Decoded.
-pub const CACHE_V2_VERSION: u16 = 52;
-const CACHE_V2_COMPAT_VERSION: u16 = 52;
+const CACHE_V2_FORMAT_VERSION: u16 = 52;
+const CACHE_V2_COMPAT_FORMAT_VERSION: u16 = 52;
+// The build's dither pipeline rides in the high byte of both versions, zero
+// for the default pipeline. A book's image index is built only when the book
+// is, so a cache from a build with another pipeline must be built again, or
+// its pictures would stay placeholders (`DitherPipeline::version_tag`).
+pub const CACHE_V2_VERSION: u16 = CACHE_V2_FORMAT_VERSION | DITHER_TAG;
+const CACHE_V2_COMPAT_VERSION: u16 = CACHE_V2_COMPAT_FORMAT_VERSION | DITHER_TAG;
+const DITHER_TAG: u16 = crate::image::dither::DitherPipeline::BUILD.version_tag();
+// The tag owns the high byte.
+const _: () = assert!(CACHE_V2_FORMAT_VERSION < 0x100 && CACHE_V2_COMPAT_FORMAT_VERSION < 0x100);
 /// Everything this firmware keeps on the card, under one directory.
 ///
 /// Named for the reader rather than for a board: the same firmware runs on
@@ -2390,6 +2399,22 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn a_cache_from_a_build_with_another_dither_pipeline_is_refused() {
+        use crate::image::dither::DitherPipeline;
+
+        assert_eq!(CACHE_V2_VERSION & 0xFF, CACHE_V2_FORMAT_VERSION);
+        assert_eq!(CACHE_V2_VERSION >> 8, u16::from(DitherPipeline::BUILD.id()));
+        for pipeline in DitherPipeline::ALL {
+            let stamped = CACHE_V2_FORMAT_VERSION | pipeline.version_tag();
+            assert_eq!(
+                valid_cache_v2_version(stamped),
+                pipeline == DitherPipeline::BUILD,
+                "{pipeline:?}"
+            );
+        }
+    }
 
     #[test]
     fn content_header_round_trips_and_rejects_foreign_bytes() {

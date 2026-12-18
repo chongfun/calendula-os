@@ -3,6 +3,10 @@ name = "x4-emulator"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# `cargo run` still means the emulator now that there is a second binary:
+# `dither-compare` (src/bin/dither-compare.rs), which renders pictures through
+# every dither pipeline. See tools/dither-compare.sh.
+default-run = "x4-emulator"
 
 [workspace]
 
