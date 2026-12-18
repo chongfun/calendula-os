@@ -305,6 +305,7 @@ async fn read_power(_adc: &mut BoardAdcDriver, _pins: &mut InputPins) -> (u16, u
 #[embassy_executor::task]
 pub async fn battery_run(mut gauge: BatteryGauge) {
     let mut failures = 0u32;
+    let mut counters_logged = false;
     loop {
         let reading = {
             let _awake = light_sleep::inhibit_light_sleep();
@@ -320,6 +321,9 @@ pub async fn battery_run(mut gauge: BatteryGauge) {
                     GAUGE_VALID | u32::from(mv) | (u32::from(percent) << 16),
                     Ordering::Relaxed,
                 );
+                if !counters_logged {
+                    counters_logged = log_charge_counters(&mut gauge, mv, percent).await;
+                }
             }
             Err(error) => {
                 failures = failures.saturating_add(1);
@@ -332,6 +336,39 @@ pub async fn battery_run(mut gauge: BatteryGauge) {
             1
         };
         Timer::after_secs(delay_secs).await;
+    }
+}
+
+/// Prints the gauge's charge counters once per boot: the starting point
+/// for measuring draw from the charge that leaves the battery (#243).
+/// Returns whether the read worked, so a failure tries again next pass.
+#[cfg(feature = "device-x3")]
+async fn log_charge_counters(gauge: &mut BatteryGauge, mv: u16, percent: u8) -> bool {
+    let read = {
+        let _awake = light_sleep::inhibit_light_sleep();
+        match gauge.charge_counters().await {
+            Ok(counters) => gauge.average_current_ma().await.map(|ma| (counters, ma)),
+            Err(error) => Err(error),
+        }
+    };
+    match read {
+        Ok((counters, average_ma)) => {
+            esp_println::println!(
+                "battery: gauge mv={} soc={}% avg_ma={} remaining_mah={} full_mah={} raw_coulomb_mah={} uptime_ms={}",
+                mv,
+                percent,
+                average_ma,
+                counters.remaining_mah,
+                counters.full_charge_mah,
+                counters.raw_coulomb_mah,
+                Instant::now().as_millis()
+            );
+            true
+        }
+        Err(error) => {
+            esp_println::println!("battery: gauge counters read failed ({:?})", error);
+            false
+        }
     }
 }
 
