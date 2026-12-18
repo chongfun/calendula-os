@@ -23,6 +23,8 @@ use core::time::Duration;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use esp_hal::peripherals::{GPIO, INTERRUPT_CORE0, IO_MUX, LPWR, SYSTIMER, TIMG0, USB_DEVICE};
+#[cfg(feature = "light-sleep-trial-dbg-atten")]
+use esp_hal::rtc_cntl::sleep::RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT;
 use esp_hal::rtc_cntl::sleep::{
     GpioWakeupSource, RtcSleepConfig, TimerWakeupSource, RTC_CNTL_DBIAS_1V30,
 };
@@ -234,6 +236,16 @@ fn sleep_once(rtc: &mut Rtc<'_>) -> bool {
     cfg.set_rtc_regulator_fpu(true);
     cfg.set_rtc_dbias_slp(RTC_CNTL_DBIAS_1V30);
     cfg.set_dig_dbias_slp(RTC_CNTL_DBIAS_1V30);
+    // Each light-sleep-trial-* feature sets one config field. See
+    // fw-c3/Cargo.toml.
+    #[cfg(feature = "light-sleep-trial-ck8m-pd")]
+    cfg.set_int_8m_pd_en(true);
+    #[cfg(feature = "light-sleep-trial-bias-sleep")]
+    cfg.set_bias_sleep_slp(true);
+    #[cfg(feature = "light-sleep-trial-pd-cur")]
+    cfg.set_pd_cur_slp(true);
+    #[cfg(feature = "light-sleep-trial-dbg-atten")]
+    cfg.set_dbg_atten_slp(RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT);
     rtc.sleep(&cfg, &[&timer, &gpio]);
     let rtc_after = rtc_now_us(rtc);
     let ticks_after = SystemTimer::unit_value(Unit::Unit0);

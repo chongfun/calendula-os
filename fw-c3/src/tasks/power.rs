@@ -508,5 +508,19 @@ pub async fn report_light_sleep() {
             sleeps,
             Instant::now().as_millis()
         );
+        // Marks a capture as coming from a light-sleep trial build.
+        #[cfg(any(
+            feature = "light-sleep-trial-ck8m-pd",
+            feature = "light-sleep-trial-bias-sleep",
+            feature = "light-sleep-trial-pd-cur",
+            feature = "light-sleep-trial-dbg-atten"
+        ))]
+        bench_log!(
+            "bench: light_sleep_trial ck8m_pd={} bias_sleep={} pd_cur={} dbg_atten={}",
+            cfg!(feature = "light-sleep-trial-ck8m-pd"),
+            cfg!(feature = "light-sleep-trial-bias-sleep"),
+            cfg!(feature = "light-sleep-trial-pd-cur"),
+            cfg!(feature = "light-sleep-trial-dbg-atten")
+        );
     }
 }
