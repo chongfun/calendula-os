@@ -6,6 +6,9 @@ use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity};
 /// X4 Pro OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes).
 pub const BOARD_IDENTITY: &str = proto::ota::IDENTITY_X4_PRO;
 
+/// SD root OTA trigger filename for X4 Pro.
+pub const OTA_TRIGGER_FILE: &str = "FWUPDX4P.BIN";
+
 /// Interaction model for X4 Pro (`TouchFirst`).
 pub const INPUT_MODEL: app_core::UiInputModel = app_core::UiInputModel::TouchFirst;
 

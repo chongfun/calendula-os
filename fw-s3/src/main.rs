@@ -35,7 +35,7 @@ use esp_rtos::embassy::InterruptExecutor;
 use frontlight::Frontlight;
 use fw_common::pad::{PadLevel, ReconciledOutput};
 use input::InputHardware;
-use sd_session::SdmmcBus;
+use sdmmc::SdmmcBus;
 use static_cell::{ConstStaticCell, StaticCell};
 
 #[macro_use]
@@ -53,6 +53,8 @@ mod mmu;
 mod ota_update;
 mod probe_report;
 mod sd_session;
+#[cfg(feature = "x4-pro")]
+mod sdmmc;
 mod sleep_marker;
 mod sync_mem;
 mod tasks;

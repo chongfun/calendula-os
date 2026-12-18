@@ -2,7 +2,7 @@ use core::task::Waker;
 
 use crate::display_flush::{self, Epd};
 use crate::frontlight::Frontlight;
-use crate::sd_session::SdmmcBus;
+use crate::sdmmc::SdmmcBus;
 use app_core::storage_loop::{
     loop_arm, owed_work, owed_work_delay_ms, Drained, LoopArm, OpenAction, OpenSequence, OwedWork,
     SleepAction, SleepRefusal, SleepSequence,
@@ -112,7 +112,9 @@ pub async fn run(
         ConstStaticCell::new(ui::hit_map::HitMap::EMPTY);
     let hit_map = DISPLAY_HIT_MAP.take();
 
-    match crate::sd_session::with_root(&mut sdmmc_bus, crate::ota_update::apply_pending_update) {
+    match crate::sd_session::with_root(&mut sdmmc_bus, |root| {
+        crate::ota_update::apply_pending_update(root)
+    }) {
         Ok(outcome) if outcome.needs_reset() => {
             esp_println::println!("s3-display: {:?}; resetting", outcome);
             embassy_time::Timer::after(Duration::from_millis(50)).await;
@@ -122,7 +124,7 @@ pub async fn run(
         Err(err) => esp_println::println!("s3-display: ota check skipped: {:?}", err),
     }
 
-    crate::probe_report::write(&mut sdmmc_bus, &probe_diag);
+    crate::probe_report::write(&mut crate::sd_session::card(&mut sdmmc_bus), &probe_diag);
 
     #[cfg(feature = "ota-selftest")]
     if crate::ota_update::run_selftest() {
@@ -259,9 +261,10 @@ pub async fn run(
                             request_id: owed.request_id(),
                             waker: own_waker().await,
                         };
+                        let mut progress = crate::sd_session::bus_progress(&mut painter);
                         storage_task.rescan(
                             owed,
-                            &mut crate::sd_session::card_reporting(&mut sdmmc_bus, &mut painter),
+                            &mut crate::sd_session::card_reporting(&mut sdmmc_bus, &mut progress),
                             &mut FwHost,
                             sd_library,
                             portrait,

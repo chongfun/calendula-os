@@ -74,3 +74,9 @@ impl Frontlight {
         self.set(0, 0);
     }
 }
+
+impl fw_common::board::FrontlightControl for Frontlight {
+    fn set(&mut self, brightness_pct: u8, warmth_pct: u8) {
+        Frontlight::set(self, brightness_pct, warmth_pct);
+    }
+}
