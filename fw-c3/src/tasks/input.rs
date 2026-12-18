@@ -68,8 +68,8 @@ const ADC_CONVERSION_TIMEOUT_US: u64 = 500;
 /// controller can miss an edge shorter than three of its clock cycles; this
 /// covers three cycles of any clock down to 600 kHz.
 const ADC_RESTART_GAP_US: u32 = 5;
-/// Stands in for a ladder reading the ADC did not deliver. It lies above
-/// every band, so it classifies as no button. 0 would classify as Next.
+/// Logged in place of a ladder reading the ADC did not deliver. The
+/// debouncer never sees it.
 const LADDER_NO_READING: u16 = u16::MAX;
 /// Limits the stalled-conversion log line to one a boot.
 static ADC_STALL_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -177,8 +177,12 @@ pub async fn run(adc: BoardAdcDriver, mut pins: InputPins) {
         }
         battery_ticks = (battery_ticks + 1) % BATTERY_SAMPLE_TICKS;
         let (battery_mv, raw_percent, aux, battery_valid) = battery;
-        let (nav, page) = sample_ladders(&mut sar, &mut pins);
-        let sample = RawSample { aux, nav, page };
+        let (nav_raw, page_raw) = sample_ladders(&mut sar, &mut pins);
+        let sample = RawSample {
+            aux,
+            nav: nav_raw.unwrap_or(LADDER_NO_READING),
+            page: page_raw.unwrap_or(LADDER_NO_READING),
+        };
         if RAW_LOG_ENABLED {
             raw_log_ticks = raw_log_ticks.wrapping_add(1);
             if raw_log_ticks >= RAW_LOG_TICKS {
@@ -228,25 +232,30 @@ pub async fn run(adc: BoardAdcDriver, mut pins: InputPins) {
             log_input(Some(Button::Power), sample);
         }
 
-        let nav_reading = classify(sample.nav, NAV);
-        let nav = if nav_stable.starts_press(nav_reading) {
-            Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(sample_one_pin(&mut sar, &mut pins, AdcInput::Nav), NAV);
-            nav_stable.confirm(nav_reading, again)
-        } else {
-            nav_stable.update(nav_reading)
+        // A reading the ADC did not deliver says nothing about the key, so
+        // that ladder skips the poll. Counted as no button, it would release
+        // a held key and turn its next reading into a fresh press.
+        let nav = match nav_raw.map(|raw| classify(raw, NAV)) {
+            None => None,
+            Some(reading) if nav_stable.starts_press(reading) => {
+                Timer::after_millis(PRESS_CONFIRM_MS).await;
+                sample_one_pin(&mut sar, &mut pins, AdcInput::Nav)
+                    .and_then(|again| nav_stable.confirm(reading, classify(again, NAV)))
+            }
+            Some(reading) => nav_stable.update(reading),
         };
         if let Some(nav) = nav {
             emit_stable(nav, percent, sample);
         }
 
-        let page_reading = classify(sample.page, PAGE);
-        let page = if page_stable.starts_press(page_reading) {
-            Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(sample_one_pin(&mut sar, &mut pins, AdcInput::Page), PAGE);
-            page_stable.confirm(page_reading, again)
-        } else {
-            page_stable.update(page_reading)
+        let page = match page_raw.map(|raw| classify(raw, PAGE)) {
+            None => None,
+            Some(reading) if page_stable.starts_press(reading) => {
+                Timer::after_millis(PRESS_CONFIRM_MS).await;
+                sample_one_pin(&mut sar, &mut pins, AdcInput::Page)
+                    .and_then(|again| page_stable.confirm(reading, classify(again, PAGE)))
+            }
+            Some(reading) => page_stable.update(reading),
         };
         if let Some(page) = page {
             emit_stable(page, percent, sample);
@@ -606,24 +615,22 @@ enum AdcInput {
     Battery,
 }
 
-/// Reads both ladders in one powered burst.
-fn sample_ladders(sar: &mut Sar, pins: &mut InputPins) -> (u16, u16) {
+/// Reads both ladders in one powered burst. `None` is a reading the ADC
+/// did not deliver.
+fn sample_ladders(sar: &mut Sar, pins: &mut InputPins) -> (Option<u16>, Option<u16>) {
     sar_adc_power_on();
     let nav = convert(sar, pins, AdcInput::Nav);
     let page = convert(sar, pins, AdcInput::Page);
     sar_adc_power_off();
-    (
-        nav.unwrap_or(LADDER_NO_READING),
-        page.unwrap_or(LADDER_NO_READING),
-    )
+    (nav, page)
 }
 
 /// Reads one ladder pin, powering the front end for just that conversion.
-fn sample_one_pin(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> u16 {
+fn sample_one_pin(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> Option<u16> {
     sar_adc_power_on();
     let value = convert(sar, pins, input);
     sar_adc_power_off();
-    value.unwrap_or(LADDER_NO_READING)
+    value
 }
 
 /// Converts one pin. The caller has powered the front end. Returns `None`
