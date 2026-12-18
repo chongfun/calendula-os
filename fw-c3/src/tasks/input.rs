@@ -57,8 +57,9 @@ const XPD_SAR_BY_FSM: u8 = 0b00;
 const XPD_SAR_FORCE_OFF: u8 = 0b10;
 const XPD_SAR_FORCE_ON: u8 = 0b11;
 /// Wait between powering the front end and starting a conversion. This is
-/// upstream's value (marigold-os 49acfdd9), tried there on the X4 only.
-/// The code spins for this wait, because a timer round trip costs more.
+/// upstream's value (marigold-os 49acfdd9), tried there on the X4 only, so
+/// each burst also drops its first conversion ([`start_burst`]). The code
+/// spins for this wait, because a timer round trip costs more.
 const SAR_SETTLE_US: u32 = 10;
 /// Longest wait for one conversion. Upstream puts a conversion at 10 to
 /// 15 us, so only a stalled ADC reaches this.
@@ -302,7 +303,7 @@ async fn read_power(sar: &mut Sar, pins: &mut InputPins) -> (u16, u8, u16, bool)
 
     let mut readings = [0u16; 5];
     let mut converted = true;
-    sar_adc_power_on();
+    start_burst(sar, pins, AdcInput::Battery);
     for reading in &mut readings {
         let Some(value) = convert(sar, pins, AdcInput::Battery) else {
             converted = false;
@@ -550,9 +551,17 @@ fn map_hardware(button: HardwareButton) -> Button {
     }
 }
 
-/// Powers the SAR front end and waits for it to settle. This task keeps it
-/// off between sampling bursts, so every conversion must sit between this
-/// and [`sar_adc_power_off`].
+/// Opens a sampling burst. Every conversion must run between this call and
+/// [`sar_adc_power_off`]. The first conversion after power on is the one
+/// most likely to read an unsettled front end, so this runs one conversion
+/// of `first` and drops it.
+fn start_burst(sar: &mut Sar, pins: &mut InputPins, first: AdcInput) {
+    sar_adc_power_on();
+    let _ = convert(sar, pins, first);
+}
+
+/// Powers the SAR front end and waits [`SAR_SETTLE_US`]. Only
+/// [`start_burst`] calls it.
 fn sar_adc_power_on() {
     #[allow(unsafe_code)]
     // SAFETY: `xpd_sar_force` is a 2-bit field, and 0b11 forces power on.
@@ -618,7 +627,7 @@ enum AdcInput {
 /// Reads both ladders in one powered burst. `None` is a reading the ADC
 /// did not deliver.
 fn sample_ladders(sar: &mut Sar, pins: &mut InputPins) -> (Option<u16>, Option<u16>) {
-    sar_adc_power_on();
+    start_burst(sar, pins, AdcInput::Nav);
     let nav = convert(sar, pins, AdcInput::Nav);
     let page = convert(sar, pins, AdcInput::Page);
     sar_adc_power_off();
@@ -627,13 +636,13 @@ fn sample_ladders(sar: &mut Sar, pins: &mut InputPins) -> (Option<u16>, Option<u
 
 /// Reads one ladder pin, powering the front end for just that conversion.
 fn sample_one_pin(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> Option<u16> {
-    sar_adc_power_on();
+    start_burst(sar, pins, input);
     let value = convert(sar, pins, input);
     sar_adc_power_off();
     value
 }
 
-/// Converts one pin. The caller has powered the front end. Returns `None`
+/// Converts one pin, inside a burst opened by [`start_burst`]. Returns `None`
 /// if the ADC has not finished after [`ADC_CONVERSION_TIMEOUT_US`], or if a
 /// conversion that stalled earlier still cannot be read out.
 fn convert(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> Option<u16> {
