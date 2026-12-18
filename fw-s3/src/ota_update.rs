@@ -14,9 +14,7 @@ use proto::ota::{
     APP_DESC_PROJECT_NAME_OFFSET, SELECT_ENTRY_LEN, UPDATE_SLOT,
 };
 
-use crate::sd_session::SdRoot;
-
-const TRIGGER_FILE: &str = "FWUPDX4P.BIN";
+use storage::card::Root;
 
 const PARTITION_TABLE_OFFSET: u32 = 0x0000_8000;
 const PARTITION_TABLE_LEN: usize = 0x1000;
@@ -121,7 +119,7 @@ fn read_flash_bytes(flash: &mut S3Flash, offset: u32, mut out: &mut [u8]) -> Res
     Ok(())
 }
 
-pub fn apply_pending_update(root: &SdRoot) -> UpdateOutcome {
+pub fn apply_pending_update<D: BlockDevice>(root: &Root<'_, D>) -> UpdateOutcome {
     let staged = match try_apply(root) {
         Ok(staged) => staged,
         Err(UpdateError::NoTrigger) => return UpdateOutcome::Idle,
@@ -159,7 +157,7 @@ pub fn apply_pending_update(root: &SdRoot) -> UpdateOutcome {
     UpdateOutcome::Acted(staged.action)
 }
 
-fn remove_trigger(root: &SdRoot) -> bool {
+fn remove_trigger<D: BlockDevice>(root: &Root<'_, D>) -> bool {
     let shelf = match upload_store::library::open_library_root(root) {
         Ok(shelf) => shelf,
         Err(error) => {
@@ -181,7 +179,7 @@ fn remove_trigger(root: &SdRoot) -> bool {
         root,
         shelf.as_ref(),
         upload_store::reclaim::Place::Root,
-        TRIGGER_FILE,
+        crate::board::OTA_TRIGGER_FILE,
     )
     .is_ok()
 }
@@ -222,15 +220,19 @@ struct Staged {
     layout: ota::OtaLayout,
 }
 
-fn try_apply(root: &SdRoot) -> Result<Staged, UpdateError> {
+fn try_apply<D: BlockDevice>(root: &Root<'_, D>) -> Result<Staged, UpdateError> {
     let file = root
-        .open_file_in_dir(TRIGGER_FILE, Mode::ReadOnly)
+        .open_file_in_dir(crate::board::OTA_TRIGGER_FILE, Mode::ReadOnly)
         .map_err(|e| match e {
             embedded_sdmmc::Error::NotFound => UpdateError::NoTrigger,
             _ => UpdateError::ReadFile,
         })?;
     let len = file.length() as usize;
-    esp_println::println!("s3-ota: {} found ({} bytes)", TRIGGER_FILE, len);
+    esp_println::println!(
+        "s3-ota: {} found ({} bytes)",
+        crate::board::OTA_TRIGGER_FILE,
+        len
+    );
 
     let mut flash = flash_storage().ok_or(UpdateError::Flash)?;
     let layout = read_ota_layout(&mut flash)?;
