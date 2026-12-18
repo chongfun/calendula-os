@@ -63,6 +63,11 @@ const SAR_SETTLE_US: u32 = 10;
 /// Longest wait for one conversion. Upstream puts a conversion at 10 to
 /// 15 us, so only a stalled ADC reaches this.
 const ADC_CONVERSION_TIMEOUT_US: u64 = 500;
+/// Gap between clearing and setting `onetime_start` when a stalled
+/// conversion is started again. esp-hal notes that the ADC's digital
+/// controller can miss an edge shorter than three of its clock cycles; this
+/// covers three cycles of any clock down to 600 kHz.
+const ADC_RESTART_GAP_US: u32 = 5;
 /// Stands in for a ladder reading the ADC did not deliver. It lies above
 /// every band, so it classifies as no button. 0 would classify as Next.
 const LADDER_NO_READING: u16 = u16::MAX;
@@ -126,8 +131,9 @@ const FRONT_LAYOUT: FrontLayout = FrontLayout::BackConfirmLeftRight;
 const SIDE_LAYOUT: SideLayout = SideLayout::PrevNext;
 
 #[embassy_executor::task]
-pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
+pub async fn run(adc: BoardAdcDriver, mut pins: InputPins) {
     esp_println::println!("input: started");
+    let mut sar = Sar { adc, stalled: None };
     // esp-hal's `Adc::new` leaves the front end forced on for good.
     sar_adc_power_off();
 
@@ -140,7 +146,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
     // (mv, percent, aux, valid) from the most recent battery sample; ticks
     // between samples reuse it. Seed on X4 immediately so Restored can
     // draw the true charge; X3 retries each poll until its async gauge seeds.
-    let mut battery: (u16, u8, u16, bool) = read_power(&mut adc, &mut pins).await;
+    let mut battery: (u16, u8, u16, bool) = read_power(&mut sar, &mut pins).await;
     let mut battery_ticks: u32 = if battery.3 {
         let percent = stable_percent(&mut reported_percent, battery.1);
         emit(None, percent, false);
@@ -167,11 +173,11 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         }
 
         if battery_ticks == 0 || !battery_seeded {
-            battery = read_power(&mut adc, &mut pins).await;
+            battery = read_power(&mut sar, &mut pins).await;
         }
         battery_ticks = (battery_ticks + 1) % BATTERY_SAMPLE_TICKS;
         let (battery_mv, raw_percent, aux, battery_valid) = battery;
-        let (nav, page) = sample_ladders(&mut adc, &mut pins);
+        let (nav, page) = sample_ladders(&mut sar, &mut pins);
         let sample = RawSample { aux, nav, page };
         if RAW_LOG_ENABLED {
             raw_log_ticks = raw_log_ticks.wrapping_add(1);
@@ -225,7 +231,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let nav_reading = classify(sample.nav, NAV);
         let nav = if nav_stable.starts_press(nav_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(sample_one_pin(&mut adc, &mut pins.nav_pin), NAV);
+            let again = classify(sample_one_pin(&mut sar, &mut pins, AdcInput::Nav), NAV);
             nav_stable.confirm(nav_reading, again)
         } else {
             nav_stable.update(nav_reading)
@@ -237,7 +243,7 @@ pub async fn run(mut adc: BoardAdcDriver, mut pins: InputPins) {
         let page_reading = classify(sample.page, PAGE);
         let page = if page_stable.starts_press(page_reading) {
             Timer::after_millis(PRESS_CONFIRM_MS).await;
-            let again = classify(sample_one_pin(&mut adc, &mut pins.page_pin), PAGE);
+            let again = classify(sample_one_pin(&mut sar, &mut pins, AdcInput::Page), PAGE);
             page_stable.confirm(page_reading, again)
         } else {
             page_stable.update(page_reading)
@@ -273,23 +279,40 @@ async fn release_power_button(pins: &mut InputPins) -> bool {
 /// `aux_raw` is the debug value reported as the aux channel: the raw ADC
 /// reading on the X4, the gauge voltage on the X3 (which has no aux ADC).
 /// `valid` is false on the X3 until `battery_run` caches its first real
-/// gauge reading; the X4's direct ADC read is always valid. On an I2C error
-/// the X3 keeps reporting the last cached reading rather than a spurious 0%.
+/// gauge reading, and on the X4 only while the ADC has failed every sample
+/// since boot. On an I2C error the X3 keeps reporting the last cached
+/// reading rather than a spurious 0%.
 ///
-/// The X4 takes the median of five conversions, smooths it against the
-/// earlier samples, and maps the result through a Li-Po discharge curve.
-/// Its `aux_raw` is the median, before smoothing.
+/// The X4 takes the median of five conversions in one powered burst,
+/// smooths it against the earlier samples, and maps the result through a
+/// Li-Po discharge curve. Its `aux_raw` is the median, before smoothing. If
+/// a conversion times out it keeps the last sample, with an `aux_raw` of 0.
 #[cfg(not(feature = "device-x3"))]
-async fn read_power(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u8, u16, bool) {
+async fn read_power(sar: &mut Sar, pins: &mut InputPins) -> (u16, u8, u16, bool) {
     use portable_atomic::Ordering::Relaxed;
 
     let mut readings = [0u16; 5];
+    let mut converted = true;
+    sar_adc_power_on();
     for reading in &mut readings {
-        *reading = read_adc(adc, &mut pins.aux_pin).await;
+        let Some(value) = convert(sar, pins, AdcInput::Battery) else {
+            converted = false;
+            break;
+        };
+        *reading = value;
     }
-    let aux = app_core::battery::median5(readings);
+    sar_adc_power_off();
     let stored = SMOOTHED_BATTERY.load(Relaxed);
     let previous = (stored & BATTERY_SMOOTHED != 0).then_some(stored as u16);
+    if !converted {
+        // A missing conversion is not 0 V, so it is not averaged in. Before
+        // the first sample the loop asks again on the next poll.
+        return match previous {
+            Some(mv) => (mv, app_core::battery::lipo_percent(mv), 0, true),
+            None => (0, 100, 0, false),
+        };
+    }
+    let aux = app_core::battery::median5(readings);
     let mv = app_core::battery::smooth_mv(previous, battery_mv(aux));
     SMOOTHED_BATTERY.store(BATTERY_SMOOTHED | u32::from(mv), Relaxed);
     (mv, app_core::battery::lipo_percent(mv), aux, true)
@@ -307,7 +330,7 @@ static SMOOTHED_BATTERY: portable_atomic::AtomicU32 = portable_atomic::AtomicU32
 const BATTERY_SMOOTHED: u32 = 1 << 16;
 
 #[cfg(feature = "device-x3")]
-async fn read_power(_adc: &mut BoardAdcDriver, _pins: &mut InputPins) -> (u16, u8, u16, bool) {
+async fn read_power(_sar: &mut Sar, _pins: &mut InputPins) -> (u16, u8, u16, bool) {
     let packed = CACHED_GAUGE.load(Ordering::Relaxed);
     let mv = packed as u16;
     let percent = (packed >> 16) as u8;
@@ -565,11 +588,29 @@ pub(crate) fn hand_sar_to_radio() {
     });
 }
 
+/// The ADC driver, and the pin whose conversion it still counts as in flight.
+struct Sar {
+    adc: BoardAdcDriver,
+    /// Set when a conversion times out. esp-hal 1.1.1's `Adc` refuses every
+    /// other channel with `WouldBlock` until that conversion's result is
+    /// read, so [`convert`] reads it out before anything else.
+    stalled: Option<AdcInput>,
+}
+
+/// The pins this task converts.
+#[derive(Clone, Copy)]
+enum AdcInput {
+    Nav,
+    Page,
+    #[cfg(not(feature = "device-x3"))]
+    Battery,
+}
+
 /// Reads both ladders in one powered burst.
-fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) {
+fn sample_ladders(sar: &mut Sar, pins: &mut InputPins) -> (u16, u16) {
     sar_adc_power_on();
-    let nav = read_adc_blocking(adc, &mut pins.nav_pin);
-    let page = read_adc_blocking(adc, &mut pins.page_pin);
+    let nav = convert(sar, pins, AdcInput::Nav);
+    let page = convert(sar, pins, AdcInput::Page);
     sar_adc_power_off();
     (
         nav.unwrap_or(LADDER_NO_READING),
@@ -578,36 +619,62 @@ fn sample_ladders(adc: &mut BoardAdcDriver, pins: &mut InputPins) -> (u16, u16) 
 }
 
 /// Reads one ladder pin, powering the front end for just that conversion.
-fn sample_one_pin<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
-where
-    P: esp_hal::analog::adc::AdcChannel,
-    CS: AdcCalScheme<BoardAdc>,
-{
+fn sample_one_pin(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> u16 {
     sar_adc_power_on();
-    let value = read_adc_blocking(adc, pin);
+    let value = convert(sar, pins, input);
     sar_adc_power_off();
     value.unwrap_or(LADDER_NO_READING)
 }
 
-/// Reads the X4 battery pin, powering the front end for just that
-/// conversion. It does not yield, and is `async` only because `read_power`
-/// awaits it. A stalled ADC reads as 0.
-#[cfg(not(feature = "device-x3"))]
-async fn read_adc<P, CS>(adc: &mut BoardAdcDriver, pin: &mut AdcPin<P, BoardAdc, CS>) -> u16
-where
-    P: esp_hal::analog::adc::AdcChannel,
-    CS: AdcCalScheme<BoardAdc>,
-{
-    sar_adc_power_on();
-    let value = read_adc_blocking(adc, pin);
-    sar_adc_power_off();
-    value.unwrap_or(0)
+/// Converts one pin. The caller has powered the front end. Returns `None`
+/// if the ADC has not finished after [`ADC_CONVERSION_TIMEOUT_US`], or if a
+/// conversion that stalled earlier still cannot be read out.
+fn convert(sar: &mut Sar, pins: &mut InputPins, input: AdcInput) -> Option<u16> {
+    if let Some(stalled) = sar.stalled {
+        // Read the stalled conversion out so the driver lets go of its
+        // channel. Whatever it holds may predate this burst's power on, so
+        // run it again and drop the value.
+        restart_conversion();
+        read_pin(&mut sar.adc, pins, stalled)?;
+        sar.stalled = None;
+    }
+    let value = read_pin(&mut sar.adc, pins, input);
+    if value.is_none() {
+        sar.stalled = Some(input);
+        if !ADC_STALL_LOGGED.swap(true, Ordering::Relaxed) {
+            esp_println::println!("input: adc conversion timed out");
+        }
+    }
+    value
+}
+
+/// Starts the last conversion esp-hal set up once more, for one that
+/// stalled. esp-hal writes the channel and attenuation only when it starts
+/// a conversion, and it has refused every start since the stall, so they
+/// still name the stalled pin.
+fn restart_conversion() {
+    let regs = APB_SARADC::regs();
+    regs.int_clr().write(|w| w.adc1_done().clear_bit_by_one());
+    regs.onetime_sample()
+        .modify(|_, w| w.onetime_start().clear_bit());
+    esp_hal::delay::Delay::new().delay_micros(ADC_RESTART_GAP_US);
+    regs.onetime_sample()
+        .modify(|_, w| w.onetime_start().set_bit());
+}
+
+fn read_pin(adc: &mut BoardAdcDriver, pins: &mut InputPins, input: AdcInput) -> Option<u16> {
+    match input {
+        AdcInput::Nav => read_adc_blocking(adc, &mut pins.nav_pin),
+        AdcInput::Page => read_adc_blocking(adc, &mut pins.page_pin),
+        #[cfg(not(feature = "device-x3"))]
+        AdcInput::Battery => read_adc_blocking(adc, &mut pins.aux_pin),
+    }
 }
 
 /// Runs one conversion and spins until it is done, since a timer round trip
-/// costs more than the conversion. The caller has powered the front end.
-/// Returns `None` if the ADC has not finished after
-/// [`ADC_CONVERSION_TIMEOUT_US`].
+/// costs more than the conversion. Returns `None` if the ADC has not
+/// finished after [`ADC_CONVERSION_TIMEOUT_US`]; [`convert`] then owns the
+/// recovery.
 fn read_adc_blocking<P, CS>(
     adc: &mut BoardAdcDriver,
     pin: &mut AdcPin<P, BoardAdc, CS>,
@@ -624,12 +691,7 @@ where
         match adc.read_oneshot(pin) {
             Ok(value) => return Some(value),
             Err(nb::Error::WouldBlock) if !timed_out => core::hint::spin_loop(),
-            Err(_) => {
-                if !ADC_STALL_LOGGED.swap(true, Ordering::Relaxed) {
-                    esp_println::println!("input: adc conversion timed out");
-                }
-                return None;
-            }
+            Err(_) => return None,
         }
     }
 }

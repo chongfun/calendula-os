@@ -405,7 +405,10 @@ through every light sleep. A Wi-Fi session hands it to the hardware state
 machine instead, so the radio's own use of the SAR is not blocked. The task
 spins for each conversion, which takes less time than a timer round trip, and
 gives up after 500 us. If a ladder read times out, the task treats it as no
-button.
+button. The X4's five battery conversions share one burst, and if one times
+out the task keeps the last battery sample. esp-hal 1.1.1 refuses every other
+channel until a stalled conversion's result is read, so the next conversion
+first starts the stalled one again and reads it out, dropping the value.
 
 Light sleep pauses the SYSTIMER backing `embassy_time::Instant` and the TIMG0
 RTOS alarm. After waking, the hook measures RTC elapsed microseconds, advances
