@@ -4283,6 +4283,9 @@ pub struct XhtmlBlockStreamParser {
     pre_depth: u8,
     /// The preformatted line in hand holds something other than spacing.
     pre_line_open: bool,
+    /// Leading preformatted spaces buffered before any non-space character
+    /// or line break confirms the line.
+    pre_leading_spaces: u16,
     /// Immediately inside an opening `<pre>` tag where the first newline is
     /// discarded per HTML parsing rules.
     pre_strip_leading_newline: bool,
@@ -4428,6 +4431,7 @@ impl XhtmlBlockStreamParser {
             sup_depth: 0,
             pre_depth: 0,
             pre_line_open: false,
+            pre_leading_spaces: 0,
             pre_strip_leading_newline: false,
             pre_after_cr: false,
             pre_after_space: false,
@@ -5047,9 +5051,13 @@ impl XhtmlBlockStreamParser {
             .element_depth
             .checked_add(1)
             .ok_or(XhtmlError::NestingTooDeep)?;
-        let italic = style.italic();
+        let italic = style
+            .italic()
+            .filter(|&wanted| wanted != (self.italic_depth > 0));
         // A heading keeps the reader's own weight.
-        let bold = style.bold().filter(|bold| *bold || !heading);
+        let bold = style
+            .bold()
+            .filter(|&wanted| (wanted || !heading) && wanted != (self.bold_depth > 0));
         let white_space = own
             .white_space
             .filter(|wanted| *wanted != self.white_space());
@@ -5094,6 +5102,9 @@ impl XhtmlBlockStreamParser {
             self.pre_strip_leading_newline = is_pre && white_space != Some(CssWhiteSpace::Normal);
             self.pre_after_cr = false;
             self.pre_after_space = false;
+            if white_space != Some(CssWhiteSpace::Pre) {
+                self.pre_leading_spaces = 0;
+            }
         }
         if let Some(unindented) = unindented {
             self.unindented = unindented;
@@ -5144,10 +5155,11 @@ impl XhtmlBlockStreamParser {
             self.visibility_hidden = frame.visibility_hidden;
             if frame.depth == self.element_depth && frame.scene_end != SceneEnd::None {
                 if frame.scene_end == SceneEnd::EmptyInset {
+                    self.scene_margin_before = false;
                     self.opened_scene_before = true;
-                    self.opened_scene_after = true;
+                } else {
+                    self.closed_scene_after = true;
                 }
-                self.closed_scene_after = true;
                 self.margins_changed = true;
             }
         }
@@ -5214,6 +5226,7 @@ impl XhtmlBlockStreamParser {
         {
             if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
                 self.block.clear();
+                self.pre_leading_spaces = 0;
                 self.deferred_star_runs_len = 0;
             }
             self.flush(sink)?;
@@ -5240,6 +5253,7 @@ impl XhtmlBlockStreamParser {
             if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
                 // Spacing before the end tag is not a line.
                 self.block.clear();
+                self.pre_leading_spaces = 0;
                 self.deferred_star_runs_len = 0;
             }
             // Flush before the element's spacing is put back, so its last
@@ -5545,6 +5559,7 @@ impl XhtmlBlockStreamParser {
                     self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
                     self.flush_deferred_star_runs(sink)?;
+                    self.flush_pre_leading_spaces(sink)?;
                     self.pre_line_open = true;
                     self.pre_strip_leading_newline = false;
                     self.pre_after_space = false;
@@ -5557,20 +5572,26 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
+    fn flush_pre_leading_spaces(
+        &mut self,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        let count = core::mem::take(&mut self.pre_leading_spaces);
+        for _ in 0..count {
+            let _ = self.push_text_char(NO_BREAK_SPACE, sink)?;
+        }
+        Ok(())
+    }
+
     fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.pre_strip_leading_newline = false;
         let after_space = self.pre_after_space;
-        let ch = if !self.pre_line_open || after_space {
-            NO_BREAK_SPACE
-        } else {
-            ' '
-        };
-        if self.block.len() + ch.len_utf8() > self.block.capacity() {
-            self.para_stars = PARA_STARS_NONE;
-            self.before_text(sink)?;
-            self.flush_deferred_star_runs(sink)?;
-        }
         self.pre_after_space = true;
+        if !self.pre_line_open {
+            self.pre_leading_spaces = self.pre_leading_spaces.saturating_add(1);
+            return Ok(());
+        }
+        let ch = if after_space { NO_BREAK_SPACE } else { ' ' };
         let _ = self.push_text_char(ch, sink)?;
         Ok(())
     }
@@ -5580,7 +5601,7 @@ impl XhtmlBlockStreamParser {
     /// in (or opening a CSS-preformatted element) is kept as a line holding
     /// one no-break space, which the layout does not drop.
     fn end_pre_line(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if self.pre_strip_leading_newline && self.block.is_empty() {
+        if self.pre_strip_leading_newline && self.block.is_empty() && self.pre_leading_spaces == 0 {
             self.pre_strip_leading_newline = false;
             return Ok(());
         }
@@ -5589,7 +5610,9 @@ impl XhtmlBlockStreamParser {
             self.para_stars = PARA_STARS_NONE;
             self.before_text(sink)?;
             self.flush_deferred_star_runs(sink)?;
-            if self.block.is_empty() && !self.pre_after_space {
+            if self.pre_leading_spaces > 0 {
+                self.flush_pre_leading_spaces(sink)?;
+            } else if self.block.is_empty() && !self.pre_after_space {
                 // A truly blank line has no characters yet; one no-break space keeps it.
                 self.deferred_star_runs_len = 0;
                 let _ = self.block.push(NO_BREAK_SPACE);
@@ -5614,6 +5637,7 @@ impl XhtmlBlockStreamParser {
         }
         self.float_left_block = false;
         self.pre_line_open = false;
+        self.pre_leading_spaces = 0;
         self.pre_strip_leading_newline = false;
         self.pre_after_space = false;
         self.paragraph_open = false;
@@ -5666,10 +5690,19 @@ impl XhtmlBlockStreamParser {
     /// one space, so the space stays before the image rather than moving
     /// after it, as it would between two styled runs.
     fn end_run_before_image(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open && !self.block.is_empty()
-        {
-            let run = self.run();
-            return flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset);
+        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
+            if self.pre_leading_spaces > 0 {
+                self.flush_pre_leading_spaces(sink)?;
+            }
+            if !self.block.is_empty() {
+                let run = self.run();
+                return flush_sink_block_continue(
+                    &mut self.block,
+                    run,
+                    sink,
+                    &mut self.stream_offset,
+                );
+            }
         }
         if !self.block.as_str().trim_matches(is_html_space).is_empty() {
             return self.flush_continue(sink);
@@ -8186,6 +8219,8 @@ impl CssTokens<'_> {
             milli = -milli;
         }
         let mut exponent = false;
+        let mut exp_neg = false;
+        let mut exp_val = 0i32;
         let mut ahead = self.input.clone();
         if matches!(ahead.next(), Some('e' | 'E')) {
             let (sign, digit) = ahead.peek2();
@@ -8195,14 +8230,36 @@ impl CssTokens<'_> {
                 None => false,
             };
             if exponent {
+                exp_neg = sign == Some('-');
                 if matches!(sign, Some('+' | '-')) {
                     ahead.next();
                 }
                 self.input = ahead;
-                while self.input.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                while let Some(ch) = self.input.peek().filter(|ch| ch.is_ascii_digit()) {
+                    exp_val = exp_val
+                        .saturating_mul(10)
+                        .saturating_add(ch.to_digit(10).unwrap_or(0) as i32);
                     self.input.next();
                 }
             }
+        }
+        if exponent && milli != 0 {
+            let steps = exp_val.min(12);
+            let orig = milli;
+            let mut scaled = i64::from(milli);
+            if exp_neg {
+                for _ in 0..steps {
+                    scaled /= 10;
+                }
+                if scaled == 0 {
+                    scaled = if orig < 0 { -1 } else { 1 };
+                }
+            } else {
+                for _ in 0..steps {
+                    scaled = scaled.saturating_mul(10);
+                }
+            }
+            milli = scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
         let (first, second) = self.input.peek2();
         let third = self.input.clone().nth(2);
@@ -8241,7 +8298,7 @@ impl CssTokens<'_> {
             unit = match unit {
                 CssUnit::None if milli == 0 => CssUnit::None,
                 CssUnit::None | CssUnit::Unknown => CssUnit::Unknown,
-                _ => CssUnit::Other,
+                other => other,
             };
         }
         CssNumber { milli, unit }
@@ -11255,42 +11312,71 @@ mod tests {
         let found = styled_paragraphs(
             ".indent { text-indent: 0; text-indent: 1e0 } \
              .zero { text-indent: 2em; text-indent: 0e0 } \
+             .tiny { text-indent: 2em; text-indent: 1e-10em } \
              .margin { margin-top: 2em; margin-top: 1e0 } \
+             .exp-px { margin-top: 2e1px } \
+             .exp-em { margin-top: 2e-1em } \
              .weight { font-weight: bold; font-weight: 7e2 }",
             "<p class=\"indent\">I</p>\
              <p class=\"zero\">Z</p>\
+             <p class=\"tiny\">T</p>\
              <p class=\"margin\">M</p>\
+             <p class=\"exp-px\">PX</p>\
+             <p class=\"exp-em\">EM</p>\
              <p class=\"weight\">W</p>",
         );
-        assert_eq!(texts(&found), ["I", "Z", "* * *", "M", "W"]);
+        assert_eq!(
+            texts(&found),
+            ["I", "Z", "T", "* * *", "M", "PX", "EM", "W"]
+        );
         assert!(found[0].unindented);
         assert!(found[1].unindented);
-        assert_eq!(found[4].style, FontStyle::Bold);
+        assert!(!found[2].unindented);
+        assert_eq!(found[7].style, FontStyle::Bold);
+
+        let exp_scene = styled_paragraphs(
+            ".exp-scene { margin-top: 2e1px }",
+            "<p>A</p><p class=\"exp-scene\">B</p>",
+        );
+        assert_eq!(texts(&exp_scene), ["A", "* * *", "B"]);
     }
 
     #[test]
     fn typographic_space_entities_are_not_css_whitespace() {
-        let found = styled_paragraphs(
-            "p.sheet { display:none&emsp; } p.num { display:none&#8195; }",
-            "<style>.snbsp { display:none&nbsp; } .semsp { display:none&emsp; }</style>\
-             <p style=\"display:none&emsp;\">InlineNamed</p>\
-             <p style=\"display:none&#8195;\">InlineNum</p>\
-             <p class=\"sheet\">SheetNamed</p>\
-             <p class=\"num\">SheetNum</p>\
-             <p class=\"snbsp\">StyleNbsp</p>\
-             <p class=\"semsp\">StyleEmsp</p>",
+        let xhtml = concat!(
+            "<html><head><style>",
+            ".snbsp { display:none&nbsp; } .semsp { display:none&emsp; } ",
+            ".ctl { font-style: italic }",
+            "</style></head><body>",
+            "<p class=\"ctl\">Control</p>",
+            "<p style=\"display:none&emsp;\">InlineNamed</p>",
+            "<p style=\"display:none&#8195;\">InlineNum</p>",
+            "<p class=\"snbsp\">StyleNbsp</p>",
+            "<p class=\"semsp\">StyleEmsp</p>",
+            "</body></html>",
         );
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        let mut sink = ParagraphSink::default();
+        xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut sink).expect("parses");
         assert_eq!(
-            texts(&found),
+            texts(&sink.done),
             [
+                "Control",
                 "InlineNamed",
                 "InlineNum",
-                "SheetNamed",
-                "SheetNum",
                 "StyleNbsp",
                 "StyleEmsp",
             ]
         );
+        assert_eq!(sink.done[0].style, FontStyle::Italic);
+
+        let sheet_found = styled_paragraphs(
+            "p.sheet { display:none&emsp; } p.num { display:none&#8195; }",
+            "<p class=\"sheet\">SheetNamed</p><p class=\"num\">SheetNum</p>",
+        );
+        assert_eq!(texts(&sheet_found), ["SheetNamed", "SheetNum"]);
     }
 
     #[test]
@@ -11384,25 +11470,32 @@ mod tests {
                 run("next", FontStyle::Regular, TextAlign::Justify),
             ]
         );
-        // With every frame taken by italic, a bold element inside changes
-        // nothing, and its end tag puts back nothing it did not take.
+        // With every frame taken by alternating italic/normal changes, a bold
+        // element inside changes nothing, and its end tag puts back nothing
+        // it did not take.
+        let alt_css =
+            ".i { font-style: italic } .n { font-style: normal } .b { font-weight: bold }";
         let mut body = std::string::String::from("<p>");
-        for _ in 0..ELEMENT_FRAMES {
-            body.push_str("<span class=\"i\">x</span><span class=\"i\">");
+        for k in 0..ELEMENT_FRAMES {
+            let class = if k % 2 == 0 { "i" } else { "n" };
+            body.push_str(&std::format!(
+                "<span class=\"{class}\">x</span><span class=\"{class}\">"
+            ));
         }
         body.push_str("<span class=\"b\">deep</span>");
         for _ in 0..ELEMENT_FRAMES {
             body.push_str("</span>");
         }
         body.push_str("out</p>");
-        let found = styled_runs(css, &body);
-        assert_eq!(
-            found.last(),
-            Some(&run("out", FontStyle::Regular, TextAlign::Justify))
-        );
+        let found = styled_runs(alt_css, &body);
+        assert!(found
+            .last()
+            .is_some_and(|(text, style, align)| text.ends_with("out")
+                && *style == FontStyle::Regular
+                && *align == TextAlign::Justify));
         assert!(found
             .iter()
-            .all(|(_, style, _)| *style != FontStyle::BoldItalic));
+            .all(|(_, style, _)| !matches!(style, FontStyle::Bold | FontStyle::BoldItalic)));
     }
 
     #[test]
@@ -12713,7 +12806,7 @@ mod tests {
 
     #[test]
     fn ninth_nested_visibility_change_returns_nesting_too_deep() {
-        let xhtml = concat!(
+        let redundant = concat!(
             "<body>",
             "<span style=\"font-style:italic\">",
             "<span style=\"font-style:italic\">",
@@ -12723,6 +12816,22 @@ mod tests {
             "<span style=\"font-style:italic\">",
             "<span style=\"font-style:italic\">",
             "<span style=\"font-style:italic\">",
+            "<span style=\"visibility:hidden\">Hidden</span>Visible",
+            "</span></span></span></span></span></span></span></span>",
+            "<p>After</p></body>",
+        );
+        assert_eq!(texts(&paragraphs(redundant)), ["Visible", "After"]);
+
+        let xhtml = concat!(
+            "<body>",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
             "<span style=\"visibility:hidden\">Hidden</span>",
             "</span></span></span></span></span></span></span></span>",
             "<p>After</p></body>",
@@ -13503,6 +13612,40 @@ mod tests {
             )),
             ["Before.", "* * *", "\u{a0}", "Next"]
         );
+
+        let spaces_200 = " ".repeat(200);
+        let overfull_pre = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}</p><p>After.</p>"
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &overfull_pre)),
+            ["Before.", "* * *", "After."]
+        );
+        let trailing_overfull = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}</p>"
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &trailing_overfull)),
+            ["Before."]
+        );
+        let leading_overfull_with_text = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}X</p>"
+        );
+        let mut expected_indented = std::string::String::new();
+        for _ in 0..200 {
+            expected_indented.push('\u{a0}');
+        }
+        expected_indented.push('X');
+        assert_eq!(
+            texts(&styled_paragraphs("", &leading_overfull_with_text)),
+            ["Before.", "* * *", expected_indented.as_str()]
+        );
+
+        let empty_inset_after_top = styled_paragraphs(
+            "",
+            "<p style=\"margin-top:2em\">A</p><p style=\"margin:2em\"></p><p>B</p>",
+        );
+        assert_eq!(texts(&empty_inset_after_top), ["A", "* * *", "B"]);
     }
 
     #[test]

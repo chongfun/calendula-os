@@ -1784,3 +1784,43 @@ fn whitespace_only_preformatted_blocks_do_not_produce_phantom_scene_breaks() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn overwide_ideographic_preformatted_line_advances_anchor_by_source_bytes() {
+    let ideographic_prefix = "\u{3000}".repeat(20);
+    let body = format!("<pre>{ideographic_prefix}{}</pre>", "X".repeat(80));
+    let epub = epub_with_files("IdeographicAnchorWrap", &[("", &body)], &[], 65);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        let store = &*device.store;
+        assert!(store.block_count() >= 2, "{when}: expected wrap");
+        let first_len = store.block_text(0).len();
+        let nbsp_count = store
+            .block_text(0)
+            .chars()
+            .filter(|&ch| ch == '\u{00A0}')
+            .count();
+        assert_eq!(nbsp_count, 20, "{when}: ideographic spaces kept as NBSP");
+        let offset0 = store.block_offset(0).expect("block 0");
+        let offset1 = store.block_offset(1).expect("block 1");
+        // Each U+3000 is 3 source bytes vs 2 normalized NBSP bytes.
+        assert_eq!(
+            offset1 - offset0,
+            (first_len + nbsp_count) as u32,
+            "{when}: second wrapped line anchor must advance by source bytes"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

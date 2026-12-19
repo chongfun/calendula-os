@@ -5707,12 +5707,9 @@ fn push_styled_preview_fragment<
     let mut normalized = String::<MAX_READER_BLOCK_TEXT>::new();
     // A book with images writes image tokens into its lines, so its own
     // text loses the mark a token starts with.
-    let (starts_with_space, ends_with_space) = push_normalized_decoded(
-        text,
-        &mut normalized,
-        sink.library.book_has_images(),
-        preformatted,
-    );
+    let drop_object_marks = sink.library.book_has_images();
+    let (starts_with_space, ends_with_space) =
+        push_normalized_decoded(text, &mut normalized, drop_object_marks, preformatted);
     trim_trailing_space(&mut normalized);
     // An empty run (`</p>` after a style run, or a fragment whose only bytes
     // were dropped control characters) is not a rejected boilerplate paragraph:
@@ -5803,11 +5800,23 @@ fn push_styled_preview_fragment<
     // text break only where a word is wider than the whole line.
     let justified_body = matches!(role, TextRole::Body) && align == TextAlign::Justify;
     let mut first_word = true;
+    let mut raw_rest = if preformatted { text } else { "" };
     let mut words = normalized.split_ascii_whitespace().peekable();
     while let Some(word) = words.next() {
+        let mut raw_piece = if preformatted {
+            raw_rest = skip_normalized_spaces(raw_rest, drop_object_marks, true);
+            raw_rest
+        } else {
+            ""
+        };
         if word.chars().all(|ch| ch == SOFT_HYPHEN) {
             if !first_word || starts_with_space {
                 sink.pending_space = true;
+            }
+            if preformatted {
+                let consumed =
+                    source_bytes_for_normalized(raw_piece, drop_object_marks, true, word.len());
+                raw_rest = raw_piece.get(consumed..).unwrap_or("");
             }
             first_word = false;
             continue;
@@ -5831,7 +5840,7 @@ fn push_styled_preview_fragment<
         let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
         let mut leading_space = !sink.line.is_empty() && !attach && spaced;
         let mut piece = word;
-        while let Placement::Continue(rest) = place_word_piece(
+        while let Placement::Continue(rest, next_raw) = place_word_piece(
             sink,
             piece,
             WordPlacement {
@@ -5841,13 +5850,20 @@ fn push_styled_preview_fragment<
                 leading_space,
                 may_hyphenate,
                 preformatted,
+                raw_piece,
                 x,
                 indent,
                 max_x,
             },
         ) {
             piece = rest;
+            raw_piece = next_raw;
             leading_space = false;
+        }
+        if preformatted {
+            let consumed =
+                source_bytes_for_normalized(raw_piece, drop_object_marks, true, piece.len());
+            raw_rest = raw_piece.get(consumed..).unwrap_or("");
         }
         if sink.dropping_paragraph {
             break;
@@ -5878,17 +5894,18 @@ const HEAD_WIDTH_SLOTS: usize = 64;
 /// whole piece after a line break) still waiting for the next line.
 enum Placement<'w> {
     Done,
-    Continue(&'w str),
+    Continue(&'w str, &'w str),
 }
 
 #[derive(Clone, Copy)]
-struct WordPlacement {
+struct WordPlacement<'w> {
     style: FontStyle,
     role: TextRole,
     align: TextAlign,
     leading_space: bool,
     may_hyphenate: bool,
     preformatted: bool,
+    raw_piece: &'w str,
     x: i16,
     indent: i16,
     max_x: i16,
@@ -5910,7 +5927,7 @@ fn place_word_piece<
 >(
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     piece: &'w str,
-    placement: WordPlacement,
+    placement: WordPlacement<'w>,
 ) -> Placement<'w>
 where
     D: embedded_sdmmc::BlockDevice,
@@ -5923,6 +5940,7 @@ where
         leading_space,
         may_hyphenate,
         preformatted,
+        raw_piece,
         x,
         indent,
         max_x,
@@ -5942,8 +5960,10 @@ where
         if line_was_empty {
             if preformatted {
                 sink.window.clear();
-                if let Some(rest) = split_preformatted_piece(sink, piece, placement, x_eff, limit) {
-                    return Placement::Continue(rest);
+                if let Some((rest, next_raw)) =
+                    split_preformatted_piece(sink, piece, placement, x_eff, limit)
+                {
+                    return Placement::Continue(rest, next_raw);
                 }
             }
             return Placement::Done;
@@ -5953,7 +5973,7 @@ where
         if sink.dropping_paragraph {
             return Placement::Done;
         }
-        return Placement::Continue(piece);
+        return Placement::Continue(piece, raw_piece);
     }
     let mut measure = String::<MAX_READER_BLOCK_TEXT>::new();
     let windowed = sink.window.keeps(role, align);
@@ -5969,7 +5989,17 @@ where
     // first line flushes (as a non-end block) this goes false and the
     // continuation lines wrap at the full width.
     if sink.line_ink_width() + x_eff <= limit {
-        sink.note_word_placed(piece.len(), true, line_was_empty);
+        let src_len = if preformatted && !raw_piece.starts_with(piece) {
+            source_bytes_for_normalized(
+                raw_piece,
+                sink.library.book_has_images(),
+                true,
+                piece.len(),
+            )
+        } else {
+            piece.len()
+        };
+        sink.note_word_placed(src_len, true, line_was_empty);
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = style;
@@ -6005,13 +6035,15 @@ where
             if sink.dropping_paragraph {
                 return Placement::Done;
             }
-            return Placement::Continue(rest);
+            return Placement::Continue(rest, raw_piece);
         }
     }
     if line_was_empty {
         if preformatted {
-            if let Some(rest) = split_preformatted_piece(sink, piece, placement, x_eff, limit) {
-                return Placement::Continue(rest);
+            if let Some((rest, next_raw)) =
+                split_preformatted_piece(sink, piece, placement, x_eff, limit)
+            {
+                return Placement::Continue(rest, next_raw);
             }
         }
         // Wider than any line and unbreakable: it overflows, as before.
@@ -6023,7 +6055,17 @@ where
             let _ = measure.push_str(sink.line.as_str());
             sink.push_line_ink_str(measure.as_str());
         }
-        sink.note_word_placed(piece.len(), true, true);
+        let src_len = if preformatted && !raw_piece.starts_with(piece) {
+            source_bytes_for_normalized(
+                raw_piece,
+                sink.library.book_has_images(),
+                true,
+                piece.len(),
+            )
+        } else {
+            piece.len()
+        };
+        sink.note_word_placed(src_len, true, true);
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = style;
@@ -6035,7 +6077,7 @@ where
     if sink.dropping_paragraph {
         return Placement::Done;
     }
-    Placement::Continue(piece)
+    Placement::Continue(piece, raw_piece)
 }
 
 fn continues_unspaced_word(line: &str, piece: &str, leading_space: bool) -> bool {
@@ -6115,7 +6157,7 @@ fn split_word_at_line_end<
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     piece: &'w str,
     kept_len: usize,
-    placement: WordPlacement,
+    placement: WordPlacement<'w>,
     x_eff: i16,
     limit: i16,
 ) -> Option<&'w str>
@@ -6232,10 +6274,10 @@ fn split_preformatted_piece<
 >(
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     piece: &'w str,
-    placement: WordPlacement,
+    placement: WordPlacement<'w>,
     x_eff: i16,
     limit: i16,
-) -> Option<&'w str>
+) -> Option<(&'w str, &'w str)>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -6275,7 +6317,17 @@ where
         false,
     )
     .ok()?;
-    sink.note_word_placed(split_at, false, true);
+    let src_split = if placement.raw_piece.starts_with(&piece[..split_at]) {
+        split_at
+    } else {
+        source_bytes_for_normalized(
+            placement.raw_piece,
+            sink.library.book_has_images(),
+            true,
+            split_at,
+        )
+    };
+    sink.note_word_placed(src_split, false, true);
     sink.line_role = placement.role;
     sink.line_align = placement.align;
     sink.line_style = placement.style;
@@ -6283,7 +6335,10 @@ where
     sink.line_mid_word = true;
     sink.window.clear();
     wrap_line(sink);
-    Some(&piece[split_at..])
+    Some((
+        &piece[split_at..],
+        placement.raw_piece.get(src_split..).unwrap_or(""),
+    ))
 }
 
 fn append_styled_word<const N: usize>(
@@ -7093,6 +7148,71 @@ fn is_decorative_separator(text: &str) -> bool {
 /// Collapse ASCII whitespace and drop control and invisible format characters.
 /// Entities were already decoded by the XHTML parser; decoding again here
 /// turned literal text such as `&lt;` (from `&amp;lt;`) into markup characters.
+fn skip_normalized_spaces(raw: &str, drop_object_marks: bool, preformatted: bool) -> &str {
+    for (idx, raw_ch) in raw.char_indices() {
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
+        if (drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK)
+            || ch.is_ascii_whitespace()
+            || ((ch.is_ascii_control() || proto::text::is_invisible_format_char(ch))
+                && ch != SOFT_HYPHEN)
+        {
+            continue;
+        }
+        return &raw[idx..];
+    }
+    ""
+}
+
+fn source_bytes_for_normalized(
+    raw: &str,
+    drop_object_marks: bool,
+    preformatted: bool,
+    norm_len: usize,
+) -> usize {
+    if norm_len == 0 {
+        return 0;
+    }
+    let mut emitted = 0usize;
+    for (idx, raw_ch) in raw.char_indices() {
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
+        if drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK {
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            return idx;
+        }
+        if ch == SOFT_HYPHEN {
+            emitted += ch.len_utf8();
+        } else if ch.is_ascii_control() || proto::text::is_invisible_format_char(ch) {
+            continue;
+        } else if ch as u32 <= u16::MAX as u32 {
+            emitted += ch.len_utf8();
+        } else {
+            emitted += 1;
+        }
+        if emitted >= norm_len {
+            return idx + raw_ch.len_utf8();
+        }
+    }
+    raw.len()
+}
+
 fn push_normalized_decoded<const N: usize>(
     text: &str,
     out: &mut String<N>,

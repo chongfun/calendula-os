@@ -1238,7 +1238,8 @@ placeholder glyph in those slots need rebuilding to use the fallback.
 The reader marks a raised digit with `RAISED_DIGIT_OFFSET` in place of a
 pack offset, and the draw path blits the built-in bitmap for it. Text inside
 `pre` keeps its line breaks and spacing. Each source line is a paragraph of
-its own, left aligned, with no first-line indent. A space that opens a line or
+its own, left aligned by default (inherited alignment such as `right` is
+preserved, while `justify` becomes `left` for literal lines), with no first-line indent. A space that opens a line or
 follows another space is stored as a no-break space, which the layout neither
 collapses nor breaks at, and a tab is four spaces. A line wider than the page
 wraps at its spaces as prose does. It is not clipped, because a clipped line
