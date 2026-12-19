@@ -44,7 +44,7 @@ impl CssStyle {
         (self.0 >> shift) & mask
     }
 
-    const fn is_important(self, (_, _, imp): (u32, u32, u32)) -> bool {
+    fn is_important(self, (_, _, imp): (u32, u32, u32)) -> bool {
         (self.0 >> imp) & 1 != 0
     }
 
@@ -170,21 +170,6 @@ impl CssStyle {
             };
             self.set_prop(field, value, important);
         }
-    }
-
-    /// This style as a rule for a bare tag gives it. Such a rule is the
-    /// book's default for every element of the tag, so it neither takes the
-    /// indent away nor makes a scene break.
-    fn as_tag_default(mut self) -> CssStyle {
-        if self.unindented() == Some(true) {
-            self.set_prop(UNINDENTED, 0, false);
-        }
-        for side in [MARGIN_BEFORE, MARGIN_AFTER] {
-            if self.margin(side) == Some(CssMargin::Scene) {
-                self.set_prop(side, 2, false);
-            }
-        }
-        self
     }
 
     fn to_bytes(self) -> [u8; 4] {
@@ -376,8 +361,10 @@ struct SheetState {
     at_rule: bool,
     /// Open `{` in a skipped block, or nested inside a declaration block.
     depth: u8,
-    /// Open `(` and `[`.
-    nested: u8,
+    /// Stacked 2-bit delimiters (`1 = '('`, `2 = '['`, `3 = '{'`) inside
+    /// component values such as `fn(...)` or `[...]`.
+    val_delims: u32,
+    val_delim_len: u8,
     selector_len: u8,
     selector_long: bool,
     pending_len: u8,
@@ -423,6 +410,7 @@ pub struct CssRules<'a> {
     into_own: bool,
     just_loaded: bool,
     preserve_linked: bool,
+    own_overflowed: bool,
     sheet: SheetState,
 }
 
@@ -452,6 +440,7 @@ impl<'a> CssRules<'a> {
             into_own: true,
             just_loaded: false,
             preserve_linked: false,
+            own_overflowed: false,
             sheet: SheetState::default(),
         };
         if usize::from(state.linked) <= rules.capacity() {
@@ -508,6 +497,7 @@ impl<'a> CssRules<'a> {
         self.wanted = false;
         self.into_own = true;
         self.preserve_linked = core::mem::take(&mut self.just_loaded) || !reload;
+        self.own_overflowed = false;
         self.sheet = SheetState::default();
     }
 
@@ -517,22 +507,24 @@ impl<'a> CssRules<'a> {
             return;
         }
         self.link_hash = Fnv(self.link_hash).bytes(href.as_bytes()).byte(0xFF).0;
+        let ordinal = self.link_count;
         self.link_count = self.link_count.saturating_add(1);
         let start = self.work() + SELECTOR_BYTES + PENDING_BYTES + DECLARATION_BYTES;
         let at = start + usize::from(self.links_len);
-        let end = at + 1 + href.len();
+        let end = at + 2 + href.len();
         let (Ok(len), true) = (
             u8::try_from(href.len()),
-            end <= start + LINK_BYTES && usize::from(self.link_count) <= MAX_STYLESHEET_LINKS,
+            end <= start + LINK_BYTES && usize::from(ordinal) < MAX_STYLESHEET_LINKS,
         ) else {
             return;
         };
         let Some(slot) = self.buf.get_mut(at..end) else {
             return;
         };
-        slot[0] = len;
-        slot[1..].copy_from_slice(href.as_bytes());
-        self.links_len += 1 + u16::from(len);
+        slot[0] = ordinal;
+        slot[1] = len;
+        slot[2..].copy_from_slice(href.as_bytes());
+        self.links_len += 2 + u16::from(len);
     }
 
     /// The chapter's body starts, so every link has been named. `false`
@@ -541,6 +533,25 @@ impl<'a> CssRules<'a> {
     /// has been pushed (`may_restart`). Otherwise the chapter goes on
     /// without linked rules.
     pub fn begin_body(&mut self, may_restart: bool) -> bool {
+        if self.link_count == 0 && self.own_overflowed && self.linked > 0 && !self.preserve_linked {
+            if may_restart && self.reload {
+                // Reclaim inactive linked-rule storage only once `<head>` links
+                // are known absent so leading `<style>` blocks do not discard
+                // linked sheets shared with the previous chapter.
+                self.linked = 0;
+                self.linked_order = LINKED_SLOT_START;
+                self.source = 0;
+                self.own = 0;
+                self.own_seq = 0;
+                self.own_overflowed = false;
+                self.active = false;
+                self.wanted = true;
+                return false;
+            }
+            self.active = false;
+            self.wanted = false;
+            return true;
+        }
         self.active = self.link_count > 0 && self.source == self.link_hash;
         self.wanted = self.link_count > 0 && !self.active && may_restart && self.reload;
         !self.wanted
@@ -557,11 +568,22 @@ impl<'a> CssRules<'a> {
         let staged = self.buf.get(start..start + usize::from(self.links_len))?;
         let mut rest = staged;
         for _ in 0..index {
-            let len = usize::from(*rest.first()?);
-            rest = rest.get(1 + len..)?;
+            let len = usize::from(*rest.get(1)?);
+            rest = rest.get(2 + len..)?;
         }
-        let len = usize::from(*rest.first()?);
-        core::str::from_utf8(rest.get(1..1 + len)?).ok()
+        let len = usize::from(*rest.get(1)?);
+        core::str::from_utf8(rest.get(2..2 + len)?).ok()
+    }
+
+    fn linked_slot(&self, index: usize) -> Option<u8> {
+        let start = self.work() + SELECTOR_BYTES + PENDING_BYTES + DECLARATION_BYTES;
+        let staged = self.buf.get(start..start + usize::from(self.links_len))?;
+        let mut rest = staged;
+        for _ in 0..index {
+            let len = usize::from(*rest.get(1)?);
+            rest = rest.get(2 + len..)?;
+        }
+        rest.first().copied()
     }
 
     /// Empties the table for the stylesheets the chapter links. Feed each
@@ -576,6 +598,7 @@ impl<'a> CssRules<'a> {
         self.into_own = false;
         self.just_loaded = false;
         self.preserve_linked = false;
+        self.own_overflowed = false;
         self.sheet = SheetState::default();
     }
 
@@ -583,7 +606,12 @@ impl<'a> CssRules<'a> {
     /// earlier links still leave later ones in their head position relative to
     /// inline `<style>` elements.
     pub fn begin_linked_sheet(&mut self, index: usize) {
-        let slot = (index.min(MAX_STYLESHEET_LINKS - 1) * 2 + 1) as u16;
+        let ordinal = self
+            .linked_slot(index)
+            .map(usize::from)
+            .unwrap_or(index)
+            .min(MAX_STYLESHEET_LINKS - 1);
+        let slot = (ordinal * 2 + 1) as u16;
         self.linked_order = slot << 12;
     }
 
@@ -591,9 +619,14 @@ impl<'a> CssRules<'a> {
     /// stylesheet that was missing or unreadable leaves them short, and
     /// they are still this chapter's: it is not looked for again.
     pub fn finish_load(&mut self) {
-        self.source = self.link_hash;
+        self.source = if self.link_count > 0 {
+            self.link_hash
+        } else {
+            0
+        };
         self.into_own = true;
         self.just_loaded = true;
+        self.own_overflowed = false;
         self.sheet = SheetState::default();
     }
 
@@ -849,9 +882,55 @@ impl<'a> CssRules<'a> {
         }
     }
 
+    fn push_delim(&mut self, kind: u32) -> bool {
+        if self.sheet.val_delim_len >= 16 {
+            return false;
+        }
+        let shift = u32::from(self.sheet.val_delim_len) * 2;
+        self.sheet.val_delims = (self.sheet.val_delims & !(0b11 << shift)) | (kind << shift);
+        self.sheet.val_delim_len += 1;
+        true
+    }
+
+    fn top_delim(&self) -> u32 {
+        self.sheet.val_delim_len.checked_sub(1).map_or(0, |top| {
+            (self.sheet.val_delims >> (u32::from(top) * 2)) & 0b11
+        })
+    }
+
+    fn pop_delim(&mut self) {
+        self.sheet.val_delim_len = self.sheet.val_delim_len.saturating_sub(1);
+    }
+
+    fn clear_delims(&mut self) {
+        self.sheet.val_delims = 0;
+        self.sheet.val_delim_len = 0;
+    }
+
+    fn advance_delim(&mut self, byte: u8) -> bool {
+        match byte {
+            b'(' => self.push_delim(1),
+            b'[' => self.push_delim(2),
+            b'{' => self.push_delim(3),
+            b')' if self.top_delim() == 1 => {
+                self.pop_delim();
+                true
+            }
+            b']' if self.top_delim() == 2 => {
+                self.pop_delim();
+                true
+            }
+            b'}' if self.top_delim() == 3 => {
+                self.pop_delim();
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn prelude_byte(&mut self, byte: u8) {
         match byte {
-            b'{' => {
+            b'{' if self.sheet.val_delim_len == 0 => {
                 if self.sheet.at_rule {
                     // `@media`, `@font-face`, `@page` and the rest: which
                     // of their rules apply cannot be told here.
@@ -867,33 +946,34 @@ impl<'a> CssRules<'a> {
                     self.sheet.declaration_long = false;
                 }
                 self.sheet.at_rule = false;
-                self.sheet.nested = 0;
+                self.clear_delims();
                 self.sheet.selector_len = 0;
                 self.sheet.selector_long = false;
             }
-            b';' | b'}' => {
-                // The end of an at-rule with no block, or a stray close.
+            b';' if self.sheet.val_delim_len == 0 => {
+                // The end of an at-rule with no block.
                 self.sheet.at_rule = false;
-                self.sheet.nested = 0;
+                self.clear_delims();
                 self.sheet.selector_len = 0;
                 self.sheet.selector_long = false;
                 self.sheet.pending_len = 0;
             }
-            b',' if !self.sheet.at_rule && self.sheet.nested == 0 => self.end_selector(),
+            b'}' if self.sheet.val_delim_len == 0 => {
+                // A stray close.
+                self.sheet.at_rule = false;
+                self.clear_delims();
+                self.sheet.selector_len = 0;
+                self.sheet.selector_long = false;
+                self.sheet.pending_len = 0;
+            }
+            b',' if !self.sheet.at_rule && self.sheet.val_delim_len == 0 => self.end_selector(),
             b'@' if self.sheet.selector_len == 0 && !self.sheet.selector_long => {
                 self.sheet.at_rule = true;
             }
             _ => {
-                match byte {
-                    b'(' | b'[' => {
-                        let Some(next) = self.sheet.nested.checked_add(1) else {
-                            self.overflow_sheet();
-                            return;
-                        };
-                        self.sheet.nested = next;
-                    }
-                    b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
-                    _ => {}
+                if !self.advance_delim(byte) {
+                    self.overflow_sheet();
+                    return;
                 }
                 self.keep(byte);
             }
@@ -901,41 +981,58 @@ impl<'a> CssRules<'a> {
     }
 
     fn block_byte(&mut self, byte: u8) {
+        if self.sheet.depth > 0 {
+            match byte {
+                b'{' => {
+                    let Some(next) = self.sheet.depth.checked_add(1) else {
+                        self.overflow_sheet();
+                        return;
+                    };
+                    self.sheet.depth = next;
+                }
+                b'}' => {
+                    self.sheet.depth -= 1;
+                    if self.sheet.depth == 0 {
+                        self.sheet.declaration_len = 0;
+                        self.sheet.declaration_long = false;
+                        self.clear_delims();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.sheet.val_delim_len > 0 {
+            if byte == b'}' && self.top_delim() != 3 {
+                // An unmatched `}` closes the enclosing declaration block.
+                self.clear_delims();
+                self.end_declaration();
+                self.end_rule();
+                self.sheet.mode = SheetMode::Prelude;
+                return;
+            }
+            if !self.advance_delim(byte) {
+                self.overflow_sheet();
+                return;
+            }
+            self.keep(byte);
+            return;
+        }
         match byte {
             b'{' => {
                 // A nested rule, which is not this element's.
-                let Some(next) = self.sheet.depth.checked_add(1) else {
-                    self.overflow_sheet();
-                    return;
-                };
-                self.sheet.depth = next;
-            }
-            b'}' if self.sheet.depth > 0 => {
-                self.sheet.depth -= 1;
-                if self.sheet.depth == 0 {
-                    self.sheet.declaration_len = 0;
-                    self.sheet.declaration_long = false;
-                    self.sheet.nested = 0;
-                }
+                self.sheet.depth = 1;
             }
             b'}' => {
                 self.end_declaration();
                 self.end_rule();
                 self.sheet.mode = SheetMode::Prelude;
             }
-            _ if self.sheet.depth > 0 => {}
-            b';' if self.sheet.nested == 0 => self.end_declaration(),
+            b';' => self.end_declaration(),
             _ => {
-                match byte {
-                    b'(' | b'[' => {
-                        let Some(next) = self.sheet.nested.checked_add(1) else {
-                            self.overflow_sheet();
-                            return;
-                        };
-                        self.sheet.nested = next;
-                    }
-                    b')' | b']' => self.sheet.nested = self.sheet.nested.saturating_sub(1),
-                    _ => {}
+                if !self.advance_delim(byte) {
+                    self.overflow_sheet();
+                    return;
                 }
                 self.keep(byte);
             }
@@ -993,7 +1090,7 @@ impl<'a> CssRules<'a> {
         let work = self.work();
         let len = usize::from(core::mem::take(&mut self.sheet.selector_len));
         let long = core::mem::take(&mut self.sheet.selector_long);
-        self.sheet.nested = 0;
+        self.clear_delims();
         let hash = self
             .buf
             .get(work..work + len)
@@ -1016,7 +1113,7 @@ impl<'a> CssRules<'a> {
         let start = self.work() + SELECTOR_BYTES + PENDING_BYTES;
         let len = usize::from(core::mem::take(&mut self.sheet.declaration_len));
         let long = core::mem::take(&mut self.sheet.declaration_long);
-        self.sheet.nested = 0;
+        self.clear_delims();
         if long || self.sheet.pending_len == 0 {
             return;
         }
@@ -1107,27 +1204,16 @@ impl<'a> CssRules<'a> {
                     }
                 }
             }
-            if self.len() >= self.capacity()
-                && self.linked > 0
-                && !self.preserve_linked
-                && !(self.link_count > 0 && self.link_hash == self.source)
-            {
-                let old_linked = usize::from(self.linked);
-                let own = usize::from(self.own);
-                if own > 0 {
-                    self.buf.copy_within(
-                        old_linked * CSS_RULE_BYTES..(old_linked + own) * CSS_RULE_BYTES,
-                        0,
-                    );
+            if self.len() >= self.capacity() {
+                if self.linked > 0 && !self.preserve_linked {
+                    self.own_overflowed = true;
                 }
-                self.linked = 0;
-                self.linked_order = LINKED_SLOT_START;
-                self.source = 0;
-            }
-            let len = self.len();
-            if len >= self.capacity() || self.own_seq >= MAX_SLOT_SEQ {
                 return;
             }
+            if self.own_seq >= MAX_SLOT_SEQ {
+                return;
+            }
+            let len = self.len();
             self.own_seq += 1;
             self.write_rule(len, hash, order, style);
             self.own += 1;
@@ -1193,20 +1279,32 @@ impl<'a> CssRules<'a> {
             return CssStyle::default();
         };
         let tag_hash = Fnv::new().lower(name.as_bytes());
-        let mut tag_winner = StyleWinner::default();
+        let mut winner = StyleWinner::default();
         self.visit_matches(tag_hash.selector(), |order, style| {
-            tag_winner.apply(0, order, style);
+            winner.apply(0, order, style);
         });
-        let tag_style = tag_winner.style.as_tag_default();
 
-        let Some(classes) = attr_value(tag, "class") else {
-            return tag_style;
-        };
-        let mut winner = StyleWinner::from_base(tag_style);
-        for_each_decoded_class_hash(classes, tag_hash, |any_hash, tagged_hash| {
-            self.visit_matches(any_hash, |order, style| winner.apply(1, order, style));
-            self.visit_matches(tagged_hash, |order, style| winner.apply(2, order, style));
-        });
+        if let Some(classes) = attr_value(tag, "class") {
+            for_each_decoded_class_hash(classes, tag_hash, |any_hash, tagged_hash| {
+                self.visit_matches(any_hash, |order, style| winner.apply(1, order, style));
+                self.visit_matches(tagged_hash, |order, style| winner.apply(2, order, style));
+            });
+        }
+        // Apply bare-tag defaults only after class matching so `!important`
+        // priority and provenance survive into the cascade while bare tags
+        // still keep reader indents and paragraph-level spacing.
+        if winner.won_from_tag(UNINDENTED) && winner.style.unindented() == Some(true) {
+            let imp = winner.style.is_important(UNINDENTED);
+            winner
+                .style
+                .set_prop(UNINDENTED, if imp { 3 } else { 0 }, imp);
+        }
+        for side in [MARGIN_BEFORE, MARGIN_AFTER] {
+            if winner.won_from_tag(side) && winner.style.margin(side) == Some(CssMargin::Scene) {
+                let imp = winner.style.is_important(side);
+                winner.style.set_prop(side, 2, imp);
+            }
+        }
         winner.style
     }
 }
@@ -1218,17 +1316,11 @@ struct StyleWinner {
 }
 
 impl StyleWinner {
-    fn from_base(style: CssStyle) -> Self {
-        let mut winner = Self {
-            style,
-            rank: [0; FIELDS.len()],
-        };
-        for (idx, field) in FIELDS.iter().enumerate() {
-            if style.field(*field) != 0 && style.is_important(*field) {
-                winner.rank[idx] = 1 << 24;
-            }
-        }
-        winner
+    fn won_from_tag(&self, field: (u32, u32, u32)) -> bool {
+        FIELDS
+            .iter()
+            .position(|&candidate| candidate == field)
+            .is_some_and(|idx| self.style.field(field) != 0 && ((self.rank[idx] >> 16) & 0xFF) == 0)
     }
 
     fn apply(&mut self, specificity: u8, order: u16, rule_style: CssStyle) {
@@ -1959,7 +2051,7 @@ mod tests {
     #[test]
     fn unlinked_chapter_style_reclaims_inactive_linked_rules() {
         let mut sheet = std::string::String::new();
-        for i in 0..300 {
+        for i in 0..310 {
             use core::fmt::Write as _;
             let _ = writeln!(sheet, ".u{i} {{ font-style: italic }}");
         }
@@ -1979,11 +2071,31 @@ mod tests {
         assert!(rules.begin_body(false));
         assert_eq!(rules.style_for("p class=\"u0\"").italic(), Some(true));
 
-        // Chapter 3 has no links and embeds its own `<style>` rule.
+        // Consecutive chapter with leading `<style>` before matching `big.css`
+        // keeps the loaded linked rules intact instead of evicting prematurely.
+        rules.begin_chapter(true);
+        rules.feed(b".local { display: none }");
+        rules.end_sheet();
+        rules.link("big.css");
+        assert!(
+            rules.begin_body(true),
+            "leading <style> must not evict linked rules before matching <link> is seen"
+        );
+        assert_eq!(rules.style_for("p class=\"u0\"").italic(), Some(true));
+
+        // Chapter 3 has no links and embeds its own `<style>` rule; overflowed
+        // local rules request a clean restart at `begin_body` to reclaim the
+        // inactive linked table.
         rules.begin_chapter(true);
         rules.feed(b".skip { display: none }");
         rules.end_sheet();
-        assert!(rules.begin_body(true));
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.feed(b".skip { display: none }");
+        rules.end_sheet();
+        assert!(rules.begin_body(false));
         assert!(
             rules.style_for("p class=\"skip\"").hides(),
             "embedded style must reclaim space occupied by inactive linked rules"
@@ -2014,7 +2126,17 @@ mod tests {
             rules.feed(own.as_bytes());
         }
         rules.end_sheet();
-        assert!(rules.begin_body(true));
+        if !rules.begin_body(true) {
+            rules.begin_load();
+            rules.finish_load();
+            rules.begin_chapter(false);
+            for i in 0..100 {
+                let own = std::format!(".k{i} {{ font-weight: bold }}");
+                rules.feed(own.as_bytes());
+            }
+            rules.end_sheet();
+            assert!(rules.begin_body(false));
+        }
         assert_eq!(rules.style_for("p class=\"k0\"").bold(), Some(true));
         assert_eq!(rules.style_for("p class=\"k99\"").bold(), Some(true));
 
@@ -2094,5 +2216,76 @@ mod tests {
         rules.end_sheet();
         assert!(rules.begin_body(false));
         assert!(rules.style_for("p class=\"note\"").hides());
+    }
+
+    #[test]
+    fn unstageable_oversized_link_does_not_shift_later_linked_sheet_slot() {
+        let mut buf = vec![0u8; 4096];
+        let mut rules = CssRules::new(&mut buf);
+        let long_href = "a".repeat(260);
+
+        rules.begin_chapter(true);
+        rules.link(&long_href);
+        rules.feed(b".note { display: none }");
+        rules.end_sheet();
+        rules.link("b.css");
+        assert!(!rules.begin_body(true));
+
+        assert_eq!(rules.linked_href(0), Some("b.css"));
+        assert_eq!(rules.linked_href(1), None);
+
+        rules.begin_load();
+        rules.begin_linked_sheet(0);
+        rules.feed(b".note { display: block }");
+        rules.end_sheet();
+        rules.finish_load();
+
+        rules.begin_chapter(false);
+        rules.link(&long_href);
+        rules.feed(b".note { display: none }");
+        rules.end_sheet();
+        rules.link("b.css");
+        assert!(rules.begin_body(false));
+        assert!(
+            !rules.style_for("p class=\"note\"").hides(),
+            "later staged b.css must keep its ordinal after `<style>`"
+        );
+    }
+
+    #[test]
+    fn function_braces_inside_custom_property_stay_inside_declaration() {
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(
+            &mut buf,
+            "p { --example: fn({} font-style: italic; sample); } \
+             .nested { span { font-style: italic } font-weight: bold }",
+            5,
+        );
+        assert_eq!(r.style_for("p").italic(), None);
+        assert_eq!(r.style_for("p class=\"nested\"").italic(), None);
+        assert_eq!(r.style_for("p class=\"nested\"").bold(), Some(true));
+        assert_eq!(r.style_for("span").italic(), None);
+    }
+
+    #[test]
+    fn important_bare_tag_margins_and_indent_survive_normal_class_overrides() {
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(
+            &mut buf,
+            "p { margin-top: 2em !important; text-indent: 0 !important } \
+             .note { margin-top: 0; text-indent: 1em }",
+            5,
+        );
+        let style = r.style_for("p class=\"note\"");
+        assert_eq!(style.margin_before(), Some(CssMargin::Paragraph));
+        assert_eq!(style.unindented(), None);
+
+        let mut inline = StyleCascade::default();
+        sheet_declarations("margin-top: 0; text-indent: 1em", |decl| {
+            inline.apply(&decl)
+        });
+        let merged = style.overlay(cascade_style(&inline));
+        assert_eq!(merged.margin_before(), Some(CssMargin::Paragraph));
+        assert_eq!(merged.unindented(), None);
     }
 }

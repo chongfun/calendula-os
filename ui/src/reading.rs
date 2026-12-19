@@ -6080,5 +6080,26 @@ mod tests {
                 page_box.right
             );
         }
+
+        // Also render a fitting right-aligned line ending with an image
+        // through `draw_reading_page_body` so page alignment placement itself
+        // is exercised.
+        for page_box in [PageBox::for_portrait(true), PageBox::LANDSCAPE] {
+            let line = format!("See {image}");
+            let settings = TypeSettings::DEFAULT;
+            let source = inline_blocks(&[(line, TextAlign::Right, true, 12)], settings, page_box);
+            let mut fb = Framebuffer::new();
+            fb.set_frame(if page_box.right == PageBox::LANDSCAPE.right {
+                FbFrame::Landscape
+            } else {
+                FbFrame::Portrait
+            });
+            let mut drawn = std::vec::Vec::new();
+            draw_reading_page_body(&mut fb, &source, page_record_at(&source, 0), |_, placed| {
+                drawn.push((placed.x, placed.width));
+            });
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].0 + drawn[0].1 as i16, page_box.right);
+        }
     }
 }

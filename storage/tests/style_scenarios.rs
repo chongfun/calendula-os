@@ -32,7 +32,7 @@ fn reopen_same_size(card: &Card) -> Device {
     let header_writes_before = card.disk.section_header_writes();
     let reads = card.disk.trace_book_reads(|| open_book(&mut device));
     assert!(reads.section, "did not read section cache");
-    assert!(!reads.xhtml, "read chapter payloads from the EPUB");
+    assert!(!reads.epub, "read EPUB sectors on cached reopen");
     assert_eq!(
         card.disk.section_header_writes(),
         header_writes_before,
@@ -47,7 +47,7 @@ fn reopen_resized(card: &Card) -> Device {
     device.app.font_size = display::font::FontSize::Large;
     let reads = card.disk.trace_book_reads(|| open_book(&mut device));
     assert!(reads.content, "did not read CONT.BIN");
-    assert!(!reads.xhtml, "read chapter payloads from the EPUB");
+    assert!(!reads.epub, "read EPUB sectors on cached reopen");
     device
 }
 
@@ -90,17 +90,13 @@ fn a_plain_opening_is_drawn_plain_before_later_emphasis() {
     check(lines(&device), "loaded from the cache");
 }
 
-/// Each line's text, alignment and whether it takes the first-line indent.
+/// Each line's text, alignment and whether the reader indents it.
 fn laid_lines(device: &Device) -> Vec<(String, proto::text::TextAlign, bool)> {
     let store = &*device.store;
     (0..store.block_count())
         .map(|i| {
             let record = store.block(i).expect("block");
-            let indented = store.paragraph_start(i)
-                && matches!(
-                    record.align,
-                    proto::text::TextAlign::Left | proto::text::TextAlign::Justify
-                );
+            let indented = ui::reading::block_first_line_indent(store, i) != 0;
             (store.block_text(i).to_string(), record.align, indented)
         })
         .collect()
@@ -126,7 +122,11 @@ fn preformatted_lines_and_note_references_reach_the_page() {
     );
     let mut device = Device::wake(&card);
     let cold = card.disk.trace_book_reads(|| open_book(&mut device));
-    assert!(cold.xhtml, "cold open should read the chapter");
+    assert!(cold.epub, "cold open should read the EPUB");
+    assert!(
+        card.disk.section_header_writes() > 0,
+        "cold open should write section cache"
+    );
     let expected = [
         ("See the note\u{b9}\u{2074} here.", TextAlign::Justify, true),
         ("first line", TextAlign::Left, false),
@@ -676,6 +676,7 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
     let body = concat!(
         r#"<p><span style="font-weight:bold">English</span> was her first language.</p>"#,
         r#"<p>The word <em>title</em> appeared twice.</p>"#,
+        r#"<p>She typed “<em>project</em> gutenberg ebook.”</p>"#,
         r#"<p><em>English</em></p>"#,
         r#"<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>"#,
     );
@@ -686,8 +687,24 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
     );
 
     let check = |device: &Device, when: &str| {
+        let mut paragraphs = Vec::new();
+        let mut current = String::new();
+        let mut first_style = None;
+        for i in 0..device.store.block_count() {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(device.store.block_text(i));
+            first_style.get_or_insert(device.store.block_style(i));
+            if device.store.paragraph_end(i) {
+                paragraphs.push((
+                    core::mem::take(&mut current),
+                    first_style.take().unwrap_or(FontStyle::Regular),
+                ));
+            }
+        }
         assert_eq!(
-            lines(device),
+            paragraphs,
             vec![
                 (
                     "\x1b2English \x1b0was her first language.".to_string(),
@@ -695,6 +712,10 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
                 ),
                 (
                     "The word \x1b1title \x1b0appeared twice.".to_string(),
+                    FontStyle::Regular,
+                ),
+                (
+                    "She typed “\x1b1project \x1b0gutenberg ebook.”".to_string(),
                     FontStyle::Regular,
                 ),
             ],
@@ -764,7 +785,7 @@ fn unlinked_chapter_style_applies_past_full_linked_table() {
             ("", "<p>First.</p>"),
             (
                 r#"<link rel="stylesheet" href="../css/big.css"/>"#,
-                "<p>Second.</p>",
+                r#"<p class="u0">Second.</p>"#,
             ),
             (
                 "<style>.skip { display: none }</style>",
@@ -780,6 +801,11 @@ fn unlinked_chapter_style_applies_past_full_linked_table() {
     let mut device = Device::wake(&card);
     open_book(&mut device);
     device.turn(1);
+    assert_eq!(
+        lines(&device),
+        vec![("\x1b1Second.".to_string(), FontStyle::Italic)],
+        "chapter 2 must apply the linked stylesheet before chapter 3 evicts it"
+    );
     device.turn(1);
     assert_eq!(
         lines(&device),

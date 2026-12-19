@@ -1237,7 +1237,7 @@ an attribute test or an id is left out, because cutting it down to its last
 part would style elements it does not name. Rules inside `@media` and other
 at-rule blocks are left out too. Declarations go through the tokenizer and cascade the `style` attribute uses, so a stylesheet and an attribute agree on what a value means, and an inline declaration wins at equal `!important` priority. The table,
 its parse buffers and the path scratch its loader needs are 4 KB carved from
-the XHTML scratch between the inflate window (now 11 KB) and the line window,
+the XHTML scratch between the XHTML stream buffer (`READER_XHTML_SCRATCH - LINE_WINDOW_BYTES - CSS_SCRATCH_BYTES`, now 11 KB; separate from `ZipInflateScratch`'s 32 KiB DEFLATE history ring) and the line window,
 so they cost no static RAM and nothing on the stack, and about 275 rules fit.
 A full table drops later rules.
 
@@ -1252,7 +1252,7 @@ linked stylesheet through the table's stream parser
 chapter's first window a second time, and one entry lookup and read for each
 stylesheet. Consecutive chapters in the same directory that use the same
 links share one load. The next build step reuses the scratch and reloads
-the first linked stylesheet it encounters. A chapter with no links leaves the table in place and unused while its own `<style>` rules fit; if local rules exceed remaining capacity, `CssRules::insert` evicts the inactive linked rules and clears their source identity so the next linked chapter reloads its sheets. The loader checks both the declared size
+the first linked stylesheet it encounters. A chapter with no links leaves the table in place and unused while its own `<style>` rules fit; if local rules exceed remaining capacity, `CssRules::begin_body` defers eviction until `<head>` links are known and restarts to clear inactive linked rules and their source identity so the next linked chapter reloads its sheets. The loader checks both the declared size
 and the decoded byte count against a 256 KiB limit. Before each file, it
 copies the occupied rules into part of the idle chapter window. A failed
 read or size mismatch restores the previous rules, including any selectors

@@ -7129,7 +7129,8 @@ fn decorative_prefix_rest(text: &str) -> Option<&str> {
 fn contains_gutenberg_metadata(text: &str) -> bool {
     let lower = LowerAscii::<160>::new(text);
     lower.contains("most recently updated")
-        || lower.contains("project gutenberg ebook")
+        || lower.starts_with("project gutenberg ebook")
+        || lower.starts_with("the project gutenberg ebook")
         || lower.contains("start of the project gutenberg")
         || lower.contains("end of the project gutenberg")
         || lower.contains("other information and formats")

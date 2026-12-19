@@ -55,7 +55,7 @@ type MagicReadArm = Option<([u8; 4], u32)>;
 pub struct BookReads {
     pub content: bool,
     pub section: bool,
-    pub xhtml: bool,
+    pub epub: bool,
 }
 
 /// An SD card's blocks in RAM, shared between the device and the computer
@@ -71,7 +71,7 @@ pub struct Disk {
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
     book_reads: Rc<Cell<Option<BookReads>>>,
-    chapter_payload_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
+    epub_archive_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
@@ -153,12 +153,12 @@ impl Disk {
     pub fn trace_book_reads(&self, operation: impl FnOnce()) -> BookReads {
         let ranges = {
             let bytes = self.bytes.borrow();
-            chapter_xhtml_payload_ranges(&bytes)
+            epub_archive_ranges(&bytes)
         };
-        *self.chapter_payload_ranges.borrow_mut() = ranges;
+        *self.epub_archive_ranges.borrow_mut() = ranges;
         self.book_reads.set(Some(BookReads::default()));
         operation();
-        self.chapter_payload_ranges.borrow_mut().clear();
+        self.epub_archive_ranges.borrow_mut().clear();
         self.book_reads.take().unwrap()
     }
 
@@ -179,7 +179,7 @@ impl Disk {
     }
 }
 
-fn chapter_xhtml_payload_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+fn epub_archive_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut pos = 0usize;
     while pos + 30 <= bytes.len() {
@@ -188,7 +188,9 @@ fn chapter_xhtml_payload_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
         };
         let header = pos + rel;
         pos = header + 4;
-        let method = u16::from_le_bytes([bytes[header + 8], bytes[header + 9]]);
+        if header + 30 > bytes.len() {
+            break;
+        }
         let comp_size = u32::from_le_bytes([
             bytes[header + 18],
             bytes[header + 19],
@@ -207,21 +209,10 @@ fn chapter_xhtml_payload_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
         let Some(payload_end) = payload_start.checked_add(comp_size) else {
             continue;
         };
-        if payload_end > bytes.len() || method != 0 || comp_size == 0 {
+        if payload_end > bytes.len() {
             continue;
         }
-        if let Ok(name) = core::str::from_utf8(&bytes[name_start..name_start + name_len]) {
-            let is_html = name.rsplit('.').next().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("xhtml") || ext.eq_ignore_ascii_case("html")
-            });
-            let is_nav = name
-                .rsplit('/')
-                .next()
-                .is_some_and(|base| base.eq_ignore_ascii_case("nav.xhtml"));
-            if is_html && !is_nav {
-                ranges.push((payload_start, payload_end));
-            }
-        }
+        ranges.push((header, payload_end));
     }
     ranges
 }
@@ -264,8 +255,8 @@ impl BlockDevice for Disk {
                             && header.page_count > 0
                     });
                 let block_end = at + BLOCK_BYTES;
-                reads.xhtml |= self
-                    .chapter_payload_ranges
+                reads.epub |= self
+                    .epub_archive_ranges
                     .borrow()
                     .iter()
                     .any(|&(start, end)| at < end && block_end > start);
@@ -386,7 +377,7 @@ impl Card {
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
                 book_reads: Rc::default(),
-                chapter_payload_ranges: Rc::default(),
+                epub_archive_ranges: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
                 refuse_write_magic: Rc::new(Cell::new(None)),

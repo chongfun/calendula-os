@@ -2388,7 +2388,8 @@ fn line_is_boilerplate_prefix(text: &str) -> bool {
 fn contains_gutenberg_metadata(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("most recently updated")
-        || lower.contains("project gutenberg ebook")
+        || lower.starts_with("project gutenberg ebook")
+        || lower.starts_with("the project gutenberg ebook")
         || lower.contains("start of the project gutenberg")
         || lower.contains("end of the project gutenberg")
         || lower.contains("other information and formats")
@@ -2814,7 +2815,9 @@ mod tests {
         proto::epub::xhtml_blocks_to_sink(
             concat!(
                 "<p><span style=\"font-weight:bold\">English</span> was her first language.</p>",
+                "<p>She typed \u{201c}<em>project</em> gutenberg ebook\u{201d} into the catalog.</p>",
                 "<p><em>English</em></p>",
+                "<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>",
             ),
             None,
             &mut sink,
@@ -2827,7 +2830,10 @@ mod tests {
             .collect();
         assert_eq!(
             rendered,
-            vec!["[bold]English [regular]was her first language."]
+            vec![
+                "[bold]English [regular]was her first language.",
+                "She typed \u{201c}[italic]project [regular]gutenberg ebook\u{201d} into the catalog.",
+            ]
         );
     }
 }

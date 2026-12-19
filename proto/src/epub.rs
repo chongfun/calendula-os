@@ -2890,7 +2890,7 @@ impl LibraryMetadataCollector {
             TokEvent::Cdata(text) if self.capture != LibraryCapture::None => {
                 append_owned_text_until_full_inner(&mut self.capture_text, text, false);
             }
-            TokEvent::TagOverflow(tag)
+            TokEvent::TagOverflow { tag, .. }
                 if tag_name_is(tag, "title") || tag_name_is(tag, "metadata") =>
             {
                 return Err(EpubError::MetadataTooLarge);
@@ -3173,7 +3173,7 @@ where
                             }
                         }
                     }
-                    TokEvent::TagOverflow(tag)
+                    TokEvent::TagOverflow { tag, .. }
                         if in_spine || tag_name_is(tag, "itemref") || tag_name_is(tag, "spine") =>
                     {
                         spine_overflow = true;
@@ -3186,7 +3186,7 @@ where
         tokenizer.finish(&mut |event| {
             if matches!(
                 event,
-                TokEvent::TagOverflow(tag)
+                TokEvent::TagOverflow { tag, .. }
                     if in_spine || tag_name_is(tag, "itemref") || tag_name_is(tag, "spine")
             ) {
                 spine_overflow = true;
@@ -3666,7 +3666,7 @@ impl<'b> OpfCollector<'b> {
                     append_owned_text_until_full_inner(&mut self.capture_text, text, false);
                 }
             }
-            TokEvent::TagOverflow(tag) => {
+            TokEvent::TagOverflow { tag, .. } => {
                 if tag_name_is(tag, "itemref")
                     || tag_name_is(tag, "manifest")
                     || tag_name_is(tag, "spine")
@@ -4366,35 +4366,52 @@ impl XhtmlBlockStreamParser {
     pub fn handle_start(
         &mut self,
         tag: &str,
+        css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        self.handle_start_tag(tag, false, css, sink)
+    }
+
+    fn handle_start_tag(
+        &mut self,
+        tag: &str,
+        force_self_closing: bool,
         mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        let self_closing = force_self_closing || tag.trim_end().ends_with('/');
         if self.skip_depth > 0 {
             if self.in_head {
                 self.head_start(tag, css.as_deref_mut());
             }
             if self.svg_image_pending && tag_name_is(tag, "image") {
-                if let Some(href) = svg_image_href(tag) {
-                    self.svg_image_pending = false;
-                    self.flush(sink)?;
-                    let pending_break = self.pending_scene_break();
-                    let taken = sink.push_svg_image(href, self.stream_offset, pending_break)?;
-                    self.stream_offset = self.stream_offset.saturating_add(taken);
-                    if taken > 0 {
-                        if pending_break {
-                            let before = self.opened_scene_before;
-                            self.forget_margins();
-                            self.scene_margin_before = before;
-                        } else if self.margins_changed {
-                            self.settle_insets();
-                            let before = core::mem::take(&mut self.opened_scene_before);
-                            self.opened_scene_after = false;
-                            self.closed_scene_after = false;
-                            self.margins_changed = false;
-                            self.scene_margin_before = before;
-                        }
-                        if !self.in_heading() {
-                            self.text_since_break = true;
+                let img_style = element_style(tag, css.as_deref());
+                let img_hidden = img_style.display_none()
+                    || tag_is_hidden_by_attribute(tag)
+                    || img_style.visibility().unwrap_or(self.visibility_hidden);
+                if !img_hidden {
+                    if let Some(href) = svg_image_href(tag) {
+                        self.svg_image_pending = false;
+                        self.flush(sink)?;
+                        let pending_break = self.pending_scene_break();
+                        let taken = sink.push_svg_image(href, self.stream_offset, pending_break)?;
+                        self.stream_offset = self.stream_offset.saturating_add(taken);
+                        if taken > 0 {
+                            if pending_break {
+                                let before = self.opened_scene_before;
+                                self.forget_margins();
+                                self.scene_margin_before = before;
+                            } else if self.margins_changed {
+                                self.settle_insets();
+                                let before = core::mem::take(&mut self.opened_scene_before);
+                                self.opened_scene_after = false;
+                                self.closed_scene_after = false;
+                                self.margins_changed = false;
+                                self.scene_margin_before = before;
+                            }
+                            if !self.in_heading() {
+                                self.text_since_break = true;
+                            }
                         }
                     }
                 }
@@ -4402,7 +4419,7 @@ impl XhtmlBlockStreamParser {
             // Only a matching close ends this skipped subtree. Nested
             // elements with the same name need their own matching closes;
             // empty elements do not contribute to the outstanding depth.
-            if self.skip_tag_matches(tag) && !tag_is_void(tag) {
+            if self.skip_tag_matches(tag) && !self_closing && !tag_is_void(tag) {
                 self.skip_depth = self
                     .skip_depth
                     .checked_add(1)
@@ -4410,7 +4427,6 @@ impl XhtmlBlockStreamParser {
             }
             return Ok(());
         }
-        let self_closing = tag.trim_end().ends_with('/');
         if tag_name_is(tag, "body") {
             if let Some(css) = css.as_deref_mut().filter(|_| !self_closing) {
                 // Nothing pushed yet means the caller can still start over.
@@ -4459,7 +4475,7 @@ impl XhtmlBlockStreamParser {
                 || hidden
                 || tag_is_pagebreak(tag))
         {
-            if !tag_is_void(tag) {
+            if !self_closing && !tag_is_void(tag) {
                 self.skip_tag = tag_local_name(tag).map(bounded_skip_name);
                 self.skip_depth = self.skip_depth.saturating_add(1);
                 self.in_head = tag_name_is(tag, "head");
@@ -4475,6 +4491,9 @@ impl XhtmlBlockStreamParser {
             return Ok(());
         }
         let can_frame = self_closing || usize::from(self.frame_count) < self.frames.len();
+        if !can_frame && !tag_is_void(tag) && elem_vis_hidden != self.visibility_hidden {
+            return Err(XhtmlError::NestingTooDeep);
+        }
         let mut own = BlockStyle::default();
         let prev_role = self.role;
         let prev_align = self.align;
@@ -4535,14 +4554,13 @@ impl XhtmlBlockStreamParser {
             if tag_name_is(tag, "li") {
                 self.flush(sink)?;
                 self.li_depth = self.li_depth.saturating_add(1);
-                if !elem_vis_hidden {
-                    append_list_marker(
-                        &mut self.block,
-                        &mut self.list_count_stack,
-                        &self.list_kind_stack,
-                        self.list_depth,
-                    );
-                }
+                append_list_marker(
+                    &mut self.block,
+                    &mut self.list_count_stack,
+                    &self.list_kind_stack,
+                    self.list_depth,
+                    !elem_vis_hidden,
+                );
             } else if !(self.li_depth > 0 && self.block_holds_only_list_marker()) {
                 self.flush(sink)?;
             }
@@ -4597,7 +4615,10 @@ impl XhtmlBlockStreamParser {
             if !can_frame {
                 own.align = None;
             }
-            self.align = own.align.unwrap_or(TextAlign::Left);
+            self.align = own
+                .align
+                .or(self.inherited_align)
+                .unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
@@ -4814,6 +4835,9 @@ impl XhtmlBlockStreamParser {
             return Ok(());
         }
         let Some(frame) = self.frames.get_mut(usize::from(self.frame_count)) else {
+            if vis_change.is_some() {
+                return Err(XhtmlError::NestingTooDeep);
+            }
             return Ok(());
         };
         *frame = ElementFrame {
@@ -5123,7 +5147,8 @@ impl XhtmlBlockStreamParser {
                 '\r' | '\n' => self.end_pre_line(sink)?,
                 '\t' | ' ' | '\u{000C}' if !keep_spaces => {
                     self.pre_strip_leading_newline = false;
-                    if self.pre_line_open && !self.block.as_str().ends_with(' ') {
+                    if self.pre_line_open && !self.pre_after_space {
+                        self.pre_after_space = true;
                         let _ = self.push_text_char(' ', sink)?;
                     }
                 }
@@ -5211,6 +5236,10 @@ impl XhtmlBlockStreamParser {
         };
         if sink.wants_inline_images() && taken > 0 {
             self.paragraph_open = true;
+            if self.white_space() != CssWhiteSpace::Normal {
+                self.pre_line_open = true;
+                self.pre_strip_leading_newline = false;
+            }
         }
         self.stream_offset = self.stream_offset.saturating_add(taken);
         Ok(())
@@ -5278,12 +5307,12 @@ fn media_applies(media: Option<&str>) -> bool {
     let Some(media) = media else {
         return true;
     };
-    let media = media.trim();
+    let media = media.trim_matches(|ch: char| ch.is_ascii_whitespace());
     if media.is_empty() {
         return true;
     }
     media.split(',').any(|query| {
-        let query = query.trim();
+        let query = query.trim_matches(|ch: char| ch.is_ascii_whitespace());
         if query.is_empty() || query.contains('(') || query.contains(')') {
             return false;
         }
@@ -5553,7 +5582,12 @@ enum TokEvent<'a> {
     EndTag(&'a str),
     Text(&'a str),
     Cdata(&'a str),
-    TagOverflow(&'a str),
+    TagOverflow {
+        tag: &'a str,
+        is_end: bool,
+        name_ended: bool,
+        self_closing: bool,
+    },
 }
 
 /// Longest text suffix held back at a forced mid-text flush so an HTML
@@ -5580,6 +5614,7 @@ pub struct StreamingXmlTokenizer {
     tag_buf: heapless::Vec<u8, STREAM_TAG_BUF_BYTES>,
     text_buf: heapless::Vec<u8, STREAM_TEXT_CHUNK_BYTES>,
     tag_overflow: bool,
+    tag_last_non_ws_slash: bool,
 }
 
 impl Default for StreamingXmlTokenizer {
@@ -5595,6 +5630,7 @@ impl StreamingXmlTokenizer {
             tag_buf: heapless::Vec::new(),
             text_buf: heapless::Vec::new(),
             tag_overflow: false,
+            tag_last_non_ws_slash: false,
         }
     }
 
@@ -5646,7 +5682,28 @@ impl StreamingXmlTokenizer {
             TokEvent::EndTag(tag) => parser.end_event(tag, css.as_deref_mut(), sink),
             TokEvent::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true),
             TokEvent::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false),
-            TokEvent::TagOverflow(_) => Ok(()),
+            TokEvent::TagOverflow {
+                tag,
+                is_end,
+                name_ended,
+                self_closing,
+            } => {
+                if !name_ended {
+                    return Err(XhtmlError::NestingTooDeep);
+                }
+                let name = tag
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if name.is_empty() {
+                    return Err(XhtmlError::NestingTooDeep);
+                }
+                if is_end {
+                    parser.end_event(name, css.as_deref_mut(), sink)
+                } else {
+                    parser.handle_start_tag(name, self_closing, css.as_deref_mut(), sink)
+                }
+            }
         })
     }
 
@@ -5656,7 +5713,7 @@ impl StreamingXmlTokenizer {
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.finish(&mut |event| match event {
-            TokEvent::StartTag(_) | TokEvent::EndTag(_) | TokEvent::TagOverflow(_) => Ok(()),
+            TokEvent::StartTag(_) | TokEvent::EndTag(_) | TokEvent::TagOverflow { .. } => Ok(()),
             TokEvent::Text(text) => parser.handle_text(text, sink),
             TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
         })?;
@@ -5686,18 +5743,32 @@ impl StreamingXmlTokenizer {
             self.flush_text(emit, true)?;
         } else if matches!(self.state, TokState::Tag | TokState::TagQuoted(_)) && self.tag_overflow
         {
-            let tag = match core::str::from_utf8(&self.tag_buf) {
+            let raw = match core::str::from_utf8(&self.tag_buf) {
                 Ok(tag) => tag,
                 Err(_) => {
                     self.drop_invalid_tag_bytes();
                     core::str::from_utf8(&self.tag_buf).unwrap_or_default()
                 }
             };
-            let tag = tag.trim();
-            if !(tag.starts_with('!') || tag.starts_with('?')) {
-                let tag = tag.strip_prefix('/').unwrap_or(tag);
+            let trimmed = raw.trim();
+            if !(trimmed.starts_with('!') || trimmed.starts_with('?')) {
+                let is_end = trimmed.starts_with('/');
+                let after_slash = raw
+                    .trim_start()
+                    .strip_prefix('/')
+                    .unwrap_or(raw.trim_start())
+                    .trim_start();
+                let name_ended = after_slash
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b'/');
+                let tag = after_slash.trim_end();
                 if !tag.is_empty() {
-                    emit(TokEvent::TagOverflow(tag))?;
+                    emit(TokEvent::TagOverflow {
+                        tag,
+                        is_end,
+                        name_ended,
+                        self_closing: false,
+                    })?;
                 }
             }
         }
@@ -5715,25 +5786,40 @@ impl StreamingXmlTokenizer {
                     self.state = TokState::Tag;
                     self.tag_buf.clear();
                     self.tag_overflow = false;
+                    self.tag_last_non_ws_slash = false;
                 } else {
                     self.push_text_byte(byte, emit)?;
                 }
             }
             TokState::Tag => {
                 if byte == b'>' {
-                    let tag = match core::str::from_utf8(&self.tag_buf) {
+                    let raw = match core::str::from_utf8(&self.tag_buf) {
                         Ok(tag) => tag,
                         Err(_) => {
                             self.drop_invalid_tag_bytes();
                             core::str::from_utf8(&self.tag_buf).unwrap_or_default()
                         }
                     };
-                    let tag = tag.trim();
+                    let tag = raw.trim();
                     if !(tag.starts_with('!') || tag.starts_with('?')) {
                         if self.tag_overflow {
-                            let tag = tag.strip_prefix('/').unwrap_or(tag);
+                            let is_end = tag.starts_with('/');
+                            let after_slash = raw
+                                .trim_start()
+                                .strip_prefix('/')
+                                .unwrap_or(raw.trim_start())
+                                .trim_start();
+                            let name_ended = after_slash
+                                .bytes()
+                                .any(|b| b.is_ascii_whitespace() || b == b'/');
+                            let tag = after_slash.trim_end();
                             if !tag.is_empty() {
-                                emit(TokEvent::TagOverflow(tag))?;
+                                emit(TokEvent::TagOverflow {
+                                    tag,
+                                    is_end,
+                                    name_ended,
+                                    self_closing: !is_end && self.tag_last_non_ws_slash,
+                                })?;
                             }
                         } else if let Some(name) = tag.strip_prefix('/') {
                             emit(TokEvent::EndTag(name.trim()))?;
@@ -5743,14 +5829,19 @@ impl StreamingXmlTokenizer {
                     }
                     self.tag_buf.clear();
                     self.tag_overflow = false;
+                    self.tag_last_non_ws_slash = false;
                     self.state = TokState::Text;
                 } else if (byte == b'"' || byte == b'\'')
                     && !matches!(self.tag_buf.first(), Some(b'!' | b'?'))
                 {
                     // Quotes in a comment or instruction are text, as in `tag_end`.
                     self.push_tag_byte(byte);
+                    self.tag_last_non_ws_slash = false;
                     self.state = TokState::TagQuoted(byte);
                 } else {
+                    if !byte.is_ascii_whitespace() {
+                        self.tag_last_non_ws_slash = byte == b'/';
+                    }
                     self.push_tag_byte(byte);
                     if self.tag_buf.as_slice() == b"!--" {
                         self.tag_buf.clear();
@@ -7792,25 +7883,25 @@ fn element_style(tag: &str, css: Option<&CssRules<'_>>) -> CssStyle {
 }
 
 fn block_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
-    if tag_contains_attr_value(tag, "align", "center")
-        || tag_contains_class_word(tag, "center")
-        || tag_contains_class_word(tag, "centered")
-        || tag_contains_class_word(tag, "title")
-    {
-        Some(TextAlign::Center)
-    } else {
-        style.align()
-    }
+    style.align().or_else(|| {
+        (tag_contains_attr_value(tag, "align", "center")
+            || tag_contains_class_word(tag, "center")
+            || tag_contains_class_word(tag, "centered")
+            || tag_contains_class_word(tag, "title"))
+        .then_some(TextAlign::Center)
+    })
 }
 
 fn table_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
-    if tag_contains_style_value(tag, "margin-left", "auto")
-        && tag_contains_style_value(tag, "margin-right", "auto")
-    {
-        Some(TextAlign::Center)
-    } else {
-        block_align_for_tag(tag, style)
-    }
+    style.align().or_else(|| {
+        if tag_contains_style_value(tag, "margin-left", "auto")
+            && tag_contains_style_value(tag, "margin-right", "auto")
+        {
+            Some(TextAlign::Center)
+        } else {
+            block_align_for_tag(tag, style)
+        }
+    })
 }
 
 fn tag_contains_attr_value(tag: &str, attr: &str, value: &str) -> bool {
@@ -8071,13 +8162,19 @@ fn append_list_marker<const N: usize>(
     counts: &mut [u16; 8],
     kinds: &[ListKind; 8],
     depth: usize,
+    emit: bool,
 ) {
     if depth == 0 {
-        append_owned_text(out, "- ");
+        if emit {
+            append_owned_text(out, "- ");
+        }
         return;
     }
     let index = depth - 1;
     counts[index] = counts[index].saturating_add(1);
+    if !emit {
+        return;
+    }
     match kinds[index] {
         ListKind::Unordered => append_owned_text(out, "- "),
         ListKind::Ordered => {
@@ -11715,6 +11812,238 @@ mod tests {
                 "text \"After\" true"
             ]
         );
+    }
+
+    #[test]
+    fn streamed_tag_overflow_preserves_visibility_and_rejects_oversized_tag_name() {
+        let long_title = "a".repeat(1200);
+        let xhtml = std::format!(
+            "<body><div style=\"visibility:hidden\">\
+             <span title=\"{long_title}\">A</span>B\
+             <em title=\"{long_title}\" />C</div><p>Visible</p></body>"
+        );
+        let found = styled_paragraphs("", &xhtml);
+        assert_eq!(texts(&found), ["Visible"]);
+
+        let long_name = "x".repeat(1200);
+        let bad = std::format!("<body><{long_name}>Bad</{long_name}></body>");
+        let mut tokenizer = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            tokenizer.feed_xhtml_blocks(bad.as_bytes(), &mut parser, None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn ninth_nested_visibility_change_returns_nesting_too_deep() {
+        let xhtml = concat!(
+            "<body>",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"visibility:hidden\">Hidden</span>",
+            "</span></span></span></span></span></span></span></span>",
+            "<p>After</p></body>",
+        );
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            xhtml_blocks_to_sink(xhtml, None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn svg_skips_hidden_child_image_before_forwarding_visible_image() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events.push(std::format!("text {text:?}"));
+                }
+                Ok(())
+            }
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if scene_break_before {
+                    self.events.push(std::string::String::from("break"));
+                }
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        let mut sink = SvgSink::default();
+        xhtml_blocks_to_sink(
+            "<html><head><style>.gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><div class=\"gap\"><svg>\
+             <image style=\"display:none\" href=\"hidden1.png\"/>\
+             <image style=\"visibility:hidden\" href=\"hidden2.png\"/>\
+             <image href=\"visible.png\"/>\
+             </svg></div></body></html>",
+            Some(&mut rules),
+            &mut sink,
+        )
+        .expect("parses");
+        assert_eq!(
+            sink.events,
+            ["text \"Before\"", "break", "svg \"visible.png\""]
+        );
+    }
+
+    #[test]
+    fn visibility_hidden_list_item_advances_ordered_counter_without_marker() {
+        let found = styled_paragraphs(
+            "",
+            "<body><ol><li style=\"visibility:hidden\">A</li><li style=\"display:none\">Skip</li><li>B</li></ol></body>",
+        );
+        assert_eq!(texts(&found), ["2. B"]);
+    }
+
+    #[test]
+    fn blockquote_inherits_parent_alignment_before_defaulting_left() {
+        let found = styled_paragraphs(
+            "",
+            "<body><div style=\"text-align:right\"><blockquote>RightQuote</blockquote></div>\
+             <blockquote>DefaultQuote</blockquote></body>",
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "RightQuote");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "DefaultQuote");
+        assert_eq!(found[1].align, TextAlign::Left);
+    }
+
+    #[test]
+    fn pre_line_collapses_spaces_across_inline_style_boundaries() {
+        let runs = styled_runs(
+            "",
+            "<body><p style=\"white-space:pre-line\">A <em> B</em></p></body>",
+        );
+        assert_eq!(
+            runs,
+            [
+                (
+                    std::string::String::from("A "),
+                    FontStyle::Regular,
+                    TextAlign::Justify
+                ),
+                (
+                    std::string::String::from("B"),
+                    FontStyle::Italic,
+                    TextAlign::Justify
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_image_starts_preformatted_line_content() {
+        #[derive(Default)]
+        struct PreInlineSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for PreInlineSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("block {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_image(
+                &mut self,
+                src: &str,
+                _: Option<&str>,
+                _: u32,
+            ) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("img {src:?}"));
+                Ok(1)
+            }
+            fn wants_inline_images(&self) -> bool {
+                true
+            }
+        }
+        let mut sink = PreInlineSink::default();
+        xhtml_blocks_to_sink(
+            "<body><pre><img src=\"a.png\"/>  X\n<img src=\"b.png\"/>\n</pre></body>",
+            None,
+            &mut sink,
+        )
+        .expect("parses");
+        assert_eq!(
+            sink.events,
+            ["img \"a.png\"", "block \" \\u{a0}X\" true", "img \"b.png\"",]
+        );
+    }
+
+    #[test]
+    fn media_query_rejects_nbsp_whitespace_around_screen() {
+        let found = styled_paragraphs(
+            "",
+            "<html><head><style media=\"screen\u{a0}\">.x { display: none }</style></head>\
+             <body><p class=\"x\">Visible</p></body></html>",
+        );
+        assert_eq!(texts(&found), ["Visible"]);
+    }
+
+    #[test]
+    fn explicit_css_alignment_overrides_centering_heuristics() {
+        let found = styled_paragraphs(
+            "",
+            "<body><p class=\"title\" style=\"text-align:right\">Heading</p>\
+             <table style=\"margin-left:auto;margin-right:auto;text-align:right\">\
+             <tr><td>Cell</td></tr></table></body>",
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].align, TextAlign::Right);
+    }
+
+    #[test]
+    fn oversized_link_does_not_allow_preceding_style_to_beat_later_linked_sheet() {
+        let mut book = StyledBook::new(&[("b.css", ".note { display: block }")]);
+        let long_href = "a".repeat(260);
+        let xhtml = std::format!(
+            "<html><head><link rel=\"stylesheet\" href=\"{long_href}\"/>\
+             <style>.note {{ display: none }}</style>\
+             <link rel=\"stylesheet\" href=\"b.css\"/></head>\
+             <body><p class=\"note\">Kept</p></body></html>"
+        );
+        assert_eq!(texts(&book.chapter(&xhtml)), ["Kept"]);
     }
 
     #[test]
