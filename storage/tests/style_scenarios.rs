@@ -884,3 +884,37 @@ fn suppressed_metadata_paragraph_does_not_leak_inline_image_to_next_paragraph() 
         0
     );
 }
+
+#[test]
+fn oversized_print_style_tag_does_not_hide_readable_text() {
+    let long_title = "a".repeat(1100);
+    let head =
+        format!(r#"<style media="print" title="{long_title}">.x {{ display: none }}</style>"#);
+    let epub = epub_with_files(
+        "OversizedStyle",
+        &[(&head, r#"<p class="x">Readable.</p>"#)],
+        &[],
+        51,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("Readable.".to_string(), FontStyle::Regular)],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

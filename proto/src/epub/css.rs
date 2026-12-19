@@ -203,13 +203,7 @@ pub(super) fn cascade_style(cascade: &StyleCascade) -> CssStyle {
             .settled()
             .map(|(hides, important)| (Some(hides), important)),
     );
-    style.set_flag(
-        VISIBILITY,
-        cascade
-            .visibility
-            .settled()
-            .map(|(hides, important)| (Some(hides), important)),
-    );
+    style.set_flag(VISIBILITY, cascade.visibility.settled());
     style.set_flag(UNINDENTED, cascade.unindented.settled());
     if let Some((space, important)) = cascade.white_space.settled() {
         let value = match space {

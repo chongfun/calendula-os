@@ -4161,6 +4161,12 @@ pub struct XhtmlBlockStreamParser {
     stream_offset: u32,
     /// Inside an `<svg>` whose image the sink wants and has not had yet.
     svg_image_pending: bool,
+    /// Open elements nested inside the pending `<svg>`.
+    svg_depth: u16,
+    /// Depth inside `<svg>` where a `display: none` or `hidden` subtree began, or 0.
+    svg_hidden_depth: u16,
+    /// Bitmask of effective `visibility: hidden` per `<svg>` depth (bit 0 = `<svg>`).
+    svg_vis_mask: u32,
     /// The open block's start tag floats it left: an image in it goes to
     /// [`XhtmlBlockSink::push_floated_image`].
     float_left_block: bool,
@@ -4268,6 +4274,9 @@ impl XhtmlBlockStreamParser {
             li_depth: 0,
             stream_offset: 0,
             svg_image_pending: false,
+            svg_depth: 0,
+            svg_hidden_depth: 0,
+            svg_vis_mask: 0,
             float_left_block: false,
             element_depth: 0,
             frames: [ElementFrame::EMPTY; ELEMENT_FRAMES],
@@ -4369,27 +4378,38 @@ impl XhtmlBlockStreamParser {
         css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        self.handle_start_tag(tag, false, css, sink)
+        self.handle_start_tag(tag, false, false, css, sink)
     }
 
     fn handle_start_tag(
         &mut self,
         tag: &str,
         force_self_closing: bool,
+        from_overflow: bool,
         mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         let self_closing = force_self_closing || tag.trim_end().ends_with('/');
         if self.skip_depth > 0 {
-            if self.in_head {
+            if self.in_head && !from_overflow {
                 self.head_start(tag, css.as_deref_mut());
             }
-            if self.svg_image_pending && tag_name_is(tag, "image") {
-                let img_style = element_style(tag, css.as_deref());
-                let img_hidden = img_style.display_none()
-                    || tag_is_hidden_by_attribute(tag)
-                    || img_style.visibility().unwrap_or(self.visibility_hidden);
-                if !img_hidden {
+            if self.svg_image_pending {
+                let elem_style = if from_overflow {
+                    CssStyle::default()
+                } else {
+                    element_style(tag, css.as_deref())
+                };
+                let elem_disp_hidden = !from_overflow
+                    && (elem_style.display_none() || tag_is_hidden_by_attribute(tag));
+                let parent_vis = (self.svg_vis_mask >> self.svg_depth.min(31)) & 1 != 0;
+                let elem_vis = elem_style.visibility().unwrap_or(parent_vis);
+                if !from_overflow
+                    && tag_name_is(tag, "image")
+                    && self.svg_hidden_depth == 0
+                    && !elem_disp_hidden
+                    && !elem_vis
+                {
                     if let Some(href) = svg_image_href(tag) {
                         self.svg_image_pending = false;
                         self.flush(sink)?;
@@ -4412,6 +4432,26 @@ impl XhtmlBlockStreamParser {
                             if !self.in_heading() {
                                 self.text_since_break = true;
                             }
+                        }
+                    }
+                }
+                if self.svg_image_pending && !self_closing && !tag_is_void(tag) {
+                    let next_depth = self
+                        .svg_depth
+                        .checked_add(1)
+                        .ok_or(XhtmlError::NestingTooDeep)?;
+                    if next_depth >= 32 && elem_vis != parent_vis {
+                        return Err(XhtmlError::NestingTooDeep);
+                    }
+                    self.svg_depth = next_depth;
+                    if self.svg_hidden_depth == 0 && elem_disp_hidden {
+                        self.svg_hidden_depth = next_depth;
+                    }
+                    if next_depth < 32 {
+                        if elem_vis {
+                            self.svg_vis_mask |= 1 << next_depth;
+                        } else {
+                            self.svg_vis_mask &= !(1 << next_depth);
                         }
                     }
                 }
@@ -4479,11 +4519,13 @@ impl XhtmlBlockStreamParser {
                 self.skip_tag = tag_local_name(tag).map(bounded_skip_name);
                 self.skip_depth = self.skip_depth.saturating_add(1);
                 self.in_head = tag_name_is(tag, "head");
-                self.svg_image_pending = !hidden
-                    && !elem_vis_hidden
-                    && self.in_body
-                    && tag_name_is(tag, "svg")
-                    && sink.wants_svg_images();
+                self.svg_image_pending =
+                    !hidden && self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
+                if self.svg_image_pending {
+                    self.svg_depth = 0;
+                    self.svg_hidden_depth = 0;
+                    self.svg_vis_mask = u32::from(elem_vis_hidden);
+                }
             }
             return Ok(());
         }
@@ -4666,7 +4708,7 @@ impl XhtmlBlockStreamParser {
                 visibility_hidden: self.visibility_hidden,
                 scene_end: own.scene_end,
             };
-            self.open_element(style, heading, own, saved, sink)?;
+            self.open_element(style, heading, tag_name_is(tag, "pre"), own, saved, sink)?;
         }
         Ok(())
     }
@@ -4806,6 +4848,7 @@ impl XhtmlBlockStreamParser {
         &mut self,
         style: CssStyle,
         heading: bool,
+        is_pre: bool,
         own: BlockStyle,
         saved: ElementFrame,
         sink: &mut impl XhtmlBlockSink,
@@ -4858,7 +4901,7 @@ impl XhtmlBlockStreamParser {
         }
         if white_space.is_some() {
             self.css_white_space = white_space;
-            self.pre_strip_leading_newline = false;
+            self.pre_strip_leading_newline = is_pre && white_space != Some(CssWhiteSpace::Normal);
             self.pre_after_cr = false;
             self.pre_after_space = false;
         }
@@ -4946,12 +4989,25 @@ impl XhtmlBlockStreamParser {
             if self.skip_depth == 0 {
                 self.skip_tag = None;
                 self.svg_image_pending = false;
+                self.svg_depth = 0;
+                self.svg_hidden_depth = 0;
+                self.svg_vis_mask = 0;
                 self.in_head = false;
                 self.in_style = false;
+                return Ok(false);
             }
-            return Ok(false);
         }
         if !self.in_body || self.skip_depth > 0 {
+            if self.skip_depth > 0
+                && self.svg_image_pending
+                && !tag_is_void(tag)
+                && self.svg_depth > 0
+            {
+                if self.svg_hidden_depth == self.svg_depth {
+                    self.svg_hidden_depth = 0;
+                }
+                self.svg_depth -= 1;
+            }
             return Ok(false);
         }
         if tag_name_is(tag, "table") {
@@ -5701,7 +5757,7 @@ impl StreamingXmlTokenizer {
                 if is_end {
                     parser.end_event(name, css.as_deref_mut(), sink)
                 } else {
-                    parser.handle_start_tag(name, self_closing, css.as_deref_mut(), sink)
+                    parser.handle_start_tag(name, self_closing, true, css.as_deref_mut(), sink)
                 }
             }
         })
@@ -6825,24 +6881,16 @@ fn display_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
 /// Whether an `all` value hides, or `None` when CSS does not accept it. It
 /// takes only a CSS-wide keyword, and each leaves `display` and `visibility`
 /// showing the element: `initial` and `unset` give `inline` and `visible`,
-/// and `inherit` or `revert` take the parent's or the user agent's values,
-/// which show it as far as this reader can tell.
-fn all_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
-    let [word] = words else {
-        return None;
-    };
-    css_wide_keyword(word).then_some(false)
-}
-
-/// Whether a `visibility` value hides, or `None` when CSS does not accept it.
-fn visibility_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
+/// Whether a `visibility` value hides (`Some(true)`), shows (`Some(false)`),
+/// inherits/resets (`None`), or outer `None` when CSS does not accept it.
+fn visibility_value(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<Option<bool>> {
     let [word] = words else {
         return None;
     };
     match word.as_str() {
-        "hidden" | "collapse" => Some(true),
-        "visible" => Some(false),
-        word => css_wide_keyword(word).then_some(false),
+        "hidden" | "collapse" => Some(Some(true)),
+        "visible" | "initial" => Some(Some(false)),
+        word => css_wide_keyword(word).then_some(None),
     }
 }
 
@@ -6900,7 +6948,7 @@ pub enum CssWhiteSpace {
 #[derive(Default)]
 struct StyleCascade {
     display: Winner<bool>,
-    visibility: Winner<bool>,
+    visibility: Winner<Option<bool>>,
     align: Winner<Option<TextAlign>>,
     italic: Winner<Option<bool>>,
     bold: Winner<Option<bool>>,
@@ -6993,14 +7041,23 @@ impl StyleCascade {
                 }
             }
             StyleProperty::Visibility => {
-                if let Some(hides) = declared(substituted, || visibility_hides(words).map(Some)) {
-                    self.visibility.set(important, hides.unwrap_or(false));
+                if let Some(vis) = declared(substituted, || visibility_value(words)) {
+                    self.visibility.set(important, vis);
                 }
             }
             StyleProperty::All => {
-                if substituted || all_hides(words).is_some() {
+                if let Some(vis) = declared(substituted, || {
+                    let [word] = words else {
+                        return None;
+                    };
+                    if word.as_str() == "initial" {
+                        Some(Some(false))
+                    } else {
+                        css_wide_keyword(word).then_some(None)
+                    }
+                }) {
                     self.display.set(important, false);
-                    self.visibility.set(important, false);
+                    self.visibility.set(important, vis);
                     self.align.set(important, None);
                     self.italic.set(important, None);
                     self.bold.set(important, None);
@@ -7089,7 +7146,7 @@ impl StyleCascade {
     }
 
     fn hides(&self) -> bool {
-        self.display.get().unwrap_or(false) || self.visibility.get().unwrap_or(false)
+        self.display.get().unwrap_or(false) || self.visibility.get().flatten().unwrap_or(false)
     }
 }
 
@@ -12044,6 +12101,112 @@ mod tests {
              <body><p class=\"note\">Kept</p></body></html>"
         );
         assert_eq!(texts(&book.chapter(&xhtml)), ["Kept"]);
+    }
+
+    #[test]
+    fn oversized_style_tag_in_head_is_skipped_rather_than_dropping_attributes() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style media=\"print\" title=\"{long_title}\">.x {{ display: none }}</style></head>\
+             <body><p class=\"x\">Readable</p></body></html>"
+        );
+        let found = styled_paragraphs("", &xhtml);
+        assert_eq!(texts(&found), ["Readable"]);
+    }
+
+    #[test]
+    fn visibility_inherit_and_unset_preserve_hidden_ancestor_state() {
+        let mut book = StyledBook::new(&[(
+            "s.css",
+            ".show { visibility: visible } .hid { visibility: hidden }",
+        )]);
+        let found = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head><body>\
+             <div style=\"visibility:hidden\">\
+             <p style=\"visibility:inherit\">HiddenInherit</p>\
+             <p style=\"visibility:unset\">HiddenUnset</p>\
+             <p style=\"all:inherit\">HiddenAllInherit</p>\
+             <p style=\"all:unset\">HiddenAllUnset</p>\
+             <p class=\"show\" style=\"visibility:inherit\">HiddenOverride</p>\
+             <p style=\"visibility:visible\">VisibleExplicit</p>\
+             <p style=\"visibility:initial\">VisibleInitial</p>\
+             <p style=\"all:initial\">VisibleAllInitial</p>\
+             </div>\
+             <p style=\"visibility:inherit\">TopInherit</p>\
+             </body></html>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                "VisibleExplicit",
+                "VisibleInitial",
+                "VisibleAllInitial",
+                "TopInherit",
+            ]
+        );
+    }
+
+    #[test]
+    fn svg_visibility_restoration_and_ancestor_display_hiding() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let mut sink = SvgSink::default();
+        let xhtml = concat!(
+            "<body>",
+            "<svg style=\"visibility:hidden\"><image href=\"still-hidden.png\"/><image style=\"visibility:visible\" href=\"cover.png\"/></svg>",
+            "<svg><g style=\"display:none\"><image style=\"visibility:visible\" href=\"disp-none.png\"/></g><image href=\"after-g.png\"/></svg>",
+            "<svg><g style=\"visibility:hidden\"><image href=\"g-hidden.png\"/></g><image href=\"after-vis.png\"/></svg>",
+            "<svg><g style=\"visibility:hidden\"><image style=\"visibility:visible\" href=\"restored.png\"/></g></svg>",
+            "</body>",
+        );
+        xhtml_blocks_to_sink(xhtml, None, &mut sink).expect("parses");
+        assert_eq!(
+            sink.events,
+            [
+                "svg \"cover.png\"",
+                "svg \"after-g.png\"",
+                "svg \"after-vis.png\"",
+                "svg \"restored.png\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_tag_strips_leading_newline_even_when_body_sets_white_space_normal() {
+        let mut book = StyledBook::new(&[("s.css", "body { white-space: normal }")]);
+        let found = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><pre>\nword\nnext\n</pre></body></html>",
+        );
+        assert_eq!(texts(&found), ["word", "next"]);
+
+        let css_pre = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><div style=\"white-space: pre\">\nword\nnext\n</div></body></html>",
+        );
+        assert_eq!(texts(&css_pre), ["\u{a0}", "word", "next"]);
     }
 
     #[test]
