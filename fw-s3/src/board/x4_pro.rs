@@ -201,8 +201,8 @@ pub fn release_deep_sleep_pad_holds() {
             .dg_pad_autohold_en()
             .clear_bit()
     });
-    // Release holds on X4 Pro RTC GPIOs (0..=18, 21) while explicitly leaving
-    // native USB D-/D+ (pad19 / pad20) undisturbed.
+    // Release holds on X4 Pro RTC GPIOs (0..=14, 18, 21) while explicitly
+    // leaving native USB D-/D+ (pad19 / pad20) undisturbed.
     rtc_cntl.pad_hold().modify(|_, w| {
         w.touch_pad0().clear_bit();
         w.touch_pad1().clear_bit();

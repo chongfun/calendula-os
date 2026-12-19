@@ -2,8 +2,7 @@
 //! directory for one closure.
 
 use embedded_sdmmc::{
-    Block, BlockCount, BlockDevice, BlockIdx, Directory, TimeSource, Timestamp, VolumeIdx,
-    VolumeManager,
+    Block, BlockCount, BlockDevice, BlockIdx, Directory, TimeSource, Timestamp, VolumeManager,
 };
 
 use crate::progress::{ProgressSink, Silent};
@@ -152,10 +151,14 @@ impl<T: StorageTransport> SessionProgress<T> for NoProgress {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use embedded_sdmmc::{Directory, Error as SdmmcError, VolumeIdx, VolumeManager};
+    pub use embedded_sdmmc::{
+        BlockDevice, Directory, Error as SdmmcError, VolumeIdx, VolumeManager,
+    };
 
-    use super::{CountingDevice, SessionError, SessionProgress, StaticTime, StorageTransport};
-    use crate::progress::ProgressSink;
+    use super::{
+        CountingDevice, Root, SessionError, SessionProgress, StaticTime, StorageTransport,
+    };
+    use crate::progress::{ProgressSink, Silent};
 
     pub struct LentProgress<'v, 't, 'p, T: StorageTransport + 't, P: SessionProgress<T>> {
         volume_mgr: &'v VolumeManager<CountingDevice<T::Device<'t>>, StaticTime, 8, 8, 1>,
@@ -259,6 +262,41 @@ pub mod __private {
         }
         result
     }
+
+    /// Mounts volume 0 and its root directory on `volume_mgr`, invokes `invoke`
+    /// with optional progress reporting, flushes any deferred progress, and
+    /// closes the volume before returning.
+    pub fn run_volume_session<'v, D, R>(
+        volume_mgr: &'v VolumeManager<CountingDevice<D>, StaticTime, 8, 8, 1>,
+        sink: Option<&mut dyn ProgressSink>,
+        invoke: impl FnOnce(&Root<'v, CountingDevice<D>>, &mut dyn ProgressSink) -> R,
+    ) -> Result<R, SessionError>
+    where
+        D: BlockDevice,
+    {
+        match volume_mgr.open_volume(VolumeIdx(0)) {
+            Ok(volume) => {
+                let raw_volume = volume.to_raw_volume();
+                if let Ok(raw_root) = volume_mgr.open_root_dir(raw_volume) {
+                    let root = Directory::new(raw_root, volume_mgr);
+                    let mut silent = Silent;
+                    let sink: &mut dyn ProgressSink = match sink {
+                        Some(s) => s,
+                        None => &mut silent,
+                    };
+                    let value = invoke(&root, sink);
+                    sink.flush_deferred();
+                    drop(root);
+                    let _ = volume_mgr.close_volume(raw_volume);
+                    Ok(value)
+                } else {
+                    let _ = volume_mgr.close_volume(raw_volume);
+                    Err(SessionError::Root)
+                }
+            }
+            Err(_) => Err(SessionError::Volume),
+        }
+    }
 }
 
 /// Runs one FAT root-directory closure against `transport`, retrying cold once
@@ -293,35 +331,19 @@ where
     F: for<'r, 'd> FnOnce(&Root<'r, CountingDevice<T::Device<'d>>>, &mut dyn ProgressSink) -> R,
 {
     let device = transport.acquire_device()?;
-    let card_dev = CountingDevice(device);
     let volume_mgr: VolumeManager<_, _, 8, 8, 1> =
-        VolumeManager::new_with_limits(card_dev, StaticTime, 5000);
-    let result = match volume_mgr.open_volume(VolumeIdx(0)) {
-        Ok(volume) => {
-            let raw_volume = volume.to_raw_volume();
-            if let Ok(raw_root) = volume_mgr.open_root_dir(raw_volume) {
-                let root = Directory::new(raw_root, &volume_mgr);
-                let callback = f.take().expect("session callback present");
-                let value = match progress {
-                    Some(progress) => {
-                        let mut lent = __private::LentProgress::new(&volume_mgr, progress);
-                        let value = callback(&root, &mut lent);
-                        lent.flush_deferred();
-                        value
-                    }
-                    None => callback(&root, &mut Silent),
-                };
-                drop(root);
-                let _ = volume_mgr.close_volume(raw_volume);
-                Ok(value)
-            } else {
-                let _ = volume_mgr.close_volume(raw_volume);
-                Err(SessionError::Root)
-            }
+        VolumeManager::new_with_limits(CountingDevice(device), StaticTime, 5000);
+    match progress {
+        Some(progress) => {
+            let mut lent = __private::LentProgress::new(&volume_mgr, progress);
+            __private::run_volume_session(&volume_mgr, Some(&mut lent), |root, sink| {
+                f.take().expect("session callback present")(root, sink)
+            })
         }
-        Err(_) => Err(SessionError::Volume),
-    };
-    result
+        None => __private::run_volume_session(&volume_mgr, None, |root, sink| {
+            f.take().expect("session callback present")(root, sink)
+        }),
+    }
 }
 
 /// Defines a concrete [`Card`] wrapper over a [`StorageTransport`] and its
@@ -413,44 +435,28 @@ macro_rules! impl_transport_card {
                 let device = <$transport as $crate::card::StorageTransport>::acquire_device(
                     transport,
                 )?;
-                let card_dev = $crate::card::CountingDevice(device);
                 let volume_mgr: $crate::card::__private::VolumeManager<_, _, 8, 8, 1> =
                     $crate::card::__private::VolumeManager::new_with_limits(
-                        card_dev,
+                        $crate::card::CountingDevice(device),
                         $crate::card::StaticTime,
                         5000,
                     );
-                let result = match volume_mgr.open_volume($crate::card::__private::VolumeIdx(0)) {
-                    Ok(volume) => {
-                        let raw_volume = volume.to_raw_volume();
-                        if let Ok(raw_root) = volume_mgr.open_root_dir(raw_volume) {
-                            let root =
-                                $crate::card::__private::Directory::new(raw_root, &volume_mgr);
-                            let callback = f.take().expect("session callback present");
-                            let value = match progress {
-                                Some(progress) => {
-                                    let mut lent =
-                                        $crate::card::__private::LentProgress::new(
-                                            &volume_mgr,
-                                            progress,
-                                        );
-                                    let value = callback(&root, &mut lent);
-                                    $crate::progress::ProgressSink::flush_deferred(&mut lent);
-                                    value
-                                }
-                                None => callback(&root, &mut $crate::progress::Silent),
-                            };
-                            drop(root);
-                            let _ = volume_mgr.close_volume(raw_volume);
-                            Ok(value)
-                        } else {
-                            let _ = volume_mgr.close_volume(raw_volume);
-                            Err($crate::card::SessionError::Root)
-                        }
+                match progress {
+                    Some(progress) => {
+                        let mut lent =
+                            $crate::card::__private::LentProgress::new(&volume_mgr, progress);
+                        $crate::card::__private::run_volume_session(
+                            &volume_mgr,
+                            Some(&mut lent),
+                            |root, sink| f.take().expect("session callback present")(root, sink),
+                        )
                     }
-                    Err(_) => Err($crate::card::SessionError::Volume),
-                };
-                result
+                    None => $crate::card::__private::run_volume_session(
+                        &volume_mgr,
+                        None,
+                        |root, sink| f.take().expect("session callback present")(root, sink),
+                    ),
+                }
             }
         }
 
