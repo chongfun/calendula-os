@@ -2226,6 +2226,14 @@ pub trait XhtmlBlockSink {
         false
     }
 
+    /// Whether the image recorded by the most recent [`XhtmlBlockSink::push_image`]
+    /// or [`XhtmlBlockSink::push_floated_image`] call placed visible content
+    /// (the image itself or non-empty alt text) into the line rather than only
+    /// advancing the stream offset.
+    fn last_image_visible(&self) -> bool {
+        true
+    }
+
     /// The `<image>` inside an `<svg>` wrapper, for a sink whose
     /// [`XhtmlBlockSink::wants_svg_images`] says so. The parser has already
     /// ended the open paragraph. `href` is the raw `href` or `xlink:href`,
@@ -4261,6 +4269,21 @@ fn next_text_char(rest: &str, decode_entities: bool) -> Option<(char, usize)> {
     Some((ch, ch.len_utf8()))
 }
 
+/// Decodes attribute entities while preserving exact typographic space
+/// codepoints (`U+2002`, `U+2003`, `U+2009`) rather than folding them to `' '`.
+pub(super) fn next_attr_char(rest: &str) -> Option<(char, usize)> {
+    if rest.starts_with("&ensp;") {
+        return Some(('\u{2002}', "&ensp;".len()));
+    }
+    if rest.starts_with("&emsp;") {
+        return Some(('\u{2003}', "&emsp;".len()));
+    }
+    if rest.starts_with("&thinsp;") {
+        return Some(('\u{2009}', "&thinsp;".len()));
+    }
+    next_text_char(rest, true)
+}
+
 impl XhtmlBlockStreamParser {
     /// `assume_in_body` mirrors the whole-document behavior for inputs
     /// without a `<body>` element: callers that cannot scan ahead decide
@@ -4547,7 +4570,9 @@ impl XhtmlBlockStreamParser {
         // Inside the body an element's style is its stylesheet rules with
         // its `style` attribute over them. `display: none` and hidden
         // attributes skip the subtree; `visibility: hidden` inherits and can
-        // be restored by a descendant with `visibility: visible`.
+        // be restored by a descendant with `visibility: visible`. Any nested
+        // start tag ends the `<pre>` opening boundary before content arrives.
+        self.pre_strip_leading_newline = false;
         let style = if self.in_body && !from_overflow {
             element_style(tag, css.as_deref())
         } else {
@@ -5393,7 +5418,7 @@ impl XhtmlBlockStreamParser {
         } else {
             sink.push_image(src, alt, self.stream_offset)?
         };
-        if sink.wants_inline_images() && taken > 0 {
+        if sink.wants_inline_images() && taken > 0 && sink.last_image_visible() {
             self.paragraph_open = true;
             if self.white_space() != CssWhiteSpace::Normal {
                 self.pre_line_open = true;
@@ -5500,7 +5525,7 @@ fn decode_attr_into<const N: usize>(raw: &str, out: &mut heapless::String<N>) ->
     out.clear();
     let mut cursor = 0usize;
     while cursor < raw.len() {
-        let Some((ch, advance)) = next_text_char(&raw[cursor..], true) else {
+        let Some((ch, advance)) = next_attr_char(&raw[cursor..]) else {
             break;
         };
         if out.push(ch).is_err() {
@@ -5969,7 +5994,13 @@ impl StreamingXmlTokenizer {
                 if is_end {
                     parser.end_event(name, css.as_deref_mut(), sink)
                 } else {
-                    parser.handle_start_tag(name, self_closing, true, css.as_deref_mut(), sink)
+                    parser.handle_start_tag(
+                        complete_tag_prefix(tag),
+                        self_closing,
+                        true,
+                        css.as_deref_mut(),
+                        sink,
+                    )
                 }
             }
         })
@@ -6951,6 +6982,7 @@ enum CssUnit {
     Pt,
     Percent,
     Other,
+    Unknown,
 }
 
 /// How much room a vertical margin leaves beside its element.
@@ -6967,7 +6999,11 @@ pub enum CssMargin {
 impl CssNumber {
     /// Whether this number is a valid CSS length (either explicit unit or `0`).
     fn is_valid_length(self) -> bool {
-        self.unit != CssUnit::None || self.milli == 0
+        match self.unit {
+            CssUnit::None => self.milli == 0,
+            CssUnit::Unknown => false,
+            _ => true,
+        }
     }
 
     /// The room a margin this long leaves. A length in a unit not read
@@ -6979,7 +7015,7 @@ impl CssNumber {
             CssUnit::Px => 20_000,
             CssUnit::Pt => 15_000,
             CssUnit::Percent => 4_000,
-            CssUnit::None | CssUnit::Other => i32::MAX,
+            CssUnit::None | CssUnit::Other | CssUnit::Unknown => i32::MAX,
         };
         if self.milli <= 0 {
             CssMargin::None
@@ -7887,8 +7923,15 @@ impl CssTokens<'_> {
                 CssUnit::Px
             } else if named(&["pt"]) {
                 CssUnit::Pt
-            } else {
+            } else if named(&[
+                "cm", "mm", "q", "in", "pc", "ic", "cap", "rlh", "rex", "rch", "ric", "rcap", "vw",
+                "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax",
+                "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin",
+                "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+            ]) {
                 CssUnit::Other
+            } else {
+                CssUnit::Unknown
             }
         } else if first == Some('%') {
             self.input.next();
@@ -7896,7 +7939,7 @@ impl CssTokens<'_> {
         } else {
             CssUnit::None
         };
-        if exponent {
+        if exponent && unit != CssUnit::Unknown {
             unit = CssUnit::Other;
         }
         CssNumber { milli, unit }
@@ -8060,6 +8103,68 @@ fn has_attribute(tag: &str, name: &str) -> bool {
             return true;
         }
     }
+}
+
+/// Returns the prefix of an overflowing start tag containing only complete
+/// attributes, stopping before any attribute cut off at the buffer boundary.
+fn complete_tag_prefix(tag: &str) -> &str {
+    let bytes = tag.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'/' {
+        at += 1;
+    }
+    let mut complete_end = at;
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        let start = at;
+        while at < bytes.len() && is_attr_name_byte(bytes[at]) {
+            at += 1;
+        }
+        if at == start {
+            at += 1;
+            continue;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at < bytes.len() && bytes[at] == b'=' {
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at >= bytes.len() {
+                break;
+            }
+            if bytes[at] == b'"' || bytes[at] == b'\'' {
+                let quote = bytes[at];
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1;
+                }
+                if at >= bytes.len() {
+                    break;
+                }
+                at += 1;
+            } else {
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                if at >= bytes.len() {
+                    break;
+                }
+            }
+        }
+        complete_end = at;
+    }
+    &tag[..complete_end]
 }
 
 fn tag_is_pagebreak(tag: &str) -> bool {
@@ -12487,6 +12592,58 @@ mod tests {
         tok.finish_xhtml_blocks(&mut parser, &mut sink)
             .expect("finishes");
         assert_eq!(texts(&sink.done), ["Before", "After"]);
+    }
+
+    #[test]
+    fn pre_tag_strips_newline_only_before_inner_element_and_honors_hidden_overflow() {
+        let found = styled_paragraphs("", "<pre><em>\nX</em></pre>");
+        assert_eq!(texts(&found), ["\u{a0}", "X"]);
+
+        let immediate = styled_paragraphs("", "<pre>\n<em>X</em></pre><pre>\r\n<em>Y</em></pre>");
+        assert_eq!(texts(&immediate), ["X", "Y"]);
+
+        let long_title = "a".repeat(1100);
+        let padded_hidden = std::format!("{}hidden", "a".repeat(1100));
+        let xhtml = std::format!(
+            "<html><body>\
+             <p hidden=\"hidden\" title=\"{long_title}\">Hidden.</p>\
+             <p title=\"{padded_hidden}\">Visible.</p>\
+             </body></html>"
+        );
+        let mut sink = ParagraphSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        xhtml
+            .as_bytes()
+            .chunks(11)
+            .try_for_each(|c| tok.feed_xhtml_blocks(c, &mut parser, None, &mut sink))
+            .expect("parses");
+        tok.finish_xhtml_blocks(&mut parser, &mut sink)
+            .expect("finishes");
+        assert_eq!(texts(&sink.done), ["Visible."]);
+    }
+
+    #[test]
+    fn unknown_length_suffixes_do_not_replace_valid_margins_or_indents() {
+        let found = styled_paragraphs(
+            ".bad-margin { margin-top: 2em; margin-top: 2bogus } \
+             .bad-shorthand { margin: 2em 0 0; margin: 1em 2bogus } \
+             .bad-indent { text-indent: 0; text-indent: 2bogus } \
+             .valid-cm { margin-top: 1cm }",
+            "<p>A</p>\
+             <p class=\"bad-margin\">B</p>\
+             <p>C</p>\
+             <p class=\"bad-shorthand\">D</p>\
+             <p>E</p>\
+             <p class=\"bad-indent\">F</p>\
+             <p class=\"valid-cm\">G</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            ["A", "* * *", "B", "C", "* * *", "D", "E", "F", "G"]
+        );
+        let f_para = found.iter().find(|p| p.text == "F").unwrap();
+        assert!(f_para.unindented);
     }
 
     #[test]

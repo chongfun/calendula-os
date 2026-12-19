@@ -3151,6 +3151,11 @@ where
             let mut stylesheets_loaded = false;
             let (read_result, finished) = loop {
                 css.begin_chapter_at(!stylesheets_loaded, xhtml_path.as_str());
+                let chapter_budget = if !stylesheets_loaded {
+                    zip.snapshot_read_budget()
+                } else {
+                    None
+                };
                 let outcome = match lookup.as_mut() {
                     Some(lookup) => {
                         let mut image_sink = ImageParagraphSink::new(
@@ -3191,7 +3196,9 @@ where
                     break outcome;
                 }
                 // The chapter stopped at its `<body>` with nothing pushed.
-                // It starts over once its stylesheets are in the table.
+                // Refund the head-probe read budget before loading stylesheets
+                // and starting the chapter over.
+                zip.restore_read_budget(chapter_budget);
                 parse_error = None;
                 stylesheets_loaded = true;
                 let budget = zip.enter_stylesheet_budget();
@@ -4597,14 +4604,26 @@ where
         }
     }
 
-    fn enter_stylesheet_budget(&mut self) -> ReadBudgetSnapshot {
-        let saved = ReadBudgetSnapshot {
+    fn snapshot_read_budget(&self) -> ReadBudgetSnapshot {
+        ReadBudgetSnapshot {
             read_ops: self.read_ops,
             read_bytes: self.read_bytes,
             max_read_ops: self.max_read_ops,
             max_read_bytes: self.max_read_bytes,
             read_budget_exceeded: self.read_budget_exceeded,
-        };
+        }
+    }
+
+    fn restore_read_budget(&mut self, saved: ReadBudgetSnapshot) {
+        self.read_ops = saved.read_ops;
+        self.read_bytes = saved.read_bytes;
+        self.max_read_ops = saved.max_read_ops;
+        self.max_read_bytes = saved.max_read_bytes;
+        self.read_budget_exceeded = saved.read_budget_exceeded;
+    }
+
+    fn enter_stylesheet_budget(&mut self) -> ReadBudgetSnapshot {
+        let saved = self.snapshot_read_budget();
         self.read_ops = self.stylesheet_read_ops;
         self.read_bytes = self.stylesheet_read_bytes;
         self.max_read_ops = EPUB_STYLESHEET_READ_OP_LIMIT;
@@ -4616,11 +4635,7 @@ where
     fn leave_stylesheet_budget(&mut self, saved: ReadBudgetSnapshot) {
         self.stylesheet_read_ops = self.read_ops;
         self.stylesheet_read_bytes = self.read_bytes;
-        self.read_ops = saved.read_ops;
-        self.read_bytes = saved.read_bytes;
-        self.max_read_ops = saved.max_read_ops;
-        self.max_read_bytes = saved.max_read_bytes;
-        self.read_budget_exceeded = saved.read_budget_exceeded;
+        self.restore_read_budget(saved);
     }
 
     /// An idle metadata probe gets much smaller ZIP I/O limits than a book open.
@@ -4633,6 +4648,12 @@ where
 }
 
 trait StylesheetReadBudgetZip {
+    fn snapshot_read_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        None
+    }
+
+    fn restore_read_budget(&mut self, _saved: Option<ReadBudgetSnapshot>) {}
+
     fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
         None
     }
@@ -4647,6 +4668,16 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    fn snapshot_read_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        Some(self.reader_mut().snapshot_read_budget())
+    }
+
+    fn restore_read_budget(&mut self, saved: Option<ReadBudgetSnapshot>) {
+        if let Some(saved) = saved {
+            self.reader_mut().restore_read_budget(saved);
+        }
+    }
+
     fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
         Some(self.reader_mut().enter_stylesheet_budget())
     }
@@ -5964,10 +5995,6 @@ where
     if line_was_empty {
         if preformatted {
             if let Some(rest) = split_preformatted_piece(sink, piece, placement, x_eff, limit) {
-                if windowed {
-                    let head_len = piece.len() - rest.len();
-                    sink.window.advance_piece(head_len);
-                }
                 return Placement::Continue(rest);
             }
         }
@@ -6231,6 +6258,7 @@ where
     sink.line_style = placement.style;
     sink.pending_space = false;
     sink.line_mid_word = true;
+    sink.window.clear();
     wrap_line(sink);
     Some(&piece[split_at..])
 }

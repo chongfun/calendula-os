@@ -338,6 +338,10 @@ enum CssEscape {
         digits: u8,
         value: u32,
     },
+    /// Optional whitespace terminator after a six-digit hex escape.
+    HexSpace,
+    /// Trailing `\n` after a `\r` escape terminator (CRLF counts as one break).
+    HexCr,
 }
 
 /// Where the stylesheet parser stands between two chunks.
@@ -642,14 +646,19 @@ impl<'a> CssRules<'a> {
         let saved = backup.get_mut(..used).ok_or(ZipError::OutputTooSmall)?;
         saved.copy_from_slice(&self.buf[..used]);
         let mut remaining = size as usize;
+        let mut overrun = false;
         let result = read(&mut |chunk| {
-            remaining = remaining
-                .checked_sub(chunk.len())
-                .ok_or(ZipError::OutputTooSmall)?;
+            let Some(next) = remaining.checked_sub(chunk.len()) else {
+                overrun = true;
+                return Err(ZipError::OutputTooSmall);
+            };
+            remaining = next;
             self.feed(chunk);
             Ok(())
         })
-        .and(if remaining == 0 {
+        .and(if overrun {
+            Err(ZipError::OutputTooSmall)
+        } else if remaining == 0 {
             Ok(())
         } else {
             Err(ZipError::Inflate)
@@ -699,19 +708,17 @@ impl<'a> CssRules<'a> {
             (0, b'u') => 1,
             (1, b'r') => 2,
             (2, b'l') => 3,
-            (_, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | 0x80..) => 4,
+            (_, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'#' | b'@' | 0x80..) => 4,
             _ => 0,
         };
     }
 
     fn finish_hex_escape(&mut self, value: u32) {
         let lower = match char::from_u32(value) {
-            Some(ch) if ch.is_ascii() => (value as u8).to_ascii_lowercase(),
-            Some(_) => 0x80,
-            None => 0,
+            Some(ch) if ch.is_ascii_alphabetic() => (value as u8).to_ascii_lowercase(),
+            _ => 0x80,
         };
         self.advance_url_prefix(lower);
-        self.sheet.previous = 0;
         self.sheet.escape = CssEscape::None;
     }
 
@@ -772,6 +779,13 @@ impl<'a> CssRules<'a> {
                 return;
             }
             Lexical::UrlStart if matches!(byte, b'"' | b'\'') => {
+                if (self.sheet.mode == SheetMode::Prelude
+                    || (self.sheet.mode == SheetMode::Block && self.sheet.depth == 0))
+                    && !self.advance_delim(b'(')
+                {
+                    self.overflow_sheet();
+                    return;
+                }
                 self.sheet.lexical = Lexical::String(byte);
                 self.keep(byte);
                 return;
@@ -817,7 +831,12 @@ impl<'a> CssRules<'a> {
                     self.keep(byte);
                     return;
                 } else {
-                    self.advance_url_prefix(byte.to_ascii_lowercase());
+                    let next = if byte.is_ascii_alphabetic() {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        0x80
+                    };
+                    self.advance_url_prefix(next);
                     // An escaped `/` opens no comment.
                     self.sheet.previous = 0;
                     self.keep(byte);
@@ -829,18 +848,48 @@ impl<'a> CssRules<'a> {
                     let next = (value << 4) | digit;
                     if digits + 1 >= 6 {
                         self.finish_hex_escape(next);
+                        self.sheet.escape = CssEscape::HexSpace;
                     } else {
                         self.sheet.escape = CssEscape::Hex {
                             digits: digits + 1,
                             value: next,
                         };
-                        self.sheet.previous = 0;
                     }
+                    self.sheet.previous = 0;
                     self.keep(byte);
                     return;
                 }
                 self.finish_hex_escape(value);
-                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                if byte == b'\r' {
+                    self.sheet.escape = CssEscape::HexCr;
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                }
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c') {
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                }
+            }
+            CssEscape::HexSpace => {
+                if byte == b'\r' {
+                    self.sheet.escape = CssEscape::HexCr;
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                }
+                self.sheet.escape = CssEscape::None;
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c') {
+                    self.sheet.previous = 0;
+                    self.keep(byte);
+                    return;
+                }
+            }
+            CssEscape::HexCr => {
+                self.sheet.escape = CssEscape::None;
+                if byte == b'\n' {
+                    self.sheet.previous = 0;
                     self.keep(byte);
                     return;
                 }
@@ -1370,7 +1419,7 @@ fn for_each_decoded_class_hash(
     let mut in_token = false;
     let mut utf8 = [0u8; 4];
     while cursor < classes.len() {
-        let Some((ch, advance)) = super::next_text_char(&classes[cursor..], true) else {
+        let Some((ch, advance)) = super::next_attr_char(&classes[cursor..]) else {
             break;
         };
         cursor += advance;
@@ -2357,5 +2406,54 @@ mod tests {
         );
         assert!(!r.style_for("p class=\"note\"").display_none());
         assert_eq!(r.style_for("p class=\"real\"").italic(), Some(true));
+    }
+
+    #[test]
+    fn url_prefix_escapes_comments_quoted_url_delims_class_spaces_and_overruns_hold() {
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(
+            &mut buf,
+            concat!(
+                "p { --x: fn(#url(a(b)); display: none; y); } ",
+                "p { --x: fn(@url(a(b)); display: none; y); } ",
+                "p { --x: \\.url(a(b)); font-weight: bold; } ",
+                "p.u6 { background: u\\000072 l(a}b); font-style: italic } ",
+                "p.ucr { background: u\\000072\r\nl(a}b); font-weight: bold } ",
+                "p.cmt { --x: \\61/* } */; font-style: italic } ",
+                "p.esl { --x: \\2f* ; font-style: italic; */ } ",
+                "p.qurl { --x: fn(url(\"x\"); display: none; y); } ",
+                ".a { display: none } ",
+            ),
+            1,
+        );
+        assert!(!r.style_for("p").display_none());
+        assert_eq!(r.style_for("p").bold(), Some(true));
+        assert_eq!(r.style_for("p class=\"u6\"").italic(), Some(true));
+        assert_eq!(r.style_for("p class=\"ucr\"").bold(), Some(true));
+        assert_eq!(r.style_for("p class=\"cmt\"").italic(), Some(true));
+        assert_eq!(r.style_for("p class=\"esl\"").italic(), Some(true));
+        assert!(!r.style_for("p class=\"qurl\"").display_none());
+        assert!(!r.style_for("p class=\"a&emsp;b\"").display_none());
+        assert!(r.style_for("p class=\"a&#32;b\"").display_none());
+
+        // An ignored emit error after an overrun must still roll back the sheet.
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        rules.link("a.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.begin_linked_sheet(0);
+        let mut backup = [0u8; 4096];
+        let res = rules.read_linked_sheet(5, &mut backup, |emit| {
+            let _ = emit(b"p { display: none }");
+            let _ = emit(b"     ");
+            Ok(())
+        });
+        assert!(res.is_err());
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("a.css");
+        assert!(rules.begin_body(false));
+        assert!(!rules.style_for("p").display_none());
     }
 }

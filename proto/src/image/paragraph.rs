@@ -87,6 +87,7 @@ struct PendingImage {
     role: TextRole,
     style: FontStyle,
     align: TextAlign,
+    mode: TextMode,
 }
 
 /// Records held back at a paragraph's start, in borrowed scratch.
@@ -141,8 +142,14 @@ impl<'a> PendingImages<'a> {
             Held::Shown(image) => (1, image),
             Held::Spacing => (2, ContentImage::default()),
         };
+        let mode_bits = match record.mode {
+            TextMode::Prose => 0,
+            TextMode::Unindented => 1,
+            TextMode::Preformatted => 2,
+        };
         head[0] = kind;
-        head[1] = u8::from(record.leading_space) | u8::from(record.drop_cap) << 1;
+        head[1] =
+            u8::from(record.leading_space) | (u8::from(record.drop_cap) << 1) | (mode_bits << 2);
         head[2..4].copy_from_slice(&image.slot.to_le_bytes());
         head[4..6].copy_from_slice(&image.width.to_le_bytes());
         head[6..8].copy_from_slice(&image.height.to_le_bytes());
@@ -175,6 +182,11 @@ impl<'a> PendingImages<'a> {
                 2 => Held::Spacing,
                 _ => Held::Missing,
             };
+            let mode = match (head[1] >> 2) & 0b11 {
+                1 => TextMode::Unindented,
+                2 => TextMode::Preformatted,
+                _ => TextMode::Prose,
+            };
             let record = PendingImage {
                 held,
                 leading_space: head[1] & 1 != 0,
@@ -183,6 +195,7 @@ impl<'a> PendingImages<'a> {
                 role: role_from_code(head[14] & 0xf),
                 style: style_from_code(head[14] >> 4),
                 align: align_from_code(head[15]),
+                mode,
             };
             Some((record, core::str::from_utf8(text).unwrap_or("")))
         })
@@ -325,6 +338,8 @@ pub struct ImageParagraphSink<'a, S: XhtmlBlockSink + ?Sized> {
     /// The paragraph mode also applies to images and alt text ahead of
     /// the first visible text run.
     mode: TextMode,
+    /// Whether the most recent image emitted or queued placed visible content.
+    last_image_visible: bool,
 }
 
 impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
@@ -341,6 +356,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             trailing_space: false,
             run: (TextRole::Body, FontStyle::Regular, TextAlign::Justify),
             mode: TextMode::Prose,
+            last_image_visible: false,
         }
     }
 
@@ -401,6 +417,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             role,
             style,
             align,
+            mode: self.mode,
         };
         self.pending.push(record, |out| {
             let room = out.get_mut(..text.len())?;
@@ -420,17 +437,24 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         floated: bool,
         offset: u32,
     ) -> Result<u32, XhtmlError> {
+        self.last_image_visible = false;
         let shown = match self.lookup.look_up(src) {
             Lookup::Stop => return Err(XhtmlError::TooManyRuns),
             Lookup::Missing => None,
             Lookup::Shown {
                 image,
                 inline: false,
-            } => return self.push_illustration(image, alt, offset),
+            } => {
+                self.last_image_visible = true;
+                return self.push_illustration(image, alt, offset);
+            }
             Lookup::Shown {
                 image,
                 inline: true,
-            } => Some(image),
+            } => {
+                self.last_image_visible = true;
+                Some(image)
+            }
         };
         if self.pending.carried {
             // An image, not text, follows the drop cap carried ahead: it
@@ -463,6 +487,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     let len = image_alt_text(alt, &mut text);
                     let text = core::str::from_utf8(&text[..len]).unwrap_or("");
                     let trimmed = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
+                    self.last_image_visible = !trimmed.is_empty();
                     if !trimmed.is_empty() {
                         self.inner.push_text_run(
                             trimmed,
@@ -486,6 +511,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             role,
             style,
             align,
+            mode: self.mode,
         };
         // What the record keeps: a shown image's raw alt, for its block
         // token should it become one; the placeholder text of one that
@@ -497,7 +523,12 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         let mut taken = 1;
         if shown.is_none() {
             let mut text = [0u8; IMAGE_ALT_MAX_BYTES];
-            taken = crate::anchor::block_stream_len(image_alt_text(alt, &mut text));
+            let len = image_alt_text(alt, &mut text);
+            let alt_text = core::str::from_utf8(&text[..len]).unwrap_or("");
+            self.last_image_visible = !alt_text
+                .trim_matches(|ch: char| ch.is_ascii_whitespace())
+                .is_empty();
+            taken = crate::anchor::block_stream_len(len);
         }
         if !self.pending.push(record, write) {
             // A long run of images before any text: those held go out as
@@ -641,12 +672,13 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     true,
                     record.offset,
                 ),
-                Held::Spacing => self.inner.push_block(
+                Held::Spacing => self.inner.push_text_run(
                     text,
                     record.role,
                     record.style,
                     record.align,
                     true,
+                    record.mode,
                     record.offset,
                 ),
             };
@@ -758,6 +790,10 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
 
     fn wants_inline_images(&self) -> bool {
         true
+    }
+
+    fn last_image_visible(&self) -> bool {
+        self.last_image_visible
     }
 
     fn push_svg_image(
@@ -1206,6 +1242,7 @@ mod tests {
             role: TextRole::BlockQuote,
             style: FontStyle::BoldItalic,
             align: TextAlign::Left,
+            mode: TextMode::Unindented,
         };
         assert!(pending.push(shown, |out| {
             out[..3].copy_from_slice(b"alt");
@@ -1219,6 +1256,7 @@ mod tests {
             role: TextRole::Heading3,
             style: FontStyle::Italic,
             align: TextAlign::Center,
+            mode: TextMode::Preformatted,
         };
         assert!(pending.push(spacing, |out| {
             out[..2].copy_from_slice(b"  ");
@@ -1262,6 +1300,33 @@ mod tests {
                 "text \"* * *\" Body Regular Center end=true @10",
                 "text \"After\" Body Regular Justify end=true @16",
             ]
+        );
+    }
+
+    #[test]
+    fn missing_empty_alt_image_in_pre_preserves_blank_line_and_held_pre_spacing_keeps_mode() {
+        let missing_empty =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"\"/>\nY</pre></body>");
+        assert!(
+            missing_empty
+                .iter()
+                .any(|e| e == "text \"\\u{a0}\" Body Regular Left end=true @4"),
+            "missing empty-alt image line must emit NBSP blank line: {missing_empty:?}"
+        );
+        let shown_line = events("<body><pre>X\n<img src=\"t12x.png\" alt=\"\"/>\nY</pre></body>");
+        assert!(
+            !shown_line.iter().any(|e| e.starts_with("text \"\\u{a0}\"")),
+            "shown image occupies its own line without adding a blank line: {shown_line:?}"
+        );
+
+        let held_spacing = events(
+            "<body><pre><img src=\"t12x.png\"/>\u{3000}<img src=\"t12x.png\"/></pre></body>",
+        );
+        assert!(
+            held_spacing
+                .iter()
+                .any(|e| e == "Preformatted text \"\\u{3000}\""),
+            "held spacing between images in <pre> must keep Preformatted mode: {held_spacing:?}"
         );
     }
 }

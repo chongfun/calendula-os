@@ -1197,3 +1197,37 @@ fn wrapped_soft_hyphen_heading_omits_layout_hyphen_from_generated_toc() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn justified_preline_overwide_token_keeps_character_splits_across_repair() {
+    let token = "#".repeat(200);
+    let body = format!(r#"<p style="white-space: pre-line; text-align: justify">{token}</p>"#);
+    let epub = epub_with_files("JustifiedPrelineSplit", &[("", &body)], &[], 56);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        let count = device.store.block_count();
+        assert!(count >= 2, "{when}: expected multi-line split");
+        let combined: String = (0..count).map(|i| device.store.block_text(i)).collect();
+        assert_eq!(combined, token, "{when}: characters lost or altered");
+        for i in 0..count {
+            let line = device.store.block_text(i);
+            assert!(
+                line.len() < token.len(),
+                "{when}: unsplit line remained overwide: {line:?}"
+            );
+        }
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
