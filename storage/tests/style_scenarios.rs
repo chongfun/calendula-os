@@ -30,7 +30,7 @@ fn open_book(device: &mut Device) {
 fn reopen_same_size(card: &Card) -> Device {
     let mut device = Device::wake(card);
     let header_writes_before = card.disk.section_header_writes();
-    let reads = card.disk.trace_book_reads(|| open_book(&mut device));
+    let reads = card.trace_book_reads(&format!("BOOKS/{BOOK}"), || open_book(&mut device));
     assert!(reads.section, "did not read section cache");
     assert!(!reads.epub, "read EPUB sectors on cached reopen");
     assert_eq!(
@@ -45,7 +45,7 @@ fn reopen_same_size(card: &Card) -> Device {
 fn reopen_resized(card: &Card) -> Device {
     let mut device = Device::wake(card);
     device.app.font_size = display::font::FontSize::Large;
-    let reads = card.disk.trace_book_reads(|| open_book(&mut device));
+    let reads = card.trace_book_reads(&format!("BOOKS/{BOOK}"), || open_book(&mut device));
     assert!(reads.content, "did not read CONT.BIN");
     assert!(!reads.epub, "read EPUB sectors on cached reopen");
     device
@@ -121,7 +121,7 @@ fn preformatted_lines_and_note_references_reach_the_page() {
         ),
     );
     let mut device = Device::wake(&card);
-    let cold = card.disk.trace_book_reads(|| open_book(&mut device));
+    let cold = card.trace_book_reads(&format!("BOOKS/{BOOK}"), || open_book(&mut device));
     assert!(cold.epub, "cold open should read the EPUB");
     assert!(
         card.disk.section_header_writes() > 0,
@@ -994,6 +994,9 @@ fn stylesheet_activation_and_star_separator_margins_work_end_to_end() {
         r#"<p>Before.</p>"#,
         r#"<p>***</p>"#,
         r#"<p style="margin-top: 2em">After.</p>"#,
+        r#"<p>Styled sep.</p>"#,
+        r#"<p><em>***</em></p>"#,
+        r#"<p style="margin-top: 2em">After styled.</p>"#,
         r#"<p style="margin-bottom: 2em">Middle.</p>"#,
         r#"<p>***</p>"#,
         r#"<p>End.</p>"#,
@@ -1022,6 +1025,9 @@ fn stylesheet_activation_and_star_separator_margins_work_end_to_end() {
                 ("Before.".to_string(), FontStyle::Regular),
                 ("* * *".to_string(), FontStyle::Regular),
                 ("After.".to_string(), FontStyle::Regular),
+                ("Styled sep.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("After styled.".to_string(), FontStyle::Regular),
                 ("Middle.".to_string(), FontStyle::Regular),
                 ("* * *".to_string(), FontStyle::Regular),
                 ("End.".to_string(), FontStyle::Regular),
@@ -1060,7 +1066,7 @@ fn preline_heading_with_leading_blank_line_generates_non_empty_toc_title() {
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title>"#,
         r#"<style>h1 { white-space: pre-line }</style></head>"#,
-        "<body><h1>\nChapter One\n</h1><p>Body text.</p></body></html>",
+        "<body><h1>\nChapter\nOne\n</h1><p>Body text.</p></body></html>",
     );
     let epub = support::zip(&[
         ("mimetype", b"application/epub+zip".to_vec()),
@@ -1093,4 +1099,40 @@ fn preline_heading_with_leading_blank_line_generates_non_empty_toc_title() {
     reopened.sleep();
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
+}
+
+#[test]
+fn trace_book_reads_covers_eocd_sector_and_ignores_unrelated_zip() {
+    use embedded_sdmmc::{Block, BlockDevice, BlockIdx};
+
+    let target = epub_with_files("TargetBook", &[("", "<p>Hello</p>")], &[], 54);
+    let unrelated = epub_with_files("OtherZip", &[("", "<p>Other</p>")], &[], 55);
+    let card = Card::blank();
+    let target_path = format!("BOOKS/{BOOK}");
+    let other_path = "OTHER/Extra.epub";
+    card.put(&target_path, &target);
+    card.put(other_path, &unrelated);
+
+    let target_extents = card.file_extents(&target_path);
+    let other_extents = card.file_extents(other_path);
+    assert!(!target_extents.is_empty());
+    assert!(!other_extents.is_empty());
+    // The final sector of the target EPUB holds central directory / EOCD data.
+    let eocd_sector = (target_extents.last().unwrap().1 - 1) / 512;
+    let other_sector = other_extents[0].0 / 512;
+
+    let mut blk = [Block::new()];
+    let hit = card.trace_book_reads(&target_path, || {
+        card.disk
+            .read(&mut blk, BlockIdx(eocd_sector as u32))
+            .expect("read EOCD sector");
+    });
+    assert!(hit.epub, "EOCD sector read must set reads.epub");
+
+    let miss = card.trace_book_reads(&target_path, || {
+        card.disk
+            .read(&mut blk, BlockIdx(other_sector as u32))
+            .expect("read unrelated ZIP sector");
+    });
+    assert!(!miss.epub, "unrelated ZIP read must not set reads.epub");
 }

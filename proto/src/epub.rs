@@ -4227,6 +4227,9 @@ pub struct XhtmlBlockStreamParser {
 }
 
 const NO_BREAK_SPACE: char = '\u{00A0}';
+const PARA_STARS_COUNT_MASK: u8 = 0x03;
+const PARA_STARS_SETTLED: u8 = 0x04;
+const PARA_STARS_NONE: u8 = 0xFF;
 
 /// The superscript form of an ASCII digit; anything else as it is.
 fn superscript_digit(ch: char) -> char {
@@ -4618,7 +4621,7 @@ impl XhtmlBlockStreamParser {
                 self.push_scene_break(sink)?;
             }
         } else if tag_name_is(tag, "img") {
-            if !elem_vis_hidden {
+            if !from_overflow && !elem_vis_hidden {
                 if self.margins_changed {
                     self.settle_margins(sink)?;
                 }
@@ -5177,8 +5180,11 @@ impl XhtmlBlockStreamParser {
     }
 
     fn commit_deferred_stars(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if self.paragraph_open && self.para_stars != 0xFF {
-            self.para_stars = 0xFF;
+        if self.paragraph_open
+            && self.para_stars != PARA_STARS_NONE
+            && (self.para_stars & PARA_STARS_SETTLED) == 0
+        {
+            self.para_stars |= PARA_STARS_SETTLED;
             self.before_text(sink)?;
         }
         Ok(())
@@ -5196,6 +5202,7 @@ impl XhtmlBlockStreamParser {
             return Ok(true);
         }
         self.commit_deferred_stars(sink)?;
+        self.para_stars = PARA_STARS_NONE;
         let run = self.run();
         flush_sink_block_at_word_boundary(&mut self.block, run, sink, &mut self.stream_offset)?;
         if self.block.push(ch).is_ok() {
@@ -5234,16 +5241,19 @@ impl XhtmlBlockStreamParser {
                 let ch = self.sup_char(ch);
                 let track_decor = !self.in_heading()
                     && self.white_space() == CssWhiteSpace::Normal
-                    && self.para_stars != 0xFF
+                    && self.para_stars != PARA_STARS_NONE
                     && (self.paragraph_open
                         || self.block.as_str().trim_matches(is_html_space).is_empty());
                 if track_decor && (ch == '*' || ch.is_whitespace()) {
                     self.paragraph_open = true;
                     if ch == '*' {
-                        self.para_stars = self.para_stars.saturating_add(1).min(3);
+                        let count = (self.para_stars & PARA_STARS_COUNT_MASK)
+                            .saturating_add(1)
+                            .min(3);
+                        self.para_stars = (self.para_stars & PARA_STARS_SETTLED) | count;
                     }
                 } else {
-                    self.para_stars = 0xFF;
+                    self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
                 }
                 if !self.push_text_char(ch, sink)? {
@@ -5294,7 +5304,7 @@ impl XhtmlBlockStreamParser {
                 }
                 ' ' | '\u{000C}' => self.push_pre_space(sink)?,
                 _ => {
-                    self.para_stars = 0xFF;
+                    self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
                     self.pre_line_open = true;
                     self.pre_strip_leading_newline = false;
@@ -5344,8 +5354,11 @@ impl XhtmlBlockStreamParser {
     }
 
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        let was_decor = self.para_stars == 3;
-        let had_deferred = self.paragraph_open && self.para_stars != 0xFF;
+        let was_decor =
+            self.para_stars != PARA_STARS_NONE && (self.para_stars & PARA_STARS_COUNT_MASK) == 3;
+        let had_deferred = self.paragraph_open
+            && self.para_stars != PARA_STARS_NONE
+            && (self.para_stars & PARA_STARS_SETTLED) == 0;
         self.para_stars = 0;
         if was_decor {
             self.forget_margins();
@@ -5373,7 +5386,7 @@ impl XhtmlBlockStreamParser {
     ) -> Result<(), XhtmlError> {
         self.end_run_before_image(sink)?;
         self.commit_deferred_stars(sink)?;
-        self.para_stars = 0xFF;
+        self.para_stars = PARA_STARS_NONE;
         self.pre_after_space = false;
         let taken = if self.float_left_block {
             sink.push_floated_image(src, alt, self.stream_offset)?
@@ -5512,6 +5525,7 @@ fn media_applies(media: Option<&str>) -> bool {
     let mut tokens = [""; 2];
     let mut token_count = 0usize;
     let mut has_parens = false;
+    let mut paren_depth = 0u16;
     while i < bytes.len() {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
@@ -5528,7 +5542,29 @@ fn media_applies(media: Option<&str>) -> bool {
             i += 1;
             continue;
         }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            saw_any_content = true;
+            has_parens = true;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                let end = bytes[i] == quote;
+                i += 1;
+                if end {
+                    break;
+                }
+            }
+            continue;
+        }
         if bytes[i] == b',' {
+            if paren_depth > 0 {
+                i += 1;
+                continue;
+            }
             saw_comma = true;
             if media_query_applies(tokens, token_count, has_parens) {
                 return true;
@@ -5539,8 +5575,15 @@ fn media_applies(media: Option<&str>) -> bool {
             continue;
         }
         saw_any_content = true;
-        if bytes[i] == b'(' || bytes[i] == b')' {
+        if bytes[i] == b'(' {
             has_parens = true;
+            paren_depth = paren_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            has_parens = true;
+            paren_depth = paren_depth.saturating_sub(1);
             i += 1;
             continue;
         }
@@ -5550,6 +5593,8 @@ fn media_applies(media: Option<&str>) -> bool {
             && bytes[i] != b','
             && bytes[i] != b'('
             && bytes[i] != b')'
+            && bytes[i] != b'"'
+            && bytes[i] != b'\''
             && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
         {
             i += 1;
@@ -12419,6 +12464,29 @@ mod tests {
         assert!(media_applies(Some("print, /* c */ screen")));
         assert!(media_applies(Some("/* only comment */")));
         assert!(media_applies(Some("/* (min-width: 2000px) */ screen")));
+        assert!(!media_applies(Some("(unknown: a, screen, b)")));
+        assert!(!media_applies(Some("(unknown: 'a), screen, (b')")));
+        assert!(media_applies(Some("(unknown: a, b), screen")));
+        assert!(media_applies(Some("print, screen")));
+    }
+
+    #[test]
+    fn oversized_img_tag_does_not_emit_placeholder_or_advance_offset() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><body><p>Before</p><img src=\"pic.png\" alt=\"Photo\" title=\"{long_title}\"/><p>After</p></body></html>"
+        );
+        let mut sink = ParagraphSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        xhtml
+            .as_bytes()
+            .chunks(7)
+            .try_for_each(|c| tok.feed_xhtml_blocks(c, &mut parser, None, &mut sink))
+            .expect("parses");
+        tok.finish_xhtml_blocks(&mut parser, &mut sink)
+            .expect("finishes");
+        assert_eq!(texts(&sink.done), ["Before", "After"]);
     }
 
     #[test]
@@ -12542,6 +12610,33 @@ mod tests {
                 "J",
             ]
         );
+    }
+
+    #[test]
+    fn styled_decorative_star_separator_keeps_single_break_with_following_margin() {
+        let css = ".top { margin-top: 2em }";
+        for (sep, expected_sep) in [
+            ("<p><em>***</em></p>", "***"),
+            ("<p><em>*</em> <strong>*</strong> *</p>", "* * *"),
+            (
+                "<p><em>*</em>&#160;<strong>*</strong>&#160;*</p>",
+                "*\u{a0}*\u{a0}*",
+            ),
+        ] {
+            let body = std::format!("<p>Before</p>{sep}<p class=\"top\">After</p>");
+            let found = styled_paragraphs(css, &body);
+            assert_eq!(
+                texts(&found),
+                ["Before", expected_sep, "After"],
+                "unexpected margin break after styled separator {sep}"
+            );
+        }
+
+        let with_text = styled_paragraphs(
+            css,
+            "<p>Before</p><p><em>***</em> text</p><p class=\"top\">After</p>",
+        );
+        assert_eq!(texts(&with_text), ["Before", "*** text", "* * *", "After"]);
     }
 
     #[test]

@@ -285,8 +285,6 @@ impl Fnv {
 /// down to its last part. Tag names fold ASCII case; class names match
 /// case-sensitively.
 fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
-    // A stylesheet may open with a byte order mark before whitespace.
-    let selector = selector.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(selector);
     let selector = selector.trim_ascii();
     let name_byte =
         |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | 0x80..);
@@ -1032,14 +1030,6 @@ impl<'a> CssRules<'a> {
             return;
         }
         if self.sheet.val_delim_len > 0 {
-            if byte == b'}' && self.top_delim() != 3 {
-                // An unmatched `}` closes the enclosing declaration block.
-                self.clear_delims();
-                self.end_declaration();
-                self.end_rule();
-                self.sheet.mode = SheetMode::Prelude;
-                return;
-            }
             if !self.advance_delim(byte) {
                 self.overflow_sheet();
                 return;
@@ -2155,19 +2145,15 @@ mod tests {
             rules.feed(own.as_bytes());
         }
         rules.end_sheet();
-        if !rules.begin_body(true) {
-            rules.begin_load();
-            rules.finish_load();
-            rules.begin_chapter(false);
-            for i in 0..100 {
-                let own = std::format!(".k{i} {{ font-weight: bold }}");
-                rules.feed(own.as_bytes());
-            }
-            rules.end_sheet();
-            assert!(rules.begin_body(false));
-        }
+        assert!(rules.begin_body(true));
         assert_eq!(rules.style_for("p class=\"k0\"").bold(), Some(true));
         assert_eq!(rules.style_for("p class=\"k99\"").bold(), Some(true));
+
+        // Relinking `mid.css` hits the still-cached table without a reload.
+        rules.begin_chapter(true);
+        rules.link("mid.css");
+        assert!(rules.begin_body(true));
+        assert_eq!(rules.style_for("p class=\"m0\"").italic(), Some(true));
 
         // Next chapter linking `big.css` again reloads it cleanly.
         rules.begin_chapter(true);
@@ -2355,5 +2341,21 @@ mod tests {
         // A non-BOM multi-byte sequence opening with 0xEF must preserve all bytes.
         let r = loaded(&mut buf, ".\u{ff01} { font-style: italic }", 1);
         assert_eq!(r.style_for("p class=\"\u{ff01}\"").italic(), Some(true));
+
+        // Only one leading BOM is stripped at stylesheet start; a second stays in the selector.
+        let r = loaded(&mut buf, "\u{feff}\u{feff}p { display: none }", 1);
+        assert!(!r.style_for("p").display_none());
+    }
+
+    #[test]
+    fn mismatched_brace_inside_function_does_not_end_rule_early() {
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(
+            &mut buf,
+            "p { --x: fn(} .note { display: none }); } .real { font-style: italic }",
+            2,
+        );
+        assert!(!r.style_for("p class=\"note\"").display_none());
+        assert_eq!(r.style_for("p class=\"real\"").italic(), Some(true));
     }
 }

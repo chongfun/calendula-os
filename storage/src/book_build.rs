@@ -4826,6 +4826,8 @@ struct LibraryBlockSink<
     target_pages: usize,
     generate_toc_from_headings: bool,
     generated_toc_for_spine: bool,
+    pending_toc_role: Option<TextRole>,
+    pending_toc_title: String<{ proto::cache::TOC_CHAPTER_TITLE_BYTES }>,
     /// Incremental page-index cursor: each appended line advances the page
     /// records in O(1) instead of triggering a full `rebuild_page_index`
     /// re-walk of every accumulated block — O(blocks²) per section before.
@@ -4908,6 +4910,8 @@ where
             target_pages,
             generate_toc_from_headings,
             generated_toc_for_spine: false,
+            pending_toc_role: None,
+            pending_toc_title: String::new(),
             block_offset: 0,
             block_len: 0,
             block_consumed: 0,
@@ -5125,8 +5129,70 @@ where
         self.page_overflowed = false;
     }
 
+    fn commit_pending_toc(&mut self) {
+        let Some(role) = self.pending_toc_role.take() else {
+            return;
+        };
+        if !self.generated_toc_for_spine
+            && !self.pending_toc_title.is_empty()
+            && self.library.push_toc_record(
+                self.pending_toc_title.as_str(),
+                heading_toc_level(role),
+                self.spine_index as i16,
+            )
+        {
+            self.generated_toc_for_spine = true;
+        }
+        self.pending_toc_title.clear();
+    }
+
+    fn note_generated_toc_line(&mut self, line: &str, role: TextRole) {
+        if !self.generate_toc_from_headings || self.generated_toc_for_spine {
+            return;
+        }
+        if matches!(
+            role,
+            TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+        ) {
+            if self.pending_toc_role.is_some_and(|prev| prev != role) {
+                self.commit_pending_toc();
+                if self.generated_toc_for_spine {
+                    return;
+                }
+            }
+            let mut plain = String::<160>::new();
+            push_plain_styled_text(line, &mut plain);
+            let trimmed = plain.as_str().trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if self.pending_toc_role.is_none() {
+                self.pending_toc_role = Some(role);
+            } else if !self.pending_toc_title.is_empty() {
+                let Some(first) = trimmed.chars().next() else {
+                    return;
+                };
+                if self.pending_toc_title.len() + 1 + first.len_utf8()
+                    <= self.pending_toc_title.capacity()
+                {
+                    let _ = self.pending_toc_title.push(' ');
+                } else {
+                    return;
+                }
+            }
+            for ch in trimmed.chars() {
+                if self.pending_toc_title.push(ch).is_err() {
+                    break;
+                }
+            }
+        } else {
+            self.commit_pending_toc();
+        }
+    }
+
     fn finish_spine(&mut self, partial: bool) {
         flush_styled_preview_line(self, true);
+        self.commit_pending_toc();
         self.flush_section(partial || self.stopped, false);
     }
 
@@ -5336,6 +5402,7 @@ where
         if !self.line.is_empty() {
             flush_styled_preview_line(self, true);
         }
+        self.commit_pending_toc();
         self.flush_if_full();
         if self.stopped {
             return Err(XhtmlError::TooManyRuns);
@@ -6775,26 +6842,7 @@ where
     let flush_left = matches!(role, TextRole::Body)
         && matches!(align, TextAlign::Left | TextAlign::Justify)
         && sink.follows_indent_suppressor();
-    if sink.generate_toc_from_headings
-        && !sink.generated_toc_for_spine
-        && matches!(
-            role,
-            TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
-        )
-    {
-        let mut title = String::<160>::new();
-        push_plain_styled_text(line.as_str(), &mut title);
-        let trimmed = title.as_str().trim();
-        if !trimmed.is_empty()
-            && sink.library.push_toc_record(
-                trimmed,
-                heading_toc_level(role),
-                sink.spine_index as i16,
-            )
-        {
-            sink.generated_toc_for_spine = true;
-        }
-    }
+    sink.note_generated_toc_line(line.as_str(), role);
     let mut appended_from = sink.library.block_count();
     let mut pushed = sink.library.push_line_block(
         line.as_str(),

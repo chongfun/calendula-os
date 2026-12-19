@@ -149,12 +149,13 @@ impl Disk {
         self.refuse_write_magic.set(magic);
     }
 
-    /// Observe the source of a book open without injecting card faults.
-    pub fn trace_book_reads(&self, operation: impl FnOnce()) -> BookReads {
-        let ranges = {
-            let bytes = self.bytes.borrow();
-            epub_archive_ranges(&bytes)
-        };
+    /// Observe reads overlapping `ranges` (byte offsets into the card image)
+    /// without injecting card faults.
+    pub fn trace_book_reads_in(
+        &self,
+        ranges: Vec<(usize, usize)>,
+        operation: impl FnOnce(),
+    ) -> BookReads {
         *self.epub_archive_ranges.borrow_mut() = ranges;
         self.book_reads.set(Some(BookReads::default()));
         operation();
@@ -177,44 +178,6 @@ impl Disk {
         self.arm_read_magic_after_write
             .set(magic.map(|m| (m, skip_reads)));
     }
-}
-
-fn epub_archive_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut pos = 0usize;
-    while pos + 30 <= bytes.len() {
-        let Some(rel) = bytes[pos..].windows(4).position(|w| w == b"PK\x03\x04") else {
-            break;
-        };
-        let header = pos + rel;
-        pos = header + 4;
-        if header + 30 > bytes.len() {
-            break;
-        }
-        let comp_size = u32::from_le_bytes([
-            bytes[header + 18],
-            bytes[header + 19],
-            bytes[header + 20],
-            bytes[header + 21],
-        ]) as usize;
-        let name_len = u16::from_le_bytes([bytes[header + 26], bytes[header + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[header + 28], bytes[header + 29]]) as usize;
-        let name_start = header + 30;
-        let Some(payload_start) = name_start
-            .checked_add(name_len)
-            .and_then(|v| v.checked_add(extra_len))
-        else {
-            continue;
-        };
-        let Some(payload_end) = payload_start.checked_add(comp_size) else {
-            continue;
-        };
-        if payload_end > bytes.len() {
-            continue;
-        }
-        ranges.push((header, payload_end));
-    }
-    ranges
 }
 
 impl BlockDevice for Disk {
@@ -398,6 +361,69 @@ impl Card {
         let volume = mgr.open_volume(VolumeIdx(0)).expect("open the volume");
         let root = volume.open_root_dir().expect("open the root");
         f(&root)
+    }
+
+    /// Byte ranges `(start, end)` occupied by the file at `path` inside the
+    /// raw card image, walking its FAT16 cluster chain up to `entry.size`.
+    pub fn file_extents(&self, path: &str) -> Vec<(usize, usize)> {
+        let Some((first_cluster, file_size)) = self.session(|root| {
+            let parts: Vec<&str> = path.split('/').collect();
+            let (name, folders) = parts.split_last()?;
+            let dir = try_walk(root, folders)?;
+            let alias = alias_of(&dir, name);
+            let entry = dir.find_directory_entry(alias.as_str()).ok()?;
+            Some((entry.cluster.value(), entry.size as usize))
+        }) else {
+            return Vec::new();
+        };
+        if file_size == 0 || first_cluster < 2 {
+            return Vec::new();
+        }
+        let bytes = self.disk.bytes.borrow();
+        let part_offset = PART_START_BLOCK as usize * BLOCK_BYTES;
+        let Some(bpb) = bytes.get(part_offset..part_offset + 32) else {
+            return Vec::new();
+        };
+        let bytes_per_sector = u16::from_le_bytes([bpb[11], bpb[12]]) as usize;
+        let sectors_per_cluster = bpb[13] as usize;
+        let reserved_sectors = u16::from_le_bytes([bpb[14], bpb[15]]) as usize;
+        let num_fats = bpb[16] as usize;
+        let root_entry_count = u16::from_le_bytes([bpb[17], bpb[18]]) as usize;
+        let fat_size_sectors = u16::from_le_bytes([bpb[22], bpb[23]]) as usize;
+        let cluster_bytes = bytes_per_sector * sectors_per_cluster;
+        if bytes_per_sector == 0 || cluster_bytes == 0 {
+            return Vec::new();
+        }
+        let fat_start = part_offset + reserved_sectors * bytes_per_sector;
+        let root_dir_sectors = (root_entry_count * 32).div_ceil(bytes_per_sector);
+        let data_start =
+            fat_start + (num_fats * fat_size_sectors + root_dir_sectors) * bytes_per_sector;
+        let max_clusters = bytes.len() / cluster_bytes;
+        let mut ranges = Vec::new();
+        let mut remaining = file_size;
+        let mut cluster = first_cluster;
+        while remaining > 0 && (2..0xFFF8).contains(&cluster) && ranges.len() < max_clusters {
+            let start = data_start + (cluster as usize - 2) * cluster_bytes;
+            let len = remaining.min(cluster_bytes);
+            if start + len > bytes.len() {
+                break;
+            }
+            ranges.push((start, start + len));
+            remaining -= len;
+            let next_off = fat_start + (cluster as usize) * 2;
+            let Some(pair) = bytes.get(next_off..next_off + 2) else {
+                break;
+            };
+            cluster = u16::from_le_bytes([pair[0], pair[1]]) as u32;
+        }
+        ranges
+    }
+
+    /// Observe whether an operation reads cached artifacts or sectors allocated
+    /// to the EPUB at `epub_path`.
+    pub fn trace_book_reads(&self, epub_path: &str, operation: impl FnOnce()) -> BookReads {
+        self.disk
+            .trace_book_reads_in(self.file_extents(epub_path), operation)
     }
 
     /// Put a file at `path` (components separated by `/`, long names allowed),
