@@ -50,6 +50,14 @@ impl std::error::Error for DiskError {}
 
 type MagicReadArm = Option<([u8; 4], u32)>;
 
+/// Signatures in the content cache and the stored XHTML of test EPUBs.
+#[derive(Clone, Copy, Default)]
+pub struct BookReads {
+    pub content: bool,
+    pub section: bool,
+    pub epub: bool,
+}
+
 /// An SD card's blocks in RAM, shared between the device and the computer
 /// that edits it while the device is off.
 #[derive(Clone)]
@@ -62,6 +70,8 @@ pub struct Disk {
     land_failing: Rc<Cell<bool>>,
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
+    book_reads: Rc<Cell<Option<BookReads>>>,
+    epub_archive_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
@@ -139,6 +149,20 @@ impl Disk {
         self.refuse_write_magic.set(magic);
     }
 
+    /// Observe reads overlapping `ranges` (byte offsets into the card image)
+    /// without injecting card faults.
+    pub fn trace_book_reads_in(
+        &self,
+        ranges: Vec<(usize, usize)>,
+        operation: impl FnOnce(),
+    ) -> BookReads {
+        *self.epub_archive_ranges.borrow_mut() = ranges;
+        self.book_reads.set(Some(BookReads::default()));
+        operation();
+        self.epub_archive_ranges.borrow_mut().clear();
+        self.book_reads.take().unwrap()
+    }
+
     /// Refuse any read whose block payload begins with `magic`.
     pub fn refuse_reads_with_magic(&self, magic: Option<[u8; 4]>) {
         self.refuse_read_magic.set(magic);
@@ -182,6 +206,25 @@ impl BlockDevice for Disk {
         for (i, block) in blocks.iter_mut().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
             block.copy_from_slice(&bytes[at..at + BLOCK_BYTES]);
+            if let Some(mut reads) = self.book_reads.get() {
+                let magic = proto::cache::CONTENT_MAGIC.to_le_bytes();
+                reads.content |= block.contents.starts_with(&magic);
+                reads.section |=
+                    proto::cache::decode_section_v2_header(&block.contents).is_ok_and(|header| {
+                        header.viewport_width == 800
+                            && header.viewport_height == 480
+                            && header.source_size > 0
+                            && header.block_count > 0
+                            && header.page_count > 0
+                    });
+                let block_end = at + BLOCK_BYTES;
+                reads.epub |= self
+                    .epub_archive_ranges
+                    .borrow()
+                    .iter()
+                    .any(|&(start, end)| at < end && block_end > start);
+                self.book_reads.set(Some(reads));
+            }
         }
         if self
             .refuse_read_magic
@@ -296,6 +339,8 @@ impl Card {
                 land_failing: Rc::new(Cell::new(false)),
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
+                book_reads: Rc::default(),
+                epub_archive_ranges: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
                 refuse_write_magic: Rc::new(Cell::new(None)),
@@ -316,6 +361,69 @@ impl Card {
         let volume = mgr.open_volume(VolumeIdx(0)).expect("open the volume");
         let root = volume.open_root_dir().expect("open the root");
         f(&root)
+    }
+
+    /// Byte ranges `(start, end)` occupied by the file at `path` inside the
+    /// raw card image, walking its FAT16 cluster chain up to `entry.size`.
+    pub fn file_extents(&self, path: &str) -> Vec<(usize, usize)> {
+        let Some((first_cluster, file_size)) = self.session(|root| {
+            let parts: Vec<&str> = path.split('/').collect();
+            let (name, folders) = parts.split_last()?;
+            let dir = try_walk(root, folders)?;
+            let alias = alias_of(&dir, name);
+            let entry = dir.find_directory_entry(alias.as_str()).ok()?;
+            Some((entry.cluster.value(), entry.size as usize))
+        }) else {
+            return Vec::new();
+        };
+        if file_size == 0 || first_cluster < 2 {
+            return Vec::new();
+        }
+        let bytes = self.disk.bytes.borrow();
+        let part_offset = PART_START_BLOCK as usize * BLOCK_BYTES;
+        let Some(bpb) = bytes.get(part_offset..part_offset + 32) else {
+            return Vec::new();
+        };
+        let bytes_per_sector = u16::from_le_bytes([bpb[11], bpb[12]]) as usize;
+        let sectors_per_cluster = bpb[13] as usize;
+        let reserved_sectors = u16::from_le_bytes([bpb[14], bpb[15]]) as usize;
+        let num_fats = bpb[16] as usize;
+        let root_entry_count = u16::from_le_bytes([bpb[17], bpb[18]]) as usize;
+        let fat_size_sectors = u16::from_le_bytes([bpb[22], bpb[23]]) as usize;
+        let cluster_bytes = bytes_per_sector * sectors_per_cluster;
+        if bytes_per_sector == 0 || cluster_bytes == 0 {
+            return Vec::new();
+        }
+        let fat_start = part_offset + reserved_sectors * bytes_per_sector;
+        let root_dir_sectors = (root_entry_count * 32).div_ceil(bytes_per_sector);
+        let data_start =
+            fat_start + (num_fats * fat_size_sectors + root_dir_sectors) * bytes_per_sector;
+        let max_clusters = bytes.len() / cluster_bytes;
+        let mut ranges = Vec::new();
+        let mut remaining = file_size;
+        let mut cluster = first_cluster;
+        while remaining > 0 && (2..0xFFF8).contains(&cluster) && ranges.len() < max_clusters {
+            let start = data_start + (cluster as usize - 2) * cluster_bytes;
+            let len = remaining.min(cluster_bytes);
+            if start + len > bytes.len() {
+                break;
+            }
+            ranges.push((start, start + len));
+            remaining -= len;
+            let next_off = fat_start + (cluster as usize) * 2;
+            let Some(pair) = bytes.get(next_off..next_off + 2) else {
+                break;
+            };
+            cluster = u16::from_le_bytes([pair[0], pair[1]]) as u32;
+        }
+        ranges
+    }
+
+    /// Observe whether an operation reads cached artifacts or sectors allocated
+    /// to the EPUB at `epub_path`.
+    pub fn trace_book_reads(&self, epub_path: &str, operation: impl FnOnce()) -> BookReads {
+        self.disk
+            .trace_book_reads_in(self.file_extents(epub_path), operation)
     }
 
     /// Put a file at `path` (components separated by `/`, long names allowed),
@@ -868,6 +976,73 @@ pub fn epub_with_body(title: &str, body: &str, seed: u32) -> Vec<u8> {
         ("OEBPS/nav.xhtml", nav.into_bytes()),
         ("OEBPS/ch1.xhtml", chapter.into_bytes()),
     ])
+}
+
+/// An EPUB whose chapters sit in `OEBPS/text/`, each with its own `<head>`
+/// content and body, beside `files` at the paths given under `OEBPS/`: for
+/// scenarios about what a chapter links.
+pub fn epub_with_files(
+    title: &str,
+    chapters: &[(&str, &str)],
+    files: &[(&str, &str)],
+    seed: u32,
+) -> Vec<u8> {
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut toc = String::new();
+    for n in 1..=chapters.len() {
+        manifest.push_str(&format!(
+            r#"<item id="ch{n}" href="text/ch{n}.xhtml" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="ch{n}"/>"#));
+        toc.push_str(&format!(
+            r#"<li><a href="text/ch{n}.xhtml">Chapter {n}</a></li>"#
+        ));
+    }
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:{seed}</dc:identifier><dc:title>{title}</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>{manifest}</manifest>
+  <spine>{spine}</spine>
+</package>"#
+    );
+    let nav = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>{title}</title></head>
+<body><nav epub:type="toc"><ol>{toc}</ol></nav></body></html>"#
+    );
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("mimetype".into(), b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml".into(),
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#
+                .to_vec(),
+        ),
+        ("OEBPS/content.opf".into(), opf.into_bytes()),
+        ("OEBPS/nav.xhtml".into(), nav.into_bytes()),
+    ];
+    for (n, (head, body)) in chapters.iter().enumerate() {
+        let n = n + 1;
+        let chapter = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter {n}</title>{head}</head><body>{body}</body></html>"#
+        );
+        entries.push((format!("OEBPS/text/ch{n}.xhtml"), chapter.into_bytes()));
+    }
+    for (path, text) in files {
+        entries.push((format!("OEBPS/{path}"), text.as_bytes().to_vec()));
+    }
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.clone()))
+        .collect();
+    zip(&entries)
 }
 
 // ---------------------------------------------------------------------------

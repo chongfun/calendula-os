@@ -477,12 +477,12 @@ where
     let places = open_or_make_dir(&cache_root, PLACES_DIR).map_err(|_| PlaceDenied::Fault)?;
     let name = place_dir_name(id);
     let copy = open_or_make_dir(&places, name.as_str()).map_err(|_| PlaceDenied::Fault)?;
-    match read_place_in(&copy) {
-        PlaceRead::Found(record) if record.id != id => return Err(PlaceDenied::Taken),
+    match read_place_owner_in(&copy) {
+        Ok(Some(owner)) if owner != id => return Err(PlaceDenied::Taken),
         // Whether another copy holds this directory is exactly what the card
         // declined to say, so publishing into it would be a guess.
-        PlaceRead::Fault => return Err(PlaceDenied::Fault),
-        _ => {}
+        Err(()) => return Err(PlaceDenied::Fault),
+        Ok(_) => {}
     }
     write_two_generation(
         &copy,
@@ -732,8 +732,8 @@ where
         }
         | TwoGenerationRead::Fault => return Err(()),
     };
-    match proto::nvm::PlaceRecord::decode(&bytes) {
-        Some(record) if record.id == id => {}
+    match proto::nvm::PlaceRecord::decode_owner(&bytes) {
+        Some(owner) if owner == id => {}
         _ => return Ok(()),
     }
     // The older side goes first, so a cut between the two removals leaves the
@@ -745,9 +745,9 @@ where
             return Err(());
         }
     }
-    match read_place_in(&dir) {
-        PlaceRead::Absent => Ok(()),
-        PlaceRead::Found(_) | PlaceRead::Fault => Err(()),
+    match read_place_owner_in(&dir) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) | Err(()) => Err(()),
     }
 }
 
@@ -831,6 +831,32 @@ where
             &mut bytes[..proto::nvm::PlaceRecord::V1_ENCODED_LEN],
         ),
         answer => answer,
+    }
+}
+
+fn read_place_owner_in<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    copy: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> Result<Option<proto::identity::BookId>, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut bytes = [0u8; proto::nvm::PlaceRecord::ENCODED_LEN];
+    match read_place_pair(copy, &mut bytes) {
+        TwoGenerationRead::Fault
+        | TwoGenerationRead::Found {
+            saw_both: false, ..
+        } => Err(()),
+        TwoGenerationRead::Absent => Ok(None),
+        TwoGenerationRead::Found { saw_both: true, .. } => {
+            Ok(proto::nvm::PlaceRecord::decode_owner(&bytes))
+        }
     }
 }
 
@@ -6181,6 +6207,7 @@ where
         alt: &str,
         leading_space: bool,
         drop_cap: bool,
+        mode: proto::text::TextMode,
         run: (
             proto::text::TextRole,
             proto::text::FontStyle,
@@ -6216,6 +6243,7 @@ where
                 image: kind,
                 leading_space,
                 drop_cap,
+                mode,
             },
             &mut header,
         )
@@ -6243,6 +6271,7 @@ where
         style: proto::text::FontStyle,
         align: proto::text::TextAlign,
         paragraph_end: bool,
+        mode: proto::text::TextMode,
         logical_offset: u32,
     ) {
         if self.file.is_none() {
@@ -6270,6 +6299,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                mode,
             },
             &mut header,
         )
@@ -6302,6 +6332,7 @@ where
                 image: ContentImageKind::None,
                 leading_space: false,
                 drop_cap: false,
+                mode: proto::text::TextMode::Prose,
                 paragraph_end: false,
                 spine_end: true,
             },

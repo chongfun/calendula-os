@@ -10,13 +10,13 @@ use proto::cache::{
     cache_key_from, encode_cover_header, source_hash_at, CoverCacheHeader, CACHE_COVER_FILE,
     CACHE_DIR, CACHE_ROOT_DIR, COVER_BYTES, COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH,
 };
-use proto::library_path::BookRoot;
 use proto::epub::{
-    attr_value, load_epub_package, parse_css_text_align, tag_name_is,
-    xhtml_blocks_to_sink, CssRules, EpubPackage, SpineItem, Token, XhtmlBlockSink, XhtmlError,
-    XmlCursor, ZipArchive, ZipEntry,
+    load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
+    XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES,
+    MAX_STYLESHEET_LINKS,
 };
-use proto::text::{TextAlign, TextRole};
+use proto::library_path::BookRoot;
+use proto::text::{TextAlign, TextMode, TextRole};
 use std::env;
 use std::fs::{create_dir_all, read, File};
 use std::io::{BufWriter, Write};
@@ -144,8 +144,8 @@ fn preview_epub(
     )
     .map_err(|err| format!("epub package: {err:?}"))?;
 
-    let mut css_rules = CssRules::new();
-    load_css_rules(&zip, &package, &mut css_rules);
+    let mut css_table = vec![0u8; CSS_TABLE_BYTES];
+    let mut css_rules = CssRules::new(&mut css_table);
 
     if let Some(path) = cover_bin {
         write_cover_cache_file(&zip, &package, path)?;
@@ -187,7 +187,7 @@ fn preview_epub(
             continue;
         };
         let mut sink = PreviewSink::new(&mut lines);
-        xhtml_blocks_to_sink(xhtml, Some(&css_rules), &mut sink)
+        chapter_blocks(&zip, &path, xhtml, &mut css_rules, &mut sink)
             .map_err(|err| format!("xhtml: {err:?}"))?;
         if paginate(&lines).len() >= page_limit {
             break;
@@ -315,54 +315,59 @@ fn read_zip_entry(zip: &ZipArchive<'_>, entry: ZipEntry<'_>) -> Result<Vec<u8>, 
     Ok(output)
 }
 
-fn load_css_rules(zip: &ZipArchive<'_>, package: &EpubPackage<'_>, rules: &mut CssRules) {
-    rules.clear();
-    let Ok(opf_entry) = zip.find(package.opf_path) else {
-        return;
-    };
-    let Ok(opf_bytes) = read_zip_entry(zip, opf_entry) else {
-        return;
-    };
-    let Ok(opf_text) = std::str::from_utf8(&opf_bytes) else {
-        return;
-    };
+/// The room the device's book build lends its rule table.
+const CSS_TABLE_BYTES: usize = 4096 - 2 * MAX_ENTRY_NAME_BYTES;
 
-    let mut cursor = XmlCursor::new(opf_text);
-    let mut in_manifest = false;
-    while let Some(token) = cursor.next_token() {
-        match token {
-            Token::Start(tag) if tag_name_is(tag, "manifest") => {
-                in_manifest = !tag.ends_with('/');
-            }
-            Token::End(tag) if tag_name_is(tag, "manifest") => {
-                in_manifest = false;
-            }
-            Token::Start(tag) if in_manifest && tag_name_is(tag, "item") => {
-                let Some(href) = attr_value(tag, "href") else {
-                    continue;
-                };
-                let media_type = attr_value(tag, "media-type").unwrap_or("");
-                let is_css = media_type.eq_ignore_ascii_case("text/css")
-                    || media_type.to_ascii_lowercase().contains("css")
-                    || href.to_ascii_lowercase().ends_with(".css");
-                if !is_css {
-                    continue;
-                }
-                let path = resolve_epub_href(package.opf_path, href);
-                let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
-                    continue;
-                };
-                let Ok(bytes) = read_zip_entry(zip, entry) else {
-                    continue;
-                };
-                let Ok(css) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                parse_css_text_align(css, rules);
-            }
-            _ => {}
+/// Parses the chapter at ZIP path `path` as the device's build does: when it
+/// links stylesheets the rule table does not hold, they are loaded and the
+/// chapter is parsed again.
+fn chapter_blocks(
+    zip: &ZipArchive<'_>,
+    path: &str,
+    xhtml: &str,
+    rules: &mut CssRules<'_>,
+    sink: &mut impl XhtmlBlockSink,
+) -> Result<(), XhtmlError> {
+    match xhtml_blocks_to_sink_at(xhtml, path, Some(&mut *rules), sink) {
+        Err(XhtmlError::StylesheetsWanted) => {
+            load_linked_stylesheets(zip, path, rules);
+            xhtml_blocks_to_sink_at(xhtml, path, Some(rules), sink)
         }
+        outcome => outcome,
     }
+}
+
+/// Fills `rules` from the stylesheets the chapter at `chapter_path` links.
+/// One that is missing or unreadable is left out.
+fn load_linked_stylesheets(zip: &ZipArchive<'_>, chapter_path: &str, rules: &mut CssRules<'_>) {
+    let mut path = [0u8; MAX_ENTRY_NAME_BYTES];
+    rules.begin_load();
+    for index in 0..MAX_STYLESHEET_LINKS {
+        let Some(href) = rules.linked_href(index) else {
+            break;
+        };
+        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, &mut path) else {
+            continue;
+        };
+        let Some(entry) = zip.entries().flatten().find(|entry| entry.name == path) else {
+            continue;
+        };
+        if entry.uncompressed_size > MAX_STYLESHEET_BYTES
+            || (entry.compression_method == 0 && entry.compressed_size != entry.uncompressed_size)
+        {
+            continue;
+        }
+        let Ok(bytes) = read_zip_entry(zip, entry) else {
+            continue;
+        };
+        if bytes.len() != entry.uncompressed_size as usize {
+            continue;
+        }
+        rules.begin_linked_sheet(index);
+        rules.feed(&bytes);
+        rules.end_sheet();
+    }
+    rules.finish_load();
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +419,8 @@ struct PreviewSink<'a> {
     line_style: FontStyle,
     pending_space: bool,
     dropping_paragraph: bool,
+    paragraph_has_output: bool,
+    paragraph_preformatted: bool,
 }
 
 impl<'a> PreviewSink<'a> {
@@ -426,6 +433,8 @@ impl<'a> PreviewSink<'a> {
             line_style: FontStyle::Regular,
             pending_space: false,
             dropping_paragraph: false,
+            paragraph_has_output: false,
+            paragraph_preformatted: false,
         }
     }
 }
@@ -440,6 +449,27 @@ impl XhtmlBlockSink for PreviewSink<'_> {
         paragraph_end: bool,
         _logical_offset: u32,
     ) -> Result<(), XhtmlError> {
+        self.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            TextMode::Prose,
+            _logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        _logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
         push_styled_fragment(
             self,
             text,
@@ -447,6 +477,7 @@ impl XhtmlBlockSink for PreviewSink<'_> {
             role,
             align,
             paragraph_end,
+            mode,
         );
         Ok(())
     }
@@ -459,15 +490,20 @@ fn push_styled_fragment(
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    mode: TextMode,
 ) {
     if sink.dropping_paragraph {
         if paragraph_end {
             sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             sink.pending_space = false;
         }
         return;
     }
-    let (mut normalized, starts_with_space, ends_with_space) = normalize_text(text);
+    let preformatted = mode == TextMode::Preformatted;
+    sink.paragraph_preformatted |= preformatted;
+    let (mut normalized, starts_with_space, ends_with_space) = normalize_text(text, preformatted);
     // Mirrors the firmware sink: an empty run (`</p>` after a style run, or a
     // fragment whose only bytes were dropped control characters) is not a
     // rejected boilerplate paragraph. Keep its surrounding space and flush the
@@ -480,22 +516,37 @@ fn push_styled_fragment(
         }
         return;
     }
-    if !sanitize_preview_block(&mut normalized) {
-        sink.dropping_paragraph = !paragraph_end;
+    let whole_paragraph = !sink.paragraph_has_output && sink.line.is_empty() && paragraph_end;
+    if whole_paragraph && !preformatted && !sanitize_preview_block(&mut normalized) {
+        sink.paragraph_has_output = false;
+        sink.paragraph_preformatted = false;
         sink.pending_space = false;
-        if paragraph_end {
-            flush_preview_line(sink, true);
-        }
+        flush_preview_line(sink, true);
         return;
     }
 
-    normalize_decorative_separator(&mut normalized);
-    let align = block_align_for(align, &normalized, role);
+    let align = if preformatted {
+        align
+    } else {
+        if whole_paragraph {
+            normalize_decorative_separator(&mut normalized);
+        }
+        block_align_for(align, if whole_paragraph { &normalized } else { "" }, role)
+    };
     let x = reader_x_for(role);
     let max_x = READER_RIGHT_X;
 
     if !sink.line.is_empty() && (sink.line_role != role || sink.line_align != align) {
         flush_preview_line(sink, false);
+        if sink.dropping_paragraph {
+            if paragraph_end {
+                sink.dropping_paragraph = false;
+                sink.paragraph_has_output = false;
+                sink.paragraph_preformatted = false;
+            }
+            sink.pending_space = false;
+            return;
+        }
     }
     if sink.line.is_empty() {
         sink.line_role = role;
@@ -505,27 +556,84 @@ fn push_styled_fragment(
 
     let mut first_word = true;
     for word in normalized.split_ascii_whitespace() {
-        let attach = is_leading_punctuation_word(word) && !sink.line.is_empty();
-        let leading_space = !sink.line.is_empty()
+        let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
+        let mut leading_space = !sink.line.is_empty()
             && !attach
             && (sink.pending_space || !first_word || starts_with_space);
-        let mut candidate = sink.line.clone();
-        append_styled_word(&mut candidate, word, style, leading_space);
-        if !sink.line.is_empty()
-            && styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style) + x
+        let mut rest = word;
+        while !rest.is_empty() {
+            let mut candidate = sink.line.clone();
+            append_styled_word(&mut candidate, rest, style, leading_space);
+            if styled_text_ink_width(&candidate, TypeSettings::DEFAULT, style)
+                + x
                 + READER_WRAP_SAFETY
-                > max_x
-        {
-            flush_preview_line(sink, false);
-            append_styled_word(&mut sink.line, word, style, false);
-        } else {
-            sink.line = candidate;
+                <= max_x
+            {
+                sink.line = candidate;
+                sink.line_role = role;
+                sink.line_align = align;
+                sink.line_style = style;
+                sink.pending_space = false;
+                break;
+            }
+            if !sink.line.is_empty() {
+                flush_preview_line(sink, false);
+                if sink.dropping_paragraph {
+                    break;
+                }
+                leading_space = false;
+                continue;
+            }
+            if !preformatted {
+                sink.line = candidate;
+                sink.line_role = role;
+                sink.line_align = align;
+                sink.line_style = style;
+                sink.pending_space = false;
+                break;
+            }
+            let mut split_at = 0usize;
+            for (index, ch) in rest.char_indices() {
+                let next_end = index + ch.len_utf8();
+                let mut probe = String::new();
+                append_styled_word(&mut probe, &rest[..next_end], style, false);
+                if index > 0
+                    && styled_text_ink_width(&probe, TypeSettings::DEFAULT, style)
+                        + x
+                        + READER_WRAP_SAFETY
+                        > max_x
+                {
+                    break;
+                }
+                split_at = next_end;
+            }
+            append_styled_word(&mut sink.line, &rest[..split_at], style, false);
+            sink.line_role = role;
+            sink.line_align = align;
+            sink.line_style = style;
+            sink.pending_space = false;
+            rest = &rest[split_at..];
+            if !rest.is_empty() {
+                flush_preview_line(sink, false);
+                if sink.dropping_paragraph {
+                    break;
+                }
+                leading_space = false;
+            }
         }
-        sink.line_role = role;
-        sink.line_align = align;
-        sink.line_style = style;
-        sink.pending_space = false;
+        if sink.dropping_paragraph {
+            break;
+        }
         first_word = false;
+    }
+    if sink.dropping_paragraph {
+        if paragraph_end {
+            sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
+        }
+        sink.pending_space = false;
+        return;
     }
 
     sink.pending_space |= ends_with_space;
@@ -543,14 +651,65 @@ fn append_styled_word(line: &mut String, word: &str, style: FontStyle, leading_s
     line.push_str(word);
 }
 
+fn preview_plain_styled_text(styled: &str) -> String {
+    let mut out = String::new();
+    let mut skip_code = false;
+    for ch in styled.chars() {
+        if skip_code {
+            skip_code = false;
+            continue;
+        }
+        if ch == STYLE_MARKER {
+            skip_code = true;
+            continue;
+        }
+        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim_matches(|ch: char| ch.is_ascii_whitespace())
+        .to_string()
+}
+
 fn flush_preview_line(sink: &mut PreviewSink<'_>, paragraph_end: bool) {
     if sink.line.is_empty() {
         if paragraph_end {
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             if let Some(previous) = sink.lines.lines.last_mut() {
                 previous.paragraph_end = true;
             }
         }
         return;
+    }
+    if !sink.paragraph_has_output && !sink.paragraph_preformatted {
+        let mut plain = preview_plain_styled_text(&sink.line);
+        let mut drop = false;
+        if paragraph_end {
+            let is_decor = is_decorative_separator(&plain)
+                || decorative_prefix_rest(&plain).is_some_and(|rest| rest.is_empty());
+            if !sanitize_preview_block(&mut plain) {
+                drop = true;
+            } else if is_decor {
+                sink.line.clear();
+                sink.line.push_str("* * *");
+                sink.line_align = block_align_for(sink.line_align, "* * *", sink.line_role);
+            }
+        } else if !plain.is_empty() && line_is_boilerplate_prefix(&plain) {
+            sink.dropping_paragraph = true;
+            drop = true;
+        }
+        if drop {
+            sink.line.clear();
+            sink.line_style = FontStyle::Regular;
+            sink.pending_space = false;
+            sink.paragraph_has_output = false;
+            if paragraph_end {
+                sink.paragraph_preformatted = false;
+            }
+            return;
+        }
     }
     if sink.lines.lines.len() < MAX_PREVIEW_LINES {
         sink.lines.lines.push(PreviewLine {
@@ -565,6 +724,10 @@ fn flush_preview_line(sink: &mut PreviewSink<'_>, paragraph_end: bool) {
     sink.line.clear();
     sink.line_style = FontStyle::Regular;
     sink.pending_space = false;
+    sink.paragraph_has_output = !paragraph_end;
+    if paragraph_end {
+        sink.paragraph_preformatted = false;
+    }
 }
 
 fn paginate(lines: &PreviewLines) -> Vec<PageSlice> {
@@ -624,6 +787,10 @@ fn draw_preview_page(fb: &mut Framebuffer, lines: &PreviewLines, page: PageSlice
                 let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style)
                     .min(READER_RIGHT_X - READER_LEFT_X);
                 ((WIDTH as i16 - width) / 2).max(READER_LEFT_X)
+            }
+            TextAlign::Right => {
+                let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style);
+                (READER_RIGHT_X - width).max(reader_x_for(line.role))
             }
             TextAlign::Left | TextAlign::Justify => reader_x_for(line.role),
         };
@@ -1811,7 +1978,12 @@ fn stroke_rect_direct(fb: &mut Framebuffer, x: u16, y: u16, w: u16, h: u16) {
 /// Creates or overwrites `{name}.pbm`, `{name}.png`, and a presentation PNG in
 /// `out`: `-upright.png` for Home, Library, Settings, or Wireless, otherwise
 /// `-panel.png`. Propagates file and PNG encoding errors; earlier files remain.
-fn write_shell_preview(out: &Path, name: &str, view: UiView, selection: u16) -> std::io::Result<()> {
+fn write_shell_preview(
+    out: &Path,
+    name: &str,
+    view: UiView,
+    selection: u16,
+) -> std::io::Result<()> {
     let mut fb = Framebuffer::new();
     // Rows rather than paths: the Library lists a folder now, and a row is
     // a name plus whether entering it goes deeper.
@@ -2097,13 +2269,21 @@ fn block_align_for(run_align: TextAlign, block: &str, role: TextRole) -> TextAli
     }
 }
 
-fn normalize_text(text: &str) -> (String, bool, bool) {
+fn normalize_text(text: &str, preformatted: bool) -> (String, bool, bool) {
     let mut output = String::new();
     let mut previous_space = true;
     let mut starts_with_space = false;
     let mut ends_with_space = false;
     for raw_ch in text.chars() {
-        let ch = if raw_ch == '\u{3000}' { ' ' } else { raw_ch };
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
         if ch.is_ascii_whitespace() {
             if output.is_empty() {
                 starts_with_space = true;
@@ -2170,17 +2350,9 @@ fn sanitize_preview_block(block: &mut String) -> bool {
     true
 }
 
-fn is_epub_titlepage_label(text: &str) -> bool {
+fn is_epub_boilerplate_prefix(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.starts_with(": ")
-        || lower == "title"
-        || lower == "author"
-        || lower == "creator"
-        || lower == "language"
-        || lower == "english"
-        || lower == "english:"
-        || lower == "release date"
-        || lower == "original publication"
         || lower.starts_with("most recently updated")
         || lower.starts_with("other information")
         || lower.starts_with("other formats")
@@ -2191,10 +2363,33 @@ fn is_epub_titlepage_label(text: &str) -> bool {
         || lower.starts_with("the project gutenberg")
 }
 
+fn is_epub_titlepage_label(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower == "title"
+        || lower == "author"
+        || lower == "creator"
+        || lower == "language"
+        || lower == "english"
+        || lower == "english:"
+        || lower == "release date"
+        || lower == "original publication"
+        || is_epub_boilerplate_prefix(text)
+}
+
+fn line_is_boilerplate_prefix(text: &str) -> bool {
+    is_epub_boilerplate_prefix(text)
+        || contains_gutenberg_metadata(text)
+        || decorative_prefix_rest(text).is_some_and(|rest| {
+            !rest.is_empty()
+                && (is_epub_boilerplate_prefix(rest) || contains_gutenberg_metadata(rest))
+        })
+}
+
 fn contains_gutenberg_metadata(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("most recently updated")
-        || lower.contains("project gutenberg ebook")
+        || lower.starts_with("project gutenberg ebook")
+        || lower.starts_with("the project gutenberg ebook")
         || lower.contains("start of the project gutenberg")
         || lower.contains("end of the project gutenberg")
         || lower.contains("other information and formats")
@@ -2354,31 +2549,41 @@ mod tests {
     #[test]
     fn preview_sink_keeps_spacing_and_paragraph_state_across_dropped_controls() {
         assert_eq!(
-            normalize_text("\u{1b} word"),
+            normalize_text("\u{1b} word", false),
             (String::from("word"), true, false)
         );
         assert_eq!(
-            normalize_text("word \u{1b}"),
+            normalize_text("word \u{1b}", false),
             (String::from("word"), false, true)
         );
-        assert_eq!(normalize_text(" \u{1b} "), (String::new(), true, true));
-        assert_eq!(normalize_text("\u{1b}"), (String::new(), false, false));
         assert_eq!(
-            normalize_text("\u{00AD}\u{200B}\u{200E}\u{200F}"),
+            normalize_text(" \u{1b} ", false),
+            (String::new(), true, true)
+        );
+        assert_eq!(
+            normalize_text("\u{1b}", false),
             (String::new(), false, false)
         );
         assert_eq!(
-            normalize_text("A\u{200E}B\u{200F}C"),
+            normalize_text("\u{00AD}\u{200B}\u{200E}\u{200F}", false),
+            (String::new(), false, false)
+        );
+        assert_eq!(
+            normalize_text("A\u{200E}B\u{200F}C", false),
             (String::from("ABC"), false, false)
         );
         assert_eq!(
-            normalize_text("A\u{3000}B"),
+            normalize_text("A\u{3000}B", false),
             (String::from("A B"), false, false)
+        );
+        assert_eq!(
+            normalize_text("\u{3000}x", true),
+            (String::from("\u{00A0}x"), false, false)
         );
 
         let mut lines = PreviewLines::new();
         let mut sink = PreviewSink::new(&mut lines);
-        xhtml_blocks_to_sink(
+        proto::epub::xhtml_blocks_to_sink(
             "<p>hello <em>\u{1b}</em><em>&#27;</em>world</p><p><em>hello</em>&#27; world<em>\u{1b}</em></p><p>A&lrm;B&rlm;C</p>",
             None,
             &mut sink,
@@ -2456,111 +2661,179 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn load_css_rules_populates_css_alignment() {
-        let container = br#"<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
-        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata>
-  <manifest>
-    <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
-    <item id="css" href="style.css" media-type="text/css"/>
-  </manifest>
-  <spine><itemref idref="c1"/></spine>
-</package>"#;
-        let xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#;
-        let css = b".center { text-align: center; }";
-        let zip_bytes = test_zip(&[
-            ("META-INF/container.xml", container),
-            ("OEBPS/content.opf", opf),
-            ("OEBPS/chap1.xhtml", xhtml),
-            ("OEBPS/style.css", css),
-        ]);
-        let zip = ZipArchive::new(&zip_bytes).expect("valid zip");
+    /// A sink that keeps each paragraph's text and alignment.
+    #[derive(Default)]
+    struct AlignSink {
+        text: String,
+        done: Vec<(String, TextAlign)>,
+    }
 
-        let mut container_scratch = vec![0u8; 8192];
-        let mut opf_scratch = vec![0u8; 128 * 1024];
-        let mut opf_arena = vec![0u8; 60 * 1024];
-        let package = load_epub_package(
-            &zip_bytes,
-            &mut container_scratch,
-            &mut opf_scratch,
-            &mut opf_arena,
-            BookId(1),
-            "test.epub",
-        )
-        .expect("valid package");
-
-        let mut rules = CssRules::new();
-        load_css_rules(&zip, &package, &mut rules);
-
-        assert_eq!(
-            rules.alignment_for(r#"p class="center""#),
-            Some(TextAlign::Center)
-        );
-        assert_eq!(rules.alignment_for(r#"p class="unknown""#), None);
+    impl XhtmlBlockSink for AlignSink {
+        fn push_block(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            _style: proto::text::FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.text.push_str(text);
+            if paragraph_end && !self.text.is_empty() {
+                self.done.push((std::mem::take(&mut self.text), align));
+            }
+            Ok(())
+        }
     }
 
     #[test]
-    fn load_css_rules_ignores_unreferenced_css_and_accepts_uppercase_extension() {
-        let container = br#"<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
-        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata>
-  <manifest>
-    <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
-    <item id="style" href="style.css" media-type="text/css"/>
-    <item id="upper" href="UPPER.CSS" media-type="text/css"/>
-  </manifest>
-  <spine><itemref idref="c1"/></spine>
-</package>"#;
-        let xhtml = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#;
-        let css = b".center { text-align: center; }";
-        let upper_css = b".upper { text-align: justify; }";
-        let unused_css = b".center { text-align: left; }";
+    fn literal_lines_and_oversized_sheets_match_the_device() {
+        let mut sheet = b"p { display: none }".to_vec();
+        sheet.resize(MAX_STYLESHEET_BYTES as usize + 1, b' ');
+        let bytes = test_zip(&[("a.css", &sheet)]);
+        let zip = ZipArchive::new(&bytes).expect("zip");
+        let mut table = vec![0; CSS_TABLE_BYTES];
+        let mut rules = CssRules::new(&mut table);
+        let mut lines = PreviewLines::new();
+        chapter_blocks(
+            &zip,
+            "ch.xhtml",
+            r#"<html><head><link rel="stylesheet" href="a.css"/></head><body><pre>**&#27;***</pre><p>*****</p></body></html>"#,
+            &mut rules,
+            &mut PreviewSink::new(&mut lines),
+        )
+        .expect("chapter");
+        assert_eq!(lines.lines.len(), 2);
+        assert_eq!(styled_text_snapshot(&lines.lines[0].text), "*****");
+        assert_eq!(lines.lines[0].align, TextAlign::Left);
+        assert_eq!(styled_text_snapshot(&lines.lines[1].text), "* * *");
+        assert_eq!(lines.lines[1].align, TextAlign::Center);
+    }
+
+    #[test]
+    fn a_chapter_is_styled_by_the_stylesheets_it_links() {
+        let chapter = |href: &str| {
+            format!(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+<link rel="stylesheet" href="{href}"/></head>
+<body><p class="mid">Middle</p><p class="upper">Upper</p></body></html>"#
+            )
+        };
+        let one = chapter("../styles/style.css");
+        let two = chapter("../styles/UPPER.CSS");
+        let three = chapter("../styles/gone.css");
         let zip_bytes = test_zip(&[
-            ("META-INF/container.xml", container),
-            ("OEBPS/content.opf", opf),
-            ("OEBPS/chap1.xhtml", xhtml),
-            ("OEBPS/style.css", css),
-            ("OEBPS/UPPER.CSS", upper_css),
-            ("OEBPS/unused.css", unused_css),
+            ("OEBPS/text/chap1.xhtml", one.as_bytes()),
+            ("OEBPS/text/chap2.xhtml", two.as_bytes()),
+            ("OEBPS/text/chap3.xhtml", three.as_bytes()),
+            ("OEBPS/styles/style.css", b".mid { text-align: center; }"),
+            ("OEBPS/styles/UPPER.CSS", b".upper { text-align: left; }"),
+            // Linked by no chapter, so it styles none.
+            ("OEBPS/styles/unused.css", b".mid { text-align: left; }"),
         ]);
         let zip = ZipArchive::new(&zip_bytes).expect("valid zip");
-
-        let mut container_scratch = vec![0u8; 8192];
-        let mut opf_scratch = vec![0u8; 128 * 1024];
-        let mut opf_arena = vec![0u8; 60 * 1024];
-        let package = load_epub_package(
-            &zip_bytes,
-            &mut container_scratch,
-            &mut opf_scratch,
-            &mut opf_arena,
-            BookId(1),
-            "test.epub",
-        )
-        .expect("valid package");
-
-        let mut rules = CssRules::new();
-        load_css_rules(&zip, &package, &mut rules);
-
-        // Referenced style.css should take effect and NOT be overwritten by unreferenced unused.css.
+        let mut table = vec![0u8; CSS_TABLE_BYTES];
+        let mut rules = CssRules::new(&mut table);
+        let mut aligns = |path: &str, xhtml: &str| {
+            let mut sink = AlignSink::default();
+            chapter_blocks(&zip, path, xhtml, &mut rules, &mut sink).expect("parses");
+            sink.done
+        };
+        let found =
+            |middle, upper| vec![("Middle".to_string(), middle), ("Upper".to_string(), upper)];
         assert_eq!(
-            rules.alignment_for(r#"p class="center""#),
-            Some(TextAlign::Center)
+            aligns("OEBPS/text/chap1.xhtml", &one),
+            found(TextAlign::Center, TextAlign::Justify)
         );
-        // Uppercase extension UPPER.CSS referenced in manifest should be loaded.
         assert_eq!(
-            rules.alignment_for(r#"p class="upper""#),
-            Some(TextAlign::Justify)
+            aligns("OEBPS/text/chap2.xhtml", &two),
+            found(TextAlign::Justify, TextAlign::Left)
+        );
+        assert_eq!(
+            aligns("OEBPS/text/chap3.xhtml", &three),
+            found(TextAlign::Justify, TextAlign::Justify)
+        );
+        assert_eq!(
+            aligns("OEBPS/text/chap1.xhtml", &one),
+            found(TextAlign::Center, TextAlign::Justify)
+        );
+    }
+
+    #[test]
+    fn preview_sink_preserves_preformatted_ideographic_and_punctuation_spaces() {
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(
+            "<pre>\u{3000}x\na , b\na <em>, b</em></pre>",
+            None,
+            &mut sink,
+        )
+        .expect("pre parses");
+        let rendered: Vec<String> = lines
+            .lines
+            .iter()
+            .map(|line| styled_text_snapshot(&line.text))
+            .collect();
+        assert_eq!(rendered, vec!["\u{00A0}x", "a , b", "a [italic], b"]);
+    }
+
+    #[test]
+    fn preview_sink_wraps_overwide_preformatted_tokens_on_empty_lines() {
+        let long = "W".repeat(256);
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(&format!("<pre>{long}</pre>"), None, &mut sink)
+            .expect("pre parses");
+        assert!(lines.lines.len() > 1, "expected wrapped lines");
+        let limit = READER_RIGHT_X - reader_x_for(TextRole::Body) - READER_WRAP_SAFETY;
+        let mut joined = String::new();
+        for (i, line) in lines.lines.iter().enumerate() {
+            let width = styled_text_ink_width(&line.text, TypeSettings::DEFAULT, line.style);
+            assert!(
+                width <= limit,
+                "line {i} width {width} exceeds preview limit {limit}"
+            );
+            joined.push_str(&styled_text_snapshot(&line.text).replace("[regular]", ""));
+        }
+        assert_eq!(joined, long);
+
+        let mut spaced = PreviewLines::new();
+        let mut spaced_sink = PreviewSink::new(&mut spaced);
+        proto::epub::xhtml_blocks_to_sink("<pre>a <em> b</em></pre>", None, &mut spaced_sink)
+            .expect("pre parses");
+        assert_eq!(spaced.lines.len(), 1);
+        assert_eq!(
+            styled_text_snapshot(&spaced.lines[0].text),
+            "a [italic]\u{00A0}b"
+        );
+    }
+
+    #[test]
+    fn preview_filters_boilerplate_at_paragraph_boundaries() {
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(
+            concat!(
+                "<p><span style=\"font-weight:bold\">English</span> was her first language.</p>",
+                "<p>She typed \u{201c}<em>project</em> gutenberg ebook\u{201d} into the catalog.</p>",
+                "<p><em>English</em></p>",
+                "<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>",
+            ),
+            None,
+            &mut sink,
+        )
+        .expect("xhtml parses");
+        let rendered: Vec<String> = lines
+            .lines
+            .iter()
+            .map(|line| styled_text_snapshot(&line.text))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "[bold]English [regular]was her first language.",
+                "She typed \u{201c}[italic]project [regular]gutenberg ebook\u{201d} into the catalog.",
+            ]
         );
     }
 }

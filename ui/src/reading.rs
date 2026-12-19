@@ -9,8 +9,9 @@
 
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
-    draw_text, family_weighted, fixed_ceil, fixed_round, measure_text, style_from_marker_code,
-    BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings, STYLE_MARKER,
+    draw_char_fp, draw_text, family_weighted, fixed_ceil, fixed_round, measure_text,
+    style_from_marker_code, BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings,
+    STYLE_MARKER,
 };
 use proto::cache::{BlockRecord, PageRecord};
 use proto::image::fit_inside;
@@ -937,6 +938,28 @@ pub fn draw_reading_page_body_while(
                     );
                 }
             }
+            TextAlign::Right => {
+                let left = page_box.x_for(role);
+                if block.record.line_count == 1 {
+                    let width = styled_text_ink_width(block.text, settings, block.style);
+                    let x = (page_box.right - width).max(left);
+                    draw_styled_line(fb, settings, block.text, x, block.y, block.style);
+                } else {
+                    // A book build stores one line to a block. A block of
+                    // several lines has no right-aligned form and is set
+                    // from the left.
+                    draw_wrapped_literata(
+                        fb,
+                        block.font,
+                        block.text,
+                        left,
+                        block.y,
+                        page_box.right,
+                        block.advance,
+                        0,
+                    );
+                }
+            }
             TextAlign::Center => {
                 if block.record.line_count == 1 {
                     let width = styled_text_ink_width(block.text, settings, block.style)
@@ -1032,53 +1055,41 @@ pub fn draw_inline_styled_line(
     default_style: FontStyle,
     draw_image: &mut dyn FnMut(&mut Framebuffer, &ReaderImage<'_>),
 ) -> i16 {
-    let mut cursor_x = x;
+    let mut cursor_fp = i32::from(x) << 4;
+    let mut previous = None;
     let mut style = default_style;
     for piece in inline_pieces(text) {
         let run = match piece {
             InlinePiece::Image(token) => {
-                let image = images.place(token, cursor_x, baseline_y);
+                let image = images.place(token, fixed_round(cursor_fp), baseline_y);
                 draw_image(fb, &image);
-                cursor_x = cursor_x.saturating_add(image.width as i16);
+                cursor_fp = cursor_fp.saturating_add(i32::from(image.width) << 4);
+                previous = None;
                 continue;
             }
             InlinePiece::Text(run) => run,
         };
-        let mut run_start = 0usize;
-        let mut iter = run.char_indices();
-        while let Some((index, ch)) = iter.next() {
-            if ch != STYLE_MARKER {
+        let mut chars = run.chars();
+        while let Some(ch) = chars.next() {
+            if ch == STYLE_MARKER {
+                if let Some(code) = chars.next() {
+                    style = style_from_marker_code(code).unwrap_or(style);
+                    previous = None;
+                }
                 continue;
             }
-            if run_start < index {
-                cursor_x = draw_text(
-                    fb,
-                    body_font(settings, style),
-                    &run[run_start..index],
-                    cursor_x,
-                    baseline_y,
-                    false,
-                );
-            }
-            if let Some((code_index, code)) = iter.next() {
-                style = style_from_marker_code(code).unwrap_or(style);
-                run_start = code_index + code.len_utf8();
-            } else {
-                run_start = index + ch.len_utf8();
-            }
-        }
-        if run_start < run.len() {
-            cursor_x = draw_text(
+            draw_char_fp(
                 fb,
                 body_font(settings, style),
-                &run[run_start..],
-                cursor_x,
+                ch,
+                &mut cursor_fp,
+                &mut previous,
                 baseline_y,
                 false,
             );
         }
     }
-    cursor_x
+    fixed_round(cursor_fp)
 }
 
 /// [`draw_justified_styled_line`] for a line holding inline images: the
@@ -1193,6 +1204,19 @@ fn draw_inline_line(
                 &images,
                 block.text,
                 x,
+                block.y,
+                block.style,
+                draw_image,
+            );
+        }
+        TextAlign::Right => {
+            let width = inline_line_ink_width(block.text, settings, block.style);
+            draw_inline_styled_line(
+                fb,
+                settings,
+                &images,
+                block.text,
+                (page_box.right - width).max(x),
                 block.y,
                 block.style,
                 draw_image,
@@ -1358,7 +1382,15 @@ pub const READER_WRAP_SAFETY: i16 = 4;
 /// paragraph-start flag is clear. A page break takes along a paragraph's
 /// lone opening or closing line and a heading at the foot of the page, so
 /// page records move. Hanging punctuation moves no wrap point.
-const READER_LAYOUT_VERSION: u16 = 29;
+/// v30: a paragraph may be stored unindented (preformatted lines and
+/// `text-indent: 0`), lines may be right aligned, a superscript digit the
+/// face lacks measures as the raised digit drawn for it, not as `?`,
+/// preformatted text bypasses prose cleanup, and inline images can start a
+/// paragraph without an indent.
+/// v31: merged v29 and v30, preserving centered scene-break
+/// `paragraph_start` under `text-indent: 0` and retiring both branches'
+/// earlier caches.
+const READER_LAYOUT_VERSION: u16 = 31;
 
 /// Panel-geometry salt folded into the version bits: wrap points and page
 /// heights depend on the page box, so pagination cached on one panel must
@@ -2124,42 +2156,29 @@ pub fn draw_styled_line(
     baseline_y: i16,
     default_style: FontStyle,
 ) -> i16 {
-    let mut cursor_x = x;
-    let mut run_start = 0usize;
+    let mut cursor_fp = i32::from(x) << 4;
+    let mut previous = None;
     let mut style = default_style;
-    let mut iter = text.char_indices().peekable();
-    while let Some((index, ch)) = iter.next() {
-        if ch != STYLE_MARKER {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == STYLE_MARKER {
+            if let Some(code) = chars.next() {
+                style = style_from_marker_code(code).unwrap_or(style);
+                previous = None;
+            }
             continue;
         }
-        if run_start < index {
-            cursor_x = draw_text(
-                fb,
-                body_font(settings, style),
-                &text[run_start..index],
-                cursor_x,
-                baseline_y,
-                false,
-            );
-        }
-        if let Some((code_index, code)) = iter.next() {
-            style = style_from_marker_code(code).unwrap_or(style);
-            run_start = code_index + code.len_utf8();
-        } else {
-            run_start = index + ch.len_utf8();
-        }
-    }
-    if run_start < text.len() {
-        cursor_x = draw_text(
+        draw_char_fp(
             fb,
             body_font(settings, style),
-            &text[run_start..],
-            cursor_x,
+            ch,
+            &mut cursor_fp,
+            &mut previous,
             baseline_y,
             false,
         );
     }
-    cursor_x
+    fixed_round(cursor_fp)
 }
 
 /// Inter-word gaps in a stored line: ASCII spaces before more text. A
@@ -5948,6 +5967,139 @@ mod tests {
                     "{settings:?} at {word:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn draw_styled_line_right_aligned_mixed_styles_stay_within_page_right() {
+        let mut text = std::string::String::new();
+        for i in 0..12 {
+            let style = if i % 2 == 0 {
+                FontStyle::Regular
+            } else {
+                FontStyle::Bold
+            };
+            text.push(STYLE_MARKER);
+            text.push(style_marker_code(style));
+            text.push_str("AT");
+        }
+        let page_box = PageBox::for_portrait(true);
+        for font_size in [
+            display::font::FontSize::Medium,
+            display::font::FontSize::Large,
+        ] {
+            let settings = TypeSettings {
+                size: font_size,
+                ..TypeSettings::DEFAULT
+            };
+            let width = styled_text_ink_width(&text, settings, FontStyle::Regular);
+            let x = (page_box.right - width).max(page_box.x_for(TextRole::Body));
+            let mut fb = Framebuffer::new();
+            fb.set_frame(FbFrame::Portrait);
+            draw_styled_line(&mut fb, settings, &text, x, 80, FontStyle::Regular);
+            let edge = (0..fb.frame_width())
+                .rev()
+                .find(|&px| (0..120).any(|py| !fb.pixel(px, py)))
+                .expect("draws ink") as i16
+                + 1;
+            assert!(
+                edge <= page_box.right,
+                "{font_size:?}: rightmost ink {edge} exceeded page_box.right {}",
+                page_box.right
+            );
+        }
+    }
+
+    #[test]
+    fn draw_inline_styled_line_right_aligned_mixed_styles_stay_within_page_right() {
+        let mut token_buf = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+        let image = proto::image::token::encode_inline_image_token(
+            InlineImageToken {
+                slot: 1,
+                width: 12,
+                height: 12,
+            },
+            &mut token_buf,
+        );
+        for (page_box, run_text) in [
+            (PageBox::for_portrait(true), "e"),
+            (PageBox::LANDSCAPE, "AT"),
+        ] {
+            let mut text = std::string::String::from(image);
+            for i in 0..24 {
+                let style = if i % 2 == 0 {
+                    FontStyle::Regular
+                } else {
+                    FontStyle::Bold
+                };
+                text.push(STYLE_MARKER);
+                text.push(style_marker_code(style));
+                text.push_str(run_text);
+            }
+            let settings = TypeSettings::DEFAULT;
+            let images = InlineImages {
+                column: (page_box.right - page_box.left) as u16,
+                right: page_box.right,
+                rows: 12,
+                alt_font: body_font(settings, FontStyle::Italic),
+            };
+            let width = inline_line_ink_width(&text, settings, FontStyle::Regular);
+            let x = (page_box.right - width).max(page_box.x_for(TextRole::Body));
+            let mut fb = Framebuffer::new();
+            fb.set_frame(if page_box.right == PageBox::LANDSCAPE.right {
+                FbFrame::Landscape
+            } else {
+                FbFrame::Portrait
+            });
+            draw_inline_styled_line(
+                &mut fb,
+                settings,
+                &images,
+                &text,
+                x,
+                80,
+                FontStyle::Regular,
+                &mut |_, placed| {
+                    assert!(
+                        placed.x >= page_box.left
+                            && placed.x + placed.width as i16 <= page_box.right,
+                        "inline image out of bounds: x={} width={}",
+                        placed.x,
+                        placed.width
+                    );
+                },
+            );
+            let edge = (0..fb.frame_width())
+                .rev()
+                .find(|&px| (0..120).any(|py| !fb.pixel(px, py)))
+                .expect("draws ink") as i16
+                + 1;
+            assert!(
+                edge <= page_box.right,
+                "right-aligned inline image line ({run_text}): rightmost ink {edge} exceeded page_box.right {}",
+                page_box.right
+            );
+        }
+
+        // Also render a fitting right-aligned line ending with an image
+        // through `draw_reading_page_body` so page alignment placement itself
+        // is exercised.
+        for page_box in [PageBox::for_portrait(true), PageBox::LANDSCAPE] {
+            let line = format!("See {image}");
+            let settings = TypeSettings::DEFAULT;
+            let source = inline_blocks(&[(line, TextAlign::Right, true, 12)], settings, page_box);
+            let mut fb = Framebuffer::new();
+            fb.set_frame(if page_box.right == PageBox::LANDSCAPE.right {
+                FbFrame::Landscape
+            } else {
+                FbFrame::Portrait
+            });
+            let mut drawn = std::vec::Vec::new();
+            draw_reading_page_body(&mut fb, &source, page_record_at(&source, 0), |_, placed| {
+                drawn.push((placed.x, placed.width));
+            });
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].0 + drawn[0].1 as i16, page_box.right);
         }
     }
 }

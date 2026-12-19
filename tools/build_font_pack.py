@@ -173,16 +173,22 @@ def build_face(
     try:
         from PIL import ImageFont
 
-        from fontgen_common import kerning_entries, rasterize_glyph
+        from fontgen_common import font_tables, kerning_entries, parse_cmap, rasterize_glyph
     except ModuleNotFoundError as exc:
         raise RuntimeError(
             "Pillow is required. Use .venv-font/bin/python or install pillow."
         ) from exc
 
     font = ImageFont.truetype(str(source.path), size_px)
+    cmap = parse_cmap(*font_tables(source.path))
     metric_records = bytearray()
     bitmap = bytearray()
     for code in cps:
+        # These superscripts have fixed slots even when absent. Leave an empty
+        # metric so the reader can raise a digit instead of drawing .notdef.
+        if code in (0x00B2, 0x00B3, 0x00B9) and not cmap.get(code):
+            metric_records.extend(bytes(METRIC_LEN))
+            continue
         width, height, x_offset, y_offset, advance, rows = rasterize_glyph(font, code)
         if width > 255 or height > 255:
             raise ValueError(
