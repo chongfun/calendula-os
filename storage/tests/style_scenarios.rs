@@ -1567,3 +1567,109 @@ fn preformatted_leading_invisible_marks_preserve_tabs_and_blank_lines() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn invisible_prose_paragraphs_do_not_trigger_phantom_scene_breaks() {
+    let body = concat!(
+        "<p>&#x200E;</p>",
+        "<p>&#x200B;</p>",
+        "<p>&shy;</p>",
+        "<p><em>&#x200E;</em></p>",
+        "<p style=\"margin-top:2em\">First.</p>",
+        "<p style=\"margin-top:2em\">&#x200E;</p>",
+    );
+    let epub = epub_with_files("InvisibleProseParagraphs", &[("", body)], &[], 61);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("First.".to_string(), FontStyle::Regular)],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn generated_toc_finalizes_at_first_multibyte_truncation() {
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:toc-truncate-multibyte</dc:identifier>
+    <dc:title>TocTruncateMultibyte</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#;
+    let prefix58 = "A".repeat(58);
+    let prefix56 = "B".repeat(56);
+    let ch1 = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+         <style>h1 {{ white-space: pre-line }}</style></head>\
+         <body><h1>{prefix58}\n世界\nQ</h1><p>Body one.</p></body></html>"
+    );
+    let ch2 = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+         <style>h1 {{ white-space: pre-line }}</style></head>\
+         <body><h1>{prefix56}\na世界\nQ</h1><p>Body two.</p></body></html>"
+    );
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+        ("OEBPS/ch2.xhtml", ch2.as_bytes().to_vec()),
+    ]);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let expected_ch2 = format!("{prefix56} a");
+    let check = |device: &Device, when: &str| {
+        assert_eq!(device.store.toc_count(), 2, "{when}: toc_count");
+        assert_eq!(
+            device.store.toc_item(0).map(|item| item.title),
+            Some(prefix58.as_str()),
+            "{when}: space+multibyte overflow must finalize without appending Q"
+        );
+        assert_eq!(
+            device.store.toc_item(1).map(|item| item.title),
+            Some(expected_ch2.as_str()),
+            "{when}: char-loop multibyte overflow must finalize without appending Q"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

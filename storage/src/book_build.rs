@@ -5221,12 +5221,14 @@ where
                 {
                     let _ = self.pending_toc_title.push(' ');
                 } else {
+                    self.commit_pending_toc();
                     return;
                 }
             }
             for ch in trimmed.chars() {
                 if self.pending_toc_title.push(ch).is_err() {
-                    break;
+                    self.commit_pending_toc();
+                    return;
                 }
             }
             self.pending_toc_join_no_space = mid_word_break;

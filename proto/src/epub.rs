@@ -5454,14 +5454,23 @@ impl XhtmlBlockStreamParser {
                 }
             } else {
                 let ch = self.sup_char(ch);
+                if is_prose_invisible(ch) {
+                    if !self.push_text_char(ch, sink)? {
+                        break;
+                    }
+                    cursor += advance;
+                    continue;
+                }
                 let track_decor = !self.in_heading()
                     && self.white_space() == CssWhiteSpace::Normal
                     && self.para_stars != PARA_STARS_NONE
                     && (self.paragraph_open
-                        || self.block.as_str().trim_matches(is_html_space).is_empty());
-                if track_decor
-                    && (ch == '*' || ch.is_whitespace() || crate::text::is_dropped_layout_char(ch))
-                {
+                        || !self
+                            .block
+                            .as_str()
+                            .chars()
+                            .any(|c| !is_html_space(c) && !is_prose_invisible(c)));
+                if track_decor && (ch == '*' || ch.is_whitespace()) {
                     self.paragraph_open = true;
                     if ch == '*' {
                         let count = (self.para_stars & PARA_STARS_COUNT_MASK)
@@ -8903,6 +8912,10 @@ fn flush_sink_block<const N: usize>(
 /// stays bound across wraps and leading `&nbsp;` indents are preserved.
 fn is_html_space(ch: char) -> bool {
     ch.is_ascii_whitespace()
+}
+
+fn is_prose_invisible(ch: char) -> bool {
+    ch == '\u{00AD}' || ch == '\u{3000}' || crate::text::is_dropped_layout_char(ch)
 }
 
 /// Decode the HTML entity at the start of `input` (`&amp;`, `&#x2014;`, ...).
@@ -13581,6 +13594,40 @@ mod tests {
             "<p>Before</p><p><em>***</em> text</p><p class=\"top\">After</p>",
         );
         assert_eq!(texts(&with_text), ["Before", "*** text", "* * *", "After"]);
+    }
+
+    #[test]
+    fn invisible_only_paragraphs_do_not_produce_phantom_scene_breaks() {
+        let css = ".gap { margin-top: 2em }";
+        for (opener, raw) in [
+            ("<p>&#x200E;</p>", "\u{200e}"),
+            ("<p>&#x200B;</p>", "\u{200b}"),
+            ("<p>&shy;</p>", "\u{00ad}"),
+            ("<p>&#x3000;</p>", "\u{3000}"),
+            ("<p><em>&#x200E;</em></p>", "\u{200e}"),
+        ] {
+            let leading = std::format!("{opener}<p class=\"gap\">First.</p>");
+            let found = styled_paragraphs(css, &leading);
+            assert_eq!(texts(&found), [raw, "First."], "{opener}");
+        }
+
+        let trailing = styled_paragraphs(css, "<p>First.</p><p class=\"gap\">&#x200E;</p>");
+        assert_eq!(texts(&trailing), ["First.", "\u{200e}"]);
+
+        let collapsed = styled_paragraphs(
+            css,
+            "<p>First.</p><p class=\"gap\">&#x200E;</p><p>Second.</p>",
+        );
+        assert_eq!(
+            texts(&collapsed),
+            ["First.", "\u{200e}", "* * *", "Second."]
+        );
+
+        let lrm_star_sep = styled_paragraphs(
+            css,
+            "<p>Before.</p><p class=\"gap\">&#x200E;***</p><p class=\"gap\">After.</p>",
+        );
+        assert_eq!(texts(&lrm_star_sep), ["Before.", "\u{200e}***", "After."]);
     }
 
     #[test]
