@@ -1,7 +1,6 @@
 use crate::input;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal::gpio::{Event, WakeupConfig};
 use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 use fw_common::{
@@ -244,9 +243,9 @@ async fn deep_sleep(
 ) -> (LPWR<'static>, Duration) {
     let mut wake = input::take_wake_pins().await;
 
-    // Keep input_task polling Home, Left, Right and touch throughout this
-    // interval; only the Power and touch-power GPIO handles are loaned.
-    while wake.power.is_low() {
+    // Keep input_task polling other buttons and touch throughout this interval;
+    // only the wake/power-rail GPIO handles are loaned.
+    while wake.power_is_pressed() {
         if let Some(reason) =
             activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
         {
@@ -276,7 +275,7 @@ async fn deep_sleep(
         Timer::after_millis(10).await;
     }
 
-    // Wait for the input task to poll Home/touch and sample raw page-button
+    // Wait for the input task to poll touch/buttons and sample raw nav-button
     // levels. Two 15ms debounce samples are not guaranteed by a fixed 20ms
     // grace period; the acknowledgement fences the producer before the final
     // snapshot. Nothing may await between that check and sleep_deep().
@@ -308,23 +307,13 @@ async fn deep_sleep(
         return (lpwr, idle_timeout(view));
     }
 
-    // Configure the wake source before powering down touch or holding pads;
+    // Configure the wake source before shutting down rails or holding pads;
     // never enter deep sleep without a working Power-button wake path.
-    if let Err(err) = wake
-        .power
-        .apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
-    {
-        esp_println::println!("s3-sleep: wakeup config err={:?}; aborting sleep", err);
+    if crate::board::prepare_deep_sleep(&mut wake).is_err() {
         signal_sleep_cancelled(generation, SleepResume::PowerButton);
         input::return_wake_pins(wake).await;
         return (lpwr, idle_timeout(AppView::Home));
     }
-    wake.power.listen(Event::LowLevel);
-
-    // Pin ownership is no longer needed by the input task on the terminal
-    // path. Apply the touch-power hold only after cancellation is impossible.
-    wake.touch_power.set_high();
-    wake.touch_power.set_pad_hold(true);
 
     esp_println::println!("s3-sleep: entering deep sleep");
     esp_println::Printer::write_bytes(b"");

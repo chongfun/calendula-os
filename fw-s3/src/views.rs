@@ -18,12 +18,12 @@ pub(crate) fn render_with_hit_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_reader_from_root_with_hit_map(
+pub(crate) fn render_reader_from_root_with_hit_map<D: embedded_sdmmc::BlockDevice>(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut storage::custom_font::MetricCache,
-    root: &crate::sd_session::SdRoot<'_>,
+    root: &storage::card::Root<'_, D>,
     band: &mut [u8],
     custom: bool,
     hit_map: &mut ui::hit_map::HitMap,
