@@ -2152,6 +2152,45 @@ pub enum TocError {
     NestingTooDeep,
 }
 
+/// Deferred leading spaces of a preformatted line, held until an inline image
+/// proves visible so an invisible image does not emit stray indentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreLeadingSpaces {
+    pub count: u16,
+    pub role: TextRole,
+    pub style: FontStyle,
+    pub align: TextAlign,
+}
+
+pub(crate) fn emit_pre_leading_spaces<S: XhtmlBlockSink + ?Sized>(
+    sink: &mut S,
+    mut count: u16,
+    role: TextRole,
+    style: FontStyle,
+    align: TextAlign,
+    offset: u32,
+) -> Result<u32, XhtmlError> {
+    const CHUNK_CHARS: usize = 32;
+    const CHUNK: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
+    let mut taken = 0u32;
+    while count > 0 {
+        let take = usize::from(count).min(CHUNK_CHARS);
+        let text = &CHUNK[..take * 2];
+        sink.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            false,
+            TextMode::Preformatted,
+            offset.saturating_add(taken),
+        )?;
+        taken = taken.saturating_add(crate::anchor::block_stream_len(text.len()));
+        count -= take as u16;
+    }
+    Ok(taken)
+}
+
 pub trait XhtmlBlockSink {
     /// Take one block of a spine item's content.
     ///
@@ -2244,6 +2283,8 @@ pub trait XhtmlBlockSink {
 
     /// Like [`XhtmlBlockSink::push_image`], returning `(bytes_taken, visible)`
     /// and emitting `* * *` when `scene_break_before` and `visible` are true.
+    /// When `pre_leading` is `Some`, deferred preformatted leading spaces are
+    /// emitted right after any scene break and only when the image is visible.
     ///
     /// The default delegates to [`push_image_placeholder_with_break`], so any
     /// placeholder sink avoids emitting orphan scene breaks for invisible
@@ -2257,9 +2298,16 @@ pub trait XhtmlBlockSink {
         floated: bool,
         logical_offset: u32,
         scene_break_before: bool,
+        pre_leading: Option<PreLeadingSpaces>,
     ) -> Result<(u32, bool), XhtmlError> {
         let _ = (src, floated);
-        push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
+        push_image_placeholder_with_break(
+            self,
+            alt,
+            logical_offset,
+            scene_break_before,
+            pre_leading,
+        )
     }
 
     /// The `<image>` inside an `<svg>` wrapper, for a sink whose
@@ -2378,38 +2426,53 @@ pub fn push_image_placeholder<S: XhtmlBlockSink + ?Sized>(
     Ok(crate::anchor::block_stream_len(text.len()))
 }
 
-/// [`push_image_placeholder`] that settles `scene_break_before` only when
-/// the placeholder text carries visible layout content.
+/// [`push_image_placeholder`] that settles `scene_break_before` and any
+/// deferred `pre_leading` spaces only when the placeholder text carries
+/// visible layout content.
 #[inline(never)]
 pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
     sink: &mut S,
     alt: Option<&str>,
     logical_offset: u32,
     scene_break_before: bool,
+    pre_leading: Option<PreLeadingSpaces>,
 ) -> Result<(u32, bool), XhtmlError> {
     let text = alt.unwrap_or("[Image]");
+    let preformatted = pre_leading.is_some();
     let visible = text.chars().any(|ch| {
-        !ch.is_ascii_whitespace()
-            && ch != '\u{3000}'
-            && ch != '\u{00AD}'
-            && !crate::text::is_dropped_layout_char(ch)
+        if ch == '\u{3000}' {
+            preformatted
+        } else {
+            !ch.is_ascii_whitespace()
+                && ch != '\u{00AD}'
+                && !crate::text::is_dropped_layout_char(ch)
+        }
     });
     let mut offset = logical_offset;
-    let mut break_taken = 0u32;
-    if visible && scene_break_before {
-        sink.push_block(
-            "* * *",
-            TextRole::Body,
-            FontStyle::Regular,
-            TextAlign::Center,
-            true,
-            offset,
-        )?;
-        break_taken = crate::anchor::block_stream_len("* * *".len());
-        offset = offset.saturating_add(break_taken);
+    let mut prefix_taken = 0u32;
+    if visible {
+        if scene_break_before {
+            sink.push_block(
+                "* * *",
+                TextRole::Body,
+                FontStyle::Regular,
+                TextAlign::Center,
+                true,
+                offset,
+            )?;
+            let break_taken = crate::anchor::block_stream_len("* * *".len());
+            prefix_taken = prefix_taken.saturating_add(break_taken);
+            offset = offset.saturating_add(break_taken);
+        }
+        if let Some(pre) = pre_leading.filter(|pre| pre.count > 0) {
+            let pre_taken =
+                emit_pre_leading_spaces(sink, pre.count, pre.role, pre.style, pre.align, offset)?;
+            prefix_taken = prefix_taken.saturating_add(pre_taken);
+            offset = offset.saturating_add(pre_taken);
+        }
     }
     let taken = push_image_placeholder(sink, alt, offset)?;
-    Ok((break_taken.saturating_add(taken), visible))
+    Ok((prefix_taken.saturating_add(taken), visible))
 }
 
 /// The text the placeholder of an image that cannot be shown carries when
@@ -4746,6 +4809,7 @@ impl XhtmlBlockStreamParser {
                         false,
                         self.stream_offset,
                         pending_break,
+                        None,
                     )?;
                     self.stream_offset = self.stream_offset.saturating_add(taken);
                     if visible && taken > 0 {
@@ -5588,7 +5652,10 @@ impl XhtmlBlockStreamParser {
         let after_space = self.pre_after_space;
         self.pre_after_space = true;
         if !self.pre_line_open {
-            self.pre_leading_spaces = self.pre_leading_spaces.saturating_add(1);
+            self.pre_leading_spaces = self
+                .pre_leading_spaces
+                .checked_add(1)
+                .ok_or(XhtmlError::TooManyRuns)?;
             return Ok(());
         }
         let ch = if after_space { NO_BREAK_SPACE } else { ' ' };
@@ -5662,7 +5729,18 @@ impl XhtmlBlockStreamParser {
         self.commit_deferred_stars(sink)?;
         self.para_stars = PARA_STARS_NONE;
         self.end_run_before_image(sink)?;
-        self.pre_after_space = false;
+        let pre_leading = (self.white_space() == CssWhiteSpace::Pre
+            && !self.pre_line_open
+            && self.pre_leading_spaces > 0)
+            .then(|| {
+                let run = self.run();
+                PreLeadingSpaces {
+                    count: self.pre_leading_spaces,
+                    role: run.role,
+                    style: run.style,
+                    align: run.align,
+                }
+            });
         let pending_break = self.pending_scene_break();
         let (taken, visible) = sink.push_image_with_break(
             src,
@@ -5670,10 +5748,13 @@ impl XhtmlBlockStreamParser {
             self.float_left_block,
             self.stream_offset,
             pending_break,
+            pre_leading,
         )?;
         self.stream_offset = self.stream_offset.saturating_add(taken);
         if visible && taken > 0 {
             self.finish_image_margins(pending_break);
+            self.pre_after_space = false;
+            self.pre_leading_spaces = 0;
             if sink.wants_inline_images() {
                 self.paragraph_open = true;
                 if self.white_space() != CssWhiteSpace::Normal {
@@ -5690,19 +5771,9 @@ impl XhtmlBlockStreamParser {
     /// one space, so the space stays before the image rather than moving
     /// after it, as it would between two styled runs.
     fn end_run_before_image(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
-            if self.pre_leading_spaces > 0 {
-                self.flush_pre_leading_spaces(sink)?;
-            }
-            if !self.block.is_empty() {
-                let run = self.run();
-                return flush_sink_block_continue(
-                    &mut self.block,
-                    run,
-                    sink,
-                    &mut self.stream_offset,
-                );
-            }
+        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open && self.block.is_empty()
+        {
+            return Ok(());
         }
         if !self.block.as_str().trim_matches(is_html_space).is_empty() {
             return self.flush_continue(sink);
@@ -7304,8 +7375,7 @@ const STYLE_VALUE_NUMBERS: usize = 4;
 /// A number or length in a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CssNumber {
-    /// Thousandths, saturated. An exponent is not applied, so only a unit
-    /// other than `Other` makes the size mean anything past zero or not.
+    /// Thousandths, with any exponent applied before clamping to `i32`.
     milli: i32,
     unit: CssUnit,
 }
@@ -8186,22 +8256,44 @@ impl CssTokens<'_> {
     /// The rest of a number whose first character, `first`, is consumed:
     /// its value in thousandths and its unit.
     fn number(&mut self, first: char) -> CssNumber {
-        let mut whole = 0i32;
-        let mut fraction = 0i32;
-        let mut fraction_digits = 0u8;
+        const MAX_SIG_DIGITS: u8 = 18;
+        let negative = first == '-';
+        let mut mantissa = 0u64;
+        let mut sig_digits = 0u8;
+        let mut dec_exp = 0i32;
         let mut in_fraction = first == '.';
         if let Some(digit) = first.to_digit(10) {
-            whole = digit as i32;
+            if digit != 0 {
+                mantissa = u64::from(digit);
+                sig_digits = 1;
+            }
         }
         loop {
             match self.input.peek2() {
                 (Some(ch), _) if ch.is_ascii_digit() => {
-                    let digit = ch.to_digit(10).unwrap_or(0) as i32;
+                    let digit = ch.to_digit(10).unwrap_or(0);
                     if !in_fraction {
-                        whole = whole.saturating_mul(10).saturating_add(digit);
-                    } else if fraction_digits < 3 {
-                        fraction = fraction * 10 + digit;
-                        fraction_digits += 1;
+                        if sig_digits == 0 {
+                            if digit != 0 {
+                                mantissa = u64::from(digit);
+                                sig_digits = 1;
+                            }
+                        } else if sig_digits < MAX_SIG_DIGITS {
+                            mantissa = mantissa * 10 + u64::from(digit);
+                            sig_digits += 1;
+                        } else {
+                            dec_exp = dec_exp.saturating_add(1);
+                        }
+                    } else if sig_digits == 0 {
+                        dec_exp = dec_exp.saturating_sub(1);
+                        if digit != 0 {
+                            mantissa = u64::from(digit);
+                            sig_digits = 1;
+                        }
+                    } else if sig_digits < MAX_SIG_DIGITS {
+                        mantissa = mantissa * 10 + u64::from(digit);
+                        sig_digits += 1;
+                        dec_exp = dec_exp.saturating_sub(1);
                     }
                 }
                 (Some('.'), Some(ch)) if !in_fraction && ch.is_ascii_digit() => {
@@ -8210,13 +8302,6 @@ impl CssTokens<'_> {
                 _ => break,
             }
             self.input.next();
-        }
-        for _ in fraction_digits..3 {
-            fraction *= 10;
-        }
-        let mut milli = whole.saturating_mul(1000).saturating_add(fraction);
-        if first == '-' {
-            milli = -milli;
         }
         let mut exponent = false;
         let mut exp_neg = false;
@@ -8243,24 +8328,48 @@ impl CssTokens<'_> {
                 }
             }
         }
-        if exponent && milli != 0 {
-            let steps = exp_val.min(12);
-            let orig = milli;
-            let mut scaled = i64::from(milli);
-            if exp_neg {
-                for _ in 0..steps {
-                    scaled /= 10;
-                }
-                if scaled == 0 {
-                    scaled = if orig < 0 { -1 } else { 1 };
+        let milli = if mantissa == 0 {
+            0
+        } else {
+            let signed_exp = if exponent {
+                if exp_neg {
+                    exp_val.saturating_neg()
+                } else {
+                    exp_val
                 }
             } else {
-                for _ in 0..steps {
-                    scaled = scaled.saturating_mul(10);
+                0
+            };
+            let milli_exp = dec_exp.saturating_add(signed_exp).saturating_add(3);
+            let mag = if milli_exp >= 0 {
+                if milli_exp > 10 {
+                    u64::MAX
+                } else {
+                    let mut scaled = mantissa;
+                    for _ in 0..milli_exp {
+                        scaled = scaled.saturating_mul(10);
+                    }
+                    scaled
                 }
+            } else {
+                let shift = milli_exp.saturating_neg();
+                if shift >= 20 {
+                    1
+                } else {
+                    let mut scaled = mantissa;
+                    for _ in 0..shift {
+                        scaled /= 10;
+                    }
+                    scaled.max(1)
+                }
+            };
+            if negative {
+                let capped = mag.min(i64::from(i32::MAX) as u64 + 1);
+                -(capped as i64) as i32
+            } else {
+                mag.min(i32::MAX as u64) as i32
             }
-            milli = scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        }
+        };
         let (first, second) = self.input.peek2();
         let third = self.input.clone().nth(2);
         let mut unit = if css_starts_ident(first, second, third) {
@@ -10240,6 +10349,7 @@ mod tests {
                 _: bool,
                 _offset: u32,
                 scene_break_before: bool,
+                _pre_leading: Option<PreLeadingSpaces>,
             ) -> Result<(u32, bool), XhtmlError> {
                 if scene_break_before {
                     self.0.push("text \"* * *\" true".into());
@@ -10349,6 +10459,7 @@ mod tests {
                 floated: bool,
                 offset: u32,
                 scene_break_before: bool,
+                _pre_leading: Option<PreLeadingSpaces>,
             ) -> Result<(u32, bool), XhtmlError> {
                 let mut img_offset = offset;
                 let mut break_taken = 0u32;
@@ -11339,6 +11450,16 @@ mod tests {
             "<p>A</p><p class=\"exp-scene\">B</p>",
         );
         assert_eq!(texts(&exp_scene), ["A", "* * *", "B"]);
+
+        for decl in [
+            "margin-top: 20000000e-7em",
+            "margin-top: 20000000000000000000000e-22em",
+            "margin-top: 0.0000002e7em",
+        ] {
+            let css = std::format!(".big {{ {decl} }}");
+            let found = styled_paragraphs(&css, "<p>A</p><p class=\"big\">B</p>");
+            assert_eq!(texts(&found), ["A", "* * *", "B"], "{decl}");
+        }
     }
 
     #[test]
@@ -12975,7 +13096,10 @@ mod tests {
                 _: bool,
                 offset: u32,
                 scene_break_before: bool,
+                pre_leading: Option<PreLeadingSpaces>,
             ) -> Result<(u32, bool), XhtmlError> {
+                let mut img_offset = offset;
+                let mut prefix_taken = 0u32;
                 if scene_break_before {
                     self.push_block(
                         "* * *",
@@ -12983,15 +13107,20 @@ mod tests {
                         FontStyle::Regular,
                         TextAlign::Center,
                         true,
-                        offset,
+                        img_offset,
                     )?;
+                    let break_taken = crate::anchor::block_stream_len("* * *".len());
+                    prefix_taken += break_taken;
+                    img_offset += break_taken;
+                }
+                if let Some(pre) = pre_leading.filter(|pre| pre.count > 0) {
+                    let pre_taken = emit_pre_leading_spaces(
+                        self, pre.count, pre.role, pre.style, pre.align, img_offset,
+                    )?;
+                    prefix_taken += pre_taken;
                 }
                 self.events.push(std::format!("img {src:?}"));
-                Ok((
-                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
-                        + 1,
-                    true,
-                ))
+                Ok((prefix_taken + 1, true))
             }
             fn wants_inline_images(&self) -> bool {
                 true
@@ -13007,6 +13136,114 @@ mod tests {
         assert_eq!(
             sink.events,
             ["img \"a.png\"", "block \" \\u{a0}X\" true", "img \"b.png\"",]
+        );
+    }
+
+    #[test]
+    fn pre_leading_spaces_wait_for_visible_inline_image() {
+        use crate::image::paragraph::{ImageLookup, ImageParagraphSink, Lookup};
+        use crate::image::token::ContentImage;
+
+        struct TestLookup;
+        impl ImageLookup for TestLookup {
+            fn look_up(&mut self, src: &str) -> Lookup {
+                if src == "ok.png" {
+                    Lookup::Shown {
+                        image: ContentImage {
+                            slot: 1,
+                            width: 10,
+                            height: 10,
+                        },
+                        inline: true,
+                    }
+                } else {
+                    Lookup::Missing
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct LogSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for LogSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("block {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_inline_image(
+                &mut self,
+                image: ContentImage,
+                leading_space: bool,
+                _: bool,
+                _: TextMode,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                self.events
+                    .push(std::format!("inline {} space={leading_space}", image.slot));
+                Ok(())
+            }
+        }
+
+        let run = |xhtml: &str| {
+            let mut log = LogSink::default();
+            let mut lookup = TestLookup;
+            let mut scratch = [0u8; 512];
+            let mut sink = ImageParagraphSink::new(&mut log, &mut lookup, &mut scratch);
+            let mut css_buf = [0u8; 512];
+            let mut rules = CssRules::new(&mut css_buf);
+            rules.begin_chapter(true);
+            xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut sink).expect("parses");
+            sink.finish().expect("finishes");
+            log.events
+        };
+
+        // Invisible image alone in `<pre>` emits neither NBSP nor a phantom break.
+        assert_eq!(
+            run("<body><pre> <img src=\"gone.png\" alt=\"\"/></pre><p style=\"margin-top:2em\">First.</p></body>"),
+            ["block \"First.\" true"]
+        );
+        // Invisible image before text leaves the leading NBSP ahead of the text.
+        assert_eq!(
+            run("<body><pre> <img src=\"gone.png\" alt=\"\"/>Hello</pre></body>"),
+            ["block \"\\u{a0}Hello\" true"]
+        );
+        // Visible inline image emits break, then leading NBSPs, then image, then text.
+        assert_eq!(
+            run("<body><p>Prev</p><p style=\"margin-top:2em;white-space:pre\">  <img src=\"ok.png\"/>Hello</p></body>"),
+            [
+                "block \"Prev\" true",
+                "block \"* * *\" true",
+                "block \"\\u{a0}\\u{a0}\" false",
+                "inline 1 space=false",
+                "block \"Hello\" true",
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_leading_spaces_overflow_returns_too_many_runs() {
+        let mut xhtml = std::string::String::from("<body><pre>");
+        xhtml.extend(core::iter::repeat_n(' ', usize::from(u16::MAX) + 1));
+        xhtml.push_str("X</pre></body>");
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            xhtml_blocks_to_sink(&xhtml, None, &mut sink),
+            Err(XhtmlError::TooManyRuns)
         );
     }
 
@@ -13935,6 +14172,7 @@ mod tests {
                 _: bool,
                 offset: u32,
                 scene_break_before: bool,
+                _pre_leading: Option<PreLeadingSpaces>,
             ) -> Result<(u32, bool), XhtmlError> {
                 if scene_break_before {
                     self.push_block(

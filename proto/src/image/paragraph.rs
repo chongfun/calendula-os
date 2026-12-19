@@ -25,7 +25,7 @@
 //! slice the caller lends (on device, the idle tail of the container
 //! scratch), each a [`PENDING_HEAD_BYTES`] head and the text it needs.
 
-use crate::epub::{alt_is_initial, image_alt_text, XhtmlBlockSink, XhtmlError};
+use crate::epub::{alt_is_initial, image_alt_text, PreLeadingSpaces, XhtmlBlockSink, XhtmlError};
 use crate::image::token::{ContentImage, IMAGE_ALT_MAX_BYTES, IMAGE_TOKEN_MARK};
 use crate::text::{FontStyle, TextAlign, TextMode, TextRole};
 
@@ -447,6 +447,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         floated: bool,
         offset: u32,
         scene_break_before: bool,
+        pre_leading: Option<PreLeadingSpaces>,
     ) -> Result<(u32, bool), XhtmlError> {
         self.last_image_visible = false;
         let shown = match self.lookup.look_up(src) {
@@ -458,7 +459,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             } => {
                 self.last_image_visible = true;
                 let mut img_offset = offset;
-                let mut break_taken = 0u32;
+                let mut prefix_taken = 0u32;
                 if scene_break_before {
                     if !self.pending.is_empty() {
                         self.commit_pending_blocks()?;
@@ -471,11 +472,11 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                         true,
                         img_offset,
                     )?;
-                    break_taken = crate::anchor::block_stream_len("* * *".len());
-                    img_offset = img_offset.saturating_add(break_taken);
+                    prefix_taken = crate::anchor::block_stream_len("* * *".len());
+                    img_offset = img_offset.saturating_add(prefix_taken);
                 }
                 let taken = self.push_illustration(image, alt, img_offset)?;
-                return Ok((break_taken.saturating_add(taken), true));
+                return Ok((prefix_taken.saturating_add(taken), true));
             }
             Lookup::Shown {
                 image,
@@ -489,6 +490,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             0
         };
         let missing_alt = core::str::from_utf8(&missing_buf[..missing_len]).unwrap_or("");
+        let preformatted = self.mode == TextMode::Preformatted || pre_leading.is_some();
         let visible = if shown.is_some() {
             true
         } else {
@@ -497,12 +499,12 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             } else {
                 missing_alt
             };
-            has_visible_layout_text(checked, self.mode == TextMode::Preformatted)
+            has_visible_layout_text(checked, preformatted)
         };
         self.last_image_visible = visible;
 
         let mut offset = offset;
-        let mut break_taken = 0u32;
+        let mut prefix_taken = 0u32;
         if visible && scene_break_before {
             if !self.pending.is_empty() {
                 self.commit_pending_blocks()?;
@@ -515,7 +517,8 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                 true,
                 offset,
             )?;
-            break_taken = crate::anchor::block_stream_len("* * *".len());
+            let break_taken = crate::anchor::block_stream_len("* * *".len());
+            prefix_taken = prefix_taken.saturating_add(break_taken);
             offset = offset.saturating_add(break_taken);
         }
 
@@ -523,6 +526,22 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             // An image, not text, follows the drop cap carried ahead: it
             // stays the block it was.
             self.commit_pending_blocks()?;
+        }
+        if visible {
+            if let Some(pre) = pre_leading.filter(|pre| pre.count > 0) {
+                if !self.pending.is_empty() {
+                    self.commit_pending_blocks()?;
+                }
+                let pre_taken = crate::epub::emit_pre_leading_spaces(
+                    self.inner, pre.count, pre.role, pre.style, pre.align, offset,
+                )?;
+                prefix_taken = prefix_taken.saturating_add(pre_taken);
+                offset = offset.saturating_add(pre_taken);
+                self.mode = TextMode::Preformatted;
+                self.run = (pre.role, pre.style, pre.align);
+                self.paragraph_has_text = true;
+                self.trailing_space = false;
+            }
         }
         let (role, style, align) = self.run;
         if self.paragraph_has_text {
@@ -561,7 +580,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     crate::anchor::block_stream_len(missing_len)
                 }
             };
-            return Ok((break_taken.saturating_add(taken), visible));
+            return Ok((prefix_taken.saturating_add(taken), visible));
         }
         let record = PendingImage {
             held: shown.map_or(Held::Missing, Held::Shown),
@@ -605,10 +624,10 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     }
                     None => self.push_missing_block(alt, offset)?,
                 };
-                return Ok((break_taken.saturating_add(fallback_taken), visible));
+                return Ok((prefix_taken.saturating_add(fallback_taken), visible));
             }
         }
-        Ok((break_taken.saturating_add(taken), visible))
+        Ok((prefix_taken.saturating_add(taken), visible))
     }
 
     /// The alt-text placeholder of an image that cannot be shown, alone.
@@ -836,7 +855,7 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         alt: Option<&str>,
         logical_offset: u32,
     ) -> Result<u32, XhtmlError> {
-        self.push_image_in_paragraph(src, alt, false, logical_offset, false)
+        self.push_image_in_paragraph(src, alt, false, logical_offset, false, None)
             .map(|(taken, _)| taken)
     }
 
@@ -846,7 +865,7 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         alt: Option<&str>,
         logical_offset: u32,
     ) -> Result<u32, XhtmlError> {
-        self.push_image_in_paragraph(src, alt, true, logical_offset, false)
+        self.push_image_in_paragraph(src, alt, true, logical_offset, false, None)
             .map(|(taken, _)| taken)
     }
 
@@ -857,8 +876,16 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         floated: bool,
         logical_offset: u32,
         scene_break_before: bool,
+        pre_leading: Option<PreLeadingSpaces>,
     ) -> Result<(u32, bool), XhtmlError> {
-        self.push_image_in_paragraph(src, alt, floated, logical_offset, scene_break_before)
+        self.push_image_in_paragraph(
+            src,
+            alt,
+            floated,
+            logical_offset,
+            scene_break_before,
+            pre_leading,
+        )
     }
 
     fn wants_inline_images(&self) -> bool {
