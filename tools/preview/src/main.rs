@@ -2836,4 +2836,49 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn preview_decodes_stylesheet_href_once_and_dedups_styled_star_margins() {
+        let ch1 = concat!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>"#,
+            r#"<link rel="stylesheet" href="../css/a&amp;amp;b.css"/>"#,
+            "</head><body>",
+            r#"<p class="amp">AmpShown.</p>"#,
+            r#"<p style="margin-bottom: 2em">Before.</p>"#,
+            r#"<p><em>***</em></p>"#,
+            r#"<p style="margin-top: 2em">After.</p>"#,
+            "</body></html>",
+        );
+        let zip_bytes = test_zip(&[
+            ("OEBPS/text/ch1.xhtml", ch1.as_bytes()),
+            ("OEBPS/css/a&b.css", b".amp { display: none }"),
+            ("OEBPS/css/a&amp;b.css", b".amp { font-weight: bold }"),
+        ]);
+        let zip = ZipArchive::new(&zip_bytes).expect("valid zip");
+        let mut table = vec![0u8; CSS_TABLE_BYTES];
+        let mut rules = CssRules::new(&mut table);
+        let mut lines = PreviewLines::new();
+        chapter_blocks(
+            &zip,
+            "OEBPS/text/ch1.xhtml",
+            ch1,
+            &mut rules,
+            &mut PreviewSink::new(&mut lines),
+        )
+        .expect("chapter parses");
+        let rendered: Vec<(String, TextAlign)> = lines
+            .lines
+            .iter()
+            .map(|line| (styled_text_snapshot(&line.text), line.align))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                ("[bold]AmpShown.".to_string(), TextAlign::Justify),
+                ("Before.".to_string(), TextAlign::Justify),
+                ("* * *".to_string(), TextAlign::Center),
+                ("After.".to_string(), TextAlign::Justify),
+            ]
+        );
+    }
 }

@@ -4232,12 +4232,38 @@ pub struct XhtmlBlockStreamParser {
     /// whitespace (`1..=3` stars, or `0xFF` once ruled out) so a standalone
     /// decorative separator can clear surrounding margins.
     para_stars: u8,
+    /// Style runs deferred while `para_stars` is still unsettled: byte end
+    /// offsets into `block` packed with their [`FontStyle`].
+    deferred_star_runs: [u16; DEFERRED_STAR_RUNS],
+    deferred_star_runs_len: u8,
 }
 
 const NO_BREAK_SPACE: char = '\u{00A0}';
 const PARA_STARS_COUNT_MASK: u8 = 0x03;
 const PARA_STARS_SETTLED: u8 = 0x04;
 const PARA_STARS_NONE: u8 = 0xFF;
+const DEFERRED_STAR_RUNS: usize = 8;
+
+fn pack_star_run(end: usize, style: FontStyle) -> u16 {
+    let style_bits = match style {
+        FontStyle::Regular => 0u16,
+        FontStyle::Italic => 1,
+        FontStyle::Bold => 2,
+        FontStyle::BoldItalic => 3,
+    };
+    ((end as u16) & 0x0FFF) | (style_bits << 12)
+}
+
+fn unpack_star_run(packed: u16) -> (usize, FontStyle) {
+    let end = usize::from(packed & 0x0FFF);
+    let style = match (packed >> 12) & 0x03 {
+        1 => FontStyle::Italic,
+        2 => FontStyle::Bold,
+        3 => FontStyle::BoldItalic,
+        _ => FontStyle::Regular,
+    };
+    (end, style)
+}
 
 /// The superscript form of an ASCII digit; anything else as it is.
 fn superscript_digit(ch: char) -> char {
@@ -4331,6 +4357,8 @@ impl XhtmlBlockStreamParser {
             pre_after_space: false,
             paragraph_open: false,
             para_stars: 0,
+            deferred_star_runs: [0; DEFERRED_STAR_RUNS],
+            deferred_star_runs_len: 0,
         }
     }
 
@@ -4421,12 +4449,9 @@ impl XhtmlBlockStreamParser {
                     return;
                 }
             }
-            let raw_href = attr_value(tag, "href").unwrap_or("");
-            if decode_attr_into(raw_href, &mut buf) {
-                css.link(buf.as_str());
-            } else {
-                css.link(raw_href);
-            }
+            // Keep `href` raw: callers resolve it through `resolve_image_path`,
+            // which decodes XML entities once (matching `<img src>`).
+            css.link(attr_value(tag, "href").unwrap_or(""));
         } else if is_style && !tag.trim_end().ends_with('/') {
             let type_ok = match attr_value(tag, "type") {
                 Some(raw_type) => {
@@ -5105,6 +5130,7 @@ impl XhtmlBlockStreamParser {
         {
             if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
                 self.block.clear();
+                self.deferred_star_runs_len = 0;
             }
             self.flush(sink)?;
             self.role = TextRole::Body;
@@ -5130,6 +5156,7 @@ impl XhtmlBlockStreamParser {
             if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
                 // Spacing before the end tag is not a line.
                 self.block.clear();
+                self.deferred_star_runs_len = 0;
             }
             // Flush before the element's spacing is put back, so its last
             // line goes out like the others.
@@ -5204,15 +5231,90 @@ impl XhtmlBlockStreamParser {
         }
     }
 
-    fn commit_deferred_stars(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if self.paragraph_open
+    fn has_unsettled_stars(&self) -> bool {
+        self.paragraph_open
             && self.para_stars != PARA_STARS_NONE
             && (self.para_stars & PARA_STARS_SETTLED) == 0
-        {
+    }
+
+    fn deferred_star_end(&self) -> usize {
+        usize::from(self.deferred_star_runs_len)
+            .checked_sub(1)
+            .map(|last| {
+                unpack_star_run(self.deferred_star_runs[last])
+                    .0
+                    .min(self.block.len())
+            })
+            .unwrap_or(0)
+    }
+
+    fn drain_deferred_star_runs(
+        &mut self,
+        base: BlockRun,
+        paragraph_end: bool,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        let count = usize::from(self.deferred_star_runs_len);
+        self.deferred_star_runs_len = 0;
+        let mut start = 0usize;
+        for i in 0..count {
+            let (end, style) = unpack_star_run(self.deferred_star_runs[i]);
+            let end = end.min(self.block.len());
+            if end > start {
+                let piece = &self.block.as_str()[start..end];
+                if !piece.trim_matches(is_html_space).is_empty() {
+                    push_run_at(
+                        sink,
+                        &mut self.stream_offset,
+                        piece,
+                        BlockRun { style, ..base },
+                        false,
+                    )?;
+                }
+                start = end;
+            }
+        }
+        let tail = &self.block.as_str()[start..];
+        if paragraph_end {
+            if tail.trim_matches(is_html_space).is_empty() {
+                self.block.clear();
+                push_run_at(sink, &mut self.stream_offset, "", base, true)
+            } else {
+                let res = push_run_at(sink, &mut self.stream_offset, tail, base, true);
+                self.block.clear();
+                res
+            }
+        } else if tail.is_empty() {
+            self.block.clear();
+            Ok(())
+        } else if tail.trim_matches(is_html_space).is_empty() {
+            self.block.clear();
+            let _ = self.block.push(' ');
+            Ok(())
+        } else {
+            let res = push_run_at(sink, &mut self.stream_offset, tail, base, false);
+            self.block.clear();
+            res
+        }
+    }
+
+    fn flush_deferred_star_runs(
+        &mut self,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if self.deferred_star_runs_len == 0 {
+            return Ok(());
+        }
+        let base = self.run();
+        self.drain_deferred_star_runs(base, false, sink)
+    }
+
+    fn commit_deferred_stars(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.has_unsettled_stars() {
             self.para_stars |= PARA_STARS_SETTLED;
             self.before_text(sink)?;
         }
-        Ok(())
+        self.flush_deferred_star_runs(sink)
     }
 
     /// Pushes one character onto the open block. A full block goes to the
@@ -5228,6 +5330,9 @@ impl XhtmlBlockStreamParser {
         }
         self.commit_deferred_stars(sink)?;
         self.para_stars = PARA_STARS_NONE;
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
         let run = self.run();
         flush_sink_block_at_word_boundary(&mut self.block, run, sink, &mut self.stream_offset)?;
         if self.block.push(ch).is_ok() {
@@ -5280,6 +5385,7 @@ impl XhtmlBlockStreamParser {
                 } else {
                     self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
+                    self.flush_deferred_star_runs(sink)?;
                 }
                 if !self.push_text_char(ch, sink)? {
                     break;
@@ -5331,6 +5437,7 @@ impl XhtmlBlockStreamParser {
                 _ => {
                     self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
+                    self.flush_deferred_star_runs(sink)?;
                     self.pre_line_open = true;
                     self.pre_strip_leading_newline = false;
                     self.pre_after_space = false;
@@ -5369,6 +5476,7 @@ impl XhtmlBlockStreamParser {
         if !self.pre_line_open {
             // The line holds only spacing. One no-break space keeps it.
             self.block.clear();
+            self.deferred_star_runs_len = 0;
             let _ = self.block.push(NO_BREAK_SPACE);
         }
         self.flush(sink)
@@ -5381,9 +5489,7 @@ impl XhtmlBlockStreamParser {
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         let was_decor =
             self.para_stars != PARA_STARS_NONE && (self.para_stars & PARA_STARS_COUNT_MASK) == 3;
-        let had_deferred = self.paragraph_open
-            && self.para_stars != PARA_STARS_NONE
-            && (self.para_stars & PARA_STARS_SETTLED) == 0;
+        let had_deferred = self.has_unsettled_stars();
         self.para_stars = 0;
         if was_decor {
             self.forget_margins();
@@ -5396,7 +5502,11 @@ impl XhtmlBlockStreamParser {
         self.pre_after_space = false;
         self.paragraph_open = false;
         let run = self.run();
-        flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
+        if self.deferred_star_runs_len == 0 {
+            flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
+        } else {
+            self.drain_deferred_star_runs(run, true, sink)
+        }
     }
 
     /// An image that joins its paragraph: the open run ends, and the image
@@ -5409,9 +5519,9 @@ impl XhtmlBlockStreamParser {
         alt: Option<&str>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        self.end_run_before_image(sink)?;
         self.commit_deferred_stars(sink)?;
         self.para_stars = PARA_STARS_NONE;
+        self.end_run_before_image(sink)?;
         self.pre_after_space = false;
         let taken = if self.float_left_block {
             sink.push_floated_image(src, alt, self.stream_offset)?
@@ -5452,6 +5562,25 @@ impl XhtmlBlockStreamParser {
         if self.white_space() == CssWhiteSpace::Pre && self.block.as_str() == " " {
             self.block.clear();
             return push_run_at(sink, &mut self.stream_offset, "\u{a0}", run, false);
+        }
+        if self.has_unsettled_stars() {
+            let start = self.deferred_star_end();
+            let tail = &self.block.as_str()[start..];
+            if !tail.trim_matches(is_html_space).is_empty() {
+                if usize::from(self.deferred_star_runs_len) < self.deferred_star_runs.len() {
+                    self.deferred_star_runs[usize::from(self.deferred_star_runs_len)] =
+                        pack_star_run(self.block.len(), run.style);
+                    self.deferred_star_runs_len += 1;
+                    return Ok(());
+                }
+                self.commit_deferred_stars(sink)?;
+                return Ok(());
+            }
+            if !tail.is_empty() {
+                self.block.truncate(start);
+                let _ = self.block.push(' ');
+            }
+            return Ok(());
         }
         if self.paragraph_open
             && !self.block.is_empty()
@@ -12703,35 +12832,46 @@ mod tests {
     #[test]
     fn disabled_and_non_css_stylesheets_are_skipped_and_head_entities_are_decoded() {
         let mut book = StyledBook::new(&[
-            ("disabled.css", ".keep { display: none }"),
-            ("xsl.css", ".keep2 { display: none }"),
-            ("base.css", ".overridden { display: none }"),
-            ("override.css", ".overridden { display: block }"),
+            ("OEBPS/disabled.css", ".keep { display: none }"),
+            ("OEBPS/xsl.css", ".keep2 { display: none }"),
+            ("OEBPS/base.css", ".overridden { display: none }"),
+            ("OEBPS/override.css", ".overridden { display: block }"),
+            ("OEBPS/a&b.css", ".amp { display: none }"),
+            ("OEBPS/a&amp;b.css", ".amp { font-weight: bold }"),
         ]);
-        let found = book.chapter(concat!(
-            "<html><head>",
-            r#"<link rel="stylesheet" disabled="disabled" href="disabled.css"/>"#,
-            r#"<link rel="stylesheet" type="text/xsl" href="xsl.css"/>"#,
-            r#"<link rel="stylesheet" href="base.css"/>"#,
-            r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="over&#114;ide&#46;css"/>"#,
-            r#"<style disabled>.keep3 { display: none }</style>"#,
-            r#"<style type="text/plain">.keep4 { display: none }</style>"#,
-            r#"<style media="print &#47;* screen *&#47;">.keep5 { display: none }</style>"#,
-            r#"<style type="text&#47;css" media="screen">.drop { display: none }</style>"#,
-            "</head><body>",
-            r#"<p class="keep">Keep1</p>"#,
-            r#"<p class="keep2">Keep2</p>"#,
-            r#"<p class="keep3">Keep3</p>"#,
-            r#"<p class="keep4">Keep4</p>"#,
-            r#"<p class="keep5">Keep5</p>"#,
-            r#"<p class="overridden">Shown</p>"#,
-            r#"<p class="drop">Dropped</p>"#,
-            "</body></html>",
-        ));
+        let (streamed, whole) = book.parse_at::<ParagraphSink>(
+            "OEBPS/ch1.xhtml",
+            concat!(
+                "<html><head>",
+                r#"<link rel="stylesheet" disabled="disabled" href="disabled.css"/>"#,
+                r#"<link rel="stylesheet" type="text/xsl" href="xsl.css"/>"#,
+                r#"<link rel="stylesheet" href="base.css"/>"#,
+                r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="over&#114;ide&#46;css"/>"#,
+                r#"<link rel="stylesheet" href="a&amp;amp;b.css"/>"#,
+                r#"<style disabled>.keep3 { display: none }</style>"#,
+                r#"<style type="text/plain">.keep4 { display: none }</style>"#,
+                r#"<style media="print &#47;* screen *&#47;">.keep5 { display: none }</style>"#,
+                r#"<style type="text&#47;css" media="screen">.drop { display: none }</style>"#,
+                "</head><body>",
+                r#"<p class="keep">Keep1</p>"#,
+                r#"<p class="keep2">Keep2</p>"#,
+                r#"<p class="keep3">Keep3</p>"#,
+                r#"<p class="keep4">Keep4</p>"#,
+                r#"<p class="keep5">Keep5</p>"#,
+                r#"<p class="overridden">Shown</p>"#,
+                r#"<p class="amp">AmpShown</p>"#,
+                r#"<p class="drop">Dropped</p>"#,
+                "</body></html>",
+            ),
+        );
+        assert_eq!(streamed.done, whole.done);
+        let found = streamed.done;
         assert_eq!(
             texts(&found),
-            ["Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Shown"]
+            ["Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Shown", "AmpShown",]
         );
+        let amp = found.iter().find(|p| p.text == "AmpShown").unwrap();
+        assert_eq!(amp.style, FontStyle::Bold);
     }
 
     #[test]
@@ -12771,7 +12911,7 @@ mod tests {
 
     #[test]
     fn styled_decorative_star_separator_keeps_single_break_with_following_margin() {
-        let css = ".top { margin-top: 2em }";
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em } .both { margin: 2em 0 }";
         for (sep, expected_sep) in [
             ("<p><em>***</em></p>", "***"),
             ("<p><em>*</em> <strong>*</strong> *</p>", "* * *"),
@@ -12787,13 +12927,130 @@ mod tests {
                 ["Before", expected_sep, "After"],
                 "unexpected margin break after styled separator {sep}"
             );
+
+            let both_adj =
+                std::format!("<p class=\"bottom\">Before</p>{sep}<p class=\"top\">After</p>");
+            let found_both_adj = styled_paragraphs(css, &both_adj);
+            assert_eq!(
+                texts(&found_both_adj),
+                ["Before", expected_sep, "After"],
+                "unexpected margin break around styled separator {sep}"
+            );
         }
+
+        let both_on_sep = styled_paragraphs(
+            css,
+            "<p>Before</p><p class=\"both\"><em>***</em></p><p>After</p>",
+        );
+        assert_eq!(texts(&both_on_sep), ["Before", "***", "After"]);
+
+        let two_stars = styled_paragraphs(
+            css,
+            "<p class=\"bottom\">Before</p><p><em>**</em></p><p class=\"top\">After</p>",
+        );
+        assert_eq!(
+            texts(&two_stars),
+            ["Before", "* * *", "**", "* * *", "After"]
+        );
 
         let with_text = styled_paragraphs(
             css,
             "<p>Before</p><p><em>***</em> text</p><p class=\"top\">After</p>",
         );
         assert_eq!(texts(&with_text), ["Before", "*** text", "* * *", "After"]);
+    }
+
+    #[test]
+    fn styled_star_prefix_preserves_styles_margins_and_inline_images() {
+        #[derive(Default)]
+        struct StyleImageSink {
+            events: StdVec<(std::string::String, FontStyle, bool)>,
+        }
+        impl XhtmlBlockSink for StyleImageSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                style: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                self.events
+                    .push((std::string::String::from(text), style, paragraph_end));
+                Ok(())
+            }
+            fn push_image(
+                &mut self,
+                src: &str,
+                _: Option<&str>,
+                _: u32,
+            ) -> Result<u32, XhtmlError> {
+                self.events
+                    .push((std::format!("[img:{src}]"), FontStyle::Regular, false));
+                Ok(1)
+            }
+            fn wants_inline_images(&self) -> bool {
+                true
+            }
+        }
+
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+
+        let xhtml = concat!(
+            "<html><head><style>.bottom { margin-bottom: 2em }</style></head>",
+            "<body>",
+            "<p class=\"bottom\">Before</p>",
+            "<p><em>*</em> text</p>",
+            "<p class=\"bottom\">Between</p>",
+            "<p><em>*</em> *text</p>",
+            "<p class=\"bottom\">BeforeImg</p>",
+            "<p><em>*</em><img src=\"x.png\"/></p>",
+            "</body></html>",
+        );
+        let mut whole = StyleImageSink::default();
+        rules.begin_chapter(true);
+        xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut whole).expect("whole parses");
+
+        let mut streamed = StyleImageSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        rules.begin_chapter(true);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tok.feed_xhtml_blocks(chunk, &mut parser, Some(&mut rules), &mut streamed)
+                .expect("stream parses");
+        }
+        tok.finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(whole.events, streamed.events);
+        assert_eq!(
+            whole.events,
+            [
+                ("".into(), FontStyle::Regular, true),
+                ("Before".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                (" text".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("Between".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                (" *".into(), FontStyle::Regular, false),
+                ("text".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("BeforeImg".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                ("[img:x.png]".into(), FontStyle::Regular, false),
+                ("".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+            ]
+        );
     }
 
     #[test]
