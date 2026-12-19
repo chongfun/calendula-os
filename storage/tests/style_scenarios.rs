@@ -978,3 +978,119 @@ fn oversized_paragraphs_bom_sheets_commented_media_and_heading_preline_work_end_
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn stylesheet_activation_and_star_separator_margins_work_end_to_end() {
+    let head = concat!(
+        r#"<link rel="stylesheet" disabled="disabled" href="../css/disabled.css"/>"#,
+        r#"<link rel="stylesheet" type="text/xsl" href="../css/xsl.css"/>"#,
+        r#"<link rel="stylesheet" href="../css/base.css"/>"#,
+        r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="..&#47;css&#47;override&#46;css"/>"#,
+    );
+    let body = concat!(
+        r#"<p class="keep1">From disabled.</p>"#,
+        r#"<p class="keep2">From xsl.</p>"#,
+        r#"<p class="overridden">Overridden via entities.</p>"#,
+        r#"<p>Before.</p>"#,
+        r#"<p>***</p>"#,
+        r#"<p style="margin-top: 2em">After.</p>"#,
+        r#"<p style="margin-bottom: 2em">Middle.</p>"#,
+        r#"<p>***</p>"#,
+        r#"<p>End.</p>"#,
+    );
+    let epub = epub_with_files(
+        "LinkAndStars",
+        &[(head, body)],
+        &[
+            ("css/disabled.css", ".keep1 { display: none }"),
+            ("css/xsl.css", ".keep2 { display: none }"),
+            ("css/base.css", ".overridden { display: none }"),
+            ("css/override.css", ".overridden { display: block }"),
+        ],
+        53,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("From disabled.".to_string(), FontStyle::Regular),
+                ("From xsl.".to_string(), FontStyle::Regular),
+                ("Overridden via entities.".to_string(), FontStyle::Regular),
+                ("Before.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("After.".to_string(), FontStyle::Regular),
+                ("Middle.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("End.".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn preline_heading_with_leading_blank_line_generates_non_empty_toc_title() {
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:preline-toc</dc:identifier>
+    <dc:title>PrelineToc</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let ch1 = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title>"#,
+        r#"<style>h1 { white-space: pre-line }</style></head>"#,
+        "<body><h1>\nChapter One\n</h1><p>Body text.</p></body></html>",
+    );
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+    ]);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(device.store.toc_count(), 1, "{when}: toc_count");
+        assert_eq!(
+            device.store.toc_item(0).map(|item| item.title),
+            Some("Chapter One"),
+            "{when}: generated TOC title"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

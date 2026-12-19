@@ -6784,10 +6784,10 @@ where
     {
         let mut title = String::<160>::new();
         push_plain_styled_text(line.as_str(), &mut title);
-        trim_trailing_space(&mut title);
-        if !title.is_empty()
+        let trimmed = title.as_str().trim();
+        if !trimmed.is_empty()
             && sink.library.push_toc_record(
-                title.as_str(),
+                trimmed,
                 heading_toc_level(role),
                 sink.spine_index as i16,
             )

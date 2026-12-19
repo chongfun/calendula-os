@@ -4220,6 +4220,10 @@ pub struct XhtmlBlockStreamParser {
     pre_after_space: bool,
     /// The open paragraph has already emitted text or an inline image.
     paragraph_open: bool,
+    /// Tracks whether the open non-preformatted paragraph holds only `'*'` and
+    /// whitespace (`1..=3` stars, or `0xFF` once ruled out) so a standalone
+    /// decorative separator can clear surrounding margins.
+    para_stars: u8,
 }
 
 const NO_BREAK_SPACE: char = '\u{00A0}';
@@ -4300,6 +4304,7 @@ impl XhtmlBlockStreamParser {
             pre_after_cr: false,
             pre_after_space: false,
             paragraph_open: false,
+            para_stars: 0,
         }
     }
 
@@ -4351,24 +4356,65 @@ impl XhtmlBlockStreamParser {
     }
 
     /// A start tag inside the skipped `<head>`.
+    #[inline(never)]
     fn head_start(&mut self, tag: &str, css: Option<&mut CssRules<'_>>) {
         let Some(css) = css else {
             return;
         };
+        let is_style = tag_name_is(tag, "style");
+        if has_attribute(tag, "disabled") {
+            if is_style {
+                self.in_style = false;
+            }
+            return;
+        }
+        let mut buf = heapless::String::<256>::new();
         if tag_name_is(tag, "link") {
-            let rel = attr_value(tag, "rel").unwrap_or("");
+            let Some(raw_rel) = attr_value(tag, "rel") else {
+                return;
+            };
+            if !decode_attr_into(raw_rel, &mut buf) {
+                return;
+            }
             let has = |word: &str| {
-                rel.split_ascii_whitespace()
+                buf.as_str()
+                    .split_ascii_whitespace()
                     .any(|found| found.eq_ignore_ascii_case(word))
             };
             // An alternate stylesheet is one the reader would have to pick.
-            if has("stylesheet") && !has("alternate") && media_applies(attr_value(tag, "media")) {
-                css.link(attr_value(tag, "href").unwrap_or(""));
+            if !has("stylesheet") || has("alternate") {
+                return;
             }
-        } else if tag_name_is(tag, "style") && !tag.trim_end().ends_with('/') {
-            self.in_style = attr_value(tag, "type")
-                .is_none_or(|kind| kind.trim().eq_ignore_ascii_case("text/css"))
-                && media_applies(attr_value(tag, "media"));
+            if let Some(raw_type) = attr_value(tag, "type") {
+                if !decode_attr_into(raw_type, &mut buf) || !css_type_applies(Some(buf.as_str())) {
+                    return;
+                }
+            }
+            if let Some(raw_media) = attr_value(tag, "media") {
+                if !decode_attr_into(raw_media, &mut buf) || !media_applies(Some(buf.as_str())) {
+                    return;
+                }
+            }
+            let raw_href = attr_value(tag, "href").unwrap_or("");
+            if decode_attr_into(raw_href, &mut buf) {
+                css.link(buf.as_str());
+            } else {
+                css.link(raw_href);
+            }
+        } else if is_style && !tag.trim_end().ends_with('/') {
+            let type_ok = match attr_value(tag, "type") {
+                Some(raw_type) => {
+                    decode_attr_into(raw_type, &mut buf) && css_type_applies(Some(buf.as_str()))
+                }
+                None => true,
+            };
+            let media_ok = match attr_value(tag, "media") {
+                Some(raw_media) => {
+                    decode_attr_into(raw_media, &mut buf) && media_applies(Some(buf.as_str()))
+                }
+                None => true,
+            };
+            self.in_style = type_ok && media_ok;
         }
     }
 
@@ -5130,6 +5176,14 @@ impl XhtmlBlockStreamParser {
         }
     }
 
+    fn commit_deferred_stars(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.paragraph_open && self.para_stars != 0xFF {
+            self.para_stars = 0xFF;
+            self.before_text(sink)?;
+        }
+        Ok(())
+    }
+
     /// Pushes one character onto the open block. A full block goes to the
     /// sink first, split at its last word when it has one. Returns `false`
     /// when the character fits no block at all.
@@ -5141,6 +5195,7 @@ impl XhtmlBlockStreamParser {
         if self.block.push(ch).is_ok() {
             return Ok(true);
         }
+        self.commit_deferred_stars(sink)?;
         let run = self.run();
         flush_sink_block_at_word_boundary(&mut self.block, run, sink, &mut self.stream_offset)?;
         if self.block.push(ch).is_ok() {
@@ -5176,8 +5231,22 @@ impl XhtmlBlockStreamParser {
                     previous_space = true;
                 }
             } else {
-                self.before_text(sink)?;
-                if !self.push_text_char(self.sup_char(ch), sink)? {
+                let ch = self.sup_char(ch);
+                let track_decor = !self.in_heading()
+                    && self.white_space() == CssWhiteSpace::Normal
+                    && self.para_stars != 0xFF
+                    && (self.paragraph_open
+                        || self.block.as_str().trim_matches(is_html_space).is_empty());
+                if track_decor && (ch == '*' || ch.is_whitespace()) {
+                    self.paragraph_open = true;
+                    if ch == '*' {
+                        self.para_stars = self.para_stars.saturating_add(1).min(3);
+                    }
+                } else {
+                    self.para_stars = 0xFF;
+                    self.before_text(sink)?;
+                }
+                if !self.push_text_char(ch, sink)? {
                     break;
                 }
                 previous_space = false;
@@ -5225,6 +5294,7 @@ impl XhtmlBlockStreamParser {
                 }
                 ' ' | '\u{000C}' => self.push_pre_space(sink)?,
                 _ => {
+                    self.para_stars = 0xFF;
                     self.before_text(sink)?;
                     self.pre_line_open = true;
                     self.pre_strip_leading_newline = false;
@@ -5274,6 +5344,14 @@ impl XhtmlBlockStreamParser {
     }
 
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        let was_decor = self.para_stars == 3;
+        let had_deferred = self.paragraph_open && self.para_stars != 0xFF;
+        self.para_stars = 0;
+        if was_decor {
+            self.forget_margins();
+        } else if had_deferred {
+            self.before_text(sink)?;
+        }
         self.float_left_block = false;
         self.pre_line_open = false;
         self.pre_strip_leading_newline = false;
@@ -5294,6 +5372,8 @@ impl XhtmlBlockStreamParser {
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.end_run_before_image(sink)?;
+        self.commit_deferred_stars(sink)?;
+        self.para_stars = 0xFF;
         self.pre_after_space = false;
         let taken = if self.float_left_block {
             sink.push_floated_image(src, alt, self.stream_offset)?
@@ -5343,6 +5423,7 @@ impl XhtmlBlockStreamParser {
             let _ = self.block.push(' ');
             return Ok(());
         }
+        self.commit_deferred_stars(sink)?;
         flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)
     }
 
@@ -5389,6 +5470,33 @@ fn media_query_applies(tokens: [&str; 2], token_count: usize, has_parens: bool) 
         }
         _ => false,
     }
+}
+
+/// Returns whether a stylesheet's `type` attribute permits CSS loading.
+/// Omitted, empty, or `"text/css"` (ignoring MIME parameters) applies.
+fn css_type_applies(kind: Option<&str>) -> bool {
+    kind.is_none_or(|kind| {
+        let mime = kind.split(';').next().unwrap_or("").trim();
+        mime.is_empty() || mime.eq_ignore_ascii_case("text/css")
+    })
+}
+
+/// Decodes XML/HTML entities in an attribute value into `out`, returning
+/// `false` if the decoded text would overflow `N` bytes.
+fn decode_attr_into<const N: usize>(raw: &str, out: &mut heapless::String<N>) -> bool {
+    out.clear();
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some((ch, advance)) = next_text_char(&raw[cursor..], true) else {
+            break;
+        };
+        if out.push(ch).is_err() {
+            out.clear();
+            return false;
+        }
+        cursor += advance;
+    }
+    true
 }
 
 /// Returns whether a stylesheet's `media` attribute applies to the reader
@@ -12363,6 +12471,75 @@ mod tests {
                     FontStyle::Bold,
                     TextAlign::Center
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn disabled_and_non_css_stylesheets_are_skipped_and_head_entities_are_decoded() {
+        let mut book = StyledBook::new(&[
+            ("disabled.css", ".keep { display: none }"),
+            ("xsl.css", ".keep2 { display: none }"),
+            ("base.css", ".overridden { display: none }"),
+            ("override.css", ".overridden { display: block }"),
+        ]);
+        let found = book.chapter(concat!(
+            "<html><head>",
+            r#"<link rel="stylesheet" disabled="disabled" href="disabled.css"/>"#,
+            r#"<link rel="stylesheet" type="text/xsl" href="xsl.css"/>"#,
+            r#"<link rel="stylesheet" href="base.css"/>"#,
+            r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="over&#114;ide&#46;css"/>"#,
+            r#"<style disabled>.keep3 { display: none }</style>"#,
+            r#"<style type="text/plain">.keep4 { display: none }</style>"#,
+            r#"<style media="print &#47;* screen *&#47;">.keep5 { display: none }</style>"#,
+            r#"<style type="text&#47;css" media="screen">.drop { display: none }</style>"#,
+            "</head><body>",
+            r#"<p class="keep">Keep1</p>"#,
+            r#"<p class="keep2">Keep2</p>"#,
+            r#"<p class="keep3">Keep3</p>"#,
+            r#"<p class="keep4">Keep4</p>"#,
+            r#"<p class="keep5">Keep5</p>"#,
+            r#"<p class="overridden">Shown</p>"#,
+            r#"<p class="drop">Dropped</p>"#,
+            "</body></html>",
+        ));
+        assert_eq!(
+            texts(&found),
+            ["Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Shown"]
+        );
+    }
+
+    #[test]
+    fn decorative_star_separator_prevents_duplicate_margin_scene_break() {
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em } .both { margin: 2em 0 }";
+        let found = styled_paragraphs(
+            css,
+            "<p>A</p><p>***</p><p class=\"top\">B</p>\
+             <p class=\"bottom\">C</p><p>* * *</p><p>D</p>\
+             <p>E</p><p class=\"both\">*&#160;*&#160;*</p><p>F</p>\
+             <p>G</p><p>**</p><p class=\"top\">H</p>\
+             <p>I</p><pre>***</pre><p class=\"top\">J</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                "A",
+                "***",
+                "B",
+                "C",
+                "* * *",
+                "D",
+                "E",
+                "*\u{a0}*\u{a0}*",
+                "F",
+                "G",
+                "**",
+                "* * *",
+                "H",
+                "I",
+                "***",
+                "* * *",
+                "J",
             ]
         );
     }
