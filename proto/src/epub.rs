@@ -5558,9 +5558,6 @@ impl XhtmlBlockStreamParser {
     }
 
     fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        self.para_stars = PARA_STARS_NONE;
-        self.before_text(sink)?;
-        self.flush_deferred_star_runs(sink)?;
         self.pre_strip_leading_newline = false;
         let after_space = self.pre_after_space;
         let ch = if !self.pre_line_open || after_space {
@@ -5568,6 +5565,11 @@ impl XhtmlBlockStreamParser {
         } else {
             ' '
         };
+        if self.block.len() + ch.len_utf8() > self.block.capacity() {
+            self.para_stars = PARA_STARS_NONE;
+            self.before_text(sink)?;
+            self.flush_deferred_star_runs(sink)?;
+        }
         self.pre_after_space = true;
         let _ = self.push_text_char(ch, sink)?;
         Ok(())
@@ -5583,13 +5585,15 @@ impl XhtmlBlockStreamParser {
             return Ok(());
         }
         self.pre_strip_leading_newline = false;
-        if !self.pre_line_open && self.block.is_empty() && !self.pre_after_space {
-            // A truly blank line has no characters yet; one no-break space keeps it.
+        if !self.pre_line_open {
             self.para_stars = PARA_STARS_NONE;
             self.before_text(sink)?;
             self.flush_deferred_star_runs(sink)?;
-            self.deferred_star_runs_len = 0;
-            let _ = self.block.push(NO_BREAK_SPACE);
+            if self.block.is_empty() && !self.pre_after_space {
+                // A truly blank line has no characters yet; one no-break space keeps it.
+                self.deferred_star_runs_len = 0;
+                let _ = self.block.push(NO_BREAK_SPACE);
+            }
         }
         self.flush(sink)
     }
@@ -5662,6 +5666,11 @@ impl XhtmlBlockStreamParser {
     /// one space, so the space stays before the image rather than moving
     /// after it, as it would between two styled runs.
     fn end_run_before_image(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open && !self.block.is_empty()
+        {
+            let run = self.run();
+            return flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset);
+        }
         if !self.block.as_str().trim_matches(is_html_space).is_empty() {
             return self.flush_continue(sink);
         }
@@ -5685,6 +5694,17 @@ impl XhtmlBlockStreamParser {
                 .all(|c| is_html_space(c) || is_prose_invisible(c))
         {
             self.block.clear();
+            return Ok(());
+        }
+        if self.white_space() == CssWhiteSpace::Pre
+            && !self.pre_line_open
+            && !self.block.is_empty()
+            && self
+                .block
+                .as_str()
+                .chars()
+                .all(|c| c == NO_BREAK_SPACE || is_html_space(c))
+        {
             return Ok(());
         }
         // Preserve a space-only style run without binding ordinary words
@@ -13447,6 +13467,42 @@ mod tests {
             "<div style=\"visibility:hidden\"><pre>A<br/><br/>B</pre></div>"
         )
         .is_empty());
+
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<pre> </pre><p style=\"margin-top:2em\">First.</p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>First.</p><p style=\"margin-top:2em;white-space:pre\"> </p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<pre> <em> </em></pre><p style=\"margin-top:2em\">First.</p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>First.</p><p style=\"margin-top:2em;white-space:pre\"> <em> </em></p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\"> \nNext</p>"
+            )),
+            ["Before.", "* * *", "\u{a0}", "Next"]
+        );
     }
 
     #[test]

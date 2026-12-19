@@ -1693,8 +1693,8 @@ fn preformatted_scene_break_keeps_indentation_and_leading_shy_has_no_blank_line(
                 ("Before.".to_string(), FontStyle::Regular),
                 ("* * *".to_string(), FontStyle::Regular),
                 (
-                    format!("\u{a0}{}1Hello", display::font::STYLE_MARKER),
-                    FontStyle::Regular
+                    format!("{}1\u{a0}Hello", display::font::STYLE_MARKER),
+                    FontStyle::Italic,
                 ),
                 ("Between.".to_string(), FontStyle::Regular),
                 ("* * *".to_string(), FontStyle::Regular),
@@ -1734,6 +1734,41 @@ fn preformatted_consecutive_br_preserves_blank_lines() {
                 ("\u{a0}".to_string(), FontStyle::Regular),
                 ("D".to_string(), FontStyle::Regular),
             ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn whitespace_only_preformatted_blocks_do_not_produce_phantom_scene_breaks() {
+    let body = concat!(
+        "<pre> </pre>",
+        "<pre> <em> </em></pre>",
+        "<p style=\"margin-top:2em\">First.</p>",
+        "<p style=\"margin-top:2em;white-space:pre\"> </p>",
+        "<p style=\"margin-top:2em;white-space:pre\"> <em> </em></p>",
+        "<pre style=\"margin-top:2em\"> </pre>",
+        "<pre style=\"margin-top:2em\"> <em> </em></pre>",
+    );
+    let epub = epub_with_files("WhitespaceOnlyPre", &[("", body)], &[], 64);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("First.".to_string(), FontStyle::Regular)],
             "{when}"
         );
     };
