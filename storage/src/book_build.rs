@@ -5720,6 +5720,12 @@ fn push_styled_preview_fragment<
     if normalized.is_empty() {
         sink.pending_space |= starts_with_space || ends_with_space;
         if paragraph_end {
+            if !matches!(
+                role,
+                TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+            ) {
+                sink.commit_pending_toc();
+            }
             flush_styled_preview_line(sink, true);
         }
         return;

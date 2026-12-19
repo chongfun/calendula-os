@@ -481,6 +481,17 @@ impl XhtmlBlockSink for PreviewSink<'_> {
         );
         Ok(())
     }
+
+    fn push_image_with_break(
+        &mut self,
+        _src: &str,
+        alt: Option<&str>,
+        _floated: bool,
+        logical_offset: u32,
+        scene_break_before: bool,
+    ) -> Result<(u32, bool), XhtmlError> {
+        proto::epub::push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
+    }
 }
 
 fn push_styled_fragment(

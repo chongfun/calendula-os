@@ -275,11 +275,17 @@ fn linked_stylesheets_align_each_chapter_that_links_them() {
     device.sleep();
     let mut device = reopen_resized(&card);
     device.settle();
-    // The book opens where it was left, at its last chapter.
-    for _ in 0..chapters.len() {
-        device.press(Button::PagePrevious);
-    }
-    check(&mut device, "replayed at another size");
+    let reads = card.trace_book_reads(&format!("BOOKS/{BOOK}"), || {
+        // The book opens where it was left, at its last chapter.
+        for _ in 0..chapters.len() {
+            device.press(Button::PagePrevious);
+        }
+        check(&mut device, "replayed at another size");
+    });
+    assert!(
+        !reads.epub,
+        "resized chapter navigation must not reread EPUB sectors"
+    );
 }
 
 /// Classes from a stylesheet set a paragraph to the right, in italic, and
@@ -604,7 +610,7 @@ fn overwide_preformatted_token_wraps_within_page_bounds() {
 
 #[test]
 fn preformatted_spaces_survive_inline_style_boundaries() {
-    let body = "<pre>a <em> b</em></pre>";
+    let body = "<pre>a <em> b</em>\na<em> </em>b</pre>";
     let card = Card::blank();
     card.put(
         &format!("BOOKS/{BOOK}"),
@@ -614,7 +620,10 @@ fn preformatted_spaces_survive_inline_style_boundaries() {
     let check = |device: &Device, when: &str| {
         assert_eq!(
             lines(device),
-            vec![("a \x1b1\u{a0}b".to_string(), FontStyle::Regular)],
+            vec![
+                ("a \x1b1\u{a0}b".to_string(), FontStyle::Regular),
+                ("a b".to_string(), FontStyle::Regular),
+            ],
             "{when}"
         );
     };
@@ -703,6 +712,10 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
                 ));
             }
         }
+        assert!(
+            current.is_empty(),
+            "{when}: trailing unterminated block left buffered: {current:?}"
+        );
         assert_eq!(
             paragraphs,
             vec![
@@ -1205,24 +1218,87 @@ fn wrapped_soft_hyphen_heading_omits_layout_hyphen_from_generated_toc() {
 
 #[test]
 fn justified_preline_overwide_token_keeps_character_splits_across_repair() {
+    use display::font::{FontSize, TypeSettings};
+    use proto::text::TextRole;
+    use ui::reading::{styled_text_ink_width, READER_WRAP_SAFETY};
+
     let token = "#".repeat(200);
     let body = format!(r#"<p style="white-space: pre-line; text-align: justify">{token}</p>"#);
     let epub = epub_with_files("JustifiedPrelineSplit", &[("", &body)], &[], 56);
     let card = Card::blank();
     card.put(&format!("BOOKS/{BOOK}"), &epub);
 
-    let check = |device: &Device, when: &str| {
-        let count = device.store.block_count();
+    let check = |device: &Device, font_size: FontSize, when: &str| {
+        let store = &*device.store;
+        let count = store.block_count();
         assert!(count >= 2, "{when}: expected multi-line split");
-        let combined: String = (0..count).map(|i| device.store.block_text(i)).collect();
-        assert_eq!(combined, token, "{when}: characters lost or altered");
+        let page = store.page_box();
+        let settings = TypeSettings {
+            size: font_size,
+            ..TypeSettings::DEFAULT
+        };
+        let limit = page.right - page.x_for(TextRole::Body) - READER_WRAP_SAFETY;
+        let mut combined = String::new();
         for i in 0..count {
-            let line = device.store.block_text(i);
+            let line = store.block_text(i);
+            let width = styled_text_ink_width(line, settings, store.block_style(i));
             assert!(
-                line.len() < token.len(),
-                "{when}: unsplit line remained overwide: {line:?}"
+                width <= limit,
+                "{when}: line {i} width {width} exceeds limit {limit}"
             );
+            combined.push_str(line);
         }
+        assert_eq!(combined, token, "{when}: characters lost or altered");
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, FontSize::Medium, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, FontSize::Medium, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, FontSize::Large, "resized replay");
+}
+
+#[test]
+fn consecutive_same_role_headings_generate_first_heading_toc_title() {
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:consec-toc</dc:identifier>
+    <dc:title>ConsecutiveToc</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+    let ch1 = "<html><body><h2>Chapter One</h2><h2>Chapter Two</h2><p>Body.</p></body></html>";
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+    ]);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(device.store.toc_count(), 1, "{when}: toc_count");
+        assert_eq!(
+            device.store.toc_item(0).map(|item| item.title),
+            Some("Chapter One"),
+            "{when}: consecutive headings must not concatenate into one TOC entry"
+        );
     };
     let mut device = Device::wake(&card);
     open_book(&mut device);

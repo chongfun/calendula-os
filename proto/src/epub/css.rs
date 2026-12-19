@@ -787,10 +787,7 @@ impl<'a> CssRules<'a> {
                 return;
             }
             Lexical::UrlStart if matches!(byte, b'"' | b'\'') => {
-                if (self.sheet.mode == SheetMode::Prelude
-                    || (self.sheet.mode == SheetMode::Block && self.sheet.depth == 0))
-                    && !self.advance_delim(b'(')
-                {
+                if self.sheet.mode != SheetMode::Overflow && !self.advance_delim(b'(') {
                     self.overflow_sheet();
                     return;
                 }
@@ -966,22 +963,12 @@ impl<'a> CssRules<'a> {
         match self.sheet.mode {
             SheetMode::Prelude => self.prelude_byte(byte),
             SheetMode::Block => self.block_byte(byte),
-            SheetMode::Skip => match byte {
-                b'{' => {
-                    let Some(next) = self.sheet.depth.checked_add(1) else {
-                        self.overflow_sheet();
-                        return;
-                    };
-                    self.sheet.depth = next;
+            SheetMode::Skip => {
+                if self.skip_block_byte(byte) {
+                    self.sheet.mode = SheetMode::Prelude;
+                    self.clear_delims();
                 }
-                b'}' => {
-                    self.sheet.depth = self.sheet.depth.saturating_sub(1);
-                    if self.sheet.depth == 0 {
-                        self.sheet.mode = SheetMode::Prelude;
-                    }
-                }
-                _ => {}
-            },
+            }
             SheetMode::Overflow => {}
         }
     }
@@ -1084,25 +1071,43 @@ impl<'a> CssRules<'a> {
         }
     }
 
+    fn skip_block_byte(&mut self, byte: u8) -> bool {
+        if self.sheet.val_delim_len > 0 {
+            if !self.advance_delim(byte) {
+                self.overflow_sheet();
+            }
+            return false;
+        }
+        match byte {
+            b'(' | b'[' => {
+                if !self.advance_delim(byte) {
+                    self.overflow_sheet();
+                }
+            }
+            b'{' => {
+                let Some(next) = self.sheet.depth.checked_add(1) else {
+                    self.overflow_sheet();
+                    return false;
+                };
+                self.sheet.depth = next;
+            }
+            b'}' => {
+                self.sheet.depth = self.sheet.depth.saturating_sub(1);
+                if self.sheet.depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn block_byte(&mut self, byte: u8) {
         if self.sheet.depth > 0 {
-            match byte {
-                b'{' => {
-                    let Some(next) = self.sheet.depth.checked_add(1) else {
-                        self.overflow_sheet();
-                        return;
-                    };
-                    self.sheet.depth = next;
-                }
-                b'}' => {
-                    self.sheet.depth -= 1;
-                    if self.sheet.depth == 0 {
-                        self.sheet.declaration_len = 0;
-                        self.sheet.declaration_long = false;
-                        self.clear_delims();
-                    }
-                }
-                _ => {}
+            if self.skip_block_byte(byte) {
+                self.sheet.declaration_len = 0;
+                self.sheet.declaration_long = false;
+                self.clear_delims();
             }
             return;
         }
@@ -2519,5 +2524,37 @@ mod tests {
                 "unescaped newline must close bad string: {unescaped:?}"
             );
         }
+    }
+
+    #[test]
+    fn skipped_at_rules_and_nested_blocks_track_component_delimiters() {
+        let mut buf = vec![0u8; 4096];
+        for css in [
+            "@media print { p { --x: fn(}); } .note { display: none } }",
+            "@media print { p { --x: fn(url(\"a\")}); } .note { display: none } }",
+            "div { p { --x: fn(}); } .note { display: none } }",
+            "div { p { --x: [}]; } .note { display: none } }",
+        ] {
+            let r = loaded(&mut buf, css, 1);
+            assert!(
+                !r.style_for("p class=\"note\"").display_none(),
+                "delimiter inside skipped block leaked out: {css}"
+            );
+        }
+
+        let trailing = loaded(
+            &mut buf,
+            "@media print { p { --x: fn(}); } .note { display: none } } .real { font-weight: bold }",
+            1,
+        );
+        assert!(!trailing.style_for("p class=\"note\"").display_none());
+        assert_eq!(trailing.style_for("p class=\"real\"").bold(), Some(true));
+
+        let deeply_nested_parens = "(".repeat(20);
+        let overflow_skip = std::format!(
+            "@media print {{ p {{ --x: {deeply_nested_parens}); }} }} .note {{ display: none }}"
+        );
+        let r = loaded(&mut buf, &overflow_skip, 1);
+        assert!(!r.style_for("p class=\"note\"").display_none());
     }
 }

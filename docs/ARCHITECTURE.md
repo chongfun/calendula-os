@@ -1257,11 +1257,11 @@ and the decoded byte count against a 256 KiB limit. Before each file, it
 copies the occupied rules into part of the idle chapter window. A failed
 read or size mismatch restores the previous rules, including any selectors
 the damaged file had overwritten. Rules from a chapter's own `<style>` are appended after the linked ones
-and dropped when the next chapter starts.
+(giving linked rules priority if the table fills) and dropped when the next chapter starts.
 
 An element's style is its stylesheet rules with its `style` attribute winning at equal `!important` priority. `font-style` and `font-weight` set italic and bold for the element's
 text, and `normal` takes either back inside an element that set it. A heading
-keeps its bold whatever the book says. `text-align` applies to a block
+keeps its bold whatever its own tag sets, while an element inside it can still take a normal weight. `text-align` applies to a block
 element and to the blocks inside it. Inheritance begins at the body.
 Tables inherit alignment unless the table or row specifies its own.
 Headings stay centered. `TextAlign::Right` is the fourth alignment: a right-aligned line

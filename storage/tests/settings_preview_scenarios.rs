@@ -872,6 +872,40 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
         (right - ui::reading::READER_WRAP_SAFETY..=right).contains(&edge),
         "justified line with raised digit ends at {edge}, page edge {right}"
     );
+
+    let mut fb_control = Framebuffer::new();
+    fb_control.set_frame(FbFrame::Portrait);
+    let mut metrics_control = MetricCache::new();
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &format!("{} note .", ["aaaa"; 15].join(" ")),
+        FontStyle::Regular,
+        TextRole::Body,
+        TextAlign::Justify,
+        false,
+        ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb_control,
+            &device.store,
+            &mut metrics_control,
+            PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        )),
+        "control line must draw"
+    );
+    let digit_ink =
+        (0..fb.frame_width()).any(|x| (0..100).any(|y| !fb.pixel(x, y) && fb_control.pixel(x, y)));
+    assert!(
+        digit_ink,
+        "raised digit fallback drew no ink relative to space control"
+    );
 }
 
 #[test]
@@ -945,6 +979,48 @@ fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
     assert!(
         (right - 1..=right).contains(&edge) && first_ink > page_box.left + 20,
         "right-aligned custom font line drew {first_ink}..{edge}, expected end at {right}"
+    );
+
+    let mut fb_regular = Framebuffer::new();
+    fb_regular.set_frame(FbFrame::Portrait);
+    let mut metrics_regular = MetricCache::new();
+    let reg_line: String = (0..12)
+        .map(|_| {
+            format!(
+                "{}{}Wa",
+                display::font::STYLE_MARKER,
+                display::font::style_marker_code(display::font::FontStyle::Regular)
+            )
+        })
+        .collect();
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &reg_line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb_regular,
+            &device.store,
+            &mut metrics_regular,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        ))
+    );
+    let bold_bitmap_differs =
+        (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));
+    assert!(
+        bold_bitmap_differs,
+        "bold runs must draw the bold face bitmap rather than regular"
     );
 }
 
@@ -1036,5 +1112,47 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
     assert!(
         (right - 1..=right).contains(&edge),
         "right-aligned custom font inline-image line ends at {edge}, page edge {right}"
+    );
+
+    let mut fb_regular = Framebuffer::new();
+    fb_regular.set_frame(FbFrame::Portrait);
+    let mut metrics_regular = MetricCache::new();
+    let mut reg_line = String::from(image);
+    for _ in 0..12 {
+        reg_line.push(display::font::STYLE_MARKER);
+        reg_line.push(display::font::style_marker_code(
+            display::font::FontStyle::Regular,
+        ));
+        reg_line.push_str("Wa");
+    }
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &reg_line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_inline_images(12);
+    device.store.mark_last_block_unindented();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb_regular,
+            &device.store,
+            &mut metrics_regular,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        ))
+    );
+    let bold_bitmap_differs =
+        (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));
+    assert!(
+        bold_bitmap_differs,
+        "bold runs next to inline image must draw bold bitmaps rather than regular"
     );
 }

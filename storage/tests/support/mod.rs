@@ -156,11 +156,29 @@ impl Disk {
         ranges: Vec<(usize, usize)>,
         operation: impl FnOnce(),
     ) -> BookReads {
-        *self.epub_archive_ranges.borrow_mut() = ranges;
-        self.book_reads.set(Some(BookReads::default()));
+        struct TraceGuard<'a> {
+            disk: &'a Disk,
+            prev_ranges: Vec<(usize, usize)>,
+            prev_reads: Option<BookReads>,
+        }
+        impl Drop for TraceGuard<'_> {
+            fn drop(&mut self) {
+                *self.disk.epub_archive_ranges.borrow_mut() =
+                    core::mem::take(&mut self.prev_ranges);
+                self.disk.book_reads.set(self.prev_reads);
+            }
+        }
+        let prev_ranges = core::mem::replace(&mut *self.epub_archive_ranges.borrow_mut(), ranges);
+        let prev_reads = self.book_reads.replace(Some(BookReads::default()));
+        let guard = TraceGuard {
+            disk: self,
+            prev_ranges,
+            prev_reads,
+        };
         operation();
-        self.epub_archive_ranges.borrow_mut().clear();
-        self.book_reads.take().unwrap()
+        let out = self.book_reads.take().unwrap_or_default();
+        drop(guard);
+        out
     }
 
     /// Refuse any read whose block payload begins with `magic`.
