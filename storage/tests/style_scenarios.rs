@@ -1673,3 +1673,79 @@ fn generated_toc_finalizes_at_first_multibyte_truncation() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn preformatted_scene_break_keeps_indentation_and_leading_shy_has_no_blank_line() {
+    let body = concat!(
+        "<p>Before.</p>",
+        "<p style=\"margin-top:2em;white-space:pre\"> <em>Hello</em></p>",
+        "<p>Between.</p>",
+        "<p style=\"margin-top:2em\"><em>&shy;</em>After.</p>",
+    );
+    let epub = epub_with_files("PreSceneBreakIndent", &[("", body)], &[], 62);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("Before.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                (
+                    format!("\u{a0}{}1Hello", display::font::STYLE_MARKER),
+                    FontStyle::Regular
+                ),
+                ("Between.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("After.".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn preformatted_consecutive_br_preserves_blank_lines() {
+    let body = "<pre>A<br/><br/>B</pre><p style=\"white-space:pre-line\">C<br/><br/>D</p>";
+    let epub = epub_with_files("PreConsecutiveBr", &[("", body)], &[], 63);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("A".to_string(), FontStyle::Regular),
+                ("\u{a0}".to_string(), FontStyle::Regular),
+                ("B".to_string(), FontStyle::Regular),
+                ("C".to_string(), FontStyle::Regular),
+                ("\u{a0}".to_string(), FontStyle::Regular),
+                ("D".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

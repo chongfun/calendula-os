@@ -5805,6 +5805,13 @@ fn push_styled_preview_fragment<
     let mut first_word = true;
     let mut words = normalized.split_ascii_whitespace().peekable();
     while let Some(word) = words.next() {
+        if word.chars().all(|ch| ch == SOFT_HYPHEN) {
+            if !first_word || starts_with_space {
+                sink.pending_space = true;
+            }
+            first_word = false;
+            continue;
+        }
         let spaced = sink.pending_space || !first_word || starts_with_space;
         // A paragraph's last word is never split: its tail would sit alone
         // on the last line.

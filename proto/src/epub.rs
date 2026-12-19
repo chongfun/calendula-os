@@ -4717,7 +4717,12 @@ impl XhtmlBlockStreamParser {
                 append_table_cell_separator(&mut self.block);
             }
         } else if tag_name_is(tag, "br") {
-            self.flush(sink)?;
+            self.pre_after_cr = false;
+            if !elem_vis_hidden && self.white_space() != CssWhiteSpace::Normal {
+                self.end_pre_line(sink)?;
+            } else {
+                self.flush(sink)?;
+            }
         } else if tag_name_is(tag, "hr") {
             self.flush(sink)?;
             if !elem_vis_hidden {
@@ -5553,6 +5558,9 @@ impl XhtmlBlockStreamParser {
     }
 
     fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.para_stars = PARA_STARS_NONE;
+        self.before_text(sink)?;
+        self.flush_deferred_star_runs(sink)?;
         self.pre_strip_leading_newline = false;
         let after_space = self.pre_after_space;
         let ch = if !self.pre_line_open || after_space {
@@ -5577,6 +5585,9 @@ impl XhtmlBlockStreamParser {
         self.pre_strip_leading_newline = false;
         if !self.pre_line_open && self.block.is_empty() && !self.pre_after_space {
             // A truly blank line has no characters yet; one no-break space keeps it.
+            self.para_stars = PARA_STARS_NONE;
+            self.before_text(sink)?;
+            self.flush_deferred_star_runs(sink)?;
             self.deferred_star_runs_len = 0;
             let _ = self.block.push(NO_BREAK_SPACE);
         }
@@ -5664,6 +5675,18 @@ impl XhtmlBlockStreamParser {
 
     fn flush_continue(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         let run = self.run();
+        if !self.paragraph_open
+            && self.white_space() == CssWhiteSpace::Normal
+            && !self.block.is_empty()
+            && self
+                .block
+                .as_str()
+                .chars()
+                .all(|c| is_html_space(c) || is_prose_invisible(c))
+        {
+            self.block.clear();
+            return Ok(());
+        }
         // Preserve a space-only style run without binding ordinary words
         // that follow a style change to the preceding word.
         if self.white_space() == CssWhiteSpace::Pre && self.block.as_str() == " " {
@@ -13371,6 +13394,62 @@ mod tests {
     }
 
     #[test]
+    fn preformatted_margins_and_consecutive_br_preserve_indentation_and_blank_lines() {
+        let indented_italic = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\"> <em>Hello</em></p>",
+        );
+        assert_eq!(texts(&indented_italic), ["Before.", "* * *", "\u{a0}Hello"]);
+
+        let leading_blank = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">\nHello</p>",
+        );
+        assert_eq!(
+            texts(&leading_blank),
+            ["Before.", "* * *", "\u{a0}", "Hello"]
+        );
+
+        let leading_shy = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em\"><em>&shy;</em>Hello</p>",
+        );
+        assert_eq!(texts(&leading_shy), ["Before.", "* * *", "Hello"]);
+
+        let leading_lrm = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em\"><em>&#x200E;</em>Hello</p>",
+        );
+        assert_eq!(texts(&leading_lrm), ["Before.", "* * *", "Hello"]);
+
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>A<br/><br/>B</pre>")),
+            ["A", "\u{a0}", "B"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p style=\"white-space:pre-line\">A<br/><br/>B</p>"
+            )),
+            ["A", "\u{a0}", "B"]
+        );
+        assert_eq!(texts(&styled_paragraphs("", "<pre>A<br/></pre>")), ["A"]);
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre><br/>A</pre>")),
+            ["\u{a0}", "A"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>A\r<br/>\nB</pre>")),
+            ["A", "\u{a0}", "\u{a0}", "B"]
+        );
+        assert!(styled_paragraphs(
+            "",
+            "<div style=\"visibility:hidden\"><pre>A<br/><br/>B</pre></div>"
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn unknown_length_suffixes_do_not_replace_valid_margins_or_indents() {
         let found = styled_paragraphs(
             ".bad-margin { margin-top: 2em; margin-top: 2bogus } \
@@ -13599,16 +13678,16 @@ mod tests {
     #[test]
     fn invisible_only_paragraphs_do_not_produce_phantom_scene_breaks() {
         let css = ".gap { margin-top: 2em }";
-        for (opener, raw) in [
-            ("<p>&#x200E;</p>", "\u{200e}"),
-            ("<p>&#x200B;</p>", "\u{200b}"),
-            ("<p>&shy;</p>", "\u{00ad}"),
-            ("<p>&#x3000;</p>", "\u{3000}"),
-            ("<p><em>&#x200E;</em></p>", "\u{200e}"),
+        for (opener, expected) in [
+            ("<p>&#x200E;</p>", &["\u{200e}", "First."][..]),
+            ("<p>&#x200B;</p>", &["\u{200b}", "First."][..]),
+            ("<p>&shy;</p>", &["\u{00ad}", "First."][..]),
+            ("<p>&#x3000;</p>", &["\u{3000}", "First."][..]),
+            ("<p><em>&#x200E;</em></p>", &["First."][..]),
         ] {
             let leading = std::format!("{opener}<p class=\"gap\">First.</p>");
             let found = styled_paragraphs(css, &leading);
-            assert_eq!(texts(&found), [raw, "First."], "{opener}");
+            assert_eq!(texts(&found), expected, "{opener}");
         }
 
         let trailing = styled_paragraphs(css, "<p>First.</p><p class=\"gap\">&#x200E;</p>");
