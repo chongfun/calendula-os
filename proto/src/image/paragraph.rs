@@ -292,10 +292,19 @@ fn starts_with_letter(text: &str) -> bool {
 /// Characters with no glyph and no width: soft hyphen, zero-width
 /// space/joiners, directional marks, word joiner, byte-order mark.
 fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}'
-    )
+    ch == '\u{00AD}' || crate::text::is_invisible_format_char(ch)
+}
+
+fn has_visible_layout_text(text: &str, preformatted: bool) -> bool {
+    text.chars().any(|ch| {
+        if ch == '\u{3000}' {
+            preformatted
+        } else {
+            !ch.is_ascii_whitespace()
+                && ch != '\u{00AD}'
+                && !crate::text::is_dropped_layout_char(ch)
+        }
+    })
 }
 
 fn ends_with_space(text: &str) -> bool {
@@ -487,8 +496,9 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     let len = image_alt_text(alt, &mut text);
                     let text = core::str::from_utf8(&text[..len]).unwrap_or("");
                     let trimmed = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
-                    self.last_image_visible = !trimmed.is_empty();
-                    if !trimmed.is_empty() {
+                    self.last_image_visible =
+                        has_visible_layout_text(trimmed, self.mode == TextMode::Preformatted);
+                    if self.last_image_visible {
                         self.inner.push_text_run(
                             trimmed,
                             role,
@@ -525,9 +535,8 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             let mut text = [0u8; IMAGE_ALT_MAX_BYTES];
             let len = image_alt_text(alt, &mut text);
             let alt_text = core::str::from_utf8(&text[..len]).unwrap_or("");
-            self.last_image_visible = !alt_text
-                .trim_matches(|ch: char| ch.is_ascii_whitespace())
-                .is_empty();
+            self.last_image_visible =
+                has_visible_layout_text(alt_text, self.mode == TextMode::Preformatted);
             taken = crate::anchor::block_stream_len(len);
         }
         if !self.pending.push(record, write) {
@@ -621,7 +630,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     .map(|()| self.lookup.shown_inline(image)),
                 Held::Missing => {
                     let text = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
-                    if text.is_empty() {
+                    if !has_visible_layout_text(text, self.mode == TextMode::Preformatted) {
                         Ok(())
                     } else {
                         self.inner.push_text_run(
@@ -1327,6 +1336,59 @@ mod tests {
                 .iter()
                 .any(|e| e == "Preformatted text \"\\u{3000}\""),
             "held spacing between images in <pre> must keep Preformatted mode: {held_spacing:?}"
+        );
+
+        let missing_lrm =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"&#x200E;\"/>\nY</pre></body>");
+        assert_eq!(
+            missing_lrm,
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "Preformatted text \"X\"",
+                "text \"X\" Body Regular Left end=true @1",
+                "text \"\\u{200e}\" Body Italic Center end=true @3",
+                "Preformatted text \"\\u{a0}\"",
+                "text \"\\u{a0}\" Body Regular Left end=true @7",
+                "Preformatted text \"Y\"",
+                "text \"Y\" Body Regular Left end=true @10",
+            ]
+        );
+
+        let missing_spaces_zwsp =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"  &#x200B;  \"/>\nY</pre></body>");
+        assert!(
+            missing_spaces_zwsp
+                .iter()
+                .any(|e| e == "text \"\\u{a0}\" Body Regular Left end=true @9"),
+            "invisible-only alt text in <pre> must preserve blank line: {missing_spaces_zwsp:?}"
+        );
+
+        let inline_lrm =
+            events("<body><pre>X<img src=\"gone.png\" alt=\"&#x200E;\"/>Y</pre></body>");
+        assert_eq!(
+            inline_lrm,
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "Preformatted text \"X\"",
+                "text \"X\" Body Regular Left end=false @1",
+                "Preformatted text \"Y\"",
+                "text \"Y\" Body Regular Left end=true @7",
+            ]
+        );
+
+        let missing_caption =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"Caption\"/>\nY</pre></body>");
+        assert!(
+            missing_caption
+                .iter()
+                .any(|e| e.starts_with("text \"Caption\" ")),
+            "visible alt text in <pre> must occupy the line: {missing_caption:?}"
+        );
+        assert!(
+            !missing_caption
+                .iter()
+                .any(|e| e == "Preformatted text \"\\u{a0}\""),
+            "visible alt text in <pre> must not insert extra blank line: {missing_caption:?}"
         );
     }
 }

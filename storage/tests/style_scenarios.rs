@@ -1236,3 +1236,46 @@ fn justified_preline_overwide_token_keeps_character_splits_across_repair() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn invisible_star_marks_and_pre_comments_preserve_expected_lines() {
+    let body = concat!(
+        r#"<pre><!-- note -->&#10;CommentedPre.</pre>"#,
+        r#"<p style="margin-bottom: 2em">Before.</p>"#,
+        r#"<p>***&lrm;</p>"#,
+        r#"<p style="margin-top: 2em">After.</p>"#,
+        r#"<p>Second.</p>"#,
+        r#"<p style="margin-top: 2em">***&lrm; text</p>"#,
+    );
+    let epub = epub_with_files("PreCommentsAndLrmStars", &[("", body)], &[], 57);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("\u{a0}".to_string(), FontStyle::Regular),
+                ("CommentedPre.".to_string(), FontStyle::Regular),
+                ("Before.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("After.".to_string(), FontStyle::Regular),
+                ("Second.".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("*** text".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

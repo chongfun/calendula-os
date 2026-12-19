@@ -344,6 +344,14 @@ enum CssEscape {
     HexCr,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LexicalEscape {
+    #[default]
+    None,
+    Backslash,
+    AfterCr,
+}
+
 /// Where the stylesheet parser stands between two chunks.
 #[derive(Default)]
 struct SheetState {
@@ -354,7 +362,7 @@ struct SheetState {
     url_prefix: u8,
     lexical: Lexical,
     previous: u8,
-    escaped: bool,
+    escaped: LexicalEscape,
     escape: CssEscape,
     at_rule: bool,
     /// Open `{` in a skipped block, or nested inside a declaration block.
@@ -793,10 +801,10 @@ impl<'a> CssRules<'a> {
             Lexical::UrlStart | Lexical::Url => {
                 self.sheet.lexical = Lexical::Url;
                 self.sheet.previous = 0;
-                if self.sheet.escaped {
-                    self.sheet.escaped = false;
+                if self.sheet.escaped != LexicalEscape::None {
+                    self.sheet.escaped = LexicalEscape::None;
                 } else if byte == b'\\' {
-                    self.sheet.escaped = true;
+                    self.sheet.escaped = LexicalEscape::Backslash;
                 } else if byte == b')' {
                     self.sheet.lexical = Lexical::Code;
                 }
@@ -805,13 +813,33 @@ impl<'a> CssRules<'a> {
             }
             Lexical::String(quote) => {
                 self.keep(byte);
-                if self.sheet.escaped {
-                    self.sheet.escaped = false;
-                } else if byte == b'\\' {
-                    self.sheet.escaped = true;
-                } else if byte == quote || byte == b'\n' {
-                    self.sheet.lexical = Lexical::Code;
-                    self.sheet.url_prefix = 0;
+                match self.sheet.escaped {
+                    LexicalEscape::Backslash => {
+                        self.sheet.escaped = if byte == b'\r' {
+                            LexicalEscape::AfterCr
+                        } else {
+                            LexicalEscape::None
+                        };
+                    }
+                    LexicalEscape::AfterCr => {
+                        self.sheet.escaped = LexicalEscape::None;
+                        if byte == b'\n' {
+                            // Completes an escaped CRLF inside the string.
+                        } else if byte == b'\\' {
+                            self.sheet.escaped = LexicalEscape::Backslash;
+                        } else if byte == quote || matches!(byte, b'\r' | b'\x0c') {
+                            self.sheet.lexical = Lexical::Code;
+                            self.sheet.url_prefix = 0;
+                        }
+                    }
+                    LexicalEscape::None => {
+                        if byte == b'\\' {
+                            self.sheet.escaped = LexicalEscape::Backslash;
+                        } else if byte == quote || matches!(byte, b'\n' | b'\r' | b'\x0c') {
+                            self.sheet.lexical = Lexical::Code;
+                            self.sheet.url_prefix = 0;
+                        }
+                    }
                 }
                 return;
             }
@@ -2455,5 +2483,41 @@ mod tests {
         rules.link("a.css");
         assert!(rules.begin_body(false));
         assert!(!rules.style_for("p").display_none());
+    }
+
+    #[test]
+    fn quoted_url_stays_open_across_escaped_crlf_and_chunk_boundaries() {
+        let mut buf = vec![0u8; 4096];
+        for css in [
+            "p { background: url(\"a\\\r\nb\"); font-style: italic }",
+            "p { background: url('a\\\r\nb'); font-style: italic }",
+            "p { background: url(\"a\\\r\"); font-style: italic }",
+        ] {
+            for chunk_len in [css.len(), 1] {
+                let mut rules = CssRules::new(&mut buf);
+                rules.begin_chapter(true);
+                for chunk in css.as_bytes().chunks(chunk_len) {
+                    rules.feed(chunk);
+                }
+                rules.end_sheet();
+                assert_eq!(
+                    rules.style_for("p").italic(),
+                    Some(true),
+                    "escaped CRLF failed for {css:?} at chunk_len={chunk_len}"
+                );
+            }
+        }
+
+        for unescaped in [
+            "p { background: url(\"a\nb\"); font-style: italic }",
+            "p { background: url(\"a\rb\"); font-style: italic }",
+        ] {
+            let r = loaded(&mut buf, unescaped, 1);
+            assert_eq!(
+                r.style_for("p").italic(),
+                None,
+                "unescaped newline must close bad string: {unescaped:?}"
+            );
+        }
     }
 }

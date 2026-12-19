@@ -2293,7 +2293,10 @@ fn normalize_text(text: &str, preformatted: bool) -> (String, bool, bool) {
             }
             previous_space = true;
             ends_with_space = true;
-        } else if ch.is_ascii_control() || is_invisible_format_char(ch) {
+        } else if ch.is_ascii_control()
+            || ch == '\u{00AD}'
+            || proto::text::is_invisible_format_char(ch)
+        {
             // As the firmware build drops them: ESC is the style marker.
         } else {
             output.push(normalize_char(ch));
@@ -2307,13 +2310,6 @@ fn normalize_text(text: &str, preformatted: bool) -> (String, bool, bool) {
             .to_string(),
         starts_with_space,
         ends_with_space,
-    )
-}
-
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}'
     )
 }
 

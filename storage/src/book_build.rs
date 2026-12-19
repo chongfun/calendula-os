@@ -7106,7 +7106,7 @@ fn push_normalized_decoded<const N: usize>(
             if out.push(ch).is_err() {
                 break;
             }
-        } else if ch.is_ascii_control() || is_invisible_format_char(ch) {
+        } else if ch.is_ascii_control() || proto::text::is_invisible_format_char(ch) {
             // Not text, and ESC is the cached line's own style marker
             // (`STYLE_MARKER` plus a digit). One left in book text would be
             // read back as a style switch, or swallow the character after
@@ -7123,13 +7123,6 @@ fn push_normalized_decoded<const N: usize>(
 }
 
 const SOFT_HYPHEN: char = '\u{00AD}';
-
-/// Characters with no glyph and no width: zero-width
-/// space/joiners, directional marks (LRM/RLM), word joiner, byte-order mark.
-/// Without this they render as missing-glyph boxes in the middle of words.
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}')
-}
 
 fn push_normalized_char<const N: usize>(ch: char, out: &mut String<N>) -> Result<(), ()> {
     match ch {

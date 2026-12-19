@@ -55,11 +55,20 @@ pub enum Token<'a> {
 pub struct XmlCursor<'a> {
     input: &'a str,
     cursor: usize,
+    saw_comment: bool,
 }
 
 impl<'a> XmlCursor<'a> {
     pub const fn new(input: &'a str) -> Self {
-        Self { input, cursor: 0 }
+        Self {
+            input,
+            cursor: 0,
+            saw_comment: false,
+        }
+    }
+
+    fn take_saw_comment(&mut self) -> bool {
+        core::mem::take(&mut self.saw_comment)
     }
 
     pub fn next_token(&mut self) -> Option<Token<'a>> {
@@ -69,6 +78,7 @@ impl<'a> XmlCursor<'a> {
                 if let Some(comment) = after_lt.strip_prefix("!--") {
                     let end = comment.find("-->")?;
                     self.cursor += 4 + end + 3; // Opening and closing comment delimiters.
+                    self.saw_comment = true;
                     continue;
                 }
                 if let Some(cdata) = after_lt.strip_prefix("![CDATA[") {
@@ -3701,6 +3711,7 @@ impl<'b> OpfCollector<'b> {
                     self.handle_reference(tag);
                 }
             }
+            TokEvent::Comment => {}
         }
     }
 
@@ -4079,6 +4090,9 @@ pub fn xhtml_blocks_to_sink_at(
     }
     let mut cursor = XmlCursor::new(xhtml);
     while let Some(token) = cursor.next_token() {
+        if cursor.take_saw_comment() {
+            parser.handle_comment();
+        }
         match token {
             Token::Start(tag) => parser.handle_start(tag, css.as_deref_mut(), sink)?,
             Token::End(tag) => parser.end_event(tag, css.as_deref_mut(), sink)?,
@@ -4497,8 +4511,7 @@ impl XhtmlBlockStreamParser {
                 } else {
                     element_style(tag, css.as_deref())
                 };
-                let elem_disp_hidden = !from_overflow
-                    && (elem_style.display_none() || tag_is_hidden_by_attribute(tag));
+                let elem_disp_hidden = elem_style.display_none() || tag_is_hidden_by_attribute(tag);
                 let parent_vis = (self.svg_vis_mask >> self.svg_depth.min(31)) & 1 != 0;
                 let elem_vis = elem_style.visibility().unwrap_or(parent_vis);
                 if !from_overflow
@@ -5199,6 +5212,12 @@ impl XhtmlBlockStreamParser {
         }
     }
 
+    fn handle_comment(&mut self) {
+        if self.in_body && self.skip_depth == 0 {
+            self.pre_strip_leading_newline = false;
+        }
+    }
+
     /// The open block's role, style and alignment, and whether its
     /// paragraph takes the first-line indent.
     fn run(&self) -> BlockRun {
@@ -5374,7 +5393,9 @@ impl XhtmlBlockStreamParser {
                     && self.para_stars != PARA_STARS_NONE
                     && (self.paragraph_open
                         || self.block.as_str().trim_matches(is_html_space).is_empty());
-                if track_decor && (ch == '*' || ch.is_whitespace()) {
+                if track_decor
+                    && (ch == '*' || ch.is_whitespace() || crate::text::is_dropped_layout_char(ch))
+                {
                     self.paragraph_open = true;
                     if ch == '*' {
                         let count = (self.para_stars & PARA_STARS_COUNT_MASK)
@@ -5643,8 +5664,12 @@ fn media_query_applies(tokens: [&str; 2], token_count: usize, has_parens: bool) 
 /// Omitted, empty, or `"text/css"` (ignoring MIME parameters) applies.
 fn css_type_applies(kind: Option<&str>) -> bool {
     kind.is_none_or(|kind| {
-        let mime = kind.split(';').next().unwrap_or("").trim();
-        mime.is_empty() || mime.eq_ignore_ascii_case("text/css")
+        let trimmed = kind.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let mime = trimmed.split(';').next().unwrap_or("").trim();
+        mime.eq_ignore_ascii_case("text/css")
     })
 }
 
@@ -5703,12 +5728,18 @@ fn media_applies(media: Option<&str>) -> bool {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i += 1;
+                    if let Some(ch) = media[i..].chars().next() {
+                        i += ch.len_utf8();
+                        if ch == '\r' && bytes.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
                     continue;
                 }
-                let end = bytes[i] == quote;
-                i += 1;
-                if end {
+                let ch = media[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+                if ch as u32 == u32::from(quote) {
                     break;
                 }
             }
@@ -5742,16 +5773,24 @@ fn media_applies(media: Option<&str>) -> bool {
             continue;
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b','
-            && bytes[i] != b'('
-            && bytes[i] != b')'
-            && bytes[i] != b'"'
-            && bytes[i] != b'\''
-            && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
-        {
-            i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if let Some(ch) = media[i..].chars().next() {
+                    if !matches!(ch, '\n' | '\r' | '\x0c') {
+                        i += ch.len_utf8();
+                    }
+                }
+                continue;
+            }
+            if bytes[i].is_ascii_whitespace()
+                || matches!(bytes[i], b',' | b'(' | b')' | b'"' | b'\'')
+                || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+            {
+                break;
+            }
+            let ch = media[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
         }
         if token_count < tokens.len() {
             tokens[token_count] = &media[start..i];
@@ -6004,6 +6043,7 @@ enum TokEvent<'a> {
     EndTag(&'a str),
     Text(&'a str),
     Cdata(&'a str),
+    Comment,
     TagOverflow {
         tag: &'a str,
         is_end: bool,
@@ -6104,6 +6144,10 @@ impl StreamingXmlTokenizer {
             TokEvent::EndTag(tag) => parser.end_event(tag, css.as_deref_mut(), sink),
             TokEvent::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true),
             TokEvent::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false),
+            TokEvent::Comment => {
+                parser.handle_comment();
+                Ok(())
+            }
             TokEvent::TagOverflow {
                 tag,
                 is_end,
@@ -6141,7 +6185,10 @@ impl StreamingXmlTokenizer {
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.finish(&mut |event| match event {
-            TokEvent::StartTag(_) | TokEvent::EndTag(_) | TokEvent::TagOverflow { .. } => Ok(()),
+            TokEvent::StartTag(_)
+            | TokEvent::EndTag(_)
+            | TokEvent::Comment
+            | TokEvent::TagOverflow { .. } => Ok(()),
             TokEvent::Text(text) => parser.handle_text(text, sink),
             TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
         })?;
@@ -6281,13 +6328,14 @@ impl StreamingXmlTokenizer {
                 }
             }
             TokState::Comment(dashes) => {
-                self.state = if byte == b'-' {
-                    TokState::Comment((dashes + 1).min(2))
+                if byte == b'-' {
+                    self.state = TokState::Comment((dashes + 1).min(2));
                 } else if byte == b'>' && dashes == 2 {
-                    TokState::Text
+                    self.state = TokState::Text;
+                    emit(TokEvent::Comment)?;
                 } else {
-                    TokState::Comment(0)
-                };
+                    self.state = TokState::Comment(0);
+                }
             }
             TokState::Cdata(brackets) => {
                 if byte == b']' {
@@ -12700,8 +12748,23 @@ mod tests {
         assert!(media_applies(Some("/* (min-width: 2000px) */ screen")));
         assert!(!media_applies(Some("(unknown: a, screen, b)")));
         assert!(!media_applies(Some("(unknown: 'a), screen, (b')")));
+        assert!(!media_applies(Some(r"(unknown: a\), screen, b)")));
+        assert!(!media_applies(Some(r"(unknown: \), screen)")));
+        assert!(!media_applies(Some(r"print\, screen")));
+        assert!(media_applies(Some(r"(unknown: a\), b), screen")));
         assert!(media_applies(Some("(unknown: a, b), screen")));
         assert!(media_applies(Some("print, screen")));
+    }
+
+    #[test]
+    fn css_type_rejects_nonempty_type_with_empty_mime_essence() {
+        assert!(css_type_applies(None));
+        assert!(css_type_applies(Some("")));
+        assert!(css_type_applies(Some("   ")));
+        assert!(css_type_applies(Some("text/css")));
+        assert!(css_type_applies(Some("text/css; charset=utf-8")));
+        assert!(!css_type_applies(Some("; charset=utf-8")));
+        assert!(!css_type_applies(Some("text/plain")));
     }
 
     #[test]
@@ -12724,9 +12787,69 @@ mod tests {
     }
 
     #[test]
-    fn pre_tag_strips_newline_only_before_inner_element_and_honors_hidden_overflow() {
+    fn oversized_svg_hidden_group_still_hides_nested_image() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<body>\
+             <svg><g aria-hidden=\"true\" title=\"{long_title}\"><image href=\"hidden.png\"/></g><image href=\"visible.png\"/></svg>\
+             <svg><image href=\"too-long.png\" title=\"{long_title}\"/><image href=\"after-long.png\"/></svg>\
+             </body>"
+        );
+        let mut whole = SvgSink::default();
+        xhtml_blocks_to_sink(&xhtml, None, &mut whole).expect("whole parses");
+        let mut streamed = SvgSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tok.feed_xhtml_blocks(chunk, &mut parser, None, &mut streamed)
+                .expect("stream parses");
+        }
+        tok.finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(
+            whole.events,
+            ["svg \"visible.png\"", "svg \"too-long.png\""]
+        );
+        assert_eq!(
+            streamed.events,
+            ["svg \"visible.png\"", "svg \"after-long.png\""]
+        );
+    }
+
+    #[test]
+    fn pre_tag_strips_newline_only_before_inner_element_or_comment_and_honors_hidden_overflow() {
         let found = styled_paragraphs("", "<pre><em>\nX</em></pre>");
         assert_eq!(texts(&found), ["\u{a0}", "X"]);
+
+        let comment_lf = styled_paragraphs("", "<pre><!-- note -->\nX</pre>");
+        assert_eq!(texts(&comment_lf), ["\u{a0}", "X"]);
+
+        let comment_crlf = styled_paragraphs("", "<pre><!-- note -->\r\nX</pre>");
+        assert_eq!(texts(&comment_crlf), ["\u{a0}", "X"]);
 
         let immediate = styled_paragraphs("", "<pre>\n<em>X</em></pre><pre>\r\n<em>Y</em></pre>");
         assert_eq!(texts(&immediate), ["X", "Y"]);
@@ -12834,6 +12957,7 @@ mod tests {
         let mut book = StyledBook::new(&[
             ("OEBPS/disabled.css", ".keep { display: none }"),
             ("OEBPS/xsl.css", ".keep2 { display: none }"),
+            ("OEBPS/empty-mime.css", ".keep6 { display: none }"),
             ("OEBPS/base.css", ".overridden { display: none }"),
             ("OEBPS/override.css", ".overridden { display: block }"),
             ("OEBPS/a&b.css", ".amp { display: none }"),
@@ -12845,12 +12969,15 @@ mod tests {
                 "<html><head>",
                 r#"<link rel="stylesheet" disabled="disabled" href="disabled.css"/>"#,
                 r#"<link rel="stylesheet" type="text/xsl" href="xsl.css"/>"#,
+                r#"<link rel="stylesheet" type="; charset=utf-8" href="empty-mime.css"/>"#,
                 r#"<link rel="stylesheet" href="base.css"/>"#,
                 r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="over&#114;ide&#46;css"/>"#,
                 r#"<link rel="stylesheet" href="a&amp;amp;b.css"/>"#,
                 r#"<style disabled>.keep3 { display: none }</style>"#,
                 r#"<style type="text/plain">.keep4 { display: none }</style>"#,
                 r#"<style media="print &#47;* screen *&#47;">.keep5 { display: none }</style>"#,
+                r#"<style type="; charset=utf-8">.keep7 { display: none }</style>"#,
+                r#"<style media="(unknown: a\), screen)">.keep8 { display: none }</style>"#,
                 r#"<style type="text&#47;css" media="screen">.drop { display: none }</style>"#,
                 "</head><body>",
                 r#"<p class="keep">Keep1</p>"#,
@@ -12858,6 +12985,9 @@ mod tests {
                 r#"<p class="keep3">Keep3</p>"#,
                 r#"<p class="keep4">Keep4</p>"#,
                 r#"<p class="keep5">Keep5</p>"#,
+                r#"<p class="keep6">Keep6</p>"#,
+                r#"<p class="keep7">Keep7</p>"#,
+                r#"<p class="keep8">Keep8</p>"#,
                 r#"<p class="overridden">Shown</p>"#,
                 r#"<p class="amp">AmpShown</p>"#,
                 r#"<p class="drop">Dropped</p>"#,
@@ -12868,7 +12998,10 @@ mod tests {
         let found = streamed.done;
         assert_eq!(
             texts(&found),
-            ["Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Shown", "AmpShown",]
+            [
+                "Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Keep6", "Keep7", "Keep8", "Shown",
+                "AmpShown",
+            ]
         );
         let amp = found.iter().find(|p| p.text == "AmpShown").unwrap();
         assert_eq!(amp.style, FontStyle::Bold);
@@ -12883,7 +13016,9 @@ mod tests {
              <p class=\"bottom\">C</p><p>* * *</p><p>D</p>\
              <p>E</p><p class=\"both\">*&#160;*&#160;*</p><p>F</p>\
              <p>G</p><p>**</p><p class=\"top\">H</p>\
-             <p>I</p><pre>***</pre><p class=\"top\">J</p>",
+             <p>I</p><pre>***</pre><p class=\"top\">J</p>\
+             <p>K</p><p class=\"top\">***&lrm;</p><p>L</p>\
+             <p>M</p><p class=\"top\">***&lrm; text</p>",
         );
         assert_eq!(
             texts(&found),
@@ -12905,6 +13040,12 @@ mod tests {
                 "***",
                 "* * *",
                 "J",
+                "K",
+                "***\u{200e}",
+                "L",
+                "M",
+                "* * *",
+                "***\u{200e} text",
             ]
         );
     }
