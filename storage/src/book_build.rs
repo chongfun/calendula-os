@@ -4817,6 +4817,7 @@ struct LibraryBlockSink<
     pub(crate) hyphenation: Hyphenation,
     pub(crate) hyphen_run: u8,
     pub(crate) line_hyphenated: bool,
+    line_mid_word: bool,
     pub(crate) line_unindented: bool,
     /// Whether the block before the arena's first sets the paragraph after
     /// it flush left (`ui::reading::suppresses_following_indent`). That
@@ -4828,6 +4829,7 @@ struct LibraryBlockSink<
     generated_toc_for_spine: bool,
     pending_toc_role: Option<TextRole>,
     pending_toc_title: String<{ proto::cache::TOC_CHAPTER_TITLE_BYTES }>,
+    pending_toc_join_no_space: bool,
     /// Incremental page-index cursor: each appended line advances the page
     /// records in O(1) instead of triggering a full `rebuild_page_index`
     /// re-walk of every accumulated block — O(blocks²) per section before.
@@ -4904,6 +4906,7 @@ where
             hyphenation,
             hyphen_run: 0,
             line_hyphenated: false,
+            line_mid_word: false,
             line_unindented: false,
             flush_left_after_written: false,
             stopped: false,
@@ -4912,6 +4915,7 @@ where
             generated_toc_for_spine: false,
             pending_toc_role: None,
             pending_toc_title: String::new(),
+            pending_toc_join_no_space: false,
             block_offset: 0,
             block_len: 0,
             block_consumed: 0,
@@ -5144,9 +5148,12 @@ where
             self.generated_toc_for_spine = true;
         }
         self.pending_toc_title.clear();
+        self.pending_toc_join_no_space = false;
     }
 
     fn note_generated_toc_line(&mut self, line: &str, role: TextRole) {
+        let mid_word_break = core::mem::take(&mut self.line_mid_word);
+        let synthetic_hyphen = self.line_hyphenated;
         if !self.generate_toc_from_headings || self.generated_toc_for_spine {
             return;
         }
@@ -5163,12 +5170,18 @@ where
             let mut plain = String::<160>::new();
             push_plain_styled_text(line, &mut plain);
             let trimmed = plain.as_str().trim();
+            let trimmed = if synthetic_hyphen {
+                trimmed.strip_suffix('-').unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
             if trimmed.is_empty() {
+                self.pending_toc_join_no_space = false;
                 return;
             }
             if self.pending_toc_role.is_none() {
                 self.pending_toc_role = Some(role);
-            } else if !self.pending_toc_title.is_empty() {
+            } else if !self.pending_toc_title.is_empty() && !self.pending_toc_join_no_space {
                 let Some(first) = trimmed.chars().next() else {
                     return;
                 };
@@ -5185,6 +5198,7 @@ where
                     break;
                 }
             }
+            self.pending_toc_join_no_space = mid_word_break;
         } else {
             self.commit_pending_toc();
         }
@@ -6149,6 +6163,7 @@ where
     sink.line_style = placement.style;
     sink.pending_space = false;
     sink.line_hyphenated = item.hyphen;
+    sink.line_mid_word = true;
     sink.window.advance_piece(item.tail_start);
     wrap_line(sink);
     Some(&piece[item.tail_start..])
@@ -6215,6 +6230,7 @@ where
     sink.line_align = placement.align;
     sink.line_style = placement.style;
     sink.pending_space = false;
+    sink.line_mid_word = true;
     wrap_line(sink);
     Some(&piece[split_at..])
 }
@@ -6818,6 +6834,7 @@ where
             sink.pending_space = false;
             sink.line_unindented = false;
             sink.line_hyphenated = false;
+            sink.line_mid_word = false;
             sink.line_image_height = 0;
             sink.hyphen_run = 0;
             sink.paragraph_has_output = false;
@@ -6896,6 +6913,7 @@ where
         0
     };
     sink.line_hyphenated = false;
+    sink.line_mid_word = false;
     sink.line.clear();
     sink.reset_line_ink();
     sink.line_style = FontStyle::Regular;
