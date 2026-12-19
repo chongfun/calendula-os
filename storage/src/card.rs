@@ -83,6 +83,11 @@ pub trait Card {
 
     /// [`Card::with_root`], with somewhere for `f` to report progress. A card
     /// with nobody watching hands it [`Silent`].
+    ///
+    /// Reports made while the volume manager is idle (between FAT calls) are
+    /// painted immediately; reports made while the manager is borrowed (such
+    /// as inside `iterate_dir`) may be deferred until [`ProgressSink::flush_deferred`]
+    /// or the next idle report.
     fn with_root_reporting<R>(
         &mut self,
         f: impl for<'a> FnOnce(&Root<'a, Self::Device<'a>>, &mut dyn ProgressSink) -> R,
@@ -121,6 +126,9 @@ pub trait StorageTransport {
 }
 
 /// Progress hook invoked mid-session with mutable access to the active device.
+///
+/// Implementations require the volume manager to be idle when [`Self::report`]
+/// runs so the active block device can be borrowed cleanly.
 pub trait SessionProgress<T: StorageTransport> {
     /// Current monotonic timestamp in milliseconds for progress throttling.
     fn now_ms(&mut self) -> u64;
@@ -144,14 +152,41 @@ impl<T: StorageTransport> SessionProgress<T> for NoProgress {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use embedded_sdmmc::{Directory, VolumeIdx, VolumeManager};
+    pub use embedded_sdmmc::{Directory, Error as SdmmcError, VolumeIdx, VolumeManager};
 
-    use super::{CountingDevice, SessionProgress, StaticTime, StorageTransport};
+    use super::{CountingDevice, SessionError, SessionProgress, StaticTime, StorageTransport};
     use crate::progress::ProgressSink;
 
     pub struct LentProgress<'v, 't, 'p, T: StorageTransport + 't, P: SessionProgress<T>> {
-        pub volume_mgr: &'v VolumeManager<CountingDevice<T::Device<'t>>, StaticTime, 8, 8, 1>,
-        pub progress: &'p mut P,
+        volume_mgr: &'v VolumeManager<CountingDevice<T::Device<'t>>, StaticTime, 8, 8, 1>,
+        progress: &'p mut P,
+        deferred: Option<u8>,
+    }
+
+    impl<'v, 't, 'p, T: StorageTransport + 't, P: SessionProgress<T>> LentProgress<'v, 't, 'p, T, P> {
+        pub fn new(
+            volume_mgr: &'v VolumeManager<CountingDevice<T::Device<'t>>, StaticTime, 8, 8, 1>,
+            progress: &'p mut P,
+        ) -> Self {
+            Self {
+                volume_mgr,
+                progress,
+                deferred: None,
+            }
+        }
+
+        /// Probe without panicking whether `volume_mgr` is currently borrowed
+        /// (for example inside `iterate_dir`).
+        fn is_manager_busy(&self) -> bool {
+            match self.volume_mgr.open_raw_volume(VolumeIdx(0)) {
+                Err(SdmmcError::LockError) => true,
+                Ok(vol) => {
+                    let _ = self.volume_mgr.close_volume(vol);
+                    false
+                }
+                Err(_) => false,
+            }
+        }
     }
 
     impl<'t, T: StorageTransport + 't, P: SessionProgress<T>> ProgressSink
@@ -162,10 +197,67 @@ pub mod __private {
         }
 
         fn report(&mut self, percent: u8) {
+            if self.is_manager_busy() {
+                self.deferred = Some(percent);
+                return;
+            }
+            self.deferred = None;
             let progress = &mut *self.progress;
             self.volume_mgr
                 .device(|counting| progress.report(&mut counting.0, percent));
         }
+
+        fn flush_deferred(&mut self) {
+            let Some(percent) = self.deferred else {
+                return;
+            };
+            if self.is_manager_busy() {
+                return;
+            }
+            self.deferred = None;
+            let progress = &mut *self.progress;
+            self.volume_mgr
+                .device(|counting| progress.report(&mut counting.0, percent));
+        }
+    }
+
+    struct ReleaseGuard<'a, T: StorageTransport> {
+        transport: &'a mut T,
+    }
+
+    impl<T: StorageTransport> Drop for ReleaseGuard<'_, T> {
+        fn drop(&mut self) {
+            self.transport.release_device();
+        }
+    }
+
+    /// Runs `attempt` under a drop guard that invokes
+    /// [`StorageTransport::release_device`] on both normal return and unwind,
+    /// retrying cold once if a warm card handle fails before `f` is taken.
+    #[inline(never)]
+    pub fn run_with_retry<T, R, F>(
+        transport: &mut T,
+        mut attempt: impl FnMut(&mut T, &mut Option<F>) -> Result<R, SessionError>,
+        f: F,
+    ) -> Result<R, SessionError>
+    where
+        T: StorageTransport,
+    {
+        let mut pending = Some(f);
+        let was_warm = transport.is_warm();
+        let mut result = {
+            let guard = ReleaseGuard { transport };
+            attempt(guard.transport, &mut pending)
+        };
+
+        if was_warm && pending.is_some() && result.is_err() {
+            transport.invalidate_card();
+            result = {
+                let guard = ReleaseGuard { transport };
+                attempt(guard.transport, &mut pending)
+            };
+        }
+        result
     }
 }
 
@@ -182,17 +274,11 @@ where
     P: SessionProgress<T>,
     F: for<'r, 'd> FnOnce(&Root<'r, CountingDevice<T::Device<'d>>>, &mut dyn ProgressSink) -> R,
 {
-    let mut pending = Some(f);
-    let was_warm = transport.is_warm();
-    let mut result = run_transport_session_once(transport, progress.as_deref_mut(), &mut pending);
-    transport.release_device();
-
-    if was_warm && pending.is_some() && result.is_err() {
-        transport.invalidate_card();
-        result = run_transport_session_once(transport, progress, &mut pending);
-        transport.release_device();
-    }
-    result
+    __private::run_with_retry(
+        transport,
+        |t, pending| run_transport_session_once(t, progress.as_deref_mut(), pending),
+        f,
+    )
 }
 
 #[inline(never)]
@@ -217,13 +303,12 @@ where
                 let root = Directory::new(raw_root, &volume_mgr);
                 let callback = f.take().expect("session callback present");
                 let value = match progress {
-                    Some(progress) => callback(
-                        &root,
-                        &mut __private::LentProgress {
-                            volume_mgr: &volume_mgr,
-                            progress,
-                        },
-                    ),
+                    Some(progress) => {
+                        let mut lent = __private::LentProgress::new(&volume_mgr, progress);
+                        let value = callback(&root, &mut lent);
+                        lent.flush_deferred();
+                        value
+                    }
                     None => callback(&root, &mut Silent),
                 };
                 drop(root);
@@ -306,18 +391,11 @@ macro_rules! impl_transport_card {
                     &mut dyn $crate::progress::ProgressSink,
                 ) -> R,
             {
-                let mut pending = Some(f);
-                let was_warm =
-                    <$transport as $crate::card::StorageTransport>::is_warm(transport);
-                let mut result = Self::run_once(transport, progress.as_deref_mut(), &mut pending);
-                <$transport as $crate::card::StorageTransport>::release_device(transport);
-
-                if was_warm && pending.is_some() && result.is_err() {
-                    <$transport as $crate::card::StorageTransport>::invalidate_card(transport);
-                    result = Self::run_once(transport, progress, &mut pending);
-                    <$transport as $crate::card::StorageTransport>::release_device(transport);
-                }
-                result
+                $crate::card::__private::run_with_retry(
+                    transport,
+                    |t, pending| Self::run_once(t, progress.as_deref_mut(), pending),
+                    f,
+                )
             }
 
             #[inline(never)]
@@ -350,13 +428,16 @@ macro_rules! impl_transport_card {
                                 $crate::card::__private::Directory::new(raw_root, &volume_mgr);
                             let callback = f.take().expect("session callback present");
                             let value = match progress {
-                                Some(progress) => callback(
-                                    &root,
-                                    &mut $crate::card::__private::LentProgress {
-                                        volume_mgr: &volume_mgr,
-                                        progress,
-                                    },
-                                ),
+                                Some(progress) => {
+                                    let mut lent =
+                                        $crate::card::__private::LentProgress::new(
+                                            &volume_mgr,
+                                            progress,
+                                        );
+                                    let value = callback(&root, &mut lent);
+                                    $crate::progress::ProgressSink::flush_deferred(&mut lent);
+                                    value
+                                }
                                 None => callback(&root, &mut $crate::progress::Silent),
                             };
                             drop(root);

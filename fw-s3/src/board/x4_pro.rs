@@ -682,7 +682,10 @@ pub struct InputHardware {
 }
 
 impl InputHardware {
-    pub async fn init(mut self) -> (InputRuntime, Option<(u16, u8)>) {
+    pub async fn init(
+        mut self,
+        on_initial_battery: impl FnOnce(u16, u8),
+    ) -> (InputRuntime, Option<(u16, u8)>) {
         // Convert I2C0 into async mode inside the interrupt-executor task so
         // the `I2c<'static, Blocking>` handle can be sent across `spawn` and
         // the I2C0 interrupt handler binds on the executing core.
@@ -717,6 +720,9 @@ impl InputHardware {
         );
 
         let initial_battery = mv_opt.zip(soc_opt);
+        if let Some((mv, soc)) = initial_battery {
+            on_initial_battery(mv, soc);
+        }
 
         let mut touch_addr = probe_gt911_addrs(&mut i2c, [TOUCH_I2C_ADDR, gt911::ALT_ADDR]).await;
         if touch_addr.is_none() {
@@ -882,7 +888,7 @@ impl InputRuntime {
     }
 }
 
-pub const fn touch_transform(orientation: DisplayOrientation) -> TouchTransform {
+const fn touch_transform(orientation: DisplayOrientation) -> TouchTransform {
     match orientation {
         DisplayOrientation::LandscapeButtonsBottom => TouchTransform::X4_PRO_LANDSCAPE_BOTTOM,
         DisplayOrientation::LandscapeButtonsTop => TouchTransform::X4_PRO_LANDSCAPE,
@@ -890,6 +896,15 @@ pub const fn touch_transform(orientation: DisplayOrientation) -> TouchTransform 
             TouchTransform::X4_PRO_PORTRAIT
         }
     }
+}
+
+pub fn map_touch_point(
+    orientation: DisplayOrientation,
+    raw: app_core::touch::TouchPoint,
+) -> app_core::touch::TouchPoint {
+    let mapped =
+        touch_transform(orientation).map_raw(hal_ext::gt911::TouchPoint { x: raw.x, y: raw.y });
+    app_core::touch::TouchPoint::new(mapped.x, mapped.y)
 }
 
 async fn reset_gt911(

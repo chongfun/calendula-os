@@ -271,10 +271,8 @@ fn publish_edge_slide(event: Option<EdgeSlideEvent>) {
 
 #[embassy_executor::task]
 pub async fn run(hw: InputHardware) {
-    let (mut runtime, mut last_battery) = hw.init().await;
-    if let Some((mv, soc)) = last_battery {
-        emit_sample(None, mv, soc, false);
-    }
+    let (mut runtime, mut last_battery) =
+        hw.init(|mv, soc| emit_sample(None, mv, soc, false)).await;
 
     let mut home_key = HomeKeyTracker::new();
     let mut home_relayout_request = None;
@@ -397,11 +395,7 @@ pub async fn run(hw: InputHardware) {
                         pre_meta,
                         post_meta,
                         fw_common::snapshot_touch_frame,
-                        |ori, raw| {
-                            let mapped = board::touch_transform(ori)
-                                .map_raw(hal_ext::gt911::TouchPoint { x: raw.x, y: raw.y });
-                            app_core::touch::TouchPoint::new(mapped.x, mapped.y)
-                        },
+                        board::map_touch_point,
                     )
                 };
                 // A contact started or continued while Home is held (or
