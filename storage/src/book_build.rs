@@ -5939,6 +5939,7 @@ where
             }
             return Placement::Done;
         }
+        sink.line_mid_word = continues_unspaced_word(sink.line.as_str(), piece, leading_space);
         flush_styled_preview_line(sink, false);
         if sink.dropping_paragraph {
             return Placement::Done;
@@ -6020,11 +6021,18 @@ where
         sink.pending_space = false;
         return Placement::Done;
     }
+    sink.line_mid_word = continues_unspaced_word(sink.line.as_str(), piece, leading_space);
     wrap_line(sink);
     if sink.dropping_paragraph {
         return Placement::Done;
     }
     Placement::Continue(piece)
+}
+
+fn continues_unspaced_word(line: &str, piece: &str, leading_space: bool) -> bool {
+    !leading_space
+        && !line.chars().last().is_some_and(char::is_whitespace)
+        && !piece.chars().next().is_some_and(char::is_whitespace)
 }
 
 /// Measures a justified word the window keeps, `text` from where it

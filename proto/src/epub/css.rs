@@ -111,6 +111,38 @@ impl CssStyle {
         self.flag(BOLD)
     }
 
+    /// Whether `display` was marked `!important`.
+    pub fn display_important(self) -> bool {
+        self.is_important(DISPLAY)
+    }
+
+    /// Whether `visibility` was marked `!important`.
+    pub fn visibility_important(self) -> bool {
+        self.is_important(VISIBILITY)
+    }
+
+    /// Whether this rule has an `!important` `display` value that does not hide.
+    pub fn has_important_display_show(self) -> bool {
+        self.is_important(DISPLAY) && self.field(DISPLAY) != 0 && !self.display_none()
+    }
+
+    /// Whether this rule has an `!important` `visibility` value that does not hide.
+    pub fn has_important_visibility_show(self) -> bool {
+        self.is_important(VISIBILITY)
+            && self.field(VISIBILITY) != 0
+            && self.visibility() != Some(true)
+    }
+
+    /// Clears the resolved `display` declaration back to undeclared.
+    pub fn clear_display(&mut self) {
+        self.set_prop(DISPLAY, 0, false);
+    }
+
+    /// Clears the resolved `visibility` declaration back to undeclared.
+    pub fn clear_visibility(&mut self) {
+        self.set_prop(VISIBILITY, 0, false);
+    }
+
     /// Whether `display` leaves the element out.
     pub fn display_none(self) -> bool {
         self.flag(DISPLAY) == Some(true)
@@ -1407,6 +1439,28 @@ impl<'a> CssRules<'a> {
             }
         }
         winner.style
+    }
+
+    /// Whether any rule visible to the current chapter satisfies `pred`.
+    pub fn any_active_rule(&self, mut pred: impl FnMut(CssStyle) -> bool) -> bool {
+        if self.active {
+            for i in 0..usize::from(self.linked) {
+                if let Some((_, _, style)) = self.rule(i) {
+                    if pred(style) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let first = usize::from(self.linked);
+        for i in first..first + usize::from(self.own) {
+            if let Some((_, _, style)) = self.rule(i) {
+                if pred(style) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

@@ -2245,9 +2245,11 @@ pub trait XhtmlBlockSink {
     /// Like [`XhtmlBlockSink::push_image`], returning `(bytes_taken, visible)`
     /// and emitting `* * *` when `scene_break_before` and `visible` are true.
     ///
-    /// Note that `floated` applies [`XhtmlBlockSink::push_floated_image`]. The
-    /// default falls back to emitting any pending break eagerly before
-    /// delegating to `push_floated_image` / `push_image`.
+    /// The default delegates to [`push_image_placeholder_with_break`], so any
+    /// placeholder sink avoids emitting orphan scene breaks for invisible
+    /// placeholders (`alt=""`, whitespace-only, or dropped formatting marks).
+    /// Sinks that resolve images (`ImageParagraphSink`) or override
+    /// [`XhtmlBlockSink::push_image`] must override this method too.
     fn push_image_with_break(
         &mut self,
         src: &str,
@@ -2256,27 +2258,8 @@ pub trait XhtmlBlockSink {
         logical_offset: u32,
         scene_break_before: bool,
     ) -> Result<(u32, bool), XhtmlError> {
-        let mut offset = logical_offset;
-        let mut break_taken = 0u32;
-        if scene_break_before {
-            self.push_block(
-                "* * *",
-                TextRole::Body,
-                FontStyle::Regular,
-                TextAlign::Center,
-                true,
-                offset,
-            )?;
-            break_taken = crate::anchor::block_stream_len("* * *".len());
-            offset = offset.saturating_add(break_taken);
-        }
-        let taken = if floated {
-            self.push_floated_image(src, alt, offset)?
-        } else {
-            self.push_image(src, alt, offset)?
-        };
-        let visible = taken > 0 && self.last_image_visible();
-        Ok((break_taken.saturating_add(taken), visible))
+        let _ = (src, floated);
+        push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
     }
 
     /// The `<image>` inside an `<svg>` wrapper, for a sink whose
@@ -2405,9 +2388,12 @@ pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
     scene_break_before: bool,
 ) -> Result<(u32, bool), XhtmlError> {
     let text = alt.unwrap_or("[Image]");
-    let visible = text
-        .chars()
-        .any(|ch| !ch.is_ascii_whitespace() && !crate::text::is_dropped_layout_char(ch));
+    let visible = text.chars().any(|ch| {
+        !ch.is_ascii_whitespace()
+            && ch != '\u{3000}'
+            && ch != '\u{00AD}'
+            && !crate::text::is_dropped_layout_char(ch)
+    });
     let mut offset = logical_offset;
     let mut break_taken = 0u32;
     if visible && scene_break_before {
@@ -4119,17 +4105,6 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
             self.pending_space = false;
             result
         }
-
-        fn push_image_with_break(
-            &mut self,
-            _src: &str,
-            alt: Option<&str>,
-            _floated: bool,
-            logical_offset: u32,
-            scene_break_before: bool,
-        ) -> Result<(u32, bool), XhtmlError> {
-            push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
-        }
     }
 
     let mut sink = VecSink {
@@ -4593,7 +4568,7 @@ impl XhtmlBlockStreamParser {
                 self.head_start(tag, css.as_deref_mut());
             }
             if self.svg_image_pending {
-                let elem_style = element_style(tag, css.as_deref().filter(|_| !from_overflow));
+                let elem_style = element_style_for(tag, css.as_deref(), from_overflow);
                 let elem_disp_hidden = elem_style.display_none() || tag_is_hidden_by_attribute(tag);
                 let parent_vis = (self.svg_vis_mask >> self.svg_depth.min(31)) & 1 != 0;
                 let elem_vis = elem_style.visibility().unwrap_or(parent_vis);
@@ -4657,7 +4632,7 @@ impl XhtmlBlockStreamParser {
             if self.in_body {
                 // Only resolve linked rules after the restart check. The
                 // body is the inheritance root and needs no element frame.
-                let style = element_style(tag, css.as_deref().filter(|_| !from_overflow));
+                let style = element_style_for(tag, css.as_deref(), from_overflow);
                 self.in_body = !style.display_none() && !tag_is_hidden_by_attribute(tag);
                 let own = self.block_style(tag, style);
                 self.italic_depth = u8::from(style.italic() == Some(true));
@@ -4677,7 +4652,7 @@ impl XhtmlBlockStreamParser {
         // start tag ends the `<pre>` opening boundary before content arrives.
         self.pre_strip_leading_newline = false;
         let style = if self.in_body {
-            element_style(tag, css.as_deref().filter(|_| !from_overflow))
+            element_style_for(tag, css.as_deref(), from_overflow)
         } else {
             CssStyle::default()
         };
@@ -5546,6 +5521,12 @@ impl XhtmlBlockStreamParser {
                     }
                 }
                 ' ' | '\u{000C}' => self.push_pre_space(sink)?,
+                ch if ch == '\u{00AD}' || crate::text::is_dropped_layout_char(ch) => {
+                    self.pre_strip_leading_newline = false;
+                    if ch == '\u{00AD}' && self.pre_line_open && !self.pre_after_space {
+                        let _ = self.push_text_char(ch, sink)?;
+                    }
+                }
                 _ => {
                     self.para_stars = PARA_STARS_NONE;
                     self.before_text(sink)?;
@@ -8513,16 +8494,60 @@ fn feed_style_text(css: &mut CssRules<'_>, text: &str) {
     css.feed(rest.as_bytes());
 }
 
+fn inline_style(tag: &str) -> CssStyle {
+    let Some(style) = attr_value(tag, "style") else {
+        return CssStyle::default();
+    };
+    let mut cascade = StyleCascade::default();
+    style_declarations(style, |declaration| cascade.apply(&declaration));
+    css::cascade_style(&cascade)
+}
+
 /// What the book's stylesheets and the element's own `style` attribute say
 /// of the element `tag` opens. The attribute goes over the stylesheets.
 fn element_style(tag: &str, css: Option<&CssRules<'_>>) -> CssStyle {
     let sheet = css.map(|rules| rules.style_for(tag)).unwrap_or_default();
-    let Some(style) = attr_value(tag, "style") else {
-        return sheet;
-    };
-    let mut cascade = StyleCascade::default();
-    style_declarations(style, |declaration| cascade.apply(&declaration));
-    sheet.overlay(css::cascade_style(&cascade))
+    sheet.overlay(inline_style(tag))
+}
+
+/// [`element_style`] for potentially truncated overflowing start tags.
+/// When `from_overflow` is true, any hiding declaration (`display: none` or
+/// `visibility: hidden`) is retained only if a truncated `class` or `style`
+/// attribute could not have overridden it.
+fn element_style_for(tag: &str, css: Option<&CssRules<'_>>, from_overflow: bool) -> CssStyle {
+    if !from_overflow {
+        return element_style(tag, css);
+    }
+    let sheet = css.map(|rules| rules.style_for(tag)).unwrap_or_default();
+    let inline = inline_style(tag);
+    let mut style = sheet.overlay(inline);
+    let has_style = has_attribute(tag, "style");
+    let has_class = has_attribute(tag, "class");
+    if style.display_none() {
+        let keep = has_style
+            && (has_class
+                || (inline.display_none()
+                    && (inline.display_important()
+                        || !css.is_some_and(|rules| {
+                            rules.any_active_rule(CssStyle::has_important_display_show)
+                        }))));
+        if !keep {
+            style.clear_display();
+        }
+    }
+    if style.visibility() == Some(true) {
+        let keep = has_style
+            && (has_class
+                || (inline.visibility() == Some(true)
+                    && (inline.visibility_important()
+                        || !css.is_some_and(|rules| {
+                            rules.any_active_rule(CssStyle::has_important_visibility_show)
+                        }))));
+        if !keep {
+            style.clear_visibility();
+        }
+    }
+    style
 }
 
 fn block_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
@@ -10095,14 +10120,23 @@ mod tests {
                 }
                 Ok(())
             }
-            fn push_image(
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 alt: Option<&str>,
-                _: u32,
-            ) -> Result<u32, XhtmlError> {
+                _: bool,
+                _offset: u32,
+                scene_break_before: bool,
+            ) -> Result<(u32, bool), XhtmlError> {
+                if scene_break_before {
+                    self.0.push("text \"* * *\" true".into());
+                }
                 self.0.push(std::format!("image {src:?} {alt:?}"));
-                Ok(1)
+                Ok((
+                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
+                        + 1,
+                    true,
+                ))
             }
             fn push_svg_image(
                 &mut self,
@@ -10195,24 +10229,26 @@ mod tests {
                 ));
                 Ok(())
             }
-            fn push_image(
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 alt: Option<&str>,
+                floated: bool,
                 offset: u32,
-            ) -> Result<u32, XhtmlError> {
-                self.0.push(std::format!("image {src:?} {alt:?} @{offset}"));
-                Ok(1)
-            }
-            fn push_floated_image(
-                &mut self,
-                src: &str,
-                alt: Option<&str>,
-                offset: u32,
-            ) -> Result<u32, XhtmlError> {
+                scene_break_before: bool,
+            ) -> Result<(u32, bool), XhtmlError> {
+                let mut img_offset = offset;
+                let mut break_taken = 0u32;
+                if scene_break_before {
+                    self.0
+                        .push(std::format!("text \"* * *\" Regular true @{offset}"));
+                    break_taken = crate::anchor::block_stream_len("* * *".len());
+                    img_offset += break_taken;
+                }
+                let kind = if floated { "floated image" } else { "image" };
                 self.0
-                    .push(std::format!("floated image {src:?} {alt:?} @{offset}"));
-                Ok(1)
+                    .push(std::format!("{kind} {src:?} {alt:?} @{img_offset}"));
+                Ok((break_taken + 1, true))
             }
             fn push_svg_image(
                 &mut self,
@@ -10534,16 +10570,6 @@ mod tests {
             }
             Ok(())
         }
-        fn push_image_with_break(
-            &mut self,
-            _src: &str,
-            alt: Option<&str>,
-            _floated: bool,
-            logical_offset: u32,
-            scene_break_before: bool,
-        ) -> Result<(u32, bool), XhtmlError> {
-            push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
-        }
     }
 
     /// One paragraph as the parser pushed it: its text, and the style,
@@ -10619,17 +10645,6 @@ mod tests {
         ) -> Result<(), XhtmlError> {
             self.push(text, style, align, paragraph_end, mode != TextMode::Prose);
             Ok(())
-        }
-
-        fn push_image_with_break(
-            &mut self,
-            _src: &str,
-            alt: Option<&str>,
-            _floated: bool,
-            logical_offset: u32,
-            scene_break_before: bool,
-        ) -> Result<(u32, bool), XhtmlError> {
-            push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
         }
     }
 
@@ -12788,14 +12803,30 @@ mod tests {
                 }
                 Ok(())
             }
-            fn push_image(
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 _: Option<&str>,
-                _: u32,
-            ) -> Result<u32, XhtmlError> {
+                _: bool,
+                offset: u32,
+                scene_break_before: bool,
+            ) -> Result<(u32, bool), XhtmlError> {
+                if scene_break_before {
+                    self.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        offset,
+                    )?;
+                }
                 self.events.push(std::format!("img {src:?}"));
-                Ok(1)
+                Ok((
+                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
+                        + 1,
+                    true,
+                ))
             }
             fn wants_inline_images(&self) -> bool {
                 true
@@ -12990,6 +13021,167 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tag_retains_complete_class_override_over_inline_hide() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style>\
+             .show {{ display: block !important }}\
+             .nimp {{ display: block }}\
+             .vis {{ visibility: visible !important }}\
+             .nvis {{ visibility: visible }}\
+             p.taghide {{ display: none !important }}\
+             </style></head><body>\
+             <p class=\"show\" style=\"display:none\" title=\"{long_title}\">ShownByImportantClass</p>\
+             <p style=\"display:none\" class=\"show\" title=\"{long_title}\">ShownInlineBeforeClass</p>\
+             <p class=\"nimp\" style=\"display:none\" title=\"{long_title}\">HiddenNonImportantClass</p>\
+             <p style=\"display:none !important\" class=\"show\" title=\"{long_title}\">HiddenByImportantInline</p>\
+             <p style=\"display:none\" title=\"{long_title}\" class=\"show\">TruncatedClassMayShow</p>\
+             <p class=\"vis\" style=\"visibility:hidden\" title=\"{long_title}\">VisibleByImportantClass</p>\
+             <p class=\"nvis\" style=\"visibility:hidden\" title=\"{long_title}\">HiddenVisNonImportant</p>\
+             <p class=\"taghide\" style=\"display:block\" title=\"{long_title}\">HiddenImportantClassBeforeInline</p>\
+             <p class=\"show\" style=\"display:none\" title=\"{long_title}\">StillShown</p>\
+             </body></html>"
+        );
+        let mut buf = [0u8; 2048];
+        let mut rules = CssRules::new(&mut buf);
+        let mut loaded = false;
+        let streamed = loop {
+            let mut sink = ParagraphSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            rules.begin_chapter(!loaded);
+            match xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(
+            texts(&streamed.done),
+            [
+                "ShownByImportantClass",
+                "ShownInlineBeforeClass",
+                "TruncatedClassMayShow",
+                "VisibleByImportantClass",
+                "StillShown",
+            ]
+        );
+
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let svg_xhtml = std::format!(
+            "<html><head><style>.show {{ display: block !important }}</style></head>\
+             <body><svg><g class=\"show\" style=\"display:none\" title=\"{long_title}\">\
+             <image href=\"kept.png\"/></g></svg></body></html>"
+        );
+        let mut svg_rules_buf = [0u8; 1024];
+        let mut svg_rules = CssRules::new(&mut svg_rules_buf);
+        let mut svg_loaded = false;
+        let svg_sink = loop {
+            let mut sink = SvgSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            svg_rules.begin_chapter(!svg_loaded);
+            match svg_xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut svg_rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => svg_loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(svg_sink.events, ["svg \"kept.png\""]);
+    }
+
+    #[test]
+    fn default_sink_push_image_with_break_skips_break_for_empty_alt() {
+        #[derive(Default)]
+        struct MinimalSink {
+            blocks: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for MinimalSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.trim().is_empty() {
+                    self.blocks.push(text.into());
+                }
+                Ok(())
+            }
+        }
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        for (body, expected) in [
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"gone.png\" alt=\"\"/></p>",
+                &["Before"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"lrm.png\" alt=\"\u{200E}\"/></p>",
+                &["Before", "\u{200e}"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"gone.png\" alt=\"\"/></p><p>Mid</p>",
+                &["Before", "* * *", "Mid"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"ok.png\" alt=\"Shown\"/></p>",
+                &["Before", "* * *", "Shown"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"missing.png\"/></p>",
+                &["Before", "* * *", "[Image]"][..],
+            ),
+        ] {
+            let xhtml = std::format!(
+                "<html><head><style>.gap {{ margin-top: 2em }}</style></head><body>{body}</body></html>"
+            );
+            rules.begin_chapter(true);
+            let mut sink = MinimalSink::default();
+            xhtml_blocks_to_sink(&xhtml, Some(&mut rules), &mut sink).expect("parses");
+            assert_eq!(sink.blocks, expected, "{body}");
+        }
+    }
+
+    #[test]
     fn media_queries_ignore_css_comments_without_splitting_inside_them() {
         assert!(!media_applies(Some("print /* print, screen, or audio */")));
         assert!(!media_applies(Some("print /* unclosed, screen")));
@@ -13126,6 +13318,43 @@ mod tests {
         tok.finish_xhtml_blocks(&mut parser, &mut sink)
             .expect("finishes");
         assert_eq!(texts(&sink.done), ["Visible."]);
+    }
+
+    #[test]
+    fn preformatted_invisible_chars_do_not_alter_tabs_or_blank_lines() {
+        let lrm_tab = styled_paragraphs("", "<pre>&#x200E;\tX</pre>");
+        assert_eq!(texts(&lrm_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let lrm_blank = styled_paragraphs("", "<pre>A\n&#x200E;\nB</pre>");
+        assert_eq!(texts(&lrm_blank), ["A", "\u{a0}", "B"]);
+
+        let lrm_leading_nl = styled_paragraphs("", "<pre>&#x200E;\nA</pre>");
+        assert_eq!(texts(&lrm_leading_nl), ["\u{a0}", "A"]);
+
+        let lrm_between_spaces = styled_paragraphs("", "<pre>A &#x200E; B</pre>");
+        assert_eq!(texts(&lrm_between_spaces), ["A \u{a0}B"]);
+
+        let lrm_em_tab = styled_paragraphs("", "<pre><em>&#x200E;</em>\tX</pre>");
+        assert_eq!(texts(&lrm_em_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let preline_lrm_spaces =
+            styled_paragraphs("", "<pre style=\"white-space: pre-line\">&#x200E;  A</pre>");
+        assert_eq!(texts(&preline_lrm_spaces), ["A"]);
+
+        let preline_lrm_mid = styled_paragraphs(
+            "",
+            "<pre style=\"white-space: pre-line\">A &#x200E; B</pre>",
+        );
+        assert_eq!(texts(&preline_lrm_mid), ["A B"]);
+
+        let shy_tab = styled_paragraphs("", "<pre>&shy;\tX</pre>");
+        assert_eq!(texts(&shy_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let shy_blank = styled_paragraphs("", "<pre>A\n&shy;\nB</pre>");
+        assert_eq!(texts(&shy_blank), ["A", "\u{a0}", "B"]);
+
+        let mid_shy = styled_paragraphs("", "<pre>su&shy;per</pre>");
+        assert_eq!(texts(&mid_shy), ["su\u{00ad}per"]);
     }
 
     #[test]
@@ -13374,15 +13603,31 @@ mod tests {
                     .push((std::string::String::from(text), style, paragraph_end));
                 Ok(())
             }
-            fn push_image(
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 _: Option<&str>,
-                _: u32,
-            ) -> Result<u32, XhtmlError> {
+                _: bool,
+                offset: u32,
+                scene_break_before: bool,
+            ) -> Result<(u32, bool), XhtmlError> {
+                if scene_break_before {
+                    self.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        offset,
+                    )?;
+                }
                 self.events
                     .push((std::format!("[img:{src}]"), FontStyle::Regular, false));
-                Ok(1)
+                Ok((
+                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
+                        + 1,
+                    true,
+                ))
             }
             fn wants_inline_images(&self) -> bool {
                 true

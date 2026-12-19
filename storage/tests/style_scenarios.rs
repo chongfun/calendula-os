@@ -1355,3 +1355,215 @@ fn invisible_star_marks_and_pre_comments_preserve_expected_lines() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn oversized_tag_complete_important_class_keeps_paragraph_visible() {
+    let long_title = "a".repeat(1100);
+    let body = format!(
+        "<p class=\"show\" style=\"display:none\" title=\"{long_title}\">Visible.</p><p>After.</p>"
+    );
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:oversized-important</dc:identifier>
+    <dc:title>OversizedImportantClass</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let ch1 = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+         <style>.show {{ display: block !important }}</style></head>\
+         <body>{body}</body></html>"
+    );
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+    ]);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("Visible.".to_string(), FontStyle::Regular),
+                ("After.".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn missing_image_without_index_does_not_emit_orphan_scene_break() {
+    let body = r#"<p>Before.</p><p style="margin-top: 2em"><img src="gone.png" alt=""/></p>"#;
+    let epub = epub_with_files("NoImageIndexBreak", &[("", body)], &[], 59);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("Before.".to_string(), FontStyle::Regular)],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn generated_toc_joins_styled_words_wrapped_without_space() {
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:styled-wrap-toc</dc:identifier>
+    <dc:title>StyledWrapToc</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#;
+    let ch1 = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>"#,
+        "<h1>Un<em>expectedheadinglongtokenforcingwraponboth</em></h1>",
+        "<p>Body one.</p></body></html>",
+    );
+    let ch2 = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>"#,
+        "<h1>A <em>longheadinglongtokenforcingwraponboth</em></h1>",
+        "<p>Body two.</p></body></html>",
+    );
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+        ("OEBPS/ch2.xhtml", ch2.as_bytes().to_vec()),
+    ]);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(device.store.toc_count(), 2, "{when}: toc_count");
+        assert_eq!(
+            device.store.toc_item(0).map(|item| item.title),
+            Some("Unexpectedheadinglongtokenforcingwraponboth"),
+            "{when}: unspaced style boundary wrap"
+        );
+        assert_eq!(
+            device.store.toc_item(1).map(|item| item.title),
+            Some("A longheadinglongtokenforcingwraponboth"),
+            "{when}: spaced style boundary wrap"
+        );
+        let heading_lines: Vec<String> = (0..device.store.block_count())
+            .filter(|&i| {
+                matches!(
+                    device.store.block(i).map(|b| b.role),
+                    Some(proto::text::TextRole::Heading1)
+                )
+            })
+            .map(|i| {
+                let mut plain = String::new();
+                let mut chars = device.store.block_text(i).chars();
+                while let Some(ch) = chars.next() {
+                    if ch == display::font::STYLE_MARKER {
+                        let _ = chars.next();
+                    } else {
+                        plain.push(ch);
+                    }
+                }
+                plain
+            })
+            .collect();
+        assert!(
+            heading_lines.len() >= 2
+                && heading_lines[0] == "Un"
+                && heading_lines[1].starts_with("expected"),
+            "{when}: heading must actually wrap right at the style boundary: {heading_lines:?}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn preformatted_leading_invisible_marks_preserve_tabs_and_blank_lines() {
+    let body = "<pre>&#x200E;\tX\n&#x200E;\nY</pre>";
+    let epub = epub_with_files("PreLrmTabsAndBlank", &[("", body)], &[], 60);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("\u{a0}\u{a0}\u{a0}\u{a0}X".to_string(), FontStyle::Regular),
+                ("\u{a0}".to_string(), FontStyle::Regular),
+                ("Y".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
