@@ -359,7 +359,8 @@ the single SPI owner, so display refresh and SD transactions cannot overlap, but
 the user-facing view is always drawn from the latest already-owned snapshot.
 SD/FAT access goes through an SD session: the board I/O task deselects the
 display, clocks the bus down for the card (400 kHz identification with wake
-clocks, then 25 MHz data), opens the FAT root, performs one storage action, and
+clocks, then 25 MHz data), opens the FAT root, performs one storage action,
+clocks two idle bytes with both chip selects high so the card can go idle, and
 restores the panel's display SPI clock before returning to EPD work. The card stays powered
 between sessions while the device is awake, so only the first session runs the
 full CMD0/ACMD41 init; later ones reuse the remembered card type and skip the
@@ -396,6 +397,20 @@ assertion, avoiding a busy loop on held buttons; USB D+ does not signal input.
 The hook restores pin input/interrupt settings and clears its latched
 GPIO status on wake.
 
+The input task powers the SAR ADC's analog front end only around each sampling
+burst. esp-hal's `Adc::new` leaves `APB_SARADC.CTRL.XPD_SAR_FORCE` forced on,
+so the task forces it off when it starts. Each burst is power on, a 10 us
+settle, the conversions and power off, so the front end is off through every
+light sleep. A Wi-Fi session hands it to the hardware state machine instead,
+so the radio's own use of the SAR is not blocked. The task spins for each
+conversion, which takes less time than a timer round trip, and gives up after
+500 us. If a ladder read times out, that ladder skips the poll and keeps its
+debounce state, so a stall neither presses nor releases a key. The X4's five
+battery conversions share one burst, and if one times out the task keeps the
+last battery sample. esp-hal 1.1.1 refuses every other channel until a stalled
+conversion's result is read, so the next conversion first starts the stalled
+one again and reads it out, dropping the value.
+
 Light sleep pauses the SYSTIMER backing `embassy_time::Instant` and the TIMG0
 RTOS alarm. After waking, the hook measures RTC elapsed microseconds, advances
 SYSTIMER by the portion it missed, and fires TIMG0's alarm so all Embassy
@@ -405,6 +420,12 @@ latch and esp-hal 1.1.1 SYSTIMER high-word workarounds. These register writes
 and shared RTC access were validated on X3 hardware. The X3 needs all three
 power-domain holds (XTAL, RTC regulator and memory) and 1.30 V sleep bias;
 removing any of the three holds caused a freeze or reboot in ablation tests.
+Four `light-sleep-trial-*` features each add one of upstream's analog
+power-downs to this config, for A/B measurement on the X3 (#457). The
+exception is `light-sleep-trial-pd-cur`. esp-hal requires bias-sleep with it,
+so it turns `light-sleep-trial-bias-sleep` on too, and its result belongs to
+the pair. None has run on hardware and none may ship. `fw-c3/Cargo.toml`
+describes each one.
 
 **X3 hardware verification:** the X3 completed button, storage, Wi-Fi upload,
 USB reconnect, deep-sleep/wake, and timebase checks. Across 149.9 s elapsed,

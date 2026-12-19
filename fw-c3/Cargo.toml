@@ -20,6 +20,31 @@ light-sleep = []
 # be removed with --no-default-features. This explicit veto restores wfi for
 # diagnostics and A/B comparisons, even when device-x3 enables light-sleep.
 no-light-sleep = []
+# Light-sleep trials for #457. Each one adds a single analog power-down from
+# upstream (marigold-os 49acfdd9) to the light-sleep config and leaves the
+# rest of it alone. They exist for A/B measurement on the X3 and must never
+# reach a release. No trial has run on hardware, and the config they change
+# is the one that stopped phantom ladder readings and SD/SPI hangs there.
+# A trial acts only where light sleep is on, which means device-x3 without
+# no-light-sleep, or light-sleep on the X4. Build one trial at a time:
+#   tools/cargo-c3.sh build -p fw-c3 --release --features device-x3,light-sleep-trial-ck8m-pd
+# With serial-log, a trial build names its fields in a
+# `bench: light_sleep_trial` line beside each `bench: light_sleep` line.
+#
+# ck8m-pd powers down the 17.5 MHz CK8M RC oscillator (int_8m_pd_en).
+# esp-hal clocks RTC_FAST_CLK from CK8M. The RTC timer that ends a sleep
+# runs from RC_SLOW, not from CK8M.
+light-sleep-trial-ck8m-pd = []
+# bias-sleep puts the bias circuit into its sleep mode (bias_sleep_slp).
+light-sleep-trial-bias-sleep = []
+# pd-cur cuts the bandgap current (pd_cur_slp). esp-hal asserts that
+# bias_sleep_slp is set with it, so this trial turns bias-sleep on too.
+# Measure bias-sleep alone first.
+light-sleep-trial-pd-cur = ["light-sleep-trial-bias-sleep"]
+# dbg-atten drops the sleep LDO voltage (dbg_atten_slp = 5, ESP-IDF's
+# light-sleep value). It lowers the rail that the 1.30 V sleep bias raises,
+# and esp-hal's bias voltage table only holds at 0. Try it last.
+light-sleep-trial-dbg-atten = []
 # `bench:` telemetry and per-refresh driver chatter (fw_c3::log's bench_log!).
 # Default ON: tools/bench/bench.py expects these records when a USB host
 # is connected. Disable for a quieter untethered build. esp-println uses
