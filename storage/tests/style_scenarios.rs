@@ -918,3 +918,63 @@ fn oversized_print_style_tag_does_not_hide_readable_text() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn oversized_paragraphs_bom_sheets_commented_media_and_heading_preline_work_end_to_end() {
+    use proto::text::TextAlign;
+
+    let long_title = "a".repeat(1100);
+    let head = concat!(
+        r#"<link rel="stylesheet" href="../css/base.css"/>"#,
+        r#"<link rel="stylesheet" href="../css/override.css"/>"#,
+        r#"<style media="print /* print, screen, or audio */">.hidden { display: none }</style>"#,
+    );
+    let body = format!(
+        concat!(
+            r#"<h1>Line  one&#10;Line two</h1>"#,
+            r#"<div class="hidden">Kept under comment media.</div>"#,
+            r#"<p class="x">Overridden after BOM.</p>"#,
+            r#"<p style="display:block" title="{title}">Kept despite overflow.</p>"#,
+        ),
+        title = long_title,
+    );
+    let epub = epub_with_files(
+        "ReviewRegressions",
+        &[(head, &body)],
+        &[
+            ("css/base.css", ".x { display: none } p { display: none }"),
+            (
+                "css/override.css",
+                "\u{feff}/* copyright */\n\n.x { display: block } h1 { white-space: pre-line }",
+            ),
+        ],
+        52,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            aligned_lines(device),
+            vec![
+                ("Line one".to_string(), TextAlign::Center),
+                ("Line two".to_string(), TextAlign::Center),
+                ("Kept under comment media.".to_string(), TextAlign::Justify),
+                ("Overridden after BOM.".to_string(), TextAlign::Justify),
+                ("Kept despite overflow.".to_string(), TextAlign::Justify),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

@@ -285,9 +285,9 @@ impl Fnv {
 /// down to its last part. Tag names fold ASCII case; class names match
 /// case-sensitively.
 fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
-    // A stylesheet may open with a byte order mark.
-    let selector = selector.trim_ascii();
+    // A stylesheet may open with a byte order mark before whitespace.
     let selector = selector.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(selector);
+    let selector = selector.trim_ascii();
     let name_byte =
         |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | 0x80..);
     let mut parts = selector.splitn(2, |byte| *byte == b'.');
@@ -346,7 +346,9 @@ enum CssEscape {
 #[derive(Default)]
 struct SheetState {
     mode: SheetMode,
-    /// ASCII name prefix at a token boundary: 0, u, ur, url, or other.
+    /// UTF-8 BOM prefix state at stylesheet start: 0 start, 1 after 0xEF,
+    /// 2 after 0xEF 0xBB, 3 done.
+    bom: u8,
     url_prefix: u8,
     lexical: Lexical,
     previous: u8,
@@ -716,6 +718,39 @@ impl<'a> CssRules<'a> {
     }
 
     fn sheet_byte(&mut self, byte: u8) {
+        if self.sheet.mode == SheetMode::Overflow {
+            return;
+        }
+        match self.sheet.bom {
+            0 => {
+                if byte == 0xEF {
+                    self.sheet.bom = 1;
+                    return;
+                }
+                self.sheet.bom = 3;
+            }
+            1 => {
+                if byte == 0xBB {
+                    self.sheet.bom = 2;
+                    return;
+                }
+                self.sheet.bom = 3;
+                self.sheet_byte_inner(0xEF);
+            }
+            2 => {
+                self.sheet.bom = 3;
+                if byte == 0xBF {
+                    return;
+                }
+                self.sheet_byte_inner(0xEF);
+                self.sheet_byte_inner(0xBB);
+            }
+            _ => {}
+        }
+        self.sheet_byte_inner(byte);
+    }
+
+    fn sheet_byte_inner(&mut self, byte: u8) {
         if self.sheet.mode == SheetMode::Overflow {
             return;
         }
@@ -2281,5 +2316,44 @@ mod tests {
         let merged = style.overlay(cascade_style(&inline));
         assert_eq!(merged.margin_before(), Some(CssMargin::Paragraph));
         assert_eq!(merged.unindented(), None);
+    }
+
+    #[test]
+    fn bom_before_whitespace_or_comment_does_not_drop_first_rule() {
+        let mut buf = vec![0u8; 4096];
+        for sheet in [
+            "\u{feff}\n.x { display: block }",
+            "\u{feff}   \t\r\n.x { display: block }",
+            "\u{feff}/* copyright */\n.x { display: block }",
+            "\u{feff}@media print { .unused { display: none } }\n.x { display: block }",
+        ] {
+            let mut rules = CssRules::new(&mut buf);
+            rules.begin_chapter(true);
+            rules.link("a.css");
+            rules.link("b.css");
+            assert!(!rules.begin_body(true));
+            rules.begin_load();
+            rules.begin_linked_sheet(0);
+            rules.feed(b".x { display: none }");
+            rules.end_sheet();
+            rules.begin_linked_sheet(1);
+            for byte in sheet.as_bytes() {
+                rules.feed(core::slice::from_ref(byte));
+            }
+            rules.end_sheet();
+            rules.finish_load();
+            rules.begin_chapter(false);
+            rules.link("a.css");
+            rules.link("b.css");
+            assert!(rules.begin_body(false));
+            assert!(
+                !rules.style_for("p class=\"x\"").display_none(),
+                "BOM sheet failed: {sheet:?}"
+            );
+        }
+
+        // A non-BOM multi-byte sequence opening with 0xEF must preserve all bytes.
+        let r = loaded(&mut buf, ".\u{ff01} { font-style: italic }", 1);
+        assert_eq!(r.style_for("p class=\"\u{ff01}\"").italic(), Some(true));
     }
 }

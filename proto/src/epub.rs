@@ -4478,7 +4478,11 @@ impl XhtmlBlockStreamParser {
             if self.in_body {
                 // Only resolve linked rules after the restart check. The
                 // body is the inheritance root and needs no element frame.
-                let style = element_style(tag, css.as_deref());
+                let style = if from_overflow {
+                    CssStyle::default()
+                } else {
+                    element_style(tag, css.as_deref())
+                };
                 self.in_body = !style.display_none() && !tag_is_hidden_by_attribute(tag);
                 let own = self.block_style(tag, style);
                 self.italic_depth = u8::from(style.italic() == Some(true));
@@ -4495,7 +4499,7 @@ impl XhtmlBlockStreamParser {
         // its `style` attribute over them. `display: none` and hidden
         // attributes skip the subtree; `visibility: hidden` inherits and can
         // be restored by a descendant with `visibility: visible`.
-        let style = if self.in_body {
+        let style = if self.in_body && !from_overflow {
             element_style(tag, css.as_deref())
         } else {
             CssStyle::default()
@@ -4636,11 +4640,13 @@ impl XhtmlBlockStreamParser {
             self.role = TextRole::Heading1;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "h2") {
             self.flush(sink)?;
             self.role = TextRole::Heading2;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "h3")
             || tag_name_is(tag, "h4")
             || tag_name_is(tag, "h5")
@@ -4650,6 +4656,7 @@ impl XhtmlBlockStreamParser {
             self.role = TextRole::Heading3;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
@@ -5022,6 +5029,9 @@ impl XhtmlBlockStreamParser {
             || tag_name_is(tag, "h5")
             || tag_name_is(tag, "h6")
         {
+            if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
+                self.block.clear();
+            }
             self.flush(sink)?;
             self.role = TextRole::Body;
             self.bold_depth = self.bold_depth.saturating_sub(1);
@@ -5357,45 +5367,94 @@ impl XhtmlBlockStreamParser {
     }
 }
 
+fn media_query_applies(tokens: [&str; 2], token_count: usize, has_parens: bool) -> bool {
+    if has_parens {
+        return false;
+    }
+    match token_count {
+        1 => tokens[0].eq_ignore_ascii_case("all") || tokens[0].eq_ignore_ascii_case("screen"),
+        2 if tokens[0].eq_ignore_ascii_case("only") => {
+            tokens[1].eq_ignore_ascii_case("all") || tokens[1].eq_ignore_ascii_case("screen")
+        }
+        2 if tokens[0].eq_ignore_ascii_case("not") => {
+            let kind = tokens[1];
+            kind.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !kind.eq_ignore_ascii_case("all")
+                && !kind.eq_ignore_ascii_case("screen")
+                && !kind.eq_ignore_ascii_case("not")
+                && !kind.eq_ignore_ascii_case("only")
+                && !kind.eq_ignore_ascii_case("and")
+                && !kind.eq_ignore_ascii_case("or")
+        }
+        _ => false,
+    }
+}
+
 /// Returns whether a stylesheet's `media` attribute applies to the reader
-/// screen. Omitted or empty `media` applies unconditionally.
+/// screen. Omitted or empty/comment-only `media` applies unconditionally.
 fn media_applies(media: Option<&str>) -> bool {
     let Some(media) = media else {
         return true;
     };
-    let media = media.trim_matches(|ch: char| ch.is_ascii_whitespace());
-    if media.is_empty() {
+    let bytes = media.as_bytes();
+    let mut i = 0usize;
+    let mut saw_comma = false;
+    let mut saw_any_content = false;
+    let mut tokens = [""; 2];
+    let mut token_count = 0usize;
+    let mut has_parens = false;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b',' {
+            saw_comma = true;
+            if media_query_applies(tokens, token_count, has_parens) {
+                return true;
+            }
+            token_count = 0;
+            has_parens = false;
+            i += 1;
+            continue;
+        }
+        saw_any_content = true;
+        if bytes[i] == b'(' || bytes[i] == b')' {
+            has_parens = true;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b','
+            && bytes[i] != b'('
+            && bytes[i] != b')'
+            && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+        {
+            i += 1;
+        }
+        if token_count < tokens.len() {
+            tokens[token_count] = &media[start..i];
+        }
+        token_count += 1;
+    }
+    if !saw_comma && !saw_any_content {
         return true;
     }
-    media.split(',').any(|query| {
-        let query = query.trim_matches(|ch: char| ch.is_ascii_whitespace());
-        if query.is_empty() || query.contains('(') || query.contains(')') {
-            return false;
-        }
-        let mut tokens = query.split_ascii_whitespace();
-        let Some(first) = tokens.next() else {
-            return false;
-        };
-        match (tokens.next(), tokens.next()) {
-            (None, None) => {
-                first.eq_ignore_ascii_case("all") || first.eq_ignore_ascii_case("screen")
-            }
-            (Some(kind), None) if first.eq_ignore_ascii_case("only") => {
-                kind.eq_ignore_ascii_case("all") || kind.eq_ignore_ascii_case("screen")
-            }
-            (Some(kind), None) if first.eq_ignore_ascii_case("not") => {
-                kind.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-                    && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && !kind.eq_ignore_ascii_case("all")
-                    && !kind.eq_ignore_ascii_case("screen")
-                    && !kind.eq_ignore_ascii_case("not")
-                    && !kind.eq_ignore_ascii_case("only")
-                    && !kind.eq_ignore_ascii_case("and")
-                    && !kind.eq_ignore_ascii_case("or")
-            }
-            _ => false,
-        }
-    })
+    media_query_applies(tokens, token_count, has_parens)
 }
 
 /// Skip-tag names are stored owned (streaming input has no stable slice
@@ -12207,6 +12266,105 @@ mod tests {
              <body><div style=\"white-space: pre\">\nword\nnext\n</div></body></html>",
         );
         assert_eq!(texts(&css_pre), ["\u{a0}", "word", "next"]);
+    }
+
+    #[test]
+    fn oversized_body_element_ignores_truncated_style_and_bare_tag_hiding() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style>body {{ display: none }} p {{ display: none }}</style></head>\
+             <body style=\"display:block\" title=\"{long_title}\">\
+             <p style=\"display:block\" title=\"{long_title}\">Visible.</p>\
+             <p style=\"display:block\">Also visible.</p>\
+             </body></html>"
+        );
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        let mut loaded = false;
+        let streamed = loop {
+            let mut sink = ParagraphSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            rules.begin_chapter(!loaded);
+            match xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(texts(&streamed.done), ["Visible.", "Also visible."]);
+    }
+
+    #[test]
+    fn media_queries_ignore_css_comments_without_splitting_inside_them() {
+        assert!(!media_applies(Some("print /* print, screen, or audio */")));
+        assert!(!media_applies(Some("print /* unclosed, screen")));
+        assert!(!media_applies(Some("scr/* comment */een")));
+        assert!(!media_applies(Some(",")));
+        assert!(media_applies(Some("only/* comment */screen")));
+        assert!(media_applies(Some("print, /* c */ screen")));
+        assert!(media_applies(Some("/* only comment */")));
+        assert!(media_applies(Some("/* (min-width: 2000px) */ screen")));
+    }
+
+    #[test]
+    fn headings_honor_white_space_declarations_while_keeping_role_bold_center() {
+        #[derive(Default)]
+        struct HeadingSink {
+            items: StdVec<(std::string::String, TextRole, FontStyle, TextAlign)>,
+        }
+        impl XhtmlBlockSink for HeadingSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                role: TextRole,
+                style: FontStyle,
+                align: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.items
+                        .push((std::string::String::from(text), role, style, align));
+                }
+                Ok(())
+            }
+        }
+        let mut book = StyledBook::new(&[("s.css", "h1, p { white-space: pre-line }")]);
+        let (streamed, whole) = book.parse::<HeadingSink>(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><h1>Line  one\nLine two</h1><h2>Single  line\ncollapsed</h2></body></html>",
+        );
+        assert_eq!(streamed.items, whole.items);
+        assert_eq!(
+            streamed.items,
+            [
+                (
+                    std::string::String::from("Line one"),
+                    TextRole::Heading1,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+                (
+                    std::string::String::from("Line two"),
+                    TextRole::Heading1,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+                (
+                    std::string::String::from("Single line collapsed"),
+                    TextRole::Heading2,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+            ]
+        );
     }
 
     #[test]
