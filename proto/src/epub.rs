@@ -4192,6 +4192,8 @@ pub struct XhtmlBlockStreamParser {
     /// The last preformatted character emitted was a space (`' '` or NBSP),
     /// carried across inline style runs so consecutive spaces stay separate.
     pre_after_space: bool,
+    /// The open paragraph has already emitted text or an inline image.
+    paragraph_open: bool,
 }
 
 const NO_BREAK_SPACE: char = '\u{00A0}';
@@ -4269,6 +4271,7 @@ impl XhtmlBlockStreamParser {
             pre_has_lines: false,
             pre_after_cr: false,
             pre_after_space: false,
+            paragraph_open: false,
         }
     }
 
@@ -4729,6 +4732,7 @@ impl XhtmlBlockStreamParser {
     /// Called before a character that is not spacing joins the open block.
     #[inline]
     fn before_text(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.paragraph_open = true;
         if self.margins_changed {
             self.settle_margins(sink)?;
         }
@@ -5131,6 +5135,7 @@ impl XhtmlBlockStreamParser {
         self.float_left_block = false;
         self.pre_line_open = false;
         self.pre_after_space = false;
+        self.paragraph_open = false;
         let run = self.run();
         flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
     }
@@ -5152,6 +5157,9 @@ impl XhtmlBlockStreamParser {
         } else {
             sink.push_image(src, alt, self.stream_offset)?
         };
+        if sink.wants_inline_images() && taken > 0 {
+            self.paragraph_open = true;
+        }
         self.stream_offset = self.stream_offset.saturating_add(taken);
         Ok(())
     }
@@ -5179,6 +5187,14 @@ impl XhtmlBlockStreamParser {
         if self.white_space() == CssWhiteSpace::Pre && self.block.as_str() == " " {
             self.block.clear();
             return push_run_at(sink, &mut self.stream_offset, "\u{a0}", run, false);
+        }
+        if self.paragraph_open
+            && !self.block.is_empty()
+            && self.block.as_str().trim_matches(is_html_space).is_empty()
+        {
+            self.block.clear();
+            let _ = self.block.push(' ');
+            return Ok(());
         }
         flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)
     }
@@ -5215,28 +5231,32 @@ fn media_applies(media: Option<&str>) -> bool {
         return true;
     }
     media.split(',').any(|query| {
-        let mut tokens = query.trim().split_ascii_whitespace();
+        let query = query.trim();
+        if query.is_empty() || query.contains('(') || query.contains(')') {
+            return false;
+        }
+        let mut tokens = query.split_ascii_whitespace();
         let Some(first) = tokens.next() else {
             return false;
         };
-        if first.eq_ignore_ascii_case("not") {
-            let Some(kind) = tokens.next() else {
-                return false;
-            };
-            let kind = kind.split('(').next().unwrap_or("");
-            !kind.is_empty()
-                && !kind.eq_ignore_ascii_case("all")
-                && !kind.eq_ignore_ascii_case("screen")
-        } else {
-            let kind = if first.eq_ignore_ascii_case("only") {
-                tokens.next().unwrap_or("")
-            } else {
-                first
-            };
-            let kind = kind.split('(').next().unwrap_or("");
-            kind.is_empty()
-                || kind.eq_ignore_ascii_case("all")
-                || kind.eq_ignore_ascii_case("screen")
+        match (tokens.next(), tokens.next()) {
+            (None, None) => {
+                first.eq_ignore_ascii_case("all") || first.eq_ignore_ascii_case("screen")
+            }
+            (Some(kind), None) if first.eq_ignore_ascii_case("only") => {
+                kind.eq_ignore_ascii_case("all") || kind.eq_ignore_ascii_case("screen")
+            }
+            (Some(kind), None) if first.eq_ignore_ascii_case("not") => {
+                kind.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                    && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !kind.eq_ignore_ascii_case("all")
+                    && !kind.eq_ignore_ascii_case("screen")
+                    && !kind.eq_ignore_ascii_case("not")
+                    && !kind.eq_ignore_ascii_case("only")
+                    && !kind.eq_ignore_ascii_case("and")
+                    && !kind.eq_ignore_ascii_case("or")
+            }
+            _ => false,
         }
     })
 }
@@ -10841,7 +10861,7 @@ mod tests {
         assert_eq!(
             sink.fragments[3],
             (
-                "bold".into(),
+                " bold".into(),
                 TextRole::Body,
                 FontStyle::Bold,
                 TextAlign::Justify,
@@ -11352,6 +11372,47 @@ mod tests {
         assert_eq!(found[4].style, FontStyle::Bold);
         assert_eq!(found[5].style, FontStyle::Italic);
         assert_eq!(found[7].style, FontStyle::Italic);
+    }
+
+    #[test]
+    fn conditional_media_queries_are_skipped_conservatively() {
+        let xhtml = concat!(
+            "<html><head>",
+            "<style media=\"screen and (min-width: 2000px)\">.c1 { display: none }</style>",
+            "<style media=\"only screen and (min-width: 2000px)\">.c2 { display: none }</style>",
+            "<style media=\"all and (prefers-color-scheme: dark)\">.c3 { display: none }</style>",
+            "<style media=\"(min-width: 2000px)\">.c4 { display: none }</style>",
+            "<style media=\"not print and (color)\">.c5 { display: none }</style>",
+            "<style media=\"not (min-width: 2000px)\">.c6 { display: none }</style>",
+            "<style media=\"screen and (min-width: 2000px), screen\">.c7 { font-weight: bold }</style>",
+            "</head><body>",
+            "<p class=\"c1\">C1</p>",
+            "<p class=\"c2\">C2</p>",
+            "<p class=\"c3\">C3</p>",
+            "<p class=\"c4\">C4</p>",
+            "<p class=\"c5\">C5</p>",
+            "<p class=\"c6\">C6</p>",
+            "<p class=\"c7\">C7</p>",
+            "</body></html>",
+        );
+        let mut book = StyledBook::new(&[]);
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["C1", "C2", "C3", "C4", "C5", "C6", "C7"]);
+        assert_eq!(found[6].style, FontStyle::Bold);
+    }
+
+    #[test]
+    fn prose_preserves_collapsible_spaces_between_styled_spans() {
+        let found = styled_paragraphs(
+            ".x { font-style: italic }",
+            concat!(
+                "<p><span class=\"x\">New</span> <span class=\"x\">York</span></p>",
+                "<p><span class=\"x\">New</span>  \n <span class=\"x\"> York</span></p>",
+                "<p> <em>Hello</em></p>",
+                "<p><span class=\"x\">New</span> <b></b> <span class=\"x\">York</span></p>",
+            ),
+        );
+        assert_eq!(texts(&found), ["New York", "New York", "Hello", "New York"]);
     }
 
     #[test]

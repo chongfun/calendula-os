@@ -674,55 +674,33 @@ where
         baseline_y: i16,
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
-        let mut cursor_x = x;
+        let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
         for piece in inline_pieces(text) {
             let run = match piece {
                 InlinePiece::Image(token) => {
-                    let image = images.place(token, cursor_x, baseline_y);
+                    let image = images.place(token, fixed_round(cursor_fp), baseline_y);
                     draw_image(fb, &image);
-                    cursor_x = cursor_x.saturating_add(image.width as i16);
+                    cursor_fp = cursor_fp.saturating_add(i32::from(image.width) << 4);
                     continue;
                 }
                 InlinePiece::Text(run) => run,
             };
-            let mut run_start = 0usize;
-            let mut iter = run.char_indices();
-            while let Some((index, ch)) = iter.next() {
-                if ch != STYLE_MARKER {
+            let mut chars = run.chars();
+            while let Some(ch) = chars.next() {
+                if ch == STYLE_MARKER {
+                    if let Some(code) = chars.next() {
+                        style = display::font::style_from_marker_code(code).unwrap_or(style);
+                    }
                     continue;
                 }
-                if run_start < index {
-                    cursor_x = self.draw_text(
-                        fb,
-                        &run[run_start..index],
-                        size,
-                        weight,
-                        style,
-                        cursor_x,
-                        baseline_y,
-                    )?;
-                }
-                if let Some((code_index, code)) = iter.next() {
-                    style = display::font::style_from_marker_code(code).unwrap_or(style);
-                    run_start = code_index + code.len_utf8();
-                } else {
-                    run_start = index + ch.len_utf8();
-                }
-            }
-            if run_start < run.len() {
-                cursor_x = self.draw_text(
-                    fb,
-                    &run[run_start..],
-                    size,
-                    weight,
-                    style,
-                    cursor_x,
-                    baseline_y,
-                )?;
+                let face = custom_face(self.source, size, weight, style)?;
+                let metric = self.metric_for_char(face, ch)?;
+                self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
+                cursor_fp += i32::from(metric.advance_fp);
             }
         }
-        Some(cursor_x)
+        Some(fixed_round(cursor_fp))
     }
 
     /// `styled_ink_width` for a line holding inline images, each image
@@ -802,28 +780,6 @@ where
             }
         }
         ink.width()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text(
-        &mut self,
-        fb: &mut Framebuffer,
-        text: &str,
-        size: FontSize,
-        weight: FontWeight,
-        style: FontStyle,
-        x: i16,
-        baseline_y: i16,
-    ) -> Option<i16> {
-        let face = custom_face(self.source, size, weight, style)?;
-        let mut cursor_fp = (x as i32) << 4;
-        for ch in text.chars() {
-            let x = fixed_round(cursor_fp);
-            let metric = self.metric_for_char(face, ch)?;
-            self.draw_glyph(fb, face, ch, metric, x, baseline_y)?;
-            cursor_fp += metric.advance_fp as i32;
-        }
-        Some(fixed_round(cursor_fp))
     }
 
     fn draw_glyph(

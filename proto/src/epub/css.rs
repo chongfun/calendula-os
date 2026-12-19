@@ -403,6 +403,8 @@ pub struct CssRules<'a> {
     wanted: bool,
     reload: bool,
     into_own: bool,
+    just_loaded: bool,
+    preserve_linked: bool,
     sheet: SheetState,
 }
 
@@ -430,6 +432,8 @@ impl<'a> CssRules<'a> {
             wanted: false,
             reload: true,
             into_own: true,
+            just_loaded: false,
+            preserve_linked: false,
             sheet: SheetState::default(),
         };
         if usize::from(state.linked) <= rules.capacity() && state.linked_order <= OWN_ORDER_BASE {
@@ -485,6 +489,7 @@ impl<'a> CssRules<'a> {
         self.active = false;
         self.wanted = false;
         self.into_own = true;
+        self.preserve_linked = core::mem::take(&mut self.just_loaded) || !reload;
         self.sheet = SheetState::default();
     }
 
@@ -551,6 +556,8 @@ impl<'a> CssRules<'a> {
         self.own_order = OWN_ORDER_BASE;
         self.source = 0;
         self.into_own = false;
+        self.just_loaded = false;
+        self.preserve_linked = false;
         self.sheet = SheetState::default();
     }
 
@@ -560,6 +567,7 @@ impl<'a> CssRules<'a> {
     pub fn finish_load(&mut self) {
         self.source = self.link_hash;
         self.into_own = true;
+        self.just_loaded = true;
         self.sheet = SheetState::default();
     }
 
@@ -1066,6 +1074,23 @@ impl<'a> CssRules<'a> {
                         return;
                     }
                 }
+            }
+            if self.len() >= self.capacity()
+                && self.linked > 0
+                && !self.preserve_linked
+                && !(self.link_count > 0 && self.link_hash == self.source)
+            {
+                let old_linked = usize::from(self.linked);
+                let own = usize::from(self.own);
+                if own > 0 {
+                    self.buf.copy_within(
+                        old_linked * CSS_RULE_BYTES..(old_linked + own) * CSS_RULE_BYTES,
+                        0,
+                    );
+                }
+                self.linked = 0;
+                self.linked_order = 0;
+                self.source = 0;
             }
             let len = self.len();
             if len >= self.capacity() || self.own_order == u16::MAX {
@@ -1855,5 +1880,81 @@ mod tests {
             assert_eq!(style.italic(), Some(false), "tag={tag}");
             assert_eq!(style.align(), Some(TextAlign::Left), "tag={tag}");
         }
+    }
+
+    #[test]
+    fn unlinked_chapter_style_reclaims_inactive_linked_rules() {
+        let mut sheet = std::string::String::new();
+        for i in 0..300 {
+            use core::fmt::Write as _;
+            let _ = writeln!(sheet, ".u{i} {{ font-style: italic }}");
+        }
+        let mut buf = vec![0u8; 4096];
+        let mut rules = CssRules::new(&mut buf);
+
+        // Chapter 2 links a sheet that completely fills the rule table.
+        rules.begin_chapter(true);
+        rules.link("big.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.feed(sheet.as_bytes());
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("big.css");
+        assert!(rules.begin_body(false));
+        assert_eq!(rules.style_for("p class=\"u0\"").italic(), Some(true));
+
+        // Chapter 3 has no links and embeds its own `<style>` rule.
+        rules.begin_chapter(true);
+        rules.feed(b".skip { display: none }");
+        rules.end_sheet();
+        assert!(rules.begin_body(true));
+        assert!(
+            rules.style_for("p class=\"skip\"").hides(),
+            "embedded style must reclaim space occupied by inactive linked rules"
+        );
+        assert_eq!(rules.style_for("p class=\"u0\""), CssStyle::default());
+
+        // Subsequent unlinked chapter where 200 inactive linked rules share capacity
+        // with 100 embedded `<style>` rules keeps all 100 `<style>` rules.
+        let mut sheet200 = std::string::String::new();
+        for i in 0..200 {
+            use core::fmt::Write as _;
+            let _ = writeln!(sheet200, ".m{i} {{ font-style: italic }}");
+        }
+        rules.begin_chapter(true);
+        rules.link("mid.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.feed(sheet200.as_bytes());
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("mid.css");
+        assert!(rules.begin_body(false));
+
+        rules.begin_chapter(true);
+        for i in 0..100 {
+            let own = std::format!(".k{i} {{ font-weight: bold }}");
+            rules.feed(own.as_bytes());
+        }
+        rules.end_sheet();
+        assert!(rules.begin_body(true));
+        assert_eq!(rules.style_for("p class=\"k0\"").bold(), Some(true));
+        assert_eq!(rules.style_for("p class=\"k99\"").bold(), Some(true));
+
+        // Next chapter linking `big.css` again reloads it cleanly.
+        rules.begin_chapter(true);
+        rules.link("big.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.feed(sheet.as_bytes());
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("big.css");
+        assert!(rules.begin_body(false));
+        assert_eq!(rules.style_for("p class=\"u0\"").italic(), Some(true));
     }
 }

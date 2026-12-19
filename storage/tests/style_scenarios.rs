@@ -664,3 +664,143 @@ fn stylesheet_read_budget_exhaustion_does_not_fail_book_open() {
         "chapter 15 must remain readable even after the stylesheet read budget expires"
     );
 }
+
+#[test]
+fn styled_opening_word_does_not_trigger_boilerplate_drop() {
+    let body = concat!(
+        r#"<p><span style="font-weight:bold">English</span> was her first language.</p>"#,
+        r#"<p>The word <em>title</em> appeared twice.</p>"#,
+        r#"<p><em>English</em></p>"#,
+        r#"<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>"#,
+    );
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Emphasis", body, 47),
+    );
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                (
+                    "\x1b2English \x1b0was her first language.".to_string(),
+                    FontStyle::Bold,
+                ),
+                (
+                    "The word \x1b1title \x1b0appeared twice.".to_string(),
+                    FontStyle::Regular,
+                ),
+            ],
+            "{when}"
+        );
+    };
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    let mut reopened = Device::wake(&card);
+    open_book(&mut reopened);
+    check(&reopened, "cache reload");
+
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn prose_spaces_between_styled_spans_reach_the_page() {
+    let epub = epub_with_files(
+        "SpanSpaces",
+        &[(
+            "<style>.x { font-style: italic }</style>",
+            r#"<p><span class="x">New</span> <span class="x">York</span></p>"#,
+        )],
+        &[],
+        48,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            laid_lines(device),
+            vec![(
+                "\x1b1New York".to_string(),
+                proto::text::TextAlign::Justify,
+                true
+            )],
+            "{when}"
+        );
+    };
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    let mut reopened = Device::wake(&card);
+    open_book(&mut reopened);
+    check(&reopened, "cache reload");
+
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn unlinked_chapter_style_applies_past_full_linked_table() {
+    use core::fmt::Write as _;
+
+    let mut big_css = String::new();
+    for i in 0..300 {
+        let _ = writeln!(big_css, ".u{i} {{ font-style: italic }}");
+    }
+    let epub = epub_with_files(
+        "ReclaimCss",
+        &[
+            ("", "<p>First.</p>"),
+            (
+                r#"<link rel="stylesheet" href="../css/big.css"/>"#,
+                "<p>Second.</p>",
+            ),
+            (
+                "<style>.skip { display: none }</style>",
+                r#"<p class="skip">Hidden.</p><p>Visible.</p>"#,
+            ),
+        ],
+        &[("css/big.css", &big_css)],
+        49,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.turn(1);
+    device.turn(1);
+    assert_eq!(
+        lines(&device),
+        vec![("Visible.".to_string(), FontStyle::Regular)]
+    );
+}
+
+#[test]
+fn conditional_media_query_does_not_hide_text() {
+    let epub = epub_with_files(
+        "MediaQuery",
+        &[(
+            r#"<style media="screen and (min-width: 2000px)">.x { display: none }</style>"#,
+            r#"<p class="x">Readable.</p>"#,
+        )],
+        &[],
+        50,
+    );
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    assert_eq!(
+        lines(&device),
+        vec![("Readable.".to_string(), FontStyle::Regular)]
+    );
+}

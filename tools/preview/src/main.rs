@@ -418,6 +418,8 @@ struct PreviewSink<'a> {
     line_style: FontStyle,
     pending_space: bool,
     dropping_paragraph: bool,
+    paragraph_has_output: bool,
+    paragraph_preformatted: bool,
 }
 
 impl<'a> PreviewSink<'a> {
@@ -430,6 +432,8 @@ impl<'a> PreviewSink<'a> {
             line_style: FontStyle::Regular,
             pending_space: false,
             dropping_paragraph: false,
+            paragraph_has_output: false,
+            paragraph_preformatted: false,
         }
     }
 }
@@ -490,11 +494,14 @@ fn push_styled_fragment(
     if sink.dropping_paragraph {
         if paragraph_end {
             sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             sink.pending_space = false;
         }
         return;
     }
     let preformatted = mode == TextMode::Preformatted;
+    sink.paragraph_preformatted |= preformatted;
     let (mut normalized, starts_with_space, ends_with_space) = normalize_text(text, preformatted);
     // Mirrors the firmware sink: an empty run (`</p>` after a style run, or a
     // fragment whose only bytes were dropped control characters) is not a
@@ -508,26 +515,37 @@ fn push_styled_fragment(
         }
         return;
     }
-    if !preformatted && !sanitize_preview_block(&mut normalized) {
-        sink.dropping_paragraph = !paragraph_end;
+    let whole_paragraph = !sink.paragraph_has_output && sink.line.is_empty() && paragraph_end;
+    if whole_paragraph && !preformatted && !sanitize_preview_block(&mut normalized) {
+        sink.paragraph_has_output = false;
+        sink.paragraph_preformatted = false;
         sink.pending_space = false;
-        if paragraph_end {
-            flush_preview_line(sink, true);
-        }
+        flush_preview_line(sink, true);
         return;
     }
 
     let align = if preformatted {
         align
     } else {
-        normalize_decorative_separator(&mut normalized);
-        block_align_for(align, &normalized, role)
+        if whole_paragraph {
+            normalize_decorative_separator(&mut normalized);
+        }
+        block_align_for(align, if whole_paragraph { &normalized } else { "" }, role)
     };
     let x = reader_x_for(role);
     let max_x = READER_RIGHT_X;
 
     if !sink.line.is_empty() && (sink.line_role != role || sink.line_align != align) {
         flush_preview_line(sink, false);
+        if sink.dropping_paragraph {
+            if paragraph_end {
+                sink.dropping_paragraph = false;
+                sink.paragraph_has_output = false;
+                sink.paragraph_preformatted = false;
+            }
+            sink.pending_space = false;
+            return;
+        }
     }
     if sink.line.is_empty() {
         sink.line_role = role;
@@ -559,6 +577,9 @@ fn push_styled_fragment(
             }
             if !sink.line.is_empty() {
                 flush_preview_line(sink, false);
+                if sink.dropping_paragraph {
+                    break;
+                }
                 leading_space = false;
                 continue;
             }
@@ -593,10 +614,25 @@ fn push_styled_fragment(
             rest = &rest[split_at..];
             if !rest.is_empty() {
                 flush_preview_line(sink, false);
+                if sink.dropping_paragraph {
+                    break;
+                }
                 leading_space = false;
             }
         }
+        if sink.dropping_paragraph {
+            break;
+        }
         first_word = false;
+    }
+    if sink.dropping_paragraph {
+        if paragraph_end {
+            sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
+        }
+        sink.pending_space = false;
+        return;
     }
 
     sink.pending_space |= ends_with_space;
@@ -614,14 +650,65 @@ fn append_styled_word(line: &mut String, word: &str, style: FontStyle, leading_s
     line.push_str(word);
 }
 
+fn preview_plain_styled_text(styled: &str) -> String {
+    let mut out = String::new();
+    let mut skip_code = false;
+    for ch in styled.chars() {
+        if skip_code {
+            skip_code = false;
+            continue;
+        }
+        if ch == STYLE_MARKER {
+            skip_code = true;
+            continue;
+        }
+        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim_matches(|ch: char| ch.is_ascii_whitespace())
+        .to_string()
+}
+
 fn flush_preview_line(sink: &mut PreviewSink<'_>, paragraph_end: bool) {
     if sink.line.is_empty() {
         if paragraph_end {
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             if let Some(previous) = sink.lines.lines.last_mut() {
                 previous.paragraph_end = true;
             }
         }
         return;
+    }
+    if !sink.paragraph_has_output && !sink.paragraph_preformatted {
+        let mut plain = preview_plain_styled_text(&sink.line);
+        let mut drop = false;
+        if paragraph_end {
+            let is_decor = is_decorative_separator(&plain)
+                || decorative_prefix_rest(&plain).is_some_and(|rest| rest.is_empty());
+            if !sanitize_preview_block(&mut plain) {
+                drop = true;
+            } else if is_decor {
+                sink.line.clear();
+                sink.line.push_str("* * *");
+                sink.line_align = block_align_for(sink.line_align, "* * *", sink.line_role);
+            }
+        } else if !plain.is_empty() && line_is_boilerplate_prefix(&plain) {
+            sink.dropping_paragraph = true;
+            drop = true;
+        }
+        if drop {
+            sink.line.clear();
+            sink.line_style = FontStyle::Regular;
+            sink.pending_space = false;
+            sink.paragraph_has_output = false;
+            if paragraph_end {
+                sink.paragraph_preformatted = false;
+            }
+            return;
+        }
     }
     if sink.lines.lines.len() < MAX_PREVIEW_LINES {
         sink.lines.lines.push(PreviewLine {
@@ -636,6 +723,10 @@ fn flush_preview_line(sink: &mut PreviewSink<'_>, paragraph_end: bool) {
     sink.line.clear();
     sink.line_style = FontStyle::Regular;
     sink.pending_space = false;
+    sink.paragraph_has_output = !paragraph_end;
+    if paragraph_end {
+        sink.paragraph_preformatted = false;
+    }
 }
 
 fn paginate(lines: &PreviewLines) -> Vec<PageSlice> {
@@ -2258,17 +2349,9 @@ fn sanitize_preview_block(block: &mut String) -> bool {
     true
 }
 
-fn is_epub_titlepage_label(text: &str) -> bool {
+fn is_epub_boilerplate_prefix(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.starts_with(": ")
-        || lower == "title"
-        || lower == "author"
-        || lower == "creator"
-        || lower == "language"
-        || lower == "english"
-        || lower == "english:"
-        || lower == "release date"
-        || lower == "original publication"
         || lower.starts_with("most recently updated")
         || lower.starts_with("other information")
         || lower.starts_with("other formats")
@@ -2277,6 +2360,28 @@ fn is_epub_titlepage_label(text: &str) -> bool {
         || lower.starts_with("transcribed from")
         || lower.starts_with("project gutenberg")
         || lower.starts_with("the project gutenberg")
+}
+
+fn is_epub_titlepage_label(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower == "title"
+        || lower == "author"
+        || lower == "creator"
+        || lower == "language"
+        || lower == "english"
+        || lower == "english:"
+        || lower == "release date"
+        || lower == "original publication"
+        || is_epub_boilerplate_prefix(text)
+}
+
+fn line_is_boilerplate_prefix(text: &str) -> bool {
+    is_epub_boilerplate_prefix(text)
+        || contains_gutenberg_metadata(text)
+        || decorative_prefix_rest(text).is_some_and(|rest| {
+            !rest.is_empty()
+                && (is_epub_boilerplate_prefix(rest) || contains_gutenberg_metadata(rest))
+        })
 }
 
 fn contains_gutenberg_metadata(text: &str) -> bool {
@@ -2698,6 +2803,30 @@ mod tests {
         assert_eq!(
             styled_text_snapshot(&spaced.lines[0].text),
             "a [italic]\u{00A0}b"
+        );
+    }
+
+    #[test]
+    fn preview_filters_boilerplate_at_paragraph_boundaries() {
+        let mut lines = PreviewLines::new();
+        let mut sink = PreviewSink::new(&mut lines);
+        proto::epub::xhtml_blocks_to_sink(
+            concat!(
+                "<p><span style=\"font-weight:bold\">English</span> was her first language.</p>",
+                "<p><em>English</em></p>",
+            ),
+            None,
+            &mut sink,
+        )
+        .expect("xhtml parses");
+        let rendered: Vec<String> = lines
+            .lines
+            .iter()
+            .map(|line| styled_text_snapshot(&line.text))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec!["[bold]English [regular]was her first language."]
         );
     }
 }
