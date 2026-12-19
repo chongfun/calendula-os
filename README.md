@@ -128,8 +128,10 @@ builds because it includes the firmware crates.
 
 X4 Pro (ESP32-S3) support lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/cargo-s3.sh`, checked with `tools/check.sh s3`, packaged with
-`tools/build-release.sh x4-pro`). It is a separate platform from the X3/X4 C3
-images. X4 Pro uses the TouchFirst shell: tap visible controls, swipe to page
+`tools/build-release.sh x4-pro`), with board-specific wiring isolated in
+`fw-s3/src/board/` (`x4_pro`) and its 1-bit SDMMC transport in
+`fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images.
+X4 Pro uses the TouchFirst shell: tap visible controls, swipe to page
 through lists or turn reading pages, tap the reading center to open navigation,
 and use the capacitive Home pad or physical page keys for shortcuts.
 Library, Contents, and Settings show the page count at the top left.

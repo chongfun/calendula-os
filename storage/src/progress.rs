@@ -18,14 +18,20 @@ pub const MAX_REPORTED_PERCENT: u8 = 99;
 
 /// Where a scan's progress goes.
 ///
-/// `report` is called only between card operations, not inside a block
-/// transfer or a directory iteration: the card is deselected and its volume
-/// manager free, so an implementation may lend the bus to the panel.
+/// `report` paints immediately only when the volume manager is idle (between
+/// FAT operations, when the card is deselected and the bus can be lent to the
+/// panel). If called while the volume manager is borrowed (for example from a
+/// directory-iteration callback), implementations that borrow the active device
+/// from the manager defer the update without panicking until
+/// [`ProgressSink::flush_deferred`] or the next idle report.
 pub trait ProgressSink {
     /// Milliseconds on the clock reports are spaced by.
     fn now_ms(&mut self) -> u64;
     /// The scan is `percent` done.
     fn report(&mut self, percent: u8);
+    /// Deliver any progress update that was deferred while the volume manager
+    /// was busy.
+    fn flush_deferred(&mut self) {}
 }
 
 /// A sink that shows nothing, for every scan nobody is watching.
