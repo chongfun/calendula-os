@@ -1235,9 +1235,7 @@ a 16-bit source order and a packed `CssStyle`. The table matches three selector 
 tag, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
 an attribute test or an id is left out, because cutting it down to its last
 part would style elements it does not name. Rules inside `@media` and other
-at-rule blocks are left out too. Declarations go through the tokenizer and
-cascade the `style` attribute uses, so a stylesheet and an attribute agree on
-what a value means, and the attribute goes over the stylesheet. The table,
+at-rule blocks are left out too. Declarations go through the tokenizer and cascade the `style` attribute uses, so a stylesheet and an attribute agree on what a value means, and an inline declaration wins at equal `!important` priority. The table,
 its parse buffers and the path scratch its loader needs are 4 KB carved from
 the XHTML scratch between the inflate window (now 11 KB) and the line window,
 so they cost no static RAM and nothing on the stack, and about 275 rules fit.
@@ -1254,16 +1252,14 @@ linked stylesheet through the table's stream parser
 chapter's first window a second time, and one entry lookup and read for each
 stylesheet. Consecutive chapters in the same directory that use the same
 links share one load. The next build step reuses the scratch and reloads
-the first linked stylesheet it encounters. A chapter with no links leaves
-the table in place and unused. The loader checks both the declared size
+the first linked stylesheet it encounters. A chapter with no links leaves the table in place and unused while its own `<style>` rules fit; if local rules exceed remaining capacity, `CssRules::insert` evicts the inactive linked rules and clears their source identity so the next linked chapter reloads its sheets. The loader checks both the declared size
 and the decoded byte count against a 256 KiB limit. Before each file, it
 copies the occupied rules into part of the idle chapter window. A failed
 read or size mismatch restores the previous rules, including any selectors
 the damaged file had overwritten. Rules from a chapter's own `<style>` are appended after the linked ones
 and dropped when the next chapter starts.
 
-An element's style is its stylesheet rules with its `style` attribute over
-them. `font-style` and `font-weight` set italic and bold for the element's
+An element's style is its stylesheet rules with its `style` attribute winning at equal `!important` priority. `font-style` and `font-weight` set italic and bold for the element's
 text, and `normal` takes either back inside an element that set it. A heading
 keeps its bold whatever the book says. `text-align` applies to a block
 element and to the blocks inside it. Inheritance begins at the body.
@@ -1271,9 +1267,7 @@ Tables inherit alignment unless the table or row specifies its own.
 Headings stay centered. `TextAlign::Right` is the fourth alignment: a right-aligned line
 wraps in the full column, takes no first-line indent and is drawn so that its
 ink ends at the right margin. The cache stores it as align byte 3.
-`display: none` and `visibility: hidden` from a rule hide an element the way
-the `style` attribute does, and a `style` attribute that shows the element
-goes over the rule. The parser keeps what a styled element changed in a frame
+`display: none` from a rule skips the element's subtree the way hidden HTML attributes do, while `visibility: hidden` inherits and can be restored inside descendants with `visibility: visible`; an inline `style` attribute wins over a rule at equal `!important` priority. The parser keeps what a styled element changed in a frame
 and puts it back at the end tag. It holds 8 frames, and a styled element
 nested deeper than that keeps the style around it.
 

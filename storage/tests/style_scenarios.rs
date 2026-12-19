@@ -27,6 +27,20 @@ fn open_book(device: &mut Device) {
     assert_eq!(device.app.view, AppView::Reading);
 }
 
+fn reopen_same_size(card: &Card) -> Device {
+    let mut device = Device::wake(card);
+    let header_writes_before = card.disk.section_header_writes();
+    let reads = card.disk.trace_book_reads(|| open_book(&mut device));
+    assert!(reads.section, "did not read section cache");
+    assert!(!reads.xhtml, "read chapter payloads from the EPUB");
+    assert_eq!(
+        card.disk.section_header_writes(),
+        header_writes_before,
+        "reopening at the same size rewrote the section cache header"
+    );
+    device
+}
+
 /// Matching text alone would also pass after a fallback to parsing the EPUB.
 fn reopen_resized(card: &Card) -> Device {
     let mut device = Device::wake(card);
@@ -72,8 +86,7 @@ fn a_plain_opening_is_drawn_plain_before_later_emphasis() {
 
     // Read back from the card, not the build's RAM.
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(lines(&device), "loaded from the cache");
 }
 
@@ -153,8 +166,7 @@ fn preformatted_lines_and_note_references_reach_the_page() {
     check(laid_lines(&device), "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(laid_lines(&device), "loaded from the cache");
 
     // Another size lays the captured blocks out again without the parser.
@@ -320,8 +332,7 @@ fn class_styles_reach_the_page() {
     check(&device, "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(&device, "loaded from the cache");
 
     device.sleep();
@@ -378,8 +389,7 @@ fn indents_kept_lines_and_scene_breaks_reach_the_page() {
     check(&device, "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(&device, "loaded from the cache");
 
     device.sleep();
@@ -437,8 +447,7 @@ fn centered_scene_break_with_zero_text_indent_keeps_following_paragraph_flush_le
     check(&device, "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(&device, "loaded from the cache");
 
     device.sleep();
@@ -494,8 +503,7 @@ fn preformatted_ideographic_space_and_punctuation_spacing_reach_the_page() {
     check(&device, "as built");
 
     device.sleep();
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
+    let device = reopen_same_size(&card);
     check(&device, "loaded from the cache");
 
     device.sleep();
@@ -587,8 +595,7 @@ fn overwide_preformatted_token_wraps_within_page_bounds() {
     open_book(&mut device);
     check(&device, FontSize::Medium, "initial open");
 
-    let mut reopened = Device::wake(&card);
-    open_book(&mut reopened);
+    let reopened = reopen_same_size(&card);
     check(&reopened, FontSize::Medium, "cache reload");
 
     let resized = reopen_resized(&card);
@@ -616,8 +623,7 @@ fn preformatted_spaces_survive_inline_style_boundaries() {
     open_book(&mut device);
     check(&device, "initial open");
 
-    let mut reopened = Device::wake(&card);
-    open_book(&mut reopened);
+    let reopened = reopen_same_size(&card);
     check(&reopened, "cache reload");
 
     let resized = reopen_resized(&card);
@@ -700,8 +706,7 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
     open_book(&mut device);
     check(&device, "initial open");
 
-    let mut reopened = Device::wake(&card);
-    open_book(&mut reopened);
+    let reopened = reopen_same_size(&card);
     check(&reopened, "cache reload");
 
     let resized = reopen_resized(&card);
@@ -738,8 +743,7 @@ fn prose_spaces_between_styled_spans_reach_the_page() {
     open_book(&mut device);
     check(&device, "initial open");
 
-    let mut reopened = Device::wake(&card);
-    open_book(&mut reopened);
+    let reopened = reopen_same_size(&card);
     check(&reopened, "cache reload");
 
     let resized = reopen_resized(&card);
@@ -802,5 +806,55 @@ fn conditional_media_query_does_not_hide_text() {
     assert_eq!(
         lines(&device),
         vec![("Readable.".to_string(), FontStyle::Regular)]
+    );
+}
+
+#[test]
+fn suppressed_metadata_paragraph_does_not_leak_inline_image_to_next_paragraph() {
+    const MARK_PNG: &[u8] = include_bytes!("../../fixtures/images/inline-symbol.png");
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:credits-img</dc:identifier><dc:title>CreditsImg</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="mark" href="mark.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let nav = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch1</a></li></ol></nav></body></html>"#;
+    let ch1 = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body>"#,
+        r#"<p>Credits Alice and Bob and Carol and Dave and Eve and Frank and Grace and Heidi <img src="mark.png"/></p>"#,
+        r#"<p>After.</p>"#,
+        r#"</body></html>"#,
+    );
+    let epub = support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/nav.xhtml", nav.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+        ("OEBPS/mark.png", MARK_PNG.to_vec()),
+    ]);
+
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    assert_eq!(
+        lines(&device),
+        vec![("After.".to_string(), FontStyle::Regular)]
+    );
+    assert_eq!(
+        proto::image::token::inline_image_tokens(device.store.block_text(0)).count(),
+        0
     );
 }

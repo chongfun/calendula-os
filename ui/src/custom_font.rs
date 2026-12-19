@@ -277,9 +277,16 @@ fn finish_run(
 /// glyph sits there, so drawing takes [`display::font::raised_digit`].
 pub const RAISED_DIGIT_OFFSET: u32 = u32::MAX;
 
+enum MetricLookup {
+    Found(GlyphMetric),
+    Missing,
+    IoError,
+}
+
 /// Read one character's metric from the pack, falling back to the raised
 /// digit for a superscript digit the pack does not carry, and to `?` for
-/// any other character it lacks.
+/// any other character it lacks. A transient read failure aborts without
+/// caching a fallback glyph.
 fn metric_for_char(
     reader: &mut dyn PackReader,
     face: FontPackFaceRecord,
@@ -290,37 +297,50 @@ fn metric_for_char(
     } else {
         ch as u16
     };
-    metric(reader, face, codepoint)
-        .or_else(|| {
-            let (raised, _) = display::font::raised_digit(codepoint, face.baseline)?;
-            Some(GlyphMetric {
-                offset: RAISED_DIGIT_OFFSET,
-                ..raised
-            })
-        })
-        .or_else(|| metric(reader, face, b'?' as u16))
+    match metric(reader, face, codepoint) {
+        MetricLookup::Found(found) => Some(found),
+        MetricLookup::IoError => None,
+        MetricLookup::Missing => {
+            if let Some((raised, _)) = display::font::raised_digit(codepoint, face.baseline) {
+                return Some(GlyphMetric {
+                    offset: RAISED_DIGIT_OFFSET,
+                    ..raised
+                });
+            }
+            match metric(reader, face, b'?' as u16) {
+                MetricLookup::Found(fallback) => Some(fallback),
+                MetricLookup::Missing | MetricLookup::IoError => None,
+            }
+        }
+    }
 }
 
-fn metric(
-    reader: &mut dyn PackReader,
-    face: FontPackFaceRecord,
-    codepoint: u16,
-) -> Option<GlyphMetric> {
-    let index = font_pack_codepoint_index(codepoint)?;
+fn metric(reader: &mut dyn PackReader, face: FontPackFaceRecord, codepoint: u16) -> MetricLookup {
+    let Some(index) = font_pack_codepoint_index(codepoint) else {
+        return MetricLookup::Missing;
+    };
     if index >= face.metric_count as usize {
-        return None;
+        return MetricLookup::Missing;
     }
-    let offset = face
+    let Some(offset) = face
         .metrics_offset
-        .checked_add((index * FONT_PACK_METRIC_BYTES) as u32)?;
+        .checked_add((index * FONT_PACK_METRIC_BYTES) as u32)
+    else {
+        return MetricLookup::Missing;
+    };
     let mut bytes = [0u8; FONT_PACK_METRIC_BYTES];
-    reader.read_records(offset, core::slice::from_mut(&mut bytes))?;
+    if reader
+        .read_records(offset, core::slice::from_mut(&mut bytes))
+        .is_none()
+    {
+        return MetricLookup::IoError;
+    }
     let metric = decode_metric(&bytes);
     // A fixed superscript slot may be empty even in a full metric table.
     if metric.len == 0 && display::font::superscript_digit_value(codepoint).is_some() {
-        return None;
+        return MetricLookup::Missing;
     }
-    Some(metric)
+    MetricLookup::Found(metric)
 }
 
 pub fn decode_metric(bytes: &MetricRecord) -> GlyphMetric {
@@ -711,5 +731,41 @@ mod tests {
 
         assert_eq!(pack.opens.get(), 2, "a new pack identity must refill");
         assert!(seen.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn transient_read_failure_does_not_cache_raised_digit_for_present_superscript() {
+        struct FlakyReader<'a> {
+            pack: &'a FakePack,
+            fail: Cell<bool>,
+        }
+        impl PackReader for FlakyReader<'_> {
+            fn read_records(&mut self, offset: u32, records: &mut [MetricRecord]) -> Option<()> {
+                if self.fail.get() {
+                    return None;
+                }
+                FakeReader(self.pack).read_records(offset, records)
+            }
+        }
+
+        let regular = face(0, METRICS_OFFSET);
+        let native = expected_metric(regular, '\u{00B9}');
+        let pack = FakePack::with_faces(&[regular]);
+        let mut cache = MetricCache::new();
+        let mut reader = FlakyReader {
+            pack: &pack,
+            fail: Cell::new(true),
+        };
+        assert_eq!(
+            cache.fill_and_lookup(&mut reader, IDENTITY, regular, '\u{00B9}'),
+            None
+        );
+
+        reader.fail.set(false);
+        assert_eq!(
+            cache.fill_and_lookup(&mut reader, IDENTITY, regular, '\u{00B9}'),
+            Some(native),
+            "recovered read must return the pack's native glyph rather than a cached sentinel"
+        );
     }
 }

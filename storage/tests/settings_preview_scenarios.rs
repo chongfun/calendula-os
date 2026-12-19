@@ -932,15 +932,19 @@ fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
         )),
         "right-aligned mixed-style custom font line must draw"
     );
-    let right = ui::reading::ReadingBlocks::page_box(&*device.store).right;
+    let page_box = ui::reading::ReadingBlocks::page_box(&*device.store);
+    let right = page_box.right;
+    let first_ink = (0..fb.frame_width())
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16;
     let edge = (0..fb.frame_width())
         .rev()
         .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
         .expect("the custom font draws ink") as i16
         + 1;
     assert!(
-        edge <= right,
-        "right-aligned custom font line ends at {edge}, page edge {right}"
+        (right - 1..=right).contains(&edge) && first_ink > page_box.left + 20,
+        "right-aligned custom font line drew {first_ink}..{edge}, expected end at {right}"
     );
 }
 
@@ -995,11 +999,12 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
     device.store.mark_last_block_inline_images(12);
     device.store.mark_last_block_unindented();
 
-    let right = ui::reading::ReadingBlocks::page_box(&*device.store).right;
+    let page_box = ui::reading::ReadingBlocks::page_box(&*device.store);
+    let right = page_box.right;
     let mut fb = Framebuffer::new();
     fb.set_frame(FbFrame::Portrait);
     let mut metrics = MetricCache::new();
-    let mut saw_image = false;
+    let mut image_x = None;
     assert!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
@@ -1011,9 +1016,9 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
                 block_count: 1,
             },
             |_, placed| {
-                saw_image = true;
+                image_x = Some(placed.x);
                 assert!(
-                    placed.x >= 0 && placed.x + placed.width as i16 <= right,
+                    placed.x > page_box.left + 20 && placed.x + placed.width as i16 <= right,
                     "custom-font inline image out of bounds: x={} width={}",
                     placed.x,
                     placed.width
@@ -1022,14 +1027,14 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
         )),
         "right-aligned mixed-style custom font inline-image line must draw"
     );
-    assert!(saw_image);
+    assert!(image_x.is_some());
     let edge = (0..fb.frame_width())
         .rev()
         .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
         .expect("the custom font draws ink") as i16
         + 1;
     assert!(
-        edge <= right,
+        (right - 1..=right).contains(&edge),
         "right-aligned custom font inline-image line ends at {edge}, page edge {right}"
     );
 }

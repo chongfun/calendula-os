@@ -363,6 +363,7 @@ fn load_linked_stylesheets(zip: &ZipArchive<'_>, chapter_path: &str, rules: &mut
         if bytes.len() != entry.uncompressed_size as usize {
             continue;
         }
+        rules.begin_linked_sheet(index);
         rules.feed(&bytes);
         rules.end_sheet();
     }

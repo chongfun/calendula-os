@@ -772,14 +772,25 @@ mod tests {
 
         let text = "x\u{b9}\u{2074}";
         let mut fb = Framebuffer::new();
-        let end = draw_text(&mut fb, body, text, 10, 40, false);
+        let mut cursor_fp = 10 << 4;
+        let mut previous = None;
+        let mut expected_fp = 10i32 << 4;
+        let mut kern_prev = None;
+        for ch in text.chars() {
+            draw_char_fp(&mut fb, body, ch, &mut cursor_fp, &mut previous, 40, false);
+            let cp = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
+            if let Some(prev) = kern_prev {
+                expected_fp += i32::from(body.kerning_adjust_fp(prev, cp));
+            }
+            expected_fp += i32::from(body.metric(cp).expect("metric").advance_fp);
+            kern_prev = Some(cp);
+        }
         assert_eq!(
-            i32::from(end) - 10,
-            i32::from(measure_text(body, text)),
-            "drawing advances as far as measuring"
+            cursor_fp, expected_fp,
+            "fixed-point drawing cursor matches fixed-point metric sum"
         );
-        let question = measure_text(body, "x\u{b9}?");
-        assert_ne!(measure_text(body, text), question, "not the missing glyph");
+        let missing_raised = body.glyph(0x2074).expect("raised 4");
+        assert_ne!(missing_raised.1, body.glyph(u16::from(b'?')).expect("?").1);
     }
 
     #[test]

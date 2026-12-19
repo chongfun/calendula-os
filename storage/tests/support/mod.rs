@@ -54,6 +54,7 @@ type MagicReadArm = Option<([u8; 4], u32)>;
 #[derive(Clone, Copy, Default)]
 pub struct BookReads {
     pub content: bool,
+    pub section: bool,
     pub xhtml: bool,
 }
 
@@ -70,6 +71,7 @@ pub struct Disk {
     failed: Rc<Cell<bool>>,
     read_fault: Rc<Cell<Option<u32>>>,
     book_reads: Rc<Cell<Option<BookReads>>>,
+    chapter_payload_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
@@ -149,8 +151,14 @@ impl Disk {
 
     /// Observe the source of a book open without injecting card faults.
     pub fn trace_book_reads(&self, operation: impl FnOnce()) -> BookReads {
+        let ranges = {
+            let bytes = self.bytes.borrow();
+            chapter_xhtml_payload_ranges(&bytes)
+        };
+        *self.chapter_payload_ranges.borrow_mut() = ranges;
         self.book_reads.set(Some(BookReads::default()));
         operation();
+        self.chapter_payload_ranges.borrow_mut().clear();
         self.book_reads.take().unwrap()
     }
 
@@ -169,6 +177,53 @@ impl Disk {
         self.arm_read_magic_after_write
             .set(magic.map(|m| (m, skip_reads)));
     }
+}
+
+fn chapter_xhtml_payload_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos + 30 <= bytes.len() {
+        let Some(rel) = bytes[pos..].windows(4).position(|w| w == b"PK\x03\x04") else {
+            break;
+        };
+        let header = pos + rel;
+        pos = header + 4;
+        let method = u16::from_le_bytes([bytes[header + 8], bytes[header + 9]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[header + 18],
+            bytes[header + 19],
+            bytes[header + 20],
+            bytes[header + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[header + 26], bytes[header + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[header + 28], bytes[header + 29]]) as usize;
+        let name_start = header + 30;
+        let Some(payload_start) = name_start
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+        else {
+            continue;
+        };
+        let Some(payload_end) = payload_start.checked_add(comp_size) else {
+            continue;
+        };
+        if payload_end > bytes.len() || method != 0 || comp_size == 0 {
+            continue;
+        }
+        if let Ok(name) = core::str::from_utf8(&bytes[name_start..name_start + name_len]) {
+            let is_html = name.rsplit('.').next().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xhtml") || ext.eq_ignore_ascii_case("html")
+            });
+            let is_nav = name
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case("nav.xhtml"));
+            if is_html && !is_nav {
+                ranges.push((payload_start, payload_end));
+            }
+        }
+    }
+    ranges
 }
 
 impl BlockDevice for Disk {
@@ -200,12 +255,20 @@ impl BlockDevice for Disk {
             if let Some(mut reads) = self.book_reads.get() {
                 let magic = proto::cache::CONTENT_MAGIC.to_le_bytes();
                 reads.content |= block.contents.starts_with(&magic);
-                // The fixture ZIPs store their XHTML uncompressed. Check two
-                // tags so a sector boundary through one cannot hide a read.
-                reads.xhtml |= block
-                    .contents
-                    .windows(6)
-                    .any(|w| w == b"<html " || w == b"<body>");
+                reads.section |=
+                    proto::cache::decode_section_v2_header(&block.contents).is_ok_and(|header| {
+                        header.viewport_width == 800
+                            && header.viewport_height == 480
+                            && header.source_size > 0
+                            && header.block_count > 0
+                            && header.page_count > 0
+                    });
+                let block_end = at + BLOCK_BYTES;
+                reads.xhtml |= self
+                    .chapter_payload_ranges
+                    .borrow()
+                    .iter()
+                    .any(|&(start, end)| at < end && block_end > start);
                 self.book_reads.set(Some(reads));
             }
         }
@@ -323,6 +386,7 @@ impl Card {
                 failed: Rc::new(Cell::new(false)),
                 read_fault: Rc::new(Cell::new(None)),
                 book_reads: Rc::default(),
+                chapter_payload_ranges: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
                 refuse_write_magic: Rc::new(Cell::new(None)),

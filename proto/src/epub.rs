@@ -486,6 +486,9 @@ where
         }
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let output_len = output.len().min(entry.uncompressed_size as usize);
                 read_exact_stream(&mut self.reader, &mut output[..output_len])?;
                 self.finish_pending_payload(entry.compressed_size, output_len as u32)?;
@@ -527,6 +530,9 @@ where
         }
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let mut remaining = entry.uncompressed_size as usize;
                 while remaining > 0 {
                     let take = remaining.min(output_window.len());
@@ -791,7 +797,10 @@ where
         let payload = entry_payload_at(&mut self.reader, entry, input, is_name)?;
         match entry.compression_method {
             0 => {
-                let size = entry.uncompressed_size.min(entry.compressed_size);
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
+                let size = entry.uncompressed_size;
                 let (mut at, mut read) = (0u32, 0u32);
                 while at < size && read < cap && !input.is_empty() {
                     let len = (size - at).min(cap - read).min(input.len() as u32);
@@ -1033,6 +1042,9 @@ where
         let payload_offset = self.entry_payload_offset(entry)?;
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let output_len = output.len().min(entry.uncompressed_size as usize);
                 read_exact_at(&mut self.reader, payload_offset, &mut output[..output_len])?;
                 Ok((output_len, output_len == entry.uncompressed_size as usize))
@@ -1164,6 +1176,9 @@ where
             .checked_add(30 + name_len + extra_len)
             .ok_or(ZipError::BadLocalHeader)?;
         let payload_len = if entry.compression_method == 0 {
+            if entry.compressed_size != entry.uncompressed_size {
+                return Err(ZipError::BadLocalHeader);
+            }
             entry.uncompressed_size
         } else {
             entry.compressed_size
@@ -2041,6 +2056,9 @@ impl<'a> ZipArchive<'a> {
         let compressed = self.entry_payload(entry)?;
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 if output.len() < compressed.len() {
                     return Err(ZipError::OutputTooSmall);
                 }
@@ -4081,6 +4099,7 @@ struct ElementFrame {
     inherited_align: Option<TextAlign>,
     white_space: Option<CssWhiteSpace>,
     unindented: bool,
+    visibility_hidden: bool,
     /// The element's own closing margin, not restored from the outer frame.
     scene_end: SceneEnd,
 }
@@ -4093,6 +4112,7 @@ impl ElementFrame {
         inherited_align: None,
         white_space: None,
         unindented: false,
+        visibility_hidden: false,
         scene_end: SceneEnd::None,
     };
 }
@@ -4135,8 +4155,6 @@ pub struct XhtmlBlockStreamParser {
     list_count_stack: [u16; 8],
     list_depth: usize,
     li_depth: u8,
-    table_align_stack: [TextAlign; 4],
-    table_depth: usize,
     /// Bytes of this spine item's logical content stream already emitted.
     /// Reset by construction, and a parser is built per spine item, so an
     /// offset is always relative to the item a stored anchor names.
@@ -4158,6 +4176,8 @@ pub struct XhtmlBlockStreamParser {
     css_white_space: Option<CssWhiteSpace>,
     /// An open block element set `text-indent` to nothing.
     unindented: bool,
+    /// Text and inline content are hidden by inherited `visibility: hidden`.
+    visibility_hidden: bool,
     /// Body text has come since the chapter's start, its last heading or
     /// its last scene break. A break with none before it separates nothing.
     text_since_break: bool,
@@ -4183,9 +4203,9 @@ pub struct XhtmlBlockStreamParser {
     pre_depth: u8,
     /// The preformatted line in hand holds something other than spacing.
     pre_line_open: bool,
-    /// The preformatted element has had text or a line break, so the next
-    /// line break is not the one HTML drops after the start tag.
-    pre_has_lines: bool,
+    /// Immediately inside an opening `<pre>` tag where the first newline is
+    /// discarded per HTML parsing rules.
+    pre_strip_leading_newline: bool,
     /// The last preformatted character was a carriage return, whose line
     /// feed is the same line break.
     pre_after_cr: bool,
@@ -4246,8 +4266,6 @@ impl XhtmlBlockStreamParser {
             list_count_stack: [0u16; 8],
             list_depth: 0,
             li_depth: 0,
-            table_align_stack: [TextAlign::Justify; 4],
-            table_depth: 0,
             stream_offset: 0,
             svg_image_pending: false,
             float_left_block: false,
@@ -4257,6 +4275,7 @@ impl XhtmlBlockStreamParser {
             inherited_align: None,
             css_white_space: None,
             unindented: false,
+            visibility_hidden: false,
             text_since_break: false,
             margins_changed: false,
             opened_scene_before: false,
@@ -4268,7 +4287,7 @@ impl XhtmlBlockStreamParser {
             sup_depth: 0,
             pre_depth: 0,
             pre_line_open: false,
-            pre_has_lines: false,
+            pre_strip_leading_newline: false,
             pre_after_cr: false,
             pre_after_space: false,
             paragraph_open: false,
@@ -4404,7 +4423,7 @@ impl XhtmlBlockStreamParser {
                 // Only resolve linked rules after the restart check. The
                 // body is the inheritance root and needs no element frame.
                 let style = element_style(tag, css.as_deref());
-                self.in_body = !style.hides() && !tag_is_hidden_by_attribute(tag);
+                self.in_body = !style.display_none() && !tag_is_hidden_by_attribute(tag);
                 let own = self.block_style(tag, style);
                 self.italic_depth = u8::from(style.italic() == Some(true));
                 self.bold_depth = u8::from(style.bold() == Some(true));
@@ -4412,21 +4431,25 @@ impl XhtmlBlockStreamParser {
                 self.align = own.align.unwrap_or(TextAlign::Justify);
                 self.css_white_space = own.white_space;
                 self.unindented = own.unindented.unwrap_or(false);
+                self.visibility_hidden = style.visibility() == Some(true);
             }
             return Ok(());
         }
         // Inside the body an element's style is its stylesheet rules with
-        // its `style` attribute over them, and either may hide it.
+        // its `style` attribute over them. `display: none` and hidden
+        // attributes skip the subtree; `visibility: hidden` inherits and can
+        // be restored by a descendant with `visibility: visible`.
         let style = if self.in_body {
             element_style(tag, css.as_deref())
         } else {
             CssStyle::default()
         };
         let hidden = if self.in_body {
-            style.hides() || tag_is_hidden_by_attribute(tag)
+            style.display_none() || tag_is_hidden_by_attribute(tag)
         } else {
             tag_is_hidden(tag)
         };
+        let elem_vis_hidden = style.visibility().unwrap_or(self.visibility_hidden);
         if self.skip_depth == 0
             && (tag_name_is(tag, "head")
                 || tag_name_is(tag, "style")
@@ -4440,8 +4463,11 @@ impl XhtmlBlockStreamParser {
                 self.skip_tag = tag_local_name(tag).map(bounded_skip_name);
                 self.skip_depth = self.skip_depth.saturating_add(1);
                 self.in_head = tag_name_is(tag, "head");
-                self.svg_image_pending =
-                    !hidden && self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
+                self.svg_image_pending = !hidden
+                    && !elem_vis_hidden
+                    && self.in_body
+                    && tag_name_is(tag, "svg")
+                    && sink.wants_svg_images();
             }
             return Ok(());
         }
@@ -4454,37 +4480,45 @@ impl XhtmlBlockStreamParser {
         let prev_align = self.align;
         let prev_bold_depth = self.bold_depth;
         let prev_italic_depth = self.italic_depth;
-        let prev_table_depth = self.table_depth;
         let prev_list_depth = self.list_depth;
         let prev_li_depth = self.li_depth;
         let prev_sup_depth = self.sup_depth;
         let prev_pre_depth = self.pre_depth;
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
-            if self.table_depth < self.table_align_stack.len() {
-                self.table_align_stack[self.table_depth] = table_align_for_tag(tag, style)
-                    .or(self.inherited_align)
-                    .unwrap_or(TextAlign::Justify);
-                self.table_depth += 1;
-            }
+            own.align = if can_frame {
+                table_align_for_tag(tag, style)
+            } else {
+                None
+            };
+            self.align = own
+                .align
+                .or(self.inherited_align)
+                .unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "td") || tag_name_is(tag, "th") {
-            append_table_cell_separator(&mut self.block);
+            if !elem_vis_hidden {
+                append_table_cell_separator(&mut self.block);
+            }
         } else if tag_name_is(tag, "br") {
             self.flush(sink)?;
         } else if tag_name_is(tag, "hr") {
             self.flush(sink)?;
-            self.push_scene_break(sink)?;
-        } else if tag_name_is(tag, "img") {
-            if self.margins_changed {
-                self.settle_margins(sink)?;
+            if !elem_vis_hidden {
+                self.push_scene_break(sink)?;
             }
-            let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
-            if sink.wants_inline_images() {
-                self.push_inline_image(src, alt, sink)?;
-            } else {
-                self.flush(sink)?;
-                let taken = sink.push_image(src, alt, self.stream_offset)?;
-                self.stream_offset = self.stream_offset.saturating_add(taken);
+        } else if tag_name_is(tag, "img") {
+            if !elem_vis_hidden {
+                if self.margins_changed {
+                    self.settle_margins(sink)?;
+                }
+                let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
+                if sink.wants_inline_images() {
+                    self.push_inline_image(src, alt, sink)?;
+                } else {
+                    self.flush(sink)?;
+                    let taken = sink.push_image(src, alt, self.stream_offset)?;
+                    self.stream_offset = self.stream_offset.saturating_add(taken);
+                }
             }
         } else if tag_name_is(tag, "ul") || tag_name_is(tag, "ol") {
             self.flush(sink)?;
@@ -4501,12 +4535,14 @@ impl XhtmlBlockStreamParser {
             if tag_name_is(tag, "li") {
                 self.flush(sink)?;
                 self.li_depth = self.li_depth.saturating_add(1);
-                append_list_marker(
-                    &mut self.block,
-                    &mut self.list_count_stack,
-                    &self.list_kind_stack,
-                    self.list_depth,
-                );
+                if !elem_vis_hidden {
+                    append_list_marker(
+                        &mut self.block,
+                        &mut self.list_count_stack,
+                        &self.list_kind_stack,
+                        self.list_depth,
+                    );
+                }
             } else if !(self.li_depth > 0 && self.block_holds_only_list_marker()) {
                 self.flush(sink)?;
             }
@@ -4518,7 +4554,6 @@ impl XhtmlBlockStreamParser {
             }
             self.align = own
                 .align
-                .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
                 .or(self.inherited_align)
                 .unwrap_or(TextAlign::Justify);
             if tag_name_is(tag, "pre") {
@@ -4526,12 +4561,14 @@ impl XhtmlBlockStreamParser {
                     .pre_depth
                     .checked_add(1)
                     .ok_or(XhtmlError::NestingTooDeep)?;
-                self.pre_has_lines = false;
+                self.pre_strip_leading_newline = true;
                 self.pre_after_cr = false;
                 self.pre_after_space = false;
                 own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
             }
-            if tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section") {
+            if !elem_vis_hidden
+                && (tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section"))
+            {
                 own.scene_end = self.open_paragraph_margins(style, self_closing);
             }
         } else if tag_name_is(tag, "h1") {
@@ -4584,7 +4621,6 @@ impl XhtmlBlockStreamParser {
         if self_closing {
             self.close_tag(tag, sink)?;
             self.closed_scene_after |= own.scene_end == SceneEnd::After;
-            self.table_depth = prev_table_depth;
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
             self.sup_depth = prev_sup_depth;
@@ -4595,7 +4631,7 @@ impl XhtmlBlockStreamParser {
             self.align = prev_align;
         } else if !tag_is_void(tag) {
             let heading = self.role != prev_role && self.in_heading();
-            if heading {
+            if heading && !elem_vis_hidden {
                 // A heading starts its own part of the chapter.
                 self.forget_margins();
             }
@@ -4606,6 +4642,7 @@ impl XhtmlBlockStreamParser {
                 inherited_align: self.inherited_align,
                 white_space: self.css_white_space,
                 unindented: self.unindented,
+                visibility_hidden: self.visibility_hidden,
                 scene_end: own.scene_end,
             };
             self.open_element(style, heading, own, saved, sink)?;
@@ -4752,7 +4789,10 @@ impl XhtmlBlockStreamParser {
         saved: ElementFrame,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        self.element_depth = self.element_depth.saturating_add(1);
+        self.element_depth = self
+            .element_depth
+            .checked_add(1)
+            .ok_or(XhtmlError::NestingTooDeep)?;
         let italic = style.italic();
         // A heading keeps the reader's own weight.
         let bold = style.bold().filter(|bold| *bold || !heading);
@@ -4760,11 +4800,15 @@ impl XhtmlBlockStreamParser {
             .white_space
             .filter(|wanted| *wanted != self.white_space());
         let unindented = own.unindented.filter(|wanted| *wanted != self.unindented);
+        let vis_change = style
+            .visibility()
+            .filter(|&hidden| hidden != self.visibility_hidden);
         if italic.is_none()
             && bold.is_none()
             && own.align.is_none()
             && white_space.is_none()
             && unindented.is_none()
+            && vis_change.is_none()
             && own.scene_end == SceneEnd::None
         {
             return Ok(());
@@ -4790,12 +4834,15 @@ impl XhtmlBlockStreamParser {
         }
         if white_space.is_some() {
             self.css_white_space = white_space;
-            self.pre_has_lines = false;
+            self.pre_strip_leading_newline = false;
             self.pre_after_cr = false;
             self.pre_after_space = false;
         }
         if let Some(unindented) = unindented {
             self.unindented = unindented;
+        }
+        if let Some(vis_hidden) = vis_change {
+            self.visibility_hidden = vis_hidden;
         }
         Ok(())
     }
@@ -4832,10 +4879,12 @@ impl XhtmlBlockStreamParser {
                 self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
             }
             if self.css_white_space != frame.white_space {
+                self.pre_strip_leading_newline = false;
                 self.pre_after_space = false;
             }
             self.css_white_space = frame.white_space;
             self.unindented = frame.unindented;
+            self.visibility_hidden = frame.visibility_hidden;
             if frame.depth == self.element_depth && frame.scene_end != SceneEnd::None {
                 if frame.scene_end == SceneEnd::EmptyInset {
                     self.opened_scene_before = true;
@@ -4883,7 +4932,6 @@ impl XhtmlBlockStreamParser {
         }
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
-            self.table_depth = self.table_depth.saturating_sub(1);
         } else if tag_name_is(tag, "ul") || tag_name_is(tag, "ol") {
             self.flush(sink)?;
             self.list_depth = self.list_depth.saturating_sub(1);
@@ -4935,7 +4983,7 @@ impl XhtmlBlockStreamParser {
         text: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        if !self.in_body || self.skip_depth > 0 {
+        if !self.in_body || self.skip_depth > 0 || self.visibility_hidden {
             return Ok(());
         }
         match self.white_space() {
@@ -4950,7 +4998,7 @@ impl XhtmlBlockStreamParser {
         text: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        if !self.in_body || self.skip_depth > 0 {
+        if !self.in_body || self.skip_depth > 0 || self.visibility_hidden {
             return Ok(());
         }
         match self.white_space() {
@@ -5074,6 +5122,7 @@ impl XhtmlBlockStreamParser {
                 '\n' if after_cr => {}
                 '\r' | '\n' => self.end_pre_line(sink)?,
                 '\t' | ' ' | '\u{000C}' if !keep_spaces => {
+                    self.pre_strip_leading_newline = false;
                     if self.pre_line_open && !self.block.as_str().ends_with(' ') {
                         let _ = self.push_text_char(' ', sink)?;
                     }
@@ -5087,7 +5136,7 @@ impl XhtmlBlockStreamParser {
                 _ => {
                     self.before_text(sink)?;
                     self.pre_line_open = true;
-                    self.pre_has_lines = true;
+                    self.pre_strip_leading_newline = false;
                     self.pre_after_space = false;
                     if !self.push_text_char(self.sup_char(ch), sink)? {
                         break;
@@ -5099,6 +5148,7 @@ impl XhtmlBlockStreamParser {
     }
 
     fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.pre_strip_leading_newline = false;
         let after_space = self.pre_after_space;
         let ch = if !self.pre_line_open || after_space {
             NO_BREAK_SPACE
@@ -5110,15 +5160,16 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
-    /// A line break in preformatted text. The one right after the start tag
-    /// is not a line, as in HTML's `<pre>`. A blank line further in is kept
-    /// as a line holding one no-break space, which the layout does not drop.
+    /// A line break in preformatted text. The one right after an opening
+    /// `<pre>` tag is not a line, as in HTML's `<pre>`. A blank line further
+    /// in (or opening a CSS-preformatted element) is kept as a line holding
+    /// one no-break space, which the layout does not drop.
     fn end_pre_line(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        if !self.pre_has_lines && self.block.is_empty() {
-            self.pre_has_lines = true;
+        if self.pre_strip_leading_newline && self.block.is_empty() {
+            self.pre_strip_leading_newline = false;
             return Ok(());
         }
-        self.pre_has_lines = true;
+        self.pre_strip_leading_newline = false;
         if !self.pre_line_open {
             // The line holds only spacing. One no-break space keeps it.
             self.block.clear();
@@ -5134,6 +5185,7 @@ impl XhtmlBlockStreamParser {
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.float_left_block = false;
         self.pre_line_open = false;
+        self.pre_strip_leading_newline = false;
         self.pre_after_space = false;
         self.paragraph_open = false;
         let run = self.run();
@@ -6554,6 +6606,11 @@ pub enum CssMargin {
 }
 
 impl CssNumber {
+    /// Whether this number is a valid CSS length (either explicit unit or `0`).
+    fn is_valid_length(self) -> bool {
+        self.unit != CssUnit::None || self.milli == 0
+    }
+
     /// The room a margin this long leaves. A length in a unit not read
     /// here is a paragraph's.
     fn margin(self) -> CssMargin {
@@ -6890,7 +6947,7 @@ impl StyleCascade {
                 let unindented = declared(substituted, || match numbers {
                     // A hanging first line is nearer to none than to the
                     // reader's own indent.
-                    [indent] => Some(Some(indent.milli <= 0)),
+                    [indent] if indent.is_valid_length() => Some(Some(indent.milli <= 0)),
                     _ => wide(),
                 });
                 if let Some(unindented) = unindented {
@@ -6905,7 +6962,7 @@ impl StyleCascade {
             }
             StyleProperty::MarginTop | StyleProperty::MarginBottom => {
                 let gap = declared(substituted, || match numbers {
-                    [margin] => Some(Some(margin.margin())),
+                    [margin] if margin.is_valid_length() => Some(Some(margin.margin())),
                     _ => keyword_value(words, |_| None),
                 });
                 if let Some(gap) = gap {
@@ -6920,8 +6977,14 @@ impl StyleCascade {
                 // Top, then right, bottom and left, each defaulting to the
                 // side across from it.
                 let sides = declared(substituted, || match numbers {
-                    [all] | [all, _] => Some(Some((*all, *all))),
-                    [top, _, bottom] | [top, _, bottom, _] => Some(Some((*top, *bottom))),
+                    [all] | [all, _] if numbers.iter().all(|n| n.is_valid_length()) => {
+                        Some(Some((*all, *all)))
+                    }
+                    [top, _, bottom] | [top, _, bottom, _]
+                        if numbers.iter().all(|n| n.is_valid_length()) =>
+                    {
+                        Some(Some((*top, *bottom)))
+                    }
                     _ => keyword_value(words, |_| None),
                 });
                 if let Some(sides) = sides {
@@ -7747,14 +7810,6 @@ fn table_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
         Some(TextAlign::Center)
     } else {
         block_align_for_tag(tag, style)
-    }
-}
-
-fn current_table_align(stack: &[TextAlign; 4], depth: usize) -> Option<TextAlign> {
-    if depth == 0 {
-        None
-    } else {
-        Some(stack[depth.min(stack.len()) - 1])
     }
 }
 
@@ -9880,6 +9935,7 @@ mod tests {
                 };
                 let sheet = self.sheets.iter().find(|(path, _)| *path == href);
                 if let Some((_, css)) = sheet {
+                    rules.begin_linked_sheet(index);
                     // Cut where a card read might cut it.
                     for chunk in css.as_bytes().chunks(7) {
                         rules.feed(chunk);
@@ -10475,6 +10531,7 @@ mod tests {
                 line("a \u{a0}b", TextAlign::Left),
                 line("\u{a0}\u{a0}c", TextAlign::Left),
                 prose("d e"),
+                line("\u{a0}", TextAlign::Justify),
                 line("one two", TextAlign::Justify),
                 line("\u{a0}", TextAlign::Justify),
                 line("three", TextAlign::Justify),
@@ -11413,6 +11470,134 @@ mod tests {
             ),
         );
         assert_eq!(texts(&found), ["New York", "New York", "Hello", "New York"]);
+    }
+
+    #[test]
+    fn visibility_hidden_is_inherited_and_restored_in_descendants() {
+        let mut book = StyledBook::new(&[]);
+        let xhtml = concat!(
+            "<html><head><style>.quiet { visibility: hidden }</style></head>",
+            "<body>",
+            "<div class=\"quiet\"><p>Hidden</p><p><span style=\"visibility: visible\">Read this</span> after</p></div>",
+            "<p style=\"visibility: hidden\">Skip <span style=\"visibility: visible\">Inline</span></p>",
+            "</body></html>",
+        );
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["Read this", "Inline"]);
+
+        let hidden_body = concat!(
+            "<html><head><style>.quiet { visibility: hidden }</style></head>",
+            "<body class=\"quiet\"><p>Nope</p><p style=\"visibility: visible\">Shown</p></body></html>",
+        );
+        let found_body = book.chapter(hidden_body);
+        assert_eq!(texts(&found_body), ["Shown"]);
+    }
+
+    #[test]
+    fn css_preformatted_elements_preserve_initial_newline_while_pre_tag_drops_it() {
+        let found = styled_paragraphs(
+            ".prewrap { white-space: pre-wrap } .preline { white-space: pre-line }",
+            "<pre>\nA</pre><p class=\"prewrap\">\nB</p><p class=\"preline\">\nC</p>",
+        );
+        assert_eq!(texts(&found), ["A", "\u{a0}", "B", "\u{a0}", "C"]);
+    }
+
+    #[test]
+    fn element_depth_overflow_returns_nesting_too_deep() {
+        let mut parser = XhtmlBlockStreamParser::new(true);
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        for _ in 0..u16::MAX {
+            parser.handle_start("span", None, &mut sink).unwrap();
+        }
+        assert_eq!(
+            parser.handle_start("span", None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn nonzero_unitless_margins_and_indents_do_not_overwrite_valid_rules() {
+        let found = styled_paragraphs(
+            ".a { margin-top: 2em; margin-top: 2; text-indent: 0; text-indent: 2 } \
+             .b { margin-top: 2em; margin: 1em 2 }",
+            "<p>One</p><p class=\"a\">Two</p><p>Mid</p><p class=\"b\">Three</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            ["One", "* * *", "Two", "Mid", "* * *", "Three"]
+        );
+        assert!(found[2].unindented);
+    }
+
+    #[test]
+    fn table_row_alignment_overrides_table_alignment_for_nested_paragraphs() {
+        let xhtml = concat!(
+            "<body><table style=\"text-align: center\">",
+            "<tr style=\"text-align: right\"><td><p>Right</p></td></tr>",
+            "<tr><td><p>Center</p></td></tr>",
+            "</table></body>",
+        );
+        let found = styled_paragraphs("", xhtml);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "Right");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "Center");
+        assert_eq!(found[1].align, TextAlign::Center);
+    }
+
+    #[test]
+    fn stored_zip_entries_with_mismatched_sizes_fail_across_all_readers() {
+        let mut bytes = stored_zip(&[("stored.txt", b"hello".as_slice())]);
+        // Flip compressed_size in both local header and central directory (keep uncompressed_size = 5).
+        let lh = bytes.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        bytes[lh + 18..lh + 22].copy_from_slice(&3u32.to_le_bytes());
+        let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[cd + 20..cd + 24].copy_from_slice(&3u32.to_le_bytes());
+
+        let arch = ZipArchive::new(&bytes).unwrap();
+        let entry = arch.find("stored.txt").unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(
+            arch.read_entry(entry, &mut out),
+            Err(ZipError::BadLocalHeader)
+        );
+
+        let mut tail = [0u8; 256];
+        let mut zs = ZipStream::new(SliceReader { bytes: &bytes }, &mut tail).unwrap();
+        let mut h = [0u8; 46];
+        let mut n = [0u8; 64];
+        let ze = zs.find_entry("stored.txt", &mut h, &mut n).unwrap();
+        let mut inf = ZipInflateScratch::new();
+        assert_eq!(
+            zs.read_entry_streamed(ze, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
+        assert_eq!(
+            zs.read_entry_prefix_streamed(ze, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
+        assert_eq!(
+            zs.read_entry_to_sink(
+                ze,
+                &mut [0u8; 16],
+                &mut [0u8; 16],
+                &mut inf,
+                &mut |_: &[u8]| Ok(())
+            ),
+            Err(ZipError::BadLocalHeader)
+        );
+
+        let mut ls = ZipLocalStream::new(SliceByteStream {
+            bytes: &bytes,
+            cursor: 0,
+        });
+        let le = ls.find_entry("stored.txt", &mut h, &mut n).unwrap();
+        assert_eq!(
+            ls.read_entry_streamed(le, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
     }
 
     #[test]

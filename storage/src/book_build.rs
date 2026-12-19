@@ -4524,9 +4524,12 @@ fn load_stylesheets<Z: EpubZipOps>(
             );
             continue;
         }
-        let read = css.read_linked_sheet(entry.uncompressed_size, backup, |emit| {
-            zip.read_entry_to_sink(entry, compressed, window, inflate, emit)
-        });
+        let read = {
+            css.begin_linked_sheet(index);
+            css.read_linked_sheet(entry.uncompressed_size, backup, |emit| {
+                zip.read_entry_to_sink(entry, compressed, window, inflate, emit)
+            })
+        };
         match read {
             Ok(()) => {}
             Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
@@ -5533,6 +5536,9 @@ fn place_inline_image<
             return;
         }
         wrap_line(sink);
+        if sink.dropping_paragraph {
+            return;
+        }
         leading_space = false;
     }
 }
@@ -5816,6 +5822,9 @@ where
             return Placement::Done;
         }
         flush_styled_preview_line(sink, false);
+        if sink.dropping_paragraph {
+            return Placement::Done;
+        }
         return Placement::Continue(piece);
     }
     let mut measure = String::<MAX_READER_BLOCK_TEXT>::new();

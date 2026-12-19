@@ -111,9 +111,20 @@ impl CssStyle {
         self.flag(BOLD)
     }
 
+    /// Whether `display` leaves the element out.
+    pub fn display_none(self) -> bool {
+        self.flag(DISPLAY) == Some(true)
+    }
+
+    /// Whether `visibility` leaves the element hidden (`Some(true)`), shown
+    /// (`Some(false)`), or inherited (`None`).
+    pub fn visibility(self) -> Option<bool> {
+        self.flag(VISIBILITY)
+    }
+
     /// Whether `display` or `visibility` leaves the element out.
     pub fn hides(self) -> bool {
-        self.flag(DISPLAY) == Some(true) || self.flag(VISIBILITY) == Some(true)
+        self.display_none() || self.visibility() == Some(true)
     }
 
     /// Whether `text-indent` leaves the paragraph's first line unindented.
@@ -235,8 +246,8 @@ pub const CSS_RULE_BYTES: usize = 11;
 const HASH_BYTES: usize = 5;
 const ORDER_BYTES: usize = 2;
 const STYLE_OFFSET: usize = HASH_BYTES + ORDER_BYTES;
-const OWN_ORDER_BASE: u16 = 0x8000;
-const MAX_MATCHED_RULES: usize = 32;
+const LINKED_SLOT_START: u16 = 1 << 12;
+const MAX_SLOT_SEQ: u16 = 0x0FFF;
 
 /// The longest selector kept. A longer one is not a tag and a class.
 const SELECTOR_BYTES: usize = 64;
@@ -292,7 +303,8 @@ impl Fnv {
 /// The hash of a selector this table matches: a tag, `.class` or
 /// `tag.class`. `None` for anything else, a combinator or a pseudo-class
 /// included, which would match more elements than it should if it were cut
-/// down to its last part.
+/// down to its last part. Tag names fold ASCII case; class names match
+/// case-sensitively.
 fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
     // A stylesheet may open with a byte order mark.
     let selector = selector.trim_ascii();
@@ -304,7 +316,14 @@ fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
     let class = parts.next();
     let named = tag.iter().all(name_byte)
         && class.is_none_or(|class| !class.is_empty() && class.iter().all(name_byte));
-    (named && !selector.is_empty()).then(|| Fnv::new().lower(selector).selector())
+    if !named || selector.is_empty() {
+        return None;
+    }
+    let mut hash = Fnv::new().lower(tag);
+    if let Some(class) = class {
+        hash = hash.byte(b'.').bytes(class);
+    }
+    Some(hash.selector())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -388,11 +407,10 @@ pub struct CssRules<'a> {
     buf: &'a mut [u8],
     /// Rules from linked stylesheets, sorted by (hash, order).
     linked: u16,
-    /// Rules from the chapter's own `<style>` elements, after the linked
-    /// ones, in source order.
+    /// Rules from the chapter's own `<style>` elements.
     own: u16,
     linked_order: u16,
-    own_order: u16,
+    own_seq: u16,
     /// The hash of the directory and links the linked rules came from; 0 for none.
     source: u64,
     link_hash: u64,
@@ -422,8 +440,8 @@ impl<'a> CssRules<'a> {
             buf,
             linked: 0,
             own: 0,
-            linked_order: 0,
-            own_order: OWN_ORDER_BASE,
+            linked_order: LINKED_SLOT_START,
+            own_seq: 0,
             source: 0,
             link_hash: FNV_BASIS,
             link_count: 0,
@@ -436,7 +454,7 @@ impl<'a> CssRules<'a> {
             preserve_linked: false,
             sheet: SheetState::default(),
         };
-        if usize::from(state.linked) <= rules.capacity() && state.linked_order <= OWN_ORDER_BASE {
+        if usize::from(state.linked) <= rules.capacity() {
             rules.linked = state.linked;
             rules.linked_order = state.linked_order;
             rules.source = state.source;
@@ -481,7 +499,7 @@ impl<'a> CssRules<'a> {
     pub fn begin_chapter_at(&mut self, reload: bool, chapter_path: &str) {
         self.reload = reload;
         self.own = 0;
-        self.own_order = OWN_ORDER_BASE;
+        self.own_seq = 0;
         let directory = chapter_path.rsplit_once('/').map_or("", |(dir, _)| dir);
         self.link_hash = Fnv::new().bytes(directory.as_bytes()).byte(0xFF).0;
         self.link_count = 0;
@@ -552,13 +570,21 @@ impl<'a> CssRules<'a> {
     pub fn begin_load(&mut self) {
         self.linked = 0;
         self.own = 0;
-        self.linked_order = 0;
-        self.own_order = OWN_ORDER_BASE;
+        self.linked_order = LINKED_SLOT_START;
+        self.own_seq = 0;
         self.source = 0;
         self.into_own = false;
         self.just_loaded = false;
         self.preserve_linked = false;
         self.sheet = SheetState::default();
+    }
+
+    /// Sets the head-order slot for the `index`th linked stylesheet so missing
+    /// earlier links still leave later ones in their head position relative to
+    /// inline `<style>` elements.
+    pub fn begin_linked_sheet(&mut self, index: usize) {
+        let slot = (index.min(MAX_STYLESHEET_LINKS - 1) * 2 + 1) as u16;
+        self.linked_order = slot << 12;
     }
 
     /// Marks the linked rules as the ones the chapter's links name. A
@@ -613,6 +639,10 @@ impl<'a> CssRules<'a> {
     /// Ends a stylesheet. A rule it left open is dropped.
     pub fn end_sheet(&mut self) {
         self.sheet = SheetState::default();
+        if !self.into_own {
+            let next_slot = (((self.linked_order >> 12) | 1) + 2).min(13);
+            self.linked_order = next_slot << 12;
+        }
     }
 
     /// The next bytes of a stylesheet, cut anywhere.
@@ -1065,11 +1095,13 @@ impl<'a> CssRules<'a> {
     /// instead of spending another slot. A full table drops the rule.
     fn insert(&mut self, hash: [u8; HASH_BYTES], style: CssStyle) {
         if self.into_own {
+            let slot = (usize::from(self.link_count).min(MAX_STYLESHEET_LINKS) * 2) as u16;
+            let order = (slot << 12) | self.own_seq;
             let first = usize::from(self.linked);
             let end = first + usize::from(self.own);
             if let Some(last_idx) = end.checked_sub(1).filter(|&i| i >= first) {
                 if let Some((last_hash, last_order, under)) = self.rule(last_idx) {
-                    if last_hash == hash && last_order.checked_add(1) == Some(self.own_order) {
+                    if last_hash == hash && last_order.checked_add(1) == Some(order) {
                         self.write_rule(last_idx, hash, last_order, under.overlay(style));
                         return;
                     }
@@ -1089,15 +1121,14 @@ impl<'a> CssRules<'a> {
                     );
                 }
                 self.linked = 0;
-                self.linked_order = 0;
+                self.linked_order = LINKED_SLOT_START;
                 self.source = 0;
             }
             let len = self.len();
-            if len >= self.capacity() || self.own_order == u16::MAX {
+            if len >= self.capacity() || self.own_seq >= MAX_SLOT_SEQ {
                 return;
             }
-            let order = self.own_order;
-            self.own_order += 1;
+            self.own_seq += 1;
             self.write_rule(len, hash, order, style);
             self.own += 1;
             return;
@@ -1112,7 +1143,7 @@ impl<'a> CssRules<'a> {
             }
         }
         let len = self.len();
-        if len >= self.capacity() || self.linked_order >= OWN_ORDER_BASE {
+        if len >= self.capacity() || (self.linked_order & MAX_SLOT_SEQ) >= MAX_SLOT_SEQ {
             return;
         }
         let order = self.linked_order;
@@ -1125,12 +1156,7 @@ impl<'a> CssRules<'a> {
         self.linked += 1;
     }
 
-    fn collect_matches(
-        &self,
-        hash: [u8; HASH_BYTES],
-        out: &mut [(u16, CssStyle); MAX_MATCHED_RULES],
-        count: &mut usize,
-    ) {
+    fn visit_matches(&self, hash: [u8; HASH_BYTES], mut visit: impl FnMut(u16, CssStyle)) {
         if self.active {
             let mut i = self.lower_bound_linked(hash, 0);
             let linked = usize::from(self.linked);
@@ -1141,45 +1167,24 @@ impl<'a> CssRules<'a> {
                 if found_hash != hash {
                     break;
                 }
-                if *count < out.len() {
-                    out[*count] = (order, style);
-                    *count += 1;
-                }
+                visit(order, style);
                 i += 1;
             }
         }
         let first = usize::from(self.linked);
         for i in first..first + usize::from(self.own) {
             if let Some((found_hash, order, style)) = self.rule(i) {
-                if found_hash == hash && *count < out.len() {
-                    out[*count] = (order, style);
-                    *count += 1;
+                if found_hash == hash {
+                    visit(order, style);
                 }
             }
         }
     }
 
-    fn resolve_matches(
-        mut style: CssStyle,
-        matches: &mut [(u16, CssStyle); MAX_MATCHED_RULES],
-        count: usize,
-    ) -> CssStyle {
-        let slice = &mut matches[..count];
-        slice.sort_unstable_by_key(|&(order, _)| order);
-        let mut last_order = None;
-        for &(order, rule_style) in slice.iter() {
-            if last_order != Some(order) {
-                style = style.overlay(rule_style);
-                last_order = Some(order);
-            }
-        }
-        style
-    }
-
     /// What the table says of the element `tag` opens: its tag's rule as
     /// the book's default, then every `.class` rule and finally every
-    /// `tag.class` rule, each in stylesheet source order regardless of class
-    /// attribute order.
+    /// `tag.class` rule, resolved by `!important`, specificity, and head
+    /// source order without a bounded match buffer.
     pub fn style_for(&self, tag: &str) -> CssStyle {
         if self.own == 0 && (!self.active || self.linked == 0) {
             return CssStyle::default();
@@ -1188,28 +1193,92 @@ impl<'a> CssRules<'a> {
             return CssStyle::default();
         };
         let tag_hash = Fnv::new().lower(name.as_bytes());
-        let mut matches = [(0u16, CssStyle::default()); MAX_MATCHED_RULES];
-        let mut count = 0;
-        self.collect_matches(tag_hash.selector(), &mut matches, &mut count);
-        let mut style =
-            Self::resolve_matches(CssStyle::default(), &mut matches, count).as_tag_default();
+        let mut tag_winner = StyleWinner::default();
+        self.visit_matches(tag_hash.selector(), |order, style| {
+            tag_winner.apply(0, order, style);
+        });
+        let tag_style = tag_winner.style.as_tag_default();
 
-        if let Some(classes) = attr_value(tag, "class") {
-            count = 0;
-            for class in classes.split_ascii_whitespace() {
-                let any = Fnv::new().byte(b'.').lower(class.as_bytes());
-                self.collect_matches(any.selector(), &mut matches, &mut count);
-            }
-            style = Self::resolve_matches(style, &mut matches, count);
+        let Some(classes) = attr_value(tag, "class") else {
+            return tag_style;
+        };
+        let mut winner = StyleWinner::from_base(tag_style);
+        for_each_decoded_class_hash(classes, tag_hash, |any_hash, tagged_hash| {
+            self.visit_matches(any_hash, |order, style| winner.apply(1, order, style));
+            self.visit_matches(tagged_hash, |order, style| winner.apply(2, order, style));
+        });
+        winner.style
+    }
+}
 
-            count = 0;
-            for class in classes.split_ascii_whitespace() {
-                let tagged = tag_hash.byte(b'.').lower(class.as_bytes());
-                self.collect_matches(tagged.selector(), &mut matches, &mut count);
+#[derive(Default)]
+struct StyleWinner {
+    style: CssStyle,
+    rank: [u32; FIELDS.len()],
+}
+
+impl StyleWinner {
+    fn from_base(style: CssStyle) -> Self {
+        let mut winner = Self {
+            style,
+            rank: [0; FIELDS.len()],
+        };
+        for (idx, field) in FIELDS.iter().enumerate() {
+            if style.field(*field) != 0 && style.is_important(*field) {
+                winner.rank[idx] = 1 << 24;
             }
-            style = Self::resolve_matches(style, &mut matches, count);
         }
-        style
+        winner
+    }
+
+    fn apply(&mut self, specificity: u8, order: u16, rule_style: CssStyle) {
+        for (idx, &field) in FIELDS.iter().enumerate() {
+            let value = rule_style.field(field);
+            if value == 0 {
+                continue;
+            }
+            let important = rule_style.is_important(field);
+            let key =
+                (u32::from(important) << 24) | (u32::from(specificity) << 16) | u32::from(order);
+            if self.style.field(field) == 0 || key >= self.rank[idx] {
+                self.style.set_prop(field, value, important);
+                self.rank[idx] = key;
+            }
+        }
+    }
+}
+
+fn for_each_decoded_class_hash(
+    classes: &str,
+    tag_hash: Fnv,
+    mut visit: impl FnMut([u8; HASH_BYTES], [u8; HASH_BYTES]),
+) {
+    let mut cursor = 0usize;
+    let mut any = Fnv::new().byte(b'.');
+    let mut tagged = tag_hash.byte(b'.');
+    let mut in_token = false;
+    let mut utf8 = [0u8; 4];
+    while cursor < classes.len() {
+        let Some((ch, advance)) = super::next_text_char(&classes[cursor..], true) else {
+            break;
+        };
+        cursor += advance;
+        if ch.is_ascii_whitespace() {
+            if in_token {
+                visit(any.selector(), tagged.selector());
+                any = Fnv::new().byte(b'.');
+                tagged = tag_hash.byte(b'.');
+                in_token = false;
+            }
+        } else {
+            let bytes = ch.encode_utf8(&mut utf8).as_bytes();
+            any = any.bytes(bytes);
+            tagged = tagged.bytes(bytes);
+            in_token = true;
+        }
+    }
+    if in_token {
+        visit(any.selector(), tagged.selector());
     }
 }
 
@@ -1264,9 +1333,14 @@ mod tests {
             Some(TextAlign::Center)
         );
         assert_eq!(
-            sheet_style(css, "P class=\"x C\"").align(),
+            sheet_style(css, "P class=\"x c\"").align(),
             Some(TextAlign::Center)
         );
+        assert_eq!(
+            sheet_style(css, "p class=\"x C\"").align(),
+            Some(TextAlign::Left)
+        );
+        assert!(!sheet_style(".draft { display: none }", "p class=\"Draft\"").hides());
         assert_eq!(
             sheet_style(css, "p class=\"c j\"").align(),
             Some(TextAlign::Justify)
@@ -1531,7 +1605,7 @@ mod tests {
             gaps("margin-top: 3ex; margin-bottom: 5%"),
             (Some(Scene), Some(Scene))
         );
-        assert_eq!(gaps("margin-top: 2"), (Some(Paragraph), None));
+        assert_eq!(gaps("margin-top: 2"), (None, None));
         assert_eq!(gaps("margin-top: 2cm"), (Some(Paragraph), None));
         assert_eq!(gaps("margin-top: 0cm"), (Some(Zero), None));
         assert_eq!(gaps("margin-top: 0"), (Some(Zero), None));
@@ -1956,5 +2030,69 @@ mod tests {
         rules.link("big.css");
         assert!(rules.begin_body(false));
         assert_eq!(rules.style_for("p class=\"u0\"").italic(), Some(true));
+    }
+
+    #[test]
+    fn entity_decoded_and_many_repeated_classes_resolve_correctly() {
+        let mut buf = vec![0u8; 4096];
+        let r = loaded(
+            &mut buf,
+            ".a { font-style: italic } .b { font-style: normal } .note { font-weight: bold }",
+            5,
+        );
+        assert_eq!(
+            r.style_for("p class=\"n&#111;te\"").bold(),
+            Some(true),
+            "HTML character references inside class names must decode before matching"
+        );
+        let mut classes = std::string::String::from("p class=\"");
+        for _ in 0..40 {
+            classes.push_str("a ");
+        }
+        classes.push_str("b\"");
+        assert_eq!(
+            r.style_for(&classes).italic(),
+            Some(false),
+            "more than 32 matching class rules must still resolve later winners"
+        );
+    }
+
+    #[test]
+    fn head_order_between_inline_style_and_linked_sheets_is_preserved() {
+        let mut buf = vec![0u8; 4096];
+        // `<style>` before `<link>`: later linked rule wins.
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        rules.feed(b".note { display: none }");
+        rules.end_sheet();
+        rules.link("late.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.begin_linked_sheet(0);
+        rules.feed(b".note { display: block }");
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.feed(b".note { display: none }");
+        rules.end_sheet();
+        rules.link("late.css");
+        assert!(rules.begin_body(false));
+        assert!(!rules.style_for("p class=\"note\"").hides());
+
+        // `<link>` before `<style>`: later embedded rule wins.
+        rules.begin_chapter(true);
+        rules.link("early.css");
+        assert!(!rules.begin_body(true));
+        rules.begin_load();
+        rules.begin_linked_sheet(0);
+        rules.feed(b".note { display: block }");
+        rules.end_sheet();
+        rules.finish_load();
+        rules.begin_chapter(false);
+        rules.link("early.css");
+        rules.feed(b".note { display: none }");
+        rules.end_sheet();
+        assert!(rules.begin_body(false));
+        assert!(rules.style_for("p class=\"note\"").hides());
     }
 }
