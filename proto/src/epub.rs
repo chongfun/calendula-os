@@ -4119,6 +4119,17 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
             self.pending_space = false;
             result
         }
+
+        fn push_image_with_break(
+            &mut self,
+            _src: &str,
+            alt: Option<&str>,
+            _floated: bool,
+            logical_offset: u32,
+            scene_break_before: bool,
+        ) -> Result<(u32, bool), XhtmlError> {
+            push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before)
+        }
     }
 
     let mut sink = VecSink {
@@ -11209,6 +11220,23 @@ mod tests {
                 "StyleEmsp",
             ]
         );
+    }
+
+    #[test]
+    fn vec_sink_does_not_emit_orphan_break_for_empty_image_placeholder() {
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        let mut blocks = heapless::Vec::<TextBlock<64>, 8>::new();
+        xhtml_text_blocks_with_css(
+            "<html><head><style>.top { margin-top: 2em }</style></head>\
+             <body><p>Before</p><p class=\"top\"><img src=\"gone.png\" alt=\"\"/></p></body></html>",
+            Some(&mut rules),
+            &mut blocks,
+        )
+        .expect("blocks fit");
+        let extracted: StdVec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(extracted, ["Before"]);
     }
 
     #[test]

@@ -873,38 +873,18 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
         "justified line with raised digit ends at {edge}, page edge {right}"
     );
 
-    let mut fb_control = Framebuffer::new();
-    fb_control.set_frame(FbFrame::Portrait);
-    let mut metrics_control = MetricCache::new();
-    device.store.clear_lines();
-    assert!(device.store.push_line_block(
-        &format!("{} note .", ["aaaa"; 15].join(" ")),
-        FontStyle::Regular,
-        TextRole::Body,
-        TextAlign::Justify,
-        false,
-        ContentAnchor::at(0, 0),
-    ));
-    device.store.mark_last_block_unindented();
+    let (sup_metric, _) = display::font::raised_digit(0x2074, 20).expect("raised digit metric");
+    let sup_advance = ((sup_metric.advance_fp + 8) >> 4) as i16;
+    let dot_start = edge - 3;
+    let sup_start = dot_start - sup_advance;
+    // `'e'` in `Fractional` has a 2px blank trailing advance before `\u{2074}`'s box,
+    // so ink inside `[sup_start, dot_start)` can only come from the raised digit.
+    let gap_empty = (sup_start - 1..sup_start).all(|x| (0..100).all(|y| fb.pixel(x as usize, y)));
+    assert!(gap_empty, "expected advance gap before raised digit box");
+    let sup_ink = (sup_start..dot_start).any(|x| (0..100).any(|y| !fb.pixel(x as usize, y)));
     assert!(
-        card.session(|root| storage::custom_font::draw_reading_page_body(
-            root,
-            &mut fb_control,
-            &device.store,
-            &mut metrics_control,
-            PageRecord {
-                first_block: 0,
-                block_count: 1,
-            },
-            |_, _| {},
-        )),
-        "control line must draw"
-    );
-    let digit_ink =
-        (0..fb.frame_width()).any(|x| (0..100).any(|y| !fb.pixel(x, y) && fb_control.pixel(x, y)));
-    assert!(
-        digit_ink,
-        "raised digit fallback drew no ink relative to space control"
+        sup_ink,
+        "raised digit fallback drew no ink in [{sup_start}..{dot_start})"
     );
 }
 
