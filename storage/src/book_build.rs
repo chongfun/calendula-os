@@ -6031,11 +6031,13 @@ where
     sink.line.truncate(kept_len);
     sink.line_ink = kept_ink;
     if worth_splitting {
-        if let Some(rest) = split_word_at_line_end(sink, piece, kept_len, placement, x_eff, limit) {
+        if let Some((rest, next_raw)) =
+            split_word_at_line_end(sink, piece, kept_len, placement, x_eff, limit)
+        {
             if sink.dropping_paragraph {
                 return Placement::Done;
             }
-            return Placement::Continue(rest, raw_piece);
+            return Placement::Continue(rest, next_raw);
         }
     }
     if line_was_empty {
@@ -6160,7 +6162,7 @@ fn split_word_at_line_end<
     placement: WordPlacement<'w>,
     x_eff: i16,
     limit: i16,
-) -> Option<&'w str>
+) -> Option<(&'w str, &'w str)>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -6249,7 +6251,18 @@ where
         sink.line.truncate(kept_len);
         return None;
     }
-    sink.note_word_placed(item.tail_start, false, kept_len == 0);
+    let src_split =
+        if placement.preformatted && !placement.raw_piece.starts_with(&piece[..item.tail_start]) {
+            source_bytes_for_normalized(
+                placement.raw_piece,
+                sink.library.book_has_images(),
+                true,
+                item.tail_start,
+            )
+        } else {
+            item.tail_start
+        };
+    sink.note_word_placed(src_split, false, kept_len == 0);
     sink.line_role = placement.role;
     sink.line_align = placement.align;
     sink.line_style = placement.style;
@@ -6258,7 +6271,14 @@ where
     sink.line_mid_word = true;
     sink.window.advance_piece(item.tail_start);
     wrap_line(sink);
-    Some(&piece[item.tail_start..])
+    Some((
+        &piece[item.tail_start..],
+        if placement.preformatted {
+            placement.raw_piece.get(src_split..).unwrap_or("")
+        } else {
+            placement.raw_piece
+        },
+    ))
 }
 
 /// Splits an overwide preformatted token on an empty line at the last

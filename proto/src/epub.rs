@@ -4801,6 +4801,18 @@ impl XhtmlBlockStreamParser {
                 if sink.wants_inline_images() {
                     self.push_inline_image(src, alt, sink)?;
                 } else {
+                    let saved_pre_leading = if self.white_space() == CssWhiteSpace::Pre
+                        && !self.pre_line_open
+                        && self.block.is_empty()
+                    {
+                        Some((
+                            self.pre_leading_spaces,
+                            self.pre_after_space,
+                            self.pre_strip_leading_newline,
+                        ))
+                    } else {
+                        None
+                    };
                     self.flush(sink)?;
                     let pending_break = self.pending_scene_break();
                     let (taken, visible) = sink.push_image_with_break(
@@ -4814,6 +4826,10 @@ impl XhtmlBlockStreamParser {
                     self.stream_offset = self.stream_offset.saturating_add(taken);
                     if visible && taken > 0 {
                         self.finish_image_margins(pending_break);
+                    } else if let Some((leading, after_space, strip_nl)) = saved_pre_leading {
+                        self.pre_leading_spaces = leading;
+                        self.pre_after_space = after_space;
+                        self.pre_strip_leading_newline = strip_nl;
                     }
                 }
             }
@@ -4865,7 +4881,7 @@ impl XhtmlBlockStreamParser {
             if !elem_vis_hidden
                 && (tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section"))
             {
-                own.scene_end = self.open_paragraph_margins(style, self_closing);
+                own.scene_end = self.open_paragraph_margins(style);
             }
         } else if tag_name_is(tag, "h1") {
             self.flush(sink)?;
@@ -4922,7 +4938,7 @@ impl XhtmlBlockStreamParser {
         // close runs.
         if self_closing {
             self.close_tag(tag, sink)?;
-            self.closed_scene_after |= own.scene_end == SceneEnd::After;
+            self.close_scene_end(own.scene_end);
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
             self.sup_depth = prev_sup_depth;
@@ -4988,12 +5004,12 @@ impl XhtmlBlockStreamParser {
     /// itself. One with a scene's margin on both sides and text inside is
     /// set apart from the text around it, as a letter is, and breaks no
     /// scene.
-    fn open_paragraph_margins(&mut self, style: CssStyle, self_closing: bool) -> SceneEnd {
+    fn open_paragraph_margins(&mut self, style: CssStyle) -> SceneEnd {
         let centered = self.align == TextAlign::Center;
         let before = !centered && style.margin_before() == Some(CssMargin::Scene);
         let after = !centered && style.margin_after() == Some(CssMargin::Scene);
         self.margins_changed = true;
-        if before && after && !self_closing {
+        if before && after {
             // Delay both margins until the close, unless text or a picture
             // settles them first and identifies this as an inset.
             return SceneEnd::EmptyInset;
@@ -5004,6 +5020,21 @@ impl XhtmlBlockStreamParser {
             SceneEnd::After
         } else {
             SceneEnd::None
+        }
+    }
+
+    fn close_scene_end(&mut self, scene_end: SceneEnd) {
+        match scene_end {
+            SceneEnd::EmptyInset => {
+                self.scene_margin_before = false;
+                self.opened_scene_before = true;
+                self.margins_changed = true;
+            }
+            SceneEnd::After => {
+                self.closed_scene_after = true;
+                self.margins_changed = true;
+            }
+            SceneEnd::None => {}
         }
     }
 
@@ -5217,14 +5248,8 @@ impl XhtmlBlockStreamParser {
             self.css_white_space = frame.white_space;
             self.unindented = frame.unindented;
             self.visibility_hidden = frame.visibility_hidden;
-            if frame.depth == self.element_depth && frame.scene_end != SceneEnd::None {
-                if frame.scene_end == SceneEnd::EmptyInset {
-                    self.scene_margin_before = false;
-                    self.opened_scene_before = true;
-                } else {
-                    self.closed_scene_after = true;
-                }
-                self.margins_changed = true;
+            if frame.depth == self.element_depth {
+                self.close_scene_end(frame.scene_end);
             }
         }
         self.element_depth = self.element_depth.saturating_sub(1);
@@ -13244,6 +13269,49 @@ mod tests {
         assert_eq!(
             xhtml_blocks_to_sink(&xhtml, None, &mut sink),
             Err(XhtmlError::TooManyRuns)
+        );
+    }
+
+    #[test]
+    fn self_closing_scene_separator_matches_explicitly_closed_form() {
+        let mid = styled_paragraphs(
+            "",
+            "<p style=\"margin-top:2em\">A</p><p style=\"margin:2em\"/><p>B</p>",
+        );
+        assert_eq!(texts(&mid), ["A", "* * *", "B"]);
+
+        let leading = styled_paragraphs("", "<p style=\"margin:2em\"/><p>First</p>");
+        assert_eq!(texts(&leading), ["First"]);
+
+        let trailing = styled_paragraphs("", "<p>Last</p><p style=\"margin:2em\"/>");
+        assert_eq!(texts(&trailing), ["Last"]);
+    }
+
+    #[test]
+    fn non_inline_missing_image_preserves_deferred_pre_indentation() {
+        let run = |body: &str| {
+            let mut css_buf = [0u8; 512];
+            let mut rules = CssRules::new(&mut css_buf);
+            rules.begin_chapter(true);
+            let mut sink = ParagraphSink::default();
+            xhtml_blocks_to_sink(body, Some(&mut rules), &mut sink).expect("parses");
+            sink.done
+                .into_iter()
+                .map(|block| block.text)
+                .collect::<StdVec<_>>()
+        };
+
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"\"/>Hello</pre></body>"),
+            ["\u{a0}\u{a0}Hello"]
+        );
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"\"/></pre><p style=\"margin-top:2em\">First.</p></body>"),
+            ["First."]
+        );
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"Logo\"/>Hello</pre></body>"),
+            ["Logo", "Hello"]
         );
     }
 

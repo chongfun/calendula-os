@@ -1824,3 +1824,108 @@ fn overwide_ideographic_preformatted_line_advances_anchor_by_source_bytes() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn hyphenated_preformatted_ideographic_line_advances_anchor_by_source_bytes() {
+    let ideographic_prefix = "\u{3000}".repeat(10);
+    let body = format!("<pre>{ideographic_prefix}ABCD-{}</pre>", "X".repeat(80));
+    let epub = epub_with_files("IdeographicHyphenAnchorWrap", &[("", &body)], &[], 66);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        let store = &*device.store;
+        assert!(store.block_count() >= 2, "{when}: expected hyphen wrap");
+        let first = store.block_text(0);
+        assert!(
+            first.ends_with("ABCD-"),
+            "{when}: expected first line to break after hyphen, got {first:?}"
+        );
+        let offset0 = store.block_offset(0).expect("block 0");
+        let offset1 = store.block_offset(1).expect("block 1");
+        // 10 * 3 bytes for U+3000 + 5 bytes for "ABCD-" = 35 source bytes.
+        assert_eq!(
+            offset1 - offset0,
+            35,
+            "{when}: hyphen-split preformatted line anchor must advance by source bytes"
+        );
+        if store.block_count() >= 3 {
+            let second_len = store.block_text(1).len() as u32;
+            let offset2 = store.block_offset(2).expect("block 2");
+            assert_eq!(
+                offset2 - offset1,
+                second_len,
+                "{when}: subsequent wrapped slice must advance from post-hyphen raw offset"
+            );
+        }
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn self_closing_scene_separator_matches_closed_form() {
+    let body = "<p style=\"margin-top:2em\">A</p><p style=\"margin:2em\"/><p>B</p>";
+    let epub = epub_with_files("SelfClosingSeparator", &[("", body)], &[], 67);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("A".to_string(), FontStyle::Regular),
+                ("* * *".to_string(), FontStyle::Regular),
+                ("B".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn missing_image_without_index_preserves_preformatted_indentation() {
+    let body = "<pre>  <img src=\"gone.png\" alt=\"\"/>Hello</pre>";
+    let epub = epub_with_files("MissingImgPreIndent", &[("", body)], &[], 68);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![("\u{a0}\u{a0}Hello".to_string(), FontStyle::Regular)],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
