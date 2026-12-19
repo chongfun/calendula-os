@@ -475,7 +475,12 @@ fn shared_bus_releases_transport_when_callback_unwinds() {
         });
     }));
 
-    assert!(res.is_err());
+    let err = res.expect_err("callback panic must unwind");
+    let msg = err
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(msg, Some("simulated callback unwind"));
     assert_eq!(bus.owner.get(), BusOwner::Panel);
     assert_eq!(bus.clock_hz.get(), 16_000_000);
     assert!(!bus.sd_cs_low.get());
