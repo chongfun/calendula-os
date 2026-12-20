@@ -1239,22 +1239,32 @@ The reader marks a raised digit with `RAISED_DIGIT_OFFSET` in place of a
 pack offset, and the draw path blits the built-in bitmap for it. Text inside
 `pre` keeps its line breaks and spacing. Each source line is a paragraph of
 its own, left aligned by default (inherited alignment such as `right` is
-preserved, while `justify` becomes `left` for literal lines), with no first-line indent. A space that opens a line or
-follows another space is stored as a no-break space, which the layout neither
-collapses nor breaks at, and a tab is four spaces. A line wider than the page
-wraps at its spaces as prose does. It is not clipped, because a clipped line
-loses text on a 480px page. `XhtmlBlockSink::push_text_run` carries the
+preserved, while `justify` becomes `left` for literal lines), with no first-line
+indent. A tab expands to four spaces. A space that opens a line or follows
+another space is stored as a no-break space. Ordinary wrapping preserves
+these spaces and breaks only at regular spaces. If a token is wider than
+an empty line, the reader splits it at the last character boundary that fits,
+even next to a no-break space, so the entire token stays readable.
+`XhtmlBlockSink::push_text_run` carries the
 paragraph mode through pending images and their alt text. In `CONT.BIN`, bit 6
 suppresses the first-line indent and bit 7 preserves literal lines through
 replay. Literal lines still drop control characters but skip prose cleanup,
 including the rewrite of decorative separators. This keeps `BlockRecord` the
 same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v31 retire
-older captures and pages.
+older captures and pages. Preserving lines and converting superscripts
+([#466](https://github.com/chongfun/calendula-os/issues/466)) change byte
+offsets. A saved place with an older stream version still identifies the
+copy that owns its directory. `PlaceRecord::decode_owner` verifies the
+checksum and reads that identity so another copy with the same directory
+hash cannot overwrite it. Restoring the anchor requires the current version.
 
 A book build reads the book's stylesheets into a bounded rule table
-(`proto::epub::CssRules`). A rule is 11 bytes: a 40-bit hash of its selector,
-a 16-bit source order and a packed `CssStyle`. The table matches three selector forms, which are a
-tag, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
+(`proto::epub::CssRules`). Each 11-byte rule holds a 40-bit selector key,
+a 16-bit source order and a packed `CssStyle`. The key distinguishes tags,
+classes and qualified classes. For a qualified class, six bits identify
+possible matching tags when an oversized opening tag loses its class.
+A collision in those six bits favors keeping the text visible. The table
+matches bare tags, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
 an attribute test or an id is left out, because cutting it down to its last
 part would style elements it does not name. Rules inside `@media` and other
 at-rule blocks are left out too. Declarations go through the tokenizer and cascade the `style` attribute uses, so a stylesheet and an attribute agree on what a value means, and an inline declaration wins at equal `!important` priority. The table,
@@ -1280,6 +1290,14 @@ copies the occupied rules into part of the idle chapter window. A failed
 read or size mismatch restores the previous rules, including any selectors
 the damaged file had overwritten. Rules from a chapter's own `<style>` are appended after the linked ones
 (giving linked rules priority if the table fills) and dropped when the next chapter starts.
+
+Linked stylesheets ([#454](https://github.com/chongfun/calendula-os/issues/454))
+are optional ZIP entries. Checking that the header and payload fit the archive
+and that stored entries have matching sizes lets the loader skip a broken
+sheet before a read beyond the book looks like a card failure. The storage
+tests trace sector reads to verify that a same-size reopen uses cached sections
+and a resize uses `CONT.BIN`. Rebuilding from the EPUB could otherwise produce
+identical lines while hiding a cache miss.
 
 An element's style is its stylesheet rules with its `style` attribute winning at equal `!important` priority. `font-style` and `font-weight` set italic and bold for the element's
 text, and `normal` takes either back inside an element that set it. A heading

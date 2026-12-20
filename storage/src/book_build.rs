@@ -5805,6 +5805,9 @@ fn push_styled_preview_fragment<
     while let Some(word) = words.next() {
         let mut raw_piece = if preformatted {
             raw_rest = skip_normalized_spaces(raw_rest, drop_object_marks, true);
+            // The previous word's separator estimate misses stripped object marks
+            // and other bytes skipped between normalized words.
+            sink.block_consumed = (text.len() - raw_rest.len()) as u32;
             raw_rest
         } else {
             ""
@@ -7393,7 +7396,7 @@ fn contains_gutenberg_metadata(text: &str) -> bool {
         || lower.contains("other information and formats")
         || lower.contains("this ebook is for the use of anyone")
         || lower.contains("project gutenberg license")
-        || lower.contains("www.gutenberg.org")
+        || lower.eq("www.gutenberg.org")
         || lower.contains("laws of the country where you are located")
 }
 

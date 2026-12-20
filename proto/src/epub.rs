@@ -55,7 +55,7 @@ pub enum Token<'a> {
 pub struct XmlCursor<'a> {
     input: &'a str,
     cursor: usize,
-    saw_comment: bool,
+    saw_markup_boundary: bool,
 }
 
 impl<'a> XmlCursor<'a> {
@@ -63,22 +63,27 @@ impl<'a> XmlCursor<'a> {
         Self {
             input,
             cursor: 0,
-            saw_comment: false,
+            saw_markup_boundary: false,
         }
     }
 
-    fn take_saw_comment(&mut self) -> bool {
-        core::mem::take(&mut self.saw_comment)
+    fn take_saw_markup_boundary(&mut self) -> bool {
+        core::mem::take(&mut self.saw_markup_boundary)
     }
 
     pub fn next_token(&mut self) -> Option<Token<'a>> {
         while self.cursor < self.input.len() {
             let rest = &self.input[self.cursor..];
             if let Some(after_lt) = rest.strip_prefix('<') {
+                if let Some(instruction) = after_lt.strip_prefix('?') {
+                    self.cursor += 2 + instruction.find("?>")? + 2;
+                    self.saw_markup_boundary = true;
+                    continue;
+                }
                 if let Some(comment) = after_lt.strip_prefix("!--") {
                     let end = comment.find("-->")?;
                     self.cursor += 4 + end + 3; // Opening and closing comment delimiters.
-                    self.saw_comment = true;
+                    self.saw_markup_boundary = true;
                     continue;
                 }
                 if let Some(cdata) = after_lt.strip_prefix("![CDATA[") {
@@ -2152,11 +2157,13 @@ pub enum TocError {
     NestingTooDeep,
 }
 
-/// Deferred leading spaces of a preformatted line, held until an inline image
-/// proves visible so an invisible image does not emit stray indentation.
+/// The image's own text run, even when no text has reached the sink yet.
+/// Indentation is emitted only if the image or its fallback is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreLeadingSpaces {
-    pub count: u16,
+pub struct ImageContext {
+    pub leading_spaces: u16,
+    pub mode: TextMode,
+    pub(crate) resolved: Option<crate::image::paragraph::Lookup>,
     pub role: TextRole,
     pub style: FontStyle,
     pub align: TextAlign,
@@ -2293,9 +2300,21 @@ pub trait XhtmlBlockSink {
         image_placeholder_visible(alt, false)
     }
 
+    /// Before committing a possible decorative separator, an image-aware
+    /// sink may consume an invisible image and return its logical length.
+    /// Otherwise the context carries its lookup through the intervening text.
+    fn prepare_after_stars(
+        &mut self,
+        _src: &str,
+        _alt: Option<&str>,
+        _context: &mut ImageContext,
+    ) -> Result<Option<u32>, XhtmlError> {
+        Ok(None)
+    }
+
     /// Like [`XhtmlBlockSink::push_image`], returning `(bytes_taken, visible)`
     /// and emitting `* * *` when `scene_break_before` and `visible` are true.
-    /// When `pre_leading` is `Some`, deferred preformatted leading spaces are
+    /// Any deferred preformatted spaces in `context` are
     /// emitted right after any scene break and only when the image is visible.
     ///
     /// The default delegates to [`push_image_placeholder_with_break`], so any
@@ -2310,16 +2329,10 @@ pub trait XhtmlBlockSink {
         floated: bool,
         logical_offset: u32,
         scene_break_before: bool,
-        pre_leading: Option<PreLeadingSpaces>,
+        context: Option<ImageContext>,
     ) -> Result<(u32, bool), XhtmlError> {
         let _ = (src, floated);
-        push_image_placeholder_with_break(
-            self,
-            alt,
-            logical_offset,
-            scene_break_before,
-            pre_leading,
-        )
+        push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before, context)
     }
 
     /// The `<image>` inside an `<svg>` wrapper, for a sink whose
@@ -2452,7 +2465,7 @@ fn image_placeholder_visible(alt: Option<&str>, preformatted: bool) -> bool {
 }
 
 /// [`push_image_placeholder`] that settles `scene_break_before` and any
-/// deferred `pre_leading` spaces only when the placeholder text carries
+/// deferred leading spaces only when the placeholder text carries
 /// visible layout content.
 #[inline(never)]
 pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
@@ -2460,9 +2473,9 @@ pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
     alt: Option<&str>,
     logical_offset: u32,
     scene_break_before: bool,
-    pre_leading: Option<PreLeadingSpaces>,
+    context: Option<ImageContext>,
 ) -> Result<(u32, bool), XhtmlError> {
-    let preformatted = pre_leading.is_some();
+    let preformatted = context.is_some_and(|ctx| ctx.mode == TextMode::Preformatted);
     let visible = image_placeholder_visible(alt, preformatted);
     let mut offset = logical_offset;
     let mut prefix_taken = 0u32;
@@ -2480,9 +2493,15 @@ pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
             prefix_taken = prefix_taken.saturating_add(break_taken);
             offset = offset.saturating_add(break_taken);
         }
-        if let Some(pre) = pre_leading.filter(|pre| pre.count > 0) {
-            let pre_taken =
-                emit_pre_leading_spaces(sink, pre.count, pre.role, pre.style, pre.align, offset)?;
+        if let Some(pre) = context.filter(|pre| pre.leading_spaces > 0) {
+            let pre_taken = emit_pre_leading_spaces(
+                sink,
+                pre.leading_spaces,
+                pre.role,
+                pre.style,
+                pre.align,
+                offset,
+            )?;
             prefix_taken = prefix_taken.saturating_add(pre_taken);
             offset = offset.saturating_add(pre_taken);
         }
@@ -3842,7 +3861,7 @@ impl<'b> OpfCollector<'b> {
                     self.handle_reference(tag);
                 }
             }
-            TokEvent::Comment => {}
+            TokEvent::MarkupBoundary => {}
         }
     }
 
@@ -4221,8 +4240,8 @@ pub fn xhtml_blocks_to_sink_at(
     }
     let mut cursor = XmlCursor::new(xhtml);
     while let Some(token) = cursor.next_token() {
-        if cursor.take_saw_comment() {
-            parser.handle_comment();
+        if cursor.take_saw_markup_boundary() {
+            parser.handle_markup_boundary();
         }
         match token {
             Token::Start(tag) => parser.handle_start(tag, css.as_deref_mut(), sink)?,
@@ -4645,6 +4664,7 @@ impl XhtmlBlockStreamParser {
         mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        self.pre_after_cr = false;
         let self_closing = force_self_closing || tag.trim_end().ends_with('/');
         if self.skip_depth > 0 {
             if self.in_head && !from_overflow {
@@ -4786,6 +4806,7 @@ impl XhtmlBlockStreamParser {
         let prev_pre_depth = self.pre_depth;
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
+            own = self.block_style(tag, style);
             own.align = if can_frame {
                 table_align_for_tag(tag, style)
             } else {
@@ -4800,7 +4821,6 @@ impl XhtmlBlockStreamParser {
                 append_table_cell_separator(&mut self.block);
             }
         } else if tag_name_is(tag, "br") {
-            self.pre_after_cr = false;
             if !elem_vis_hidden && self.white_space() != CssWhiteSpace::Normal {
                 self.end_pre_line(sink)?;
             } else {
@@ -4883,7 +4903,8 @@ impl XhtmlBlockStreamParser {
                 self.pre_after_space = false;
                 own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
             }
-            if !elem_vis_hidden
+            if can_frame
+                && !elem_vis_hidden
                 && (tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section"))
             {
                 own.scene_end = self.open_paragraph_margins(style);
@@ -5266,6 +5287,7 @@ impl XhtmlBlockStreamParser {
         tag: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        self.pre_after_cr = false;
         if self.close_tag(tag, sink)? && !tag_is_void(tag) {
             self.close_element(sink)?;
         }
@@ -5391,7 +5413,8 @@ impl XhtmlBlockStreamParser {
         }
     }
 
-    fn handle_comment(&mut self) {
+    fn handle_markup_boundary(&mut self) {
+        self.pre_after_cr = false;
         if self.in_body && self.skip_depth == 0 {
             self.pre_strip_leading_newline = false;
         }
@@ -5756,21 +5779,24 @@ impl XhtmlBlockStreamParser {
         alt: Option<&str>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        let run = self.run();
+        let mut context = ImageContext {
+            leading_spaces: self.pre_leading_spaces,
+            mode: run.mode,
+            role: run.role,
+            style: run.style,
+            align: run.align,
+            resolved: None,
+        };
+        if self.has_unsettled_stars() {
+            if let Some(taken) = sink.prepare_after_stars(src, alt, &mut context)? {
+                self.stream_offset = self.stream_offset.saturating_add(taken);
+                return Ok(());
+            }
+        }
         self.commit_deferred_stars(sink)?;
         self.para_stars = PARA_STARS_NONE;
         self.end_run_before_image(sink)?;
-        let pre_leading = (self.white_space() == CssWhiteSpace::Pre
-            && !self.pre_line_open
-            && self.pre_leading_spaces > 0)
-            .then(|| {
-                let run = self.run();
-                PreLeadingSpaces {
-                    count: self.pre_leading_spaces,
-                    role: run.role,
-                    style: run.style,
-                    align: run.align,
-                }
-            });
         let pending_break = self.pending_scene_break();
         let (taken, visible) = sink.push_image_with_break(
             src,
@@ -5778,7 +5804,7 @@ impl XhtmlBlockStreamParser {
             self.float_left_block,
             self.stream_offset,
             pending_break,
-            pre_leading,
+            Some(context),
         )?;
         self.stream_offset = self.stream_offset.saturating_add(taken);
         if visible && taken > 0 {
@@ -6297,8 +6323,10 @@ enum TokState {
     Text,
     Tag,
     TagQuoted(u8),
-    Comment(u8), // Consecutive trailing dashes, capped at two.
-    Cdata(u8),   // Consecutive trailing brackets, capped at two.
+    SkipLinkValue(u8),
+    Instruction(bool), // The preceding byte was '?'
+    Comment(u8),       // Consecutive trailing dashes, capped at two.
+    Cdata(u8),         // Consecutive trailing brackets, capped at two.
 }
 
 enum TokEvent<'a> {
@@ -6306,7 +6334,7 @@ enum TokEvent<'a> {
     EndTag(&'a str),
     Text(&'a str),
     Cdata(&'a str),
-    Comment,
+    MarkupBoundary,
     TagOverflow {
         tag: &'a str,
         is_end: bool,
@@ -6323,8 +6351,8 @@ const STREAM_ENTITY_HOLDBACK_BYTES: usize = 12;
 /// Byte-level XML tokenizer. Emits StartTag/EndTag/Text events with all
 /// content held in bounded internal buffers — never borrows from the caller's
 /// input. Comments are skipped through `-->`, including across input chunks;
-/// their quotes and markup are not parsed. PI/doctype handling remains limited
-/// to a single tag.
+/// their quotes and markup are not parsed. Processing instructions end at
+/// `?>`. Doctype handling remains limited to a single tag.
 ///
 /// Text accumulates as raw bytes: a forced flush when the buffer fills
 /// holds back incomplete UTF-8 sequences and incomplete entities, so the
@@ -6407,8 +6435,8 @@ impl StreamingXmlTokenizer {
             TokEvent::EndTag(tag) => parser.end_event(tag, css.as_deref_mut(), sink),
             TokEvent::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true),
             TokEvent::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false),
-            TokEvent::Comment => {
-                parser.handle_comment();
+            TokEvent::MarkupBoundary => {
+                parser.handle_markup_boundary();
                 Ok(())
             }
             TokEvent::TagOverflow {
@@ -6450,7 +6478,7 @@ impl StreamingXmlTokenizer {
         self.finish(&mut |event| match event {
             TokEvent::StartTag(_)
             | TokEvent::EndTag(_)
-            | TokEvent::Comment
+            | TokEvent::MarkupBoundary
             | TokEvent::TagOverflow { .. } => Ok(()),
             TokEvent::Text(text) => parser.handle_text(text, sink),
             TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
@@ -6573,15 +6601,23 @@ impl StreamingXmlTokenizer {
                     && !matches!(self.tag_buf.first(), Some(b'!' | b'?'))
                 {
                     // Quotes in a comment or instruction are text, as in `tag_end`.
+                    let skip = self.unused_link_value();
                     self.push_tag_byte(byte);
                     self.tag_last_non_ws_slash = false;
-                    self.state = TokState::TagQuoted(byte);
+                    self.state = if skip {
+                        TokState::SkipLinkValue(byte)
+                    } else {
+                        TokState::TagQuoted(byte)
+                    };
                 } else {
                     if !byte.is_ascii_whitespace() {
                         self.tag_last_non_ws_slash = byte == b'/';
                     }
                     self.push_tag_byte(byte);
-                    if self.tag_buf.as_slice() == b"!--" {
+                    if self.tag_buf.as_slice() == b"?" {
+                        self.tag_buf.clear();
+                        self.state = TokState::Instruction(false);
+                    } else if self.tag_buf.as_slice() == b"!--" {
                         self.tag_buf.clear();
                         self.state = TokState::Comment(0);
                     } else if self.tag_buf.as_slice() == b"![CDATA[" {
@@ -6590,12 +6626,26 @@ impl StreamingXmlTokenizer {
                     }
                 }
             }
+            TokState::Instruction(after_question) => {
+                if after_question && byte == b'>' {
+                    self.state = TokState::Text;
+                    emit(TokEvent::MarkupBoundary)?;
+                } else {
+                    self.state = TokState::Instruction(byte == b'?');
+                }
+            }
+            TokState::SkipLinkValue(quote) => {
+                if byte == quote {
+                    self.push_tag_byte(byte);
+                    self.state = TokState::Tag;
+                }
+            }
             TokState::Comment(dashes) => {
                 if byte == b'-' {
                     self.state = TokState::Comment((dashes + 1).min(2));
                 } else if byte == b'>' && dashes == 2 {
                     self.state = TokState::Text;
-                    emit(TokEvent::Comment)?;
+                    emit(TokEvent::MarkupBoundary)?;
                 } else {
                     self.state = TokState::Comment(0);
                 }
@@ -6625,6 +6675,36 @@ impl StreamingXmlTokenizer {
             }
         }
         Ok(())
+    }
+
+    /// Keep the quotes but spend no tag buffer on unrelated link values.
+    /// A required attribute that overflows still rejects the entire link.
+    fn unused_link_value(&self) -> bool {
+        let bytes = self.tag_buf.as_slice().trim_ascii_start();
+        let name = bytes
+            .split(u8::is_ascii_whitespace)
+            .next()
+            .unwrap_or_default();
+        if !name
+            .rsplit(|&b| b == b':')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"link"))
+        {
+            return false;
+        }
+        let Some(before) = bytes.trim_ascii_end().strip_suffix(b"=") else {
+            return false;
+        };
+        let Some(attr) = before
+            .trim_ascii_end()
+            .rsplit(u8::is_ascii_whitespace)
+            .next()
+        else {
+            return false;
+        };
+        ![b"rel".as_slice(), b"href", b"type", b"media", b"disabled"]
+            .iter()
+            .any(|key| attr.eq_ignore_ascii_case(key))
     }
 
     fn push_tag_byte(&mut self, byte: u8) {
@@ -8777,7 +8857,7 @@ fn element_style_for(tag: &str, css: Option<&CssRules<'_>>, from_overflow: bool)
                 || (inline.display_none()
                     && (inline.display_important()
                         || !css.is_some_and(|rules| {
-                            rules.any_active_rule(CssStyle::has_important_display_show)
+                            rules.possible_class_override(tag, CssStyle::has_important_display_show)
                         }))));
         if !keep {
             style.clear_display();
@@ -8789,7 +8869,10 @@ fn element_style_for(tag: &str, css: Option<&CssRules<'_>>, from_overflow: bool)
                 || (inline.visibility() == Some(true)
                     && (inline.visibility_important()
                         || !css.is_some_and(|rules| {
-                            rules.any_active_rule(CssStyle::has_important_visibility_show)
+                            rules.possible_class_override(
+                                tag,
+                                CssStyle::has_important_visibility_show,
+                            )
                         }))));
         if !keep {
             style.clear_visibility();
@@ -10382,7 +10465,7 @@ mod tests {
                 _: bool,
                 _offset: u32,
                 scene_break_before: bool,
-                _pre_leading: Option<PreLeadingSpaces>,
+                _context: Option<ImageContext>,
             ) -> Result<(u32, bool), XhtmlError> {
                 if scene_break_before {
                     self.0.push("text \"* * *\" true".into());
@@ -10492,7 +10575,7 @@ mod tests {
                 floated: bool,
                 offset: u32,
                 scene_break_before: bool,
-                _pre_leading: Option<PreLeadingSpaces>,
+                _context: Option<ImageContext>,
             ) -> Result<(u32, bool), XhtmlError> {
                 let mut img_offset = offset;
                 let mut break_taken = 0u32;
@@ -13129,7 +13212,7 @@ mod tests {
                 _: bool,
                 offset: u32,
                 scene_break_before: bool,
-                pre_leading: Option<PreLeadingSpaces>,
+                context: Option<ImageContext>,
             ) -> Result<(u32, bool), XhtmlError> {
                 let mut img_offset = offset;
                 let mut prefix_taken = 0u32;
@@ -13146,9 +13229,14 @@ mod tests {
                     prefix_taken += break_taken;
                     img_offset += break_taken;
                 }
-                if let Some(pre) = pre_leading.filter(|pre| pre.count > 0) {
+                if let Some(pre) = context.filter(|pre| pre.leading_spaces > 0) {
                     let pre_taken = emit_pre_leading_spaces(
-                        self, pre.count, pre.role, pre.style, pre.align, img_offset,
+                        self,
+                        pre.leading_spaces,
+                        pre.role,
+                        pre.style,
+                        pre.align,
+                        img_offset,
                     )?;
                     prefix_taken += pre_taken;
                 }
@@ -13373,6 +13461,115 @@ mod tests {
              <body><p class=\"note\">Kept</p></body></html>"
         );
         assert_eq!(texts(&book.chapter(&xhtml)), ["Kept"]);
+    }
+
+    #[test]
+    fn streamed_links_keep_only_complete_stylesheet_attributes() {
+        let long = "x".repeat(1200);
+        let mut book = StyledBook::new(&[("b.css", ".note { display:block }")]);
+        for attrs in [
+            std::format!("rel='stylesheet' href='b.css' title='{long}'"),
+            std::format!("title='{long}' rel='stylesheet' href='b.css'"),
+        ] {
+            let head = std::format!("<style>.note {{ display:none }}</style><link {attrs}/>");
+            let chapter = chapter_with_head(&head, "<p class='note'>Kept</p>");
+            assert_eq!(texts(&book.chapter(&chapter)), ["Kept"]);
+        }
+        for attrs in [
+            std::format!("title='{long}' media='print'"),
+            std::format!("title='{long}' disabled='true'"),
+            std::format!("media='print{long}'"),
+            std::format!("type='text/plain{long}'"),
+        ] {
+            let mut book = StyledBook::new(&[("b.css", "p { display:none }")]);
+            let head = std::format!("<link rel='stylesheet' href='b.css' {attrs}/>");
+            assert_eq!(
+                texts(&book.chapter(&chapter_with_head(&head, "<p>Kept</p>"))),
+                ["Kept"]
+            );
+            assert_eq!(book.loads, 0);
+        }
+    }
+
+    #[test]
+    fn markup_interrupts_preformatted_crlf_and_opening_newline() {
+        for boundary in ["<!-- note -->", "<em/>", "<em></em>", "<?note a > b?>"] {
+            let body = std::format!("<pre>{boundary}\nA\r{boundary}\nB</pre>");
+            assert_eq!(
+                texts(&styled_paragraphs("", &body)),
+                ["\u{a0}", "A", "\u{a0}", "B"]
+            );
+        }
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>\r\nA\r\nB</pre>")),
+            ["A", "B"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre><em>A\r</em>\nB</pre>")),
+            ["A", "\u{a0}", "B"]
+        );
+    }
+
+    #[test]
+    fn table_spacing_is_inherited_and_row_overrides_are_scoped() {
+        let body = "<table style='white-space:pre-line'><tr><td>A\nB</td></tr>\
+            <tr style='white-space:normal'><td>C\nD</td></tr><tr><td>E\nF</td></tr></table><p>G\nH</p>";
+        assert_eq!(
+            texts(&styled_paragraphs("", body)),
+            ["A", "B", "C D", "E", "F", "G H"]
+        );
+    }
+
+    #[test]
+    fn exhausted_style_frames_do_not_apply_one_side_of_a_margin() {
+        for (depth, expected) in [
+            (7, &["First", "* * *", "Middle", "End", "* * *", "Last"][..]),
+            (8, &["First", "Middle", "End", "Last"][..]),
+        ] {
+            let body = std::format!(
+                "<p>First</p>{}<p style='margin-top:2em'>Middle</p>\
+                <p style='margin-bottom:2em'>End</p>{}<p>Last</p>",
+                "<div style='text-align:right'>".repeat(depth),
+                "</div>".repeat(depth)
+            );
+            assert_eq!(texts(&styled_paragraphs("", &body)), expected);
+        }
+        let body = std::format!(
+            "<p>First</p>{}<p style='margin:2em'/>{}<p>Last</p>",
+            "<div style='text-align:right'>".repeat(8),
+            "</div>".repeat(8)
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &body)),
+            ["First", "* * *", "Last"]
+        );
+    }
+
+    #[test]
+    fn overflow_only_considers_relevant_important_overrides() {
+        let tag = "p style='display:none;visibility:hidden'";
+        for (selector, hidden) in [
+            ("h1", true),
+            ("h1.note", true),
+            (".note", false),
+            ("p.note", false),
+            ("p", false),
+        ] {
+            let mut buf = [0u8; 2048];
+            let mut rules = CssRules::new(&mut buf);
+            rules.begin_chapter(true);
+            rules.feed(
+                std::format!(
+                    "{selector} {{display:block!important; visibility:visible!important}}"
+                )
+                .as_bytes(),
+            );
+            rules.end_sheet();
+            assert!(rules.begin_body(true));
+            let style = element_style_for(tag, Some(&rules), true);
+            assert_eq!(style.display_none(), hidden, "{selector}");
+            assert_eq!(style.visibility() == Some(true), hidden, "{selector}");
+        }
     }
 
     #[test]
@@ -14264,7 +14461,7 @@ mod tests {
                 _: bool,
                 offset: u32,
                 scene_break_before: bool,
-                _pre_leading: Option<PreLeadingSpaces>,
+                _context: Option<ImageContext>,
             ) -> Result<(u32, bool), XhtmlError> {
                 if scene_break_before {
                     self.push_block(

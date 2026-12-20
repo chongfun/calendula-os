@@ -2391,7 +2391,7 @@ fn contains_gutenberg_metadata(text: &str) -> bool {
         || lower.contains("other information and formats")
         || lower.contains("this ebook is for the use of anyone")
         || lower.contains("project gutenberg license")
-        || lower.contains("www.gutenberg.org")
+        || lower == "www.gutenberg.org"
         || lower.contains("laws of the country where you are located")
 }
 
@@ -2812,6 +2812,8 @@ mod tests {
             concat!(
                 "<p><span style=\"font-weight:bold\">English</span> was her first language.</p>",
                 "<p>She typed \u{201c}<em>project</em> gutenberg ebook\u{201d} into the catalog.</p>",
+                "<p>Visit www.<em>gutenberg</em>.org for the full catalog.</p>",
+                "<p>www.<em>gutenberg</em>.org</p>",
                 "<p><em>English</em></p>",
                 "<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>",
             ),
@@ -2829,6 +2831,7 @@ mod tests {
             vec![
                 "[bold]English [regular]was her first language.",
                 "She typed \u{201c}[italic]project [regular]gutenberg ebook\u{201d} into the catalog.",
+                "Visit www.[italic]gutenberg[regular].org for the full catalog.",
             ]
         );
     }

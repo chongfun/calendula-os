@@ -881,10 +881,18 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
     // so ink inside `[sup_start, dot_start)` can only come from the raised digit.
     let gap_empty = (sup_start - 1..sup_start).all(|x| (0..100).all(|y| fb.pixel(x as usize, y)));
     assert!(gap_empty, "expected advance gap before raised digit box");
-    let sup_ink = (sup_start..dot_start).any(|x| (0..100).any(|y| !fb.pixel(x as usize, y)));
+    // The synthetic period fills its last row immediately above the baseline.
+    let last_ink = |start: i16, end: i16| {
+        (0..100)
+            .rev()
+            .find(|&y| (start..end).any(|x| !fb.pixel(x as usize, y)))
+            .expect("glyph must draw ink") as i16
+    };
+    let baseline = last_ink(dot_start, edge) + 1;
+    let digit_bottom = last_ink(sup_start, dot_start) + 1;
     assert!(
-        sup_ink,
-        "raised digit fallback drew no ink in [{sup_start}..{dot_start})"
+        digit_bottom <= baseline - 20 / 3,
+        "digit ends at {digit_bottom}, expected a lift of at least 6px above {baseline}"
     );
 }
 

@@ -552,6 +552,7 @@ fn out_of_range_stylesheet_entry_is_skipped_without_failing_book_open() {
     card.put(&format!("BOOKS/{BOOK}"), &epub);
     let mut device = Device::wake(&card);
     open_book(&mut device);
+    assert_eq!(device.store.block_style(0), FontStyle::Regular);
     assert_eq!(
         aligned_lines(&device),
         vec![(
@@ -686,6 +687,8 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
         r#"<p><span style="font-weight:bold">English</span> was her first language.</p>"#,
         r#"<p>The word <em>title</em> appeared twice.</p>"#,
         r#"<p>She typed “<em>project</em> gutenberg ebook.”</p>"#,
+        r#"<p>Visit www.<em>gutenberg</em>.org for the full catalog.</p>"#,
+        r#"<p>www.<em>gutenberg</em>.org</p>"#,
         r#"<p><em>English</em></p>"#,
         r#"<p><em>Project Gutenberg</em> eBook of Pride and Prejudice</p>"#,
     );
@@ -729,6 +732,10 @@ fn styled_opening_word_does_not_trigger_boilerplate_drop() {
                 ),
                 (
                     "She typed “\x1b1project \x1b0gutenberg ebook.”".to_string(),
+                    FontStyle::Regular,
+                ),
+                (
+                    "Visit www.\x1b1gutenberg\x1b0.org for the full catalog.".to_string(),
                     FontStyle::Regular,
                 ),
             ],
@@ -850,39 +857,9 @@ fn conditional_media_query_does_not_hide_text() {
 
 #[test]
 fn suppressed_metadata_paragraph_does_not_leak_inline_image_to_next_paragraph() {
-    const MARK_PNG: &[u8] = include_bytes!("../../fixtures/images/inline-symbol.png");
-    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="id">urn:test:credits-img</dc:identifier><dc:title>CreditsImg</dc:title><dc:language>en</dc:language>
-  </metadata>
-  <manifest>
-    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
-    <item id="mark" href="mark.png" media-type="image/png"/>
-  </manifest>
-  <spine><itemref idref="ch1"/></spine>
-</package>"#;
-    let nav = r#"<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch1</a></li></ol></nav></body></html>"#;
-    let ch1 = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body>"#,
-        r#"<p>Credits Alice and Bob and Carol and Dave and Eve and Frank and Grace and Heidi <img src="mark.png"/></p>"#,
-        r#"<p>After.</p>"#,
-        r#"</body></html>"#,
+    let epub = indexed_epub(
+        r#"<p>Credits Alice and Bob and Carol and Dave and Eve and Frank and Grace and Heidi <img src="mark.png"/></p><p>After.</p>"#,
     );
-    let epub = support::zip(&[
-        ("mimetype", b"application/epub+zip".to_vec()),
-        (
-            "META-INF/container.xml",
-            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
-        ),
-        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
-        ("OEBPS/nav.xhtml", nav.as_bytes().to_vec()),
-        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
-        ("OEBPS/mark.png", MARK_PNG.to_vec()),
-    ]);
-
     let card = Card::blank();
     card.put(&format!("BOOKS/{BOOK}"), &epub);
     let mut device = Device::wake(&card);
@@ -2013,4 +1990,88 @@ fn invisible_missing_image_does_not_add_extra_preformatted_line() {
     reopened.sleep();
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
+}
+
+fn indexed_epub(body: &str) -> Vec<u8> {
+    const MARK_PNG: &[u8] = include_bytes!("../../fixtures/images/inline-symbol.png");
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:credits-img</dc:identifier><dc:title>CreditsImg</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="mark" href="mark.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let nav = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch1</a></li></ol></nav></body></html>"#;
+    let ch1 = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#);
+    support::zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+        ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+        ("OEBPS/nav.xhtml", nav.as_bytes().to_vec()),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes().to_vec()),
+        ("OEBPS/mark.png", MARK_PNG.to_vec()),
+    ])
+}
+
+#[test]
+fn invisible_image_fallbacks_do_not_add_scene_breaks() {
+    let card = Card::blank();
+    let book = indexed_epub("<p>Before.</p><p style='margin-top:2em'>***<img src='gone.png' alt=''/></p><p>After.</p><p style='margin-top:2em'><img src='gone.png' alt='&#xFFFC;'/></p>");
+    card.put(&format!("BOOKS/{BOOK}"), &book);
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    let text: Vec<_> = lines(&device).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(text, ["Before.", "* * *", "After."]);
+}
+
+#[test]
+fn preformatted_image_fallbacks_keep_their_own_lines() {
+    let card = Card::blank();
+    let book = indexed_epub("<pre><img src='gone.png' alt='&#x3000;'/>\nX\n<img src='gone.png' alt='&#x3000;'/>\nY</pre>");
+    card.put(&format!("BOOKS/{BOOK}"), &book);
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    let check = |device: &Device| {
+        let text: Vec<_> = lines(device).into_iter().map(|(s, _)| s).collect();
+        let italic_space = "\u{1b}1\u{a0}";
+        assert_eq!(text, [italic_space, "X", italic_space, "Y"]);
+    };
+    check(&device);
+    device.sleep();
+    check(&reopen_resized(&card));
+}
+
+#[test]
+fn preformatted_word_anchor_includes_stripped_image_marks() {
+    for (prefix, expected) in [("", 2), ("\u{fffc}", 5)] {
+        let body = format!("<pre>A {prefix}{}</pre>", "X".repeat(80));
+        let card = Card::blank();
+        card.put(&format!("BOOKS/{BOOK}"), &indexed_epub(&body));
+        let check = |device: &Device| {
+            let store = &*device.store;
+            assert_eq!(store.block_text(0), "A");
+            assert!(store.block_text(1).starts_with('X'));
+            assert_eq!(
+                store.block_offset(1).unwrap() - store.block_offset(0).unwrap(),
+                expected
+            );
+        };
+        let mut device = Device::wake(&card);
+        open_book(&mut device);
+        check(&device);
+        device.sleep();
+        let cached = reopen_same_size(&card);
+        check(&cached);
+        cached.sleep();
+        check(&reopen_resized(&card));
+    }
 }

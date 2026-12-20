@@ -303,12 +303,28 @@ impl Fnv {
             .fold(self, |hash, byte| hash.byte(byte.to_ascii_lowercase()))
     }
 
-    /// Folded to the forty bits a rule keeps.
-    fn selector(self) -> [u8; HASH_BYTES] {
+    /// Keep the selector kind in the key. For a qualified class the
+    /// high byte also identifies candidate tags when class data is cut.
+    fn selector(self, kind: SelectorKind) -> [u8; HASH_BYTES] {
         let folded = (self.0 ^ (self.0 >> 40)) & 0xFF_FFFF_FFFF;
         let bytes = folded.to_be_bytes();
-        [bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+        let scope = match kind {
+            SelectorKind::Class => bytes[3] & 0x7f,
+            SelectorKind::Tag => 0x80 | (bytes[3] & 0x3f),
+            SelectorKind::Qualified(tag) => tag.qualified_scope(),
+        };
+        [scope, bytes[4], bytes[5], bytes[6], bytes[7]]
     }
+
+    fn qualified_scope(self) -> u8 {
+        0xc0 | (self.0 as u8 & 0x3f)
+    }
+}
+
+enum SelectorKind {
+    Class,
+    Tag,
+    Qualified(Fnv),
 }
 
 /// The hash of a selector this table matches: a tag, `.class` or
@@ -328,11 +344,18 @@ fn selector_hash(selector: &[u8]) -> Option<[u8; HASH_BYTES]> {
     if !named || selector.is_empty() {
         return None;
     }
-    let mut hash = Fnv::new().lower(tag);
-    if let Some(class) = class {
-        hash = hash.byte(b'.').bytes(class);
-    }
-    Some(hash.selector())
+    let hash = Fnv::new().lower(tag);
+    Some(match class {
+        None => hash.selector(SelectorKind::Tag),
+        Some(class) => {
+            let kind = if tag.is_empty() {
+                SelectorKind::Class
+            } else {
+                SelectorKind::Qualified(hash)
+            };
+            hash.byte(b'.').bytes(class).selector(kind)
+        }
+    })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -381,6 +404,7 @@ enum LexicalEscape {
     #[default]
     None,
     Backslash,
+    Hex(u8),
     AfterCr,
 }
 
@@ -842,33 +866,35 @@ impl<'a> CssRules<'a> {
             }
             Lexical::String(quote) => {
                 self.keep(byte);
-                match self.sheet.escaped {
+                // A hex escape takes up to six digits and one optional
+                // whitespace separator. CRLF counts as a single separator.
+                match core::mem::take(&mut self.sheet.escaped) {
                     LexicalEscape::Backslash => {
-                        self.sheet.escaped = if byte == b'\r' {
-                            LexicalEscape::AfterCr
-                        } else {
-                            LexicalEscape::None
+                        self.sheet.escaped = match byte {
+                            b'\r' => LexicalEscape::AfterCr,
+                            b if b.is_ascii_hexdigit() => LexicalEscape::Hex(1),
+                            _ => LexicalEscape::None,
                         };
+                        return;
                     }
-                    LexicalEscape::AfterCr => {
-                        self.sheet.escaped = LexicalEscape::None;
-                        if byte == b'\n' {
-                            // Completes an escaped CRLF inside the string.
-                        } else if byte == b'\\' {
-                            self.sheet.escaped = LexicalEscape::Backslash;
-                        } else if byte == quote || matches!(byte, b'\r' | b'\x0c') {
-                            self.sheet.lexical = Lexical::Code;
-                            self.sheet.url_prefix = 0;
+                    LexicalEscape::Hex(n) if n < 6 && byte.is_ascii_hexdigit() => {
+                        self.sheet.escaped = LexicalEscape::Hex(n + 1);
+                        return;
+                    }
+                    LexicalEscape::Hex(_) if byte.is_ascii_whitespace() => {
+                        if byte == b'\r' {
+                            self.sheet.escaped = LexicalEscape::AfterCr;
                         }
+                        return;
                     }
-                    LexicalEscape::None => {
-                        if byte == b'\\' {
-                            self.sheet.escaped = LexicalEscape::Backslash;
-                        } else if byte == quote || matches!(byte, b'\n' | b'\r' | b'\x0c') {
-                            self.sheet.lexical = Lexical::Code;
-                            self.sheet.url_prefix = 0;
-                        }
-                    }
+                    LexicalEscape::AfterCr if byte == b'\n' => return,
+                    _ => {}
+                }
+                if byte == b'\\' {
+                    self.sheet.escaped = LexicalEscape::Backslash;
+                } else if byte == quote || matches!(byte, b'\n' | b'\r' | b'\x0c') {
+                    self.sheet.lexical = Lexical::Code;
+                    self.sheet.url_prefix = 0;
                 }
                 return;
             }
@@ -1134,6 +1160,29 @@ impl<'a> CssRules<'a> {
         false
     }
 
+    fn custom_property_value(&self) -> bool {
+        let start = self.work() + SELECTOR_BYTES + PENDING_BYTES;
+        let Some(bytes) = self
+            .buf
+            .get(start..start + usize::from(self.sheet.declaration_len))
+        else {
+            return false;
+        };
+        let Ok(rest) = core::str::from_utf8(bytes) else {
+            return false;
+        };
+        let mut tokens = super::CssTokens {
+            input: super::CssInput { rest, raw: true },
+        };
+        let custom = match tokens.next_non_space() {
+            Some(super::CssToken::Ident(Some(name))) => name.starts_with("--"),
+            // The name may exceed the shared tokenizer's keyword buffer.
+            Some(super::CssToken::Ident(None)) => rest.trim_ascii_start().starts_with("--"),
+            _ => false,
+        };
+        custom && matches!(tokens.next_non_space(), Some(super::CssToken::Colon))
+    }
+
     fn block_byte(&mut self, byte: u8) {
         if self.sheet.depth > 0 {
             if self.skip_block_byte(byte) {
@@ -1152,7 +1201,7 @@ impl<'a> CssRules<'a> {
             return;
         }
         match byte {
-            b'{' => {
+            b'{' if !self.custom_property_value() => {
                 // A nested rule, which is not this element's.
                 self.sheet.depth = 1;
             }
@@ -1413,7 +1462,7 @@ impl<'a> CssRules<'a> {
         };
         let tag_hash = Fnv::new().lower(name.as_bytes());
         let mut winner = StyleWinner::default();
-        self.visit_matches(tag_hash.selector(), |order, style| {
+        self.visit_matches(tag_hash.selector(SelectorKind::Tag), |order, style| {
             winner.apply(0, order, style);
         });
 
@@ -1441,26 +1490,21 @@ impl<'a> CssRules<'a> {
         winner.style
     }
 
-    /// Whether any rule visible to the current chapter satisfies `pred`.
-    pub fn any_active_rule(&self, mut pred: impl FnMut(CssStyle) -> bool) -> bool {
-        if self.active {
-            for i in 0..usize::from(self.linked) {
-                if let Some((_, _, style)) = self.rule(i) {
-                    if pred(style) {
-                        return true;
-                    }
-                }
-            }
-        }
-        let first = usize::from(self.linked);
-        for i in first..first + usize::from(self.own) {
-            if let Some((_, _, style)) = self.rule(i) {
-                if pred(style) {
-                    return true;
-                }
-            }
-        }
-        false
+    /// Bare rules were already matched by style_for. A missing class
+    /// could still select a class-only rule or a rule qualified by this tag.
+    /// A scope collision conservatively keeps the text visible.
+    pub(super) fn possible_class_override(&self, tag: &str, pred: fn(CssStyle) -> bool) -> bool {
+        let name = tag_local_name(tag).unwrap_or_default();
+        let scope = Fnv::new().lower(name.as_bytes()).qualified_scope();
+        let first = if self.active {
+            0
+        } else {
+            usize::from(self.linked)
+        };
+        (first..self.len()).any(|index| {
+            self.rule(index)
+                .is_some_and(|(key, _, style)| (key[0] < 0x80 || key[0] == scope) && pred(style))
+        })
     }
 }
 
@@ -1512,7 +1556,10 @@ fn for_each_decoded_class_hash(
         cursor += advance;
         if ch.is_ascii_whitespace() {
             if in_token {
-                visit(any.selector(), tagged.selector());
+                visit(
+                    any.selector(SelectorKind::Class),
+                    tagged.selector(SelectorKind::Qualified(tag_hash)),
+                );
                 any = Fnv::new().byte(b'.');
                 tagged = tag_hash.byte(b'.');
                 in_token = false;
@@ -1525,7 +1572,10 @@ fn for_each_decoded_class_hash(
         }
     }
     if in_token {
-        visit(any.selector(), tagged.selector());
+        visit(
+            any.selector(SelectorKind::Class),
+            tagged.selector(SelectorKind::Qualified(tag_hash)),
+        );
     }
 }
 
@@ -1568,6 +1618,43 @@ mod tests {
     /// The style a declaration block gives, through a stylesheet rule.
     fn declared(block: &str) -> CssStyle {
         sheet_style(&std::format!("p.d {{ {block} }}"), "p class=\"d\"")
+    }
+
+    #[test]
+    fn quoted_hex_escape_consumes_one_newline_even_across_chunks() {
+        for escape in ["\\41", "\\000041"] {
+            for newline in ["\r\n", "\n", "\r", "\x0c"] {
+                let block =
+                    std::format!("background: url(\"a{escape}{newline}b\"); font-style: italic");
+                assert_eq!(declared(&block).italic(), Some(true));
+            }
+        }
+        assert_eq!(
+            declared("content: \"bad\n; font-style: italic").italic(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn custom_property_blocks_do_not_leak_declarations() {
+        for value in [
+            "--x: {} display:none",
+            "--x: {x:{y;z}} display:none",
+            "/**/--x: {} display:none",
+            "--a-longer-custom-property-than-the-keyword-buffer: {} display:none",
+        ] {
+            let style = declared(&std::format!("{value}; font-style:italic"));
+            assert!(!style.display_none());
+            assert_eq!(style.italic(), Some(true));
+        }
+        assert!(declared("span { font-style:italic } display:none").display_none());
+    }
+
+    #[test]
+    fn dotted_tag_is_not_a_qualified_class() {
+        let css = "p.note { display:none }";
+        assert!(!sheet_style(css, "p.note").display_none());
+        assert!(sheet_style(css, "P class='note'").display_none());
     }
 
     #[test]
