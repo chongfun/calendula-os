@@ -629,11 +629,8 @@ impl PlaceRecord {
     /// Firmware from before the Margins setting reads the page only when its
     /// flag byte is exactly 1. A page saved with side margins sets higher
     /// bits there, so that firmware opens the book by its anchor.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::V1_ENCODED_LEN
-            || &bytes[..4] != Self::MAGIC
-            || bytes[5] != crate::anchor::CONTENT_STREAM_VERSION
-        {
+    fn decode_verified(bytes: &[u8]) -> Option<crate::identity::BookId> {
+        if bytes.len() < Self::V1_ENCODED_LEN || &bytes[..4] != Self::MAGIC {
             return None;
         }
         let (len, checksum_at) = match bytes[4] {
@@ -650,10 +647,24 @@ impl PlaceRecord {
         }
         let mut id = [0u8; 16];
         id.copy_from_slice(&bytes[6..22]);
+        crate::identity::BookId::from_bytes(id)
+    }
+
+    /// Reads the owning `BookId` of any checksum-valid place record, including
+    /// earlier `CONTENT_STREAM_VERSION` generations whose anchors are retired.
+    pub fn decode_owner(bytes: &[u8]) -> Option<crate::identity::BookId> {
+        Self::decode_verified(bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let book_id = Self::decode_verified(bytes)?;
+        if bytes[5] != crate::anchor::CONTENT_STREAM_VERSION {
+            return None;
+        }
         let mut anchor = [0u8; crate::anchor::CONTENT_ANCHOR_BYTES];
         anchor.copy_from_slice(&bytes[22..28]);
         Some(Self {
-            id: crate::identity::BookId::from_bytes(id)?,
+            id: book_id,
             anchor: crate::anchor::ContentAnchor::decode(&anchor),
             source: PlaceSource {
                 byte_size: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
@@ -1045,17 +1056,20 @@ mod tests {
         corrupt[5] = crate::anchor::CONTENT_STREAM_VERSION + 1;
         assert_eq!(PlaceRecord::decode(&corrupt), None);
 
-        // An intact place from the old parser names another coordinate space.
+        // An intact place from the old parser names another coordinate space,
+        // yet still identifies its owning copy.
         let mut old_place = bytes;
         old_place[5] = 1;
         let sum = checksum(&old_place[..PlaceRecord::CHECKSUM_AT]);
         old_place[PlaceRecord::CHECKSUM_AT..].copy_from_slice(&sum.to_le_bytes());
         assert_eq!(PlaceRecord::decode(&old_place), None);
+        assert_eq!(PlaceRecord::decode_owner(&old_place), Some(id));
 
-        // Corrupted payload / checksum mismatch
-        corrupt = bytes;
+        // Corrupted payload / checksum mismatch fails owner decoding too.
+        corrupt = old_place;
         corrupt[20] ^= 0xFF;
         assert_eq!(PlaceRecord::decode(&corrupt), None);
+        assert_eq!(PlaceRecord::decode_owner(&corrupt), None);
 
         // Truncated buffer
         assert_eq!(

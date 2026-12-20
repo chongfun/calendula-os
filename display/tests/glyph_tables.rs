@@ -272,7 +272,7 @@ fn shipped_glyph_tables_are_internally_consistent() {
             );
             assert_eq!(
                 font.glyph(*codepoint).map(|(found, _)| found),
-                Some(metric),
+                Some(*metric),
                 "{name}: U+{codepoint:04X} does not look up to its own metric"
             );
         }

@@ -802,3 +802,345 @@ fn custom_font_justification_preserves_fractional_advances() {
         );
     }
 }
+
+/// A justified custom-font line that carries a superscript digit not in the
+/// pack draws through the fractional justified path using the raised-digit
+/// fallback rather than seeking into the pack at `RAISED_DIGIT_OFFSET`.
+#[test]
+fn justified_custom_font_line_draws_missing_superscript_digit() {
+    use display::font::{FontStyle, TypeSettings};
+    use proto::anchor::ContentAnchor;
+    use proto::cache::PageRecord;
+    use proto::text::{TextAlign, TextRole};
+
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF0,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device.store.set_layout(
+        TypeSettings {
+            family: FontFamily::Custom,
+            ..TypeSettings::DEFAULT
+        },
+        true,
+    );
+    let line = format!("{} note\u{2074}.", ["aaaa"; 15].join(" "));
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &line,
+        FontStyle::Regular,
+        TextRole::Body,
+        TextAlign::Justify,
+        false,
+        ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+
+    let mut fb = Framebuffer::new();
+    fb.set_frame(FbFrame::Portrait);
+    let mut metrics = MetricCache::new();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut metrics,
+            PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        )),
+        "fractional justified line must draw the raised-digit fallback"
+    );
+    let right = device.store.page_box().right;
+    let edge = (0..fb.frame_width())
+        .rev()
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16
+        + 1;
+    assert!(
+        (right - ui::reading::READER_WRAP_SAFETY..=right).contains(&edge),
+        "justified line with raised digit ends at {edge}, page edge {right}"
+    );
+
+    let (sup_metric, _) = display::font::raised_digit(0x2074, 20).expect("raised digit metric");
+    let sup_advance = ((sup_metric.advance_fp + 8) >> 4) as i16;
+    let dot_start = edge - 3;
+    let sup_start = dot_start - sup_advance;
+    // `'e'` in `Fractional` has a 2px blank trailing advance before `\u{2074}`'s box,
+    // so ink inside `[sup_start, dot_start)` can only come from the raised digit.
+    let gap_empty = (sup_start - 1..sup_start).all(|x| (0..100).all(|y| fb.pixel(x as usize, y)));
+    assert!(gap_empty, "expected advance gap before raised digit box");
+    // The synthetic period fills its last row immediately above the baseline.
+    let last_ink = |start: i16, end: i16| {
+        (0..100)
+            .rev()
+            .find(|&y| (start..end).any(|x| !fb.pixel(x as usize, y)))
+            .expect("glyph must draw ink") as i16
+    };
+    let baseline = last_ink(dot_start, edge) + 1;
+    let digit_bottom = last_ink(sup_start, dot_start) + 1;
+    assert!(
+        digit_bottom <= baseline - 20 / 3,
+        "digit ends at {digit_bottom}, expected a lift of at least 6px above {baseline}"
+    );
+}
+
+#[test]
+fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 1, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF2,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device
+        .store
+        .set_layout(display::font::TypeSettings::DEFAULT, true);
+
+    let mut line = String::new();
+    for i in 0..12 {
+        let style = if i % 2 == 0 {
+            display::font::FontStyle::Regular
+        } else {
+            display::font::FontStyle::Bold
+        };
+        line.push(display::font::STYLE_MARKER);
+        line.push(display::font::style_marker_code(style));
+        line.push_str("Wa");
+    }
+    assert!(device.store.push_line_block(
+        &line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+
+    let mut fb = Framebuffer::new();
+    fb.set_frame(FbFrame::Portrait);
+    let mut metrics = MetricCache::new();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut metrics,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        )),
+        "right-aligned mixed-style custom font line must draw"
+    );
+    let page_box = ui::reading::ReadingBlocks::page_box(&*device.store);
+    let right = page_box.right;
+    let first_ink = (0..fb.frame_width())
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16;
+    let edge = (0..fb.frame_width())
+        .rev()
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16
+        + 1;
+    assert!(
+        (right - 1..=right).contains(&edge) && first_ink > page_box.left + 20,
+        "right-aligned custom font line drew {first_ink}..{edge}, expected end at {right}"
+    );
+
+    let mut fb_regular = Framebuffer::new();
+    fb_regular.set_frame(FbFrame::Portrait);
+    let mut metrics_regular = MetricCache::new();
+    let reg_line: String = (0..12)
+        .map(|_| {
+            format!(
+                "{}{}Wa",
+                display::font::STYLE_MARKER,
+                display::font::style_marker_code(display::font::FontStyle::Regular)
+            )
+        })
+        .collect();
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &reg_line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_unindented();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb_regular,
+            &device.store,
+            &mut metrics_regular,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        ))
+    );
+    let bold_bitmap_differs =
+        (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));
+    assert!(
+        bold_bitmap_differs,
+        "bold runs must draw the bold face bitmap rather than regular"
+    );
+}
+
+#[test]
+fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 1, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack(
+            "Fractional",
+            0x1234_5678_9ABC_DEF3,
+            SyntheticGlyphs::Fractional,
+        ),
+    );
+    let mut device = Device::wake(&card);
+    assert!(device.store.custom_font_available());
+    device
+        .store
+        .set_layout(display::font::TypeSettings::DEFAULT, true);
+
+    let mut token_buf = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
+    let image = proto::image::token::encode_inline_image_token(
+        proto::image::token::InlineImageToken {
+            slot: 1,
+            width: 12,
+            height: 12,
+        },
+        &mut token_buf,
+    );
+    let mut line = String::from(image);
+    for i in 0..12 {
+        let style = if i % 2 == 0 {
+            display::font::FontStyle::Regular
+        } else {
+            display::font::FontStyle::Bold
+        };
+        line.push(display::font::STYLE_MARKER);
+        line.push(display::font::style_marker_code(style));
+        line.push_str("Wa");
+    }
+    assert!(device.store.push_line_block(
+        &line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_inline_images(12);
+    device.store.mark_last_block_unindented();
+
+    let page_box = ui::reading::ReadingBlocks::page_box(&*device.store);
+    let right = page_box.right;
+    let mut fb = Framebuffer::new();
+    fb.set_frame(FbFrame::Portrait);
+    let mut metrics = MetricCache::new();
+    let mut image_x = None;
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut metrics,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, placed| {
+                image_x = Some(placed.x);
+                assert!(
+                    placed.x > page_box.left + 20 && placed.x + placed.width as i16 <= right,
+                    "custom-font inline image out of bounds: x={} width={}",
+                    placed.x,
+                    placed.width
+                );
+            },
+        )),
+        "right-aligned mixed-style custom font inline-image line must draw"
+    );
+    assert!(image_x.is_some());
+    let edge = (0..fb.frame_width())
+        .rev()
+        .find(|&x| (0..100).any(|y| !fb.pixel(x, y)))
+        .expect("the custom font draws ink") as i16
+        + 1;
+    assert!(
+        (right - 1..=right).contains(&edge),
+        "right-aligned custom font inline-image line ends at {edge}, page edge {right}"
+    );
+
+    let mut fb_regular = Framebuffer::new();
+    fb_regular.set_frame(FbFrame::Portrait);
+    let mut metrics_regular = MetricCache::new();
+    let mut reg_line = String::from(image);
+    for _ in 0..12 {
+        reg_line.push(display::font::STYLE_MARKER);
+        reg_line.push(display::font::style_marker_code(
+            display::font::FontStyle::Regular,
+        ));
+        reg_line.push_str("Wa");
+    }
+    device.store.clear_lines();
+    assert!(device.store.push_line_block(
+        &reg_line,
+        display::font::FontStyle::Regular,
+        proto::text::TextRole::Body,
+        proto::text::TextAlign::Right,
+        true,
+        proto::anchor::ContentAnchor::at(0, 0),
+    ));
+    device.store.mark_last_block_inline_images(12);
+    device.store.mark_last_block_unindented();
+    assert!(
+        card.session(|root| storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb_regular,
+            &device.store,
+            &mut metrics_regular,
+            proto::cache::PageRecord {
+                first_block: 0,
+                block_count: 1,
+            },
+            |_, _| {},
+        ))
+    );
+    let bold_bitmap_differs =
+        (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));
+    assert!(
+        bold_bitmap_differs,
+        "bold runs next to inline image must draw bold bitmaps rather than regular"
+    );
+}

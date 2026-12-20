@@ -1787,6 +1787,7 @@ fn capture_through_spine(root: &Dir<'_>, last: u16) {
             proto::text::FontStyle::Regular,
             TextAlign::Left,
             true,
+            proto::text::TextMode::Prose,
             0,
         );
         capture.spine_end(spine);
@@ -2794,6 +2795,113 @@ fn a_place_from_another_content_stream_is_not_believed() {
         proto::nvm::PlaceRecord::decode(&torn),
         None,
         "and a torn one fails its checksum"
+    );
+}
+
+#[test]
+fn colliding_copy_cannot_claim_place_dir_held_by_prior_stream_version() {
+    fn fnv1a_32(bytes: &[u8]) -> u32 {
+        let mut hash = 0x811C_9DC5u32;
+        for &byte in bytes {
+            hash ^= byte as u32;
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+
+    let owner_id = proto::identity::BookId::from_bytes([
+        112, 239, 193, 132, 109, 35, 224, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    .unwrap();
+    let intruder_id = proto::identity::BookId::from_bytes([
+        125, 184, 246, 108, 126, 177, 30, 216, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    .unwrap();
+    assert_eq!(
+        fnv1a_32(&owner_id.to_bytes()),
+        fnv1a_32(&intruder_id.to_bytes()),
+        "colliding place directory hashes"
+    );
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+
+    files::write_place(
+        &root,
+        owner_id,
+        proto::anchor::ContentAnchor::at(1, 200),
+        source(),
+        Some(10),
+    )
+    .expect("seed owner place");
+
+    // Re-stamp the stored record as an older stream generation with a valid
+    // checksum (as left on the card from before a firmware stream bump).
+    let cache = root.open_dir("READER").unwrap();
+    let places = cache.open_dir("PLACES").unwrap();
+    let dir_name = {
+        let hash = fnv1a_32(&owner_id.to_bytes());
+        let mut s = String::new();
+        for shift in (0..8).rev() {
+            let nibble = (hash >> (shift * 4)) & 0xF;
+            s.push(char::from_digit(nibble, 16).unwrap());
+        }
+        s
+    };
+    let copy_dir = places.open_dir(dir_name.as_str()).unwrap();
+    let mut payload = proto::nvm::PlaceRecord {
+        id: owner_id,
+        anchor: proto::anchor::ContentAnchor::at(1, 200),
+        source: source(),
+        progression: Some(10),
+        position: None,
+    }
+    .encode();
+    payload[5] = proto::anchor::CONTENT_STREAM_VERSION.saturating_sub(1);
+    let tail = payload.len() - 4;
+    let sum = fnv1a_32(&payload[..tail]);
+    payload[tail..].copy_from_slice(&sum.to_le_bytes());
+    assert_eq!(proto::nvm::PlaceRecord::decode(&payload), None);
+    assert_eq!(
+        proto::nvm::PlaceRecord::decode_owner(&payload),
+        Some(owner_id)
+    );
+    let mut durable = [0u8; proto::durable::DURABLE_MAX_BYTES];
+    let len = proto::durable::encode_durable_record(*b"X4PL", 1, &payload, &mut durable).unwrap();
+    let posa = copy_dir
+        .open_file_in_dir("POSA.BIN", embedded_sdmmc::Mode::ReadWriteCreateOrTruncate)
+        .unwrap();
+    posa.write(&durable[..len]).unwrap();
+    posa.close().unwrap();
+
+    // Verify `read_place` treats the retired-stream record as Absent while
+    // `write_place` refuses the colliding intruder and allows the original
+    // owner to upgrade it.
+    assert!(matches!(
+        files::read_place(&root, owner_id),
+        files::PlaceRead::Absent
+    ));
+    assert_eq!(
+        files::write_place(
+            &root,
+            intruder_id,
+            proto::anchor::ContentAnchor::at(0, 5),
+            source(),
+            None,
+        ),
+        Err(files::PlaceDenied::Taken),
+    );
+    files::write_place(
+        &root,
+        owner_id,
+        proto::anchor::ContentAnchor::at(2, 50),
+        source(),
+        None,
+    )
+    .expect("owning copy upgrades its own place directory");
+    assert_eq!(
+        place_anchor(&root, owner_id),
+        Some(proto::anchor::ContentAnchor::at(2, 50))
     );
 }
 

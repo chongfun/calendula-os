@@ -25,9 +25,9 @@
 //! slice the caller lends (on device, the idle tail of the container
 //! scratch), each a [`PENDING_HEAD_BYTES`] head and the text it needs.
 
-use crate::epub::{alt_is_initial, image_alt_text, XhtmlBlockSink, XhtmlError};
+use crate::epub::{alt_is_initial, image_alt_text, ImageContext, XhtmlBlockSink, XhtmlError};
 use crate::image::token::{ContentImage, IMAGE_ALT_MAX_BYTES, IMAGE_TOKEN_MARK};
-use crate::text::{FontStyle, TextAlign, TextRole};
+use crate::text::{FontStyle, TextAlign, TextMode, TextRole};
 
 /// What the book's image index says of an image a chapter names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +87,7 @@ struct PendingImage {
     role: TextRole,
     style: FontStyle,
     align: TextAlign,
+    mode: TextMode,
 }
 
 /// Records held back at a paragraph's start, in borrowed scratch.
@@ -141,8 +142,14 @@ impl<'a> PendingImages<'a> {
             Held::Shown(image) => (1, image),
             Held::Spacing => (2, ContentImage::default()),
         };
+        let mode_bits = match record.mode {
+            TextMode::Prose => 0,
+            TextMode::Unindented => 1,
+            TextMode::Preformatted => 2,
+        };
         head[0] = kind;
-        head[1] = u8::from(record.leading_space) | u8::from(record.drop_cap) << 1;
+        head[1] =
+            u8::from(record.leading_space) | (u8::from(record.drop_cap) << 1) | (mode_bits << 2);
         head[2..4].copy_from_slice(&image.slot.to_le_bytes());
         head[4..6].copy_from_slice(&image.width.to_le_bytes());
         head[6..8].copy_from_slice(&image.height.to_le_bytes());
@@ -175,6 +182,11 @@ impl<'a> PendingImages<'a> {
                 2 => Held::Spacing,
                 _ => Held::Missing,
             };
+            let mode = match (head[1] >> 2) & 0b11 {
+                1 => TextMode::Unindented,
+                2 => TextMode::Preformatted,
+                _ => TextMode::Prose,
+            };
             let record = PendingImage {
                 held,
                 leading_space: head[1] & 1 != 0,
@@ -183,6 +195,7 @@ impl<'a> PendingImages<'a> {
                 role: role_from_code(head[14] & 0xf),
                 style: style_from_code(head[14] >> 4),
                 align: align_from_code(head[15]),
+                mode,
             };
             Some((record, core::str::from_utf8(text).unwrap_or("")))
         })
@@ -248,6 +261,7 @@ fn align_code(align: TextAlign) -> u8 {
         TextAlign::Left => 0,
         TextAlign::Center => 1,
         TextAlign::Justify => 2,
+        TextAlign::Right => 3,
     }
 }
 
@@ -255,6 +269,7 @@ fn align_from_code(code: u8) -> TextAlign {
     match code {
         0 => TextAlign::Left,
         1 => TextAlign::Center,
+        3 => TextAlign::Right,
         _ => TextAlign::Justify,
     }
 }
@@ -277,10 +292,21 @@ fn starts_with_letter(text: &str) -> bool {
 /// Characters with no glyph and no width: soft hyphen, zero-width
 /// space/joiners, directional marks, word joiner, byte-order mark.
 fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}'
-    )
+    ch == '\u{00AD}' || crate::text::is_invisible_format_char(ch)
+}
+
+fn has_visible_layout_text(text: &str, preformatted: bool) -> bool {
+    text.chars().any(|ch| {
+        if ch == '\u{3000}' {
+            preformatted
+        } else {
+            // Indexed books reserve this character for image tokens.
+            ch != IMAGE_TOKEN_MARK
+                && !ch.is_ascii_whitespace()
+                && ch != '\u{00AD}'
+                && !crate::text::is_dropped_layout_char(ch)
+        }
+    })
 }
 
 fn ends_with_space(text: &str) -> bool {
@@ -320,6 +346,11 @@ pub struct ImageParagraphSink<'a, S: XhtmlBlockSink + ?Sized> {
     /// The paragraph in hand's role, style and alignment, from its last
     /// run, for images that go inside its lines.
     run: (TextRole, FontStyle, TextAlign),
+    /// The paragraph mode also applies to images and alt text ahead of
+    /// the first visible text run.
+    mode: TextMode,
+    /// Whether the most recent image emitted or queued placed visible content.
+    last_image_visible: bool,
 }
 
 impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
@@ -335,6 +366,8 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             paragraph_has_text: false,
             trailing_space: false,
             run: (TextRole::Body, FontStyle::Regular, TextAlign::Justify),
+            mode: TextMode::Prose,
+            last_image_visible: false,
         }
     }
 
@@ -363,7 +396,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         offset: u32,
     ) -> Result<(), XhtmlError> {
         self.inner
-            .push_block(text, role, style, align, paragraph_end, offset)?;
+            .push_text_run(text, role, style, align, paragraph_end, self.mode, offset)?;
         if has_visible_text(text) {
             self.paragraph_has_text = true;
             self.run = (role, style, align);
@@ -395,6 +428,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             role,
             style,
             align,
+            mode: self.mode,
         };
         self.pending.push(record, |out| {
             let room = out.get_mut(..text.len())?;
@@ -405,31 +439,101 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
 
     /// An `<img>`: inside its line when its paragraph already has text,
     /// otherwise held back until the paragraph shows whether text follows.
-    /// `floated` says its block floats left. Answers with the stream bytes
-    /// the image takes.
+    /// `floated` says its block floats left. When `scene_break_before` is true,
+    /// emits `* * *` before visible image content (but not before missing images
+    /// without visible alt text). Answers with `(stream_bytes, visible)`.
     fn push_image_in_paragraph(
         &mut self,
         src: &str,
         alt: Option<&str>,
         floated: bool,
         offset: u32,
-    ) -> Result<u32, XhtmlError> {
-        let shown = match self.lookup.look_up(src) {
+        scene_break_before: bool,
+        context: Option<ImageContext>,
+    ) -> Result<(u32, bool), XhtmlError> {
+        self.last_image_visible = false;
+        if let Some(ctx) = context {
+            self.mode = ctx.mode;
+            self.run = (ctx.role, ctx.style, ctx.align);
+        }
+        let resolved = context
+            .and_then(|ctx| ctx.resolved)
+            .unwrap_or_else(|| self.lookup.look_up(src));
+        let shown = match resolved {
             Lookup::Stop => return Err(XhtmlError::TooManyRuns),
             Lookup::Missing => None,
-            Lookup::Shown {
-                image,
-                inline: false,
-            } => return self.push_illustration(image, alt, offset),
-            Lookup::Shown {
-                image,
-                inline: true,
-            } => Some(image),
+            Lookup::Shown { image, .. } => Some(image),
         };
+        let mut missing_buf = [0u8; IMAGE_ALT_MAX_BYTES];
+        let missing_len = if shown.is_none() {
+            image_alt_text(alt, &mut missing_buf)
+        } else {
+            0
+        };
+        let missing_alt = core::str::from_utf8(&missing_buf[..missing_len]).unwrap_or("");
+        let preformatted = self.mode == TextMode::Preformatted;
+        let visible = if shown.is_some() {
+            true
+        } else {
+            let checked = if self.paragraph_has_text {
+                missing_alt.trim_matches(|ch: char| ch.is_ascii_whitespace())
+            } else {
+                missing_alt
+            };
+            has_visible_layout_text(checked, preformatted)
+        };
+        self.last_image_visible = visible;
+
+        let mut offset = offset;
+        let mut prefix_taken = 0u32;
+        if visible && scene_break_before {
+            if !self.pending.is_empty() {
+                self.commit_pending_blocks()?;
+            }
+            self.inner.push_block(
+                "* * *",
+                TextRole::Body,
+                FontStyle::Regular,
+                TextAlign::Center,
+                true,
+                offset,
+            )?;
+            let break_taken = crate::anchor::block_stream_len("* * *".len());
+            prefix_taken = prefix_taken.saturating_add(break_taken);
+            offset = offset.saturating_add(break_taken);
+        }
+
         if self.pending.carried {
             // An image, not text, follows the drop cap carried ahead: it
             // stays the block it was.
             self.commit_pending_blocks()?;
+        }
+        if visible {
+            if let Some(pre) = context.filter(|pre| pre.leading_spaces > 0) {
+                if !self.pending.is_empty() {
+                    self.commit_pending_blocks()?;
+                }
+                let pre_taken = crate::epub::emit_pre_leading_spaces(
+                    self.inner,
+                    pre.leading_spaces,
+                    pre.role,
+                    pre.style,
+                    pre.align,
+                    offset,
+                )?;
+                prefix_taken = prefix_taken.saturating_add(pre_taken);
+                offset = offset.saturating_add(pre_taken);
+                self.paragraph_has_text = true;
+                self.trailing_space = false;
+            }
+        }
+        if let Lookup::Shown {
+            image,
+            inline: false,
+        } = resolved
+        {
+            let taken = self.push_illustration(image, alt, offset)?;
+            return Ok((prefix_taken.saturating_add(taken), true));
         }
         let (role, style, align) = self.run;
         if self.paragraph_has_text {
@@ -437,38 +541,38 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             // hold. The alt text of one that cannot be shown stands in its
             // place, in italics.
             let leading_space = core::mem::take(&mut self.trailing_space);
-            return match shown {
+            let taken = match shown {
                 Some(image) => {
                     self.inner.push_inline_image(
                         image,
                         leading_space,
                         false,
+                        self.mode,
                         role,
                         style,
                         align,
                         offset,
                     )?;
                     self.lookup.shown_inline(image);
-                    Ok(1)
+                    1
                 }
                 None => {
-                    let mut text = [0u8; IMAGE_ALT_MAX_BYTES];
-                    let len = image_alt_text(alt, &mut text);
-                    let text = core::str::from_utf8(&text[..len]).unwrap_or("");
-                    let trimmed = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
-                    if !trimmed.is_empty() {
-                        self.inner.push_block(
+                    let trimmed = missing_alt.trim_matches(|ch: char| ch.is_ascii_whitespace());
+                    if visible {
+                        self.inner.push_text_run(
                             trimmed,
                             role,
                             FontStyle::Italic,
                             align,
                             false,
+                            self.mode,
                             offset,
                         )?;
                     }
-                    Ok(crate::anchor::block_stream_len(text.len()))
+                    crate::anchor::block_stream_len(missing_len)
                 }
             };
+            return Ok((prefix_taken.saturating_add(taken), visible));
         }
         let record = PendingImage {
             held: shown.map_or(Held::Missing, Held::Shown),
@@ -478,38 +582,44 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
             role,
             style,
             align,
+            mode: self.mode,
         };
         // What the record keeps: a shown image's raw alt, for its block
         // token should it become one; the placeholder text of one that
         // cannot be shown.
         let write = |out: &mut [u8]| match shown {
             Some(_) => raw_alt_into(alt, out),
-            None => Some(image_alt_text(alt, out.get_mut(..IMAGE_ALT_MAX_BYTES)?)),
+            None => {
+                let dst = out.get_mut(..missing_len)?;
+                dst.copy_from_slice(&missing_buf[..missing_len]);
+                Some(missing_len)
+            }
         };
-        let mut taken = 1;
-        if shown.is_none() {
-            let mut text = [0u8; IMAGE_ALT_MAX_BYTES];
-            taken = crate::anchor::block_stream_len(image_alt_text(alt, &mut text));
-        }
+        let taken = if shown.is_some() {
+            1
+        } else {
+            crate::anchor::block_stream_len(missing_len)
+        };
         if !self.pending.push(record, write) {
             // A long run of images before any text: those held go out as
             // blocks, as they would if the paragraph ended here.
             self.commit_pending_blocks()?;
             if !self.pending.push(record, write) {
                 // No room even then: the block it would be.
-                return match shown {
+                let fallback_taken = match shown {
                     Some(image) => {
                         let mut raw = [0u8; IMAGE_ALT_MAX_BYTES];
                         let len = raw_alt_into(alt, &mut raw).unwrap_or(0);
                         let alt = core::str::from_utf8(&raw[..len]).unwrap_or("");
                         self.inner.push_image_block(image, alt, offset)?;
-                        Ok(1)
+                        1
                     }
-                    None => self.push_missing_block(alt, offset),
+                    None => self.push_missing_block(alt, offset)?,
                 };
+                return Ok((prefix_taken.saturating_add(fallback_taken), visible));
             }
         }
-        Ok(taken)
+        Ok((prefix_taken.saturating_add(taken), visible))
     }
 
     /// The alt-text placeholder of an image that cannot be shown, alone.
@@ -517,12 +627,13 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         let mut text = [0u8; IMAGE_ALT_MAX_BYTES];
         let len = image_alt_text(alt, &mut text);
         let text = core::str::from_utf8(&text[..len]).unwrap_or("");
-        self.inner.push_block(
+        self.inner.push_text_run(
             text,
             TextRole::Body,
             FontStyle::Italic,
             TextAlign::Center,
             true,
+            self.mode,
             offset,
         )?;
         self.paragraph_has_text = false;
@@ -573,6 +684,7 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                         image,
                         record.leading_space && !carried,
                         carried && record.drop_cap,
+                        self.mode,
                         role,
                         style,
                         align,
@@ -581,25 +693,27 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
                     .map(|()| self.lookup.shown_inline(image)),
                 Held::Missing => {
                     let text = text.trim_matches(|ch: char| ch.is_ascii_whitespace());
-                    if text.is_empty() {
+                    if !has_visible_layout_text(text, record.mode == TextMode::Preformatted) {
                         Ok(())
                     } else {
-                        self.inner.push_block(
+                        self.inner.push_text_run(
                             text,
                             role,
                             FontStyle::Italic,
                             align,
                             false,
+                            record.mode,
                             record.offset,
                         )
                     }
                 }
-                Held::Spacing => self.inner.push_block(
+                Held::Spacing => self.inner.push_text_run(
                     text,
                     record.role,
                     record.style,
                     record.align,
                     false,
+                    record.mode,
                     record.offset,
                 ),
             };
@@ -622,20 +736,22 @@ impl<'a, S: XhtmlBlockSink + ?Sized> ImageParagraphSink<'a, S> {
         for (record, text) in pending.iter() {
             result = match record.held {
                 Held::Shown(image) => self.inner.push_image_block(image, text, record.offset),
-                Held::Missing => self.inner.push_block(
+                Held::Missing => self.inner.push_text_run(
                     text,
                     TextRole::Body,
                     FontStyle::Italic,
                     TextAlign::Center,
                     true,
+                    record.mode,
                     record.offset,
                 ),
-                Held::Spacing => self.inner.push_block(
+                Held::Spacing => self.inner.push_text_run(
                     text,
                     record.role,
                     record.style,
                     record.align,
                     true,
+                    record.mode,
                     record.offset,
                 ),
             };
@@ -676,6 +792,28 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
+        self.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            TextMode::Prose,
+            logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.mode = mode;
         if self.pending.is_empty() {
             return self.forward_text(text, role, style, align, paragraph_end, logical_offset);
         }
@@ -711,7 +849,8 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         alt: Option<&str>,
         logical_offset: u32,
     ) -> Result<u32, XhtmlError> {
-        self.push_image_in_paragraph(src, alt, false, logical_offset)
+        self.push_image_in_paragraph(src, alt, false, logical_offset, false, None)
+            .map(|(taken, _)| taken)
     }
 
     fn push_floated_image(
@@ -720,14 +859,68 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         alt: Option<&str>,
         logical_offset: u32,
     ) -> Result<u32, XhtmlError> {
-        self.push_image_in_paragraph(src, alt, true, logical_offset)
+        self.push_image_in_paragraph(src, alt, true, logical_offset, false, None)
+            .map(|(taken, _)| taken)
+    }
+
+    fn prepare_after_stars(
+        &mut self,
+        src: &str,
+        alt: Option<&str>,
+        context: &mut ImageContext,
+    ) -> Result<Option<u32>, XhtmlError> {
+        // Looking up an image advances its reading order. Do it only once.
+        let resolved = self.lookup.look_up(src);
+        match resolved {
+            Lookup::Stop => return Err(XhtmlError::TooManyRuns),
+            Lookup::Missing => {
+                let mut buf = [0; IMAGE_ALT_MAX_BYTES];
+                let len = image_alt_text(alt, &mut buf);
+                let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+                if !has_visible_layout_text(text, context.mode == TextMode::Preformatted) {
+                    self.last_image_visible = false;
+                    return Ok(Some(crate::anchor::block_stream_len(len)));
+                }
+            }
+            Lookup::Shown { .. } => {}
+        }
+        context.resolved = Some(resolved);
+        Ok(None)
+    }
+
+    fn push_image_with_break(
+        &mut self,
+        src: &str,
+        alt: Option<&str>,
+        floated: bool,
+        logical_offset: u32,
+        scene_break_before: bool,
+        context: Option<ImageContext>,
+    ) -> Result<(u32, bool), XhtmlError> {
+        self.push_image_in_paragraph(
+            src,
+            alt,
+            floated,
+            logical_offset,
+            scene_break_before,
+            context,
+        )
     }
 
     fn wants_inline_images(&self) -> bool {
         true
     }
 
-    fn push_svg_image(&mut self, href: &str, logical_offset: u32) -> Result<u32, XhtmlError> {
+    fn last_image_visible(&self) -> bool {
+        self.last_image_visible
+    }
+
+    fn push_svg_image(
+        &mut self,
+        href: &str,
+        logical_offset: u32,
+        scene_break_before: bool,
+    ) -> Result<u32, XhtmlError> {
         if !self.pending.is_empty() {
             // Only a drop cap carried ahead is still held: the parser ended
             // the paragraph before the svg. An image follows it, so it
@@ -737,10 +930,24 @@ impl<S: XhtmlBlockSink + ?Sized> XhtmlBlockSink for ImageParagraphSink<'_, S> {
         match self.lookup.look_up(href) {
             Lookup::Stop => Err(XhtmlError::TooManyRuns),
             Lookup::Shown { image, .. } => {
-                self.inner.push_image_block(image, "", logical_offset)?;
+                let mut offset = logical_offset;
+                let mut taken = 1;
+                if scene_break_before {
+                    self.inner.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        offset,
+                    )?;
+                    offset = offset.saturating_add(6);
+                    taken = 7;
+                }
+                self.inner.push_image_block(image, "", offset)?;
                 self.paragraph_has_text = false;
                 self.trailing_space = false;
-                Ok(1)
+                Ok(taken)
             }
             // An svg image never had a placeholder.
             Lookup::Missing => Ok(0),
@@ -783,6 +990,22 @@ mod tests {
             Ok(())
         }
 
+        fn push_text_run(
+            &mut self,
+            text: &str,
+            role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            mode: TextMode,
+            offset: u32,
+        ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Prose {
+                self.0.push(format!("{mode:?} text {text:?}"));
+            }
+            self.push_block(text, role, style, align, paragraph_end, offset)
+        }
+
         fn push_image_block(
             &mut self,
             image: ContentImage,
@@ -801,11 +1024,15 @@ mod tests {
             image: ContentImage,
             leading_space: bool,
             drop_cap: bool,
+            mode: TextMode,
             role: TextRole,
             style: FontStyle,
             align: TextAlign,
             offset: u32,
         ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Prose {
+                self.0.push(format!("{mode:?} image"));
+            }
             self.0.push(format!(
                 "inline slot={} {}x{} space={leading_space} cap={drop_cap} {role:?} {style:?} {align:?} @{offset}",
                 image.slot, image.width, image.height
@@ -932,6 +1159,27 @@ mod tests {
                 "block slot=3 40x30 alt=\"\" @1",
                 "text \" \" Body Regular Justify end=true @2",
                 "text \"Gone & lost\" Body Italic Center end=true @4",
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_images_alt_text_and_spacing_share_the_paragraph_mode() {
+        let log = events(
+            r#"<body><p style="text-indent:0"><img src="gone.png" alt="Alpha"/> <img src="a.png"/> beta</p></body>"#,
+        );
+        let modes: Vec<_> = log
+            .iter()
+            .filter(|event| event.starts_with("Unindented"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                r#"Unindented text "Alpha""#,
+                r#"Unindented text " ""#,
+                "Unindented image",
+                r#"Unindented text " beta""#,
             ]
         );
     }
@@ -1113,6 +1361,7 @@ mod tests {
             role: TextRole::BlockQuote,
             style: FontStyle::BoldItalic,
             align: TextAlign::Left,
+            mode: TextMode::Unindented,
         };
         assert!(pending.push(shown, |out| {
             out[..3].copy_from_slice(b"alt");
@@ -1126,6 +1375,7 @@ mod tests {
             role: TextRole::Heading3,
             style: FontStyle::Italic,
             align: TextAlign::Center,
+            mode: TextMode::Preformatted,
         };
         assert!(pending.push(spacing, |out| {
             out[..2].copy_from_slice(b"  ");
@@ -1142,5 +1392,260 @@ mod tests {
             Some(2)
         }));
         assert!(!pending.push(spacing, |_| Some(2)));
+    }
+
+    #[test]
+    fn svg_image_consumes_scene_break_only_when_visible() {
+        assert_eq!(
+            events(
+                r#"<body><p style="margin-bottom: 2em">Before</p><svg><image href="plate.png"/></svg><p>After</p></body>"#
+            ),
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "text \"Before\" Body Regular Justify end=true @1",
+                "text \"* * *\" Body Regular Center end=true @9",
+                "block slot=4 640x900 alt=\"\" @15",
+                "text \"\" Body Regular Justify end=true @16",
+                "text \"After\" Body Regular Justify end=true @17",
+            ]
+        );
+        assert_eq!(
+            events(
+                r#"<body><p style="margin-bottom: 2em">Before</p><svg><image href="gone.png"/></svg><p>After</p></body>"#
+            ),
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "text \"Before\" Body Regular Justify end=true @1",
+                "text \"* * *\" Body Regular Center end=true @10",
+                "text \"After\" Body Regular Justify end=true @16",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_empty_alt_image_in_pre_preserves_blank_line_and_held_pre_spacing_keeps_mode() {
+        let missing_empty =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"\"/>\nY</pre></body>");
+        assert!(
+            missing_empty
+                .iter()
+                .any(|e| e == "text \"\\u{a0}\" Body Regular Left end=true @4"),
+            "missing empty-alt image line must emit NBSP blank line: {missing_empty:?}"
+        );
+        let shown_line = events("<body><pre>X\n<img src=\"t12x.png\" alt=\"\"/>\nY</pre></body>");
+        assert!(
+            !shown_line.iter().any(|e| e.starts_with("text \"\\u{a0}\"")),
+            "shown image occupies its own line without adding a blank line: {shown_line:?}"
+        );
+
+        let held_spacing = events(
+            "<body><pre><img src=\"t12x.png\"/>\u{3000}<img src=\"t12x.png\"/></pre></body>",
+        );
+        assert!(
+            held_spacing
+                .iter()
+                .any(|e| e == "Preformatted text \"\\u{3000}\""),
+            "held spacing between images in <pre> must keep Preformatted mode: {held_spacing:?}"
+        );
+
+        let missing_lrm =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"&#x200E;\"/>\nY</pre></body>");
+        assert_eq!(
+            missing_lrm,
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "Preformatted text \"X\"",
+                "text \"X\" Body Regular Left end=true @1",
+                "Preformatted text \"\\u{200e}\"",
+                "text \"\\u{200e}\" Body Italic Center end=true @3",
+                "Preformatted text \"\\u{a0}\"",
+                "text \"\\u{a0}\" Body Regular Left end=true @7",
+                "Preformatted text \"Y\"",
+                "text \"Y\" Body Regular Left end=true @10",
+            ]
+        );
+
+        let missing_spaces_zwsp =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"  &#x200B;  \"/>\nY</pre></body>");
+        assert!(
+            missing_spaces_zwsp
+                .iter()
+                .any(|e| e == "text \"\\u{a0}\" Body Regular Left end=true @9"),
+            "invisible-only alt text in <pre> must preserve blank line: {missing_spaces_zwsp:?}"
+        );
+
+        let inline_lrm =
+            events("<body><pre>X<img src=\"gone.png\" alt=\"&#x200E;\"/>Y</pre></body>");
+        assert_eq!(
+            inline_lrm,
+            [
+                "text \"\" Body Regular Justify end=true @0",
+                "Preformatted text \"X\"",
+                "text \"X\" Body Regular Left end=false @1",
+                "Preformatted text \"Y\"",
+                "text \"Y\" Body Regular Left end=true @7",
+            ]
+        );
+
+        let missing_caption =
+            events("<body><pre>X\n<img src=\"gone.png\" alt=\"Caption\"/>\nY</pre></body>");
+        assert!(
+            missing_caption
+                .iter()
+                .any(|e| e.starts_with("text \"Caption\" ")),
+            "visible alt text in <pre> must occupy the line: {missing_caption:?}"
+        );
+        assert!(
+            !missing_caption
+                .iter()
+                .any(|e| e == "Preformatted text \"\\u{a0}\""),
+            "visible alt text in <pre> must not insert extra blank line: {missing_caption:?}"
+        );
+    }
+
+    #[test]
+    fn illustration_follows_the_scene_break_and_preformatted_indent() {
+        let log = events("<body><p>Prev</p><p style='margin-top:2em;white-space:pre'>  <img src='plate.png'/>After</p></body>");
+        let position = |prefix: &str| {
+            log.iter()
+                .position(|e| e.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix:?} missing in {log:?}"))
+        };
+        let offset = |i: usize| log[i].rsplit_once('@').unwrap().1.parse::<u32>().unwrap();
+        let ornament = position("text \"* * *\"");
+        let indent = position("text \"\\u{a0}\\u{a0}\"");
+        let image = position("block slot=4 ");
+        let after = position("text \"After\"");
+        assert!(ornament < indent && indent < image && image < after);
+        assert_eq!(offset(indent), offset(ornament) + 6);
+        assert_eq!(offset(image), offset(indent) + 5);
+        assert_eq!(offset(after), offset(image) + 1);
+    }
+
+    #[test]
+    fn standalone_alt_keeps_its_mode_with_and_without_scratch() {
+        for room in [0, 512] {
+            let mut log = Log::default();
+            let mut index = Index;
+            let mut scratch = [0; 512];
+            let mut sink = ImageParagraphSink::new(&mut log, &mut index, &mut scratch[..room]);
+            xhtml_blocks_to_sink("<body><pre><img src='gone.png' alt='&#x3000;'/>\nX\n<img src='gone.png' alt='&#x3000;'/>\nY</pre></body>", None, &mut sink).unwrap();
+            sink.finish().unwrap();
+            let runs: Vec<_> = log
+                .0
+                .iter()
+                .filter_map(|e| e.strip_prefix("Preformatted text "))
+                .filter(|&s| s != "\"\"")
+                .collect();
+            assert_eq!(
+                runs,
+                ["\"\\u{3000}\"", "\"X\"", "\"\\u{3000}\"", "\"Y\""],
+                "room {room}: {:?}",
+                log.0
+            );
+        }
+    }
+
+    #[test]
+    fn held_spacing_keeps_its_mode_when_prose_resumes() {
+        let mut log = Log::default();
+        let mut index = Index;
+        let mut scratch = [0; 512];
+        let mut sink = ImageParagraphSink::new(&mut log, &mut index, &mut scratch);
+        sink.push_image("a.png", None, 0).unwrap();
+        sink.push_text_run(
+            "\u{3000}\u{3000}",
+            TextRole::Body,
+            FontStyle::Regular,
+            TextAlign::Left,
+            false,
+            TextMode::Preformatted,
+            1,
+        )
+        .unwrap();
+        sink.push_image("t12x.png", None, 8).unwrap();
+        sink.push_block(
+            "Next",
+            TextRole::Body,
+            FontStyle::Regular,
+            TextAlign::Left,
+            true,
+            9,
+        )
+        .unwrap();
+        sink.finish().unwrap();
+        assert!(
+            log.0
+                .iter()
+                .any(|e| e == "Preformatted text \"\\u{3000}\\u{3000}\""),
+            "{:?}",
+            log.0
+        );
+    }
+
+    #[test]
+    fn only_visible_images_turn_decorative_stars_into_ordinary_text() {
+        for (src, alt, expected) in [
+            ("gone.png", "", 0),
+            ("gone.png", "&#xFFFC;", 0),
+            ("gone.png", "Caption", 1),
+            ("a.png", "", 1),
+        ] {
+            let log = events(&format!("<body><p>Before</p><p style='margin-top:2em'>***<img src='{src}' alt='{alt}'/></p></body>"));
+            assert_eq!(
+                log.iter().filter(|e| e.contains("* * *")).count(),
+                expected,
+                "{log:?}"
+            );
+            assert!(log.iter().any(|e| e.contains("***")), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn img_scene_margins_follow_image_visibility() {
+        let with_rules = |xhtml: &str| -> Vec<String> {
+            let mut log = Log::default();
+            let mut index = Index;
+            let mut scratch = [0u8; 512];
+            let mut css_buf = [0u8; 1024];
+            let mut rules = crate::epub::CssRules::new(&mut css_buf);
+            rules.begin_chapter(true);
+            let mut sink = ImageParagraphSink::new(&mut log, &mut index, &mut scratch);
+            xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut sink).expect("whole parses");
+            sink.finish().unwrap();
+            log.0
+        };
+
+        // Missing image with empty alt at chapter end must not leave an orphan `* * *`.
+        let orphan_end = with_rules(
+            r#"<html><head><style>.top { margin-top: 2em }</style></head><body><p>Before</p><p class="top"><img src="gone.png" alt=""/></p></body></html>"#,
+        );
+        assert!(
+            !orphan_end.iter().any(|e| e.contains("* * *")),
+            "empty missing img at chapter end left orphan break: {orphan_end:?}"
+        );
+
+        // Missing image with empty alt does not consume a pending break meant for following text.
+        let before_after = with_rules(
+            r#"<html><head><style>.top { margin-top: 2em }</style></head><body><p>Before</p><p class="top"><img src="gone.png" alt=""/></p><p>After</p></body></html>"#,
+        );
+        assert_eq!(
+            before_after.iter().filter(|e| e.contains("* * *")).count(),
+            1,
+            "expected one break before After: {before_after:?}"
+        );
+
+        // Visible image at chapter start counts as content before a subsequent scene margin.
+        let after_start_img = with_rules(
+            r#"<html><head><style>.top { margin-top: 2em }</style></head><body><p><img src="a.png"/></p><p class="top">After</p></body></html>"#,
+        );
+        assert_eq!(
+            after_start_img
+                .iter()
+                .filter(|e| e.contains("* * *"))
+                .count(),
+            1,
+            "visible image must count as content before scene margin: {after_start_img:?}"
+        );
     }
 }

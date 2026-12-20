@@ -1,5 +1,5 @@
 use crate::book::{BookId, BookMeta, BookSource, ChapterMeta, CoverStatus};
-use crate::text::{FontStyle, TextAlign, TextBlock, TextRole};
+use crate::text::{FontStyle, TextAlign, TextBlock, TextMode, TextRole};
 use heapless::Vec;
 use miniz_oxide::inflate::core::decompress_with_limit;
 use miniz_oxide::inflate::core::inflate_flags::{
@@ -55,20 +55,35 @@ pub enum Token<'a> {
 pub struct XmlCursor<'a> {
     input: &'a str,
     cursor: usize,
+    saw_markup_boundary: bool,
 }
 
 impl<'a> XmlCursor<'a> {
     pub const fn new(input: &'a str) -> Self {
-        Self { input, cursor: 0 }
+        Self {
+            input,
+            cursor: 0,
+            saw_markup_boundary: false,
+        }
+    }
+
+    fn take_saw_markup_boundary(&mut self) -> bool {
+        core::mem::take(&mut self.saw_markup_boundary)
     }
 
     pub fn next_token(&mut self) -> Option<Token<'a>> {
         while self.cursor < self.input.len() {
             let rest = &self.input[self.cursor..];
             if let Some(after_lt) = rest.strip_prefix('<') {
+                if let Some(instruction) = after_lt.strip_prefix('?') {
+                    self.cursor += 2 + instruction.find("?>")? + 2;
+                    self.saw_markup_boundary = true;
+                    continue;
+                }
                 if let Some(comment) = after_lt.strip_prefix("!--") {
                     let end = comment.find("-->")?;
                     self.cursor += 4 + end + 3; // Opening and closing comment delimiters.
+                    self.saw_markup_boundary = true;
                     continue;
                 }
                 if let Some(cdata) = after_lt.strip_prefix("![CDATA[") {
@@ -185,6 +200,7 @@ fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
 
 pub struct ZipStream<'a, R> {
     reader: R,
+    archive_len: u32,
     central_offset: u32,
     central_size: u32,
     entry_count: u16,
@@ -485,6 +501,9 @@ where
         }
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let output_len = output.len().min(entry.uncompressed_size as usize);
                 read_exact_stream(&mut self.reader, &mut output[..output_len])?;
                 self.finish_pending_payload(entry.compressed_size, output_len as u32)?;
@@ -526,6 +545,9 @@ where
         }
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let mut remaining = entry.uncompressed_size as usize;
                 while remaining > 0 {
                     let take = remaining.min(output_window.len());
@@ -672,6 +694,7 @@ where
         };
         Ok(Self {
             reader,
+            archive_len: len,
             central_offset,
             central_size,
             entry_count,
@@ -789,7 +812,10 @@ where
         let payload = entry_payload_at(&mut self.reader, entry, input, is_name)?;
         match entry.compression_method {
             0 => {
-                let size = entry.uncompressed_size.min(entry.compressed_size);
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
+                let size = entry.uncompressed_size;
                 let (mut at, mut read) = (0u32, 0u32);
                 while at < size && read < cap && !input.is_empty() {
                     let len = (size - at).min(cap - read).min(input.len() as u32);
@@ -945,6 +971,10 @@ where
         header_scratch: &mut [u8; 46],
         name_scratch: &mut [u8],
     ) -> Result<bool, ZipError> {
+        let name_at = local_header_offset
+            .checked_add(30)
+            .filter(|&end| end <= self.archive_len)
+            .ok_or(ZipError::BadLocalHeader)?;
         let header = &mut header_scratch[..30];
         read_exact_at(&mut self.reader, local_header_offset, header)?;
         if read_u32(header, 0)? != 0x0403_4b50 {
@@ -954,11 +984,13 @@ where
         if name_len != name.len() || name_len > name_scratch.len() {
             return Ok(false);
         }
-        read_exact_at(
-            &mut self.reader,
-            local_header_offset + 30,
-            &mut name_scratch[..name_len],
-        )?;
+        if name_at
+            .checked_add(name_len as u32)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
+        read_exact_at(&mut self.reader, name_at, &mut name_scratch[..name_len])?;
         Ok(&name_scratch[..name_len] == name.as_bytes())
     }
 
@@ -1025,6 +1057,9 @@ where
         let payload_offset = self.entry_payload_offset(entry)?;
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 let output_len = output.len().min(entry.uncompressed_size as usize);
                 read_exact_at(&mut self.reader, payload_offset, &mut output[..output_len])?;
                 Ok((output_len, output_len == entry.uncompressed_size as usize))
@@ -1130,7 +1165,20 @@ where
         .map(|(len, complete, _)| (len, complete))
     }
 
+    /// Reader handle, so callers can adjust caller-owned read budgets around
+    /// optional phases without closing the archive.
+    pub fn reader_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
     fn entry_payload_offset(&mut self, entry: OwnedZipEntry) -> Result<u32, ZipError> {
+        if entry
+            .local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
         let mut header = [0u8; 30];
         read_exact_at(&mut self.reader, entry.local_header_offset, &mut header)?;
         if read_u32(&header, 0)? != 0x0403_4b50 {
@@ -1138,10 +1186,25 @@ where
         }
         let name_len = read_u16(&header, 26)? as u32;
         let extra_len = read_u16(&header, 28)? as u32;
-        entry
+        let payload_offset = entry
             .local_header_offset
             .checked_add(30 + name_len + extra_len)
-            .ok_or(ZipError::BadLocalHeader)
+            .ok_or(ZipError::BadLocalHeader)?;
+        let payload_len = if entry.compression_method == 0 {
+            if entry.compressed_size != entry.uncompressed_size {
+                return Err(ZipError::BadLocalHeader);
+            }
+            entry.uncompressed_size
+        } else {
+            entry.compressed_size
+        };
+        if payload_offset
+            .checked_add(payload_len)
+            .is_none_or(|end| end > self.archive_len)
+        {
+            return Err(ZipError::BadLocalHeader);
+        }
+        Ok(payload_offset)
     }
 }
 
@@ -2008,6 +2071,9 @@ impl<'a> ZipArchive<'a> {
         let compressed = self.entry_payload(entry)?;
         match entry.compression_method {
             0 => {
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(ZipError::BadLocalHeader);
+                }
                 if output.len() < compressed.len() {
                     return Err(ZipError::OutputTooSmall);
                 }
@@ -2080,12 +2146,56 @@ pub enum EpubError {
 pub enum XhtmlError {
     TooManyRuns,
     NestingTooDeep,
+    /// The chapter links stylesheets its rule table does not hold. Nothing
+    /// has been pushed: load them and parse the chapter again.
+    StylesheetsWanted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TocError {
     TooManyItems,
     NestingTooDeep,
+}
+
+/// The image's own text run, even when no text has reached the sink yet.
+/// Indentation is emitted only if the image or its fallback is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageContext {
+    pub leading_spaces: u16,
+    pub mode: TextMode,
+    pub(crate) resolved: Option<crate::image::paragraph::Lookup>,
+    pub role: TextRole,
+    pub style: FontStyle,
+    pub align: TextAlign,
+}
+
+pub(crate) fn emit_pre_leading_spaces<S: XhtmlBlockSink + ?Sized>(
+    sink: &mut S,
+    mut count: u16,
+    role: TextRole,
+    style: FontStyle,
+    align: TextAlign,
+    offset: u32,
+) -> Result<u32, XhtmlError> {
+    const CHUNK_CHARS: usize = 32;
+    const CHUNK: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
+    let mut taken = 0u32;
+    while count > 0 {
+        let take = usize::from(count).min(CHUNK_CHARS);
+        let text = &CHUNK[..take * 2];
+        sink.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            false,
+            TextMode::Preformatted,
+            offset.saturating_add(taken),
+        )?;
+        taken = taken.saturating_add(crate::anchor::block_stream_len(text.len()));
+        count -= take as u16;
+    }
+    Ok(taken)
 }
 
 pub trait XhtmlBlockSink {
@@ -2105,6 +2215,22 @@ pub trait XhtmlBlockSink {
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError>;
+
+    /// A text run with its paragraph's layout mode. Sinks that neither
+    /// indent nor rewrite prose can consume it as an ordinary block.
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        _mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.push_block(text, role, style, align, paragraph_end, logical_offset)
+    }
 
     /// An `<img>` in the chapter. The parser has already ended the open
     /// paragraph, unless the sink [`XhtmlBlockSink::wants_inline_images`]:
@@ -2156,15 +2282,75 @@ pub trait XhtmlBlockSink {
         false
     }
 
+    /// Whether an `<img>` placed visible content (`push_image_with_break` is
+    /// preferred when callers need visibility together with scene breaks).
+    fn last_image_visible(&self) -> bool {
+        true
+    }
+
+    /// Whether a non-inline `<img>` (when [`Self::wants_inline_images`] is
+    /// false) will place visible content. The default matches
+    /// [`push_image_placeholder_with_break`], allowing the parser to leave an
+    /// open preformatted line intact across an invisible placeholder
+    /// (`alt=""`, whitespace-only, or dropped formatting marks). Sinks with
+    /// `wants_inline_images() == false` that override `push_image_with_break`
+    /// to display images regardless of `alt` should override this too.
+    fn non_inline_image_visible(&self, src: &str, alt: Option<&str>) -> bool {
+        let _ = src;
+        image_placeholder_visible(alt, false)
+    }
+
+    /// Before committing a possible decorative separator, an image-aware
+    /// sink may consume an invisible image and return its logical length.
+    /// Otherwise the context carries its lookup through the intervening text.
+    fn prepare_after_stars(
+        &mut self,
+        _src: &str,
+        _alt: Option<&str>,
+        _context: &mut ImageContext,
+    ) -> Result<Option<u32>, XhtmlError> {
+        Ok(None)
+    }
+
+    /// Like [`XhtmlBlockSink::push_image`], returning `(bytes_taken, visible)`
+    /// and emitting `* * *` when `scene_break_before` and `visible` are true.
+    /// Any deferred preformatted spaces in `context` are
+    /// emitted right after any scene break and only when the image is visible.
+    ///
+    /// The default delegates to [`push_image_placeholder_with_break`], so any
+    /// placeholder sink avoids emitting orphan scene breaks for invisible
+    /// placeholders (`alt=""`, whitespace-only, or dropped formatting marks).
+    /// Sinks that resolve images (`ImageParagraphSink`) or override
+    /// [`XhtmlBlockSink::push_image`] must override this method too.
+    fn push_image_with_break(
+        &mut self,
+        src: &str,
+        alt: Option<&str>,
+        floated: bool,
+        logical_offset: u32,
+        scene_break_before: bool,
+        context: Option<ImageContext>,
+    ) -> Result<(u32, bool), XhtmlError> {
+        let _ = (src, floated);
+        push_image_placeholder_with_break(self, alt, logical_offset, scene_break_before, context)
+    }
+
     /// The `<image>` inside an `<svg>` wrapper, for a sink whose
     /// [`XhtmlBlockSink::wants_svg_images`] says so. The parser has already
     /// ended the open paragraph. `href` is the raw `href` or `xlink:href`,
     /// as `src` is for [`XhtmlBlockSink::push_image`]; an svg image has no
-    /// alt. Answers as `push_image` does. The default pushes nothing and
-    /// takes nothing: an svg image never had a placeholder, so one that
-    /// cannot be shown leaves no trace.
-    fn push_svg_image(&mut self, href: &str, logical_offset: u32) -> Result<u32, XhtmlError> {
-        let _ = (href, logical_offset);
+    /// alt. When `scene_break_before` is true, a visible image consumes and
+    /// emits that break before itself; a hidden/missing image returns `Ok(0)`
+    /// without consuming it. Answers as `push_image` does. The default pushes
+    /// nothing and takes nothing: an svg image never had a placeholder, so one
+    /// that cannot be shown leaves no trace.
+    fn push_svg_image(
+        &mut self,
+        href: &str,
+        logical_offset: u32,
+        scene_break_before: bool,
+    ) -> Result<u32, XhtmlError> {
+        let _ = (href, logical_offset, scene_break_before);
         Ok(0)
     }
 
@@ -2217,6 +2403,7 @@ pub trait XhtmlBlockSink {
         image: crate::image::token::ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: FontStyle,
         align: TextAlign,
@@ -2226,6 +2413,7 @@ pub trait XhtmlBlockSink {
             image,
             leading_space,
             drop_cap,
+            mode,
             role,
             style,
             align,
@@ -2261,6 +2449,65 @@ pub fn push_image_placeholder<S: XhtmlBlockSink + ?Sized>(
         logical_offset,
     )?;
     Ok(crate::anchor::block_stream_len(text.len()))
+}
+
+fn image_placeholder_visible(alt: Option<&str>, preformatted: bool) -> bool {
+    let text = alt.unwrap_or("[Image]");
+    text.chars().any(|ch| {
+        if ch == '\u{3000}' {
+            preformatted
+        } else {
+            !ch.is_ascii_whitespace()
+                && ch != '\u{00AD}'
+                && !crate::text::is_dropped_layout_char(ch)
+        }
+    })
+}
+
+/// [`push_image_placeholder`] that settles `scene_break_before` and any
+/// deferred leading spaces only when the placeholder text carries
+/// visible layout content.
+#[inline(never)]
+pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
+    sink: &mut S,
+    alt: Option<&str>,
+    logical_offset: u32,
+    scene_break_before: bool,
+    context: Option<ImageContext>,
+) -> Result<(u32, bool), XhtmlError> {
+    let preformatted = context.is_some_and(|ctx| ctx.mode == TextMode::Preformatted);
+    let visible = image_placeholder_visible(alt, preformatted);
+    let mut offset = logical_offset;
+    let mut prefix_taken = 0u32;
+    if visible {
+        if scene_break_before {
+            sink.push_block(
+                "* * *",
+                TextRole::Body,
+                FontStyle::Regular,
+                TextAlign::Center,
+                true,
+                offset,
+            )?;
+            let break_taken = crate::anchor::block_stream_len("* * *".len());
+            prefix_taken = prefix_taken.saturating_add(break_taken);
+            offset = offset.saturating_add(break_taken);
+        }
+        if let Some(pre) = context.filter(|pre| pre.leading_spaces > 0) {
+            let pre_taken = emit_pre_leading_spaces(
+                sink,
+                pre.leading_spaces,
+                pre.role,
+                pre.style,
+                pre.align,
+                offset,
+            )?;
+            prefix_taken = prefix_taken.saturating_add(pre_taken);
+            offset = offset.saturating_add(pre_taken);
+        }
+    }
+    let taken = push_image_placeholder(sink, alt, offset)?;
+    Ok((prefix_taken.saturating_add(taken), visible))
 }
 
 /// The text the placeholder of an image that cannot be shown carries when
@@ -2324,86 +2571,12 @@ pub trait EpubTocSink {
     fn push_toc(&mut self, title: &str, href: &str, level: u8) -> Result<(), TocError>;
 }
 
-pub const MAX_CSS_RULES: usize = 96;
+mod css;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CssRule {
-    pub selector: heapless::String<64>,
-    pub align: TextAlign,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CssRules {
-    pub rules: Vec<CssRule, MAX_CSS_RULES>,
-}
-
-impl CssRules {
-    pub const fn new() -> Self {
-        Self { rules: Vec::new() }
-    }
-
-    pub fn clear(&mut self) {
-        self.rules.clear();
-    }
-
-    pub fn push_text_align(&mut self, selector: &str, align: TextAlign) {
-        let selector = selector.trim();
-        if !selector_is_supported(selector) {
-            return;
-        }
-        let mut stored = heapless::String::<64>::new();
-        if stored.push_str(selector).is_err() {
-            return;
-        }
-        if let Some(rule) = self
-            .rules
-            .iter_mut()
-            .find(|rule| rule.selector.as_str() == stored.as_str())
-        {
-            rule.align = align;
-            return;
-        }
-        let _ = self.rules.push(CssRule {
-            selector: stored,
-            align,
-        });
-    }
-
-    pub fn alignment_for(&self, tag: &str) -> Option<TextAlign> {
-        let tag_name = tag_local_name(tag)?;
-        let mut result = self.align_for_selector(tag_name);
-        if let Some(classes) = attr_value(tag, "class") {
-            for class in classes.split_ascii_whitespace() {
-                let mut selector = heapless::String::<64>::new();
-                if selector.push('.').is_ok() && selector.push_str(class).is_ok() {
-                    result = self.align_for_selector(selector.as_str()).or(result);
-                }
-                selector.clear();
-                if selector.push_str(tag_name).is_ok()
-                    && selector.push('.').is_ok()
-                    && selector.push_str(class).is_ok()
-                {
-                    result = self.align_for_selector(selector.as_str()).or(result);
-                }
-            }
-        }
-        result
-    }
-
-    fn align_for_selector(&self, selector: &str) -> Option<TextAlign> {
-        self.rules
-            .iter()
-            .rev()
-            .find(|rule| rule.selector.as_str().eq_ignore_ascii_case(selector))
-            .map(|rule| rule.align)
-    }
-}
-
-impl Default for CssRules {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use css::{
+    CssRules, CssStyle, CssTableState, CSS_RULE_BYTES, CSS_WORK_BYTES, MAX_STYLESHEET_BYTES,
+    MAX_STYLESHEET_LINKS,
+};
 
 impl From<ZipError> for EpubError {
     fn from(value: ZipError) -> Self {
@@ -2885,7 +3058,7 @@ impl LibraryMetadataCollector {
             TokEvent::Cdata(text) if self.capture != LibraryCapture::None => {
                 append_owned_text_until_full_inner(&mut self.capture_text, text, false);
             }
-            TokEvent::TagOverflow(tag)
+            TokEvent::TagOverflow { tag, .. }
                 if tag_name_is(tag, "title") || tag_name_is(tag, "metadata") =>
             {
                 return Err(EpubError::MetadataTooLarge);
@@ -3168,7 +3341,7 @@ where
                             }
                         }
                     }
-                    TokEvent::TagOverflow(tag)
+                    TokEvent::TagOverflow { tag, .. }
                         if in_spine || tag_name_is(tag, "itemref") || tag_name_is(tag, "spine") =>
                     {
                         spine_overflow = true;
@@ -3181,7 +3354,7 @@ where
         tokenizer.finish(&mut |event| {
             if matches!(
                 event,
-                TokEvent::TagOverflow(tag)
+                TokEvent::TagOverflow { tag, .. }
                     if in_spine || tag_name_is(tag, "itemref") || tag_name_is(tag, "spine")
             ) {
                 spine_overflow = true;
@@ -3661,7 +3834,7 @@ impl<'b> OpfCollector<'b> {
                     append_owned_text_until_full_inner(&mut self.capture_text, text, false);
                 }
             }
-            TokEvent::TagOverflow(tag) => {
+            TokEvent::TagOverflow { tag, .. } => {
                 if tag_name_is(tag, "itemref")
                     || tag_name_is(tag, "manifest")
                     || tag_name_is(tag, "spine")
@@ -3688,6 +3861,7 @@ impl<'b> OpfCollector<'b> {
                     self.handle_reference(tag);
                 }
             }
+            TokEvent::MarkupBoundary => {}
         }
     }
 
@@ -3904,7 +4078,7 @@ fn overflow_item_may_be_reading(tag: &str, is_fallback: bool) -> bool {
 
 pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
     xhtml: &str,
-    css: Option<&CssRules>,
+    css: Option<&mut CssRules<'_>>,
     output: &mut Vec<TextBlock<BLOCK_LEN>, BLOCKS>,
 ) -> Result<(), XhtmlError> {
     output.clear();
@@ -3987,6 +4161,48 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
             self.pending_space = text.chars().next_back().map(is_html_space).unwrap_or(false);
             result
         }
+
+        fn push_text_run(
+            &mut self,
+            text: &str,
+            role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            mode: TextMode,
+            logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            if mode != TextMode::Preformatted {
+                return self.push_block(text, role, style, align, paragraph_end, logical_offset);
+            }
+            let mut rest = text;
+            if self.continuation_open {
+                if let Some(last) = self.output.last_mut() {
+                    if self.pending_space && !last.text.ends_with(' ') && !rest.starts_with(' ') {
+                        let _ = last.text.push(' ');
+                    }
+                    let used = append_literal_until_full(&mut last.text, rest);
+                    rest = &rest[used..];
+                }
+            }
+            let mut result = Ok(());
+            while !rest.is_empty() {
+                let mut owned = heapless::String::<BLOCK_LEN>::new();
+                let used = append_literal_until_full(&mut owned, rest);
+                if used == 0 {
+                    result = Err(XhtmlError::TooManyRuns);
+                    break;
+                }
+                rest = &rest[used..];
+                result = push_owned_block(owned, role, style, align, self.output);
+                if result.is_err() {
+                    break;
+                }
+            }
+            self.continuation_open = !paragraph_end;
+            self.pending_space = false;
+            result
+        }
     }
 
     let mut sink = VecSink {
@@ -3997,26 +4213,102 @@ pub fn xhtml_text_blocks_with_css<const BLOCK_LEN: usize, const BLOCKS: usize>(
     xhtml_blocks_to_sink(xhtml, css, &mut sink)
 }
 
+/// The blocks of one chapter. With a rule table, a chapter that links
+/// stylesheets the table does not hold stops with
+/// [`XhtmlError::StylesheetsWanted`] before any block: load them and parse
+/// again.
 pub fn xhtml_blocks_to_sink(
     xhtml: &str,
-    css: Option<&CssRules>,
+    css: Option<&mut CssRules<'_>>,
+    sink: &mut impl XhtmlBlockSink,
+) -> Result<(), XhtmlError> {
+    xhtml_blocks_to_sink_at(xhtml, "", css, sink)
+}
+
+/// Like [`xhtml_blocks_to_sink`], with the chapter's ZIP path for the
+/// identity of its relative stylesheet links.
+pub fn xhtml_blocks_to_sink_at(
+    xhtml: &str,
+    chapter_path: &str,
+    mut css: Option<&mut CssRules<'_>>,
     sink: &mut impl XhtmlBlockSink,
 ) -> Result<(), XhtmlError> {
     let body_required = xhtml.contains("<body") || xhtml.contains(":body");
     let mut parser = XhtmlBlockStreamParser::new(!body_required);
+    if let Some(css) = css.as_deref_mut() {
+        css.begin_chapter_at(true, chapter_path);
+    }
     let mut cursor = XmlCursor::new(xhtml);
     while let Some(token) = cursor.next_token() {
+        if cursor.take_saw_markup_boundary() {
+            parser.handle_markup_boundary();
+        }
         match token {
-            Token::Start(tag) => parser.handle_start(tag, css, sink)?,
-            Token::End(tag) => parser.handle_end(tag, sink)?,
-            Token::Text(text) => parser.handle_text(text, sink)?,
-            Token::Cdata(text) => parser.handle_cdata(text, sink)?,
+            Token::Start(tag) => parser.handle_start(tag, css.as_deref_mut(), sink)?,
+            Token::End(tag) => parser.end_event(tag, css.as_deref_mut(), sink)?,
+            Token::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true)?,
+            Token::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false)?,
         }
     }
     parser.finish(sink)
 }
 
 const SKIP_TAG_NAME_BYTES: usize = 24;
+
+/// How many open elements at once may each change the style of their text
+/// through a stylesheet or a `style` attribute. One nested deeper than that
+/// keeps the style around it.
+const ELEMENT_FRAMES: usize = 8;
+
+/// What a styled element put aside when it opened, to put back when it
+/// closes.
+#[derive(Clone, Copy)]
+struct ElementFrame {
+    /// The element's depth among the open elements.
+    depth: u16,
+    italic_depth: u8,
+    bold_depth: u8,
+    inherited_align: Option<TextAlign>,
+    white_space: Option<CssWhiteSpace>,
+    unindented: bool,
+    visibility_hidden: bool,
+    /// The element's own closing margin, not restored from the outer frame.
+    scene_end: SceneEnd,
+}
+
+impl ElementFrame {
+    const EMPTY: Self = Self {
+        depth: 0,
+        italic_depth: 0,
+        bold_depth: 0,
+        inherited_align: None,
+        white_space: None,
+        unindented: false,
+        visibility_hidden: false,
+        scene_end: SceneEnd::None,
+    };
+}
+
+/// Whether closing a paragraph can mark a scene boundary. Both large
+/// margins mark an inset only once the element actually contains content.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SceneEnd {
+    #[default]
+    None,
+    After,
+    EmptyInset,
+}
+
+/// What a block element's style says of the block itself. These properties
+/// are read on block elements only. On an inline element they would change
+/// part of a paragraph, which has one alignment and one indent.
+#[derive(Clone, Copy, Default)]
+struct BlockStyle {
+    align: Option<TextAlign>,
+    white_space: Option<CssWhiteSpace>,
+    unindented: Option<bool>,
+    scene_end: SceneEnd,
+}
 
 /// Resumable form of the XHTML block state machine: the one extraction
 /// path behind both [`xhtml_blocks_to_sink`] (whole document in RAM) and
@@ -4035,17 +4327,126 @@ pub struct XhtmlBlockStreamParser {
     list_count_stack: [u16; 8],
     list_depth: usize,
     li_depth: u8,
-    table_align_stack: [TextAlign; 4],
-    table_depth: usize,
     /// Bytes of this spine item's logical content stream already emitted.
     /// Reset by construction, and a parser is built per spine item, so an
     /// offset is always relative to the item a stored anchor names.
     stream_offset: u32,
     /// Inside an `<svg>` whose image the sink wants and has not had yet.
     svg_image_pending: bool,
+    /// Open elements nested inside the pending `<svg>`.
+    svg_depth: u16,
+    /// Depth inside `<svg>` where a `display: none` or `hidden` subtree began, or 0.
+    svg_hidden_depth: u16,
+    /// Bitmask of effective `visibility: hidden` per `<svg>` depth (bit 0 = `<svg>`).
+    svg_vis_mask: u32,
     /// The open block's start tag floats it left: an image in it goes to
     /// [`XhtmlBlockSink::push_floated_image`].
     float_left_block: bool,
+    /// Open elements of the body that are not skipped.
+    element_depth: u16,
+    frames: [ElementFrame; ELEMENT_FRAMES],
+    frame_count: u8,
+    /// The alignment an open element set, which a block inside it takes
+    /// when it sets none of its own, as `text-align` inherits.
+    inherited_align: Option<TextAlign>,
+    /// The `white-space` an open block element set. Without one, text is
+    /// preformatted inside `<pre>` and not elsewhere.
+    css_white_space: Option<CssWhiteSpace>,
+    /// An open block element set `text-indent` to nothing.
+    unindented: bool,
+    /// Text and inline content are hidden by inherited `visibility: hidden`.
+    visibility_hidden: bool,
+    /// Body text has come since the chapter's start, its last heading or
+    /// its last scene break. A break with none before it separates nothing.
+    text_since_break: bool,
+    /// A paragraph has opened or closed since the last text, so the next
+    /// text settles whether a scene break goes before it.
+    margins_changed: bool,
+    /// A paragraph opened since the last text has a scene's top margin.
+    opened_scene_before: bool,
+    /// A paragraph opened since the last text has a scene's bottom margin.
+    opened_scene_after: bool,
+    /// A paragraph closed since the last text had a scene's bottom margin.
+    closed_scene_after: bool,
+    /// The last paragraph with text had a scene's top margin.
+    scene_margin_before: bool,
+    /// Inside the skipped `<head>`, where stylesheet links and `<style>`
+    /// elements are read.
+    in_head: bool,
+    /// Inside a `<style>` of the head: its text is a stylesheet.
+    in_style: bool,
+    /// Open `<sup>` elements: digits inside take their superscript forms.
+    sup_depth: u8,
+    /// Open `<pre>` elements: text inside keeps its line breaks and spacing.
+    pre_depth: u8,
+    /// The preformatted line in hand holds something other than spacing.
+    pre_line_open: bool,
+    /// Leading preformatted spaces buffered before any non-space character
+    /// or line break confirms the line.
+    pre_leading_spaces: u16,
+    /// Immediately inside an opening `<pre>` tag where the first newline is
+    /// discarded per HTML parsing rules.
+    pre_strip_leading_newline: bool,
+    /// The last preformatted character was a carriage return, whose line
+    /// feed is the same line break.
+    pre_after_cr: bool,
+    /// The last preformatted character emitted was a space (`' '` or NBSP),
+    /// carried across inline style runs so consecutive spaces stay separate.
+    pre_after_space: bool,
+    /// The open paragraph has already emitted text or an inline image.
+    paragraph_open: bool,
+    /// Tracks whether the open non-preformatted paragraph holds only `'*'` and
+    /// whitespace (`1..=3` stars, or `0xFF` once ruled out) so a standalone
+    /// decorative separator can clear surrounding margins.
+    para_stars: u8,
+    /// Style runs deferred while `para_stars` is still unsettled: byte end
+    /// offsets into `block` packed with their [`FontStyle`].
+    deferred_star_runs: [u16; DEFERRED_STAR_RUNS],
+    deferred_star_runs_len: u8,
+}
+
+const NO_BREAK_SPACE: char = '\u{00A0}';
+const PARA_STARS_COUNT_MASK: u8 = 0x03;
+const PARA_STARS_SETTLED: u8 = 0x04;
+const PARA_STARS_NONE: u8 = 0xFF;
+const DEFERRED_STAR_RUNS: usize = 8;
+
+fn pack_star_run(end: usize, style: FontStyle) -> u16 {
+    let style_bits = match style {
+        FontStyle::Regular => 0u16,
+        FontStyle::Italic => 1,
+        FontStyle::Bold => 2,
+        FontStyle::BoldItalic => 3,
+    };
+    ((end as u16) & 0x0FFF) | (style_bits << 12)
+}
+
+fn unpack_star_run(packed: u16) -> (usize, FontStyle) {
+    let end = usize::from(packed & 0x0FFF);
+    let style = match (packed >> 12) & 0x03 {
+        1 => FontStyle::Italic,
+        2 => FontStyle::Bold,
+        3 => FontStyle::BoldItalic,
+        _ => FontStyle::Regular,
+    };
+    (end, style)
+}
+
+/// The superscript form of an ASCII digit; anything else as it is.
+fn superscript_digit(ch: char) -> char {
+    match ch {
+        '0' => '\u{2070}',
+        '1' => '\u{00B9}',
+        '2' => '\u{00B2}',
+        '3' => '\u{00B3}',
+        '4' => '\u{2074}',
+        '5' => '\u{2075}',
+        '6' => '\u{2076}',
+        '7' => '\u{2077}',
+        '8' => '\u{2078}',
+        '9' => '\u{2079}',
+        other => other,
+    }
 }
 
 /// Returns the next decoded or raw character from `rest` and the byte count to advance.
@@ -4059,6 +4460,31 @@ fn next_text_char(rest: &str, decode_entities: bool) -> Option<(char, usize)> {
     }
     let ch = rest.chars().next()?;
     Some((ch, ch.len_utf8()))
+}
+
+/// Decodes attribute entities while preserving exact typographic space
+/// codepoints (`U+2002`, `U+2003`, `U+2009`) rather than folding them to `' '`.
+pub(super) fn next_attr_char(rest: &str) -> Option<(char, usize)> {
+    if rest.starts_with("&ensp;") {
+        return Some(('\u{2002}', "&ensp;".len()));
+    }
+    if rest.starts_with("&emsp;") {
+        return Some(('\u{2003}', "&emsp;".len()));
+    }
+    if rest.starts_with("&thinsp;") {
+        return Some(('\u{2009}', "&thinsp;".len()));
+    }
+    next_text_char(rest, true)
+}
+
+/// Decodes entities in CSS input (`style="..."` or `<style>...</style>`)
+/// while preserving typographic space characters (`&nbsp;`, `&ensp;`, `&emsp;`,
+/// `&thinsp;`) as non-CSS-whitespace codepoints.
+fn next_css_char(rest: &str) -> Option<(char, usize)> {
+    if rest.starts_with("&nbsp;") {
+        return Some(('\u{00A0}', "&nbsp;".len()));
+    }
+    next_attr_char(rest)
 }
 
 impl XhtmlBlockStreamParser {
@@ -4079,11 +4505,38 @@ impl XhtmlBlockStreamParser {
             list_count_stack: [0u16; 8],
             list_depth: 0,
             li_depth: 0,
-            table_align_stack: [TextAlign::Justify; 4],
-            table_depth: 0,
             stream_offset: 0,
             svg_image_pending: false,
+            svg_depth: 0,
+            svg_hidden_depth: 0,
+            svg_vis_mask: 0,
             float_left_block: false,
+            element_depth: 0,
+            frames: [ElementFrame::EMPTY; ELEMENT_FRAMES],
+            frame_count: 0,
+            inherited_align: None,
+            css_white_space: None,
+            unindented: false,
+            visibility_hidden: false,
+            text_since_break: false,
+            margins_changed: false,
+            opened_scene_before: false,
+            opened_scene_after: false,
+            closed_scene_after: false,
+            scene_margin_before: false,
+            in_head: false,
+            in_style: false,
+            sup_depth: 0,
+            pre_depth: 0,
+            pre_line_open: false,
+            pre_leading_spaces: 0,
+            pre_strip_leading_newline: false,
+            pre_after_cr: false,
+            pre_after_space: false,
+            paragraph_open: false,
+            para_stars: 0,
+            deferred_star_runs: [0; DEFERRED_STAR_RUNS],
+            deferred_star_runs_len: 0,
         }
     }
 
@@ -4094,25 +4547,176 @@ impl XhtmlBlockStreamParser {
         self.stream_offset
     }
 
+    /// A text or CDATA event from the tokenizer: a stylesheet when it is
+    /// inside a `<style>` of the head, and the chapter's text otherwise.
+    pub fn text_event(
+        &mut self,
+        text: &str,
+        css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+        decode_entities: bool,
+    ) -> Result<(), XhtmlError> {
+        if self.in_style {
+            match css {
+                Some(css) if decode_entities => feed_style_text(css, text),
+                Some(css) => css.feed(text.as_bytes()),
+                None => {}
+            }
+            return Ok(());
+        }
+        if decode_entities {
+            self.handle_text(text, sink)
+        } else {
+            self.handle_cdata(text, sink)
+        }
+    }
+
+    /// An end tag from the tokenizer.
+    pub fn end_event(
+        &mut self,
+        tag: &str,
+        css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if self.in_style && tag_name_is(tag, "style") {
+            self.in_style = false;
+            if let Some(css) = css {
+                css.end_sheet();
+            }
+        }
+        self.handle_end(tag, sink)
+    }
+
+    /// A start tag inside the skipped `<head>`.
+    #[inline(never)]
+    fn head_start(&mut self, tag: &str, css: Option<&mut CssRules<'_>>) {
+        let Some(css) = css else {
+            return;
+        };
+        let is_style = tag_name_is(tag, "style");
+        if has_attribute(tag, "disabled") {
+            if is_style {
+                self.in_style = false;
+            }
+            return;
+        }
+        let mut buf = heapless::String::<256>::new();
+        if tag_name_is(tag, "link") {
+            let Some(raw_rel) = attr_value(tag, "rel") else {
+                return;
+            };
+            if !decode_attr_into(raw_rel, &mut buf) {
+                return;
+            }
+            let has = |word: &str| {
+                buf.as_str()
+                    .split_ascii_whitespace()
+                    .any(|found| found.eq_ignore_ascii_case(word))
+            };
+            // An alternate stylesheet is one the reader would have to pick.
+            if !has("stylesheet") || has("alternate") {
+                return;
+            }
+            if let Some(raw_type) = attr_value(tag, "type") {
+                if !decode_attr_into(raw_type, &mut buf) || !css_type_applies(Some(buf.as_str())) {
+                    return;
+                }
+            }
+            if let Some(raw_media) = attr_value(tag, "media") {
+                if !decode_attr_into(raw_media, &mut buf) || !media_applies(Some(buf.as_str())) {
+                    return;
+                }
+            }
+            // Keep `href` raw: callers resolve it through `resolve_image_path`,
+            // which decodes XML entities once (matching `<img src>`).
+            css.link(attr_value(tag, "href").unwrap_or(""));
+        } else if is_style && !tag.trim_end().ends_with('/') {
+            let type_ok = match attr_value(tag, "type") {
+                Some(raw_type) => {
+                    decode_attr_into(raw_type, &mut buf) && css_type_applies(Some(buf.as_str()))
+                }
+                None => true,
+            };
+            let media_ok = match attr_value(tag, "media") {
+                Some(raw_media) => {
+                    decode_attr_into(raw_media, &mut buf) && media_applies(Some(buf.as_str()))
+                }
+                None => true,
+            };
+            self.in_style = type_ok && media_ok;
+        }
+    }
+
     pub fn handle_start(
         &mut self,
         tag: &str,
-        css: Option<&CssRules>,
+        css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        self.handle_start_tag(tag, false, false, css, sink)
+    }
+
+    fn handle_start_tag(
+        &mut self,
+        tag: &str,
+        force_self_closing: bool,
+        from_overflow: bool,
+        mut css: Option<&mut CssRules<'_>>,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        self.pre_after_cr = false;
+        let self_closing = force_self_closing || tag.trim_end().ends_with('/');
         if self.skip_depth > 0 {
-            if self.svg_image_pending && tag_name_is(tag, "image") {
-                if let Some(href) = svg_image_href(tag) {
-                    self.svg_image_pending = false;
-                    self.flush(sink)?;
-                    let taken = sink.push_svg_image(href, self.stream_offset)?;
-                    self.stream_offset = self.stream_offset.saturating_add(taken);
+            if self.in_head && !from_overflow {
+                self.head_start(tag, css.as_deref_mut());
+            }
+            if self.svg_image_pending {
+                let elem_style = element_style_for(tag, css.as_deref(), from_overflow);
+                let elem_disp_hidden = elem_style.display_none() || tag_is_hidden_by_attribute(tag);
+                let parent_vis = (self.svg_vis_mask >> self.svg_depth.min(31)) & 1 != 0;
+                let elem_vis = elem_style.visibility().unwrap_or(parent_vis);
+                if !from_overflow
+                    && tag_name_is(tag, "image")
+                    && self.svg_hidden_depth == 0
+                    && !elem_disp_hidden
+                    && !elem_vis
+                {
+                    if let Some(href) = svg_image_href(tag) {
+                        self.svg_image_pending = false;
+                        self.flush(sink)?;
+                        let pending_break = self.pending_scene_break();
+                        let taken = sink.push_svg_image(href, self.stream_offset, pending_break)?;
+                        self.stream_offset = self.stream_offset.saturating_add(taken);
+                        if taken > 0 {
+                            self.finish_image_margins(pending_break);
+                        }
+                    }
+                }
+                if self.svg_image_pending && !self_closing && !tag_is_void(tag) {
+                    let next_depth = self
+                        .svg_depth
+                        .checked_add(1)
+                        .ok_or(XhtmlError::NestingTooDeep)?;
+                    if next_depth >= 32 && elem_vis != parent_vis {
+                        return Err(XhtmlError::NestingTooDeep);
+                    }
+                    self.svg_depth = next_depth;
+                    if self.svg_hidden_depth == 0 && elem_disp_hidden {
+                        self.svg_hidden_depth = next_depth;
+                    }
+                    if next_depth < 32 {
+                        if elem_vis {
+                            self.svg_vis_mask |= 1 << next_depth;
+                        } else {
+                            self.svg_vis_mask &= !(1 << next_depth);
+                        }
+                    }
                 }
             }
             // Only a matching close ends this skipped subtree. Nested
             // elements with the same name need their own matching closes;
             // empty elements do not contribute to the outstanding depth.
-            if self.skip_tag_matches(tag) && !tag_is_void(tag) {
+            if self.skip_tag_matches(tag) && !self_closing && !tag_is_void(tag) {
                 self.skip_depth = self
                     .skip_depth
                     .checked_add(1)
@@ -4120,68 +4724,139 @@ impl XhtmlBlockStreamParser {
             }
             return Ok(());
         }
-        let self_closing = tag.trim_end().ends_with('/');
         if tag_name_is(tag, "body") {
+            if let Some(css) = css.as_deref_mut().filter(|_| !self_closing) {
+                // Nothing pushed yet means the caller can still start over.
+                if !css.begin_body(self.stream_offset == 0) {
+                    return Err(XhtmlError::StylesheetsWanted);
+                }
+            }
             self.in_body = !self_closing;
+            if self.in_body {
+                // Only resolve linked rules after the restart check. The
+                // body is the inheritance root and needs no element frame.
+                let style = element_style_for(tag, css.as_deref(), from_overflow);
+                self.in_body = !style.display_none() && !tag_is_hidden_by_attribute(tag);
+                let own = self.block_style(tag, style);
+                self.italic_depth = u8::from(style.italic() == Some(true));
+                self.bold_depth = u8::from(style.bold() == Some(true));
+                self.inherited_align = own.align;
+                self.align = own.align.unwrap_or(TextAlign::Justify);
+                self.css_white_space = own.white_space;
+                self.unindented = own.unindented.unwrap_or(false);
+                self.visibility_hidden = style.visibility() == Some(true);
+            }
             return Ok(());
         }
+        // Inside the body an element's style is its stylesheet rules with
+        // its `style` attribute over them. `display: none` and hidden
+        // attributes skip the subtree; `visibility: hidden` inherits and can
+        // be restored by a descendant with `visibility: visible`. Any nested
+        // start tag ends the `<pre>` opening boundary before content arrives.
+        self.pre_strip_leading_newline = false;
+        let style = if self.in_body {
+            element_style_for(tag, css.as_deref(), from_overflow)
+        } else {
+            CssStyle::default()
+        };
+        let hidden = if self.in_body {
+            style.display_none() || tag_is_hidden_by_attribute(tag)
+        } else {
+            tag_is_hidden(tag)
+        };
+        let elem_vis_hidden = style.visibility().unwrap_or(self.visibility_hidden);
         if self.skip_depth == 0
             && (tag_name_is(tag, "head")
                 || tag_name_is(tag, "style")
                 || tag_name_is(tag, "script")
                 || tag_name_is(tag, "svg")
                 || tag_name_is(tag, "nav")
-                || tag_is_hidden(tag)
+                || hidden
                 || tag_is_pagebreak(tag))
         {
-            if !tag_is_void(tag) {
+            if !self_closing && !tag_is_void(tag) {
                 self.skip_tag = tag_local_name(tag).map(bounded_skip_name);
                 self.skip_depth = self.skip_depth.saturating_add(1);
+                self.in_head = tag_name_is(tag, "head");
                 self.svg_image_pending =
-                    self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
+                    !hidden && self.in_body && tag_name_is(tag, "svg") && sink.wants_svg_images();
+                if self.svg_image_pending {
+                    self.svg_depth = 0;
+                    self.svg_hidden_depth = 0;
+                    self.svg_vis_mask = u32::from(elem_vis_hidden);
+                }
             }
             return Ok(());
         }
         if !self.in_body || self.skip_depth > 0 {
             return Ok(());
         }
+        let can_frame = self_closing || usize::from(self.frame_count) < self.frames.len();
+        if !can_frame && !tag_is_void(tag) && elem_vis_hidden != self.visibility_hidden {
+            return Err(XhtmlError::NestingTooDeep);
+        }
+        let mut own = BlockStyle::default();
         let prev_role = self.role;
         let prev_align = self.align;
         let prev_bold_depth = self.bold_depth;
         let prev_italic_depth = self.italic_depth;
-        let prev_table_depth = self.table_depth;
         let prev_list_depth = self.list_depth;
         let prev_li_depth = self.li_depth;
+        let prev_sup_depth = self.sup_depth;
+        let prev_pre_depth = self.pre_depth;
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
-            if self.table_depth < self.table_align_stack.len() {
-                self.table_align_stack[self.table_depth] =
-                    table_align_for_tag(tag, css).unwrap_or(TextAlign::Justify);
-                self.table_depth += 1;
-            }
+            own = self.block_style(tag, style);
+            own.align = if can_frame {
+                table_align_for_tag(tag, style)
+            } else {
+                None
+            };
+            self.align = own
+                .align
+                .or(self.inherited_align)
+                .unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "td") || tag_name_is(tag, "th") {
-            append_table_cell_separator(&mut self.block);
+            if !elem_vis_hidden {
+                append_table_cell_separator(&mut self.block);
+            }
         } else if tag_name_is(tag, "br") {
-            self.flush(sink)?;
-        } else if tag_name_is(tag, "hr") {
-            self.flush(sink)?;
-            push_block_at(
-                sink,
-                &mut self.stream_offset,
-                "* * *",
-                TextRole::Body,
-                FontStyle::Regular,
-                TextAlign::Center,
-                true,
-            )?;
-        } else if tag_name_is(tag, "img") {
-            let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
-            if sink.wants_inline_images() {
-                self.push_inline_image(src, alt, sink)?;
+            if !elem_vis_hidden && self.white_space() != CssWhiteSpace::Normal {
+                self.end_pre_line(sink)?;
             } else {
                 self.flush(sink)?;
-                let taken = sink.push_image(src, alt, self.stream_offset)?;
-                self.stream_offset = self.stream_offset.saturating_add(taken);
+            }
+        } else if tag_name_is(tag, "hr") {
+            self.flush(sink)?;
+            if !elem_vis_hidden {
+                self.push_scene_break(sink)?;
+            }
+        } else if tag_name_is(tag, "img") {
+            if !from_overflow && !elem_vis_hidden {
+                let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
+                if sink.wants_inline_images() {
+                    self.push_inline_image(src, alt, sink)?;
+                } else if self.white_space() != CssWhiteSpace::Normal
+                    && !sink.non_inline_image_visible(src, alt)
+                {
+                    // An invisible placeholder in preformatted text does not end the
+                    // open line, clear deferred indentation, or emit a blank paragraph.
+                } else {
+                    self.flush(sink)?;
+                    let pending_break = self.pending_scene_break();
+                    let (taken, visible) = sink.push_image_with_break(
+                        src,
+                        alt,
+                        false,
+                        self.stream_offset,
+                        pending_break,
+                        None,
+                    )?;
+                    self.stream_offset = self.stream_offset.saturating_add(taken);
+                    if visible && taken > 0 {
+                        self.finish_image_margins(pending_break);
+                    }
+                }
             }
         } else if tag_name_is(tag, "ul") || tag_name_is(tag, "ol") {
             self.flush(sink)?;
@@ -4203,25 +4878,49 @@ impl XhtmlBlockStreamParser {
                     &mut self.list_count_stack,
                     &self.list_kind_stack,
                     self.list_depth,
+                    !elem_vis_hidden,
                 );
             } else if !(self.li_depth > 0 && self.block_holds_only_list_marker()) {
                 self.flush(sink)?;
             }
             // Only a sink that keeps images in their lines asks.
             self.float_left_block = sink.wants_inline_images() && tag_floats_left(tag);
-            self.align = block_align_for_tag(tag, css)
-                .or_else(|| current_table_align(&self.table_align_stack, self.table_depth))
+            own = self.block_style(tag, style);
+            if !can_frame {
+                own.align = None;
+            }
+            self.align = own
+                .align
+                .or(self.inherited_align)
                 .unwrap_or(TextAlign::Justify);
+            if tag_name_is(tag, "pre") {
+                self.pre_depth = self
+                    .pre_depth
+                    .checked_add(1)
+                    .ok_or(XhtmlError::NestingTooDeep)?;
+                self.pre_strip_leading_newline = true;
+                self.pre_after_cr = false;
+                self.pre_after_space = false;
+                own.white_space = own.white_space.or(Some(CssWhiteSpace::Pre));
+            }
+            if can_frame
+                && !elem_vis_hidden
+                && (tag_name_is(tag, "p") || tag_name_is(tag, "div") || tag_name_is(tag, "section"))
+            {
+                own.scene_end = self.open_paragraph_margins(style);
+            }
         } else if tag_name_is(tag, "h1") {
             self.flush(sink)?;
             self.role = TextRole::Heading1;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "h2") {
             self.flush(sink)?;
             self.role = TextRole::Heading2;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "h3")
             || tag_name_is(tag, "h4")
             || tag_name_is(tag, "h5")
@@ -4231,10 +4930,18 @@ impl XhtmlBlockStreamParser {
             self.role = TextRole::Heading3;
             self.align = TextAlign::Center;
             self.bold_depth = self.bold_depth.saturating_add(1);
+            own.white_space = style.white_space();
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::BlockQuote;
-            self.align = block_align_for_tag(tag, css).unwrap_or(TextAlign::Left);
+            own = self.block_style(tag, style);
+            if !can_frame {
+                own.align = None;
+            }
+            self.align = own
+                .align
+                .or(self.inherited_align)
+                .unwrap_or(TextAlign::Left);
             self.italic_depth = self.italic_depth.saturating_add(1);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
@@ -4242,6 +4949,11 @@ impl XhtmlBlockStreamParser {
         } else if tag_is_italic(tag) {
             self.flush_continue(sink)?;
             self.italic_depth = self.italic_depth.saturating_add(1);
+        } else if tag_name_is(tag, "sup") {
+            self.sup_depth = self
+                .sup_depth
+                .checked_add(1)
+                .ok_or(XhtmlError::NestingTooDeep)?;
         }
         // XML empty elements have both an opening and a closing effect.
         // Hidden/void skips returned above without opening any state, while
@@ -4251,15 +4963,322 @@ impl XhtmlBlockStreamParser {
         // style depths) must not be discarded or underflow when synthetic
         // close runs.
         if self_closing {
-            self.handle_end(tag, sink)?;
-            self.table_depth = prev_table_depth;
+            self.close_tag(tag, sink)?;
+            self.close_scene_end(own.scene_end);
             self.list_depth = prev_list_depth;
             self.li_depth = prev_li_depth;
+            self.sup_depth = prev_sup_depth;
+            self.pre_depth = prev_pre_depth;
             self.bold_depth = prev_bold_depth;
             self.italic_depth = prev_italic_depth;
             self.role = prev_role;
             self.align = prev_align;
+        } else if !tag_is_void(tag) {
+            let heading = self.role != prev_role && self.in_heading();
+            if heading && !elem_vis_hidden {
+                // A heading starts its own part of the chapter.
+                self.forget_margins();
+            }
+            let saved = ElementFrame {
+                depth: 0,
+                italic_depth: prev_italic_depth,
+                bold_depth: prev_bold_depth,
+                inherited_align: self.inherited_align,
+                white_space: self.css_white_space,
+                unindented: self.unindented,
+                visibility_hidden: self.visibility_hidden,
+                scene_end: own.scene_end,
+            };
+            self.open_element(style, heading, tag_name_is(tag, "pre"), own, saved, sink)?;
         }
+        Ok(())
+    }
+
+    fn in_heading(&self) -> bool {
+        !matches!(self.role, TextRole::Body | TextRole::BlockQuote)
+    }
+
+    /// How text is spaced here. An open block element's `white-space` says,
+    /// and without one text is preformatted inside `<pre>`.
+    fn white_space(&self) -> CssWhiteSpace {
+        self.css_white_space.unwrap_or(if self.pre_depth > 0 {
+            CssWhiteSpace::Pre
+        } else {
+            CssWhiteSpace::Normal
+        })
+    }
+
+    /// What `style` says of the block element `tag` opens.
+    fn block_style(&self, tag: &str, style: CssStyle) -> BlockStyle {
+        // A paragraph the book sets apart by the space around it keeps the
+        // indent, which sets paragraphs apart here.
+        let spaced = style.margin_before() == Some(CssMargin::Paragraph)
+            || style.margin_after() == Some(CssMargin::Paragraph);
+        BlockStyle {
+            align: block_align_for_tag(tag, style),
+            white_space: style.white_space(),
+            unindented: style
+                .unindented()
+                .filter(|unindented| !unindented || !spaced),
+            scene_end: SceneEnd::None,
+        }
+    }
+
+    /// Notes the margins of a paragraph that opens, for the next text to
+    /// settle, and returns whether its bottom margin is a scene's. A
+    /// centered paragraph is taken for an ornament that marks the break
+    /// itself. One with a scene's margin on both sides and text inside is
+    /// set apart from the text around it, as a letter is, and breaks no
+    /// scene.
+    fn open_paragraph_margins(&mut self, style: CssStyle) -> SceneEnd {
+        let centered = self.align == TextAlign::Center;
+        let before = !centered && style.margin_before() == Some(CssMargin::Scene);
+        let after = !centered && style.margin_after() == Some(CssMargin::Scene);
+        self.margins_changed = true;
+        if before && after {
+            // Delay both margins until the close, unless text or a picture
+            // settles them first and identifies this as an inset.
+            return SceneEnd::EmptyInset;
+        }
+        self.opened_scene_before |= before;
+        self.opened_scene_after |= after;
+        if after {
+            SceneEnd::After
+        } else {
+            SceneEnd::None
+        }
+    }
+
+    fn close_scene_end(&mut self, scene_end: SceneEnd) {
+        match scene_end {
+            SceneEnd::EmptyInset => {
+                self.scene_margin_before = false;
+                self.opened_scene_before = true;
+                self.margins_changed = true;
+            }
+            SceneEnd::After => {
+                self.closed_scene_after = true;
+                self.margins_changed = true;
+            }
+            SceneEnd::None => {}
+        }
+    }
+
+    /// A pending inset that encounters content no longer marks a break.
+    fn settle_insets(&mut self) {
+        for frame in self.frames.iter_mut().take(usize::from(self.frame_count)) {
+            if frame.scene_end == SceneEnd::EmptyInset {
+                frame.scene_end = SceneEnd::None;
+            }
+        }
+    }
+
+    fn pending_scene_break(&self) -> bool {
+        self.margins_changed
+            && ((self.opened_scene_before && !self.scene_margin_before)
+                || (self.closed_scene_after && !self.opened_scene_after))
+            && self.text_since_break
+            && !self.in_heading()
+    }
+
+    /// Settles, at the first text or picture after a paragraph opened or
+    /// closed, whether a scene break goes before it. A margin is a scene's
+    /// only next to a paragraph without it. One that every paragraph has is
+    /// how the book spaces its paragraphs.
+    #[inline(never)]
+    fn settle_margins(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.settle_insets();
+        let before = core::mem::take(&mut self.opened_scene_before);
+        let after = core::mem::take(&mut self.opened_scene_after);
+        let closed_after = core::mem::take(&mut self.closed_scene_after);
+        let wanted = (before && !self.scene_margin_before) || (closed_after && !after);
+        self.margins_changed = false;
+        self.scene_margin_before = before;
+        if wanted && self.text_since_break && !self.in_heading() {
+            self.push_scene_break(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the margins noted so far, where a heading or a rule already
+    /// separates what follows.
+    fn forget_margins(&mut self) {
+        self.settle_insets();
+        self.text_since_break = false;
+        self.margins_changed = false;
+        self.opened_scene_before = false;
+        self.opened_scene_after = false;
+        self.closed_scene_after = false;
+    }
+
+    /// Updates scene-margin state after an image that contributed visible content.
+    fn finish_image_margins(&mut self, pending_break: bool) {
+        if pending_break {
+            let before = self.opened_scene_before;
+            self.forget_margins();
+            self.scene_margin_before = before;
+        } else if self.margins_changed {
+            self.settle_insets();
+            let before = core::mem::take(&mut self.opened_scene_before);
+            self.opened_scene_after = false;
+            self.closed_scene_after = false;
+            self.margins_changed = false;
+            self.scene_margin_before = before;
+        }
+        if !self.in_heading() {
+            self.text_since_break = true;
+        }
+    }
+
+    /// A scene break as a line of its own.
+    fn push_scene_break(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.forget_margins();
+        push_block_at(
+            sink,
+            &mut self.stream_offset,
+            "* * *",
+            TextRole::Body,
+            FontStyle::Regular,
+            TextAlign::Center,
+            true,
+        )
+    }
+
+    /// Called before a character that is not spacing joins the open block.
+    #[inline]
+    fn before_text(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.paragraph_open = true;
+        if self.margins_changed {
+            self.settle_margins(sink)?;
+        }
+        if !self.text_since_break {
+            self.text_since_break = !self.in_heading();
+        }
+        Ok(())
+    }
+
+    /// Counts an element that stays open, and applies what its style says
+    /// of its text. `saved` is the state from before its tag took effect.
+    fn open_element(
+        &mut self,
+        style: CssStyle,
+        heading: bool,
+        is_pre: bool,
+        own: BlockStyle,
+        saved: ElementFrame,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        self.element_depth = self
+            .element_depth
+            .checked_add(1)
+            .ok_or(XhtmlError::NestingTooDeep)?;
+        let italic = style
+            .italic()
+            .filter(|&wanted| wanted != (self.italic_depth > 0));
+        // A heading keeps the reader's own weight.
+        let bold = style
+            .bold()
+            .filter(|&wanted| (wanted || !heading) && wanted != (self.bold_depth > 0));
+        let white_space = own
+            .white_space
+            .filter(|wanted| *wanted != self.white_space());
+        let unindented = own.unindented.filter(|wanted| *wanted != self.unindented);
+        let vis_change = style
+            .visibility()
+            .filter(|&hidden| hidden != self.visibility_hidden);
+        if italic.is_none()
+            && bold.is_none()
+            && own.align.is_none()
+            && white_space.is_none()
+            && unindented.is_none()
+            && vis_change.is_none()
+            && own.scene_end == SceneEnd::None
+        {
+            return Ok(());
+        }
+        let Some(frame) = self.frames.get_mut(usize::from(self.frame_count)) else {
+            if vis_change.is_some() {
+                return Err(XhtmlError::NestingTooDeep);
+            }
+            return Ok(());
+        };
+        *frame = ElementFrame {
+            depth: self.element_depth,
+            ..saved
+        };
+        self.frame_count += 1;
+        let depth_for = |wanted: Option<bool>, depth: u8| match wanted {
+            Some(true) => depth.max(1),
+            Some(false) => 0,
+            None => depth,
+        };
+        let italic_depth = depth_for(italic, self.italic_depth);
+        let bold_depth = depth_for(bold, self.bold_depth);
+        self.set_style_depths(italic_depth, bold_depth, sink)?;
+        if own.align.is_some() {
+            self.inherited_align = own.align;
+        }
+        if white_space.is_some() {
+            self.css_white_space = white_space;
+            self.pre_strip_leading_newline = is_pre && white_space != Some(CssWhiteSpace::Normal);
+            self.pre_after_cr = false;
+            self.pre_after_space = false;
+            if white_space != Some(CssWhiteSpace::Pre) {
+                self.pre_leading_spaces = 0;
+            }
+        }
+        if let Some(unindented) = unindented {
+            self.unindented = unindented;
+        }
+        if let Some(vis_hidden) = vis_change {
+            self.visibility_hidden = vis_hidden;
+        }
+        Ok(())
+    }
+
+    /// Ends the run in hand when the text after it is styled otherwise.
+    fn set_style_depths(
+        &mut self,
+        italic_depth: u8,
+        bold_depth: u8,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if style_for(bold_depth, italic_depth) != style_for(self.bold_depth, self.italic_depth) {
+            self.flush_continue(sink)?;
+        }
+        self.italic_depth = italic_depth;
+        self.bold_depth = bold_depth;
+        Ok(())
+    }
+
+    /// Uncounts an element at its end tag and puts back what it, or an
+    /// element left open inside it, put aside.
+    fn close_element(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        while let Some(frame) = usize::from(self.frame_count)
+            .checked_sub(1)
+            .and_then(|top| self.frames.get(top).copied())
+        {
+            if frame.depth < self.element_depth {
+                break;
+            }
+            self.frame_count -= 1;
+            self.set_style_depths(frame.italic_depth, frame.bold_depth, sink)?;
+            if self.inherited_align != frame.inherited_align {
+                self.inherited_align = frame.inherited_align;
+                self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
+            }
+            if self.css_white_space != frame.white_space {
+                self.pre_strip_leading_newline = false;
+                self.pre_after_space = false;
+            }
+            self.css_white_space = frame.white_space;
+            self.unindented = frame.unindented;
+            self.visibility_hidden = frame.visibility_hidden;
+            if frame.depth == self.element_depth {
+                self.close_scene_end(frame.scene_end);
+            }
+        }
+        self.element_depth = self.element_depth.saturating_sub(1);
         Ok(())
     }
 
@@ -4268,25 +5287,49 @@ impl XhtmlBlockStreamParser {
         tag: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
+        self.pre_after_cr = false;
+        if self.close_tag(tag, sink)? && !tag_is_void(tag) {
+            self.close_element(sink)?;
+        }
+        Ok(())
+    }
+
+    /// What an end tag does by its name. `false` when it closes no counted
+    /// element: the body, a skipped subtree, or anything outside the body.
+    fn close_tag(&mut self, tag: &str, sink: &mut impl XhtmlBlockSink) -> Result<bool, XhtmlError> {
         if tag_name_is(tag, "body") {
             self.flush(sink)?;
             self.in_body = false;
-            return Ok(());
+            return Ok(false);
         }
         if self.skip_tag_matches(tag) {
             self.skip_depth = self.skip_depth.saturating_sub(1);
             if self.skip_depth == 0 {
                 self.skip_tag = None;
                 self.svg_image_pending = false;
+                self.svg_depth = 0;
+                self.svg_hidden_depth = 0;
+                self.svg_vis_mask = 0;
+                self.in_head = false;
+                self.in_style = false;
+                return Ok(false);
             }
-            return Ok(());
         }
         if !self.in_body || self.skip_depth > 0 {
-            return Ok(());
+            if self.skip_depth > 0
+                && self.svg_image_pending
+                && !tag_is_void(tag)
+                && self.svg_depth > 0
+            {
+                if self.svg_hidden_depth == self.svg_depth {
+                    self.svg_hidden_depth = 0;
+                }
+                self.svg_depth -= 1;
+            }
+            return Ok(false);
         }
         if tag_name_is(tag, "table") {
             self.flush(sink)?;
-            self.table_depth = self.table_depth.saturating_sub(1);
         } else if tag_name_is(tag, "ul") || tag_name_is(tag, "ol") {
             self.flush(sink)?;
             self.list_depth = self.list_depth.saturating_sub(1);
@@ -4297,29 +5340,47 @@ impl XhtmlBlockStreamParser {
             || tag_name_is(tag, "h5")
             || tag_name_is(tag, "h6")
         {
+            if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
+                self.block.clear();
+                self.pre_leading_spaces = 0;
+                self.deferred_star_runs_len = 0;
+            }
             self.flush(sink)?;
             self.role = TextRole::Body;
             self.bold_depth = self.bold_depth.saturating_sub(1);
-            self.align = TextAlign::Justify;
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "blockquote") {
             self.flush(sink)?;
             self.role = TextRole::Body;
             self.italic_depth = self.italic_depth.saturating_sub(1);
-            self.align = TextAlign::Justify;
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         } else if tag_name_is(tag, "strong") || tag_name_is(tag, "b") {
             self.flush_continue(sink)?;
             self.bold_depth = self.bold_depth.saturating_sub(1);
         } else if tag_is_italic(tag) {
             self.flush_continue(sink)?;
             self.italic_depth = self.italic_depth.saturating_sub(1);
+        } else if tag_name_is(tag, "sup") {
+            self.sup_depth = self.sup_depth.saturating_sub(1);
         } else if tag_ends_block(tag) || (tag_is_figure(tag) && sink.wants_inline_images()) {
             if tag_name_is(tag, "li") {
                 self.li_depth = self.li_depth.saturating_sub(1);
             }
+            if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open {
+                // Spacing before the end tag is not a line.
+                self.block.clear();
+                self.pre_leading_spaces = 0;
+                self.deferred_star_runs_len = 0;
+            }
+            // Flush before the element's spacing is put back, so its last
+            // line goes out like the others.
             self.flush(sink)?;
-            self.align = TextAlign::Justify;
+            if tag_name_is(tag, "pre") {
+                self.pre_depth = self.pre_depth.saturating_sub(1);
+            }
+            self.align = self.inherited_align.unwrap_or(TextAlign::Justify);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn handle_text(
@@ -4327,10 +5388,14 @@ impl XhtmlBlockStreamParser {
         text: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        if !self.in_body || self.skip_depth > 0 {
+        if !self.in_body || self.skip_depth > 0 || self.visibility_hidden {
             return Ok(());
         }
-        self.append_text_to_sink(text, sink, true)
+        match self.white_space() {
+            CssWhiteSpace::Normal => self.append_text_to_sink(text, sink, true),
+            CssWhiteSpace::Pre => self.append_pre_text(text, sink, true, true),
+            CssWhiteSpace::PreLine => self.append_pre_text(text, sink, true, false),
+        }
     }
 
     pub fn handle_cdata(
@@ -4338,10 +5403,164 @@ impl XhtmlBlockStreamParser {
         text: &str,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        if !self.in_body || self.skip_depth > 0 {
+        if !self.in_body || self.skip_depth > 0 || self.visibility_hidden {
             return Ok(());
         }
-        self.append_text_to_sink(text, sink, false)
+        match self.white_space() {
+            CssWhiteSpace::Normal => self.append_text_to_sink(text, sink, false),
+            CssWhiteSpace::Pre => self.append_pre_text(text, sink, false, true),
+            CssWhiteSpace::PreLine => self.append_pre_text(text, sink, false, false),
+        }
+    }
+
+    fn handle_markup_boundary(&mut self) {
+        self.pre_after_cr = false;
+        if self.in_body && self.skip_depth == 0 {
+            self.pre_strip_leading_newline = false;
+        }
+    }
+
+    /// The open block's role, style and alignment, and whether its
+    /// paragraph takes the first-line indent.
+    fn run(&self) -> BlockRun {
+        let white_space = self.white_space();
+        let align = match self.align {
+            // Stretching a preformatted line would move its columns.
+            TextAlign::Justify if white_space == CssWhiteSpace::Pre => TextAlign::Left,
+            align => align,
+        };
+        BlockRun {
+            role: self.role,
+            style: style_for(self.bold_depth, self.italic_depth),
+            align,
+            // A line the book broke itself is not a paragraph's first.
+            mode: match white_space {
+                CssWhiteSpace::Pre | CssWhiteSpace::PreLine => TextMode::Preformatted,
+                CssWhiteSpace::Normal if self.unindented => TextMode::Unindented,
+                CssWhiteSpace::Normal => TextMode::Prose,
+            },
+        }
+    }
+
+    /// Maps a digit inside `<sup>` to its superscript form, so a note
+    /// reference does not read as part of the word before it.
+    fn sup_char(&self, ch: char) -> char {
+        if self.sup_depth > 0 {
+            superscript_digit(ch)
+        } else {
+            ch
+        }
+    }
+
+    fn has_unsettled_stars(&self) -> bool {
+        self.paragraph_open
+            && self.para_stars != PARA_STARS_NONE
+            && (self.para_stars & PARA_STARS_SETTLED) == 0
+    }
+
+    fn deferred_star_end(&self) -> usize {
+        usize::from(self.deferred_star_runs_len)
+            .checked_sub(1)
+            .map(|last| {
+                unpack_star_run(self.deferred_star_runs[last])
+                    .0
+                    .min(self.block.len())
+            })
+            .unwrap_or(0)
+    }
+
+    fn drain_deferred_star_runs(
+        &mut self,
+        base: BlockRun,
+        paragraph_end: bool,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        let count = usize::from(self.deferred_star_runs_len);
+        self.deferred_star_runs_len = 0;
+        let mut start = 0usize;
+        for i in 0..count {
+            let (end, style) = unpack_star_run(self.deferred_star_runs[i]);
+            let end = end.min(self.block.len());
+            if end > start {
+                let piece = &self.block.as_str()[start..end];
+                if !piece.trim_matches(is_html_space).is_empty() {
+                    push_run_at(
+                        sink,
+                        &mut self.stream_offset,
+                        piece,
+                        BlockRun { style, ..base },
+                        false,
+                    )?;
+                }
+                start = end;
+            }
+        }
+        let tail = &self.block.as_str()[start..];
+        if paragraph_end {
+            if tail.trim_matches(is_html_space).is_empty() {
+                self.block.clear();
+                push_run_at(sink, &mut self.stream_offset, "", base, true)
+            } else {
+                let res = push_run_at(sink, &mut self.stream_offset, tail, base, true);
+                self.block.clear();
+                res
+            }
+        } else if tail.is_empty() {
+            self.block.clear();
+            Ok(())
+        } else if tail.trim_matches(is_html_space).is_empty() {
+            self.block.clear();
+            let _ = self.block.push(' ');
+            Ok(())
+        } else {
+            let res = push_run_at(sink, &mut self.stream_offset, tail, base, false);
+            self.block.clear();
+            res
+        }
+    }
+
+    fn flush_deferred_star_runs(
+        &mut self,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        if self.deferred_star_runs_len == 0 {
+            return Ok(());
+        }
+        let base = self.run();
+        self.drain_deferred_star_runs(base, false, sink)
+    }
+
+    fn commit_deferred_stars(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.has_unsettled_stars() {
+            self.para_stars |= PARA_STARS_SETTLED;
+            self.before_text(sink)?;
+        }
+        self.flush_deferred_star_runs(sink)
+    }
+
+    /// Pushes one character onto the open block. A full block goes to the
+    /// sink first, split at its last word when it has one. Returns `false`
+    /// when the character fits no block at all.
+    fn push_text_char(
+        &mut self,
+        ch: char,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<bool, XhtmlError> {
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
+        self.commit_deferred_stars(sink)?;
+        self.para_stars = PARA_STARS_NONE;
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
+        let run = self.run();
+        flush_sink_block_at_word_boundary(&mut self.block, run, sink, &mut self.stream_offset)?;
+        if self.block.push(ch).is_ok() {
+            return Ok(true);
+        }
+        flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)?;
+        Ok(self.block.push(ch).is_ok())
     }
 
     fn append_text_to_sink(
@@ -4350,7 +5569,6 @@ impl XhtmlBlockStreamParser {
         sink: &mut impl XhtmlBlockSink,
         decode_entities: bool,
     ) -> Result<(), XhtmlError> {
-        let style = style_for(self.bold_depth, self.italic_depth);
         let mut previous_space = self
             .block
             .as_str()
@@ -4364,54 +5582,45 @@ impl XhtmlBlockStreamParser {
             let Some((ch, advance)) = next_text_char(rest, decode_entities) else {
                 break;
             };
-            let should_push_space = is_html_space(ch) && !previous_space;
-            let should_push_char = !is_html_space(ch);
-            if should_push_space {
-                if self.block.push(' ').is_err() {
-                    flush_sink_block_at_word_boundary(
-                        &mut self.block,
-                        self.role,
-                        style,
-                        self.align,
-                        sink,
-                        &mut self.stream_offset,
-                    )?;
-                    if self.block.push(' ').is_err() {
-                        flush_sink_block_continue(
-                            &mut self.block,
-                            self.role,
-                            style,
-                            self.align,
-                            sink,
-                            &mut self.stream_offset,
-                        )?;
-                        let _ = self.block.push(' ');
-                    }
+            if is_html_space(ch) {
+                if !previous_space {
+                    // A space always fits a block the sink has just taken.
+                    let _ = self.push_text_char(' ', sink)?;
+                    previous_space = true;
                 }
-                previous_space = true;
-            } else if should_push_char {
-                if self.block.push(ch).is_err() {
-                    flush_sink_block_at_word_boundary(
-                        &mut self.block,
-                        self.role,
-                        style,
-                        self.align,
-                        sink,
-                        &mut self.stream_offset,
-                    )?;
-                    if self.block.push(ch).is_err() {
-                        flush_sink_block_continue(
-                            &mut self.block,
-                            self.role,
-                            style,
-                            self.align,
-                            sink,
-                            &mut self.stream_offset,
-                        )?;
-                        if self.block.push(ch).is_err() {
-                            break;
-                        }
+            } else {
+                let ch = self.sup_char(ch);
+                if is_prose_invisible(ch) {
+                    if !self.push_text_char(ch, sink)? {
+                        break;
                     }
+                    cursor += advance;
+                    continue;
+                }
+                let track_decor = !self.in_heading()
+                    && self.white_space() == CssWhiteSpace::Normal
+                    && self.para_stars != PARA_STARS_NONE
+                    && (self.paragraph_open
+                        || !self
+                            .block
+                            .as_str()
+                            .chars()
+                            .any(|c| !is_html_space(c) && !is_prose_invisible(c)));
+                if track_decor && (ch == '*' || ch.is_whitespace()) {
+                    self.paragraph_open = true;
+                    if ch == '*' {
+                        let count = (self.para_stars & PARA_STARS_COUNT_MASK)
+                            .saturating_add(1)
+                            .min(3);
+                        self.para_stars = (self.para_stars & PARA_STARS_SETTLED) | count;
+                    }
+                } else {
+                    self.para_stars = PARA_STARS_NONE;
+                    self.before_text(sink)?;
+                    self.flush_deferred_star_runs(sink)?;
+                }
+                if !self.push_text_char(ch, sink)? {
+                    break;
                 }
                 previous_space = false;
             }
@@ -4420,20 +5629,144 @@ impl XhtmlBlockStreamParser {
         Ok(())
     }
 
+    /// Preformatted text. Each source line is a paragraph that takes no
+    /// indent, and wraps when it is wider than the page. With `keep_spaces`
+    /// a space that opens a line or follows another is stored as a no-break
+    /// space, which the layout neither collapses nor breaks at, and a tab is
+    /// four spaces. Without it, as under `white-space: pre-line`, spacing
+    /// inside a line collapses to one space.
+    fn append_pre_text(
+        &mut self,
+        text: &str,
+        sink: &mut impl XhtmlBlockSink,
+        decode_entities: bool,
+        keep_spaces: bool,
+    ) -> Result<(), XhtmlError> {
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let Some((ch, advance)) = next_text_char(rest, decode_entities) else {
+                break;
+            };
+            cursor += advance;
+            let after_cr = core::mem::replace(&mut self.pre_after_cr, ch == '\r');
+            match ch {
+                '\n' if after_cr => {}
+                '\r' | '\n' => self.end_pre_line(sink)?,
+                '\t' | ' ' | '\u{000C}' if !keep_spaces => {
+                    self.pre_strip_leading_newline = false;
+                    if self.pre_line_open && !self.pre_after_space {
+                        self.pre_after_space = true;
+                        let _ = self.push_text_char(' ', sink)?;
+                    }
+                }
+                '\t' => {
+                    for _ in 0..4 {
+                        self.push_pre_space(sink)?;
+                    }
+                }
+                ' ' | '\u{000C}' => self.push_pre_space(sink)?,
+                ch if ch == '\u{00AD}' || crate::text::is_dropped_layout_char(ch) => {
+                    self.pre_strip_leading_newline = false;
+                    if ch == '\u{00AD}' && self.pre_line_open && !self.pre_after_space {
+                        let _ = self.push_text_char(ch, sink)?;
+                    }
+                }
+                _ => {
+                    self.para_stars = PARA_STARS_NONE;
+                    self.before_text(sink)?;
+                    self.flush_deferred_star_runs(sink)?;
+                    self.flush_pre_leading_spaces(sink)?;
+                    self.pre_line_open = true;
+                    self.pre_strip_leading_newline = false;
+                    self.pre_after_space = false;
+                    if !self.push_text_char(self.sup_char(ch), sink)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_pre_leading_spaces(
+        &mut self,
+        sink: &mut impl XhtmlBlockSink,
+    ) -> Result<(), XhtmlError> {
+        let count = core::mem::take(&mut self.pre_leading_spaces);
+        for _ in 0..count {
+            let _ = self.push_text_char(NO_BREAK_SPACE, sink)?;
+        }
+        Ok(())
+    }
+
+    fn push_pre_space(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        self.pre_strip_leading_newline = false;
+        let after_space = self.pre_after_space;
+        self.pre_after_space = true;
+        if !self.pre_line_open {
+            self.pre_leading_spaces = self
+                .pre_leading_spaces
+                .checked_add(1)
+                .ok_or(XhtmlError::TooManyRuns)?;
+            return Ok(());
+        }
+        let ch = if after_space { NO_BREAK_SPACE } else { ' ' };
+        let _ = self.push_text_char(ch, sink)?;
+        Ok(())
+    }
+
+    /// A line break in preformatted text. The one right after an opening
+    /// `<pre>` tag is not a line, as in HTML's `<pre>`. A blank line further
+    /// in (or opening a CSS-preformatted element) is kept as a line holding
+    /// one no-break space, which the layout does not drop.
+    fn end_pre_line(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.pre_strip_leading_newline && self.block.is_empty() && self.pre_leading_spaces == 0 {
+            self.pre_strip_leading_newline = false;
+            return Ok(());
+        }
+        self.pre_strip_leading_newline = false;
+        if !self.pre_line_open {
+            self.para_stars = PARA_STARS_NONE;
+            self.before_text(sink)?;
+            self.flush_deferred_star_runs(sink)?;
+            if self.pre_leading_spaces > 0 {
+                self.flush_pre_leading_spaces(sink)?;
+            } else if self.block.is_empty() && !self.pre_after_space {
+                // A truly blank line has no characters yet; one no-break space keeps it.
+                self.deferred_star_runs_len = 0;
+                let _ = self.block.push(NO_BREAK_SPACE);
+            }
+        }
+        self.flush(sink)
+    }
+
     pub fn finish(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
         self.flush(sink)
     }
 
     fn flush(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        let was_decor =
+            self.para_stars != PARA_STARS_NONE && (self.para_stars & PARA_STARS_COUNT_MASK) == 3;
+        let had_deferred = self.has_unsettled_stars();
+        self.para_stars = 0;
+        if was_decor {
+            self.forget_margins();
+        } else if had_deferred {
+            self.before_text(sink)?;
+        }
         self.float_left_block = false;
-        flush_sink_block(
-            &mut self.block,
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            sink,
-            &mut self.stream_offset,
-        )
+        self.pre_line_open = false;
+        self.pre_leading_spaces = 0;
+        self.pre_strip_leading_newline = false;
+        self.pre_after_space = false;
+        self.paragraph_open = false;
+        let run = self.run();
+        if self.deferred_star_runs_len == 0 {
+            flush_sink_block(&mut self.block, run, sink, &mut self.stream_offset)
+        } else {
+            self.drain_deferred_star_runs(run, true, sink)
+        }
     }
 
     /// An image that joins its paragraph: the open run ends, and the image
@@ -4446,13 +5779,46 @@ impl XhtmlBlockStreamParser {
         alt: Option<&str>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
-        self.end_run_before_image(sink)?;
-        let taken = if self.float_left_block {
-            sink.push_floated_image(src, alt, self.stream_offset)?
-        } else {
-            sink.push_image(src, alt, self.stream_offset)?
+        let run = self.run();
+        let mut context = ImageContext {
+            leading_spaces: self.pre_leading_spaces,
+            mode: run.mode,
+            role: run.role,
+            style: run.style,
+            align: run.align,
+            resolved: None,
         };
+        if self.has_unsettled_stars() {
+            if let Some(taken) = sink.prepare_after_stars(src, alt, &mut context)? {
+                self.stream_offset = self.stream_offset.saturating_add(taken);
+                return Ok(());
+            }
+        }
+        self.commit_deferred_stars(sink)?;
+        self.para_stars = PARA_STARS_NONE;
+        self.end_run_before_image(sink)?;
+        let pending_break = self.pending_scene_break();
+        let (taken, visible) = sink.push_image_with_break(
+            src,
+            alt,
+            self.float_left_block,
+            self.stream_offset,
+            pending_break,
+            Some(context),
+        )?;
         self.stream_offset = self.stream_offset.saturating_add(taken);
+        if visible && taken > 0 {
+            self.finish_image_margins(pending_break);
+            self.pre_after_space = false;
+            self.pre_leading_spaces = 0;
+            if sink.wants_inline_images() {
+                self.paragraph_open = true;
+                if self.white_space() != CssWhiteSpace::Normal {
+                    self.pre_line_open = true;
+                    self.pre_strip_leading_newline = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4461,6 +5827,10 @@ impl XhtmlBlockStreamParser {
     /// one space, so the space stays before the image rather than moving
     /// after it, as it would between two styled runs.
     fn end_run_before_image(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
+        if self.white_space() == CssWhiteSpace::Pre && !self.pre_line_open && self.block.is_empty()
+        {
+            return Ok(());
+        }
         if !self.block.as_str().trim_matches(is_html_space).is_empty() {
             return self.flush_continue(sink);
         }
@@ -4468,26 +5838,70 @@ impl XhtmlBlockStreamParser {
             return Ok(());
         }
         self.block.clear();
-        push_block_at(
-            sink,
-            &mut self.stream_offset,
-            " ",
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            false,
-        )
+        let run = self.run();
+        push_run_at(sink, &mut self.stream_offset, " ", run, false)
     }
 
     fn flush_continue(&mut self, sink: &mut impl XhtmlBlockSink) -> Result<(), XhtmlError> {
-        flush_sink_block_continue(
-            &mut self.block,
-            self.role,
-            style_for(self.bold_depth, self.italic_depth),
-            self.align,
-            sink,
-            &mut self.stream_offset,
-        )
+        let run = self.run();
+        if !self.paragraph_open
+            && self.white_space() == CssWhiteSpace::Normal
+            && !self.block.is_empty()
+            && self
+                .block
+                .as_str()
+                .chars()
+                .all(|c| is_html_space(c) || is_prose_invisible(c))
+        {
+            self.block.clear();
+            return Ok(());
+        }
+        if self.white_space() == CssWhiteSpace::Pre
+            && !self.pre_line_open
+            && !self.block.is_empty()
+            && self
+                .block
+                .as_str()
+                .chars()
+                .all(|c| c == NO_BREAK_SPACE || is_html_space(c))
+        {
+            return Ok(());
+        }
+        // Preserve a space-only style run without binding ordinary words
+        // that follow a style change to the preceding word.
+        if self.white_space() == CssWhiteSpace::Pre && self.block.as_str() == " " {
+            self.block.clear();
+            return push_run_at(sink, &mut self.stream_offset, " ", run, false);
+        }
+        if self.has_unsettled_stars() {
+            let start = self.deferred_star_end();
+            let tail = &self.block.as_str()[start..];
+            if !tail.trim_matches(is_html_space).is_empty() {
+                if usize::from(self.deferred_star_runs_len) < self.deferred_star_runs.len() {
+                    self.deferred_star_runs[usize::from(self.deferred_star_runs_len)] =
+                        pack_star_run(self.block.len(), run.style);
+                    self.deferred_star_runs_len += 1;
+                    return Ok(());
+                }
+                self.commit_deferred_stars(sink)?;
+                return Ok(());
+            }
+            if !tail.is_empty() {
+                self.block.truncate(start);
+                let _ = self.block.push(' ');
+            }
+            return Ok(());
+        }
+        if self.paragraph_open
+            && !self.block.is_empty()
+            && self.block.as_str().trim_matches(is_html_space).is_empty()
+        {
+            self.block.clear();
+            let _ = self.block.push(' ');
+            return Ok(());
+        }
+        self.commit_deferred_stars(sink)?;
+        flush_sink_block_continue(&mut self.block, run, sink, &mut self.stream_offset)
     }
 
     fn skip_tag_matches(&self, tag: &str) -> bool {
@@ -4509,6 +5923,173 @@ impl XhtmlBlockStreamParser {
         }
         false
     }
+}
+
+fn media_query_applies(tokens: [&str; 2], token_count: usize, has_parens: bool) -> bool {
+    if has_parens {
+        return false;
+    }
+    match token_count {
+        1 => tokens[0].eq_ignore_ascii_case("all") || tokens[0].eq_ignore_ascii_case("screen"),
+        2 if tokens[0].eq_ignore_ascii_case("only") => {
+            tokens[1].eq_ignore_ascii_case("all") || tokens[1].eq_ignore_ascii_case("screen")
+        }
+        2 if tokens[0].eq_ignore_ascii_case("not") => {
+            let kind = tokens[1];
+            kind.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !kind.eq_ignore_ascii_case("all")
+                && !kind.eq_ignore_ascii_case("screen")
+                && !kind.eq_ignore_ascii_case("not")
+                && !kind.eq_ignore_ascii_case("only")
+                && !kind.eq_ignore_ascii_case("and")
+                && !kind.eq_ignore_ascii_case("or")
+        }
+        _ => false,
+    }
+}
+
+/// Returns whether a stylesheet's `type` attribute permits CSS loading.
+/// Omitted, empty, or `"text/css"` (ignoring MIME parameters) applies.
+fn css_type_applies(kind: Option<&str>) -> bool {
+    kind.is_none_or(|kind| {
+        let trimmed = kind.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let mime = trimmed.split(';').next().unwrap_or("").trim();
+        mime.eq_ignore_ascii_case("text/css")
+    })
+}
+
+/// Decodes XML/HTML entities in an attribute value into `out`, returning
+/// `false` if the decoded text would overflow `N` bytes.
+fn decode_attr_into<const N: usize>(raw: &str, out: &mut heapless::String<N>) -> bool {
+    out.clear();
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some((ch, advance)) = next_attr_char(&raw[cursor..]) else {
+            break;
+        };
+        if out.push(ch).is_err() {
+            out.clear();
+            return false;
+        }
+        cursor += advance;
+    }
+    true
+}
+
+/// Returns whether a stylesheet's `media` attribute applies to the reader
+/// screen. Omitted or empty/comment-only `media` applies unconditionally.
+fn media_applies(media: Option<&str>) -> bool {
+    let Some(media) = media else {
+        return true;
+    };
+    let bytes = media.as_bytes();
+    let mut i = 0usize;
+    let mut saw_comma = false;
+    let mut saw_any_content = false;
+    let mut tokens = [""; 2];
+    let mut token_count = 0usize;
+    let mut has_parens = false;
+    let mut paren_depth = 0u16;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            saw_any_content = true;
+            has_parens = true;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if let Some(ch) = media[i..].chars().next() {
+                        i += ch.len_utf8();
+                        if ch == '\r' && bytes.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                let ch = media[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+                if ch as u32 == u32::from(quote) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b',' {
+            if paren_depth > 0 {
+                i += 1;
+                continue;
+            }
+            saw_comma = true;
+            if media_query_applies(tokens, token_count, has_parens) {
+                return true;
+            }
+            token_count = 0;
+            has_parens = false;
+            i += 1;
+            continue;
+        }
+        saw_any_content = true;
+        if bytes[i] == b'(' {
+            has_parens = true;
+            paren_depth = paren_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            has_parens = true;
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if let Some(ch) = media[i..].chars().next() {
+                    if !matches!(ch, '\n' | '\r' | '\x0c') {
+                        i += ch.len_utf8();
+                    }
+                }
+                continue;
+            }
+            if bytes[i].is_ascii_whitespace()
+                || matches!(bytes[i], b',' | b'(' | b')' | b'"' | b'\'')
+                || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+            {
+                break;
+            }
+            let ch = media[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+        if token_count < tokens.len() {
+            tokens[token_count] = &media[start..i];
+        }
+        token_count += 1;
+    }
+    if !saw_comma && !saw_any_content {
+        return true;
+    }
+    media_query_applies(tokens, token_count, has_parens)
 }
 
 /// Skip-tag names are stored owned (streaming input has no stable slice
@@ -4742,8 +6323,10 @@ enum TokState {
     Text,
     Tag,
     TagQuoted(u8),
-    Comment(u8), // Consecutive trailing dashes, capped at two.
-    Cdata(u8),   // Consecutive trailing brackets, capped at two.
+    SkipLinkValue(u8),
+    Instruction(bool), // The preceding byte was '?'
+    Comment(u8),       // Consecutive trailing dashes, capped at two.
+    Cdata(u8),         // Consecutive trailing brackets, capped at two.
 }
 
 enum TokEvent<'a> {
@@ -4751,7 +6334,13 @@ enum TokEvent<'a> {
     EndTag(&'a str),
     Text(&'a str),
     Cdata(&'a str),
-    TagOverflow(&'a str),
+    MarkupBoundary,
+    TagOverflow {
+        tag: &'a str,
+        is_end: bool,
+        name_ended: bool,
+        self_closing: bool,
+    },
 }
 
 /// Longest text suffix held back at a forced mid-text flush so an HTML
@@ -4762,8 +6351,8 @@ const STREAM_ENTITY_HOLDBACK_BYTES: usize = 12;
 /// Byte-level XML tokenizer. Emits StartTag/EndTag/Text events with all
 /// content held in bounded internal buffers — never borrows from the caller's
 /// input. Comments are skipped through `-->`, including across input chunks;
-/// their quotes and markup are not parsed. PI/doctype handling remains limited
-/// to a single tag.
+/// their quotes and markup are not parsed. Processing instructions end at
+/// `?>`. Doctype handling remains limited to a single tag.
 ///
 /// Text accumulates as raw bytes: a forced flush when the buffer fills
 /// holds back incomplete UTF-8 sequences and incomplete entities, so the
@@ -4778,6 +6367,7 @@ pub struct StreamingXmlTokenizer {
     tag_buf: heapless::Vec<u8, STREAM_TAG_BUF_BYTES>,
     text_buf: heapless::Vec<u8, STREAM_TEXT_CHUNK_BYTES>,
     tag_overflow: bool,
+    tag_last_non_ws_slash: bool,
 }
 
 impl Default for StreamingXmlTokenizer {
@@ -4793,6 +6383,7 @@ impl StreamingXmlTokenizer {
             tag_buf: heapless::Vec::new(),
             text_buf: heapless::Vec::new(),
             tag_overflow: false,
+            tag_last_non_ws_slash: false,
         }
     }
 
@@ -4830,19 +6421,52 @@ impl StreamingXmlTokenizer {
         self.finish(&mut |event| parser.handle(event, sink))
     }
 
+    /// Feeds a chapter's next bytes. The caller starts each chapter with
+    /// [`CssRules::begin_chapter`] when it passes a rule table.
     pub fn feed_xhtml_blocks(
         &mut self,
         bytes: &[u8],
         parser: &mut XhtmlBlockStreamParser,
-        css: Option<&CssRules>,
+        mut css: Option<&mut CssRules<'_>>,
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.feed(bytes, &mut |event| match event {
-            TokEvent::StartTag(tag) => parser.handle_start(tag, css, sink),
-            TokEvent::EndTag(tag) => parser.handle_end(tag, sink),
-            TokEvent::Text(text) => parser.handle_text(text, sink),
-            TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
-            TokEvent::TagOverflow(_) => Ok(()),
+            TokEvent::StartTag(tag) => parser.handle_start(tag, css.as_deref_mut(), sink),
+            TokEvent::EndTag(tag) => parser.end_event(tag, css.as_deref_mut(), sink),
+            TokEvent::Text(text) => parser.text_event(text, css.as_deref_mut(), sink, true),
+            TokEvent::Cdata(text) => parser.text_event(text, css.as_deref_mut(), sink, false),
+            TokEvent::MarkupBoundary => {
+                parser.handle_markup_boundary();
+                Ok(())
+            }
+            TokEvent::TagOverflow {
+                tag,
+                is_end,
+                name_ended,
+                self_closing,
+            } => {
+                if !name_ended {
+                    return Err(XhtmlError::NestingTooDeep);
+                }
+                let name = tag
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if name.is_empty() {
+                    return Err(XhtmlError::NestingTooDeep);
+                }
+                if is_end {
+                    parser.end_event(name, css.as_deref_mut(), sink)
+                } else {
+                    parser.handle_start_tag(
+                        complete_tag_prefix(tag),
+                        self_closing,
+                        true,
+                        css.as_deref_mut(),
+                        sink,
+                    )
+                }
+            }
         })
     }
 
@@ -4852,7 +6476,10 @@ impl StreamingXmlTokenizer {
         sink: &mut impl XhtmlBlockSink,
     ) -> Result<(), XhtmlError> {
         self.finish(&mut |event| match event {
-            TokEvent::StartTag(_) | TokEvent::EndTag(_) | TokEvent::TagOverflow(_) => Ok(()),
+            TokEvent::StartTag(_)
+            | TokEvent::EndTag(_)
+            | TokEvent::MarkupBoundary
+            | TokEvent::TagOverflow { .. } => Ok(()),
             TokEvent::Text(text) => parser.handle_text(text, sink),
             TokEvent::Cdata(text) => parser.handle_cdata(text, sink),
         })?;
@@ -4882,18 +6509,32 @@ impl StreamingXmlTokenizer {
             self.flush_text(emit, true)?;
         } else if matches!(self.state, TokState::Tag | TokState::TagQuoted(_)) && self.tag_overflow
         {
-            let tag = match core::str::from_utf8(&self.tag_buf) {
+            let raw = match core::str::from_utf8(&self.tag_buf) {
                 Ok(tag) => tag,
                 Err(_) => {
                     self.drop_invalid_tag_bytes();
                     core::str::from_utf8(&self.tag_buf).unwrap_or_default()
                 }
             };
-            let tag = tag.trim();
-            if !(tag.starts_with('!') || tag.starts_with('?')) {
-                let tag = tag.strip_prefix('/').unwrap_or(tag);
+            let trimmed = raw.trim();
+            if !(trimmed.starts_with('!') || trimmed.starts_with('?')) {
+                let is_end = trimmed.starts_with('/');
+                let after_slash = raw
+                    .trim_start()
+                    .strip_prefix('/')
+                    .unwrap_or(raw.trim_start())
+                    .trim_start();
+                let name_ended = after_slash
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b'/');
+                let tag = after_slash.trim_end();
                 if !tag.is_empty() {
-                    emit(TokEvent::TagOverflow(tag))?;
+                    emit(TokEvent::TagOverflow {
+                        tag,
+                        is_end,
+                        name_ended,
+                        self_closing: false,
+                    })?;
                 }
             }
         }
@@ -4911,25 +6552,40 @@ impl StreamingXmlTokenizer {
                     self.state = TokState::Tag;
                     self.tag_buf.clear();
                     self.tag_overflow = false;
+                    self.tag_last_non_ws_slash = false;
                 } else {
                     self.push_text_byte(byte, emit)?;
                 }
             }
             TokState::Tag => {
                 if byte == b'>' {
-                    let tag = match core::str::from_utf8(&self.tag_buf) {
+                    let raw = match core::str::from_utf8(&self.tag_buf) {
                         Ok(tag) => tag,
                         Err(_) => {
                             self.drop_invalid_tag_bytes();
                             core::str::from_utf8(&self.tag_buf).unwrap_or_default()
                         }
                     };
-                    let tag = tag.trim();
+                    let tag = raw.trim();
                     if !(tag.starts_with('!') || tag.starts_with('?')) {
                         if self.tag_overflow {
-                            let tag = tag.strip_prefix('/').unwrap_or(tag);
+                            let is_end = tag.starts_with('/');
+                            let after_slash = raw
+                                .trim_start()
+                                .strip_prefix('/')
+                                .unwrap_or(raw.trim_start())
+                                .trim_start();
+                            let name_ended = after_slash
+                                .bytes()
+                                .any(|b| b.is_ascii_whitespace() || b == b'/');
+                            let tag = after_slash.trim_end();
                             if !tag.is_empty() {
-                                emit(TokEvent::TagOverflow(tag))?;
+                                emit(TokEvent::TagOverflow {
+                                    tag,
+                                    is_end,
+                                    name_ended,
+                                    self_closing: !is_end && self.tag_last_non_ws_slash,
+                                })?;
                             }
                         } else if let Some(name) = tag.strip_prefix('/') {
                             emit(TokEvent::EndTag(name.trim()))?;
@@ -4939,16 +6595,29 @@ impl StreamingXmlTokenizer {
                     }
                     self.tag_buf.clear();
                     self.tag_overflow = false;
+                    self.tag_last_non_ws_slash = false;
                     self.state = TokState::Text;
                 } else if (byte == b'"' || byte == b'\'')
                     && !matches!(self.tag_buf.first(), Some(b'!' | b'?'))
                 {
                     // Quotes in a comment or instruction are text, as in `tag_end`.
+                    let skip = self.unused_link_value();
                     self.push_tag_byte(byte);
-                    self.state = TokState::TagQuoted(byte);
+                    self.tag_last_non_ws_slash = false;
+                    self.state = if skip {
+                        TokState::SkipLinkValue(byte)
+                    } else {
+                        TokState::TagQuoted(byte)
+                    };
                 } else {
+                    if !byte.is_ascii_whitespace() {
+                        self.tag_last_non_ws_slash = byte == b'/';
+                    }
                     self.push_tag_byte(byte);
-                    if self.tag_buf.as_slice() == b"!--" {
+                    if self.tag_buf.as_slice() == b"?" {
+                        self.tag_buf.clear();
+                        self.state = TokState::Instruction(false);
+                    } else if self.tag_buf.as_slice() == b"!--" {
                         self.tag_buf.clear();
                         self.state = TokState::Comment(0);
                     } else if self.tag_buf.as_slice() == b"![CDATA[" {
@@ -4957,14 +6626,29 @@ impl StreamingXmlTokenizer {
                     }
                 }
             }
-            TokState::Comment(dashes) => {
-                self.state = if byte == b'-' {
-                    TokState::Comment((dashes + 1).min(2))
-                } else if byte == b'>' && dashes == 2 {
-                    TokState::Text
+            TokState::Instruction(after_question) => {
+                if after_question && byte == b'>' {
+                    self.state = TokState::Text;
+                    emit(TokEvent::MarkupBoundary)?;
                 } else {
-                    TokState::Comment(0)
-                };
+                    self.state = TokState::Instruction(byte == b'?');
+                }
+            }
+            TokState::SkipLinkValue(quote) => {
+                if byte == quote {
+                    self.push_tag_byte(byte);
+                    self.state = TokState::Tag;
+                }
+            }
+            TokState::Comment(dashes) => {
+                if byte == b'-' {
+                    self.state = TokState::Comment((dashes + 1).min(2));
+                } else if byte == b'>' && dashes == 2 {
+                    self.state = TokState::Text;
+                    emit(TokEvent::MarkupBoundary)?;
+                } else {
+                    self.state = TokState::Comment(0);
+                }
             }
             TokState::Cdata(brackets) => {
                 if byte == b']' {
@@ -4991,6 +6675,36 @@ impl StreamingXmlTokenizer {
             }
         }
         Ok(())
+    }
+
+    /// Keep the quotes but spend no tag buffer on unrelated link values.
+    /// A required attribute that overflows still rejects the entire link.
+    fn unused_link_value(&self) -> bool {
+        let bytes = self.tag_buf.as_slice().trim_ascii_start();
+        let name = bytes
+            .split(u8::is_ascii_whitespace)
+            .next()
+            .unwrap_or_default();
+        if !name
+            .rsplit(|&b| b == b':')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"link"))
+        {
+            return false;
+        }
+        let Some(before) = bytes.trim_ascii_end().strip_suffix(b"=") else {
+            return false;
+        };
+        let Some(attr) = before
+            .trim_ascii_end()
+            .rsplit(u8::is_ascii_whitespace)
+            .next()
+        else {
+            return false;
+        };
+        ![b"rel".as_slice(), b"href", b"type", b"media", b"disabled"]
+            .iter()
+            .any(|key| attr.eq_ignore_ascii_case(key))
     }
 
     fn push_tag_byte(&mut self, byte: u8) {
@@ -5476,24 +7190,6 @@ impl ByteStream for SliceByteStream<'_> {
     }
 }
 
-pub fn parse_css_text_align(css: &str, rules: &mut CssRules) {
-    let mut cursor = 0usize;
-    while let Some(open_rel) = css[cursor..].find('{') {
-        let selector_text = css[cursor..cursor + open_rel].trim();
-        let body_start = cursor + open_rel + 1;
-        let Some(close_rel) = css[body_start..].find('}') else {
-            break;
-        };
-        let body = &css[body_start..body_start + close_rel];
-        if let Some(align) = parse_text_align_property(body) {
-            for selector in selector_text.split(',') {
-                rules.push_text_align(selector, align);
-            }
-        }
-        cursor = body_start + close_rel + 1;
-    }
-}
-
 pub fn tag_name_is(tag: &str, expected: &str) -> bool {
     tag_local_name(tag)
         .map(|name| name.eq_ignore_ascii_case(expected))
@@ -5634,6 +7330,13 @@ fn tag_is_hidden(tag: &str) -> bool {
     has_attribute(tag, "hidden") || tag_is_hidden_from_view(tag)
 }
 
+/// [`tag_is_hidden`] without the `style` attribute, for a caller that has
+/// the element's whole style in hand.
+fn tag_is_hidden_by_attribute(tag: &str) -> bool {
+    has_attribute(tag, "hidden")
+        || attr_value(tag, "aria-hidden").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Hidden by inline style or from assistive technology, leaving out the
 /// `hidden` attribute. The navigation document reads only these: there
 /// `hidden` keeps a list out of the content flow, and a reading system's own
@@ -5672,10 +7375,30 @@ fn style_hides(tag: &str) -> bool {
 /// names and keywords match case-insensitively and through escapes (`n\one`);
 /// and a declaration CSS would drop (`display:` with no `:`) is dropped up to
 /// its `;` outside any block.
-fn style_declarations(style: &str, mut found: impl FnMut(StyleDeclaration)) {
-    let mut tokens = CssTokens {
-        input: CssInput { rest: style },
-    };
+fn style_declarations(style: &str, found: impl FnMut(StyleDeclaration)) {
+    declarations_in(
+        CssInput {
+            rest: style,
+            raw: false,
+        },
+        found,
+    );
+}
+
+/// [`style_declarations`] for a declaration block of a stylesheet, where
+/// `&` is only a character.
+fn sheet_declarations(block: &str, found: impl FnMut(StyleDeclaration)) {
+    declarations_in(
+        CssInput {
+            rest: block,
+            raw: true,
+        },
+        found,
+    );
+}
+
+fn declarations_in(input: CssInput<'_>, mut found: impl FnMut(StyleDeclaration)) {
+    let mut tokens = CssTokens { input };
     loop {
         match tokens.next() {
             None => return,
@@ -5713,8 +7436,114 @@ fn style_declarations(style: &str, mut found: impl FnMut(StyleDeclaration)) {
 enum StyleProperty {
     Display,
     Visibility,
-    /// Resets every property, these two included.
+    /// Resets every property.
     All,
+    TextAlign,
+    FontStyle,
+    FontWeight,
+    TextIndent,
+    WhiteSpace,
+    Margin,
+    MarginTop,
+    MarginBottom,
+}
+
+impl StyleProperty {
+    fn named(name: &str) -> Option<Self> {
+        const NAMES: [(&str, StyleProperty); 11] = [
+            ("display", StyleProperty::Display),
+            ("visibility", StyleProperty::Visibility),
+            ("all", StyleProperty::All),
+            ("text-align", StyleProperty::TextAlign),
+            ("font-style", StyleProperty::FontStyle),
+            ("font-weight", StyleProperty::FontWeight),
+            ("text-indent", StyleProperty::TextIndent),
+            ("white-space", StyleProperty::WhiteSpace),
+            ("margin", StyleProperty::Margin),
+            ("margin-top", StyleProperty::MarginTop),
+            ("margin-bottom", StyleProperty::MarginBottom),
+        ];
+        NAMES
+            .iter()
+            .find(|(known, _)| name.eq_ignore_ascii_case(known))
+            .map(|(_, property)| *property)
+    }
+
+    fn is_margin(self) -> bool {
+        matches!(self, Self::Margin | Self::MarginTop | Self::MarginBottom)
+    }
+
+    /// Whether the value is numbers or lengths, which the scan then keeps.
+    fn takes_numbers(self) -> bool {
+        self.is_margin() || matches!(self, Self::FontWeight | Self::TextIndent)
+    }
+}
+
+/// The most numbers a value takes (`margin: 1em 0 2em 0`).
+const STYLE_VALUE_NUMBERS: usize = 4;
+
+/// A number or length in a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CssNumber {
+    /// Thousandths, with any exponent applied before clamping to `i32`.
+    milli: i32,
+    unit: CssUnit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CssUnit {
+    None,
+    /// `em`, `rem` and `lh`: about a line each.
+    Em,
+    /// `ex` and `ch`: about half a line each.
+    Ex,
+    Px,
+    Pt,
+    Percent,
+    Other,
+    Unknown,
+}
+
+/// How much room a vertical margin leaves beside its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssMargin {
+    /// Zero or less.
+    None,
+    /// About what sets one paragraph off from the next.
+    Paragraph,
+    /// A line and a half or more, which reads as a break between scenes.
+    Scene,
+}
+
+impl CssNumber {
+    /// Whether this number is a valid CSS length (either explicit unit or `0`).
+    fn is_valid_length(self) -> bool {
+        match self.unit {
+            CssUnit::None => self.milli == 0,
+            CssUnit::Unknown => false,
+            _ => true,
+        }
+    }
+
+    /// The room a margin this long leaves. A length in a unit not read
+    /// here is a paragraph's.
+    fn margin(self) -> CssMargin {
+        let scene = match self.unit {
+            CssUnit::Em => 1_500,
+            CssUnit::Ex => 3_000,
+            CssUnit::Px => 20_000,
+            CssUnit::Pt => 15_000,
+            CssUnit::Percent => 4_000,
+            CssUnit::None | CssUnit::Other | CssUnit::Unknown => i32::MAX,
+        };
+        if self.milli <= 0 {
+            CssMargin::None
+        } else if self.milli >= scene {
+            CssMargin::Scene
+        } else {
+            CssMargin::Paragraph
+        }
+    }
 }
 
 /// The most keywords a `display` value takes (`inline flow-root list-item`).
@@ -5728,7 +7557,10 @@ enum StyleValue {
     /// Holds a substitution function (`var()`, `env()`, `attr()`, `if()`),
     /// so CSS accepts it when parsing and decides it only once substituted.
     Substituted,
-    /// Anything else, which is not a `display` or `visibility` value.
+    /// One to [`STYLE_VALUE_NUMBERS`] numbers or lengths, for a property
+    /// that takes them. A margin's `auto` is a zero here.
+    Numbers(heapless::Vec<CssNumber, STYLE_VALUE_NUMBERS>),
+    /// Anything else, which no property read here takes.
     Other,
 }
 
@@ -5816,82 +7648,272 @@ fn display_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
 /// Whether an `all` value hides, or `None` when CSS does not accept it. It
 /// takes only a CSS-wide keyword, and each leaves `display` and `visibility`
 /// showing the element: `initial` and `unset` give `inline` and `visible`,
-/// and `inherit` or `revert` take the parent's or the user agent's values,
-/// which show it as far as this reader can tell.
-fn all_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
-    let [word] = words else {
-        return None;
-    };
-    css_wide_keyword(word).then_some(false)
-}
-
-/// Whether a `visibility` value hides, or `None` when CSS does not accept it.
-fn visibility_hides(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<bool> {
+/// Whether a `visibility` value hides (`Some(true)`), shows (`Some(false)`),
+/// inherits/resets (`None`), or outer `None` when CSS does not accept it.
+fn visibility_value(words: &[heapless::String<STYLE_WORD_BYTES>]) -> Option<Option<bool>> {
     let [word] = words else {
         return None;
     };
     match word.as_str() {
-        "hidden" | "collapse" => Some(true),
-        "visible" => Some(false),
-        word => css_wide_keyword(word).then_some(false),
+        "hidden" | "collapse" => Some(Some(true)),
+        "visible" | "initial" => Some(Some(false)),
+        word => css_wide_keyword(word).then_some(None),
     }
 }
 
-/// One property's winners so far: whether its last valid declaration hides,
+/// One property's winners so far: the value of its last valid declaration,
 /// and the same for its last valid `!important` one.
-#[derive(Clone, Copy, Default)]
-struct StyleWinner {
-    normal: Option<bool>,
-    important: Option<bool>,
+#[derive(Clone, Copy)]
+struct Winner<T> {
+    normal: Option<T>,
+    important: Option<T>,
 }
 
-impl StyleWinner {
-    fn hides(self) -> bool {
-        self.important.or(self.normal).unwrap_or(false)
+impl<T> Default for Winner<T> {
+    fn default() -> Self {
+        Self {
+            normal: None,
+            important: None,
+        }
     }
 }
 
+impl<T: Copy> Winner<T> {
+    fn set(&mut self, important: bool, value: T) {
+        if important {
+            self.important = Some(value);
+        } else {
+            self.normal = Some(value);
+        }
+    }
+
+    fn get(self) -> Option<T> {
+        self.important.or(self.normal)
+    }
+
+    fn settled(self) -> Option<(T, bool)> {
+        self.important
+            .map(|value| (value, true))
+            .or_else(|| self.normal.map(|value| (value, false)))
+    }
+}
+
+/// How an element's text keeps the white space of its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssWhiteSpace {
+    /// Runs of white space collapse and lines wrap.
+    Normal,
+    /// Line breaks and spaces are kept (`pre`, `pre-wrap`, `break-spaces`).
+    Pre,
+    /// Line breaks are kept and spaces collapse (`pre-line`).
+    PreLine,
+}
+
+/// The declarations of one block, settled property by property. A winner of
+/// `Some(None)` is a declaration CSS keeps whose value this reader cannot
+/// know (a CSS-wide keyword, or a substitution): it unsets the property.
 #[derive(Default)]
 struct StyleCascade {
-    display: StyleWinner,
-    visibility: StyleWinner,
+    display: Winner<bool>,
+    visibility: Winner<Option<bool>>,
+    align: Winner<Option<TextAlign>>,
+    italic: Winner<Option<bool>>,
+    bold: Winner<Option<bool>>,
+    unindented: Winner<Option<bool>>,
+    white_space: Winner<Option<CssWhiteSpace>>,
+    margin_before: Winner<Option<CssMargin>>,
+    margin_after: Winner<Option<CssMargin>>,
+}
+
+/// A one-keyword value: `known` maps the keyword, and a CSS-wide keyword is
+/// kept as unknown. `None` when CSS drops the declaration.
+fn keyword_value<T>(
+    words: &[heapless::String<STYLE_WORD_BYTES>],
+    known: impl Fn(&str) -> Option<T>,
+) -> Option<Option<T>> {
+    let [word] = words else {
+        return None;
+    };
+    match known(word.as_str()) {
+        Some(value) => Some(Some(value)),
+        None => css_wide_keyword(word).then_some(None),
+    }
+}
+
+fn text_align_keyword(word: &str) -> Option<TextAlign> {
+    match word {
+        "left" | "start" => Some(TextAlign::Left),
+        "right" | "end" => Some(TextAlign::Right),
+        "center" => Some(TextAlign::Center),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
+    }
+}
+
+fn font_style_keyword(word: &str) -> Option<bool> {
+    match word {
+        "italic" | "oblique" => Some(true),
+        "normal" => Some(false),
+        _ => None,
+    }
+}
+
+fn font_weight_keyword(word: &str) -> Option<bool> {
+    match word {
+        "bold" | "bolder" => Some(true),
+        "normal" | "lighter" => Some(false),
+        _ => None,
+    }
+}
+
+fn white_space_keyword(word: &str) -> Option<CssWhiteSpace> {
+    match word {
+        "normal" | "nowrap" => Some(CssWhiteSpace::Normal),
+        "pre" | "pre-wrap" | "break-spaces" => Some(CssWhiteSpace::Pre),
+        "pre-line" => Some(CssWhiteSpace::PreLine),
+        _ => None,
+    }
+}
+
+/// A declaration's value: unknown when it holds a substitution, which CSS
+/// keeps and resolves later, and else what `read` makes of it.
+fn declared<T>(substituted: bool, read: impl FnOnce() -> Option<Option<T>>) -> Option<Option<T>> {
+    if substituted {
+        Some(None)
+    } else {
+        read()
+    }
 }
 
 impl StyleCascade {
     fn apply(&mut self, declaration: &StyleDeclaration) {
-        let hides = match &declaration.value {
-            // Unresolved here. Showing the element is the safer guess: hiding
-            // would drop text a reader may need.
-            StyleValue::Substituted => Some(false),
-            StyleValue::Keywords(words) => match declaration.property {
-                StyleProperty::Display => display_hides(words),
-                StyleProperty::Visibility => visibility_hides(words),
-                StyleProperty::All => all_hides(words),
-            },
-            StyleValue::Other => None,
+        let important = declaration.important;
+        let words = match &declaration.value {
+            StyleValue::Keywords(words) => words.as_slice(),
+            _ => &[],
         };
-        let Some(hides) = hides else {
-            return;
+        let numbers = match &declaration.value {
+            StyleValue::Numbers(numbers) => numbers.as_slice(),
+            _ => &[],
         };
-        let set = |winner: &mut StyleWinner| {
-            if declaration.important {
-                winner.important = Some(hides);
-            } else {
-                winner.normal = Some(hides);
-            }
-        };
+        let substituted = declaration.value == StyleValue::Substituted;
+        // A CSS-wide keyword alone, which every property takes.
+        let wide = || keyword_value::<bool>(words, |_| None);
         match declaration.property {
-            StyleProperty::Display => set(&mut self.display),
-            StyleProperty::Visibility => set(&mut self.visibility),
+            // An unknown `display` or `visibility` shows the element, the
+            // safer guess: hiding would drop text a reader may need.
+            StyleProperty::Display => {
+                if let Some(hides) = declared(substituted, || display_hides(words).map(Some)) {
+                    self.display.set(important, hides.unwrap_or(false));
+                }
+            }
+            StyleProperty::Visibility => {
+                if let Some(vis) = declared(substituted, || visibility_value(words)) {
+                    self.visibility.set(important, vis);
+                }
+            }
             StyleProperty::All => {
-                set(&mut self.display);
-                set(&mut self.visibility);
+                if let Some(vis) = declared(substituted, || {
+                    let [word] = words else {
+                        return None;
+                    };
+                    if word.as_str() == "initial" {
+                        Some(Some(false))
+                    } else {
+                        css_wide_keyword(word).then_some(None)
+                    }
+                }) {
+                    self.display.set(important, false);
+                    self.visibility.set(important, vis);
+                    self.align.set(important, None);
+                    self.italic.set(important, None);
+                    self.bold.set(important, None);
+                    self.unindented.set(important, None);
+                    self.white_space.set(important, None);
+                    self.margin_before.set(important, None);
+                    self.margin_after.set(important, None);
+                }
+            }
+            StyleProperty::TextAlign => {
+                let align = declared(substituted, || keyword_value(words, text_align_keyword));
+                if let Some(align) = align {
+                    self.align.set(important, align);
+                }
+            }
+            StyleProperty::FontStyle => {
+                let italic = declared(substituted, || keyword_value(words, font_style_keyword));
+                if let Some(italic) = italic {
+                    self.italic.set(important, italic);
+                }
+            }
+            StyleProperty::FontWeight => {
+                let bold = declared(substituted, || match numbers {
+                    // A weight is a plain number from 1 to 1000.
+                    [weight] => (weight.unit == CssUnit::None
+                        && (1_000..=1_000_000).contains(&weight.milli))
+                    .then_some(Some(weight.milli >= 600_000)),
+                    _ => keyword_value(words, font_weight_keyword),
+                });
+                if let Some(bold) = bold {
+                    self.bold.set(important, bold);
+                }
+            }
+            StyleProperty::TextIndent => {
+                let unindented = declared(substituted, || match numbers {
+                    // A hanging first line is nearer to none than to the
+                    // reader's own indent.
+                    [indent] if indent.is_valid_length() => Some(Some(indent.milli <= 0)),
+                    _ => wide(),
+                });
+                if let Some(unindented) = unindented {
+                    self.unindented.set(important, unindented);
+                }
+            }
+            StyleProperty::WhiteSpace => {
+                let space = declared(substituted, || keyword_value(words, white_space_keyword));
+                if let Some(space) = space {
+                    self.white_space.set(important, space);
+                }
+            }
+            StyleProperty::MarginTop | StyleProperty::MarginBottom => {
+                let gap = declared(substituted, || match numbers {
+                    [margin] if margin.is_valid_length() => Some(Some(margin.margin())),
+                    _ => keyword_value(words, |_| None),
+                });
+                if let Some(gap) = gap {
+                    if declaration.property == StyleProperty::MarginTop {
+                        self.margin_before.set(important, gap);
+                    } else {
+                        self.margin_after.set(important, gap);
+                    }
+                }
+            }
+            StyleProperty::Margin => {
+                // Top, then right, bottom and left, each defaulting to the
+                // side across from it.
+                let sides = declared(substituted, || match numbers {
+                    [all] | [all, _] if numbers.iter().all(|n| n.is_valid_length()) => {
+                        Some(Some((*all, *all)))
+                    }
+                    [top, _, bottom] | [top, _, bottom, _]
+                        if numbers.iter().all(|n| n.is_valid_length()) =>
+                    {
+                        Some(Some((*top, *bottom)))
+                    }
+                    _ => keyword_value(words, |_| None),
+                });
+                if let Some(sides) = sides {
+                    self.margin_before
+                        .set(important, sides.map(|(top, _)| top.margin()));
+                    self.margin_after
+                        .set(important, sides.map(|(_, bottom)| bottom.margin()));
+                }
             }
         }
     }
 
     fn hides(&self) -> bool {
-        self.display.hides() || self.visibility.hides()
+        self.display.get().unwrap_or(false) || self.visibility.get().flatten().unwrap_or(false)
     }
 }
 
@@ -5901,10 +7923,13 @@ impl StyleCascade {
 #[derive(Default)]
 struct StyleValueScan {
     words: heapless::Vec<heapless::String<STYLE_WORD_BYTES>, STYLE_VALUE_WORDS>,
+    numbers: heapless::Vec<CssNumber, STYLE_VALUE_NUMBERS>,
     other: bool,
     substituted: bool,
     /// 1 after a `!`, 2 after `! important`.
     priority: u8,
+    /// The value is a margin's, where `auto` is a length of zero.
+    margin: bool,
 }
 
 impl StyleValueScan {
@@ -5936,6 +7961,13 @@ impl StyleValueScan {
             self.other = true;
             return;
         };
+        if self.margin && word.eq_ignore_ascii_case("auto") {
+            self.push_number(CssNumber {
+                milli: 0,
+                unit: CssUnit::None,
+            });
+            return;
+        }
         let mut lower = heapless::String::new();
         for ch in word.chars() {
             // Same capacity, and lowercasing ASCII keeps every length.
@@ -5951,6 +7983,17 @@ impl StyleValueScan {
         self.other = true;
     }
 
+    fn number(&mut self, number: CssNumber) {
+        self.settle_priority();
+        self.push_number(number);
+    }
+
+    fn push_number(&mut self, number: CssNumber) {
+        if self.numbers.push(number).is_err() {
+            self.other = true;
+        }
+    }
+
     fn finish(mut self, property: StyleProperty) -> StyleDeclaration {
         let important = self.priority == 2;
         if self.priority == 1 {
@@ -5958,8 +8001,14 @@ impl StyleValueScan {
         }
         let value = if self.substituted {
             StyleValue::Substituted
-        } else if self.other || self.words.is_empty() {
+        } else if self.other || (self.words.is_empty() == self.numbers.is_empty()) {
             StyleValue::Other
+        } else if self.words.is_empty() {
+            if property.takes_numbers() {
+                StyleValue::Numbers(self.numbers)
+            } else {
+                StyleValue::Other
+            }
         } else {
             StyleValue::Keywords(self.words)
         };
@@ -5993,6 +8042,7 @@ enum CssToken {
     Colon,
     Semicolon,
     Bang,
+    Number(CssNumber),
     /// `(`, `[` or `{`.
     Open(char),
     Close(char),
@@ -6006,22 +8056,19 @@ enum CssToken {
 #[derive(Clone)]
 struct CssInput<'a> {
     rest: &'a str,
+    /// The text of a stylesheet, where an entity is not decoded.
+    raw: bool,
 }
 
 impl CssInput<'_> {
     fn decoded(&mut self) -> Option<char> {
-        // `decode_html_entity` reads `&nbsp;` as a space for text, but CSS
-        // takes U+00A0 as a name character: `none&nbsp;` is no `none`.
-        let (ch, advance) = if self.rest.starts_with("&nbsp;") {
-            ('\u{a0}', "&nbsp;".len())
-        } else if let Some(decoded) = decode_html_entity(self.rest) {
-            (
-                decoded,
-                self.rest.find(';').map(|index| index + 1).unwrap_or(1),
-            )
-        } else {
+        // `next_css_char` keeps `&nbsp;`, `&ensp;`, `&emsp;` and `&thinsp;` as
+        // their Unicode characters instead of collapsing them into CSS whitespace.
+        let (ch, advance) = if self.raw {
             let ch = self.rest.chars().next()?;
             (ch, ch.len_utf8())
+        } else {
+            next_css_char(self.rest)?
         };
         self.rest = &self.rest[advance..];
         Some(ch)
@@ -6140,14 +8187,8 @@ impl CssTokens<'_> {
                 }
                 CssToken::Other
             }
-            ch if ch.is_ascii_digit() => {
-                self.number();
-                CssToken::Other
-            }
-            '+' | '-' | '.' if self.starts_number(ch) => {
-                self.number();
-                CssToken::Other
-            }
+            ch if ch.is_ascii_digit() => CssToken::Number(self.number(ch)),
+            '+' | '-' | '.' if self.starts_number(ch) => CssToken::Number(self.number(ch)),
             ch => {
                 let (second, third) = self.input.peek2();
                 if css_starts_ident(Some(ch), second, third) {
@@ -6322,42 +8363,164 @@ impl CssTokens<'_> {
         }
     }
 
-    fn number(&mut self) {
-        let digits = |input: &mut CssInput<'_>| {
-            while input.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                input.next();
-            }
-        };
-        digits(&mut self.input);
-        if let (Some('.'), Some(ch)) = self.input.peek2() {
-            if ch.is_ascii_digit() {
-                self.input.next();
-                digits(&mut self.input);
+    /// The rest of a number whose first character, `first`, is consumed:
+    /// its value in thousandths and its unit.
+    fn number(&mut self, first: char) -> CssNumber {
+        const MAX_SIG_DIGITS: u8 = 18;
+        let negative = first == '-';
+        let mut mantissa = 0u64;
+        let mut sig_digits = 0u8;
+        let mut dec_exp = 0i32;
+        let mut in_fraction = first == '.';
+        if let Some(digit) = first.to_digit(10) {
+            if digit != 0 {
+                mantissa = u64::from(digit);
+                sig_digits = 1;
             }
         }
+        loop {
+            match self.input.peek2() {
+                (Some(ch), _) if ch.is_ascii_digit() => {
+                    let digit = ch.to_digit(10).unwrap_or(0);
+                    if !in_fraction {
+                        if sig_digits == 0 {
+                            if digit != 0 {
+                                mantissa = u64::from(digit);
+                                sig_digits = 1;
+                            }
+                        } else if sig_digits < MAX_SIG_DIGITS {
+                            mantissa = mantissa * 10 + u64::from(digit);
+                            sig_digits += 1;
+                        } else {
+                            dec_exp = dec_exp.saturating_add(1);
+                        }
+                    } else if sig_digits == 0 {
+                        dec_exp = dec_exp.saturating_sub(1);
+                        if digit != 0 {
+                            mantissa = u64::from(digit);
+                            sig_digits = 1;
+                        }
+                    } else if sig_digits < MAX_SIG_DIGITS {
+                        mantissa = mantissa * 10 + u64::from(digit);
+                        sig_digits += 1;
+                        dec_exp = dec_exp.saturating_sub(1);
+                    }
+                }
+                (Some('.'), Some(ch)) if !in_fraction && ch.is_ascii_digit() => {
+                    in_fraction = true;
+                }
+                _ => break,
+            }
+            self.input.next();
+        }
+        let mut exponent = false;
+        let mut exp_neg = false;
+        let mut exp_val = 0i32;
         let mut ahead = self.input.clone();
         if matches!(ahead.next(), Some('e' | 'E')) {
             let (sign, digit) = ahead.peek2();
-            let exponent = match sign {
+            exponent = match sign {
                 Some('+' | '-') => digit.is_some_and(|ch| ch.is_ascii_digit()),
                 Some(ch) => ch.is_ascii_digit(),
                 None => false,
             };
             if exponent {
+                exp_neg = sign == Some('-');
                 if matches!(sign, Some('+' | '-')) {
                     ahead.next();
                 }
                 self.input = ahead;
-                digits(&mut self.input);
+                while let Some(ch) = self.input.peek().filter(|ch| ch.is_ascii_digit()) {
+                    exp_val = exp_val
+                        .saturating_mul(10)
+                        .saturating_add(ch.to_digit(10).unwrap_or(0) as i32);
+                    self.input.next();
+                }
             }
         }
+        let milli = if mantissa == 0 {
+            0
+        } else {
+            let signed_exp = if exponent {
+                if exp_neg {
+                    exp_val.saturating_neg()
+                } else {
+                    exp_val
+                }
+            } else {
+                0
+            };
+            let milli_exp = dec_exp.saturating_add(signed_exp).saturating_add(3);
+            let mag = if milli_exp >= 0 {
+                if milli_exp > 10 {
+                    u64::MAX
+                } else {
+                    let mut scaled = mantissa;
+                    for _ in 0..milli_exp {
+                        scaled = scaled.saturating_mul(10);
+                    }
+                    scaled
+                }
+            } else {
+                let shift = milli_exp.saturating_neg();
+                if shift >= 20 {
+                    1
+                } else {
+                    let mut scaled = mantissa;
+                    for _ in 0..shift {
+                        scaled /= 10;
+                    }
+                    scaled.max(1)
+                }
+            };
+            if negative {
+                let capped = mag.min(i64::from(i32::MAX) as u64 + 1);
+                -(capped as i64) as i32
+            } else {
+                mag.min(i32::MAX as u64) as i32
+            }
+        };
         let (first, second) = self.input.peek2();
         let third = self.input.clone().nth(2);
-        if css_starts_ident(first, second, third) {
-            self.name(None);
+        let mut unit = if css_starts_ident(first, second, third) {
+            let mut word: CssWord = Some(heapless::String::new());
+            self.name(Some(&mut word));
+            let named = |names: &[&str]| {
+                word.as_deref()
+                    .is_some_and(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+            };
+            if named(&["em", "rem", "lh"]) {
+                CssUnit::Em
+            } else if named(&["ex", "ch"]) {
+                CssUnit::Ex
+            } else if named(&["px"]) {
+                CssUnit::Px
+            } else if named(&["pt"]) {
+                CssUnit::Pt
+            } else if named(&[
+                "cm", "mm", "q", "in", "pc", "ic", "cap", "rlh", "rex", "rch", "ric", "rcap", "vw",
+                "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax",
+                "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin",
+                "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+            ]) {
+                CssUnit::Other
+            } else {
+                CssUnit::Unknown
+            }
         } else if first == Some('%') {
             self.input.next();
+            CssUnit::Percent
+        } else {
+            CssUnit::None
+        };
+        if exponent {
+            unit = match unit {
+                CssUnit::None if milli == 0 => CssUnit::None,
+                CssUnit::None | CssUnit::Unknown => CssUnit::Unknown,
+                other => other,
+            };
         }
+        CssNumber { milli, unit }
     }
 
     fn next_non_space(&mut self) -> Option<CssToken> {
@@ -6430,28 +8593,26 @@ impl CssTokens<'_> {
     }
 
     /// The rest of a declaration named `name`, consumed through its `;`: the
-    /// declaration, when it is a `display`, `visibility` or `all` one CSS
-    /// keeps.
+    /// declaration, when it is of a [`StyleProperty`] and CSS keeps it.
     fn declaration(&mut self, name: CssWord) -> Option<StyleDeclaration> {
-        let property = match name.as_deref() {
-            Some(name) if name.eq_ignore_ascii_case("display") => StyleProperty::Display,
-            Some(name) if name.eq_ignore_ascii_case("visibility") => StyleProperty::Visibility,
-            Some(name) if name.eq_ignore_ascii_case("all") => StyleProperty::All,
-            _ => {
-                self.drop_declaration(Some(CssToken::Other));
-                return None;
-            }
+        let Some(property) = name.as_deref().and_then(StyleProperty::named) else {
+            self.drop_declaration(Some(CssToken::Other));
+            return None;
         };
         let token = self.next_non_space();
         if !matches!(token, Some(CssToken::Colon)) {
             self.drop_declaration(token);
             return None;
         }
-        let mut value = StyleValueScan::default();
+        let mut value = StyleValueScan {
+            margin: property.is_margin(),
+            ..StyleValueScan::default()
+        };
         loop {
             match self.next_non_space() {
                 None | Some(CssToken::Semicolon) => return Some(value.finish(property)),
                 Some(CssToken::Bang) => value.bang(),
+                Some(CssToken::Number(number)) => value.number(number),
                 Some(CssToken::Ident(word)) => value.ident(word),
                 Some(CssToken::Function(name)) => {
                     value.other();
@@ -6522,6 +8683,68 @@ fn has_attribute(tag: &str, name: &str) -> bool {
     }
 }
 
+/// Returns the prefix of an overflowing start tag containing only complete
+/// attributes, stopping before any attribute cut off at the buffer boundary.
+fn complete_tag_prefix(tag: &str) -> &str {
+    let bytes = tag.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'/' {
+        at += 1;
+    }
+    let mut complete_end = at;
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        let start = at;
+        while at < bytes.len() && is_attr_name_byte(bytes[at]) {
+            at += 1;
+        }
+        if at == start {
+            at += 1;
+            continue;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at < bytes.len() && bytes[at] == b'=' {
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at >= bytes.len() {
+                break;
+            }
+            if bytes[at] == b'"' || bytes[at] == b'\'' {
+                let quote = bytes[at];
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1;
+                }
+                if at >= bytes.len() {
+                    break;
+                }
+                at += 1;
+            } else {
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                if at >= bytes.len() {
+                    break;
+                }
+            }
+        }
+        complete_end = at;
+    }
+    &tag[..complete_end]
+}
+
 fn tag_is_pagebreak(tag: &str) -> bool {
     tag_contains_class_word(tag, "pagebreak")
         || tag_contains_class_word(tag, "pagenum")
@@ -6571,75 +8794,113 @@ fn tag_is_void(tag: &str) -> bool {
 fn tag_is_italic(tag: &str) -> bool {
     tag_name_is(tag, "em")
         || tag_name_is(tag, "i")
+        || tag_name_is(tag, "cite")
         || tag_name_is(tag, "code")
         || tag_name_is(tag, "tt")
         || tag_name_is(tag, "kbd")
         || tag_name_is(tag, "samp")
 }
 
-fn block_align_for_tag(tag: &str, css: Option<&CssRules>) -> Option<TextAlign> {
-    if tag_contains_attr_value(tag, "align", "center")
-        || tag_contains_class_word(tag, "center")
-        || tag_contains_class_word(tag, "centered")
-        || tag_contains_class_word(tag, "title")
-        || tag_contains_style_value(tag, "text-align", "center")
-    {
-        Some(TextAlign::Center)
-    } else {
-        css.and_then(|rules| rules.alignment_for(tag))
-    }
-}
-
-fn table_align_for_tag(tag: &str, css: Option<&CssRules>) -> Option<TextAlign> {
-    if tag_contains_style_value(tag, "margin-left", "auto")
-        && tag_contains_style_value(tag, "margin-right", "auto")
-    {
-        Some(TextAlign::Center)
-    } else {
-        block_align_for_tag(tag, css)
-    }
-}
-
-fn current_table_align(stack: &[TextAlign; 4], depth: usize) -> Option<TextAlign> {
-    if depth == 0 {
-        None
-    } else {
-        Some(stack[depth.min(stack.len()) - 1])
-    }
-}
-
-fn selector_is_supported(selector: &str) -> bool {
-    !selector.is_empty()
-        && !selector
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(*byte, b'+' | b'>' | b'[' | b':' | b'#' | b'~' | b'*' | b' '))
-}
-
-fn parse_text_align_property(body: &str) -> Option<TextAlign> {
-    for declaration in body.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("text-align") {
-            continue;
+/// Feeds the text of a `<style>` element outside a CDATA section, where an
+/// entity stands for its character: a serializer may write `>` as `&gt;`.
+fn feed_style_text(css: &mut CssRules<'_>, text: &str) {
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        css.feed(&rest.as_bytes()[..amp]);
+        let tail = &rest[amp..];
+        match next_css_char(tail) {
+            Some((ch, advance)) if advance > 1 => {
+                css.feed(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                rest = &tail[advance..];
+            }
+            _ => {
+                css.feed(b"&");
+                rest = &tail[1..];
+            }
         }
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("center") {
-            return Some(TextAlign::Center);
+    }
+    css.feed(rest.as_bytes());
+}
+
+fn inline_style(tag: &str) -> CssStyle {
+    let Some(style) = attr_value(tag, "style") else {
+        return CssStyle::default();
+    };
+    let mut cascade = StyleCascade::default();
+    style_declarations(style, |declaration| cascade.apply(&declaration));
+    css::cascade_style(&cascade)
+}
+
+/// What the book's stylesheets and the element's own `style` attribute say
+/// of the element `tag` opens. The attribute goes over the stylesheets.
+fn element_style(tag: &str, css: Option<&CssRules<'_>>) -> CssStyle {
+    let sheet = css.map(|rules| rules.style_for(tag)).unwrap_or_default();
+    sheet.overlay(inline_style(tag))
+}
+
+/// [`element_style`] for potentially truncated overflowing start tags.
+/// When `from_overflow` is true, any hiding declaration (`display: none` or
+/// `visibility: hidden`) is retained only if a truncated `class` or `style`
+/// attribute could not have overridden it.
+fn element_style_for(tag: &str, css: Option<&CssRules<'_>>, from_overflow: bool) -> CssStyle {
+    if !from_overflow {
+        return element_style(tag, css);
+    }
+    let sheet = css.map(|rules| rules.style_for(tag)).unwrap_or_default();
+    let inline = inline_style(tag);
+    let mut style = sheet.overlay(inline);
+    let has_style = has_attribute(tag, "style");
+    let has_class = has_attribute(tag, "class");
+    if style.display_none() {
+        let keep = has_style
+            && (has_class
+                || (inline.display_none()
+                    && (inline.display_important()
+                        || !css.is_some_and(|rules| {
+                            rules.possible_class_override(tag, CssStyle::has_important_display_show)
+                        }))));
+        if !keep {
+            style.clear_display();
         }
-        if value.eq_ignore_ascii_case("left")
-            || value.eq_ignore_ascii_case("right")
-            || value.eq_ignore_ascii_case("start")
-            || value.eq_ignore_ascii_case("end")
+    }
+    if style.visibility() == Some(true) {
+        let keep = has_style
+            && (has_class
+                || (inline.visibility() == Some(true)
+                    && (inline.visibility_important()
+                        || !css.is_some_and(|rules| {
+                            rules.possible_class_override(
+                                tag,
+                                CssStyle::has_important_visibility_show,
+                            )
+                        }))));
+        if !keep {
+            style.clear_visibility();
+        }
+    }
+    style
+}
+
+fn block_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
+    style.align().or_else(|| {
+        (tag_contains_attr_value(tag, "align", "center")
+            || tag_contains_class_word(tag, "center")
+            || tag_contains_class_word(tag, "centered")
+            || tag_contains_class_word(tag, "title"))
+        .then_some(TextAlign::Center)
+    })
+}
+
+fn table_align_for_tag(tag: &str, style: CssStyle) -> Option<TextAlign> {
+    style.align().or_else(|| {
+        if tag_contains_style_value(tag, "margin-left", "auto")
+            && tag_contains_style_value(tag, "margin-right", "auto")
         {
-            return Some(TextAlign::Left);
+            Some(TextAlign::Center)
+        } else {
+            block_align_for_tag(tag, style)
         }
-        if value.eq_ignore_ascii_case("justify") {
-            return Some(TextAlign::Justify);
-        }
-    }
-    None
+    })
 }
 
 fn tag_contains_attr_value(tag: &str, attr: &str, value: &str) -> bool {
@@ -6751,6 +9012,17 @@ fn append_text_until_full<const N: usize>(out: &mut heapless::String<N>, text: &
     append_owned_text_until_full_inner(out, text, false)
 }
 
+fn append_literal_until_full<const N: usize>(out: &mut heapless::String<N>, text: &str) -> usize {
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        if out.push(ch).is_err() {
+            break;
+        }
+        used = index + ch.len_utf8();
+    }
+    used
+}
+
 fn is_leading_punctuation_char(ch: char) -> bool {
     matches!(
         ch,
@@ -6771,16 +9043,60 @@ fn push_block_at(
     align: TextAlign,
     paragraph_end: bool,
 ) -> Result<(), XhtmlError> {
-    sink.push_block(text, role, style, align, paragraph_end, *offset)?;
+    push_run_at(
+        sink,
+        offset,
+        text,
+        BlockRun::indented(role, style, align),
+        paragraph_end,
+    )
+}
+
+/// What every block of one run shares: its role, style and alignment, and
+/// whether its paragraph takes the first-line indent.
+#[derive(Clone, Copy)]
+struct BlockRun {
+    role: TextRole,
+    style: FontStyle,
+    align: TextAlign,
+    mode: TextMode,
+}
+
+impl BlockRun {
+    const fn indented(role: TextRole, style: FontStyle, align: TextAlign) -> Self {
+        Self {
+            role,
+            style,
+            align,
+            mode: TextMode::Prose,
+        }
+    }
+}
+
+/// [`push_block_at`] for a run that may be unindented.
+fn push_run_at(
+    sink: &mut impl XhtmlBlockSink,
+    offset: &mut u32,
+    text: &str,
+    run: BlockRun,
+    paragraph_end: bool,
+) -> Result<(), XhtmlError> {
+    sink.push_text_run(
+        text,
+        run.role,
+        run.style,
+        run.align,
+        paragraph_end,
+        run.mode,
+        *offset,
+    )?;
     *offset = offset.saturating_add(crate::anchor::block_stream_len(text.len()));
     Ok(())
 }
 
 fn flush_sink_block_at_word_boundary<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
@@ -6800,7 +9116,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
     let Some(split) = split else {
         // No such break in the block: it goes out whole, and the text after
         // it continues the same paragraph.
-        return flush_sink_block_continue(block, role, style, align, sink, offset);
+        return flush_sink_block_continue(block, run, sink, offset);
     };
     let carry_start = block.as_str()[split..]
         .char_indices()
@@ -6813,7 +9129,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
     let _ = emit.push_str(block.as_str()[..split].trim_end_matches(is_html_space));
     let _ = emit.push(' ');
     if !emit.is_empty() {
-        push_block_at(sink, offset, emit.as_str(), role, style, align, false)?;
+        push_run_at(sink, offset, emit.as_str(), run, false)?;
     }
     *block = carry;
     Ok(())
@@ -6821,9 +9137,7 @@ fn flush_sink_block_at_word_boundary<const N: usize>(
 
 fn flush_sink_block_continue<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
@@ -6831,7 +9145,7 @@ fn flush_sink_block_continue<const N: usize>(
         block.clear();
         return Ok(());
     }
-    let result = push_block_at(sink, offset, block.as_str(), role, style, align, false);
+    let result = push_run_at(sink, offset, block.as_str(), run, false);
     block.clear();
     result
 }
@@ -6847,13 +9161,19 @@ fn append_list_marker<const N: usize>(
     counts: &mut [u16; 8],
     kinds: &[ListKind; 8],
     depth: usize,
+    emit: bool,
 ) {
     if depth == 0 {
-        append_owned_text(out, "- ");
+        if emit {
+            append_owned_text(out, "- ");
+        }
         return;
     }
     let index = depth - 1;
     counts[index] = counts[index].saturating_add(1);
+    if !emit {
+        return;
+    }
     match kinds[index] {
         ListKind::Unordered => append_owned_text(out, "- "),
         ListKind::Ordered => {
@@ -6896,17 +9216,15 @@ fn append_u16<const N: usize>(out: &mut heapless::String<N>, value: u16) {
 
 fn flush_sink_block<const N: usize>(
     block: &mut heapless::String<N>,
-    role: TextRole,
-    style: FontStyle,
-    align: TextAlign,
+    run: BlockRun,
     sink: &mut impl XhtmlBlockSink,
     offset: &mut u32,
 ) -> Result<(), XhtmlError> {
     if block.as_str().trim_matches(is_html_space).is_empty() {
         block.clear();
-        return push_block_at(sink, offset, "", role, style, align, true);
+        return push_run_at(sink, offset, "", run, true);
     }
-    let result = push_block_at(sink, offset, block.as_str(), role, style, align, true);
+    let result = push_run_at(sink, offset, block.as_str(), run, true);
     block.clear();
     result
 }
@@ -6916,6 +9234,10 @@ fn flush_sink_block<const N: usize>(
 /// stays bound across wraps and leading `&nbsp;` indents are preserved.
 fn is_html_space(ch: char) -> bool {
     ch.is_ascii_whitespace()
+}
+
+fn is_prose_invisible(ch: char) -> bool {
+    ch == '\u{00AD}' || ch == '\u{3000}' || crate::text::is_dropped_layout_char(ch)
 }
 
 /// Decode the HTML entity at the start of `input` (`&amp;`, `&#x2014;`, ...).
@@ -8133,18 +10455,39 @@ mod tests {
                 }
                 Ok(())
             }
-            fn push_image(
+            fn non_inline_image_visible(&self, _src: &str, _alt: Option<&str>) -> bool {
+                true
+            }
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 alt: Option<&str>,
-                _: u32,
-            ) -> Result<u32, XhtmlError> {
+                _: bool,
+                _offset: u32,
+                scene_break_before: bool,
+                _context: Option<ImageContext>,
+            ) -> Result<(u32, bool), XhtmlError> {
+                if scene_break_before {
+                    self.0.push("text \"* * *\" true".into());
+                }
                 self.0.push(std::format!("image {src:?} {alt:?}"));
-                Ok(1)
+                Ok((
+                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
+                        + 1,
+                    true,
+                ))
             }
-            fn push_svg_image(&mut self, href: &str, _: u32) -> Result<u32, XhtmlError> {
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if scene_break_before {
+                    self.0.push("text \"* * *\" true".into());
+                }
                 self.0.push(std::format!("svg image {href:?}"));
-                Ok(1)
+                Ok(if scene_break_before { 7 } else { 1 })
             }
             fn wants_svg_images(&self) -> bool {
                 true
@@ -8225,28 +10568,43 @@ mod tests {
                 ));
                 Ok(())
             }
-            fn push_image(
+            fn push_image_with_break(
                 &mut self,
                 src: &str,
                 alt: Option<&str>,
+                floated: bool,
                 offset: u32,
-            ) -> Result<u32, XhtmlError> {
-                self.0.push(std::format!("image {src:?} {alt:?} @{offset}"));
-                Ok(1)
-            }
-            fn push_floated_image(
-                &mut self,
-                src: &str,
-                alt: Option<&str>,
-                offset: u32,
-            ) -> Result<u32, XhtmlError> {
+                scene_break_before: bool,
+                _context: Option<ImageContext>,
+            ) -> Result<(u32, bool), XhtmlError> {
+                let mut img_offset = offset;
+                let mut break_taken = 0u32;
+                if scene_break_before {
+                    self.0
+                        .push(std::format!("text \"* * *\" Regular true @{offset}"));
+                    break_taken = crate::anchor::block_stream_len("* * *".len());
+                    img_offset += break_taken;
+                }
+                let kind = if floated { "floated image" } else { "image" };
                 self.0
-                    .push(std::format!("floated image {src:?} {alt:?} @{offset}"));
-                Ok(1)
+                    .push(std::format!("{kind} {src:?} {alt:?} @{img_offset}"));
+                Ok((break_taken + 1, true))
             }
-            fn push_svg_image(&mut self, href: &str, offset: u32) -> Result<u32, XhtmlError> {
-                self.0.push(std::format!("svg image {href:?} @{offset}"));
-                Ok(1)
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                offset: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                let mut img_offset = offset;
+                if scene_break_before {
+                    self.0
+                        .push(std::format!("text \"* * *\" Regular true @{offset}"));
+                    img_offset += 6;
+                }
+                self.0
+                    .push(std::format!("svg image {href:?} @{img_offset}"));
+                Ok(if scene_break_before { 7 } else { 1 })
             }
             fn wants_svg_images(&self) -> bool {
                 true
@@ -8531,6 +10889,7 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct RecordingSink {
         fragments: StdVec<(std::string::String, TextRole, FontStyle, TextAlign, bool)>,
     }
@@ -8551,6 +10910,1109 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// One paragraph as the parser pushed it: its text, and the style,
+    /// alignment and indent of its last block that held text.
+    #[derive(Debug, PartialEq)]
+    struct Paragraph {
+        text: std::string::String,
+        style: FontStyle,
+        align: TextAlign,
+        unindented: bool,
+    }
+
+    fn paragraph(text: &str, style: FontStyle, align: TextAlign, unindented: bool) -> Paragraph {
+        Paragraph {
+            text: text.into(),
+            style,
+            align,
+            unindented,
+        }
+    }
+
+    #[derive(Default)]
+    struct ParagraphSink {
+        open: Option<Paragraph>,
+        done: StdVec<Paragraph>,
+    }
+
+    impl ParagraphSink {
+        fn push(
+            &mut self,
+            text: &str,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            unindented: bool,
+        ) {
+            if !text.is_empty() {
+                let open = self
+                    .open
+                    .get_or_insert_with(|| paragraph("", style, align, unindented));
+                open.text.push_str(text);
+                (open.style, open.align, open.unindented) = (style, align, unindented);
+            }
+            if paragraph_end {
+                self.done.extend(self.open.take());
+            }
+        }
+    }
+
+    impl XhtmlBlockSink for ParagraphSink {
+        fn push_block(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.push(text, style, align, paragraph_end, false);
+            Ok(())
+        }
+
+        fn push_text_run(
+            &mut self,
+            text: &str,
+            _role: TextRole,
+            style: FontStyle,
+            align: TextAlign,
+            paragraph_end: bool,
+            mode: TextMode,
+            _logical_offset: u32,
+        ) -> Result<(), XhtmlError> {
+            self.push(text, style, align, paragraph_end, mode != TextMode::Prose);
+            Ok(())
+        }
+    }
+
+    /// The paragraphs of `xhtml`, which the streamed front end must push
+    /// the same when it is fed a few bytes at a time.
+    fn paragraphs(xhtml: &str) -> StdVec<Paragraph> {
+        let mut whole = ParagraphSink::default();
+        xhtml_blocks_to_sink(xhtml, None, &mut whole).expect("parses");
+        let mut streamed = ParagraphSink::default();
+        let mut tokenizer = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(true);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tokenizer
+                .feed_xhtml_blocks(chunk, &mut parser, None, &mut streamed)
+                .expect("streams");
+        }
+        tokenizer
+            .finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(whole.done, streamed.done, "streamed");
+        whole.done
+    }
+
+    /// A book's stylesheets by ZIP path, and the rule table a build keeps
+    /// from one of its chapters to the next.
+    struct StyledBook {
+        sheets: StdVec<(std::string::String, std::string::String)>,
+        table: StdVec<u8>,
+        state: CssTableState,
+        /// Times a chapter stopped for its stylesheets.
+        loads: usize,
+    }
+
+    impl StyledBook {
+        fn new(sheets: &[(&str, &str)]) -> Self {
+            Self {
+                sheets: sheets
+                    .iter()
+                    .map(|(path, css)| ((*path).into(), (*css).into()))
+                    .collect(),
+                table: std::vec![0; 2048],
+                state: CssTableState::default(),
+                loads: 0,
+            }
+        }
+
+        fn load(&mut self, chapter_path: &str, rules: &mut CssRules<'_>) {
+            self.loads += 1;
+            rules.begin_load();
+            for index in 0..MAX_STYLESHEET_LINKS {
+                let Some(href) = rules.linked_href(index) else {
+                    break;
+                };
+                let mut resolved = [0; MAX_ENTRY_NAME_BYTES];
+                let href = if chapter_path.is_empty() {
+                    href
+                } else {
+                    let Ok(path) =
+                        crate::image::path::resolve_image_path(chapter_path, href, &mut resolved)
+                    else {
+                        continue;
+                    };
+                    path
+                };
+                let sheet = self.sheets.iter().find(|(path, _)| *path == href);
+                if let Some((_, css)) = sheet {
+                    rules.begin_linked_sheet(index);
+                    // Cut where a card read might cut it.
+                    for chunk in css.as_bytes().chunks(7) {
+                        rules.feed(chunk);
+                    }
+                    rules.end_sheet();
+                }
+            }
+            rules.finish_load();
+        }
+
+        /// The book's next chapter as a build parses it into a sink:
+        /// streamed, and started over once when it wants stylesheets. The
+        /// second sink is the whole-document front end's, from the table
+        /// as the build left it.
+        fn parse<S: XhtmlBlockSink + Default>(&mut self, xhtml: &str) -> (S, S) {
+            self.parse_at("", xhtml)
+        }
+
+        fn parse_at<S: XhtmlBlockSink + Default>(
+            &mut self,
+            chapter_path: &str,
+            xhtml: &str,
+        ) -> (S, S) {
+            let mut table = core::mem::take(&mut self.table);
+            let mut rules = CssRules::resume(&mut table, self.state);
+            let mut loaded = false;
+            let streamed = loop {
+                let mut sink = S::default();
+                let mut tokenizer = StreamingXmlTokenizer::new();
+                let mut parser = XhtmlBlockStreamParser::new(false);
+                rules.begin_chapter_at(!loaded, chapter_path);
+                let fed = xhtml.as_bytes().chunks(5).try_for_each(|chunk| {
+                    tokenizer.feed_xhtml_blocks(chunk, &mut parser, Some(&mut rules), &mut sink)
+                });
+                match fed {
+                    Ok(()) => {
+                        tokenizer
+                            .finish_xhtml_blocks(&mut parser, &mut sink)
+                            .expect("finishes");
+                        break sink;
+                    }
+                    Err(XhtmlError::StylesheetsWanted) => {
+                        assert!(rules.wants_stylesheets());
+                        assert!(!loaded, "asked twice");
+                        loaded = true;
+                        self.load(chapter_path, &mut rules);
+                    }
+                    Err(err) => panic!("{err:?}"),
+                }
+            };
+            let mut whole = S::default();
+            xhtml_blocks_to_sink_at(xhtml, chapter_path, Some(&mut rules), &mut whole)
+                .expect("parses");
+            self.state = rules.state();
+            self.table = table;
+            (streamed, whole)
+        }
+
+        /// The paragraphs of the book's next chapter.
+        fn chapter(&mut self, xhtml: &str) -> StdVec<Paragraph> {
+            let (streamed, whole) = self.parse::<ParagraphSink>(xhtml);
+            assert_eq!(whole.done, streamed.done, "whole document");
+            streamed.done
+        }
+    }
+
+    /// The text of a chapter body under one stylesheet, block by block as
+    /// the parser pushed it, with each block's style and alignment. Blocks
+    /// of one style that follow each other in a paragraph are joined, since
+    /// the streamed front end cuts its text where its input was cut.
+    fn styled_runs(css: &str, body: &str) -> StdVec<(std::string::String, FontStyle, TextAlign)> {
+        let mut book = StyledBook::new(&[("book.css", css)]);
+        let chapter = chapter_with_head("<link rel=\"stylesheet\" href=\"book.css\"/>", body);
+        let (streamed, whole) = book.parse::<RecordingSink>(&chapter);
+        let joined = |sink: RecordingSink| {
+            let mut runs: StdVec<(std::string::String, FontStyle, TextAlign)> = StdVec::new();
+            let mut open = false;
+            for (text, _, style, align, paragraph_end) in sink.fragments {
+                match runs.last_mut() {
+                    Some(last) if open && (last.1, last.2) == (style, align) => {
+                        last.0.push_str(&text)
+                    }
+                    _ => runs.push((text, style, align)),
+                }
+                open = !paragraph_end;
+            }
+            runs
+        };
+        let streamed = joined(streamed);
+        assert_eq!(joined(whole), streamed, "whole document");
+        streamed
+    }
+
+    fn run(
+        text: &str,
+        style: FontStyle,
+        align: TextAlign,
+    ) -> (std::string::String, FontStyle, TextAlign) {
+        (text.into(), style, align)
+    }
+
+    fn chapter_with_head(head: &str, body: &str) -> std::string::String {
+        std::format!("<html><head><title>T</title>{head}</head><body>{body}</body></html>")
+    }
+
+    fn aligns(paragraphs: &[Paragraph]) -> StdVec<(&str, TextAlign)> {
+        paragraphs
+            .iter()
+            .map(|paragraph| (paragraph.text.as_str(), paragraph.align))
+            .collect()
+    }
+
+    #[test]
+    fn a_linked_stylesheet_aligns_the_elements_it_names() {
+        let mut book = StyledBook::new(&[(
+            "../css/book.css",
+            "p { text-align: left } .mid { text-align: center }\n\
+             p.full { text-align: justify } h2.full { text-align: center }\n\
+             div p { text-align: center }",
+        )]);
+        let chapter = chapter_with_head(
+            "<link href=\"../css/book.css\" rel=\"stylesheet\" type=\"text/css\"/>",
+            "<p>one</p><p class=\"mid\">two</p><p class=\"x full\">three</p>\
+             <div class=\"mid\">four</div><div><p>five</p></div>\
+             <p class=\"mid\" style=\"text-align: justify\">six</p>\
+             <p class=\"mid\" style=\"color: red\">seven</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&chapter)),
+            [
+                ("one", TextAlign::Left),
+                ("two", TextAlign::Center),
+                ("three", TextAlign::Justify),
+                ("four", TextAlign::Center),
+                // A selector with a combinator is not cut down to `p`.
+                ("five", TextAlign::Left),
+                ("six", TextAlign::Justify),
+                ("seven", TextAlign::Center),
+            ]
+        );
+        assert_eq!(book.loads, 1);
+    }
+
+    #[test]
+    fn stylesheets_load_once_for_chapters_that_link_the_same_ones() {
+        let mut book = StyledBook::new(&[
+            ("a.css", ".mid { text-align: center }"),
+            ("b.css", ".mid { text-align: left }"),
+        ]);
+        let linking = |hrefs: &[&str]| {
+            let head: std::string::String = hrefs
+                .iter()
+                .map(|href| std::format!("<link rel=\"stylesheet\" href=\"{href}\"/>"))
+                .collect();
+            chapter_with_head(&head, "<p class=\"mid\">text</p>")
+        };
+        let align = |book: &mut StyledBook, hrefs: &[&str]| book.chapter(&linking(hrefs))[0].align;
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 1);
+        // No links: the table is kept and not used.
+        assert_eq!(align(&mut book, &[]), TextAlign::Justify);
+        assert_eq!(align(&mut book, &["a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 1);
+        // Other links, and the later stylesheet goes over the earlier.
+        assert_eq!(align(&mut book, &["a.css", "b.css"]), TextAlign::Left);
+        assert_eq!(align(&mut book, &["b.css", "a.css"]), TextAlign::Center);
+        assert_eq!(book.loads, 3);
+        // A stylesheet the book does not hold is asked for once.
+        assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
+        assert_eq!(align(&mut book, &["gone.css"]), TextAlign::Justify);
+        assert_eq!(book.loads, 4);
+    }
+
+    #[test]
+    fn relative_stylesheets_are_cached_by_chapter_directory() {
+        let mut book = StyledBook::new(&[
+            ("part1/style.css", ".mid { text-align: center }"),
+            ("part2/style.css", ".mid { text-align: right }"),
+        ]);
+        let chapter = chapter_with_head(
+            r#"<link rel="stylesheet" href="style.css"/>"#,
+            r#"<p class="mid">text</p>"#,
+        );
+        for (path, alignment, loads) in [
+            ("part1/a.xhtml", TextAlign::Center, 1),
+            ("part1/b.xhtml", TextAlign::Center, 1),
+            ("part2/a.xhtml", TextAlign::Right, 2),
+            ("part2/b.xhtml", TextAlign::Right, 2),
+            ("part1/c.xhtml", TextAlign::Center, 3),
+        ] {
+            let (streamed, whole) = book.parse_at::<ParagraphSink>(path, &chapter);
+            assert_eq!(aligns(&streamed.done), [("text", alignment)], "{path}");
+            assert_eq!(whole.done, streamed.done);
+            assert_eq!(book.loads, loads, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_style_element_styles_its_own_chapter() {
+        let mut book = StyledBook::new(&[("a.css", ".mid { text-align: left }")]);
+        let styled = chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"a.css\"/>\
+             <style type=\"text/css\">/* <![CDATA[ */ .mid { text-align: center } \
+             p.own { text-align: left } /* ]]> */</style>\
+             <style type=\"text/x-other\">.own { text-align: center }</style>\
+             <style>div &gt; p { text-align: center } p &amp; { } &#x2e;ent { text-align: center }</style>\
+             <style>.late{text-align:center}</style>",
+            "<p class=\"mid\">one</p><p class=\"own\">two</p><p class=\"late\">three</p>\
+             <div><p>four</p></div><p class=\"ent\">five</p>",
+        );
+        let expected = [
+            ("one", TextAlign::Center),
+            ("two", TextAlign::Left),
+            ("three", TextAlign::Center),
+            // `div &gt; p` is `div > p`, which the table leaves out.
+            ("four", TextAlign::Justify),
+            ("five", TextAlign::Center),
+        ];
+        assert_eq!(aligns(&book.chapter(&styled)), expected);
+        // The next chapter has the linked rules and none of those.
+        let plain = chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"a.css\"/>",
+            "<p class=\"mid\">one</p><p class=\"own\">two</p><p class=\"late\">three</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&plain)),
+            [
+                ("one", TextAlign::Left),
+                ("two", TextAlign::Justify),
+                ("three", TextAlign::Justify),
+            ]
+        );
+        assert_eq!(aligns(&book.chapter(&styled)), expected);
+        assert_eq!(book.loads, 1);
+    }
+
+    #[test]
+    fn only_a_stylesheet_link_in_the_head_is_followed() {
+        let mut book = StyledBook::new(&[("a.css", ".mid { text-align: center }")]);
+        for head in [
+            "<link rel=\"alternate stylesheet\" href=\"a.css\"/>",
+            "<link rel=\"icon\" href=\"a.css\"/>",
+            "<link href=\"a.css\"/>",
+            "<link rel=\"stylesheet\"/>",
+            "<link rel=\"stylesheet\" href=\"\"/>",
+        ] {
+            let chapter = chapter_with_head(head, "<p class=\"mid\">text</p>");
+            assert_eq!(
+                book.chapter(&chapter)[0].align,
+                TextAlign::Justify,
+                "{head}"
+            );
+        }
+        let in_body = chapter_with_head(
+            "",
+            "<link rel=\"stylesheet\" href=\"a.css\"/>\
+             <style>.mid { text-align: center }</style><p class=\"mid\">text</p>",
+        );
+        assert_eq!(
+            aligns(&book.chapter(&in_body)),
+            [("text", TextAlign::Justify)]
+        );
+        assert_eq!(book.loads, 0);
+        let open_form = chapter_with_head(
+            "<link rel=\"StyleSheet\" href=\"a.css\"></link>",
+            "<p class=\"mid\">text</p>",
+        );
+        assert_eq!(book.chapter(&open_form)[0].align, TextAlign::Center);
+    }
+
+    #[test]
+    fn damaged_stylesheets_leave_the_chapter_its_text() {
+        for css in [
+            "",
+            "}}}}",
+            "{{{{",
+            ".mid { text-align: center",
+            ".mid { text-align: center } /* open",
+            ".mid { text-align: \"center }",
+            "@media screen { .mid { text-align: center }",
+            "\u{feff}\0\\",
+            ".mid { text-align: center } \\",
+        ] {
+            let mut book = StyledBook::new(&[("a.css", css)]);
+            let chapter = chapter_with_head(
+                "<link rel=\"stylesheet\" href=\"a.css\"/>",
+                "<p class=\"mid\">text</p><p>more</p>",
+            );
+            let found = book.chapter(&chapter);
+            assert_eq!(found.len(), 2, "{css:?}");
+            assert_eq!(found[1].align, TextAlign::Justify, "{css:?}");
+        }
+        // A `<style>` that never closes takes the rest of the head with it
+        // and the body still reads.
+        let mut book = StyledBook::new(&[]);
+        let found = book.chapter(
+            "<html><head><style>.mid { text-align: center </head>\
+             <body><p class=\"mid\">text</p></body></html>",
+        );
+        assert_eq!(aligns(&found), [("text", TextAlign::Justify)]);
+    }
+
+    #[test]
+    fn italic_and_bold_come_from_classes_and_the_style_attribute() {
+        let css = ".i { font-style: italic } .b { font-weight: bold }\n\
+                   .n { font-style: normal; font-weight: 400 }\n\
+                   p.all { font-style: oblique; font-weight: 700 }";
+        let found = styled_runs(
+            css,
+            "<p>a <span class=\"i\">b <span class=\"b\">c</span> d</span> e \
+             <em>f <span class=\"n\">g</span> h</em> i</p>\
+             <p class=\"all\">j <b class=\"n\">k</b> l</p><p>m</p>\
+             <p>n <span style=\"font-weight: bold\">o</span> \
+             <span class=\"i\" style=\"font-style: normal\">p</span></p>",
+        );
+        let body = |text, style| run(text, style, TextAlign::Justify);
+        assert_eq!(
+            found,
+            [
+                body("a ", FontStyle::Regular),
+                body("b ", FontStyle::Italic),
+                body("c", FontStyle::BoldItalic),
+                body(" d", FontStyle::Italic),
+                body(" e ", FontStyle::Regular),
+                body("f ", FontStyle::Italic),
+                body("g", FontStyle::Regular),
+                body(" h", FontStyle::Italic),
+                body(" i", FontStyle::Regular),
+                body("j ", FontStyle::BoldItalic),
+                // `b` is bold by its tag and the class takes that back.
+                body("k", FontStyle::Regular),
+                body(" l", FontStyle::BoldItalic),
+                body("m", FontStyle::Regular),
+                body("n ", FontStyle::Regular),
+                body("o", FontStyle::Bold),
+                body(" p", FontStyle::Regular),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_heading_keeps_its_weight_and_takes_a_style() {
+        let found = styled_runs(
+            "h2 { font-weight: normal; font-style: italic; text-align: left }\n\
+             blockquote { font-style: normal }",
+            "<h2>Title <span style=\"font-weight: normal\">light</span></h2>\
+             <blockquote>Quoted</blockquote><p>Prose</p>",
+        );
+        assert_eq!(
+            found,
+            [
+                run("Title ", FontStyle::BoldItalic, TextAlign::Center),
+                run("light", FontStyle::Italic, TextAlign::Center),
+                // A blockquote is italic until the book says otherwise.
+                run("Quoted", FontStyle::Regular, TextAlign::Left),
+                run("Prose", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
+    }
+
+    #[test]
+    fn body_and_tables_inherit_styles_after_stylesheet_restart() {
+        let mut book = StyledBook::new(&[("a.css", "body { font-style: italic }")]);
+        let chapter = r#"<html><head><link rel="stylesheet" href="a.css"/></head>
+            <body style="text-align:right; text-indent:0"><p>Text</p><table><tr><td>A</td></tr>
+            <tr style="text-align:left"><td>B</td></tr></table>
+            <table style="text-align:center"><tr><td>C</td></tr></table></body></html>"#;
+        let found = book.chapter(chapter);
+        assert_eq!(book.loads, 1);
+        assert_eq!(
+            aligns(&found),
+            [
+                ("Text", TextAlign::Right),
+                ("A", TextAlign::Right),
+                ("B", TextAlign::Left),
+                ("C", TextAlign::Center),
+            ]
+        );
+        assert!(found
+            .iter()
+            .all(|p| p.style == FontStyle::Italic && p.unindented));
+        let found =
+            paragraphs(r#"<body style="font-style:italic; text-align:right"><p>Text</p></body>"#);
+        assert_eq!(
+            found,
+            [paragraph(
+                "Text",
+                FontStyle::Italic,
+                TextAlign::Right,
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn pre_preserves_spaces_across_empty_style_runs() {
+        let found = paragraphs("<body><pre>a<em> </em>b<strong>  </strong>c</pre></body>");
+        assert_eq!(texts(&found), ["a b \u{a0}c"]);
+    }
+
+    #[test]
+    fn pre_blank_line_keeps_retained_spaces_and_single_fallback_nbsp() {
+        let found = styled_paragraphs(
+            "",
+            "<pre>A\n    \nB</pre><pre>A\n<em>   </em>\nB</pre><pre>A\n\nB</pre>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                "A",
+                "\u{a0}\u{a0}\u{a0}\u{a0}",
+                "B",
+                "A",
+                "\u{a0}\u{a0}\u{a0}",
+                "B",
+                "A",
+                "\u{a0}",
+                "B",
+            ]
+        );
+    }
+
+    #[test]
+    fn oversized_tag_honors_complete_inline_hide_without_applying_sheet_rules() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style>p {{ font-weight: bold }}</style></head>\
+             <body>\
+             <p style=\"display:none\" title=\"{long_title}\">HiddenPara</p>\
+             <svg><g style=\"display:none\" title=\"{long_title}\"><image href=\"h.png\"/></g><image href=\"v.png\"/></svg>\
+             <p>After</p>\
+             </body></html>"
+        );
+        let whole = paragraphs(&xhtml);
+        assert_eq!(texts(&whole), ["After"]);
+
+        let body_hidden = std::format!(
+            "<html><body style=\"display:none\" title=\"{long_title}\"><p>BodyHidden</p></body></html>"
+        );
+        assert!(paragraphs(&body_hidden).is_empty());
+
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let mut whole_svg = SvgSink::default();
+        xhtml_blocks_to_sink(&xhtml, None, &mut whole_svg).expect("whole parses");
+        let mut streamed_svg = SvgSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        for chunk in xhtml.as_bytes().chunks(7) {
+            tok.feed_xhtml_blocks(chunk, &mut parser, None, &mut streamed_svg)
+                .expect("stream parses");
+        }
+        tok.finish_xhtml_blocks(&mut parser, &mut streamed_svg)
+            .expect("finishes");
+        assert_eq!(whole_svg.events, ["svg \"v.png\""]);
+        assert_eq!(streamed_svg.events, whole_svg.events);
+    }
+
+    #[test]
+    fn unitless_exponent_does_not_replace_valid_length_or_weight() {
+        let found = styled_paragraphs(
+            ".indent { text-indent: 0; text-indent: 1e0 } \
+             .zero { text-indent: 2em; text-indent: 0e0 } \
+             .tiny { text-indent: 2em; text-indent: 1e-10em } \
+             .margin { margin-top: 2em; margin-top: 1e0 } \
+             .exp-px { margin-top: 2e1px } \
+             .exp-em { margin-top: 2e-1em } \
+             .weight { font-weight: bold; font-weight: 7e2 }",
+            "<p class=\"indent\">I</p>\
+             <p class=\"zero\">Z</p>\
+             <p class=\"tiny\">T</p>\
+             <p class=\"margin\">M</p>\
+             <p class=\"exp-px\">PX</p>\
+             <p class=\"exp-em\">EM</p>\
+             <p class=\"weight\">W</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            ["I", "Z", "T", "* * *", "M", "PX", "EM", "W"]
+        );
+        assert!(found[0].unindented);
+        assert!(found[1].unindented);
+        assert!(!found[2].unindented);
+        assert_eq!(found[7].style, FontStyle::Bold);
+
+        let exp_scene = styled_paragraphs(
+            ".exp-scene { margin-top: 2e1px }",
+            "<p>A</p><p class=\"exp-scene\">B</p>",
+        );
+        assert_eq!(texts(&exp_scene), ["A", "* * *", "B"]);
+
+        for decl in [
+            "margin-top: 20000000e-7em",
+            "margin-top: 20000000000000000000000e-22em",
+            "margin-top: 0.0000002e7em",
+        ] {
+            let css = std::format!(".big {{ {decl} }}");
+            let found = styled_paragraphs(&css, "<p>A</p><p class=\"big\">B</p>");
+            assert_eq!(texts(&found), ["A", "* * *", "B"], "{decl}");
+        }
+    }
+
+    #[test]
+    fn typographic_space_entities_are_not_css_whitespace() {
+        let xhtml = concat!(
+            "<html><head><style>",
+            ".snbsp { display:none&nbsp; } .semsp { display:none&emsp; } ",
+            ".ctl { font-style: italic }",
+            "</style></head><body>",
+            "<p class=\"ctl\">Control</p>",
+            "<p style=\"display:none&emsp;\">InlineNamed</p>",
+            "<p style=\"display:none&#8195;\">InlineNum</p>",
+            "<p class=\"snbsp\">StyleNbsp</p>",
+            "<p class=\"semsp\">StyleEmsp</p>",
+            "</body></html>",
+        );
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        let mut sink = ParagraphSink::default();
+        xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut sink).expect("parses");
+        assert_eq!(
+            texts(&sink.done),
+            [
+                "Control",
+                "InlineNamed",
+                "InlineNum",
+                "StyleNbsp",
+                "StyleEmsp",
+            ]
+        );
+        assert_eq!(sink.done[0].style, FontStyle::Italic);
+
+        let sheet_found = styled_paragraphs(
+            "p.sheet { display:none&emsp; } p.num { display:none&#8195; }",
+            "<p class=\"sheet\">SheetNamed</p><p class=\"num\">SheetNum</p>",
+        );
+        assert_eq!(texts(&sheet_found), ["SheetNamed", "SheetNum"]);
+    }
+
+    #[test]
+    fn vec_sink_does_not_emit_orphan_break_for_empty_image_placeholder() {
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        rules.begin_chapter(true);
+        let mut blocks = heapless::Vec::<TextBlock<64>, 8>::new();
+        xhtml_text_blocks_with_css(
+            "<html><head><style>.top { margin-top: 2em }</style></head>\
+             <body><p>Before</p><p class=\"top\"><img src=\"gone.png\" alt=\"\"/></p></body></html>",
+            Some(&mut rules),
+            &mut blocks,
+        )
+        .expect("blocks fit");
+        let extracted: StdVec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(extracted, ["Before"]);
+    }
+
+    #[test]
+    fn text_align_reaches_the_blocks_inside_the_element_that_sets_it() {
+        let found = styled_runs(
+            ".r { text-align: right } .c { text-align: center } .e { text-align: end }",
+            "<div class=\"r\"><p>a</p><p class=\"c\">b</p>c<h3>d</h3>e</div><p>f</p>\
+             <p class=\"e\">g<br/>h</p><p>i</p>\
+             <blockquote class=\"r\"><p>j</p></blockquote><p>k</p>\
+             <p><span class=\"r\">l</span></p>\
+             <div style=\"text-align: right\"><div class=\"c\"><p>m</p></div><p>n</p></div><p>o</p>",
+        );
+        let aligned: StdVec<(&str, TextAlign)> = found
+            .iter()
+            .map(|(text, _, align)| (text.as_str(), *align))
+            .collect();
+        assert_eq!(
+            aligned,
+            [
+                ("a", TextAlign::Right),
+                ("b", TextAlign::Center),
+                ("c", TextAlign::Right),
+                ("d", TextAlign::Center),
+                ("e", TextAlign::Right),
+                ("f", TextAlign::Justify),
+                ("g", TextAlign::Right),
+                ("h", TextAlign::Right),
+                ("i", TextAlign::Justify),
+                ("j", TextAlign::Right),
+                ("k", TextAlign::Justify),
+                // `text-align` on an inline element moves nothing.
+                ("l", TextAlign::Justify),
+                ("m", TextAlign::Center),
+                ("n", TextAlign::Right),
+                ("o", TextAlign::Justify),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_class_can_hide_an_element_and_the_style_attribute_can_show_it() {
+        let found = styled_runs(
+            ".h { display: none } .v { visibility: hidden }",
+            "<p>a<span class=\"h\">b<span>c</span></span>d</p>\
+             <div class=\"h\"><p>e</p><div class=\"h\">f</div>g</div><p class=\"v\">h</p>\
+             <p class=\"h\" style=\"display: block\">i</p>\
+             <p hidden=\"hidden\" style=\"display: block\">j</p>\
+             <p class=\"x h y\">k</p><p class=\"h\"/><p>l</p>",
+        );
+        let text: StdVec<&str> = found.iter().map(|(text, _, _)| text.as_str()).collect();
+        assert_eq!(text, ["ad", "i", "l"]);
+    }
+
+    #[test]
+    fn styled_elements_past_the_frame_limit_and_empty_ones_leave_the_style_alone() {
+        let css = ".i { font-style: italic } .b { font-weight: bold } .r { text-align: right }";
+        // Alternating so that each element changes something.
+        let mut body = std::string::String::from("<p>");
+        for depth in 0..ELEMENT_FRAMES + 1 {
+            let class = if depth % 2 == 0 { "i" } else { "b" };
+            body.push_str(&std::format!("<span class=\"{class}\">"));
+        }
+        body.push_str("deep");
+        for _ in 0..ELEMENT_FRAMES + 1 {
+            body.push_str("</span>");
+        }
+        body.push_str(" out<span class=\"i\"/> still</p><p class=\"r\"/><p>next</p>");
+        let found = styled_runs(css, &body);
+        assert_eq!(
+            found,
+            [
+                run("deep", FontStyle::BoldItalic, TextAlign::Justify),
+                run(" out still", FontStyle::Regular, TextAlign::Justify),
+                run("next", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
+        // With every frame taken by alternating italic/normal changes, a bold
+        // element inside changes nothing, and its end tag puts back nothing
+        // it did not take.
+        let alt_css =
+            ".i { font-style: italic } .n { font-style: normal } .b { font-weight: bold }";
+        let mut body = std::string::String::from("<p>");
+        for k in 0..ELEMENT_FRAMES {
+            let class = if k % 2 == 0 { "i" } else { "n" };
+            body.push_str(&std::format!(
+                "<span class=\"{class}\">x</span><span class=\"{class}\">"
+            ));
+        }
+        body.push_str("<span class=\"b\">deep</span>");
+        for _ in 0..ELEMENT_FRAMES {
+            body.push_str("</span>");
+        }
+        body.push_str("out</p>");
+        let found = styled_runs(alt_css, &body);
+        assert!(found
+            .last()
+            .is_some_and(|(text, style, align)| text.ends_with("out")
+                && *style == FontStyle::Regular
+                && *align == TextAlign::Justify));
+        assert!(found
+            .iter()
+            .all(|(_, style, _)| !matches!(style, FontStyle::Bold | FontStyle::BoldItalic)));
+    }
+
+    #[test]
+    fn unbalanced_tags_do_not_leave_a_style_on_for_the_rest_of_the_chapter() {
+        let css = ".i { font-style: italic } .r { text-align: right }";
+        let found = styled_runs(
+            css,
+            "<div class=\"r\"><p><span class=\"i\">a</p></div><p>b</p></span></x></y><p>c</p>\
+             <p class=\"i\">d<br>e</br></p><p>f</p>",
+        );
+        assert_eq!(
+            found,
+            [
+                run("a", FontStyle::Italic, TextAlign::Right),
+                // The missing end tag keeps the `div` open one element
+                // longer. The stray end tags after `b` close it.
+                run("b", FontStyle::Regular, TextAlign::Right),
+                run("c", FontStyle::Regular, TextAlign::Justify),
+                run("d", FontStyle::Italic, TextAlign::Justify),
+                run("e", FontStyle::Italic, TextAlign::Justify),
+                run("f", FontStyle::Regular, TextAlign::Justify),
+            ]
+        );
+    }
+
+    /// The paragraphs of a chapter body under one stylesheet.
+    fn styled_paragraphs(css: &str, body: &str) -> StdVec<Paragraph> {
+        let mut book = StyledBook::new(&[("book.css", css)]);
+        book.chapter(&chapter_with_head(
+            "<link rel=\"stylesheet\" href=\"book.css\"/>",
+            body,
+        ))
+    }
+
+    fn texts(paragraphs: &[Paragraph]) -> StdVec<&str> {
+        paragraphs
+            .iter()
+            .map(|paragraph| paragraph.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn text_indent_of_nothing_takes_the_indent_from_a_paragraph() {
+        let css = "p { margin: 0 } .first { text-indent: 0 } .in { text-indent: 1.5em }\n\
+                   .block { text-indent: 0; margin: 1em 0 } .poem { text-indent: 0em }";
+        let found = styled_paragraphs(
+            css,
+            "<p>a</p><p class=\"first\">b</p><p>c</p><p class=\"block\">d</p>\
+             <div class=\"poem\"><p>e</p><p class=\"in\">f</p><p>g</p></div><p>h</p>\
+             <p style=\"text-indent: 0\">i</p><p><span class=\"first\">j</span></p>\
+             <p class=\"first\"/><p>k</p><blockquote class=\"first\">l</blockquote>",
+        );
+        let unindented: StdVec<(&str, bool)> = found
+            .iter()
+            .map(|paragraph| (paragraph.text.as_str(), paragraph.unindented))
+            .collect();
+        assert_eq!(
+            unindented,
+            [
+                ("a", false),
+                ("b", true),
+                ("c", false),
+                // Set apart by its margins in the book, by the indent here.
+                ("d", false),
+                ("e", true),
+                ("f", false),
+                ("g", true),
+                ("h", false),
+                ("i", true),
+                ("j", false),
+                ("k", false),
+                ("l", true),
+            ]
+        );
+        // A rule for every paragraph is the book's way to set them apart.
+        let found = styled_paragraphs("p { text-indent: 0 }", "<p>a</p><p>b</p>");
+        assert!(found.iter().all(|paragraph| !paragraph.unindented));
+    }
+
+    #[test]
+    fn white_space_keeps_the_lines_and_spacing_of_a_block() {
+        let css = ".pre { white-space: pre } .wrap { white-space: pre-wrap }\n\
+                   .line { white-space: pre-line } .norm { white-space: normal }";
+        let found = styled_paragraphs(
+            css,
+            "<p class=\"pre\">a  b\n  c\n</p><p>d  e</p>\
+             <div class=\"line\">\n  one   two\n\n  three\n</div>\
+             <pre class=\"norm\">x\n  y</pre>\
+             <div class=\"wrap\"><p>k</p>\n<p class=\"norm\">l  m</p>n\n</div>\
+             <p><span class=\"pre\">o  p</span></p>\
+             <div class=\"line\"><pre>q  r</pre></div>",
+        );
+        let line = |text: &str, align| paragraph(text, FontStyle::Regular, align, true);
+        let prose = |text: &str| paragraph(text, FontStyle::Regular, TextAlign::Justify, false);
+        assert_eq!(
+            found,
+            [
+                line("a \u{a0}b", TextAlign::Left),
+                line("\u{a0}\u{a0}c", TextAlign::Left),
+                prose("d e"),
+                line("\u{a0}", TextAlign::Justify),
+                line("one two", TextAlign::Justify),
+                line("\u{a0}", TextAlign::Justify),
+                line("three", TextAlign::Justify),
+                prose("x y"),
+                line("k", TextAlign::Left),
+                line("\u{a0}", TextAlign::Left),
+                prose("l m"),
+                line("n", TextAlign::Left),
+                prose("o p"),
+                line("q \u{a0}r", TextAlign::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_margin_between_paragraphs_is_a_scene_break() {
+        let css = "p { margin: 0 } .first { margin-top: 2em } .last { margin-bottom: 30px }\n\
+                   .all { margin: 2em 0 } .gap { margin: 3em 0 }\n\
+                   .mid { text-align: center; margin: 2em 0 }";
+        let found = styled_paragraphs(
+            css,
+            "<p class=\"first\">a</p><p>b</p><p class=\"first\">c</p>\
+             <p class=\"last\">d</p><p>e</p><p>f</p><div class=\"gap\"/><p>g</p>\
+             <h2>T</h2><p class=\"first\">h</p><p class=\"all\">i</p><p>j</p>\
+             <p class=\"mid\">* * *</p><p>k</p><hr/><p class=\"first\">l</p><p>ll</p>\
+             <div class=\"first\"><p>m</p><p>n</p></div>\
+             <p style=\"margin-bottom: 2em\">o</p><img src=\"x.png\" alt=\"\"/><p>p</p>\
+             <p class=\"last\">q</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                // The chapter's first paragraph follows nothing.
+                "a", "b", "* * *", "c", "d", "* * *", "e", "f", "* * *", "g", "T", "h",
+                // One set apart on both sides breaks no scene.
+                "i", "j", "* * *", "k", "* * *", "l", "ll", "* * *", "m", "n", "o", "* * *", "p",
+                "q",
+            ]
+        );
+        let stars: StdVec<&Paragraph> = found
+            .iter()
+            .filter(|paragraph| paragraph.text == "* * *")
+            .collect();
+        assert!(stars
+            .iter()
+            .all(|star| star.align == TextAlign::Center && star.style == FontStyle::Regular));
+    }
+
+    #[test]
+    fn comments_in_stylesheets_cannot_hide_visible_paragraphs() {
+        let found = styled_paragraphs(
+            "p { dis/**/play: none } .visible { visibility: hid/**/den }",
+            r#"<p>Visible</p><p class="visible">Still visible</p>"#,
+        );
+        assert_eq!(texts(&found), ["Visible", "Still visible"]);
+        let chapter = chapter_with_head("<style>p { dis/**/play: none }</style>", "<p>Visible</p>");
+        let mut book = StyledBook::new(&[]);
+        assert_eq!(texts(&book.chapter(&chapter)), ["Visible"]);
+    }
+
+    #[test]
+    fn explicitly_closed_empty_insets_mark_scene_breaks() {
+        for spacer in [
+            r#"<p style="margin:2em"/>"#,
+            r#"<p style="margin:2em"></p>"#,
+            r#"<p style="margin:2em"> <span> </span> </p>"#,
+            r#"<div class="gap"><p></p></div>"#,
+        ] {
+            let body = std::format!("<p>Before</p>{spacer}<p>After</p>");
+            let found = styled_paragraphs(".gap { margin: 2em }", &body);
+            assert_eq!(texts(&found), ["Before", "* * *", "After"], "{spacer}");
+        }
+        let found = styled_paragraphs(
+            ".gap { margin: 2em }",
+            "<p>Before</p><div class=\"gap\"><p><em>Inset</em></p></div><p>After</p>",
+        );
+        assert_eq!(texts(&found), ["Before", "Inset", "After"]);
+    }
+
+    #[test]
+    fn a_margin_every_paragraph_has_is_not_a_scene_break() {
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em }";
+        for body in [
+            "<p>a</p><p class=\"top\">b</p><p class=\"top\">c</p><p class=\"top\">d</p>",
+            "<p class=\"bottom\">b</p><p class=\"bottom\">c</p><p class=\"bottom\">d</p>",
+            "<div><p class=\"bottom\">b</p></div><div><p class=\"bottom\">c</p></div>\
+             <div><p class=\"bottom\">d</p></div>",
+            "<p>a</p><p class=\"top\"/><p>b</p><p class=\"top\"/><p>c</p><p class=\"top\"/><p>d</p>",
+        ] {
+            let found = styled_paragraphs(css, body);
+            let breaks = found
+                .iter()
+                .filter(|paragraph| paragraph.text == "* * *")
+                .count();
+            assert!(breaks <= 1, "{body}: {:?}", texts(&found));
+        }
+        // A rule for every paragraph is the book's spacing.
+        let found = styled_paragraphs("p { margin: 2em 0 0 }", "<p>a</p><p>b</p><div>c</div>");
+        assert_eq!(texts(&found), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn cite_is_italic() {
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<p>As <cite>Middlemarch</cite> has it.</p>",
+            None,
+            &mut sink,
+        )
+        .expect("parses");
+        let styles: StdVec<_> = sink
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.0.as_str(), fragment.2))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                ("As ", FontStyle::Regular),
+                ("Middlemarch", FontStyle::Italic),
+                (" has it.", FontStyle::Regular),
+            ]
+        );
+    }
+
+    #[test]
+    fn digits_in_sup_take_their_superscript_forms() {
+        let found = paragraphs(
+            "<p>word<sup>14</sup> and<sup><a href=\"#n2\">[2]</a></sup> then 90<sup>a</sup>\
+             <sup/>7 x<sup>0356789</sup></p>",
+        );
+        assert_eq!(
+            found,
+            [paragraph(
+                "word\u{b9}\u{2074} and[\u{b2}] then 90a7 x\u{2070}\u{b3}\u{2075}\u{2076}\u{2077}\u{2078}\u{2079}",
+                FontStyle::Regular,
+                TextAlign::Justify,
+                false,
+            )]
+        );
+    }
+
+    #[test]
+    fn pre_keeps_its_lines_and_spacing() {
+        let found = paragraphs(
+            "<p>Before.</p>\n<pre>\nfn main() {\r\n    let x  = 1;\n\n\tx\n}\n  </pre><p>After.</p>",
+        );
+        let pre = |text| paragraph(text, FontStyle::Regular, TextAlign::Left, true);
+        let prose = |text| paragraph(text, FontStyle::Regular, TextAlign::Justify, false);
+        assert_eq!(
+            found,
+            [
+                prose("Before."),
+                pre("fn main() {"),
+                pre("\u{a0}\u{a0}\u{a0}\u{a0}let x \u{a0}= 1;"),
+                pre("\u{a0}"),
+                pre("\u{a0}\u{a0}\u{a0}\u{a0}x"),
+                pre("}"),
+                prose("After."),
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_with_inline_markup_keeps_one_line_per_source_line() {
+        let found = paragraphs("<pre><code>a &lt; b\n  <b>c</b> d</code></pre><p>x<pre/>y</p>");
+        assert_eq!(
+            found,
+            [
+                paragraph("a < b", FontStyle::Italic, TextAlign::Left, true),
+                paragraph("\u{a0}\u{a0}c d", FontStyle::Italic, TextAlign::Left, true),
+                // An empty `<pre/>` ends the paragraph and leaves prose as
+                // it was.
+                paragraph("x", FontStyle::Regular, TextAlign::Justify, false),
+                paragraph("y", FontStyle::Regular, TextAlign::Justify, false),
+            ]
+        );
     }
 
     /// A text node with one short word and then a run without a space to
@@ -8758,7 +12220,7 @@ mod tests {
         assert_eq!(
             sink.fragments[3],
             (
-                "bold".into(),
+                " bold".into(),
                 TextRole::Body,
                 FontStyle::Bold,
                 TextAlign::Justify,
@@ -9176,6 +12638,1910 @@ mod tests {
             Err(XhtmlError::NestingTooDeep)
         );
         assert!(sink.fragments.is_empty());
+    }
+
+    #[test]
+    fn xhtml_sup_and_pre_nesting_overflow_fail_closed() {
+        for tag in ["sup", "pre"] {
+            let mut parser = XhtmlBlockStreamParser::new(true);
+            let mut sink = RecordingSink {
+                fragments: StdVec::new(),
+            };
+            for _ in 0..u8::MAX {
+                parser.handle_start(tag, None, &mut sink).unwrap();
+            }
+            assert_eq!(
+                parser.handle_start(tag, None, &mut sink),
+                Err(XhtmlError::NestingTooDeep),
+                "{tag} overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn vec_sink_preserves_preformatted_spaces_across_runs() {
+        let mut blocks = heapless::Vec::<TextBlock<128>, 8>::new();
+        xhtml_text_blocks_with_css(
+            "<body><pre>a <em> b</em>\na <em>, b</em></pre></body>",
+            None,
+            &mut blocks,
+        )
+        .expect("pre parses");
+        let texts: StdVec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["a \u{a0}b", "a , b"]);
+    }
+
+    #[test]
+    fn recording_sink_preserves_preformatted_space_across_inline_runs() {
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        xhtml_blocks_to_sink("<body><pre>a <em> b</em></pre></body>", None, &mut sink)
+            .expect("pre parses");
+        let frags: StdVec<(&str, FontStyle, bool)> = sink
+            .fragments
+            .iter()
+            .map(|(text, _, style, _, end)| (text.as_str(), *style, *end))
+            .collect();
+        assert_eq!(
+            frags,
+            [
+                ("a ", FontStyle::Regular, false),
+                ("\u{00A0}b", FontStyle::Italic, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn stylesheet_media_attribute_filters_non_screen_styles() {
+        let xhtml = concat!(
+            "<html><head>",
+            "<link rel=\"stylesheet\" href=\"print.css\" media=\"print\"/>",
+            "<link rel=\"stylesheet\" href=\"screen.css\" media=\"screen\"/>",
+            "<link rel=\"stylesheet\" href=\"both.css\" media=\"print, screen\"/>",
+            "<link rel=\"stylesheet\" href=\"all.css\" media=\"all\"/>",
+            "<link rel=\"stylesheet\" href=\"neg.css\" media=\"not print\"/>",
+            "<link rel=\"stylesheet\" href=\"plain.css\"/>",
+            "<style media=\"print\">.sprint { display: none }</style>",
+            "<style media=\"screen\">.sscreen { font-style: italic }</style>",
+            "</head><body>",
+            "<p class=\"p\">P</p>",
+            "<p class=\"sc\">SC</p>",
+            "<p class=\"b\">B</p>",
+            "<p class=\"a\">A</p>",
+            "<p class=\"n\">N</p>",
+            "<p class=\"pl\">PL</p>",
+            "<p class=\"sprint\">SP</p>",
+            "<p class=\"sscreen\">SS</p>",
+            "</body></html>",
+        );
+        let mut book = StyledBook::new(&[
+            ("print.css", ".p { display: none }"),
+            ("screen.css", ".sc { font-weight: bold }"),
+            ("both.css", ".b { font-style: italic }"),
+            ("all.css", ".a { text-align: center }"),
+            ("neg.css", ".n { font-weight: bold }"),
+            ("plain.css", ".pl { font-style: italic }"),
+        ]);
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["P", "SC", "B", "A", "N", "PL", "SP", "SS"]);
+        assert_eq!(found[1].style, FontStyle::Bold);
+        assert_eq!(found[2].style, FontStyle::Italic);
+        assert_eq!(found[3].align, TextAlign::Center);
+        assert_eq!(found[4].style, FontStyle::Bold);
+        assert_eq!(found[5].style, FontStyle::Italic);
+        assert_eq!(found[7].style, FontStyle::Italic);
+    }
+
+    #[test]
+    fn conditional_media_queries_are_skipped_conservatively() {
+        let xhtml = concat!(
+            "<html><head>",
+            "<style media=\"screen and (min-width: 2000px)\">.c1 { display: none }</style>",
+            "<style media=\"only screen and (min-width: 2000px)\">.c2 { display: none }</style>",
+            "<style media=\"all and (prefers-color-scheme: dark)\">.c3 { display: none }</style>",
+            "<style media=\"(min-width: 2000px)\">.c4 { display: none }</style>",
+            "<style media=\"not print and (color)\">.c5 { display: none }</style>",
+            "<style media=\"not (min-width: 2000px)\">.c6 { display: none }</style>",
+            "<style media=\"screen and (min-width: 2000px), screen\">.c7 { font-weight: bold }</style>",
+            "</head><body>",
+            "<p class=\"c1\">C1</p>",
+            "<p class=\"c2\">C2</p>",
+            "<p class=\"c3\">C3</p>",
+            "<p class=\"c4\">C4</p>",
+            "<p class=\"c5\">C5</p>",
+            "<p class=\"c6\">C6</p>",
+            "<p class=\"c7\">C7</p>",
+            "</body></html>",
+        );
+        let mut book = StyledBook::new(&[]);
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["C1", "C2", "C3", "C4", "C5", "C6", "C7"]);
+        assert_eq!(found[6].style, FontStyle::Bold);
+    }
+
+    #[test]
+    fn prose_preserves_collapsible_spaces_between_styled_spans() {
+        let found = styled_paragraphs(
+            ".x { font-style: italic }",
+            concat!(
+                "<p><span class=\"x\">New</span> <span class=\"x\">York</span></p>",
+                "<p><span class=\"x\">New</span>  \n <span class=\"x\"> York</span></p>",
+                "<p> <em>Hello</em></p>",
+                "<p><span class=\"x\">New</span> <b></b> <span class=\"x\">York</span></p>",
+            ),
+        );
+        assert_eq!(texts(&found), ["New York", "New York", "Hello", "New York"]);
+    }
+
+    #[test]
+    fn visibility_hidden_is_inherited_and_restored_in_descendants() {
+        let mut book = StyledBook::new(&[]);
+        let xhtml = concat!(
+            "<html><head><style>.quiet { visibility: hidden }</style></head>",
+            "<body>",
+            "<div class=\"quiet\"><p>Hidden</p><p><span style=\"visibility: visible\">Read this</span> after</p></div>",
+            "<p style=\"visibility: hidden\">Skip <span style=\"visibility: visible\">Inline</span></p>",
+            "</body></html>",
+        );
+        let found = book.chapter(xhtml);
+        assert_eq!(texts(&found), ["Read this", "Inline"]);
+
+        let hidden_body = concat!(
+            "<html><head><style>.quiet { visibility: hidden }</style></head>",
+            "<body class=\"quiet\"><p>Nope</p><p style=\"visibility: visible\">Shown</p></body></html>",
+        );
+        let found_body = book.chapter(hidden_body);
+        assert_eq!(texts(&found_body), ["Shown"]);
+    }
+
+    #[test]
+    fn css_preformatted_elements_preserve_initial_newline_while_pre_tag_drops_it() {
+        let found = styled_paragraphs(
+            ".prewrap { white-space: pre-wrap } .preline { white-space: pre-line }",
+            "<pre>\nA</pre><p class=\"prewrap\">\nB</p><p class=\"preline\">\nC</p>",
+        );
+        assert_eq!(texts(&found), ["A", "\u{a0}", "B", "\u{a0}", "C"]);
+    }
+
+    #[test]
+    fn element_depth_overflow_returns_nesting_too_deep() {
+        let mut parser = XhtmlBlockStreamParser::new(true);
+        let mut sink = RecordingSink {
+            fragments: StdVec::new(),
+        };
+        for _ in 0..u16::MAX {
+            parser.handle_start("span", None, &mut sink).unwrap();
+        }
+        assert_eq!(
+            parser.handle_start("span", None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn nonzero_unitless_margins_and_indents_do_not_overwrite_valid_rules() {
+        let found = styled_paragraphs(
+            ".a { margin-top: 2em; margin-top: 2; text-indent: 0; text-indent: 2 } \
+             .b { margin-top: 2em; margin: 1em 2 }",
+            "<p>One</p><p class=\"a\">Two</p><p>Mid</p><p class=\"b\">Three</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            ["One", "* * *", "Two", "Mid", "* * *", "Three"]
+        );
+        assert!(found[2].unindented);
+    }
+
+    #[test]
+    fn table_row_alignment_overrides_table_alignment_for_nested_paragraphs() {
+        let xhtml = concat!(
+            "<body><table style=\"text-align: center\">",
+            "<tr style=\"text-align: right\"><td><p>Right</p></td></tr>",
+            "<tr><td><p>Center</p></td></tr>",
+            "</table></body>",
+        );
+        let found = styled_paragraphs("", xhtml);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "Right");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "Center");
+        assert_eq!(found[1].align, TextAlign::Center);
+    }
+
+    #[test]
+    fn stored_zip_entries_with_mismatched_sizes_fail_across_all_readers() {
+        let mut bytes = stored_zip(&[("stored.txt", b"hello".as_slice())]);
+        // Flip compressed_size in both local header and central directory (keep uncompressed_size = 5).
+        let lh = bytes.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        bytes[lh + 18..lh + 22].copy_from_slice(&3u32.to_le_bytes());
+        let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[cd + 20..cd + 24].copy_from_slice(&3u32.to_le_bytes());
+
+        let arch = ZipArchive::new(&bytes).unwrap();
+        let entry = arch.find("stored.txt").unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(
+            arch.read_entry(entry, &mut out),
+            Err(ZipError::BadLocalHeader)
+        );
+
+        let mut tail = [0u8; 256];
+        let mut zs = ZipStream::new(SliceReader { bytes: &bytes }, &mut tail).unwrap();
+        let mut h = [0u8; 46];
+        let mut n = [0u8; 64];
+        let ze = zs.find_entry("stored.txt", &mut h, &mut n).unwrap();
+        let mut inf = ZipInflateScratch::new();
+        assert_eq!(
+            zs.read_entry_streamed(ze, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
+        assert_eq!(
+            zs.read_entry_prefix_streamed(ze, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
+        assert_eq!(
+            zs.read_entry_to_sink(
+                ze,
+                &mut [0u8; 16],
+                &mut [0u8; 16],
+                &mut inf,
+                &mut |_: &[u8]| Ok(())
+            ),
+            Err(ZipError::BadLocalHeader)
+        );
+
+        let mut ls = ZipLocalStream::new(SliceByteStream {
+            bytes: &bytes,
+            cursor: 0,
+        });
+        let le = ls.find_entry("stored.txt", &mut h, &mut n).unwrap();
+        assert_eq!(
+            ls.read_entry_streamed(le, &mut [0u8; 16], &mut out, &mut inf),
+            Err(ZipError::BadLocalHeader)
+        );
+    }
+
+    #[test]
+    fn alignment_override_skips_closing_reset_when_frames_are_exhausted() {
+        let xhtml = concat!(
+            "<body>",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<div style=\"text-align: right\">",
+            "<p style=\"text-align: left\">Inside</p>",
+            "<p>After</p>",
+            "</div></div></div></div></div></div></div></div>",
+            "</body>",
+        );
+        let found = styled_paragraphs("", xhtml);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "Inside");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "After");
+        assert_eq!(found[1].align, TextAlign::Right);
+    }
+
+    #[test]
+    fn hidden_svg_suppresses_nested_image_and_scene_break_waits_for_visible_svg() {
+        #[derive(Default)]
+        struct SvgSink {
+            show_svg: bool,
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("text {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if !self.show_svg {
+                    return Ok(0);
+                }
+                if scene_break_before {
+                    self.events
+                        .push(std::string::String::from("break-before-svg"));
+                }
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(if scene_break_before { 7 } else { 1 })
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+
+        // Hidden svg must not emit image; visible svg after pending break settles break first.
+        let mut shown = SvgSink {
+            show_svg: true,
+            events: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<html><head><style>.hide { display: none } .gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><svg class=\"hide\"><image href=\"hidden.png\"/></svg>\
+             <div class=\"gap\"><svg><image href=\"shown.png\"/></svg></div></body></html>",
+            Some(&mut rules),
+            &mut shown,
+        )
+        .expect("parses");
+        assert_eq!(
+            shown.events,
+            [
+                "text \"Before\" true",
+                "break-before-svg",
+                "svg \"shown.png\""
+            ]
+        );
+
+        // When push_svg_image returns Ok(0) (missing image), the break stays pending for text.
+        let mut missing = SvgSink {
+            show_svg: false,
+            events: StdVec::new(),
+        };
+        xhtml_blocks_to_sink(
+            "<html><head><style>.hide { display: none } .gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><div class=\"gap\"><svg><image href=\"gone.png\"/></svg></div>\
+             <p>After</p></body></html>",
+            Some(&mut rules),
+            &mut missing,
+        )
+        .expect("parses");
+        assert_eq!(
+            missing.events,
+            [
+                "text \"Before\" true",
+                "text \"* * *\" true",
+                "text \"After\" true"
+            ]
+        );
+    }
+
+    #[test]
+    fn streamed_tag_overflow_preserves_visibility_and_rejects_oversized_tag_name() {
+        let long_title = "a".repeat(1200);
+        let xhtml = std::format!(
+            "<body><div style=\"visibility:hidden\">\
+             <span title=\"{long_title}\">A</span>B\
+             <em title=\"{long_title}\" />C</div><p>Visible</p></body>"
+        );
+        let found = styled_paragraphs("", &xhtml);
+        assert_eq!(texts(&found), ["Visible"]);
+
+        let long_name = "x".repeat(1200);
+        let bad = std::format!("<body><{long_name}>Bad</{long_name}></body>");
+        let mut tokenizer = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            tokenizer.feed_xhtml_blocks(bad.as_bytes(), &mut parser, None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn ninth_nested_visibility_change_returns_nesting_too_deep() {
+        let redundant = concat!(
+            "<body>",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"visibility:hidden\">Hidden</span>Visible",
+            "</span></span></span></span></span></span></span></span>",
+            "<p>After</p></body>",
+        );
+        assert_eq!(texts(&paragraphs(redundant)), ["Visible", "After"]);
+
+        let xhtml = concat!(
+            "<body>",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"font-style:italic\">",
+            "<span style=\"font-style:normal\">",
+            "<span style=\"visibility:hidden\">Hidden</span>",
+            "</span></span></span></span></span></span></span></span>",
+            "<p>After</p></body>",
+        );
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            xhtml_blocks_to_sink(xhtml, None, &mut sink),
+            Err(XhtmlError::NestingTooDeep)
+        );
+    }
+
+    #[test]
+    fn svg_skips_hidden_child_image_before_forwarding_visible_image() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events.push(std::format!("text {text:?}"));
+                }
+                Ok(())
+            }
+            fn push_svg_image(
+                &mut self,
+                href: &str,
+                _: u32,
+                scene_break_before: bool,
+            ) -> Result<u32, XhtmlError> {
+                if scene_break_before {
+                    self.events.push(std::string::String::from("break"));
+                }
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        let mut sink = SvgSink::default();
+        xhtml_blocks_to_sink(
+            "<html><head><style>.gap { margin-top: 2em }</style></head>\
+             <body><p>Before</p><div class=\"gap\"><svg>\
+             <image style=\"display:none\" href=\"hidden1.png\"/>\
+             <image style=\"visibility:hidden\" href=\"hidden2.png\"/>\
+             <image href=\"visible.png\"/>\
+             </svg></div></body></html>",
+            Some(&mut rules),
+            &mut sink,
+        )
+        .expect("parses");
+        assert_eq!(
+            sink.events,
+            ["text \"Before\"", "break", "svg \"visible.png\""]
+        );
+    }
+
+    #[test]
+    fn visibility_hidden_list_item_advances_ordered_counter_without_marker() {
+        let found = styled_paragraphs(
+            "",
+            "<body><ol><li style=\"visibility:hidden\">A</li><li style=\"display:none\">Skip</li><li>B</li></ol></body>",
+        );
+        assert_eq!(texts(&found), ["2. B"]);
+    }
+
+    #[test]
+    fn blockquote_inherits_parent_alignment_before_defaulting_left() {
+        let found = styled_paragraphs(
+            "",
+            "<body><div style=\"text-align:right\"><blockquote>RightQuote</blockquote></div>\
+             <blockquote>DefaultQuote</blockquote></body>",
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "RightQuote");
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].text, "DefaultQuote");
+        assert_eq!(found[1].align, TextAlign::Left);
+    }
+
+    #[test]
+    fn pre_line_collapses_spaces_across_inline_style_boundaries() {
+        let runs = styled_runs(
+            "",
+            "<body><p style=\"white-space:pre-line\">A <em> B</em></p></body>",
+        );
+        assert_eq!(
+            runs,
+            [
+                (
+                    std::string::String::from("A "),
+                    FontStyle::Regular,
+                    TextAlign::Justify
+                ),
+                (
+                    std::string::String::from("B"),
+                    FontStyle::Italic,
+                    TextAlign::Justify
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_image_starts_preformatted_line_content() {
+        #[derive(Default)]
+        struct PreInlineSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for PreInlineSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("block {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_image_with_break(
+                &mut self,
+                src: &str,
+                _: Option<&str>,
+                _: bool,
+                offset: u32,
+                scene_break_before: bool,
+                context: Option<ImageContext>,
+            ) -> Result<(u32, bool), XhtmlError> {
+                let mut img_offset = offset;
+                let mut prefix_taken = 0u32;
+                if scene_break_before {
+                    self.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        img_offset,
+                    )?;
+                    let break_taken = crate::anchor::block_stream_len("* * *".len());
+                    prefix_taken += break_taken;
+                    img_offset += break_taken;
+                }
+                if let Some(pre) = context.filter(|pre| pre.leading_spaces > 0) {
+                    let pre_taken = emit_pre_leading_spaces(
+                        self,
+                        pre.leading_spaces,
+                        pre.role,
+                        pre.style,
+                        pre.align,
+                        img_offset,
+                    )?;
+                    prefix_taken += pre_taken;
+                }
+                self.events.push(std::format!("img {src:?}"));
+                Ok((prefix_taken + 1, true))
+            }
+            fn wants_inline_images(&self) -> bool {
+                true
+            }
+        }
+        let mut sink = PreInlineSink::default();
+        xhtml_blocks_to_sink(
+            "<body><pre><img src=\"a.png\"/>  X\n<img src=\"b.png\"/>\n</pre></body>",
+            None,
+            &mut sink,
+        )
+        .expect("parses");
+        assert_eq!(
+            sink.events,
+            ["img \"a.png\"", "block \" \\u{a0}X\" true", "img \"b.png\"",]
+        );
+    }
+
+    #[test]
+    fn pre_leading_spaces_wait_for_visible_inline_image() {
+        use crate::image::paragraph::{ImageLookup, ImageParagraphSink, Lookup};
+        use crate::image::token::ContentImage;
+
+        struct TestLookup;
+        impl ImageLookup for TestLookup {
+            fn look_up(&mut self, src: &str) -> Lookup {
+                if src == "ok.png" {
+                    Lookup::Shown {
+                        image: ContentImage {
+                            slot: 1,
+                            width: 10,
+                            height: 10,
+                        },
+                        inline: true,
+                    }
+                } else {
+                    Lookup::Missing
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct LogSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for LogSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.events
+                        .push(std::format!("block {text:?} {paragraph_end}"));
+                }
+                Ok(())
+            }
+            fn push_inline_image(
+                &mut self,
+                image: ContentImage,
+                leading_space: bool,
+                _: bool,
+                _: TextMode,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                self.events
+                    .push(std::format!("inline {} space={leading_space}", image.slot));
+                Ok(())
+            }
+        }
+
+        let run = |xhtml: &str| {
+            let mut log = LogSink::default();
+            let mut lookup = TestLookup;
+            let mut scratch = [0u8; 512];
+            let mut sink = ImageParagraphSink::new(&mut log, &mut lookup, &mut scratch);
+            let mut css_buf = [0u8; 512];
+            let mut rules = CssRules::new(&mut css_buf);
+            rules.begin_chapter(true);
+            xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut sink).expect("parses");
+            sink.finish().expect("finishes");
+            log.events
+        };
+
+        // Invisible image alone in `<pre>` emits neither NBSP nor a phantom break.
+        assert_eq!(
+            run("<body><pre> <img src=\"gone.png\" alt=\"\"/></pre><p style=\"margin-top:2em\">First.</p></body>"),
+            ["block \"First.\" true"]
+        );
+        // Invisible image before text leaves the leading NBSP ahead of the text.
+        assert_eq!(
+            run("<body><pre> <img src=\"gone.png\" alt=\"\"/>Hello</pre></body>"),
+            ["block \"\\u{a0}Hello\" true"]
+        );
+        // Visible inline image emits break, then leading NBSPs, then image, then text.
+        assert_eq!(
+            run("<body><p>Prev</p><p style=\"margin-top:2em;white-space:pre\">  <img src=\"ok.png\"/>Hello</p></body>"),
+            [
+                "block \"Prev\" true",
+                "block \"* * *\" true",
+                "block \"\\u{a0}\\u{a0}\" false",
+                "inline 1 space=false",
+                "block \"Hello\" true",
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_leading_spaces_overflow_returns_too_many_runs() {
+        let mut xhtml = std::string::String::from("<body><pre>");
+        xhtml.extend(core::iter::repeat_n(' ', usize::from(u16::MAX) + 1));
+        xhtml.push_str("X</pre></body>");
+        let mut sink = ParagraphSink::default();
+        assert_eq!(
+            xhtml_blocks_to_sink(&xhtml, None, &mut sink),
+            Err(XhtmlError::TooManyRuns)
+        );
+    }
+
+    #[test]
+    fn self_closing_scene_separator_matches_explicitly_closed_form() {
+        let mid = styled_paragraphs(
+            "",
+            "<p style=\"margin-top:2em\">A</p><p style=\"margin:2em\"/><p>B</p>",
+        );
+        assert_eq!(texts(&mid), ["A", "* * *", "B"]);
+
+        let leading = styled_paragraphs("", "<p style=\"margin:2em\"/><p>First</p>");
+        assert_eq!(texts(&leading), ["First"]);
+
+        let trailing = styled_paragraphs("", "<p>Last</p><p style=\"margin:2em\"/>");
+        assert_eq!(texts(&trailing), ["Last"]);
+    }
+
+    #[test]
+    fn non_inline_missing_image_preserves_deferred_pre_indentation() {
+        let run = |body: &str| {
+            let mut css_buf = [0u8; 512];
+            let mut rules = CssRules::new(&mut css_buf);
+            rules.begin_chapter(true);
+            let mut sink = ParagraphSink::default();
+            xhtml_blocks_to_sink(body, Some(&mut rules), &mut sink).expect("parses");
+            sink.done
+                .into_iter()
+                .map(|block| block.text)
+                .collect::<StdVec<_>>()
+        };
+
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"\"/>Hello</pre></body>"),
+            ["\u{a0}\u{a0}Hello"]
+        );
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"\"/></pre><p style=\"margin-top:2em\">First.</p></body>"),
+            ["First."]
+        );
+        assert_eq!(
+            run("<body><pre>  <img src=\"gone.png\" alt=\"Logo\"/>Hello</pre></body>"),
+            ["Logo", "Hello"]
+        );
+        assert_eq!(
+            run("<body><pre>Alpha<img src=\"gone.png\" alt=\"\"/>\nBeta</pre></body>"),
+            ["Alpha", "Beta"]
+        );
+        assert_eq!(
+            run("<body><pre><em>Alpha</em><img src=\"gone.png\" alt=\"\"/>\nBeta</pre></body>"),
+            ["Alpha", "Beta"]
+        );
+        assert_eq!(
+            run("<body><pre>Alpha<img src=\"gone.png\" alt=\"\"/>Omega</pre></body>"),
+            ["AlphaOmega"]
+        );
+        assert_eq!(
+            run("<body><p style=\"white-space:pre-line\">Alpha<img src=\"gone.png\" alt=\"\"/>\nBeta</p></body>"),
+            ["Alpha", "Beta"]
+        );
+    }
+
+    #[test]
+    fn media_query_rejects_nbsp_whitespace_around_screen() {
+        let found = styled_paragraphs(
+            "",
+            "<html><head><style media=\"screen\u{a0}\">.x { display: none }</style></head>\
+             <body><p class=\"x\">Visible</p></body></html>",
+        );
+        assert_eq!(texts(&found), ["Visible"]);
+    }
+
+    #[test]
+    fn explicit_css_alignment_overrides_centering_heuristics() {
+        let found = styled_paragraphs(
+            "",
+            "<body><p class=\"title\" style=\"text-align:right\">Heading</p>\
+             <table style=\"margin-left:auto;margin-right:auto;text-align:right\">\
+             <tr><td>Cell</td></tr></table></body>",
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].align, TextAlign::Right);
+        assert_eq!(found[1].align, TextAlign::Right);
+    }
+
+    #[test]
+    fn oversized_link_does_not_allow_preceding_style_to_beat_later_linked_sheet() {
+        let mut book = StyledBook::new(&[("b.css", ".note { display: block }")]);
+        let long_href = "a".repeat(260);
+        let xhtml = std::format!(
+            "<html><head><link rel=\"stylesheet\" href=\"{long_href}\"/>\
+             <style>.note {{ display: none }}</style>\
+             <link rel=\"stylesheet\" href=\"b.css\"/></head>\
+             <body><p class=\"note\">Kept</p></body></html>"
+        );
+        assert_eq!(texts(&book.chapter(&xhtml)), ["Kept"]);
+    }
+
+    #[test]
+    fn streamed_links_keep_only_complete_stylesheet_attributes() {
+        let long = "x".repeat(1200);
+        let mut book = StyledBook::new(&[("b.css", ".note { display:block }")]);
+        for attrs in [
+            std::format!("rel='stylesheet' href='b.css' title='{long}'"),
+            std::format!("title='{long}' rel='stylesheet' href='b.css'"),
+        ] {
+            let head = std::format!("<style>.note {{ display:none }}</style><link {attrs}/>");
+            let chapter = chapter_with_head(&head, "<p class='note'>Kept</p>");
+            assert_eq!(texts(&book.chapter(&chapter)), ["Kept"]);
+        }
+        for attrs in [
+            std::format!("title='{long}' media='print'"),
+            std::format!("title='{long}' disabled='true'"),
+            std::format!("media='print{long}'"),
+            std::format!("type='text/plain{long}'"),
+        ] {
+            let mut book = StyledBook::new(&[("b.css", "p { display:none }")]);
+            let head = std::format!("<link rel='stylesheet' href='b.css' {attrs}/>");
+            assert_eq!(
+                texts(&book.chapter(&chapter_with_head(&head, "<p>Kept</p>"))),
+                ["Kept"]
+            );
+            assert_eq!(book.loads, 0);
+        }
+    }
+
+    #[test]
+    fn markup_interrupts_preformatted_crlf_and_opening_newline() {
+        for boundary in ["<!-- note -->", "<em/>", "<em></em>", "<?note a > b?>"] {
+            let body = std::format!("<pre>{boundary}\nA\r{boundary}\nB</pre>");
+            assert_eq!(
+                texts(&styled_paragraphs("", &body)),
+                ["\u{a0}", "A", "\u{a0}", "B"]
+            );
+        }
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>\r\nA\r\nB</pre>")),
+            ["A", "B"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre><em>A\r</em>\nB</pre>")),
+            ["A", "\u{a0}", "B"]
+        );
+    }
+
+    #[test]
+    fn table_spacing_is_inherited_and_row_overrides_are_scoped() {
+        let body = "<table style='white-space:pre-line'><tr><td>A\nB</td></tr>\
+            <tr style='white-space:normal'><td>C\nD</td></tr><tr><td>E\nF</td></tr></table><p>G\nH</p>";
+        assert_eq!(
+            texts(&styled_paragraphs("", body)),
+            ["A", "B", "C D", "E", "F", "G H"]
+        );
+    }
+
+    #[test]
+    fn exhausted_style_frames_do_not_apply_one_side_of_a_margin() {
+        for (depth, expected) in [
+            (7, &["First", "* * *", "Middle", "End", "* * *", "Last"][..]),
+            (8, &["First", "Middle", "End", "Last"][..]),
+        ] {
+            let body = std::format!(
+                "<p>First</p>{}<p style='margin-top:2em'>Middle</p>\
+                <p style='margin-bottom:2em'>End</p>{}<p>Last</p>",
+                "<div style='text-align:right'>".repeat(depth),
+                "</div>".repeat(depth)
+            );
+            assert_eq!(texts(&styled_paragraphs("", &body)), expected);
+        }
+        let body = std::format!(
+            "<p>First</p>{}<p style='margin:2em'/>{}<p>Last</p>",
+            "<div style='text-align:right'>".repeat(8),
+            "</div>".repeat(8)
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &body)),
+            ["First", "* * *", "Last"]
+        );
+    }
+
+    #[test]
+    fn overflow_only_considers_relevant_important_overrides() {
+        let tag = "p style='display:none;visibility:hidden'";
+        for (selector, hidden) in [
+            ("h1", true),
+            ("h1.note", true),
+            (".note", false),
+            ("p.note", false),
+            ("p", false),
+        ] {
+            let mut buf = [0u8; 2048];
+            let mut rules = CssRules::new(&mut buf);
+            rules.begin_chapter(true);
+            rules.feed(
+                std::format!(
+                    "{selector} {{display:block!important; visibility:visible!important}}"
+                )
+                .as_bytes(),
+            );
+            rules.end_sheet();
+            assert!(rules.begin_body(true));
+            let style = element_style_for(tag, Some(&rules), true);
+            assert_eq!(style.display_none(), hidden, "{selector}");
+            assert_eq!(style.visibility() == Some(true), hidden, "{selector}");
+        }
+    }
+
+    #[test]
+    fn oversized_style_tag_in_head_is_skipped_rather_than_dropping_attributes() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style media=\"print\" title=\"{long_title}\">.x {{ display: none }}</style></head>\
+             <body><p class=\"x\">Readable</p></body></html>"
+        );
+        let found = styled_paragraphs("", &xhtml);
+        assert_eq!(texts(&found), ["Readable"]);
+    }
+
+    #[test]
+    fn visibility_inherit_and_unset_preserve_hidden_ancestor_state() {
+        let mut book = StyledBook::new(&[(
+            "s.css",
+            ".show { visibility: visible } .hid { visibility: hidden }",
+        )]);
+        let found = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head><body>\
+             <div style=\"visibility:hidden\">\
+             <p style=\"visibility:inherit\">HiddenInherit</p>\
+             <p style=\"visibility:unset\">HiddenUnset</p>\
+             <p style=\"all:inherit\">HiddenAllInherit</p>\
+             <p style=\"all:unset\">HiddenAllUnset</p>\
+             <p class=\"show\" style=\"visibility:inherit\">HiddenOverride</p>\
+             <p style=\"visibility:visible\">VisibleExplicit</p>\
+             <p style=\"visibility:initial\">VisibleInitial</p>\
+             <p style=\"all:initial\">VisibleAllInitial</p>\
+             </div>\
+             <p style=\"visibility:inherit\">TopInherit</p>\
+             </body></html>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                "VisibleExplicit",
+                "VisibleInitial",
+                "VisibleAllInitial",
+                "TopInherit",
+            ]
+        );
+    }
+
+    #[test]
+    fn svg_visibility_restoration_and_ancestor_display_hiding() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let mut sink = SvgSink::default();
+        let xhtml = concat!(
+            "<body>",
+            "<svg style=\"visibility:hidden\"><image href=\"still-hidden.png\"/><image style=\"visibility:visible\" href=\"cover.png\"/></svg>",
+            "<svg><g style=\"display:none\"><image style=\"visibility:visible\" href=\"disp-none.png\"/></g><image href=\"after-g.png\"/></svg>",
+            "<svg><g style=\"visibility:hidden\"><image href=\"g-hidden.png\"/></g><image href=\"after-vis.png\"/></svg>",
+            "<svg><g style=\"visibility:hidden\"><image style=\"visibility:visible\" href=\"restored.png\"/></g></svg>",
+            "</body>",
+        );
+        xhtml_blocks_to_sink(xhtml, None, &mut sink).expect("parses");
+        assert_eq!(
+            sink.events,
+            [
+                "svg \"cover.png\"",
+                "svg \"after-g.png\"",
+                "svg \"after-vis.png\"",
+                "svg \"restored.png\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_tag_strips_leading_newline_even_when_body_sets_white_space_normal() {
+        let mut book = StyledBook::new(&[("s.css", "body { white-space: normal }")]);
+        let found = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><pre>\nword\nnext\n</pre></body></html>",
+        );
+        assert_eq!(texts(&found), ["word", "next"]);
+
+        let css_pre = book.chapter(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><div style=\"white-space: pre\">\nword\nnext\n</div></body></html>",
+        );
+        assert_eq!(texts(&css_pre), ["\u{a0}", "word", "next"]);
+    }
+
+    #[test]
+    fn oversized_body_element_ignores_truncated_style_and_bare_tag_hiding() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style>body {{ display: none }} p {{ display: none }}</style></head>\
+             <body style=\"display:block\" title=\"{long_title}\">\
+             <p style=\"display:block\" title=\"{long_title}\">Visible.</p>\
+             <p style=\"display:block\">Also visible.</p>\
+             </body></html>"
+        );
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        let mut loaded = false;
+        let streamed = loop {
+            let mut sink = ParagraphSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            rules.begin_chapter(!loaded);
+            match xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(texts(&streamed.done), ["Visible.", "Also visible."]);
+    }
+
+    #[test]
+    fn oversized_tag_retains_complete_class_override_over_inline_hide() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><head><style>\
+             .show {{ display: block !important }}\
+             .nimp {{ display: block }}\
+             .vis {{ visibility: visible !important }}\
+             .nvis {{ visibility: visible }}\
+             p.taghide {{ display: none !important }}\
+             </style></head><body>\
+             <p class=\"show\" style=\"display:none\" title=\"{long_title}\">ShownByImportantClass</p>\
+             <p style=\"display:none\" class=\"show\" title=\"{long_title}\">ShownInlineBeforeClass</p>\
+             <p class=\"nimp\" style=\"display:none\" title=\"{long_title}\">HiddenNonImportantClass</p>\
+             <p style=\"display:none !important\" class=\"show\" title=\"{long_title}\">HiddenByImportantInline</p>\
+             <p style=\"display:none\" title=\"{long_title}\" class=\"show\">TruncatedClassMayShow</p>\
+             <p class=\"vis\" style=\"visibility:hidden\" title=\"{long_title}\">VisibleByImportantClass</p>\
+             <p class=\"nvis\" style=\"visibility:hidden\" title=\"{long_title}\">HiddenVisNonImportant</p>\
+             <p class=\"taghide\" style=\"display:block\" title=\"{long_title}\">HiddenImportantClassBeforeInline</p>\
+             <p class=\"show\" style=\"display:none\" title=\"{long_title}\">StillShown</p>\
+             </body></html>"
+        );
+        let mut buf = [0u8; 2048];
+        let mut rules = CssRules::new(&mut buf);
+        let mut loaded = false;
+        let streamed = loop {
+            let mut sink = ParagraphSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            rules.begin_chapter(!loaded);
+            match xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(
+            texts(&streamed.done),
+            [
+                "ShownByImportantClass",
+                "ShownInlineBeforeClass",
+                "TruncatedClassMayShow",
+                "VisibleByImportantClass",
+                "StillShown",
+            ]
+        );
+
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let svg_xhtml = std::format!(
+            "<html><head><style>.show {{ display: block !important }}</style></head>\
+             <body><svg><g class=\"show\" style=\"display:none\" title=\"{long_title}\">\
+             <image href=\"kept.png\"/></g></svg></body></html>"
+        );
+        let mut svg_rules_buf = [0u8; 1024];
+        let mut svg_rules = CssRules::new(&mut svg_rules_buf);
+        let mut svg_loaded = false;
+        let svg_sink = loop {
+            let mut sink = SvgSink::default();
+            let mut tok = StreamingXmlTokenizer::new();
+            let mut parser = XhtmlBlockStreamParser::new(false);
+            svg_rules.begin_chapter(!svg_loaded);
+            match svg_xhtml.as_bytes().chunks(5).try_for_each(|c| {
+                tok.feed_xhtml_blocks(c, &mut parser, Some(&mut svg_rules), &mut sink)
+            }) {
+                Ok(()) => {
+                    tok.finish_xhtml_blocks(&mut parser, &mut sink)
+                        .expect("finishes");
+                    break sink;
+                }
+                Err(XhtmlError::StylesheetsWanted) => svg_loaded = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        };
+        assert_eq!(svg_sink.events, ["svg \"kept.png\""]);
+    }
+
+    #[test]
+    fn default_sink_push_image_with_break_skips_break_for_empty_alt() {
+        #[derive(Default)]
+        struct MinimalSink {
+            blocks: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for MinimalSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.trim().is_empty() {
+                    self.blocks.push(text.into());
+                }
+                Ok(())
+            }
+        }
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+        for (body, expected) in [
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"gone.png\" alt=\"\"/></p>",
+                &["Before"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"lrm.png\" alt=\"\u{200E}\"/></p>",
+                &["Before", "\u{200e}"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"gone.png\" alt=\"\"/></p><p>Mid</p>",
+                &["Before", "* * *", "Mid"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"ok.png\" alt=\"Shown\"/></p>",
+                &["Before", "* * *", "Shown"][..],
+            ),
+            (
+                "<p>Before</p><p class=\"gap\"><img src=\"missing.png\"/></p>",
+                &["Before", "* * *", "[Image]"][..],
+            ),
+        ] {
+            let xhtml = std::format!(
+                "<html><head><style>.gap {{ margin-top: 2em }}</style></head><body>{body}</body></html>"
+            );
+            rules.begin_chapter(true);
+            let mut sink = MinimalSink::default();
+            xhtml_blocks_to_sink(&xhtml, Some(&mut rules), &mut sink).expect("parses");
+            assert_eq!(sink.blocks, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn media_queries_ignore_css_comments_without_splitting_inside_them() {
+        assert!(!media_applies(Some("print /* print, screen, or audio */")));
+        assert!(!media_applies(Some("print /* unclosed, screen")));
+        assert!(!media_applies(Some("scr/* comment */een")));
+        assert!(!media_applies(Some(",")));
+        assert!(media_applies(Some("only/* comment */screen")));
+        assert!(media_applies(Some("print, /* c */ screen")));
+        assert!(media_applies(Some("/* only comment */")));
+        assert!(media_applies(Some("/* (min-width: 2000px) */ screen")));
+        assert!(!media_applies(Some("(unknown: a, screen, b)")));
+        assert!(!media_applies(Some("(unknown: 'a), screen, (b')")));
+        assert!(!media_applies(Some(r"(unknown: a\), screen, b)")));
+        assert!(!media_applies(Some(r"(unknown: \), screen)")));
+        assert!(!media_applies(Some(r"print\, screen")));
+        assert!(media_applies(Some(r"(unknown: a\), b), screen")));
+        assert!(media_applies(Some("(unknown: a, b), screen")));
+        assert!(media_applies(Some("print, screen")));
+    }
+
+    #[test]
+    fn css_type_rejects_nonempty_type_with_empty_mime_essence() {
+        assert!(css_type_applies(None));
+        assert!(css_type_applies(Some("")));
+        assert!(css_type_applies(Some("   ")));
+        assert!(css_type_applies(Some("text/css")));
+        assert!(css_type_applies(Some("text/css; charset=utf-8")));
+        assert!(!css_type_applies(Some("; charset=utf-8")));
+        assert!(!css_type_applies(Some("text/plain")));
+    }
+
+    #[test]
+    fn oversized_img_tag_does_not_emit_placeholder_or_advance_offset() {
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<html><body><p>Before</p><img src=\"pic.png\" alt=\"Photo\" title=\"{long_title}\"/><p>After</p></body></html>"
+        );
+        let mut sink = ParagraphSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        xhtml
+            .as_bytes()
+            .chunks(7)
+            .try_for_each(|c| tok.feed_xhtml_blocks(c, &mut parser, None, &mut sink))
+            .expect("parses");
+        tok.finish_xhtml_blocks(&mut parser, &mut sink)
+            .expect("finishes");
+        assert_eq!(texts(&sink.done), ["Before", "After"]);
+    }
+
+    #[test]
+    fn oversized_svg_hidden_group_still_hides_nested_image() {
+        #[derive(Default)]
+        struct SvgSink {
+            events: StdVec<std::string::String>,
+        }
+        impl XhtmlBlockSink for SvgSink {
+            fn push_block(
+                &mut self,
+                _: &str,
+                _: TextRole,
+                _: FontStyle,
+                _: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                Ok(())
+            }
+            fn push_svg_image(&mut self, href: &str, _: u32, _: bool) -> Result<u32, XhtmlError> {
+                self.events.push(std::format!("svg {href:?}"));
+                Ok(1)
+            }
+            fn wants_svg_images(&self) -> bool {
+                true
+            }
+        }
+        let long_title = "a".repeat(1100);
+        let xhtml = std::format!(
+            "<body>\
+             <svg><g aria-hidden=\"true\" title=\"{long_title}\"><image href=\"hidden.png\"/></g><image href=\"visible.png\"/></svg>\
+             <svg><image href=\"too-long.png\" title=\"{long_title}\"/><image href=\"after-long.png\"/></svg>\
+             </body>"
+        );
+        let mut whole = SvgSink::default();
+        xhtml_blocks_to_sink(&xhtml, None, &mut whole).expect("whole parses");
+        let mut streamed = SvgSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tok.feed_xhtml_blocks(chunk, &mut parser, None, &mut streamed)
+                .expect("stream parses");
+        }
+        tok.finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(
+            whole.events,
+            ["svg \"visible.png\"", "svg \"too-long.png\""]
+        );
+        assert_eq!(
+            streamed.events,
+            ["svg \"visible.png\"", "svg \"after-long.png\""]
+        );
+    }
+
+    #[test]
+    fn pre_tag_strips_newline_only_before_inner_element_or_comment_and_honors_hidden_overflow() {
+        let found = styled_paragraphs("", "<pre><em>\nX</em></pre>");
+        assert_eq!(texts(&found), ["\u{a0}", "X"]);
+
+        let comment_lf = styled_paragraphs("", "<pre><!-- note -->\nX</pre>");
+        assert_eq!(texts(&comment_lf), ["\u{a0}", "X"]);
+
+        let comment_crlf = styled_paragraphs("", "<pre><!-- note -->\r\nX</pre>");
+        assert_eq!(texts(&comment_crlf), ["\u{a0}", "X"]);
+
+        let immediate = styled_paragraphs("", "<pre>\n<em>X</em></pre><pre>\r\n<em>Y</em></pre>");
+        assert_eq!(texts(&immediate), ["X", "Y"]);
+
+        let long_title = "a".repeat(1100);
+        let padded_hidden = std::format!("{}hidden", "a".repeat(1100));
+        let xhtml = std::format!(
+            "<html><body>\
+             <p hidden=\"hidden\" title=\"{long_title}\">Hidden.</p>\
+             <p title=\"{padded_hidden}\">Visible.</p>\
+             </body></html>"
+        );
+        let mut sink = ParagraphSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        xhtml
+            .as_bytes()
+            .chunks(11)
+            .try_for_each(|c| tok.feed_xhtml_blocks(c, &mut parser, None, &mut sink))
+            .expect("parses");
+        tok.finish_xhtml_blocks(&mut parser, &mut sink)
+            .expect("finishes");
+        assert_eq!(texts(&sink.done), ["Visible."]);
+    }
+
+    #[test]
+    fn preformatted_invisible_chars_do_not_alter_tabs_or_blank_lines() {
+        let lrm_tab = styled_paragraphs("", "<pre>&#x200E;\tX</pre>");
+        assert_eq!(texts(&lrm_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let lrm_blank = styled_paragraphs("", "<pre>A\n&#x200E;\nB</pre>");
+        assert_eq!(texts(&lrm_blank), ["A", "\u{a0}", "B"]);
+
+        let lrm_leading_nl = styled_paragraphs("", "<pre>&#x200E;\nA</pre>");
+        assert_eq!(texts(&lrm_leading_nl), ["\u{a0}", "A"]);
+
+        let lrm_between_spaces = styled_paragraphs("", "<pre>A &#x200E; B</pre>");
+        assert_eq!(texts(&lrm_between_spaces), ["A \u{a0}B"]);
+
+        let lrm_em_tab = styled_paragraphs("", "<pre><em>&#x200E;</em>\tX</pre>");
+        assert_eq!(texts(&lrm_em_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let preline_lrm_spaces =
+            styled_paragraphs("", "<pre style=\"white-space: pre-line\">&#x200E;  A</pre>");
+        assert_eq!(texts(&preline_lrm_spaces), ["A"]);
+
+        let preline_lrm_mid = styled_paragraphs(
+            "",
+            "<pre style=\"white-space: pre-line\">A &#x200E; B</pre>",
+        );
+        assert_eq!(texts(&preline_lrm_mid), ["A B"]);
+
+        let shy_tab = styled_paragraphs("", "<pre>&shy;\tX</pre>");
+        assert_eq!(texts(&shy_tab), ["\u{a0}\u{a0}\u{a0}\u{a0}X"]);
+
+        let shy_blank = styled_paragraphs("", "<pre>A\n&shy;\nB</pre>");
+        assert_eq!(texts(&shy_blank), ["A", "\u{a0}", "B"]);
+
+        let mid_shy = styled_paragraphs("", "<pre>su&shy;per</pre>");
+        assert_eq!(texts(&mid_shy), ["su\u{00ad}per"]);
+    }
+
+    #[test]
+    fn preformatted_margins_and_consecutive_br_preserve_indentation_and_blank_lines() {
+        let indented_italic = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\"> <em>Hello</em></p>",
+        );
+        assert_eq!(texts(&indented_italic), ["Before.", "* * *", "\u{a0}Hello"]);
+
+        let leading_blank = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">\nHello</p>",
+        );
+        assert_eq!(
+            texts(&leading_blank),
+            ["Before.", "* * *", "\u{a0}", "Hello"]
+        );
+
+        let leading_shy = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em\"><em>&shy;</em>Hello</p>",
+        );
+        assert_eq!(texts(&leading_shy), ["Before.", "* * *", "Hello"]);
+
+        let leading_lrm = styled_paragraphs(
+            "",
+            "<p>Before.</p><p style=\"margin-top:2em\"><em>&#x200E;</em>Hello</p>",
+        );
+        assert_eq!(texts(&leading_lrm), ["Before.", "* * *", "Hello"]);
+
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>A<br/><br/>B</pre>")),
+            ["A", "\u{a0}", "B"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p style=\"white-space:pre-line\">A<br/><br/>B</p>"
+            )),
+            ["A", "\u{a0}", "B"]
+        );
+        assert_eq!(texts(&styled_paragraphs("", "<pre>A<br/></pre>")), ["A"]);
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre><br/>A</pre>")),
+            ["\u{a0}", "A"]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", "<pre>A\r<br/>\nB</pre>")),
+            ["A", "\u{a0}", "\u{a0}", "B"]
+        );
+        assert!(styled_paragraphs(
+            "",
+            "<div style=\"visibility:hidden\"><pre>A<br/><br/>B</pre></div>"
+        )
+        .is_empty());
+
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<pre> </pre><p style=\"margin-top:2em\">First.</p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>First.</p><p style=\"margin-top:2em;white-space:pre\"> </p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<pre> <em> </em></pre><p style=\"margin-top:2em\">First.</p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>First.</p><p style=\"margin-top:2em;white-space:pre\"> <em> </em></p>"
+            )),
+            ["First."]
+        );
+        assert_eq!(
+            texts(&styled_paragraphs(
+                "",
+                "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\"> \nNext</p>"
+            )),
+            ["Before.", "* * *", "\u{a0}", "Next"]
+        );
+
+        let spaces_200 = " ".repeat(200);
+        let overfull_pre = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}</p><p>After.</p>"
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &overfull_pre)),
+            ["Before.", "* * *", "After."]
+        );
+        let trailing_overfull = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}</p>"
+        );
+        assert_eq!(
+            texts(&styled_paragraphs("", &trailing_overfull)),
+            ["Before."]
+        );
+        let leading_overfull_with_text = std::format!(
+            "<p>Before.</p><p style=\"margin-top:2em;white-space:pre\">{spaces_200}X</p>"
+        );
+        let mut expected_indented = std::string::String::new();
+        for _ in 0..200 {
+            expected_indented.push('\u{a0}');
+        }
+        expected_indented.push('X');
+        assert_eq!(
+            texts(&styled_paragraphs("", &leading_overfull_with_text)),
+            ["Before.", "* * *", expected_indented.as_str()]
+        );
+
+        let empty_inset_after_top = styled_paragraphs(
+            "",
+            "<p style=\"margin-top:2em\">A</p><p style=\"margin:2em\"></p><p>B</p>",
+        );
+        assert_eq!(texts(&empty_inset_after_top), ["A", "* * *", "B"]);
+    }
+
+    #[test]
+    fn unknown_length_suffixes_do_not_replace_valid_margins_or_indents() {
+        let found = styled_paragraphs(
+            ".bad-margin { margin-top: 2em; margin-top: 2bogus } \
+             .bad-shorthand { margin: 2em 0 0; margin: 1em 2bogus } \
+             .bad-indent { text-indent: 0; text-indent: 2bogus } \
+             .valid-cm { margin-top: 1cm }",
+            "<p>A</p>\
+             <p class=\"bad-margin\">B</p>\
+             <p>C</p>\
+             <p class=\"bad-shorthand\">D</p>\
+             <p>E</p>\
+             <p class=\"bad-indent\">F</p>\
+             <p class=\"valid-cm\">G</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            ["A", "* * *", "B", "C", "* * *", "D", "E", "F", "G"]
+        );
+        let f_para = found.iter().find(|p| p.text == "F").unwrap();
+        assert!(f_para.unindented);
+    }
+
+    #[test]
+    fn headings_honor_white_space_declarations_while_keeping_role_bold_center() {
+        #[derive(Default)]
+        struct HeadingSink {
+            items: StdVec<(std::string::String, TextRole, FontStyle, TextAlign)>,
+        }
+        impl XhtmlBlockSink for HeadingSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                role: TextRole,
+                style: FontStyle,
+                align: TextAlign,
+                _: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                if !text.is_empty() {
+                    self.items
+                        .push((std::string::String::from(text), role, style, align));
+                }
+                Ok(())
+            }
+        }
+        let mut book = StyledBook::new(&[("s.css", "h1, p { white-space: pre-line }")]);
+        let (streamed, whole) = book.parse::<HeadingSink>(
+            "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+             <body><h1>Line  one\nLine two</h1><h2>Single  line\ncollapsed</h2></body></html>",
+        );
+        assert_eq!(streamed.items, whole.items);
+        assert_eq!(
+            streamed.items,
+            [
+                (
+                    std::string::String::from("Line one"),
+                    TextRole::Heading1,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+                (
+                    std::string::String::from("Line two"),
+                    TextRole::Heading1,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+                (
+                    std::string::String::from("Single line collapsed"),
+                    TextRole::Heading2,
+                    FontStyle::Bold,
+                    TextAlign::Center
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn disabled_and_non_css_stylesheets_are_skipped_and_head_entities_are_decoded() {
+        let mut book = StyledBook::new(&[
+            ("OEBPS/disabled.css", ".keep { display: none }"),
+            ("OEBPS/xsl.css", ".keep2 { display: none }"),
+            ("OEBPS/empty-mime.css", ".keep6 { display: none }"),
+            ("OEBPS/base.css", ".overridden { display: none }"),
+            ("OEBPS/override.css", ".overridden { display: block }"),
+            ("OEBPS/a&b.css", ".amp { display: none }"),
+            ("OEBPS/a&amp;b.css", ".amp { font-weight: bold }"),
+        ]);
+        let (streamed, whole) = book.parse_at::<ParagraphSink>(
+            "OEBPS/ch1.xhtml",
+            concat!(
+                "<html><head>",
+                r#"<link rel="stylesheet" disabled="disabled" href="disabled.css"/>"#,
+                r#"<link rel="stylesheet" type="text/xsl" href="xsl.css"/>"#,
+                r#"<link rel="stylesheet" type="; charset=utf-8" href="empty-mime.css"/>"#,
+                r#"<link rel="stylesheet" href="base.css"/>"#,
+                r#"<link rel="style&#115;heet" type="text&#47;css; charset=utf-8" media="only&#32;screen" href="over&#114;ide&#46;css"/>"#,
+                r#"<link rel="stylesheet" href="a&amp;amp;b.css"/>"#,
+                r#"<style disabled>.keep3 { display: none }</style>"#,
+                r#"<style type="text/plain">.keep4 { display: none }</style>"#,
+                r#"<style media="print &#47;* screen *&#47;">.keep5 { display: none }</style>"#,
+                r#"<style type="; charset=utf-8">.keep7 { display: none }</style>"#,
+                r#"<style media="(unknown: a\), screen)">.keep8 { display: none }</style>"#,
+                r#"<style type="text&#47;css" media="screen">.drop { display: none }</style>"#,
+                "</head><body>",
+                r#"<p class="keep">Keep1</p>"#,
+                r#"<p class="keep2">Keep2</p>"#,
+                r#"<p class="keep3">Keep3</p>"#,
+                r#"<p class="keep4">Keep4</p>"#,
+                r#"<p class="keep5">Keep5</p>"#,
+                r#"<p class="keep6">Keep6</p>"#,
+                r#"<p class="keep7">Keep7</p>"#,
+                r#"<p class="keep8">Keep8</p>"#,
+                r#"<p class="overridden">Shown</p>"#,
+                r#"<p class="amp">AmpShown</p>"#,
+                r#"<p class="drop">Dropped</p>"#,
+                "</body></html>",
+            ),
+        );
+        assert_eq!(streamed.done, whole.done);
+        let found = streamed.done;
+        assert_eq!(
+            texts(&found),
+            [
+                "Keep1", "Keep2", "Keep3", "Keep4", "Keep5", "Keep6", "Keep7", "Keep8", "Shown",
+                "AmpShown",
+            ]
+        );
+        let amp = found.iter().find(|p| p.text == "AmpShown").unwrap();
+        assert_eq!(amp.style, FontStyle::Bold);
+    }
+
+    #[test]
+    fn decorative_star_separator_prevents_duplicate_margin_scene_break() {
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em } .both { margin: 2em 0 }";
+        let found = styled_paragraphs(
+            css,
+            "<p>A</p><p>***</p><p class=\"top\">B</p>\
+             <p class=\"bottom\">C</p><p>* * *</p><p>D</p>\
+             <p>E</p><p class=\"both\">*&#160;*&#160;*</p><p>F</p>\
+             <p>G</p><p>**</p><p class=\"top\">H</p>\
+             <p>I</p><pre>***</pre><p class=\"top\">J</p>\
+             <p>K</p><p class=\"top\">***&lrm;</p><p>L</p>\
+             <p>M</p><p class=\"top\">***&lrm; text</p>",
+        );
+        assert_eq!(
+            texts(&found),
+            [
+                "A",
+                "***",
+                "B",
+                "C",
+                "* * *",
+                "D",
+                "E",
+                "*\u{a0}*\u{a0}*",
+                "F",
+                "G",
+                "**",
+                "* * *",
+                "H",
+                "I",
+                "***",
+                "* * *",
+                "J",
+                "K",
+                "***\u{200e}",
+                "L",
+                "M",
+                "* * *",
+                "***\u{200e} text",
+            ]
+        );
+    }
+
+    #[test]
+    fn styled_decorative_star_separator_keeps_single_break_with_following_margin() {
+        let css = ".top { margin-top: 2em } .bottom { margin-bottom: 2em } .both { margin: 2em 0 }";
+        for (sep, expected_sep) in [
+            ("<p><em>***</em></p>", "***"),
+            ("<p><em>*</em> <strong>*</strong> *</p>", "* * *"),
+            (
+                "<p><em>*</em>&#160;<strong>*</strong>&#160;*</p>",
+                "*\u{a0}*\u{a0}*",
+            ),
+        ] {
+            let body = std::format!("<p>Before</p>{sep}<p class=\"top\">After</p>");
+            let found = styled_paragraphs(css, &body);
+            assert_eq!(
+                texts(&found),
+                ["Before", expected_sep, "After"],
+                "unexpected margin break after styled separator {sep}"
+            );
+
+            let both_adj =
+                std::format!("<p class=\"bottom\">Before</p>{sep}<p class=\"top\">After</p>");
+            let found_both_adj = styled_paragraphs(css, &both_adj);
+            assert_eq!(
+                texts(&found_both_adj),
+                ["Before", expected_sep, "After"],
+                "unexpected margin break around styled separator {sep}"
+            );
+        }
+
+        let both_on_sep = styled_paragraphs(
+            css,
+            "<p>Before</p><p class=\"both\"><em>***</em></p><p>After</p>",
+        );
+        assert_eq!(texts(&both_on_sep), ["Before", "***", "After"]);
+
+        let two_stars = styled_paragraphs(
+            css,
+            "<p class=\"bottom\">Before</p><p><em>**</em></p><p class=\"top\">After</p>",
+        );
+        assert_eq!(
+            texts(&two_stars),
+            ["Before", "* * *", "**", "* * *", "After"]
+        );
+
+        let with_text = styled_paragraphs(
+            css,
+            "<p>Before</p><p><em>***</em> text</p><p class=\"top\">After</p>",
+        );
+        assert_eq!(texts(&with_text), ["Before", "*** text", "* * *", "After"]);
+    }
+
+    #[test]
+    fn invisible_only_paragraphs_do_not_produce_phantom_scene_breaks() {
+        let css = ".gap { margin-top: 2em }";
+        for (opener, expected) in [
+            ("<p>&#x200E;</p>", &["\u{200e}", "First."][..]),
+            ("<p>&#x200B;</p>", &["\u{200b}", "First."][..]),
+            ("<p>&shy;</p>", &["\u{00ad}", "First."][..]),
+            ("<p>&#x3000;</p>", &["\u{3000}", "First."][..]),
+            ("<p><em>&#x200E;</em></p>", &["First."][..]),
+        ] {
+            let leading = std::format!("{opener}<p class=\"gap\">First.</p>");
+            let found = styled_paragraphs(css, &leading);
+            assert_eq!(texts(&found), expected, "{opener}");
+        }
+
+        let trailing = styled_paragraphs(css, "<p>First.</p><p class=\"gap\">&#x200E;</p>");
+        assert_eq!(texts(&trailing), ["First.", "\u{200e}"]);
+
+        let collapsed = styled_paragraphs(
+            css,
+            "<p>First.</p><p class=\"gap\">&#x200E;</p><p>Second.</p>",
+        );
+        assert_eq!(
+            texts(&collapsed),
+            ["First.", "\u{200e}", "* * *", "Second."]
+        );
+
+        let lrm_star_sep = styled_paragraphs(
+            css,
+            "<p>Before.</p><p class=\"gap\">&#x200E;***</p><p class=\"gap\">After.</p>",
+        );
+        assert_eq!(texts(&lrm_star_sep), ["Before.", "\u{200e}***", "After."]);
+    }
+
+    #[test]
+    fn styled_star_prefix_preserves_styles_margins_and_inline_images() {
+        #[derive(Default)]
+        struct StyleImageSink {
+            events: StdVec<(std::string::String, FontStyle, bool)>,
+        }
+        impl XhtmlBlockSink for StyleImageSink {
+            fn push_block(
+                &mut self,
+                text: &str,
+                _: TextRole,
+                style: FontStyle,
+                _: TextAlign,
+                paragraph_end: bool,
+                _: u32,
+            ) -> Result<(), XhtmlError> {
+                self.events
+                    .push((std::string::String::from(text), style, paragraph_end));
+                Ok(())
+            }
+            fn push_image_with_break(
+                &mut self,
+                src: &str,
+                _: Option<&str>,
+                _: bool,
+                offset: u32,
+                scene_break_before: bool,
+                _context: Option<ImageContext>,
+            ) -> Result<(u32, bool), XhtmlError> {
+                if scene_break_before {
+                    self.push_block(
+                        "* * *",
+                        TextRole::Body,
+                        FontStyle::Regular,
+                        TextAlign::Center,
+                        true,
+                        offset,
+                    )?;
+                }
+                self.events
+                    .push((std::format!("[img:{src}]"), FontStyle::Regular, false));
+                Ok((
+                    crate::anchor::block_stream_len("* * *".len()) * u32::from(scene_break_before)
+                        + 1,
+                    true,
+                ))
+            }
+            fn wants_inline_images(&self) -> bool {
+                true
+            }
+        }
+
+        let mut buf = [0u8; 1024];
+        let mut rules = CssRules::new(&mut buf);
+
+        let xhtml = concat!(
+            "<html><head><style>.bottom { margin-bottom: 2em }</style></head>",
+            "<body>",
+            "<p class=\"bottom\">Before</p>",
+            "<p><em>*</em> text</p>",
+            "<p class=\"bottom\">Between</p>",
+            "<p><em>*</em> *text</p>",
+            "<p class=\"bottom\">BeforeImg</p>",
+            "<p><em>*</em><img src=\"x.png\"/></p>",
+            "</body></html>",
+        );
+        let mut whole = StyleImageSink::default();
+        rules.begin_chapter(true);
+        xhtml_blocks_to_sink(xhtml, Some(&mut rules), &mut whole).expect("whole parses");
+
+        let mut streamed = StyleImageSink::default();
+        let mut tok = StreamingXmlTokenizer::new();
+        let mut parser = XhtmlBlockStreamParser::new(false);
+        rules.begin_chapter(true);
+        for chunk in xhtml.as_bytes().chunks(5) {
+            tok.feed_xhtml_blocks(chunk, &mut parser, Some(&mut rules), &mut streamed)
+                .expect("stream parses");
+        }
+        tok.finish_xhtml_blocks(&mut parser, &mut streamed)
+            .expect("finishes");
+        assert_eq!(whole.events, streamed.events);
+        assert_eq!(
+            whole.events,
+            [
+                ("".into(), FontStyle::Regular, true),
+                ("Before".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                (" text".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("Between".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                (" *".into(), FontStyle::Regular, false),
+                ("text".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("BeforeImg".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("* * *".into(), FontStyle::Regular, true),
+                ("*".into(), FontStyle::Italic, false),
+                ("[img:x.png]".into(), FontStyle::Regular, false),
+                ("".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+                ("".into(), FontStyle::Regular, true),
+            ]
+        );
     }
 
     #[test]
@@ -12889,7 +18255,13 @@ mod style_reference {
         let tag = attribute_tag(css);
         let mut found = Vec::new();
         style_declarations(attr_value(&tag, "style").unwrap(), |declaration| {
-            found.push(declaration)
+            // The reference reads these three.
+            if matches!(
+                declaration.property,
+                StyleProperty::Display | StyleProperty::Visibility | StyleProperty::All
+            ) {
+                found.push(declaration)
+            }
         });
         found
     }

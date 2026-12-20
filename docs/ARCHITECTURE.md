@@ -1227,6 +1227,114 @@ styles, and the cascade has its own tests. `TOC.BIN` reloads without a re-parse,
 text blocks are emitted, so this retires cache v40 and earlier (cache v41) and
 old reading anchors (content stream v10).
 
+Three more tags shape book text. `cite` is italic, as `em` is. A digit inside
+`sup` is stored as its superscript character, so a note reference reads as
+one. The shipped faces have glyphs for superscripts 1, 2 and 3. For a missing
+superscript, measurement and drawing use the corresponding digit from the
+16px apparatus face, raised by a third of the body baseline
+(`display::font::raised_digit`). The pack builder writes an empty metric when
+a source font lacks one of the three Latin-1 superscripts. Older packs with a
+placeholder glyph in those slots need rebuilding to use the fallback.
+The reader marks a raised digit with `RAISED_DIGIT_OFFSET` in place of a
+pack offset, and the draw path blits the built-in bitmap for it. Text inside
+`pre` keeps its line breaks and spacing. Each source line is a paragraph of
+its own, left aligned by default (inherited alignment such as `right` is
+preserved, while `justify` becomes `left` for literal lines), with no first-line
+indent. A tab expands to four spaces. A space that opens a line or follows
+another space is stored as a no-break space. Ordinary wrapping preserves
+these spaces and breaks only at regular spaces. If a token is wider than
+an empty line, the reader splits it at the last character boundary that fits,
+even next to a no-break space, so the entire token stays readable.
+`XhtmlBlockSink::push_text_run` carries the
+paragraph mode through pending images and their alt text. In `CONT.BIN`, bit 6
+suppresses the first-line indent and bit 7 preserves literal lines through
+replay. Literal lines still drop control characters but skip prose cleanup,
+including the rewrite of decorative separators. This keeps `BlockRecord` the
+same size. Cache v54, `CONT.BIN` v8, content stream v18 and layout v31 retire
+older captures and pages. Preserving lines and converting superscripts
+([#466](https://github.com/chongfun/calendula-os/issues/466)) change byte
+offsets. A saved place with an older stream version still identifies the
+copy that owns its directory. `PlaceRecord::decode_owner` verifies the
+checksum and reads that identity so another copy with the same directory
+hash cannot overwrite it. Restoring the anchor requires the current version.
+
+A book build reads the book's stylesheets into a bounded rule table
+(`proto::epub::CssRules`). Each 11-byte rule holds a 40-bit selector key,
+a 16-bit source order and a packed `CssStyle`. The key distinguishes tags,
+classes and qualified classes. For a qualified class, six bits identify
+possible matching tags when an oversized opening tag loses its class.
+A collision in those six bits favors keeping the text visible. The table
+matches bare tags, `.class` and `tag.class`. A selector with a combinator, a pseudo-class,
+an attribute test or an id is left out, because cutting it down to its last
+part would style elements it does not name. Rules inside `@media` and other
+at-rule blocks are left out too. Declarations go through the tokenizer and cascade the `style` attribute uses, so a stylesheet and an attribute agree on what a value means, and an inline declaration wins at equal `!important` priority. The table,
+its parse buffers and the path scratch its loader needs are 4 KB carved from
+the XHTML scratch between the XHTML stream buffer (`READER_XHTML_SCRATCH - LINE_WINDOW_BYTES - CSS_SCRATCH_BYTES`, now 11 KB; separate from `ZipInflateScratch`'s 32 KiB DEFLATE history ring) and the line window,
+so they cost no static RAM and nothing on the stack, and about 275 rules fit.
+A full table drops later rules.
+
+The block parser reads a chapter's `<link rel="stylesheet">` elements and
+`<style>` text while it skips the `<head>`. At `<body>` it compares a hash of
+the chapter's ZIP directory and links with the one the table was loaded from.
+When they match, parsing continues without an extra card read. Otherwise
+the parser stops with
+`XhtmlError::StylesheetsWanted` before any block. The build then reads each
+linked stylesheet through the table's stream parser
+(`book_build::load_stylesheets`) and starts the chapter again. That costs the
+chapter's first window a second time, and one entry lookup and read for each
+stylesheet. Consecutive chapters in the same directory that use the same
+links share one load. The next build step reuses the scratch and reloads
+the first linked stylesheet it encounters. A chapter with no links leaves the table in place and unused while its own `<style>` rules fit; if local rules exceed remaining capacity, `CssRules::begin_body` defers eviction until `<head>` links are known and restarts to clear inactive linked rules and their source identity so the next linked chapter reloads its sheets. The loader checks both the declared size
+and the decoded byte count against a 256 KiB limit. Before each file, it
+copies the occupied rules into part of the idle chapter window. A failed
+read or size mismatch restores the previous rules, including any selectors
+the damaged file had overwritten. Rules from a chapter's own `<style>` are appended after the linked ones
+(giving linked rules priority if the table fills) and dropped when the next chapter starts.
+
+Linked stylesheets ([#454](https://github.com/chongfun/calendula-os/issues/454))
+are optional ZIP entries. Checking that the header and payload fit the archive
+and that stored entries have matching sizes lets the loader skip a broken
+sheet before a read beyond the book looks like a card failure. The storage
+tests trace sector reads to verify that a same-size reopen uses cached sections
+and a resize uses `CONT.BIN`. Rebuilding from the EPUB could otherwise produce
+identical lines while hiding a cache miss.
+
+An element's style is its stylesheet rules with its `style` attribute winning at equal `!important` priority. `font-style` and `font-weight` set italic and bold for the element's
+text, and `normal` takes either back inside an element that set it. A heading
+keeps its bold whatever its own tag sets, while an element inside it can still take a normal weight. `text-align` applies to a block
+element and to the blocks inside it. Inheritance begins at the body.
+Tables inherit alignment unless the table or row specifies its own.
+Headings stay centered. `TextAlign::Right` is the fourth alignment: a right-aligned line
+wraps in the full column, takes no first-line indent and is drawn so that its
+ink ends at the right margin. The cache stores it as align byte 3.
+`display: none` from a rule skips the element's subtree the way hidden HTML attributes do, while `visibility: hidden` inherits and can be restored inside descendants with `visibility: visible`; an inline `style` attribute wins over a rule at equal `!important` priority. The parser keeps what a styled element changed in a frame
+and puts it back at the end tag. It holds 8 frames, and a styled element
+nested deeper than that keeps the style around it.
+
+Three more properties are read on block elements only. `text-indent` of
+nothing takes the first-line indent from the element's paragraphs, the way a
+`<pre>` line has none. `white-space: pre`, `pre-wrap` and `break-spaces` send
+the element's text down the `<pre>` path, and `pre-line` keeps its line
+breaks and collapses its spaces. `margin`, `margin-top` and `margin-bottom`
+are sorted into nothing, a paragraph's worth, and a scene's worth, which is
+1.5em, 20px, 15pt or 4% and up. A scene's margin above or below a `<p>`,
+`<div>` or `<section>` puts the `* * *` line that `<hr>` gives before the
+next text.
+
+The reader sets paragraphs apart by their indent and the book may set them
+apart by space, so these rules keep a book's own spacing from reading as
+scene breaks or as missing indents:
+
+- A rule for a bare tag, such as `p`, is the book's default. It neither
+  takes the indent away nor makes a scene break.
+- `text-indent` of nothing beside a paragraph-sized margin keeps the indent.
+- A scene's margin counts only next to a paragraph without the same margin.
+- A paragraph with a scene's margin on both sides and text inside is an
+  inset, such as a letter, and makes no break. An empty paragraph with those
+  margins marks a break whether self-closing or explicitly closed. A centered
+  paragraph makes no break.
+- No break comes first in a chapter, after a heading or after another break.
+
 A chapter is a spine item, and a long one paginates into several sections. The
 builder closes the current section and opens the next when its in-RAM arena
 fills, where the text budget (16 KB) is the binding limit for prose, well ahead

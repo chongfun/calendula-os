@@ -8,9 +8,10 @@ use proto::anchor::decode_progression;
 use proto::book::BookId;
 use proto::cache::{BookV2SectionRecord, ContentImageKind, CONTENT_HEADER_BYTES};
 use proto::epub::{
-    parse_opf_streamed, strip_fragment, Epub3NavStreamParser, EpubTocSink, EpubZipOps,
-    NcxStreamParser, OwnedZipEntry, ReadAt, StreamingXmlTokenizer, TocError, XhtmlBlockSink,
-    XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream, MAX_ENTRY_NAME_BYTES,
+    parse_opf_streamed, strip_fragment, CssRules, CssTableState, Epub3NavStreamParser, EpubTocSink,
+    EpubZipOps, NcxStreamParser, OwnedZipEntry, ReadAt, StreamingXmlTokenizer, TocError,
+    XhtmlBlockSink, XhtmlBlockStreamParser, XhtmlError, ZipInflateScratch, ZipStream,
+    MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES, MAX_STYLESHEET_LINKS,
 };
 use proto::hyphen::{word_breaks, Hyphenation, WordBreak, MAX_WORD_BREAKS};
 use proto::image::paragraph::ImageParagraphSink;
@@ -21,7 +22,7 @@ use proto::image::token::{
 };
 use proto::library_path::{BookRoot, LibraryPath};
 use proto::nvm::AppStateRecord;
-use proto::text::{TextAlign, TextRole};
+use proto::text::{TextAlign, TextMode, TextRole};
 use reader_cache::files;
 use reader_cache::files::{BookIndexLoadResult, CacheLoadResult};
 use reader_cache::layout;
@@ -43,6 +44,8 @@ use ui::reading::{
 const EPUB_READ_AT_CHUNK_BYTES: usize = 8192;
 const EPUB_OPEN_READ_OP_LIMIT: u32 = 65_536;
 const EPUB_OPEN_READ_BYTE_LIMIT: u32 = 64 * 1024 * 1024;
+const EPUB_STYLESHEET_READ_OP_LIMIT: u32 = 2_048;
+const EPUB_STYLESHEET_READ_BYTE_LIMIT: u32 = 2 * 1024 * 1024;
 
 /// How long one background build step may hold the display task before it
 /// hands back to renders and page turns.
@@ -2490,9 +2493,9 @@ fn fault_for(error: ReaderCacheError) -> ReaderFault {
         ReaderCacheError::Epub(EpubError::TooManySpineItems | EpubError::MetadataTooLarge) => {
             ReaderFault::TooLarge
         }
-        ReaderCacheError::Xhtml(XhtmlError::TooManyRuns | XhtmlError::NestingTooDeep) => {
-            ReaderFault::TooLarge
-        }
+        ReaderCacheError::Xhtml(
+            XhtmlError::TooManyRuns | XhtmlError::NestingTooDeep | XhtmlError::StylesheetsWanted,
+        ) => ReaderFault::TooLarge,
         ReaderCacheError::Utf8 | ReaderCacheError::MissingSpine => ReaderFault::Damaged,
         ReaderCacheError::NoBodyText => ReaderFault::NoText,
         ReaderCacheError::SectionRead | ReaderCacheError::IndexWrite => ReaderFault::Card,
@@ -2655,6 +2658,8 @@ where
         read_bytes: 0,
         max_read_ops: EPUB_OPEN_READ_OP_LIMIT,
         max_read_bytes: EPUB_OPEN_READ_BYTE_LIMIT,
+        stylesheet_read_ops: 0,
+        stylesheet_read_bytes: 0,
         read_budget_exceeded: false,
     };
     let zip = ZipStream::new(reader, scratch.tail)?;
@@ -2731,7 +2736,7 @@ fn build_or_load_epub_cache_from_zip<
     scratch: ZipBuildScratch<'_>,
 ) -> Result<Option<(BookBuildResume, proto::progress::JobProgress)>, ReaderCacheError>
 where
-    Z: EpubZipOps,
+    Z: EpubZipOps + StylesheetReadBudgetZip,
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
@@ -3032,6 +3037,10 @@ where
         Some(_) => files::ContentCapture::disabled(stage_buf, source_identity),
     };
 
+    // Which stylesheets the rule table holds, from one chapter of this step
+    // to the next.
+    let mut css_state = CssTableState::default();
+
     // The SECTIONS directory stays open for the whole spine walk; every
     // section flush is one file open instead of a four-level dir walk.
     //
@@ -3091,9 +3100,15 @@ where
                 return Ok(Some(spine_u16));
             }
             walked_this_step += 1;
-            let (xhtml_window, line_window_scratch) = scratch
+            // The rule table sits between the two windows, where no chapter
+            // of this step writes over it. A later step starts from
+            // `CssTableState::default()` and loads it again.
+            let (xhtml_window, rest) = scratch
                 .xhtml
-                .split_at_mut(READER_XHTML_SCRATCH - LINE_WINDOW_BYTES);
+                .split_at_mut(READER_XHTML_SCRATCH - LINE_WINDOW_BYTES - CSS_SCRATCH_BYTES);
+            let (css_scratch, line_window_scratch) = rest.split_at_mut(CSS_SCRATCH_BYTES);
+            let (css_paths, css_table) = css_scratch.split_at_mut(CSS_PATH_BYTES);
+            let mut css = CssRules::resume(css_table, css_state);
             let mut sink = LibraryBlockSink::begin_spine(
                 &mut *library,
                 root,
@@ -3133,32 +3148,74 @@ where
                     spine_u16,
                 )
             });
-            let (read_result, finished) = match lookup.as_mut() {
-                Some(lookup) => {
-                    let mut image_sink =
-                        ImageParagraphSink::new(&mut capture_sink, lookup, &mut image_pending[..]);
-                    let (read, finished) = stream_chapter(
+            let mut stylesheets_loaded = false;
+            let (read_result, finished) = loop {
+                css.begin_chapter_at(!stylesheets_loaded, xhtml_path.as_str());
+                let chapter_budget = if !stylesheets_loaded {
+                    zip.snapshot_read_budget()
+                } else {
+                    None
+                };
+                let outcome = match lookup.as_mut() {
+                    Some(lookup) => {
+                        let mut image_sink = ImageParagraphSink::new(
+                            &mut capture_sink,
+                            lookup,
+                            &mut image_pending[..],
+                        );
+                        let (read, finished) = stream_chapter(
+                            &mut zip,
+                            xhtml_entry,
+                            scratch.compressed,
+                            xhtml_window,
+                            &mut *scratch.zip_inflate,
+                            &mut parse_error,
+                            &mut css,
+                            &mut image_sink,
+                        );
+                        if parse_error == Some(XhtmlError::StylesheetsWanted) {
+                            (read, finished)
+                        } else {
+                            // Ends the chapter: images still held go out as
+                            // blocks.
+                            (read, finished.and_then(|()| image_sink.finish()))
+                        }
+                    }
+                    None => stream_chapter(
                         &mut zip,
                         xhtml_entry,
                         scratch.compressed,
                         xhtml_window,
                         &mut *scratch.zip_inflate,
                         &mut parse_error,
-                        &mut image_sink,
-                    );
-                    // Ends the chapter: images still held go out as blocks.
-                    (read, finished.and_then(|()| image_sink.finish()))
+                        &mut css,
+                        &mut capture_sink,
+                    ),
+                };
+                if parse_error != Some(XhtmlError::StylesheetsWanted) || stylesheets_loaded {
+                    break outcome;
                 }
-                None => stream_chapter(
+                // The chapter stopped at its `<body>` with nothing pushed.
+                // Refund the head-probe read budget before loading stylesheets
+                // and starting the chapter over.
+                zip.restore_read_budget(chapter_budget);
+                parse_error = None;
+                stylesheets_loaded = true;
+                let budget = zip.enter_stylesheet_budget();
+                let load_result = load_stylesheets(
                     &mut zip,
-                    xhtml_entry,
+                    xhtml_path.as_str(),
+                    &mut css,
+                    css_paths,
+                    scratch.header,
                     scratch.compressed,
                     xhtml_window,
                     &mut *scratch.zip_inflate,
-                    &mut parse_error,
-                    &mut capture_sink,
-                ),
+                );
+                zip.leave_stylesheet_budget(budget);
+                load_result?;
             };
+            css_state = css.state();
             if lookup.as_ref().is_some_and(|lookup| lookup.card_failed()) {
                 // The image index failed to read or write: a storage fault,
                 // retried as one, not the chapter's text running out.
@@ -3479,6 +3536,27 @@ where
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
+        self.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            TextMode::Prose,
+            logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
         self.capture.push_block_record(
             self.spine_index,
             text,
@@ -3486,10 +3564,18 @@ where
             style,
             align,
             paragraph_end,
+            mode,
             logical_offset,
         );
-        self.inner
-            .push_block(text, role, style, align, paragraph_end, logical_offset)
+        self.inner.push_text_run(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            mode,
+            logical_offset,
+        )
     }
 
     fn push_image_block(
@@ -3505,6 +3591,7 @@ where
             alt,
             false,
             false,
+            TextMode::Prose,
             (
                 TextRole::Body,
                 proto::text::FontStyle::Regular,
@@ -3520,6 +3607,7 @@ where
         image: ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
@@ -3532,6 +3620,7 @@ where
             "",
             leading_space,
             drop_cap,
+            mode,
             (role, style, align),
             logical_offset,
         );
@@ -3539,6 +3628,7 @@ where
             image,
             leading_space,
             drop_cap,
+            mode,
             role,
             style,
             align,
@@ -3852,12 +3942,13 @@ where
             );
             while let Some((record, text)) = group.next_block()? {
                 let pushed = match record.image {
-                    ContentImageKind::None => sink.push_block(
+                    ContentImageKind::None => sink.push_text_run(
                         text,
                         record.role,
                         record.style,
                         record.align,
                         record.paragraph_end,
+                        record.mode,
                         record.logical_offset,
                     ),
                     ContentImageKind::Block => {
@@ -3872,6 +3963,7 @@ where
                             image,
                             record.leading_space,
                             record.drop_cap,
+                            record.mode,
                             record.role,
                             record.style,
                             record.align,
@@ -3930,7 +4022,7 @@ fn load_epub_toc<Z>(
     scratch: TocScratch<'_>,
 ) -> usize
 where
-    Z: EpubZipOps,
+    Z: EpubZipOps + StylesheetReadBudgetZip,
 {
     library.clear_toc();
     // Small reusable window for inflate output. The streaming tokenizer
@@ -4347,7 +4439,11 @@ fn file_name(value: &str) -> &str {
 /// first decoded window, mirroring the whole-document contains() check.
 /// Returns how the read ended and, for a read that reached the end, how the
 /// parser's finish did; a parse error on the way is left in `parse_error`
-/// and the read reports `Inflate`.
+/// and the read reports `Inflate`. With stylesheet reload enabled, that
+/// error is [`XhtmlError::StylesheetsWanted`] when the chapter links sheets
+/// `css` does not hold. Nothing has reached `sink` then. The caller starts
+/// the chapter in the CSS table first.
+#[allow(clippy::too_many_arguments)]
 fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     zip: &mut Z,
     entry: OwnedZipEntry,
@@ -4355,6 +4451,7 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     window: &mut [u8],
     inflate: &mut ZipInflateScratch,
     parse_error: &mut Option<XhtmlError>,
+    css: &mut CssRules<'_>,
     sink: &mut S,
 ) -> (Result<(), proto::epub::ZipError>, Result<(), XhtmlError>) {
     let mut tokenizer = StreamingXmlTokenizer::new();
@@ -4365,7 +4462,7 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
             XhtmlBlockStreamParser::new(!has_body)
         });
         tokenizer
-            .feed_xhtml_blocks(chunk, parser, None, sink)
+            .feed_xhtml_blocks(chunk, parser, Some(&mut *css), sink)
             .map_err(|err| {
                 *parse_error = Some(err);
                 proto::epub::ZipError::Inflate
@@ -4376,6 +4473,83 @@ fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
         _ => Ok(()),
     };
     (read, finished)
+}
+
+/// What the spine walk lends the rule table out of the XHTML scratch.
+const CSS_SCRATCH_BYTES: usize = 4096;
+/// The head of that: a resolved stylesheet path, and the name scratch its
+/// lookup compares against. The ZIP name scratch itself is the image
+/// lookup's while a chapter streams.
+const CSS_PATH_BYTES: usize = 2 * MAX_ENTRY_NAME_BYTES;
+
+/// Fills `css` from the stylesheets the chapter at `chapter_path` links. A
+/// stylesheet that is missing, too large or damaged is left out, and only a
+/// storage fault fails the load.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_stylesheets<Z: EpubZipOps>(
+    zip: &mut Z,
+    chapter_path: &str,
+    css: &mut CssRules<'_>,
+    paths: &mut [u8],
+    header: &mut [u8; READER_HEADER_SCRATCH],
+    compressed: &mut [u8],
+    window: &mut [u8],
+    inflate: &mut ZipInflateScratch,
+) -> Result<(), proto::epub::ZipError> {
+    let (path, name) = paths.split_at_mut(paths.len() / 2);
+    // The chapter has stopped. Lend part of its idle inflate window to
+    // the rollback copy, leaving the rest for stylesheet decoding.
+    let (backup, window) = window.split_at_mut(CSS_SCRATCH_BYTES);
+    css.begin_load();
+    for index in 0..MAX_STYLESHEET_LINKS {
+        let Some(href) = css.linked_href(index) else {
+            break;
+        };
+        let Ok(path) = proto::image::path::resolve_image_path(chapter_path, href, path) else {
+            continue;
+        };
+        let entry = match zip.find_entry(path, header, name) {
+            Ok(entry) => entry,
+            Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            Err(proto::epub::ZipError::ReadBudgetExceeded) => {
+                slog!("epub: stylesheet {} budget exceeded", path);
+                break;
+            }
+            Err(err) => {
+                slog!("epub: stylesheet {} not found ({:?})", path, err);
+                continue;
+            }
+        };
+        if entry.uncompressed_size > MAX_STYLESHEET_BYTES
+            || (entry.compression_method == 0 && entry.compressed_size != entry.uncompressed_size)
+        {
+            slog!(
+                "epub: stylesheet {} skipped ({} B)",
+                path,
+                entry.uncompressed_size
+            );
+            continue;
+        }
+        let read = {
+            css.begin_linked_sheet(index);
+            css.read_linked_sheet(entry.uncompressed_size, backup, |emit| {
+                zip.read_entry_to_sink(entry, compressed, window, inflate, emit)
+            })
+        };
+        match read {
+            Ok(()) => {}
+            Err(proto::epub::ZipError::Io) => return Err(proto::epub::ZipError::Io),
+            Err(proto::epub::ZipError::ReadBudgetExceeded) => {
+                slog!("epub: stylesheet {} budget exceeded", path);
+                break;
+            }
+            Err(err) => slog!("epub: stylesheet {} unreadable ({:?})", path, err),
+        }
+    }
+    css.finish_load();
+    slog!("epub: stylesheets loaded, {} rule(s)", css.len());
+    Ok(())
 }
 
 /// A book's file on the card, read at offsets within the open's read budget.
@@ -4392,6 +4566,16 @@ pub(crate) struct SdFileReadAt<
 {
     file: File<'a, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     len: u32,
+    read_ops: u32,
+    read_bytes: u32,
+    max_read_ops: u32,
+    max_read_bytes: u32,
+    stylesheet_read_ops: u32,
+    stylesheet_read_bytes: u32,
+    read_budget_exceeded: bool,
+}
+
+struct ReadBudgetSnapshot {
     read_ops: u32,
     read_bytes: u32,
     max_read_ops: u32,
@@ -4414,8 +4598,44 @@ where
             read_bytes: 0,
             max_read_ops: EPUB_OPEN_READ_OP_LIMIT,
             max_read_bytes: EPUB_OPEN_READ_BYTE_LIMIT,
+            stylesheet_read_ops: 0,
+            stylesheet_read_bytes: 0,
             read_budget_exceeded: false,
         }
+    }
+
+    fn snapshot_read_budget(&self) -> ReadBudgetSnapshot {
+        ReadBudgetSnapshot {
+            read_ops: self.read_ops,
+            read_bytes: self.read_bytes,
+            max_read_ops: self.max_read_ops,
+            max_read_bytes: self.max_read_bytes,
+            read_budget_exceeded: self.read_budget_exceeded,
+        }
+    }
+
+    fn restore_read_budget(&mut self, saved: ReadBudgetSnapshot) {
+        self.read_ops = saved.read_ops;
+        self.read_bytes = saved.read_bytes;
+        self.max_read_ops = saved.max_read_ops;
+        self.max_read_bytes = saved.max_read_bytes;
+        self.read_budget_exceeded = saved.read_budget_exceeded;
+    }
+
+    fn enter_stylesheet_budget(&mut self) -> ReadBudgetSnapshot {
+        let saved = self.snapshot_read_budget();
+        self.read_ops = self.stylesheet_read_ops;
+        self.read_bytes = self.stylesheet_read_bytes;
+        self.max_read_ops = EPUB_STYLESHEET_READ_OP_LIMIT;
+        self.max_read_bytes = EPUB_STYLESHEET_READ_BYTE_LIMIT;
+        self.read_budget_exceeded = false;
+        saved
+    }
+
+    fn leave_stylesheet_budget(&mut self, saved: ReadBudgetSnapshot) {
+        self.stylesheet_read_ops = self.read_ops;
+        self.stylesheet_read_bytes = self.read_bytes;
+        self.restore_read_budget(saved);
     }
 
     /// An idle metadata probe gets much smaller ZIP I/O limits than a book open.
@@ -4424,6 +4644,48 @@ where
         reader.max_read_ops = 2_048;
         reader.max_read_bytes = 4 * 1024 * 1024;
         reader
+    }
+}
+
+trait StylesheetReadBudgetZip {
+    fn snapshot_read_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        None
+    }
+
+    fn restore_read_budget(&mut self, _saved: Option<ReadBudgetSnapshot>) {}
+
+    fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        None
+    }
+
+    fn leave_stylesheet_budget(&mut self, _saved: Option<ReadBudgetSnapshot>) {}
+}
+
+impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>
+    StylesheetReadBudgetZip
+    for ZipStream<'_, SdFileReadAt<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn snapshot_read_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        Some(self.reader_mut().snapshot_read_budget())
+    }
+
+    fn restore_read_budget(&mut self, saved: Option<ReadBudgetSnapshot>) {
+        if let Some(saved) = saved {
+            self.reader_mut().restore_read_budget(saved);
+        }
+    }
+
+    fn enter_stylesheet_budget(&mut self) -> Option<ReadBudgetSnapshot> {
+        Some(self.reader_mut().enter_stylesheet_budget())
+    }
+
+    fn leave_stylesheet_budget(&mut self, saved: Option<ReadBudgetSnapshot>) {
+        if let Some(saved) = saved {
+            self.reader_mut().leave_stylesheet_budget(saved);
+        }
     }
 }
 
@@ -4581,9 +4843,12 @@ struct LibraryBlockSink<
     line_style: FontStyle,
     pending_space: bool,
     dropping_paragraph: bool,
+    paragraph_has_output: bool,
+    paragraph_preformatted: bool,
     pub(crate) hyphenation: Hyphenation,
     pub(crate) hyphen_run: u8,
     pub(crate) line_hyphenated: bool,
+    line_mid_word: bool,
     pub(crate) line_unindented: bool,
     /// Whether the block before the arena's first sets the paragraph after
     /// it flush left (`ui::reading::suppresses_following_indent`). That
@@ -4593,6 +4858,9 @@ struct LibraryBlockSink<
     target_pages: usize,
     generate_toc_from_headings: bool,
     generated_toc_for_spine: bool,
+    pending_toc_role: Option<TextRole>,
+    pending_toc_title: String<{ proto::cache::TOC_CHAPTER_TITLE_BYTES }>,
+    pending_toc_join_no_space: bool,
     /// Incremental page-index cursor: each appended line advances the page
     /// records in O(1) instead of triggering a full `rebuild_page_index`
     /// re-walk of every accumulated block — O(blocks²) per section before.
@@ -4664,15 +4932,21 @@ where
             line_style: FontStyle::Regular,
             pending_space: false,
             dropping_paragraph: false,
+            paragraph_has_output: false,
+            paragraph_preformatted: false,
             hyphenation,
             hyphen_run: 0,
             line_hyphenated: false,
+            line_mid_word: false,
             line_unindented: false,
             flush_left_after_written: false,
             stopped: false,
             target_pages,
             generate_toc_from_headings,
             generated_toc_for_spine: false,
+            pending_toc_role: None,
+            pending_toc_title: String::new(),
+            pending_toc_join_no_space: false,
             block_offset: 0,
             block_len: 0,
             block_consumed: 0,
@@ -4890,8 +5164,82 @@ where
         self.page_overflowed = false;
     }
 
+    fn commit_pending_toc(&mut self) {
+        let Some(role) = self.pending_toc_role.take() else {
+            return;
+        };
+        if !self.generated_toc_for_spine
+            && !self.pending_toc_title.is_empty()
+            && self.library.push_toc_record(
+                self.pending_toc_title.as_str(),
+                heading_toc_level(role),
+                self.spine_index as i16,
+            )
+        {
+            self.generated_toc_for_spine = true;
+        }
+        self.pending_toc_title.clear();
+        self.pending_toc_join_no_space = false;
+    }
+
+    fn note_generated_toc_line(&mut self, line: &str, role: TextRole) {
+        let mid_word_break = core::mem::take(&mut self.line_mid_word);
+        let synthetic_hyphen = self.line_hyphenated;
+        if !self.generate_toc_from_headings || self.generated_toc_for_spine {
+            return;
+        }
+        if matches!(
+            role,
+            TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+        ) {
+            if self.pending_toc_role.is_some_and(|prev| prev != role) {
+                self.commit_pending_toc();
+                if self.generated_toc_for_spine {
+                    return;
+                }
+            }
+            let mut plain = String::<160>::new();
+            push_plain_styled_text(line, &mut plain);
+            let trimmed = plain.as_str().trim();
+            let trimmed = if synthetic_hyphen {
+                trimmed.strip_suffix('-').unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if trimmed.is_empty() {
+                self.pending_toc_join_no_space = false;
+                return;
+            }
+            if self.pending_toc_role.is_none() {
+                self.pending_toc_role = Some(role);
+            } else if !self.pending_toc_title.is_empty() && !self.pending_toc_join_no_space {
+                let Some(first) = trimmed.chars().next() else {
+                    return;
+                };
+                if self.pending_toc_title.len() + 1 + first.len_utf8()
+                    <= self.pending_toc_title.capacity()
+                {
+                    let _ = self.pending_toc_title.push(' ');
+                } else {
+                    self.commit_pending_toc();
+                    return;
+                }
+            }
+            for ch in trimmed.chars() {
+                if self.pending_toc_title.push(ch).is_err() {
+                    self.commit_pending_toc();
+                    return;
+                }
+            }
+            self.pending_toc_join_no_space = mid_word_break;
+        } else {
+            self.commit_pending_toc();
+        }
+    }
+
     fn finish_spine(&mut self, partial: bool) {
         flush_styled_preview_line(self, true);
+        self.commit_pending_toc();
         self.flush_section(partial || self.stopped, false);
     }
 
@@ -4991,6 +5339,37 @@ where
         true
     }
 
+    #[expect(clippy::too_many_arguments)] // One pushed block, as the sink trait hands it over
+    fn push_text_block(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        if self.stopped {
+            return Err(XhtmlError::TooManyRuns);
+        }
+        self.flush_if_full();
+        self.block_offset = logical_offset;
+        self.block_len = text.len() as u32;
+        self.block_consumed = 0;
+        push_styled_preview_fragment(
+            self,
+            text,
+            preview_style_for_proto_style(style, role),
+            role,
+            align,
+            paragraph_end,
+            mode,
+        );
+        self.flush_if_full();
+        Ok(())
+    }
+
     fn flush_if_full(&mut self) {
         if self.library.page_count() >= self.target_pages
             || self.library.block_count() >= self.library.block_capacity().saturating_sub(4)
@@ -5025,23 +5404,36 @@ where
         paragraph_end: bool,
         logical_offset: u32,
     ) -> Result<(), XhtmlError> {
-        if self.stopped {
-            return Err(XhtmlError::TooManyRuns);
-        }
-        self.flush_if_full();
-        self.block_offset = logical_offset;
-        self.block_len = text.len() as u32;
-        self.block_consumed = 0;
-        push_styled_preview_fragment(
-            self,
+        self.push_text_block(
             text,
-            preview_style_for_proto_style(style, role),
             role,
+            style,
             align,
             paragraph_end,
-        );
-        self.flush_if_full();
-        Ok(())
+            TextMode::Prose,
+            logical_offset,
+        )
+    }
+
+    fn push_text_run(
+        &mut self,
+        text: &str,
+        role: TextRole,
+        style: proto::text::FontStyle,
+        align: TextAlign,
+        paragraph_end: bool,
+        mode: TextMode,
+        logical_offset: u32,
+    ) -> Result<(), XhtmlError> {
+        self.push_text_block(
+            text,
+            role,
+            style,
+            align,
+            paragraph_end,
+            mode,
+            logical_offset,
+        )
     }
 
     fn push_image_block(
@@ -5057,6 +5449,7 @@ where
         if !self.line.is_empty() {
             flush_styled_preview_line(self, true);
         }
+        self.commit_pending_toc();
         self.flush_if_full();
         if self.stopped {
             return Err(XhtmlError::TooManyRuns);
@@ -5109,6 +5502,7 @@ where
         image: ContentImage,
         leading_space: bool,
         drop_cap: bool,
+        mode: TextMode,
         role: TextRole,
         style: proto::text::FontStyle,
         align: TextAlign,
@@ -5143,7 +5537,7 @@ where
                 height,
             },
             leading_space,
-            drop_cap,
+            drop_cap || mode != TextMode::Prose,
             role,
             preview_style_for_proto_style(style, role),
             align,
@@ -5173,7 +5567,7 @@ fn place_inline_image<
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     image: InlineImageToken,
     mut leading_space: bool,
-    drop_cap: bool,
+    unindented: bool,
     role: TextRole,
     style: FontStyle,
     align: TextAlign,
@@ -5194,7 +5588,10 @@ fn place_inline_image<
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
-        if drop_cap {
+        if unindented
+            && matches!(role, TextRole::Body)
+            && matches!(align, TextAlign::Left | TextAlign::Justify)
+        {
             sink.line_unindented = true;
         }
     }
@@ -5253,6 +5650,9 @@ fn place_inline_image<
             return;
         }
         wrap_line(sink);
+        if sink.dropping_paragraph {
+            return;
+        }
         leading_space = false;
     }
 }
@@ -5288,6 +5688,7 @@ fn push_styled_preview_fragment<
     role: TextRole,
     align: TextAlign,
     paragraph_end: bool,
+    mode: TextMode,
 ) where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -5295,15 +5696,20 @@ fn push_styled_preview_fragment<
     if sink.dropping_paragraph {
         if paragraph_end {
             sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             sink.pending_space = false;
         }
         return;
     }
+    let preformatted = mode == TextMode::Preformatted;
+    sink.paragraph_preformatted |= preformatted;
     let mut normalized = String::<MAX_READER_BLOCK_TEXT>::new();
     // A book with images writes image tokens into its lines, so its own
     // text loses the mark a token starts with.
+    let drop_object_marks = sink.library.book_has_images();
     let (starts_with_space, ends_with_space) =
-        push_normalized_decoded(text, &mut normalized, sink.library.book_has_images());
+        push_normalized_decoded(text, &mut normalized, drop_object_marks, preformatted);
     trim_trailing_space(&mut normalized);
     // An empty run (`</p>` after a style run, or a fragment whose only bytes
     // were dropped control characters) is not a rejected boilerplate paragraph:
@@ -5313,24 +5719,42 @@ fn push_styled_preview_fragment<
     if normalized.is_empty() {
         sink.pending_space |= starts_with_space || ends_with_space;
         if paragraph_end {
+            if !matches!(
+                role,
+                TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
+            ) {
+                sink.commit_pending_toc();
+            }
             flush_styled_preview_line(sink, true);
         }
         return;
     }
-    if !sanitize_preview_block(&mut normalized) {
-        sink.dropping_paragraph = !paragraph_end;
+    let whole_paragraph = !sink.paragraph_has_output && sink.line.is_empty() && paragraph_end;
+    if whole_paragraph && !preformatted && !sanitize_preview_block(&mut normalized) {
+        sink.paragraph_has_output = false;
+        sink.paragraph_preformatted = false;
         sink.pending_space = false;
-        if paragraph_end {
-            flush_styled_preview_line(sink, true);
-        }
+        flush_styled_preview_line(sink, true);
         return;
     }
 
-    normalize_decorative_separator(&mut normalized);
-    let align = ui::reading::effective_align(
-        block_align_for(align, normalized.as_str(), role),
-        sink.library.type_settings(),
-    );
+    let align = if preformatted {
+        align
+    } else {
+        if whole_paragraph {
+            normalize_decorative_separator(&mut normalized);
+        }
+        block_align_for(
+            align,
+            if whole_paragraph {
+                normalized.as_str()
+            } else {
+                ""
+            },
+            role,
+        )
+    };
+    let align = ui::reading::effective_align(align, sink.library.type_settings());
     let page_box = sink.library.page_box();
     let x = page_box.x_for(role);
     let max_x = page_box.right;
@@ -5348,39 +5772,85 @@ fn push_styled_preview_fragment<
 
     if !sink.line.is_empty() && (sink.line_role != role || sink.line_align != align) {
         flush_styled_preview_line(sink, false);
+        if sink.dropping_paragraph {
+            if paragraph_end {
+                sink.dropping_paragraph = false;
+                sink.paragraph_has_output = false;
+                sink.paragraph_preformatted = false;
+            }
+            sink.pending_space = false;
+            return;
+        }
     }
     if sink.line.is_empty() {
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = FontStyle::Regular;
+        if mode != TextMode::Prose
+            && matches!(role, TextRole::Body)
+            && matches!(align, TextAlign::Left | TextAlign::Justify)
+        {
+            // Store this line as a drop cap's line. It opens its paragraph
+            // and is not indented. A line further in is not indented anyway.
+            sink.line_unindented = true;
+        }
     }
 
     // Hyphenation fills justified prose lines; headings, centred and ragged
     // text break only where a word is wider than the whole line.
     let justified_body = matches!(role, TextRole::Body) && align == TextAlign::Justify;
     let mut first_word = true;
+    let mut raw_rest = if preformatted { text } else { "" };
     let mut words = normalized.split_ascii_whitespace().peekable();
     while let Some(word) = words.next() {
+        let mut raw_piece = if preformatted {
+            raw_rest = skip_normalized_spaces(raw_rest, drop_object_marks, true);
+            // The previous word's separator estimate misses stripped object marks
+            // and other bytes skipped between normalized words.
+            sink.block_consumed = (text.len() - raw_rest.len()) as u32;
+            raw_rest
+        } else {
+            ""
+        };
+        if word.chars().all(|ch| ch == SOFT_HYPHEN) {
+            if !first_word || starts_with_space {
+                sink.pending_space = true;
+            }
+            if preformatted {
+                let consumed =
+                    source_bytes_for_normalized(raw_piece, drop_object_marks, true, word.len());
+                raw_rest = raw_piece.get(consumed..).unwrap_or("");
+            }
+            first_word = false;
+            continue;
+        }
         let spaced = sink.pending_space || !first_word || starts_with_space;
         // A paragraph's last word is never split: its tail would sit alone
         // on the last line.
         let may_hyphenate = justified_body && !(paragraph_end && words.peek().is_none());
         if justified_body {
-            // First, as it may take back the lines before it.
-            let space = spaced && !is_leading_punctuation_word(word);
-            let placement = WindowPlacement {
-                role,
-                align,
-                x,
-                indent,
-                max_x,
-            };
-            window_word(sink, word, style, space, may_hyphenate, placement);
+            if preformatted && !raw_piece.starts_with(word) {
+                if sink.window.repair_pending() {
+                    repair_window(sink, End::Window);
+                }
+                sink.window.clear();
+            } else {
+                // First, as it may take back the lines before it.
+                let space = spaced && (preformatted || !is_leading_punctuation_word(word));
+                let placement = WindowPlacement {
+                    role,
+                    align,
+                    x,
+                    indent,
+                    max_x,
+                };
+                window_word(sink, word, style, space, may_hyphenate, placement);
+            }
         }
-        let attach = is_leading_punctuation_word(word) && !sink.line.is_empty();
+        let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
         let mut leading_space = !sink.line.is_empty() && !attach && spaced;
         let mut piece = word;
-        while let Placement::Continue(rest) = place_word_piece(
+        while let Placement::Continue(rest, next_raw) = place_word_piece(
             sink,
             piece,
             WordPlacement {
@@ -5389,15 +5859,35 @@ fn push_styled_preview_fragment<
                 align,
                 leading_space,
                 may_hyphenate,
+                preformatted,
+                raw_piece,
                 x,
                 indent,
                 max_x,
             },
         ) {
             piece = rest;
+            raw_piece = next_raw;
             leading_space = false;
         }
+        if preformatted {
+            let consumed =
+                source_bytes_for_normalized(raw_piece, drop_object_marks, true, piece.len());
+            raw_rest = raw_piece.get(consumed..).unwrap_or("");
+        }
+        if sink.dropping_paragraph {
+            break;
+        }
         first_word = false;
+    }
+    if sink.dropping_paragraph {
+        if paragraph_end {
+            sink.dropping_paragraph = false;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
+        }
+        sink.pending_space = false;
+        return;
     }
 
     sink.pending_space |= ends_with_space;
@@ -5414,16 +5904,18 @@ const HEAD_WIDTH_SLOTS: usize = 64;
 /// whole piece after a line break) still waiting for the next line.
 enum Placement<'w> {
     Done,
-    Continue(&'w str),
+    Continue(&'w str, &'w str),
 }
 
 #[derive(Clone, Copy)]
-struct WordPlacement {
+struct WordPlacement<'w> {
     style: FontStyle,
     role: TextRole,
     align: TextAlign,
     leading_space: bool,
     may_hyphenate: bool,
+    preformatted: bool,
+    raw_piece: &'w str,
     x: i16,
     indent: i16,
     max_x: i16,
@@ -5445,7 +5937,7 @@ fn place_word_piece<
 >(
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     piece: &'w str,
-    placement: WordPlacement,
+    placement: WordPlacement<'w>,
 ) -> Placement<'w>
 where
     D: embedded_sdmmc::BlockDevice,
@@ -5457,6 +5949,8 @@ where
         align,
         leading_space,
         may_hyphenate,
+        preformatted,
+        raw_piece,
         x,
         indent,
         max_x,
@@ -5464,14 +5958,32 @@ where
     let kept_len = sink.line.len();
     let kept_ink = sink.line_ink;
     let line_was_empty = sink.line.is_empty();
+    let x_eff = if sink.line_takes_indent() {
+        x + indent
+    } else {
+        x
+    };
+    let limit = max_x - READER_WRAP_SAFETY;
     if append_styled_word(&mut sink.line, piece, style, sink.line_style, leading_space).is_err() {
         // The line's text buffer is full: the piece starts the next line.
         sink.line.truncate(kept_len);
-        flush_styled_preview_line(sink, false);
         if line_was_empty {
+            if preformatted {
+                sink.window.clear();
+                if let Some((rest, next_raw)) =
+                    split_preformatted_piece(sink, piece, placement, x_eff, limit)
+                {
+                    return Placement::Continue(rest, next_raw);
+                }
+            }
             return Placement::Done;
         }
-        return Placement::Continue(piece);
+        sink.line_mid_word = continues_unspaced_word(sink.line.as_str(), piece, leading_space);
+        flush_styled_preview_line(sink, false);
+        if sink.dropping_paragraph {
+            return Placement::Done;
+        }
+        return Placement::Continue(piece, raw_piece);
     }
     let mut measure = String::<MAX_READER_BLOCK_TEXT>::new();
     let windowed = sink.window.keeps(role, align);
@@ -5486,14 +5998,18 @@ where
     // flushed yet: the previous block still closes a paragraph. Once the
     // first line flushes (as a non-end block) this goes false and the
     // continuation lines wrap at the full width.
-    let x_eff = if sink.line_takes_indent() {
-        x + indent
-    } else {
-        x
-    };
-    let limit = max_x - READER_WRAP_SAFETY;
     if sink.line_ink_width() + x_eff <= limit {
-        sink.note_word_placed(piece.len(), true, line_was_empty);
+        let src_len = if preformatted && !raw_piece.starts_with(piece) {
+            source_bytes_for_normalized(
+                raw_piece,
+                sink.library.book_has_images(),
+                true,
+                piece.len(),
+            )
+        } else {
+            piece.len()
+        };
+        sink.note_word_placed(src_len, true, line_was_empty);
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = style;
@@ -5525,11 +6041,23 @@ where
     sink.line.truncate(kept_len);
     sink.line_ink = kept_ink;
     if worth_splitting {
-        if let Some(rest) = split_word_at_line_end(sink, piece, kept_len, placement, x_eff, limit) {
-            return Placement::Continue(rest);
+        if let Some((rest, next_raw)) =
+            split_word_at_line_end(sink, piece, kept_len, placement, x_eff, limit)
+        {
+            if sink.dropping_paragraph {
+                return Placement::Done;
+            }
+            return Placement::Continue(rest, next_raw);
         }
     }
     if line_was_empty {
+        if preformatted {
+            if let Some((rest, next_raw)) =
+                split_preformatted_piece(sink, piece, placement, x_eff, limit)
+            {
+                return Placement::Continue(rest, next_raw);
+            }
+        }
         // Wider than any line and unbreakable: it overflows, as before.
         let _ = append_styled_word(&mut sink.line, piece, style, sink.line_style, leading_space);
         if windowed {
@@ -5539,15 +6067,35 @@ where
             let _ = measure.push_str(sink.line.as_str());
             sink.push_line_ink_str(measure.as_str());
         }
-        sink.note_word_placed(piece.len(), true, true);
+        let src_len = if preformatted && !raw_piece.starts_with(piece) {
+            source_bytes_for_normalized(
+                raw_piece,
+                sink.library.book_has_images(),
+                true,
+                piece.len(),
+            )
+        } else {
+            piece.len()
+        };
+        sink.note_word_placed(src_len, true, true);
         sink.line_role = role;
         sink.line_align = align;
         sink.line_style = style;
         sink.pending_space = false;
         return Placement::Done;
     }
+    sink.line_mid_word = continues_unspaced_word(sink.line.as_str(), piece, leading_space);
     wrap_line(sink);
-    Placement::Continue(piece)
+    if sink.dropping_paragraph {
+        return Placement::Done;
+    }
+    Placement::Continue(piece, raw_piece)
+}
+
+fn continues_unspaced_word(line: &str, piece: &str, leading_space: bool) -> bool {
+    !leading_space
+        && !line.chars().last().is_some_and(char::is_whitespace)
+        && !piece.chars().next().is_some_and(char::is_whitespace)
 }
 
 /// Measures a justified word the window keeps, `text` from where it
@@ -5621,10 +6169,10 @@ fn split_word_at_line_end<
     sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     piece: &'w str,
     kept_len: usize,
-    placement: WordPlacement,
+    placement: WordPlacement<'w>,
     x_eff: i16,
     limit: i16,
-) -> Option<&'w str>
+) -> Option<(&'w str, &'w str)>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -5713,15 +6261,114 @@ where
         sink.line.truncate(kept_len);
         return None;
     }
-    sink.note_word_placed(item.tail_start, false, kept_len == 0);
+    let src_split =
+        if placement.preformatted && !placement.raw_piece.starts_with(&piece[..item.tail_start]) {
+            source_bytes_for_normalized(
+                placement.raw_piece,
+                sink.library.book_has_images(),
+                true,
+                item.tail_start,
+            )
+        } else {
+            item.tail_start
+        };
+    sink.note_word_placed(src_split, false, kept_len == 0);
     sink.line_role = placement.role;
     sink.line_align = placement.align;
     sink.line_style = placement.style;
     sink.pending_space = false;
     sink.line_hyphenated = item.hyphen;
+    sink.line_mid_word = true;
     sink.window.advance_piece(item.tail_start);
     wrap_line(sink);
-    Some(&piece[item.tail_start..])
+    Some((
+        &piece[item.tail_start..],
+        if placement.preformatted {
+            placement.raw_piece.get(src_split..).unwrap_or("")
+        } else {
+            placement.raw_piece
+        },
+    ))
+}
+
+/// Splits an overwide preformatted token on an empty line at the last
+/// character boundary that fits inside `limit` and the line buffer.
+#[inline(never)]
+fn split_preformatted_piece<
+    'w,
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    sink: &mut LibraryBlockSink<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    piece: &'w str,
+    placement: WordPlacement<'w>,
+    x_eff: i16,
+    limit: i16,
+) -> Option<(&'w str, &'w str)>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut scratch = String::<MAX_READER_BLOCK_TEXT>::new();
+    if placement.style != sink.line_style {
+        append_style_marker(&mut scratch, placement.style).ok()?;
+    }
+    let kept_ink = sink.line_ink;
+    sink.push_line_ink_str(scratch.as_str());
+    let mut encoded = [0u8; 4];
+    let mut split_at = 0usize;
+    for (index, ch) in piece.char_indices() {
+        if ch == SOFT_HYPHEN {
+            split_at = index + ch.len_utf8();
+            continue;
+        }
+        let ch_str = ch.encode_utf8(&mut encoded);
+        if scratch.push_str(ch_str).is_err() {
+            break;
+        }
+        sink.push_line_ink_str(ch_str);
+        if index > 0 && sink.line_ink_width() + x_eff > limit {
+            break;
+        }
+        split_at = index + ch.len_utf8();
+    }
+    sink.line_ink = kept_ink;
+    if split_at == 0 || split_at >= piece.len() {
+        return None;
+    }
+    append_styled_word(
+        &mut sink.line,
+        &piece[..split_at],
+        placement.style,
+        sink.line_style,
+        false,
+    )
+    .ok()?;
+    let src_split = if placement.raw_piece.starts_with(&piece[..split_at]) {
+        split_at
+    } else {
+        source_bytes_for_normalized(
+            placement.raw_piece,
+            sink.library.book_has_images(),
+            true,
+            split_at,
+        )
+    };
+    sink.note_word_placed(src_split, false, true);
+    sink.line_role = placement.role;
+    sink.line_align = placement.align;
+    sink.line_style = placement.style;
+    sink.pending_space = false;
+    sink.line_mid_word = true;
+    sink.window.clear();
+    wrap_line(sink);
+    Some((
+        &piece[split_at..],
+        placement.raw_piece.get(src_split..).unwrap_or(""),
+    ))
 }
 
 fn append_styled_word<const N: usize>(
@@ -6281,6 +6928,8 @@ where
     if sink.line.is_empty() {
         if paragraph_end {
             sink.hyphen_run = 0;
+            sink.paragraph_has_output = false;
+            sink.paragraph_preformatted = false;
             let count = sink.library.block_count();
             let changed = count > 0 && !sink.library.block_paragraph_end[count - 1];
             sink.library.mark_last_block_paragraph_end();
@@ -6293,6 +6942,51 @@ where
         return false;
     }
 
+    if !sink.paragraph_has_output && !sink.paragraph_preformatted && sink.line_image_height == 0 {
+        let mut drop = false;
+        let mut decorative = false;
+        {
+            let mut plain = String::<160>::new();
+            push_plain_styled_text(sink.line.as_str(), &mut plain);
+            trim_trailing_space(&mut plain);
+            trim_leading_space(&mut plain);
+            if paragraph_end {
+                let is_decor = is_decorative_separator(plain.as_str())
+                    || decorative_prefix_rest(plain.as_str()).is_some_and(|rest| rest.is_empty());
+                if !sanitize_preview_block(&mut plain) {
+                    drop = true;
+                } else {
+                    decorative = is_decor;
+                }
+            } else if !plain.is_empty() && line_is_boilerplate_prefix(plain.as_str()) {
+                sink.dropping_paragraph = true;
+                drop = true;
+            }
+        }
+        if drop {
+            sink.line.clear();
+            sink.reset_line_ink();
+            sink.line_style = FontStyle::Regular;
+            sink.pending_space = false;
+            sink.line_unindented = false;
+            sink.line_hyphenated = false;
+            sink.line_mid_word = false;
+            sink.line_image_height = 0;
+            sink.hyphen_run = 0;
+            sink.paragraph_has_output = false;
+            if paragraph_end {
+                sink.paragraph_preformatted = false;
+            }
+            return false;
+        }
+        if decorative {
+            sink.line.clear();
+            let _ = sink.line.push_str("* * *");
+            sink.line_align =
+                ui::reading::effective_align(TextAlign::Center, sink.library.type_settings());
+        }
+    }
+
     let line = sink.line.clone();
     let role = sink.line_role;
     let align = sink.line_align;
@@ -6301,26 +6995,7 @@ where
     let flush_left = matches!(role, TextRole::Body)
         && matches!(align, TextAlign::Left | TextAlign::Justify)
         && sink.follows_indent_suppressor();
-    if sink.generate_toc_from_headings
-        && !sink.generated_toc_for_spine
-        && matches!(
-            role,
-            TextRole::Heading1 | TextRole::Heading2 | TextRole::Heading3
-        )
-    {
-        let mut title = String::<160>::new();
-        push_plain_styled_text(line.as_str(), &mut title);
-        trim_trailing_space(&mut title);
-        if !title.is_empty()
-            && sink.library.push_toc_record(
-                title.as_str(),
-                heading_toc_level(role),
-                sink.spine_index as i16,
-            )
-        {
-            sink.generated_toc_for_spine = true;
-        }
-    }
+    sink.note_generated_toc_line(line.as_str(), role);
     let mut appended_from = sink.library.block_count();
     let mut pushed = sink.library.push_line_block(
         line.as_str(),
@@ -6374,11 +7049,16 @@ where
         0
     };
     sink.line_hyphenated = false;
+    sink.line_mid_word = false;
     sink.line.clear();
     sink.reset_line_ink();
     sink.line_style = FontStyle::Regular;
     sink.pending_space = false;
     sink.line_image_height = 0;
+    sink.paragraph_has_output = !paragraph_end;
+    if paragraph_end {
+        sink.paragraph_preformatted = false;
+    }
     pushed
 }
 
@@ -6498,16 +7178,90 @@ fn is_decorative_separator(text: &str) -> bool {
 /// Collapse ASCII whitespace and drop control and invisible format characters.
 /// Entities were already decoded by the XHTML parser; decoding again here
 /// turned literal text such as `&lt;` (from `&amp;lt;`) into markup characters.
+fn skip_normalized_spaces(raw: &str, drop_object_marks: bool, preformatted: bool) -> &str {
+    for (idx, raw_ch) in raw.char_indices() {
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
+        if (drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK)
+            || ch.is_ascii_whitespace()
+            || ((ch.is_ascii_control() || proto::text::is_invisible_format_char(ch))
+                && ch != SOFT_HYPHEN)
+        {
+            continue;
+        }
+        return &raw[idx..];
+    }
+    ""
+}
+
+fn source_bytes_for_normalized(
+    raw: &str,
+    drop_object_marks: bool,
+    preformatted: bool,
+    norm_len: usize,
+) -> usize {
+    if norm_len == 0 {
+        return 0;
+    }
+    let mut emitted = 0usize;
+    for (idx, raw_ch) in raw.char_indices() {
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
+        if drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK {
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            return idx;
+        }
+        if ch == SOFT_HYPHEN {
+            emitted += ch.len_utf8();
+        } else if ch.is_ascii_control() || proto::text::is_invisible_format_char(ch) {
+            continue;
+        } else if ch as u32 <= u16::MAX as u32 {
+            emitted += ch.len_utf8();
+        } else {
+            emitted += 1;
+        }
+        if emitted >= norm_len {
+            return idx + raw_ch.len_utf8();
+        }
+    }
+    raw.len()
+}
+
 fn push_normalized_decoded<const N: usize>(
     text: &str,
     out: &mut String<N>,
     drop_object_marks: bool,
+    preformatted: bool,
 ) -> (bool, bool) {
     let mut previous_space = true;
     let mut starts_with_space = false;
     let mut ends_with_space = false;
     for raw_ch in text.chars() {
-        let ch = if raw_ch == '\u{3000}' { ' ' } else { raw_ch };
+        let ch = if raw_ch == '\u{3000}' {
+            if preformatted {
+                '\u{00A0}'
+            } else {
+                ' '
+            }
+        } else {
+            raw_ch
+        };
         if drop_object_marks && ch == proto::image::token::IMAGE_TOKEN_MARK {
             continue;
         }
@@ -6525,7 +7279,7 @@ fn push_normalized_decoded<const N: usize>(
             if out.push(ch).is_err() {
                 break;
             }
-        } else if ch.is_ascii_control() || is_invisible_format_char(ch) {
+        } else if ch.is_ascii_control() || proto::text::is_invisible_format_char(ch) {
             // Not text, and ESC is the cached line's own style marker
             // (`STYLE_MARKER` plus a digit). One left in book text would be
             // read back as a style switch, or swallow the character after
@@ -6543,13 +7297,6 @@ fn push_normalized_decoded<const N: usize>(
 
 const SOFT_HYPHEN: char = '\u{00AD}';
 
-/// Characters with no glyph and no width: zero-width
-/// space/joiners, directional marks (LRM/RLM), word joiner, byte-order mark.
-/// Without this they render as missing-glyph boxes in the middle of words.
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}')
-}
-
 fn push_normalized_char<const N: usize>(ch: char, out: &mut String<N>) -> Result<(), ()> {
     match ch {
         ch if ch as u32 <= u16::MAX as u32 => out.push(ch).map_err(|_| ()),
@@ -6557,17 +7304,9 @@ fn push_normalized_char<const N: usize>(ch: char, out: &mut String<N>) -> Result
     }
 }
 
-fn is_epub_titlepage_label(text: &str) -> bool {
+fn is_epub_boilerplate_prefix(text: &str) -> bool {
     let lower = LowerAscii::<128>::new(text);
     lower.starts_with(": ")
-        || lower.eq("title")
-        || lower.eq("author")
-        || lower.eq("creator")
-        || lower.eq("language")
-        || lower.eq("english")
-        || lower.eq("english:")
-        || lower.eq("release date")
-        || lower.eq("original publication")
         || lower.starts_with("most recently updated")
         || lower.starts_with("other information")
         || lower.starts_with("other formats")
@@ -6576,6 +7315,28 @@ fn is_epub_titlepage_label(text: &str) -> bool {
         || lower.starts_with("transcribed from")
         || lower.starts_with("project gutenberg")
         || lower.starts_with("the project gutenberg")
+}
+
+fn is_epub_titlepage_label(text: &str) -> bool {
+    let lower = LowerAscii::<128>::new(text);
+    lower.eq("title")
+        || lower.eq("author")
+        || lower.eq("creator")
+        || lower.eq("language")
+        || lower.eq("english")
+        || lower.eq("english:")
+        || lower.eq("release date")
+        || lower.eq("original publication")
+        || is_epub_boilerplate_prefix(text)
+}
+
+fn line_is_boilerplate_prefix(text: &str) -> bool {
+    is_epub_boilerplate_prefix(text)
+        || contains_gutenberg_metadata(text)
+        || decorative_prefix_rest(text).is_some_and(|rest| {
+            !rest.is_empty()
+                && (is_epub_boilerplate_prefix(rest) || contains_gutenberg_metadata(rest))
+        })
 }
 
 fn sanitize_preview_block<const N: usize>(block: &mut String<N>) -> bool {
@@ -6628,13 +7389,14 @@ fn decorative_prefix_rest(text: &str) -> Option<&str> {
 fn contains_gutenberg_metadata(text: &str) -> bool {
     let lower = LowerAscii::<160>::new(text);
     lower.contains("most recently updated")
-        || lower.contains("project gutenberg ebook")
+        || lower.starts_with("project gutenberg ebook")
+        || lower.starts_with("the project gutenberg ebook")
         || lower.contains("start of the project gutenberg")
         || lower.contains("end of the project gutenberg")
         || lower.contains("other information and formats")
         || lower.contains("this ebook is for the use of anyone")
         || lower.contains("project gutenberg license")
-        || lower.contains("www.gutenberg.org")
+        || lower.eq("www.gutenberg.org")
         || lower.contains("laws of the country where you are located")
 }
 
@@ -6853,7 +7615,7 @@ mod tests {
 
     fn normalized(text: &str) -> String<128> {
         let mut out = String::new();
-        push_normalized_decoded(text, &mut out, false);
+        push_normalized_decoded(text, &mut out, false, false);
         out
     }
 
@@ -6875,28 +7637,28 @@ mod tests {
         // non-empty block.
         let mut out = String::<32>::new();
         assert_eq!(
-            push_normalized_decoded("\u{1b} word", &mut out, false),
+            push_normalized_decoded("\u{1b} word", &mut out, false, false),
             (true, false)
         );
         assert_eq!(out.as_str(), "word");
         out.clear();
         assert_eq!(
-            push_normalized_decoded("word \u{1b}", &mut out, false),
+            push_normalized_decoded("word \u{1b}", &mut out, false, false),
             (false, true)
         );
         out.clear();
         assert_eq!(
-            push_normalized_decoded(" \u{1b} ", &mut out, false),
+            push_normalized_decoded(" \u{1b} ", &mut out, false, false),
             (true, true)
         );
         assert!(out.is_empty());
         assert_eq!(
-            push_normalized_decoded("\u{1b}", &mut out, false),
+            push_normalized_decoded("\u{1b}", &mut out, false, false),
             (false, false)
         );
         assert!(out.is_empty());
         assert_eq!(
-            push_normalized_decoded("\u{200B}\u{200E}\u{200F}\u{FEFF}", &mut out, false),
+            push_normalized_decoded("\u{200B}\u{200E}\u{200F}\u{FEFF}", &mut out, false, false),
             (false, false)
         );
         assert!(out.is_empty());
