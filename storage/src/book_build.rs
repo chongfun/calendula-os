@@ -2175,9 +2175,17 @@ pub fn load_frontlight(card: &mut impl Card) -> Option<proto::nvm::FrontlightRec
 /// Persist dual-channel frontlight brightness and warmth to `/READER/LIGHTA.BIN` / `LIGHTB.BIN`.
 #[inline(never)]
 pub fn store_frontlight(card: &mut impl Card, record: proto::nvm::FrontlightRecord) -> bool {
-    card.with_root(|root| files::write_frontlight_file(root, record))
-        .map(|res| res.is_ok())
+    card.with_root(|root| store_frontlight_in_root(root, record))
         .unwrap_or(false)
+}
+
+/// Persist dual-channel frontlight brightness and warmth inside an open root
+/// directory.
+pub fn store_frontlight_in_root<D: embedded_sdmmc::BlockDevice>(
+    root: &crate::card::Root<'_, D>,
+    record: proto::nvm::FrontlightRecord,
+) -> bool {
+    files::write_frontlight_file(root, record).is_ok()
 }
 
 #[inline(never)]

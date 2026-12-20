@@ -1,10 +1,10 @@
 //! Boot panel-controller probe report written to `READER/PROBE.TXT`.
 
 use crate::epd_probe::ProbeDiag;
-use crate::sd_session::{self, SdmmcBus};
 use core::fmt::Write as _;
 use display::epd::probe::{X4ControllerVariant, MTP_BYTES};
 use embedded_sdmmc::Mode;
+use storage::card::Card;
 use storage::library_sd::{open_or_make_dir, CATALOG_ROOT_DIR};
 
 const REPORT_FILE: &str = "PROBE.TXT";
@@ -47,10 +47,10 @@ const _: () = {
     ));
 };
 
-pub(crate) fn write(bus: &mut SdmmcBus, diag: &ProbeDiag) {
+pub(crate) fn write<C: Card>(card: &mut C, diag: &ProbeDiag) {
     let mut text = heapless::String::<REPORT_BYTES>::new();
     render(&mut text, diag);
-    let written = sd_session::with_root(bus, |root| {
+    let written = card.with_root(|root| {
         let shelf = upload_store::library::open_library_root(root).map_err(|_| ())?;
         upload_store::reclaim::recover(root, shelf.as_ref()).map_err(|_| ())?;
         drop(shelf);

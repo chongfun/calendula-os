@@ -36,9 +36,18 @@ impl Snapshot {
     }
 }
 
-/// Add to a counter. A load and a store rather than `fetch_add`: the C3 has no
-/// atomic read-modify-write, and only the storage task counts.
+/// Add to a counter. Uses `fetch_add` on targets with 32-bit atomics so
+/// concurrent host test threads cannot lose increments, and a plain
+/// load-add-store on targets without atomic read-modify-write (where only the
+/// single storage task counts).
 pub fn bump(counter: &AtomicU32, amount: u32) {
-    let value = counter.load(Ordering::Relaxed).wrapping_add(amount);
-    counter.store(value, Ordering::Relaxed);
+    #[cfg(target_has_atomic = "32")]
+    {
+        counter.fetch_add(amount, Ordering::Relaxed);
+    }
+    #[cfg(not(target_has_atomic = "32"))]
+    {
+        let value = counter.load(Ordering::Relaxed).wrapping_add(amount);
+        counter.store(value, Ordering::Relaxed);
+    }
 }

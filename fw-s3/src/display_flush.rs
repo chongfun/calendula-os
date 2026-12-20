@@ -52,6 +52,21 @@ impl Epd {
     pub fn rst_mut(&mut self) -> &mut Output<'static> {
         self.bus.rst_mut()
     }
+
+    pub async fn flush(
+        &mut self,
+        fb: &Framebuffer,
+        prev_fb: &Framebuffer,
+        mode: RefreshMode,
+        dark_background: bool,
+        turn_off: bool,
+    ) -> Result<RefreshMode, PanelError> {
+        flush(self, fb, prev_fb, mode, dark_background, turn_off).await
+    }
+
+    pub async fn prestage_frame(&mut self, fb: &Framebuffer) -> Result<(), PanelError> {
+        prestage_frame(self, fb).await
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
