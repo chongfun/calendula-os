@@ -2281,6 +2281,18 @@ pub trait XhtmlBlockSink {
         true
     }
 
+    /// Whether a non-inline `<img>` (when [`Self::wants_inline_images`] is
+    /// false) will place visible content. The default matches
+    /// [`push_image_placeholder_with_break`], allowing the parser to leave an
+    /// open preformatted line intact across an invisible placeholder
+    /// (`alt=""`, whitespace-only, or dropped formatting marks). Sinks with
+    /// `wants_inline_images() == false` that override `push_image_with_break`
+    /// to display images regardless of `alt` should override this too.
+    fn non_inline_image_visible(&self, src: &str, alt: Option<&str>) -> bool {
+        let _ = src;
+        image_placeholder_visible(alt, false)
+    }
+
     /// Like [`XhtmlBlockSink::push_image`], returning `(bytes_taken, visible)`
     /// and emitting `* * *` when `scene_break_before` and `visible` are true.
     /// When `pre_leading` is `Some`, deferred preformatted leading spaces are
@@ -2426,6 +2438,19 @@ pub fn push_image_placeholder<S: XhtmlBlockSink + ?Sized>(
     Ok(crate::anchor::block_stream_len(text.len()))
 }
 
+fn image_placeholder_visible(alt: Option<&str>, preformatted: bool) -> bool {
+    let text = alt.unwrap_or("[Image]");
+    text.chars().any(|ch| {
+        if ch == '\u{3000}' {
+            preformatted
+        } else {
+            !ch.is_ascii_whitespace()
+                && ch != '\u{00AD}'
+                && !crate::text::is_dropped_layout_char(ch)
+        }
+    })
+}
+
 /// [`push_image_placeholder`] that settles `scene_break_before` and any
 /// deferred `pre_leading` spaces only when the placeholder text carries
 /// visible layout content.
@@ -2437,17 +2462,8 @@ pub fn push_image_placeholder_with_break<S: XhtmlBlockSink + ?Sized>(
     scene_break_before: bool,
     pre_leading: Option<PreLeadingSpaces>,
 ) -> Result<(u32, bool), XhtmlError> {
-    let text = alt.unwrap_or("[Image]");
     let preformatted = pre_leading.is_some();
-    let visible = text.chars().any(|ch| {
-        if ch == '\u{3000}' {
-            preformatted
-        } else {
-            !ch.is_ascii_whitespace()
-                && ch != '\u{00AD}'
-                && !crate::text::is_dropped_layout_char(ch)
-        }
-    });
+    let visible = image_placeholder_visible(alt, preformatted);
     let mut offset = logical_offset;
     let mut prefix_taken = 0u32;
     if visible {
@@ -4800,19 +4816,12 @@ impl XhtmlBlockStreamParser {
                 let (src, alt) = (attr_value(tag, "src").unwrap_or(""), attr_value(tag, "alt"));
                 if sink.wants_inline_images() {
                     self.push_inline_image(src, alt, sink)?;
+                } else if self.white_space() != CssWhiteSpace::Normal
+                    && !sink.non_inline_image_visible(src, alt)
+                {
+                    // An invisible placeholder in preformatted text does not end the
+                    // open line, clear deferred indentation, or emit a blank paragraph.
                 } else {
-                    let saved_pre_leading = if self.white_space() == CssWhiteSpace::Pre
-                        && !self.pre_line_open
-                        && self.block.is_empty()
-                    {
-                        Some((
-                            self.pre_leading_spaces,
-                            self.pre_after_space,
-                            self.pre_strip_leading_newline,
-                        ))
-                    } else {
-                        None
-                    };
                     self.flush(sink)?;
                     let pending_break = self.pending_scene_break();
                     let (taken, visible) = sink.push_image_with_break(
@@ -4826,10 +4835,6 @@ impl XhtmlBlockStreamParser {
                     self.stream_offset = self.stream_offset.saturating_add(taken);
                     if visible && taken > 0 {
                         self.finish_image_margins(pending_break);
-                    } else if let Some((leading, after_space, strip_nl)) = saved_pre_leading {
-                        self.pre_leading_spaces = leading;
-                        self.pre_after_space = after_space;
-                        self.pre_strip_leading_newline = strip_nl;
                     }
                 }
             }
@@ -10367,6 +10372,9 @@ mod tests {
                 }
                 Ok(())
             }
+            fn non_inline_image_visible(&self, _src: &str, _alt: Option<&str>) -> bool {
+                true
+            }
             fn push_image_with_break(
                 &mut self,
                 src: &str,
@@ -13312,6 +13320,22 @@ mod tests {
         assert_eq!(
             run("<body><pre>  <img src=\"gone.png\" alt=\"Logo\"/>Hello</pre></body>"),
             ["Logo", "Hello"]
+        );
+        assert_eq!(
+            run("<body><pre>Alpha<img src=\"gone.png\" alt=\"\"/>\nBeta</pre></body>"),
+            ["Alpha", "Beta"]
+        );
+        assert_eq!(
+            run("<body><pre><em>Alpha</em><img src=\"gone.png\" alt=\"\"/>\nBeta</pre></body>"),
+            ["Alpha", "Beta"]
+        );
+        assert_eq!(
+            run("<body><pre>Alpha<img src=\"gone.png\" alt=\"\"/>Omega</pre></body>"),
+            ["AlphaOmega"]
+        );
+        assert_eq!(
+            run("<body><p style=\"white-space:pre-line\">Alpha<img src=\"gone.png\" alt=\"\"/>\nBeta</p></body>"),
+            ["Alpha", "Beta"]
         );
     }
 

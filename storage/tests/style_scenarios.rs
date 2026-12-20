@@ -1929,3 +1929,88 @@ fn missing_image_without_index_preserves_preformatted_indentation() {
     let resized = reopen_resized(&card);
     check(&resized, "resized replay");
 }
+
+#[test]
+fn justified_preline_ideographic_hyphen_repair_preserves_source_anchor() {
+    let ideographic_prefix = "\u{3000}".repeat(10);
+    let body = format!(
+        "<p style=\"white-space:pre-line;text-align:justify\">{ideographic_prefix}ABCD-{}</p>",
+        "X".repeat(80)
+    );
+    let epub = epub_with_files("JustifiedIdeographicHyphen", &[("", &body)], &[], 69);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        let store = &*device.store;
+        assert!(store.block_count() >= 2, "{when}: expected hyphen wrap");
+        let first = store.block_text(0);
+        assert!(
+            first.ends_with("ABCD-"),
+            "{when}: expected first line to break after hyphen, got {first:?}"
+        );
+        let offset0 = store.block_offset(0).expect("block 0");
+        let offset1 = store.block_offset(1).expect("block 1");
+        // 10 * 3 bytes for U+3000 + 5 bytes for "ABCD-" = 35 source bytes (not 25).
+        assert_eq!(
+            offset1 - offset0,
+            35,
+            "{when}: justified pre-line anchor must advance by source bytes"
+        );
+        if store.block_count() >= 3 {
+            let second_len = store.block_text(1).len() as u32;
+            let offset2 = store.block_offset(2).expect("block 2");
+            assert_eq!(
+                offset2 - offset1,
+                second_len,
+                "{when}: subsequent line anchor must match post-hyphen slice"
+            );
+        }
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}
+
+#[test]
+fn invisible_missing_image_does_not_add_extra_preformatted_line() {
+    let body = concat!(
+        "<pre>Alpha<img src=\"gone.png\" alt=\"\"/>\nBeta</pre>",
+        "<pre><em>Alpha</em><img src=\"gone.png\" alt=\"\"/>\nBeta</pre>",
+    );
+    let epub = epub_with_files("InvisibleImgPreLine", &[("", body)], &[], 70);
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &epub);
+
+    let check = |device: &Device, when: &str| {
+        assert_eq!(
+            lines(device),
+            vec![
+                ("Alpha".to_string(), FontStyle::Regular),
+                ("Beta".to_string(), FontStyle::Regular),
+                ("\u{1b}1Alpha".to_string(), FontStyle::Italic),
+                ("Beta".to_string(), FontStyle::Regular),
+            ],
+            "{when}"
+        );
+    };
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    check(&device, "initial open");
+
+    device.sleep();
+    let reopened = reopen_same_size(&card);
+    check(&reopened, "cache reload");
+
+    reopened.sleep();
+    let resized = reopen_resized(&card);
+    check(&resized, "resized replay");
+}

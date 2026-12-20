@@ -5826,16 +5826,23 @@ fn push_styled_preview_fragment<
         // on the last line.
         let may_hyphenate = justified_body && !(paragraph_end && words.peek().is_none());
         if justified_body {
-            // First, as it may take back the lines before it.
-            let space = spaced && (preformatted || !is_leading_punctuation_word(word));
-            let placement = WindowPlacement {
-                role,
-                align,
-                x,
-                indent,
-                max_x,
-            };
-            window_word(sink, word, style, space, may_hyphenate, placement);
+            if preformatted && !raw_piece.starts_with(word) {
+                if sink.window.repair_pending() {
+                    repair_window(sink, End::Window);
+                }
+                sink.window.clear();
+            } else {
+                // First, as it may take back the lines before it.
+                let space = spaced && (preformatted || !is_leading_punctuation_word(word));
+                let placement = WindowPlacement {
+                    role,
+                    align,
+                    x,
+                    indent,
+                    max_x,
+                };
+                window_word(sink, word, style, space, may_hyphenate, placement);
+            }
         }
         let attach = !preformatted && is_leading_punctuation_word(word) && !sink.line.is_empty();
         let mut leading_space = !sink.line.is_empty() && !attach && spaced;
