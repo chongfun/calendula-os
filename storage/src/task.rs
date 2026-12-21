@@ -885,7 +885,11 @@ impl StorageTask {
                     // unchosen fallback so autosave or sleep cannot overwrite
                     // the durable reading place until the reader navigates away.
                     self.pending_place = Some(PendingPlace {
-                        hold: app_core::storage_loop::PlaceHold::new(book_id, fallback),
+                        hold: {
+                            let mut hold = app_core::storage_loop::PlaceHold::new(book_id, page);
+                            hold.settled_on(fallback);
+                            hold
+                        },
                         index: row as u16,
                         source_identity: id,
                         place: book_build::SavedPlace::Place {

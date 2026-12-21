@@ -934,7 +934,7 @@ pub async fn run(
                     let owed = if matches!(command, StorageCommand::RefreshCatalog) {
                         let initial_request = held_restore
                             .pending()
-                            .or_else(|| refresh_planner.last_request());
+                            .or_else(|| refresh_planner.last_app_request());
                         let epoch_before = sd_library.catalog_epoch();
                         let (owed, progress) = {
                             let mut painter = CatalogRefreshPainter {

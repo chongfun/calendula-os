@@ -929,6 +929,27 @@ fn reading_reload_fallback_without_existing_hold_protects_saved_place() {
         "reload fallback without an existing hold must install a fallback hold"
     );
 
+    // A save naming the pre-fold page the app still shows must remain held
+    // instead of retiring the fallback hold before Loaded is folded.
+    let mut pre_fold_persisted = device.app.persisted();
+    pre_fold_persisted.screen = out_of_range.page;
+    let pre_fold_record = storage::task::record_for_persisted(&device.store, pre_fold_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &pre_fold_record),
+        "pre-fold save at {} must remain held against fallback {fallback}",
+        out_of_range.page
+    );
+    assert!(device.task.pending_place.is_some());
+    device.send(StorageCommand::StoreProgress {
+        state: pre_fold_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert!(
+        device.task.pending_place.is_some(),
+        "pre-fold StoreProgress must not retire the fallback hold"
+    );
+
     let mut fallback_persisted = device.app.persisted();
     fallback_persisted.screen = fallback;
     let fallback_record = storage::task::record_for_persisted(&device.store, fallback_persisted);

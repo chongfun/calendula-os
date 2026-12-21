@@ -14398,6 +14398,39 @@ mod tests {
         assert_eq!(second.restore_request(second_initial, true), None);
     }
 
+    #[test]
+    fn consecutive_boot_catalog_refreshes_preserve_boot_plate_provenance() {
+        let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let held: Option<RenderRequest> = None;
+
+        let first_initial = held.or_else(|| planner.last_app_request());
+        assert_eq!(first_initial, None);
+        let mut first = CatalogRefreshProgress::new(first_initial);
+        assert!(first.boot_scan());
+        let first_frame = first.next_frame(&planner, 15).expect("boot plate 15%");
+        assert_eq!(planner.mode_for(first_frame), RefreshMode::FastClean);
+        planner.record_boot_plate(first_frame, RefreshMode::FastClean);
+        assert_eq!(first.restore_request(first_initial, false), None);
+        planner.mark_loading_plate();
+
+        let second_initial = held.or_else(|| planner.last_app_request());
+        assert_eq!(second_initial, None);
+        let mut second = CatalogRefreshProgress::new(second_initial);
+        assert!(second.boot_scan());
+        let second_frame = second.next_frame(&planner, 42).expect("boot plate 42%");
+        assert_eq!(planner.mode_for(second_frame), RefreshMode::FastClean);
+        planner.record_boot_plate(second_frame, RefreshMode::FastClean);
+        assert_eq!(second.restore_request(second_initial, false), None);
+        assert_eq!(planner.last_app_request(), None);
+        planner.mark_loading_plate();
+
+        let home_full = RenderRequest {
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(planner.mode_for(home_full), RefreshMode::Full);
+    }
+
     /// Every step of the actions sheet covers or uncovers list rows, so each
     /// one counts as a context change that takes a due one-flicker clean.
     #[test]
