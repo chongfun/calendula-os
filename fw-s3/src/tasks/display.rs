@@ -936,6 +936,10 @@ pub async fn run(
                             .pending()
                             .or_else(|| refresh_planner.last_app_request());
                         let epoch_before = sd_library.catalog_epoch();
+                        let progress = app_core::CatalogRefreshProgress::new(
+                            initial_request,
+                            &refresh_planner,
+                        );
                         let (owed, progress) = {
                             let mut painter = CatalogRefreshPainter {
                                 fb,
@@ -944,7 +948,7 @@ pub async fn run(
                                 woke_on_sleep_screen: &mut woke_on_sleep_screen,
                                 hit_map,
                                 waker: own_waker().await,
-                                progress: app_core::CatalogRefreshProgress::new(initial_request),
+                                progress,
                             };
                             let owed = media.with_reporting_card(&mut painter, |card| {
                                 storage_task.handle(

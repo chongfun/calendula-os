@@ -489,6 +489,10 @@ pub struct RefreshPlanner {
     /// a real application frame, so sleep falls back to saved state instead of
     /// retaining the synthetic Library plate.
     last_is_boot_plate: bool,
+    /// An application frame has reached the panel since boot or the last
+    /// sleep. A failed flush forgets the glass but not this, so a catalog
+    /// refresh after it is not mistaken for a boot scan.
+    shown_app_frame: bool,
 }
 
 /// Per-scan display state. A failed shell flush must not turn the scan into
@@ -500,9 +504,11 @@ pub struct CatalogRefreshProgress {
 }
 
 impl CatalogRefreshProgress {
-    pub const fn new(initial_request: Option<RenderRequest>) -> Self {
+    /// A boot scan is one with no frame to restore and no application frame
+    /// shown yet. Unknown glass after a failed flush is not a boot.
+    pub const fn new(initial_request: Option<RenderRequest>, planner: &RefreshPlanner) -> Self {
         Self {
-            boot_scan: initial_request.is_none(),
+            boot_scan: initial_request.is_none() && !planner.shown_app_frame,
             attempted: false,
         }
     }
@@ -560,6 +566,7 @@ impl RefreshPlanner {
             last_showed_picture: false,
             wake_full_pending: false,
             last_is_boot_plate: false,
+            shown_app_frame: false,
         }
     }
 
@@ -596,6 +603,10 @@ impl RefreshPlanner {
         } else {
             self.last_request
         }
+    }
+
+    pub const fn shown_app_frame(&self) -> bool {
+        self.shown_app_frame
     }
 
     /// Whether the panel shows the sleep screen and nothing has been drawn
@@ -838,6 +849,7 @@ impl RefreshPlanner {
         self.panel_shows_loading_plate = false;
         self.wake_full_pending = keep_wake_full;
         self.last_is_boot_plate = is_boot_plate;
+        self.shown_app_frame |= !is_boot_plate;
         if let Some(shows_picture) = showed_picture {
             self.last_showed_picture = shows_picture;
         }
@@ -870,6 +882,7 @@ impl RefreshPlanner {
         if !request.library_rescanning {
             self.wake_full_pending = false;
             self.last_is_boot_plate = false;
+            self.shown_app_frame = true;
         }
     }
 
@@ -890,6 +903,7 @@ impl RefreshPlanner {
         self.last_showed_picture = false;
         self.wake_full_pending = false;
         self.last_is_boot_plate = false;
+        self.shown_app_frame = false;
     }
 
     /// The previous-frame buffer matches the panel's retained sleep image.
@@ -14329,7 +14343,7 @@ mod tests {
         let mut planner = RefreshPlanner::new();
         let home = ReaderState::boot().render_request(RenderKind::Page);
         planner.record_render(home, RefreshMode::Full);
-        let mut progress = CatalogRefreshProgress::new(planner.last_request());
+        let mut progress = CatalogRefreshProgress::new(planner.last_request(), &planner);
         assert_eq!(progress.restore_request(Some(home), false), None);
         assert!(progress.next_frame(&planner, 20).is_some());
 
@@ -14349,7 +14363,7 @@ mod tests {
         let mut planner = RefreshPlanner::new();
         let library = in_library(0, 3).render_request(RenderKind::Page);
         planner.record_render(library, RefreshMode::Full);
-        let mut progress = CatalogRefreshProgress::new(planner.last_request());
+        let mut progress = CatalogRefreshProgress::new(planner.last_request(), &planner);
         assert!(progress.next_frame(&planner, 20).is_some());
         assert_eq!(
             progress.restore_request(Some(library), false),
@@ -14357,13 +14371,35 @@ mod tests {
         );
         assert_eq!(progress.restore_request(Some(library), true), None);
 
-        let mut boot = CatalogRefreshProgress::new(None);
+        let mut planner = RefreshPlanner::new();
+        let mut boot = CatalogRefreshProgress::new(None, &planner);
         planner.record_failure();
         assert!(boot.next_frame(&planner, 20).is_some());
         planner.record_failure();
         assert!(boot.next_frame(&planner, 40).is_some());
         assert!(boot.boot_scan());
         assert_eq!(boot.restore_request(None, true), None);
+    }
+
+    #[test]
+    fn a_refresh_after_a_failed_flush_mid_session_is_not_a_boot_scan() {
+        let mut planner = RefreshPlanner::new();
+        let reading = press(ReaderState::boot(), Button::Confirm).render_request(RenderKind::Page);
+        planner.record_render(reading, RefreshMode::FastClean);
+        // A later page's flush failed: the glass is unknown and nothing is
+        // held to restore.
+        planner.record_failure();
+        let initial = planner.last_app_request();
+        assert_eq!(initial, None);
+        let mut progress = CatalogRefreshProgress::new(initial, &planner);
+        assert!(!progress.boot_scan());
+        assert_eq!(progress.next_frame(&planner, 40), None);
+        assert!(!progress.attempted());
+
+        // A sleep ends the session, so a refresh before the next frame is a
+        // boot scan again.
+        planner.record_sleep(true);
+        assert!(CatalogRefreshProgress::new(None, &planner).boot_scan());
     }
 
     #[test]
@@ -14375,7 +14411,7 @@ mod tests {
         // First refresh paints a progress frame and holds the original shell request.
         let mut held: Option<RenderRequest> = None;
         let first_initial = held.or_else(|| planner.last_request());
-        let mut first = CatalogRefreshProgress::new(first_initial);
+        let mut first = CatalogRefreshProgress::new(first_initial, &planner);
         let first_progress = first.next_frame(&planner, 25).expect("first progress");
         planner.record_render(first_progress, RefreshMode::FastClean);
         held = first.restore_request(first_initial, false);
@@ -14384,7 +14420,7 @@ mod tests {
         // Second refresh before the held restore renders must reuse `held`,
         // not the planner's `library_rescanning` progress frame.
         let second_initial = held.or_else(|| planner.last_request());
-        let mut second = CatalogRefreshProgress::new(second_initial);
+        let mut second = CatalogRefreshProgress::new(second_initial, &planner);
         assert!(second.next_frame(&planner, 50).is_some());
         let restored = second
             .restore_request(second_initial, false)
@@ -14405,7 +14441,7 @@ mod tests {
 
         let first_initial = held.or_else(|| planner.last_app_request());
         assert_eq!(first_initial, None);
-        let mut first = CatalogRefreshProgress::new(first_initial);
+        let mut first = CatalogRefreshProgress::new(first_initial, &planner);
         assert!(first.boot_scan());
         let first_frame = first.next_frame(&planner, 15).expect("boot plate 15%");
         assert_eq!(planner.mode_for(first_frame), RefreshMode::FastClean);
@@ -14415,7 +14451,7 @@ mod tests {
 
         let second_initial = held.or_else(|| planner.last_app_request());
         assert_eq!(second_initial, None);
-        let mut second = CatalogRefreshProgress::new(second_initial);
+        let mut second = CatalogRefreshProgress::new(second_initial, &planner);
         assert!(second.boot_scan());
         let second_frame = second.next_frame(&planner, 42).expect("boot plate 42%");
         assert_eq!(planner.mode_for(second_frame), RefreshMode::FastClean);
