@@ -119,6 +119,10 @@ tools/check.sh emulator                                   # X3 + X4 golden frame
 tools/check.sh all                                        # complete required Rust/firmware verification, before a pull request
 ```
 
+`fast`, `emulator`, `firmware`, `s3` and `all` start their checks at once and
+print each check's output and run time in a fixed order once the check
+finishes. Ctrl-C stops them all.
+
 Only flashing needs the device on USB; everything else builds and tests on a
 plain host. Bare `cargo check` and `cargo test` select the shared host crates
 (including `fw-common` and MCU-neutral `hal-ext`). C3 firmware lives in

@@ -350,13 +350,14 @@ fn a_settings_save_while_the_place_waits_keeps_both_records() {
 /// The walk the place waits on ends without finishing, here on a refused
 /// read. The wait ends, but the reader is still on the landing page, so the
 /// hold has to outlast it or switching books writes that page over the place.
-/// Each refusal point is tried on a fresh card.
+/// Each refusal point gets a fresh copy of one card, read deep once.
 #[test]
 fn a_walk_that_ends_early_keeps_the_place_it_was_reaching_for() {
+    let read = shelf();
+    read_deep_and_sleep(&read);
     let mut exercised = false;
     for refusal in 0..400 {
-        let card = shelf();
-        read_deep_and_sleep(&card);
+        let card = read.duplicate();
         let mut device = Device::wake(&card);
         clear_first_books_cache(&mut device);
         device.open_library();

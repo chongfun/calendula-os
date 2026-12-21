@@ -45,6 +45,84 @@ require_python() {
     PYTHON_CHECKED=1
 }
 
+# Run checks in parallel, printing each one's output whole and in order, so
+# a failure shows under its check's name. Each argument is a check name and
+# its options, as in "test-host touch-ui". Checks sharing a build directory
+# wait on each other's compiles; target/ is too big to copy per check.
+PARALLEL_TMP=""
+
+# Stop every check still running, and its cargo and rustc processes with it.
+# Ask bash for its running jobs. A pid list can miss a check started just
+# before the signal, and can still hold a reaped pid the system has reused.
+parallel_cleanup() {
+    local p
+    for p in $(jobs -pr); do
+        kill -TERM "-$p" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    if [ -n "$PARALLEL_TMP" ]; then
+        rm -rf "$PARALLEL_TMP"
+    fi
+}
+
+run_parallel() {
+    local checks=("$@")
+    local i check result seconds pids=() failed=()
+    local -a args
+
+    # Give each check its own process group. The terminal's Ctrl-C then
+    # reaches only this script, and the traps below stop the groups. Without
+    # `set -m`, `&` jobs ignore SIGINT, and Ctrl-C would leave builds running.
+    set -m
+    PARALLEL_TMP="$(mktemp -d)"
+    trap parallel_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    for ((i = 0; i < ${#checks[@]}; i++)); do
+        read -r -a args <<< "${checks[$i]}"
+        (
+            start=$SECONDS
+            status=0
+            "$0" "${args[@]}" > "$PARALLEL_TMP/$i.log" 2>&1 || status=$?
+            echo $((SECONDS - start)) > "$PARALLEL_TMP/$i.seconds"
+            exit "$status"
+        ) &
+        pids+=($!)
+    done
+    echo "Running ${#checks[@]} checks in parallel..."
+    echo
+
+    # Print in the order given, so the output of two runs can be diffed.
+    for ((i = 0; i < ${#checks[@]}; i++)); do
+        check="${checks[$i]}"
+        if wait "${pids[$i]}"; then
+            result=ok
+        else
+            result=FAILED
+            failed+=("$check")
+        fi
+        seconds="$(cat "$PARALLEL_TMP/$i.seconds" 2>/dev/null || echo "?")"
+        echo "--- $check: $result (${seconds}s) ---"
+        cat "$PARALLEL_TMP/$i.log"
+        echo
+    done
+
+    if [ ${#failed[@]} -ne 0 ]; then
+        echo "check.sh $COMMAND: ${#failed[@]} of ${#checks[@]} failed:" >&2
+        printf '  %s\n' "${failed[@]}" >&2
+        exit 1
+    fi
+    echo "check.sh $COMMAND: all ${#checks[@]} checks passed."
+}
+
+# Run cheap checks first, so their output shows while the cargo ones run.
+# Split the host tests by feature set, since cargo runs one test binary at a
+# time and one `cargo test` leaves most cores idle.
+FAST_CHECKS=(fmt ruff test-bench test-tools dep-boundaries clippy-host
+    "test-host default" "test-host touch-ui" test-host-x3)
+
 COMMAND="$1"
 shift || true
 
@@ -101,11 +179,21 @@ case "$COMMAND" in
         fi
         ;;
     test-host)
-        echo "Running host tests..."
-        cargo test --target "$HOST_TARGET"
-        echo "Running host tests (touch-ui)..."
-        cargo test -p app-core -p ui -p fw-common -p storage \
-            --features touch-ui --target "$HOST_TARGET"
+        # No argument runs both feature sets, as the CI job does.
+        FEATURE_SET="${1:-both}"
+        case "$FEATURE_SET" in
+            both|default|touch-ui) ;;
+            *) echo "usage: $0 test-host [default|touch-ui]" >&2; exit 2 ;;
+        esac
+        if [ "$FEATURE_SET" != touch-ui ]; then
+            echo "Running host tests..."
+            cargo test --target "$HOST_TARGET"
+        fi
+        if [ "$FEATURE_SET" != default ]; then
+            echo "Running host tests (touch-ui)..."
+            cargo test -p app-core -p ui -p fw-common -p storage \
+                --features touch-ui --target "$HOST_TARGET"
+        fi
         ;;
     test-host-x3)
         # The UC8253 panel driver is behind `device-x3`, so its tests -- the
@@ -311,8 +399,14 @@ case "$COMMAND" in
         fi
         ;;
     s3)
-        "$0" s3-lint "${1:-x4-pro}"
-        "$0" s3-stack-frames "${1:-x4-pro}"
+        S3_BOARD="${1:-x4-pro}"
+        # run_parallel splits a check on spaces, so refuse a board holding one
+        # here. The checks then judge the board as one word.
+        if [[ "$S3_BOARD" =~ [[:space:]] ]]; then
+            echo "usage: $0 s3 [x4-pro]" >&2
+            exit 2
+        fi
+        run_parallel "s3-lint $S3_BOARD" "s3-stack-frames $S3_BOARD"
         ;;
     ruff)
         # Python lint and formatting, configured in ruff.toml at the repo
@@ -340,118 +434,24 @@ case "$COMMAND" in
         "${RUFF[@]}" format --check .
         ;;
     fast)
-        # The six stages are independent commands, so they start together and
-        # are waited on as a group. The three cargo stages do contend: they
-        # share one build directory, and cargo prints "Blocking waiting for
-        # file lock" while it serialises their compiles. The win is that a
-        # stage's *test execution* happens outside that lock, so it overlaps
-        # the next stage's compile. Measured on a ten-core host over six
-        # interleaved trials, this target went from ~22.5s serial to ~16s
-        # after a one-file edit, and from ~5s to ~2s with nothing to rebuild.
-        # The absolute numbers move with machine load, so they are only worth
-        # comparing against a serial run taken alongside; the ratio held near
-        # 0.7 across loads from 1 to 8.
-        #
-        # They share the one target dir on purpose. Giving each stage its own
-        # would drop the lock waits entirely, but target/ already runs to tens
-        # of gigabytes and a copy per stage costs far more disk than the
-        # remaining contention costs time.
-        #
-        # Output is captured per stage and replayed below in a fixed order
-        # rather than interleaved live: six concurrent cargo jobs sharing one
-        # terminal are unreadable, and -- the part that matters -- when one
-        # fails you cannot tell which. The cheap stages are listed first so
-        # that something appears while the cargo ones are still running.
-        #
-        # Only `all` and manual verification reach this. CI invokes the individual
-        # targets on separate runners and never goes through here.
-        FAST_STAGES=(fmt ruff test-bench test-tools dep-boundaries clippy-host test-host test-host-x3)
-
-        # Job control, for cancellation. Two things follow from `set -m` that
-        # this arm depends on. Without it, POSIX has the shell set SIGINT to
-        # ignore in every command started with `&`, and that disposition
-        # survives exec, so Ctrl-C would leave the stages *and* their cargo
-        # descendants running while the script itself died -- orphaned builds
-        # holding the target-directory lock that the next run then blocks on.
-        # With it, each stage instead leads its own process group, so one
-        # `kill` on the negated pid reaches the whole tree rather than just
-        # the wrapper. Verified by sending SIGINT to the group: six survivors
-        # before, zero after.
-        set -m
-
-        FAST_TMP="$(mktemp -d)"
-        FAST_PIDS=()
-        # Stages sit in their own process groups now, which also means the
-        # terminal's Ctrl-C no longer reaches them on its own -- only the
-        # foreground group gets it. Tearing them down here is therefore
-        # required, not belt-and-braces. INT/TERM/HUP exit into the EXIT trap
-        # so that one teardown path serves every exit.
-        fast_cleanup() {
-            local p
-            for p in "${FAST_PIDS[@]}"; do
-                if [ -n "$p" ]; then
-                    kill -TERM "-$p" 2>/dev/null || true
-                fi
-            done
-            wait 2>/dev/null || true
-            rm -rf "$FAST_TMP"
-        }
-        trap fast_cleanup EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        trap 'exit 129' HUP
-
-        for stage in "${FAST_STAGES[@]}"; do
-            "$0" "$stage" > "$FAST_TMP/$stage.log" 2>&1 &
-            FAST_PIDS+=($!)
-        done
-        echo "Running ${#FAST_STAGES[@]} checks in parallel..."
-        echo
-
-        # Waiting in declaration order rather than completion order keeps the
-        # transcript identical from run to run, which matters when comparing a
-        # failure against a previous one.
-        FAST_FAILED=()
-        for ((i = 0; i < ${#FAST_STAGES[@]}; i++)); do
-            stage="${FAST_STAGES[$i]}"
-            if wait "${FAST_PIDS[$i]}"; then
-                echo "--- $stage: ok ---"
-            else
-                echo "--- $stage: FAILED ---"
-                FAST_FAILED+=("$stage")
-            fi
-            # Reaped, so drop it: the pid is free for reuse from here, and
-            # cleanup must not signal a group that some unrelated process has
-            # since been given. Stages still running keep their entry.
-            FAST_PIDS[$i]=""
-            cat "$FAST_TMP/$stage.log"
-            echo
-        done
-
-        if [ ${#FAST_FAILED[@]} -ne 0 ]; then
-            echo "check.sh fast: ${#FAST_FAILED[@]} of ${#FAST_STAGES[@]} failed: ${FAST_FAILED[*]}" >&2
-            exit 1
-        fi
-        echo "check.sh fast: all ${#FAST_STAGES[@]} checks passed."
+        run_parallel "${FAST_CHECKS[@]}"
         ;;
     emulator)
-        "$0" golden-frames
-        "$0" test-emulator
-        "$0" web-emulator
+        run_parallel golden-frames test-emulator web-emulator
         ;;
     firmware)
-        "$0" clippy-firmware
-        "$0" stack-frames
+        # stack-frames stays one check, since both boards build to one ELF path.
+        run_parallel clippy-firmware stack-frames
         ;;
     all)
-        "$0" fast
-        "$0" emulator
-        "$0" firmware
+        ALL_CHECKS=("${FAST_CHECKS[@]}" golden-frames test-emulator web-emulator
+            clippy-firmware stack-frames)
         if [ -f "target/toolchains/export-esp.sh" ]; then
-            "$0" s3
+            ALL_CHECKS+=(s3-lint s3-stack-frames)
         else
             echo "Skipping S3 checks (target/toolchains/export-esp.sh missing; run tools/setup-s3.sh for X4 Pro)."
         fi
+        run_parallel "${ALL_CHECKS[@]}"
         ;;
     *)
         echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
