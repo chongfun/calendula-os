@@ -1899,23 +1899,25 @@ impl CatalogReadingSection {
     }
 
     #[inline(never)]
-    fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+    fn restore(self, card: &mut impl Card, library: &mut ReaderStore) -> bool {
         // A scan that failed before borrowing the text arena (for example, an
         // unreadable card mount) leaves the resident reading section intact.
         if library.text_holds_toc()
             || library.reader_status() != BookLoadStatus::Ready
             || library.page_count() > 0
-            || !library.book_cache_ready()
         {
-            return;
+            return true;
+        }
+        if !library.book_cache_ready() {
+            return false;
         }
         // Use the retained loaded owner (which `follow_move` updates on a
         // verified move, along with any carried pagination cache).
         let Some(book) = library.loaded_book_snapshot() else {
-            return;
+            return false;
         };
         let Ok(path) = LibraryPath::parse(book.path) else {
-            return;
+            return false;
         };
         let key = proto::cache::cache_key_from(book.identity.0);
         let owner = proto::cache::CacheOwner {
@@ -1941,6 +1943,7 @@ impl CatalogReadingSection {
             library.clear_lines();
             slog!("storage: catalog refresh could not restore the resident reading section");
         }
+        restored
     }
 }
 
@@ -1958,9 +1961,12 @@ impl CatalogArenaState {
         CatalogReadingSection::capture(library).map(Self::Reading)
     }
 
-    pub(crate) fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+    pub(crate) fn restore(self, card: &mut impl Card, library: &mut ReaderStore) -> bool {
         match self {
-            Self::Toc(toc) => toc.restore(card, library),
+            Self::Toc(toc) => {
+                toc.restore(card, library);
+                true
+            }
             Self::Reading(section) => section.restore(card, library),
         }
     }

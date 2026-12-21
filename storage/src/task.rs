@@ -122,6 +122,9 @@ pub struct StorageTask {
     pub evidence_settled: Option<book_build::EvidencePlace>,
     pub pending_evidence: Option<book_build::SourceEvidenceJob>,
     pub catalog_refresh: CatalogRefresh,
+    /// Set when a catalog refresh could not restore the resident reading
+    /// section, so an idle slice reloads or rebuilds it once.
+    reading_reload_owed: bool,
     /// The idle image work done since the reader last did anything: a
     /// command clears it, so the window around the page they moved to is
     /// looked at again (unless the store's note covers it).
@@ -430,6 +433,7 @@ impl StorageTask {
             &mut self.background_build,
             &mut self.pending_place,
             &mut self.catalog_refresh,
+            &mut self.reading_reload_owed,
             portrait,
             &mut self.pending_rescan,
             &mut self.frontlight,
@@ -751,6 +755,9 @@ impl StorageTask {
         sd_library: &ReaderStore,
         last_request: Option<RenderRequest>,
     ) -> Option<(u32, usize, u16, u32)> {
+        if !self.reading_reload_owed {
+            return None;
+        }
         let request = last_request.filter(|request| request.view == AppView::Reading)?;
         let handle = ReaderStore::selected_book_index(request.book_id)?;
         #[cfg(feature = "touch-ui")]
@@ -787,6 +794,7 @@ impl StorageTask {
         chapter: u16,
         page: u32,
     ) {
+        self.reading_reload_owed = false;
         let row = match crate::library_sd::load_reader_entry_checked(card, sd_library, handle) {
             Ok(row) => row,
             Err(fault) => {
@@ -3196,6 +3204,7 @@ pub fn handle_storage_command(
     background_build: &mut Option<BackgroundBuild>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
+    reading_reload_owed: &mut bool,
     portrait: bool,
     pending_rescan: &mut Option<PendingRescan>,
     frontlight: &mut FrontlightPersist,
@@ -3406,9 +3415,9 @@ pub fn handle_storage_command(
             // Restore the TOC window or reading section before any app or
             // synthetic shell render can read it. Even a fast scan borrows the
             // text arena.
-            if let Some(arena) = arena {
-                arena.restore(card, sd_library);
-            }
+            *reading_reload_owed = arena
+                .map(|arena| !arena.restore(card, sd_library))
+                .unwrap_or(false);
             // Past the write, this is an ordinary refresh whatever its scan
             // did, so the refused writes' backoff is spent.
             *catalog_refresh = CatalogRefresh::default();
@@ -3446,6 +3455,7 @@ pub fn handle_storage_command(
             index,
             ..
         } => {
+            *reading_reload_owed = false;
             let storage_start = Instant::now();
             let latest_request_id = host.latest_reader_request_id();
             // The transaction's order lives in `OpenSequence` so a host test can
@@ -4180,6 +4190,7 @@ pub fn handle_storage_command(
             index,
             catalog_epoch,
         } => {
+            *reading_reload_owed = false;
             if request_id != host.latest_reader_request_id() {
                 return;
             }
@@ -4238,6 +4249,7 @@ pub fn handle_storage_command(
             type_settings,
             portrait,
         } => {
+            *reading_reload_owed = false;
             if request_id != host.latest_reader_request_id() {
                 return;
             }
