@@ -311,3 +311,78 @@ fn retry_after_failed_pick_and_catalog_refresh_opens_selected_book() {
         "expected a probe where B's open failed while keeping A's reading_identity and B's snapshot"
     );
 }
+
+/// If a fenced pick of B at row 0 fails during `load_active_entry` (before B
+/// is staged), A's retained handle owner must be cleared so returning Home and
+/// pressing Confirm retries B at row 0 instead of reopening A.
+#[test]
+fn retry_after_failed_row_staging_opens_selected_book() {
+    let mut exercised = false;
+    for probe in 0..400 {
+        let card = Card::blank();
+        card.put("BOOKS/Shelf/A.epub", &epub("A", 3, 1));
+        let mut device = Device::wake(&card);
+        device.open_library();
+        device.choose("Shelf");
+        device.choose("A.epub");
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading);
+        let handle_a = app_core::ReaderSource::from_book_id(device.app.book_id)
+            .sd_index()
+            .expect("SD book A");
+        assert_eq!(handle_a, 0);
+        let id_a = device.store.loaded_identity;
+
+        // Add B at /BOOKS root so B takes row 0 while A shifts to row 1.
+        card.put("BOOKS/B.epub", &epub("B", 3, 2));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.run_queued();
+
+        while device.app.view != AppView::Library {
+            device.press(Button::Back);
+        }
+        device.point_at("B.epub");
+        card.disk.refuse_read_in(Some(probe));
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if !(device.app.view == AppView::Reading
+            && device.app.book_unreadable()
+            && device.store.reader_fault() == ReaderFault::Card
+            && device.store.active_index() != Some(0))
+        {
+            continue;
+        }
+
+        exercised = true;
+        while device.app.view != AppView::Home {
+            device.press(Button::Back);
+        }
+        device.press(Button::Confirm);
+        device.settle();
+
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert_eq!(
+            device.store.reader_status(),
+            reader_cache::store::BookLoadStatus::Ready,
+            "probe {probe}"
+        );
+        assert_eq!(device.store.loaded_index, Some(0), "probe {probe}");
+        assert_ne!(device.store.loaded_identity, id_a, "probe {probe}");
+        let loaded = device
+            .store
+            .loaded_book_snapshot()
+            .expect("loaded book snapshot");
+        assert_eq!(loaded.path, "B.epub", "probe {probe}");
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that fails fenced row staging during load_active_entry"
+    );
+}

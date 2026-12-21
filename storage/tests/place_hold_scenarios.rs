@@ -694,6 +694,7 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
             panic!("the saved place must exist");
         };
         let book_id = device.app.book_id;
+        let old_row = device.store.loaded_index.expect("loaded book row");
         let epoch_before = device.store.catalog_epoch();
         let landed = device.app.page;
         assert_ne!(landed, deep);
@@ -707,35 +708,54 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
         if !fired {
             break;
         }
-        if device.store.catalog_epoch() <= epoch_before
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
             || device.store.loaded_reader_row(book_id).is_some()
         {
             continue;
         }
 
-        exercised = true;
+        // Portrait: first Confirm opens the key sheet, second enters Chapters.
+        device.press_only(Button::Confirm);
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        assert_eq!(device.app.view, AppView::Chapters, "probe {probe}");
+        let Some(new_row) = device.store.loaded_reader_row(book_id) else {
+            continue;
+        };
+        assert_ne!(
+            new_row, old_row,
+            "probe {probe}: catalog refresh must have shifted Alpha.epub to a new row"
+        );
         assert!(
             device.task.pending_place.is_some(),
             "probe {probe}: hold must survive transient post-scan read failure"
         );
 
-        // Portrait: first Confirm opens the key sheet, second enters Chapters.
-        device.press_only(Button::Confirm);
-        device.press_only(Button::Confirm);
-        device.run_queued();
-        assert_eq!(device.app.view, AppView::Chapters);
-
-        // Backing out returns to Reading and rebinds the hold to the new row.
+        // Backing out returns to Reading cleanly (not unreadable) on the rebound row.
         device.press_only(Button::Back);
         device.run_queued();
-        assert_eq!(device.app.view, AppView::Reading);
-        assert_eq!(device.app.page, landed);
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert_eq!(
+            device.store.reader_status(),
+            reader_cache::store::BookLoadStatus::Ready,
+            "probe {probe}"
+        );
+        assert_eq!(
+            device.store.loaded_reader_row(book_id),
+            Some(new_row),
+            "probe {probe}"
+        );
+        assert_eq!(device.app.page, landed, "probe {probe}");
         assert!(
             device.task.pending_place.is_some(),
             "probe {probe}: returning from Chapters must preserve the hold"
         );
 
-        // Switching books must not overwrite the saved anchor or position.
+        exercised = true;
+        // Switching books must run departing close-out without overwriting the saved anchor or position.
         open(&mut device, SECOND);
         let PlaceRead::Found(after) = stored_place(&card, id) else {
             panic!("probe {probe}: saved place vanished");
@@ -746,6 +766,6 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
     }
     assert!(
         exercised,
-        "expected a probe that fails post-scan reader rebinding after catalog update"
+        "expected a probe that fails post-scan reader rebinding, rebinds via Chapters, and returns readable"
     );
 }

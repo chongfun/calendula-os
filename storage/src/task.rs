@@ -3577,7 +3577,11 @@ pub fn handle_storage_command(
                         let resolved = match resolved {
                             Ok(row) => row,
                             Err(fault) => {
-                                sd_library.reader_resolution_failed(index as usize);
+                                if row_open && !exact_return {
+                                    sd_library.row_staging_failed(index as usize);
+                                } else {
+                                    sd_library.reader_resolution_failed(index as usize);
+                                }
                                 sd_library.set_reader_fault(fault);
                                 landed_nothing = true;
                                 open.section_failed();

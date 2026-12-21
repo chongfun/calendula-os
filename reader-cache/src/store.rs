@@ -1654,6 +1654,26 @@ impl ReaderStore {
         self.fault = ReaderFault::Missing;
     }
 
+    /// Clear any previous owner bound to `row` when a fenced Library pick fails
+    /// to stage its catalog record, so an unfenced retry targets `row` rather
+    /// than reopening an earlier book that reused that handle.
+    pub fn row_staging_failed(&mut self, row: usize) {
+        self.begin_book_load();
+        self.clear_toc_total();
+        self.set_current_chapter(0, "", (0, 0));
+        self.set_text_holds_toc(false);
+        if self.reading_index == Some(row) {
+            self.reading_index = None;
+            self.reading_identity = (0, 0);
+        }
+        if self.active_reader_handle == Some(row) {
+            self.active_reader_handle = None;
+        }
+        self.loaded_handle = Some(row);
+        self.reader_status = BookLoadStatus::Error;
+        self.fault = ReaderFault::Card;
+    }
+
     /// Which copy the active book is, for the state that hangs from a copy
     /// rather than from a place. `None` is a book whose row carries no id,
     /// which is a card the ledger has not been over.
