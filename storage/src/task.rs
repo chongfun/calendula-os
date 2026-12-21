@@ -5815,6 +5815,7 @@ mod tests {
         let mut background_build = None;
         let mut pending_place = None;
         let mut catalog_refresh = CatalogRefresh::default();
+        let mut reading_reload_owed = false;
         let mut pending_rescan = None;
         let mut frontlight = FrontlightPersist::default();
         let book_id = app_core::ReaderSource::sd(0).book_id();
@@ -5841,6 +5842,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
@@ -5883,6 +5885,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
@@ -5912,6 +5915,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
