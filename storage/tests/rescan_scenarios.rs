@@ -1734,3 +1734,36 @@ fn reading_reload_falls_back_when_page_exceeds_rebuilt_coverage() {
     );
     assert!(device.store.holds_global_page(expected_fallback));
 }
+
+/// A refresh while the open book's first walk is still building borrows the
+/// text arena like any other. The partial `BOOK.BIN` already indexes the
+/// reader's section, so the page comes back without a press.
+#[test]
+fn refresh_during_first_build_brings_the_page_back() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 427));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.point_at("Beta.epub");
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert!(
+        device.store.book_index_is_partial() && device.task.background_build.is_some(),
+        "the first walk is still building"
+    );
+    assert!(device.store.page_count() > 0);
+    let page = device.app.page;
+    let presses = device.host.presses;
+
+    card.put(&format!("BOOKS/{ADDED}"), &epub("Added", 2, 9));
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    device.settle();
+    assert_eq!(device.host.presses, presses);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert!(!device.app.book_unreadable());
+    assert!(device.store.page_count() > 0, "{:?}", device.log);
+    assert!(device.store.holds_global_page(page), "{:?}", device.log);
+}
