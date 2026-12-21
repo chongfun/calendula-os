@@ -573,7 +573,9 @@ pub struct PlaceHold {
     /// The page the storage task last moved the reader off, until a save at
     /// `landed` shows the app has taken the move. Saves made before then
     /// still name this page, and the reader did not choose it either.
-    left: Option<u32>,
+    /// `[0]` keeps the oldest unaccepted displayed page; `[1]` tracks the
+    /// latest intermediate landing when a second settlement arrives first.
+    left: [Option<u32>; 2],
 }
 
 impl PlaceHold {
@@ -581,7 +583,7 @@ impl PlaceHold {
         Self {
             book_id,
             landed,
-            left: None,
+            left: [None, None],
         }
     }
 
@@ -599,9 +601,22 @@ impl PlaceHold {
     /// a save made there before it did is not a page turn.
     pub fn settled_on(&mut self, page: u32) {
         if page != self.landed {
-            self.left = Some(self.landed);
+            if self.left[0] != Some(self.landed) && self.left[1] != Some(self.landed) {
+                if self.left[0].is_none() {
+                    self.left[0] = Some(self.landed);
+                } else {
+                    // Keep `left[0]` (the oldest unaccepted displayed page) and
+                    // track the latest intermediate landing in `left[1]`.
+                    self.left[1] = Some(self.landed);
+                }
+            }
+            if self.left[0] == Some(page) {
+                self.left[0] = self.left[1].take();
+            } else if self.left[1] == Some(page) {
+                self.left[1] = None;
+            }
+            self.landed = page;
         }
-        self.landed = page;
     }
 
     /// Notes a save this hold kept back. One at the held page is the app
@@ -609,7 +624,7 @@ impl PlaceHold {
     /// page the reader would now have to turn back to.
     pub fn saved(&mut self, book_id: u32, page: u32) {
         if book_id == self.book_id && page == self.landed {
-            self.left = None;
+            self.left = [None, None];
         }
     }
 
@@ -617,7 +632,10 @@ impl PlaceHold {
     pub const fn verdict(self, book_id: u32, page: u32) -> HoldVerdict {
         if self.book_id != book_id {
             HoldVerdict::Unrelated
-        } else if page == self.landed || matches!(self.left, Some(left) if left == page) {
+        } else if page == self.landed
+            || matches!(self.left[0], Some(left) if left == page)
+            || matches!(self.left[1], Some(left) if left == page)
+        {
             HoldVerdict::Held
         } else {
             HoldVerdict::Superseded
@@ -1117,6 +1135,26 @@ mod tests {
         assert_eq!(hold.verdict(book, 40), HoldVerdict::Held);
         assert_eq!(hold.verdict(book, 90), HoldVerdict::Held);
         assert_eq!(hold.verdict(book, 41), HoldVerdict::Superseded);
+    }
+
+    /// A second unaccepted settlement preserves the still-displayed original
+    /// page alongside the intermediate landing until the final page is saved.
+    #[test]
+    fn place_hold_double_settlement_preserves_displayed_page_until_final_landing_saved() {
+        let book_id = ReaderSource::sd(2).book_id();
+        let mut hold = PlaceHold::new(book_id, 20);
+        hold.settled_on(80);
+        hold.settled_on(1);
+
+        assert_eq!(hold.verdict(book_id, 20), HoldVerdict::Held);
+        assert_eq!(hold.verdict(book_id, 80), HoldVerdict::Held);
+        assert_eq!(hold.verdict(book_id, 1), HoldVerdict::Held);
+        assert_eq!(hold.verdict(book_id, 21), HoldVerdict::Superseded);
+
+        hold.saved(book_id, 1);
+        assert_eq!(hold.verdict(book_id, 1), HoldVerdict::Held);
+        assert_eq!(hold.verdict(book_id, 20), HoldVerdict::Superseded);
+        assert_eq!(hold.verdict(book_id, 80), HoldVerdict::Superseded);
     }
 
     /// An extend continues the existing book session rather than starting a new open.
