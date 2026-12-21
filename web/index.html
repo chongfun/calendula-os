@@ -478,9 +478,6 @@
   .stitle{ font-size:13px; color:var(--label); margin-bottom:12px; }
   .stitle .no{ color:var(--cal); font-weight:600; margin-right:8px; }
   .devs{ display:grid; grid-template-columns:repeat(3,1fr); gap:11px; }
-  .pronote{ font-size:13px; color:var(--prose); line-height:1.6; margin:-6px 0 18px; max-width:60ch; }
-  .pronote a{ color:var(--cal); text-decoration:none; }
-  .pronote a:hover{ text-decoration:underline; }
   .dev{ font:inherit; text-align:left; color:inherit; cursor:pointer; transition:.14s;
     background:var(--well); border:0; border-radius:14px; padding:14px 16px; }
   .dev b{ display:block; font-weight:600; font-size:15px; margin-bottom:2px; }
@@ -624,7 +621,7 @@
       </div>
       <div class="detect">
         <button type="button" class="detectbtn" id="detect">Check my reader over USB</button>
-        <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure whether you have an X4 or an X3? If CalendulaOS is already installed, the reader can tell us itself.</p>
+        <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure which reader you have? If CalendulaOS is already installed, the reader can tell us itself.</p>
       </div>
     </div>
     <div class="stage">
@@ -632,16 +629,11 @@
       <div class="asset">
         <div><span class="k">Version</span><b>v0.11.0</b></div>
         <div><span class="k">Image</span><b id="img">firmware-x3.bin</b></div>
-        <div><span class="k">Size</span><b>~3.6 MB</b></div>
+        <div><span class="k">Size</span><b id="size" data-size-x4-pro="~3.8 MB">~3.6 MB</b></div>
       </div>
       <!-- Announced: a disabled button leaves the tab order, so without this a
            keyboard user meets an unreachable control and no reason why. -->
       <div class="status" id="status" role="status" aria-live="polite"><span class="dot"></span><span id="st">Choose your device above to continue.</span></div>
-      <!-- Shown only for the X4 Pro. Its images are built by the release
-           workflow, but no published release carries them yet, so there is
-           nothing on this origin to flash or download. Wire a manifest and
-           the downloads here once a release does. -->
-      <p class="pronote" id="pronote" hidden>X4 Pro images are not in a release yet, so there is nothing to flash or download for it here. For now, build the image from source and flash it with esptool. The <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#xteink-x4-pro">X4 Pro steps are in the docs</a>.</p>
       <div class="acts">
         <!-- `disabled` is the real gate: the installer listens for a bubbling
              click, and `pointer-events:none` stops the mouse but not Enter or
@@ -651,13 +643,24 @@
         <a class="ghost off" href="#" id="dl" aria-disabled="true" tabindex="-1">Download .bin</a>
       </div>
       <p class="req">Uses WebSerial, in Chrome or Edge on the desktop. Wake the reader to its home screen and connect it. If you checked your reader above, you will be asked to pick it again here — that is normal.</p>
-      <p class="afterflash">The reader restarts on its own when flashing finishes. Start holding <b>Back</b> + <b>Up</b> before the progress reaches 100%, and keep holding until the reader has restarted: on firmware that supports this recovery shortcut (such as Calendula), that is what makes it start the new firmware rather than the one it had if it has ever updated itself from its card, and otherwise it does nothing. If migrating from other firmware (like CrossPoint) that updated into slot 1, <b>Back</b> + <b>Up</b> cannot switch slots; clear slot selection with esptool (<b>esptool.py erase_region 0xe000 0x2000</b>) on an unlocked reader, or install through that firmware's updater. If the screen then stays blank or looks scrambled, the image was probably for the other device. Nothing is damaged. Take out the SD card, open <b>BOARDID.TXT</b> on it, and flash the file it names.</p>
+      <p class="afterflash" data-boards="x4 x3" hidden>The reader restarts on its own when flashing finishes. Start holding <b>Back</b> + <b>Up</b> before the progress reaches 100%, and keep holding until the reader has restarted: on firmware that supports this recovery shortcut (such as Calendula), that is what makes it start the new firmware rather than the one it had if it has ever updated itself from its card, and otherwise it does nothing. If migrating from other firmware (like CrossPoint) that updated into slot 1, <b>Back</b> + <b>Up</b> cannot switch slots; clear slot selection with esptool (<b>esptool.py erase_region 0xe000 0x2000</b>) on an unlocked reader, or install through that firmware's updater. If the screen then stays blank or looks scrambled, the image was probably for the other device. Nothing is damaged. Take out the SD card, open <b>BOARDID.TXT</b> on it, and flash the file it names.</p>
+      <p class="afterflash" data-boards="x4-pro" hidden>The reader restarts on its own when flashing finishes. Start holding <b>Right</b> + <b>Power</b> before the progress reaches 100%, and keep holding until the reader has restarted. If the reader has ever updated itself from its card under CalendulaOS, that makes it start the new firmware and not the one it had. Otherwise it does nothing. Do not hold <b>Left</b> while the reader restarts. That key puts it in download mode, where it will not start until you restart it again. If other firmware (like CrossPoint) last updated itself into the second slot, the keys cannot switch slots. Clear the slot selection with esptool (<b>esptool --chip esp32s3 erase-region 0xe000 0x2000</b>), or install through that firmware's updater.</p>
       <p class="devnote">Prefer the command line? Download the .bin and flash it with esptool over USB. See the <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md">docs</a>.</p>
     </div>
   </div>
 
   <div class="sdcard">
     <p class="stitle">Or install from an SD card</p>
+    <p class="txt" data-boards="none">Choose your device above to see its steps.</p>
+    <div data-boards="x4-pro" hidden>
+    <p class="txt">For an X4 Pro that already runs CalendulaOS. A first install goes over USB.</p>
+    <ul class="sdsteps">
+      <li><span class="n">1</span> Download the SD image.</li>
+      <li><span class="n">2</span> Copy it to the root of the SD card as <b>FWUPDX4P.BIN</b>.</li>
+      <li><span class="n">3</span> Restart the reader. It installs the update, deletes the file and starts the new firmware.</li>
+    </ul>
+    </div>
+    <div data-boards="x4 x3" hidden>
     <p class="txt">For readers with USB flashing locked at the factory. It writes only the app slot and leaves the bootloader intact.</p>
     <ul class="sdsteps">
       <li><span class="n">1</span> Download the SD image for your device.</li>
@@ -665,7 +668,9 @@
       <li><span class="n">3</span> Power on holding <b>Power + Up</b> to flash with the OEM updater.</li>
       <li><span class="n">4</span> Before progress reaches 100%, switch to holding <b>Back</b> + <b>Up</b> and keep holding until the reader has restarted: if the reader has ever updated itself from its card under Calendula, this switches it to the new slot-0 firmware (otherwise it does nothing).</li>
     </ul>
+    </div>
     <a class="dl2 off" href="#" id="sd" aria-disabled="true" tabindex="-1">Download SD image &#8595;</a>
+    <div data-boards="x4 x3" hidden>
     <p class="txt">Already running Calendula? Use <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDX3.BIN">FWUPDX3.BIN</a> on X3 or <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDATE.BIN">FWUPDATE.BIN</a> on X4 and reboot normally.</p>
     <!-- Reworded when the identity dropped its `(MarigoldOS)` suffix and moved
          to u2: a v0.5.0-or-older reader refuses the newer trigger file on
@@ -681,6 +686,7 @@
     update from the card to replace the second copy. After that, card updates work
     normally again.
     <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#crossing-the-identity-rename-u1-to-u2">The full steps are here.</a></p>
+    </div>
   </div>
 
   <p class="rel"><a href="https://github.com/chongfun/calendula-os/releases/latest">v0.11.0 release notes &#8599;</a></p>
@@ -1240,14 +1246,21 @@
   // assets redirect to a storage host without CORS headers, which makes the
   // ESP Web Tools fetch fail even though opening the release URL works.
   const R="";
-  const FW={x4:R+"firmware-x4.bin", x3:R+"firmware-x3.bin"};
-  const SD={x4:R+"update.bin", x3:R+"update-x3.bin"};
-  const IMG={x4:"firmware-x4.bin", x3:"firmware-x3.bin"};
+  const FW={"x4-pro":R+"firmware-x4-pro.bin", x4:R+"firmware-x4.bin", x3:R+"firmware-x3.bin"};
+  // The X4 Pro's card image is the trigger file CalendulaOS itself installs.
+  // The X4 and X3 get the file their stock updater takes.
+  const SD={"x4-pro":R+"FWUPDX4P.BIN", x4:R+"update.bin", x3:R+"update-x3.bin"};
+  const IMG={"x4-pro":"firmware-x4-pro.bin", x4:"firmware-x4.bin", x3:"firmware-x3.bin"};
+  // tools/verify_web_flasher.sh pins each manifest to its board's chip and
+  // image. The installer refuses a manifest with no build for the chip it
+  // finds, so an X4 Pro image cannot be written to an X4 or X3, or the reverse.
+  const MANIFEST={"x4-pro":"manifest-x4-pro.json", x4:"manifest-x4.json", x3:"manifest-x3.json"};
   const NAME={"x4-pro":"Xteink X4 Pro", x4:"Xteink X4", x3:"Xteink X3"};
-  // The X4 Pro can be chosen but has no image yet. FW, SD and IMG get an
-  // entry for it once a release carries its files.
-  const flashable=dev=>Object.hasOwn(FW,dev);
-  const pronote=document.getElementById("pronote");
+  // Steps that differ by board carry data-boards and stay hidden until a
+  // board is chosen. "none" marks what shows before that.
+  const boardText=document.querySelectorAll("[data-boards]");
+  const size=document.getElementById("size");
+  const sizeDefault=size?size.textContent:"";
 
   const btns=document.querySelectorAll(".dev");
   const img=document.getElementById("img"), dl=document.getElementById("dl"), sd=document.getElementById("sd");
@@ -1257,17 +1270,15 @@
   let chosen=null;
 
   function gate(){
-    const ready=hasSerial&&chosen&&flashable(chosen);
+    const ready=hasSerial&&chosen;
     // `disabled`, not `aria-disabled`: the latter is advisory, and the
     // installer acts on any click that reaches it.
     if(flash){ flash.disabled=!ready; flash.classList.toggle("off",!ready); }
     if(!hasSerial) return;  // the unsupported-browser message below owns the status line
-    if(st) st.textContent = !chosen
-      ? "Choose your device above to continue."
-      : flashable(chosen)
-        ? "Ready to flash the "+NAME[chosen]+". You'll choose the USB port next."
-        : "Web flashing is not available for the "+NAME[chosen]+" yet.";
-    if(status) status.classList.toggle("no",!chosen||!flashable(chosen));
+    if(st) st.textContent = chosen
+      ? "Ready to flash the "+NAME[chosen]+". You'll choose the USB port next."
+      : "Choose your device above to continue.";
+    if(status) status.classList.toggle("no",!chosen);
   }
 
   // `.off` stops the pointer, but an anchor with an href stays focusable and
@@ -1281,25 +1292,15 @@
     link.removeAttribute("tabindex");
   }
 
-  function disableDownload(link){
-    if(!link) return;
-    link.href="#";
-    link.classList.add("off");
-    link.setAttribute("aria-disabled","true");
-    link.setAttribute("tabindex","-1");
-  }
-
   function set(dev){
     chosen=dev;
     const fl=document.getElementById("flasher");
-    const can=flashable(dev);
-    // The installer reads `manifest` inside its click handler, so clearing it
-    // disarms a manifest left over from an earlier X4 or X3 choice.
-    if(fl) fl.manifest = !can ? undefined : dev==="x3" ? "manifest-x3.json" : "manifest-x4.json";
-    if(img) img.textContent = can ? IMG[dev] : "not released yet";
-    if(pronote) pronote.hidden=can;
-    if(can){ enableDownload(dl, FW[dev]); enableDownload(sd, SD[dev]); }
-    else{ disableDownload(dl); disableDownload(sd); }
+    if(fl) fl.manifest = MANIFEST[dev];
+    if(img) img.textContent = IMG[dev];
+    if(size) size.textContent = size.getAttribute("data-size-"+dev) || sizeDefault;
+    enableDownload(dl, FW[dev]);
+    enableDownload(sd, SD[dev]);
+    boardText.forEach(el=>{ el.hidden=!el.dataset.boards.split(" ").includes(dev); });
     btns.forEach(b=>{
       const on=b.dataset.dev===dev;
       b.classList.toggle("on",on);
@@ -1335,8 +1336,15 @@
   //                out of `X3Confirmed`) and returns it as the answer.
   //   CALENDULA <- the first line main() prints. Tells "ours, but too old" from
   //                "nothing answered", so the two get different advice.
+  //   S3_BOARD  <- the "s3-boot: tasks spawned board=" println in
+  //                fw-s3/src/main.rs. The X4 Pro's firmware names its board
+  //                there and prints neither line above. The name is fixed at
+  //                build time. That is enough, because an X4 or X3 image
+  //                cannot start on the X4 Pro's chip. The trailing \s is
+  //                load-bearing here too.
   const VERDICT=/board: probe verdict=(\w+)\s/;
   const CALENDULA=/calendula-os: boot/;
+  const S3_BOARD=/s3-boot: [^\n]*\bboard=([\w-]+)\s/;
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
   function say(text,bad){
@@ -1356,7 +1364,9 @@
         if(!chunk||chunk.done) break;
         text+=decoder.decode(chunk.value,{stream:true});
         const m=text.match(VERDICT);
-        if(m) return {verdict:m[1], text:text};
+        if(m) return {verdict:m[1], s3Board:null, text:text};
+        const s3=text.match(S3_BOARD);
+        if(s3) return {verdict:null, s3Board:s3[1], text:text};
       }
     }catch(e){ /* a canceled read lands here; `text` still holds what arrived */ }
     finally{
@@ -1364,7 +1374,7 @@
       try{ await reader.cancel(); }catch(e){}
       try{ reader.releaseLock(); }catch(e){}
     }
-    return {verdict:null, text:text};
+    return {verdict:null, s3Board:null, text:text};
   }
 
   async function detect(){
@@ -1387,6 +1397,10 @@
       // the API does not promise a known state after open, and the esptool
       // DTR/RTS dance is deliberately avoided -- it lands in the ROM download
       // loader, which never prints a board line at all.
+      //
+      // The X4 Pro's ESP32-S3 has the same native USB-Serial-JTAG, so it gets
+      // the same pulse. That is not yet measured on an X4 Pro. A reader that
+      // does not restart ends in the "nothing came back" advice below.
       try{
         await port.setSignals({dataTerminalReady:false, requestToSend:false});
         await sleep(50);
@@ -1396,7 +1410,7 @@
       }catch(e){ /* some platforms refuse signal control; a reader the user
                     restarts by hand still lands in the read below. */ }
       const found=await readVerdict(port,8000);
-      const board={X3Confirmed:"x3", X4Confirmed:"x4"}[found.verdict];
+      const board=found.s3Board==="x4-pro" ? "x4-pro" : {X3Confirmed:"x3", X4Confirmed:"x4"}[found.verdict];
       if(board){
         set(board);
         say("Found an "+NAME[board]+", and selected it above.");

@@ -1,10 +1,12 @@
 {
   "releaseNotes": "https://github.com/chongfun/calendula-os/releases/latest",
   "webFlasher": {
+    "x4ProManifest": "manifest-x4-pro.json",
     "x4Manifest": "manifest-x4.json",
     "x3Manifest": "manifest-x3.json"
   },
   "sdInstall": {
+    "x4Pro": "https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDX4P.BIN",
     "x4": "https://github.com/chongfun/calendula-os/releases/latest/download/update.bin",
     "x3": "https://github.com/chongfun/calendula-os/releases/latest/download/update-x3.bin"
   }

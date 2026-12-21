@@ -100,12 +100,14 @@ jobs:
         run: |
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern firmware-x4.bin --pattern firmware-x3.bin \
+            --pattern firmware-x4-pro.bin \
             --pattern update.bin --pattern update-x3.bin \
-            --pattern FWUPDX3.BIN --dir _site
+            --pattern FWUPDX3.BIN --pattern FWUPDX4P.BIN --dir _site
           # Patterns are alternatives: the download succeeds even when one
           # matches nothing. Every same-origin download link on the page must
           # exist, or the deploy would publish a 404 install path.
-          for asset in firmware-x4.bin firmware-x3.bin update.bin update-x3.bin; do
+          for asset in firmware-x4.bin firmware-x3.bin firmware-x4-pro.bin \
+            update.bin update-x3.bin FWUPDX4P.BIN; do
             test -f "_site/$asset" || { echo "missing release asset: $asset" >&2; exit 1; }
           done
           tools/verify_web_flasher.sh _site

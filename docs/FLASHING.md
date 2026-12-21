@@ -213,7 +213,14 @@ Flash an unlocked X4 Pro over USB (`esptool`):
 esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 16MB 0x10000 target/release-images/firmware-x4-pro.bin
 ```
 
-This writes `app0` (`0x10000`). If the unit was previously booted into a non-Calendula
+The web flasher writes the same release image to the same offset from
+`manifest-x4-pro.json`, the page's one ESP32-S3 manifest. It refuses a manifest
+with no build for the chip it finds, so it will not write the X4 or X3 image to
+an X4 Pro, or the X4 Pro image to an X4 or X3. `tools/verify_web_flasher.sh`
+checks that each manifest names its board's chip and image before a Pages
+deploy.
+
+Both write `app0` (`0x10000`). If the unit was previously booted into a non-Calendula
 firmware in `app1`, erase `otadata` (`esptool --chip esp32s3 erase-region 0xe000 0x2000`)
 so the bootloader selects `app0` on the next reset. Once Calendula is running in `app1`,
 hold **Right + Power** (`GPIO7 + GPIO3`) at reset to recover to `app0`. Do not hold Left (`GPIO0`) during reset: it is an ESP32-S3 boot
