@@ -57,8 +57,9 @@ click away.
 - **Refresh policy** — fast only, clean on wake, or periodic clean pass
 - **Durable progress** — two-generation writes so an interrupted flush never
   loses your place; on bezel-key devices, catalog refreshes retain the open book
-  even when its row changes (TouchFirst exits Reading/Chapters to Library, or
-  Home when empty, when a refresh advances the catalog epoch)
+  even when its row changes (TouchFirst SD sessions exit Reading/Chapters to
+  Library, or Home when empty, when a refresh advances the catalog epoch;
+  built-in books stay open)
 
 ### Touch and light on the X4 Pro
 

@@ -801,6 +801,12 @@ impl StorageTask {
                 sd_library.reader_resolution_failed(handle);
                 sd_library.set_reader_fault(fault);
                 self.background_build = None;
+                if let Some(waiting) = self.pending_place.as_mut() {
+                    if waiting.hold.book_id() == book_id {
+                        waiting.stopped = true;
+                        waiting.paused_away = false;
+                    }
+                }
                 host.send_required(&LibraryEvent::BookOpenUnreadable {
                     book_id,
                     request_tag: 0,
@@ -859,6 +865,19 @@ impl StorageTask {
             && sd_library.holds_global_page(target_page)
         {
             rebind_pending_place_row(sd_library, &mut self.pending_place, book_id, row);
+            if let Some(fallback) = landed_position {
+                if let Some(waiting) = self.pending_place.as_mut() {
+                    if waiting.hold.book_id() == book_id
+                        && waiting.source_identity == source_identity(sd_library, book_id)
+                    {
+                        // The reload's fallback is not a reader choice; keep both
+                        // the old landing and the fallback protected against saves.
+                        waiting.hold.settled_on(fallback);
+                        waiting.stopped = true;
+                        waiting.paused_away = false;
+                    }
+                }
+            }
             host.send_loaded(&LibraryEvent::Loaded {
                 book_id,
                 pages: sd_library.advertised_page_count(),
@@ -884,6 +903,12 @@ impl StorageTask {
                 sd_library.set_reader_status(BookLoadStatus::Error);
             }
             self.background_build = None;
+            if let Some(waiting) = self.pending_place.as_mut() {
+                if waiting.hold.book_id() == book_id {
+                    waiting.stopped = true;
+                    waiting.paused_away = false;
+                }
+            }
             host.send_required(&LibraryEvent::BookOpenUnreadable {
                 book_id,
                 request_tag: 0,

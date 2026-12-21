@@ -769,3 +769,86 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
         "expected a probe that fails post-scan reader rebinding, rebinds via Chapters, and returns readable"
     );
 }
+
+#[test]
+fn reading_reload_fallback_keeps_pending_place_hold() {
+    let card = shelf();
+    let (mut device, deep, _position, id) = waiting_in_one_session(&card);
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist");
+    };
+    assert!(device.task.pending_place.is_some());
+    assert_ne!(device.app.page, deep);
+
+    // Clear the book's cache files without moving it so RefreshCatalog fails
+    // section restoration and arms `reading_reload_owed` while keeping the hold.
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_some());
+
+    // Run the reload slice with a requested page beyond rebuilt coverage.
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    let fallback = device
+        .host
+        .events
+        .iter()
+        .find_map(|event| match *event {
+            app_core::LibraryEvent::Loaded {
+                position: Some(pos),
+                text_replaced: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Loaded fallback after out-of-range reload, got {:?}",
+                device.host.events
+            )
+        });
+
+    let mut fallback_persisted = device.app.persisted();
+    fallback_persisted.screen = fallback;
+    let fallback_record = storage::task::record_for_persisted(&device.store, fallback_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &fallback_record),
+        "fallback landing {fallback} must remain protected by PlaceHold::settled_on"
+    );
+
+    device.send(StorageCommand::StoreProgress {
+        state: fallback_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    device.sleep();
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive fallback reload and sleep");
+    };
+    assert_eq!(after.anchor, before.anchor);
+}
