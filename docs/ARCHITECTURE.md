@@ -1694,7 +1694,10 @@ a provisional page replace the saved place. If a changed catalog stops an
 active touch place wait, storage sends a required mismatch reply during the
 scan even when the optional `Scanned` notice is missed. The persistence hold
 remains until the reader chooses another place; Type relayouts retain their
-separate tagged cancellation reply.
+separate tagged cancellation reply. A card that refuses the rebind's lookup
+proves nothing about the row, so the wait stays live and an idle slice retries
+the rebind before any step reads the row. Repeated refusals report the book
+unreadable, not missing, and keep the hold.
 
 A pick of a book the card holds and the catalog does not (a computer added or
 moved books while the device was off) rescans before it answers, and that scan

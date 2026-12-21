@@ -635,6 +635,7 @@ impl StorageTask {
                 .is_some_and(|ready| ready.revision != sd_library.title_index_revision())
             || (sd_library.title_index_requested() && self.title_ready.is_none())
             || self.background_build.is_some()
+            || self.place_rebind_owed()
             || self.reading_reload_step(sd_library, last_request).is_some()
             || self.image_step(sd_library, last_request).is_some()
             || self
@@ -745,6 +746,66 @@ impl StorageTask {
                 jump_landing: app_core::JumpLanding::Chosen,
             });
         }
+    }
+
+    fn place_rebind_owed(&self) -> bool {
+        self.pending_place
+            .as_ref()
+            .is_some_and(|waiting| waiting.rebind_owed && !waiting.stopped)
+    }
+
+    /// Retry the rebind a refused post-scan lookup deferred. `true` when the
+    /// card refused again, which spends the slice. After `PLACE_READ_REFUSALS`
+    /// refusals the book is reported unreadable, as the reading reload does,
+    /// and the hold stays.
+    fn place_rebind_slice(
+        &mut self,
+        card: &mut impl Card,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+    ) -> bool {
+        if !self.place_rebind_owed() {
+            return false;
+        }
+        let Some(waiting) = self.pending_place.as_mut() else {
+            return false;
+        };
+        let book_id = waiting.hold.book_id();
+        let held_owner = sd_library.loaded_book_identity(book_id) == Some(waiting.source_identity);
+        let Some(handle) = ReaderStore::selected_book_index(book_id).filter(|_| held_owner) else {
+            // Another book is loaded now, and the place slice's own row check
+            // settles this wait.
+            waiting.rebind_owed = false;
+            return false;
+        };
+        let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
+        if lookup != Err(ReaderFault::Card) {
+            if let Some(event) =
+                rebind_place_after_scan(sd_library, &mut self.pending_place, handle, true, lookup)
+            {
+                host.send_required(&event);
+            }
+            return false;
+        }
+        let Some(waiting) = self.pending_place.as_mut() else {
+            return true;
+        };
+        waiting.refusals = waiting.refusals.saturating_add(1);
+        if waiting.refusals < PLACE_READ_REFUSALS {
+            return true;
+        }
+        slog!("restore: the card kept refusing the place's rebind");
+        waiting.rebind_owed = false;
+        waiting.stopped = true;
+        waiting.paused_away = false;
+        sd_library.reader_resolution_failed(handle);
+        sd_library.set_reader_fault(ReaderFault::Card);
+        self.background_build = None;
+        host.send_required(&LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag: 0,
+        });
+        true
     }
 
     /// Whether an active Reading frame's arena was left empty while the book
@@ -905,6 +966,7 @@ impl StorageTask {
                         fallback_hold: true,
                         relayout_request_id: None,
                         resolved_page: None,
+                        rebind_owed: false,
                         #[cfg(feature = "touch-ui")]
                         canceled_relayout: false,
                         #[cfg(feature = "touch-ui")]
@@ -1051,6 +1113,12 @@ impl StorageTask {
             } else {
                 0
             };
+        }
+        if self.place_rebind_owed() {
+            return self
+                .pending_place
+                .as_ref()
+                .map_or(0, |waiting| waiting.refusals);
         }
         if self
             .image_step_eligible(sd_library, last_request, active_relayout)
@@ -1307,6 +1375,11 @@ impl StorageTask {
         let active_relayout_id = host.active_type_relayout_request_id();
         #[cfg(feature = "touch-ui")]
         if self.retire_stale_relayout(active_relayout_id) {
+            return;
+        }
+        // Every step below checks the loaded row, so a rebind a refused
+        // read deferred goes first.
+        if self.place_rebind_slice(card, host, sd_library) {
             return;
         }
         // The images around the page on screen come before the walk: they
@@ -2872,6 +2945,7 @@ fn rebind_pending_place_row(
         && sd_library.loaded_reader_row(book_id) == Some(row)
     {
         waiting.index = row as u16;
+        waiting.rebind_owed = false;
     }
 }
 
@@ -2923,6 +2997,11 @@ pub struct PendingPlace {
     /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
     /// keep its section resident until `display`'s `last_request` advances to `page`.
     resolved_page: Option<u32>,
+    /// A scan advanced the catalog epoch and the card refused the lookup that
+    /// rebinds this place's book to its new row. A refused read does not show
+    /// that the book left, so the wait stays live and an idle slice retries
+    /// the rebind before anything dereferences the row.
+    rebind_owed: bool,
     /// Set when an in-flight Type relayout is retired/canceled so subsequent
     /// idle image slices never announce the abandoned provisional layout.
     #[cfg(feature = "touch-ui")]
@@ -4069,6 +4148,7 @@ pub fn handle_storage_command(
                                     .active_type_relayout_request_id()
                                     .filter(|&active| active == request_id && !reached),
                                 resolved_page: None,
+                                rebind_owed: false,
                                 #[cfg(feature = "touch-ui")]
                                 canceled_relayout: false,
                                 #[cfg(feature = "touch-ui")]
@@ -4559,6 +4639,7 @@ pub fn handle_storage_command(
                     fallback_hold: true,
                     relayout_request_id: None,
                     resolved_page: None,
+                    rebind_owed: false,
                     #[cfg(feature = "touch-ui")]
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
@@ -4584,6 +4665,7 @@ pub fn handle_storage_command(
                     fallback_hold: false,
                     relayout_request_id: None,
                     resolved_page: None,
+                    rebind_owed: false,
                     #[cfg(feature = "touch-ui")]
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
@@ -5478,55 +5560,77 @@ fn scan_books_after_flush(
     let mut retired_place_wait = None;
     if sd_library.catalog_epoch() != epoch {
         if let Some(handle) = sd_library.reader_handle() {
-            let row = crate::library_sd::load_reader_entry(card, sd_library, handle);
-            if let Some(waiting) = pending_place.as_mut() {
-                let book_id = ReaderSource::sd(handle as u16).book_id();
-                if held_owner && waiting.hold.book_id() == book_id {
-                    // Only follow_move can change this retained identity
-                    // during the scan. Rebind to the verified loaded row,
-                    // never to whatever took the old catalog index.
-                    let identity = sd_library.loaded_book_identity(book_id);
-                    let moved = identity.is_some_and(|id| id != waiting.source_identity);
-                    let rebound =
-                        row.filter(|&row| sd_library.loaded_reader_row(book_id) == Some(row));
-                    if let Some(identity) = identity {
-                        waiting.source_identity = identity;
-                    }
-                    if let Some(row) = rebound {
-                        waiting.index = row as u16;
-                    }
-                    if moved || rebound.is_none() {
-                        // The wait is about to stop, so a later background
-                        // slice cannot send its usual mismatch reply. Return
-                        // it so callers emit it after Scanned (updating
-                        // library_count first) and still settle the wait if
-                        // Scanned is dropped. Type relayouts have their own
-                        // tagged reply in retire_relayout_after_scan.
-                        #[cfg(feature = "touch-ui")]
-                        if !waiting.stopped && waiting.relayout_request_id.is_none() {
-                            retired_place_wait = Some(LibraryEvent::BookOpenFailed {
-                                book_id,
-                                catalog_mismatch: true,
-                                catalog_epoch: Some(sd_library.catalog_epoch()),
-                                request_tag: 0,
-                            });
-                        }
-                        // A move retires the old locator's pagination; a
-                        // refused rebind likewise cannot resolve the anchor.
-                        // Stop asking, but do not release the persistence hold
-                        // on a page the reader never chose.
-                        waiting.stopped = true;
-                        waiting.paused_away = false;
-                        waiting.resolved_page = None;
-                    }
-                }
+            let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
+            let retired =
+                rebind_place_after_scan(sd_library, pending_place, handle, held_owner, lookup);
+            #[cfg(feature = "touch-ui")]
+            {
+                retired_place_wait = retired;
             }
+            #[cfg(not(feature = "touch-ui"))]
+            let _ = retired;
         }
     }
     Some(ScanBooksOutcome {
         #[cfg(feature = "touch-ui")]
         retired_place_wait,
     })
+}
+
+/// Rebind a held place to its book's row after a scan advanced the catalog
+/// epoch, returning the mismatch reply owed when the wait had to stop. A card
+/// refusal is not a mismatch: the wait stays live with `rebind_owed` set.
+fn rebind_place_after_scan(
+    sd_library: &ReaderStore,
+    pending_place: &mut Option<PendingPlace>,
+    handle: usize,
+    held_owner: bool,
+    lookup: Result<usize, ReaderFault>,
+) -> Option<LibraryEvent> {
+    let waiting = pending_place.as_mut()?;
+    let book_id = ReaderSource::sd(u16::try_from(handle).ok()?).book_id();
+    if !held_owner || waiting.hold.book_id() != book_id {
+        return None;
+    }
+    // Only follow_move can change this retained identity during the scan.
+    // Rebind to the verified loaded row, not to whatever took the old index.
+    let identity = sd_library.loaded_book_identity(book_id);
+    let moved = identity.is_some_and(|id| id != waiting.source_identity);
+    if let Some(identity) = identity {
+        waiting.source_identity = identity;
+    }
+    waiting.rebind_owed = !moved && lookup == Err(ReaderFault::Card);
+    if waiting.rebind_owed {
+        slog!("restore: the card refused the place's rebind; asking again later");
+        return None;
+    }
+    let rebound = lookup
+        .ok()
+        .filter(|&row| sd_library.loaded_reader_row(book_id) == Some(row));
+    if let Some(row) = rebound {
+        waiting.index = row as u16;
+        return None;
+    }
+    // The wait is about to stop, so a later background slice cannot send its
+    // usual mismatch reply. Return it so callers emit it after Scanned
+    // (updating library_count first) and still settle the wait if Scanned is
+    // dropped. Type relayouts have their own tagged reply in
+    // retire_relayout_after_scan.
+    let reply =
+        (cfg!(feature = "touch-ui") && !waiting.stopped && waiting.relayout_request_id.is_none())
+            .then(|| LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: true,
+                catalog_epoch: Some(sd_library.catalog_epoch()),
+                request_tag: 0,
+            });
+    // A move retires the old locator's pagination; a lookup that answered
+    // with another row likewise cannot resolve the anchor. Stop asking, but
+    // keep the persistence hold on a page the reader did not choose.
+    waiting.stopped = true;
+    waiting.paused_away = false;
+    waiting.resolved_page = None;
+    reply
 }
 
 pub fn flush_pending_progress(
@@ -6089,6 +6193,7 @@ mod tests {
             fallback_hold: false,
             relayout_request_id: None,
             resolved_page: None,
+            rebind_owed: false,
             canceled_relayout: false,
             deferred_pointer: None,
             rollback_layout: None,
@@ -6135,6 +6240,7 @@ mod tests {
             fallback_hold: false,
             relayout_request_id: Some(77),
             resolved_page: None,
+            rebind_owed: false,
             canceled_relayout: false,
             deferred_pointer: None,
             rollback_layout: Some(rollback),

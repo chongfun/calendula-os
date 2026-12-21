@@ -770,6 +770,150 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
     );
 }
 
+/// A card read refused while a catalog refresh rebinds the open book is not
+/// evidence that the book left its row. The wait for the place must stay
+/// live, with no mismatch reply, and reach the place once a later slice can
+/// read the catalog again.
+#[test]
+fn refused_post_scan_rebind_still_reaches_the_place() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
+        let book_id = device.app.book_id;
+        let epoch_before = device.store.catalog_epoch();
+
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        // Only the probe whose refusal lands on the rebind itself: the scan
+        // finished, renumbered the shelf, and left the book unbound.
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+        {
+            continue;
+        }
+        exercised = true;
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                app_core::LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "probe {probe}: a refused read is not a mismatch: {:?}",
+            device.log
+        );
+
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert_eq!(device.app.book_id, book_id, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert!(
+            device.store.loaded_reader_row(book_id).is_some(),
+            "probe {probe}: a later slice rebinds the book"
+        );
+        assert_eq!(device.app.page, deep, "probe {probe}: {:?}", device.log);
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that refuses the post-scan rebind"
+    );
+}
+
+/// A card that keeps refusing the deferred rebind ends the wait as an
+/// unreadable book, not a missing one, and the saved place survives.
+#[test]
+fn a_card_that_keeps_refusing_the_rebind_reports_unreadable_and_keeps_the_place() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, _deep, position, id) = waiting_in_one_session(&card);
+        let PlaceRead::Found(before) = stored_place(&card, id) else {
+            panic!("the saved place must exist");
+        };
+        let saved_page = position.page(&card);
+        let book_id = device.app.book_id;
+        let epoch_before = device.store.catalog_epoch();
+
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+        {
+            continue;
+        }
+        exercised = true;
+
+        // Slices one at a time: with the catalog refused, other background
+        // jobs retry too, and only the firmware's backoff paces them.
+        let unreadable = |log: &[app_core::LibraryEvent]| {
+            log.iter().any(|event| {
+                matches!(
+                    event,
+                    app_core::LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+                )
+            })
+        };
+        card.disk
+            .refuse_reads_with_magic(Some(*proto::catalog::CATALOG_MAGIC));
+        for _ in 0..200 {
+            if unreadable(&device.log) {
+                break;
+            }
+            device.step_background();
+        }
+        card.disk.refuse_reads_with_magic(None);
+        assert!(unreadable(&device.log), "probe {probe}: {:?}", device.log);
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                app_core::LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "probe {probe}: {:?}",
+            device.log
+        );
+        assert!(device.app.book_unreadable(), "probe {probe}");
+        assert!(device.task.pending_place.is_some(), "probe {probe}");
+
+        device.sleep();
+        let PlaceRead::Found(after) = stored_place(&card, id) else {
+            panic!("probe {probe}: the saved place vanished");
+        };
+        assert_eq!(after.anchor, before.anchor, "probe {probe}");
+        assert_eq!(position.page(&card), saved_page, "probe {probe}");
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that refuses the post-scan rebind"
+    );
+}
+
 #[test]
 fn reading_reload_fallback_keeps_pending_place_hold() {
     let card = shelf();
