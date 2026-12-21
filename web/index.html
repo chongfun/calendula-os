@@ -178,8 +178,7 @@
     right: clamp(28px, 5vw, 56px);
     width: clamp(48px, 7vw, 68px);
   }
-  .device.x3 .powertab,
-  .device.x4-pro .powertab {
+  .device.x3 .powertab {
     top: auto;
     bottom: clamp(28px, 5vw, 56px);
     right: -9px;
@@ -250,6 +249,11 @@
     height: 10px;
     border-radius: 0 0 4px 4px;
   }
+  /* The X4 Pro's page keys sit 24 mm down its 111 mm sides and are 16 mm
+     long. Power is a 7 mm key on the right side, above the page key. */
+  .device.x4-pro .side-left,
+  .device.x4-pro .side-right { right: 22%; width: 14.1%; }
+  .device.x4-pro .powertab { right: 7.7%; width: 6.6%; }
   /* The X4 Pro has no front keys. Its chin holds one round capacitive Home
      pad, so the key column widens to fill the chin and centers the pad. The
      pad is about 8.3 mm across on a 69 mm body, two thirds of the chin. */
