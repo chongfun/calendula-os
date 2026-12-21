@@ -1121,7 +1121,9 @@ pub async fn run(
                     }
                     let portrait = last_portrait(&refresh_planner);
                     let owed = if matches!(command, StorageCommand::RefreshCatalog) {
-                        let initial_request = refresh_planner.last_request();
+                        let initial_request = held_restore
+                            .pending()
+                            .or_else(|| refresh_planner.last_request());
                         let epoch_before = sd_library.catalog_epoch();
                         let (owed, progress) = {
                             let mut painter = CatalogRefreshPainter {
@@ -1164,6 +1166,12 @@ pub async fn run(
                             if catalog_changed {
                                 embassy_futures::yield_now().await;
                             }
+                        } else if !progress.boot_scan()
+                            && catalog_changed
+                            && initial_request.is_some_and(|r| r.view == AppView::Library)
+                        {
+                            held_restore.supersede();
+                            embassy_futures::yield_now().await;
                         }
                         owed
                     } else {

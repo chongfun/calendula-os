@@ -4328,10 +4328,16 @@ fn failed_sd_mount_during_refresh_keeps_resident_section_and_touch_targets() {
         pages_before,
         "failed SD mount must leave the resident reading section intact"
     );
-    assert!(!storage::views::reader_shows_plate(req, &device.store));
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(!device.app.book_unreadable());
+    let req_after = device.app.render_request(RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(
+        req_after,
+        &device.store
+    ));
     let mut fb_after = display::fb::Framebuffer::new();
     let mut map_after = ui::hit_map::HitMap::EMPTY;
-    storage::views::render_with_hit_map(&mut fb_after, req, &device.store, &mut map_after);
+    storage::views::render_with_hit_map(&mut fb_after, req_after, &device.store, &mut map_after);
     assert_eq!(map_after.len(), map_before.len());
     assert_eq!(fb_after.bytes(), fb_before.bytes());
 }

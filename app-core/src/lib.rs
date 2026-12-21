@@ -14328,6 +14328,38 @@ mod tests {
         assert_eq!(boot.restore_request(None, true), None);
     }
 
+    #[test]
+    fn consecutive_catalog_refreshes_preserve_original_shell_request() {
+        let mut planner = RefreshPlanner::new();
+        let library = in_library(0, 3).render_request(RenderKind::Page);
+        planner.record_render(library, RefreshMode::Full);
+
+        // First refresh paints a progress frame and holds the original shell request.
+        let mut held: Option<RenderRequest> = None;
+        let first_initial = held.or_else(|| planner.last_request());
+        let mut first = CatalogRefreshProgress::new(first_initial);
+        let first_progress = first.next_frame(&planner, 25).expect("first progress");
+        planner.record_render(first_progress, RefreshMode::FastClean);
+        held = first.restore_request(first_initial, false);
+        assert_eq!(held, Some(library));
+
+        // Second refresh before the held restore renders must reuse `held`,
+        // not the planner's `library_rescanning` progress frame.
+        let second_initial = held.or_else(|| planner.last_request());
+        let mut second = CatalogRefreshProgress::new(second_initial);
+        assert!(second.next_frame(&planner, 50).is_some());
+        let restored = second
+            .restore_request(second_initial, false)
+            .expect("second restore");
+        assert_eq!(restored, library);
+        assert!(!restored.library_rescanning);
+        assert_eq!(restored.footer_percent, None);
+
+        // If the second refresh changed the catalog on Library, the held
+        // request is discarded instead of restoring stale row addresses.
+        assert_eq!(second.restore_request(second_initial, true), None);
+    }
+
     /// Every step of the actions sheet covers or uncovers list rows, so each
     /// one counts as a context change that takes a due one-flicker clean.
     #[test]

@@ -1599,3 +1599,138 @@ fn moved_active_book_restores_section_and_falls_back_when_cache_missing() {
     storage::views::render(&mut fb_rebuilt, rebuilt_req, &device.store);
     assert_eq!(fb_rebuilt.bytes(), fb_page.bytes());
 }
+
+fn clear_book_caches(card: &Card) {
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn reading_reload_survives_second_refresh_and_rejected_commands() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 427));
+    let mut device = open_after_boot(&card, "86", "Beta.epub");
+    device.settle();
+    let pages_before = device.store.page_count();
+    assert!(pages_before > 0);
+    let book_id = device.app.book_id;
+    let index = app_core::ReaderSource::from_book_id(book_id)
+        .sd_index()
+        .expect("SD book index");
+
+    // Force a failed post-scan restore so `reading_reload_owed` is armed.
+    clear_book_caches(&card);
+    card.rename("BOOKS/86/Beta.epub", "BOOKS/86/MOVED/Beta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.background_owed(&device.store, device.frame()));
+
+    // A second refresh while already empty, plus stale/rejected commands, must
+    // preserve the reload obligation.
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert!(device.task.background_owed(&device.store, device.frame()));
+
+    let stale_id = device.host.latest_request.wrapping_add(99);
+    device.send(StorageCommand::LoadChapters {
+        request_id: stale_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.send(StorageCommand::ExtendSection {
+        request_id: stale_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: device.app.chapter,
+        target_pages: 0,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.send(StorageCommand::JumpChapter {
+        request_id: stale_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: 0,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(
+        device.task.background_owed(&device.store, device.frame()),
+        "stale/rejected commands and repeated refresh must preserve reading_reload_owed"
+    );
+
+    let log_before = device.log.len();
+    device.settle();
+    assert_eq!(device.store.page_count(), pages_before);
+    assert!(device.log[log_before..].iter().any(|event| matches!(
+        event,
+        LibraryEvent::Loaded {
+            text_replaced: true,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn reading_reload_falls_back_when_page_exceeds_rebuilt_coverage() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 428));
+    let mut device = open_after_boot(&card, "86", "Beta.epub");
+    device.settle();
+    let total_pages = device.app.sd_page_count;
+    assert!(total_pages > 1);
+
+    // Force a failed post-scan restore so `reading_reload_owed` is armed.
+    clear_book_caches(&card);
+    card.rename("BOOKS/86/Beta.epub", "BOOKS/86/MOVED/Beta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+
+    // Request a page beyond the rebuilt book's range and run the reload slice.
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = total_pages.saturating_add(50);
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    let expected_fallback = total_pages.saturating_sub(1);
+    assert!(
+        device.host.events.iter().any(|event| matches!(
+            event,
+            LibraryEvent::Loaded {
+                position: Some(pos),
+                text_replaced: true,
+                ..
+            } if *pos == expected_fallback
+        )),
+        "expected Loaded fallback to page {expected_fallback}, got {:?}",
+        device.host.events
+    );
+    assert!(device.store.holds_global_page(expected_fallback));
+}

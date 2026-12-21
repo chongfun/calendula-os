@@ -819,7 +819,45 @@ impl StorageTask {
             font_metrics,
         );
         apply_build_outcome(&mut self.background_build, outcome, book_id);
-        if sd_library.reader_status() == BookLoadStatus::Ready && sd_library.page_count() > 0 {
+        let mut landed_position = None;
+        if sd_library.reader_status() == BookLoadStatus::Ready
+            && !sd_library.covers_global_page(row, page)
+            && !sd_library.holds_global_page(page)
+        {
+            let pages = sd_library.advertised_page_count();
+            let first_fallback = if page >= pages && pages > 0 {
+                pages - 1
+            } else {
+                0
+            };
+            for candidate in [first_fallback, 0] {
+                if candidate == page {
+                    continue;
+                }
+                if load_target_page(
+                    card,
+                    host,
+                    sd_library,
+                    row as u16,
+                    candidate,
+                    book_id,
+                    &mut self.epub_scratch,
+                    font_metrics,
+                    &mut self.background_build,
+                ) {
+                    landed_position = Some(candidate);
+                    break;
+                }
+                if candidate == 0 {
+                    break;
+                }
+            }
+        }
+        let target_page = landed_position.unwrap_or(page);
+        if sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
+            && sd_library.holds_global_page(target_page)
+        {
             rebind_pending_place_row(sd_library, &mut self.pending_place, book_id, row);
             host.send_loaded(&LibraryEvent::Loaded {
                 book_id,
@@ -829,7 +867,7 @@ impl StorageTask {
                 current_chapter: sd_library.current_chapter(),
                 chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
                 chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
-                position: None,
+                position: landed_position,
                 text_replaced: true,
                 request_tag: 0,
                 layout_stamp: Some(app_core::LayoutStamp::for_settings(
@@ -3414,10 +3452,11 @@ pub fn handle_storage_command(
             };
             // Restore the TOC window or reading section before any app or
             // synthetic shell render can read it. Even a fast scan borrows the
-            // text arena.
-            *reading_reload_owed = arena
-                .map(|arena| !arena.restore(card, sd_library))
-                .unwrap_or(false);
+            // text arena. Preserve any outstanding obligation when no arena
+            // was captured (for instance, a refresh while already empty).
+            if let Some(arena) = arena {
+                *reading_reload_owed = !arena.restore(card, sd_library);
+            }
             // Past the write, this is an ordinary refresh whatever its scan
             // did, so the refused writes' backoff is spent.
             *catalog_refresh = CatalogRefresh::default();
@@ -3455,7 +3494,6 @@ pub fn handle_storage_command(
             index,
             ..
         } => {
-            *reading_reload_owed = false;
             let storage_start = Instant::now();
             let latest_request_id = host.latest_reader_request_id();
             // The transaction's order lives in `OpenSequence` so a host test can
@@ -3758,6 +3796,7 @@ pub fn handle_storage_command(
                         }
                     }
                     OpenAction::LoadSection { chapter, page, .. } => {
+                        *reading_reload_owed = false;
                         let index = row;
                         // The requested page is usually inside the section
                         // window that is already loaded; answering from RAM
@@ -4190,7 +4229,6 @@ pub fn handle_storage_command(
             index,
             catalog_epoch,
         } => {
-            *reading_reload_owed = false;
             if request_id != host.latest_reader_request_id() {
                 return;
             }
@@ -4227,6 +4265,9 @@ pub fn handle_storage_command(
                 None,
                 true,
             );
+            if ok {
+                *reading_reload_owed = false;
+            }
             slog!(
                 "storage: chapters loaded book_id={} ok={} count={}",
                 book_id,
@@ -4249,7 +4290,6 @@ pub fn handle_storage_command(
             type_settings,
             portrait,
         } => {
-            *reading_reload_owed = false;
             if request_id != host.latest_reader_request_id() {
                 return;
             }
@@ -4361,6 +4401,7 @@ pub fn handle_storage_command(
                 font_metrics,
             );
             apply_build_outcome(background_build, outcome, book_id);
+            *reading_reload_owed = false;
             // A failed build may have cleared the reader buffer. Touch jumps
             // first try to restore the actual origin, then the first page,
             // then the unreadable plate. Bezel jumps retain their old policy.
