@@ -1881,7 +1881,6 @@ impl CatalogTocWindow {
 /// The resident reading section that a catalog scan borrows the text arena from.
 pub(crate) struct CatalogReadingSection {
     start_page: u32,
-    source_identity: (u32, u32),
 }
 
 impl CatalogReadingSection {
@@ -1893,27 +1892,28 @@ impl CatalogReadingSection {
         {
             return None;
         }
+        library.loaded_book_snapshot()?;
         Some(Self {
             start_page: library.current_section_start_page,
-            source_identity: library.loaded_book_snapshot()?.identity,
         })
     }
 
     #[inline(never)]
     fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+        // A scan that failed before borrowing the text arena (for example, an
+        // unreadable card mount) leaves the resident reading section intact.
         if library.text_holds_toc()
             || library.reader_status() != BookLoadStatus::Ready
+            || library.page_count() > 0
             || !library.book_cache_ready()
         {
             return;
         }
-        // A moved book has a new identity and no cache under its new locator yet.
+        // Use the retained loaded owner (which `follow_move` updates on a
+        // verified move, along with any carried pagination cache).
         let Some(book) = library.loaded_book_snapshot() else {
             return;
         };
-        if book.identity != self.source_identity {
-            return;
-        }
         let Ok(path) = LibraryPath::parse(book.path) else {
             return;
         };

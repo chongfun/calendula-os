@@ -631,6 +631,7 @@ impl StorageTask {
                 .is_some_and(|ready| ready.revision != sd_library.title_index_revision())
             || (sd_library.title_index_requested() && self.title_ready.is_none())
             || self.background_build.is_some()
+            || self.reading_reload_step(sd_library, last_request).is_some()
             || self.image_step(sd_library, last_request).is_some()
             || self
                 .pending_place
@@ -742,6 +743,105 @@ impl StorageTask {
         }
     }
 
+    /// Whether an active Reading frame's arena was left empty while the book
+    /// stays marked `Ready` (for instance after a scan whose section restore
+    /// could not hit the card), so an idle slice should reload or rebuild it.
+    fn reading_reload_step(
+        &self,
+        sd_library: &ReaderStore,
+        last_request: Option<RenderRequest>,
+    ) -> Option<(u32, usize, u16, u32)> {
+        let request = last_request.filter(|request| request.view == AppView::Reading)?;
+        let handle = ReaderStore::selected_book_index(request.book_id)?;
+        #[cfg(feature = "touch-ui")]
+        if self.pending_place.as_ref().is_some_and(|waiting| {
+            waiting.canceled_relayout || (!waiting.stopped && waiting.relayout_request_id.is_some())
+        }) {
+            return None;
+        }
+        if sd_library.text_holds_toc()
+            || sd_library.reader_status() != BookLoadStatus::Ready
+            || sd_library.page_count() > 0
+            || sd_library.portrait() != app_core::is_portrait(request.orientation)
+            || sd_library.type_settings() != request.type_settings()
+            || sd_library.loaded_reader_handle() != Some(handle)
+        {
+            return None;
+        }
+        Some((request.book_id, handle, request.chapter, request.page))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reading_reload_slice(
+        &mut self,
+        card: &mut impl Card,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+        font_metrics: &mut crate::custom_font::MetricCache,
+        book_id: u32,
+        handle: usize,
+        chapter: u16,
+        page: u32,
+    ) {
+        let row = match crate::library_sd::load_reader_entry_checked(card, sd_library, handle) {
+            Ok(row) => row,
+            Err(fault) => {
+                sd_library.reader_resolution_failed(handle);
+                sd_library.set_reader_fault(fault);
+                self.background_build = None;
+                host.send_required(&LibraryEvent::BookOpenUnreadable {
+                    book_id,
+                    request_tag: 0,
+                });
+                return;
+            }
+        };
+        let scratch = host.ensure_scratch(&mut self.epub_scratch);
+        let outcome = book_build::build_or_load_book_cache(
+            card,
+            sd_library,
+            row,
+            chapter,
+            page as usize,
+            scratch,
+            font_metrics,
+        );
+        apply_build_outcome(&mut self.background_build, outcome, book_id);
+        if sd_library.reader_status() == BookLoadStatus::Ready && sd_library.page_count() > 0 {
+            rebind_pending_place_row(sd_library, &mut self.pending_place, book_id, row);
+            host.send_loaded(&LibraryEvent::Loaded {
+                book_id,
+                pages: sd_library.advertised_page_count(),
+                complete: !sd_library.book_index_is_partial(),
+                chapters: sd_library.chapter_count_for_ui(),
+                current_chapter: sd_library.current_chapter(),
+                chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
+                chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
+                position: None,
+                text_replaced: true,
+                request_tag: 0,
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                    sd_library.type_settings(),
+                    sd_library.portrait(),
+                )),
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+        } else {
+            if sd_library.reader_status() == BookLoadStatus::Ready {
+                sd_library.set_reader_status(BookLoadStatus::Error);
+            }
+            self.background_build = None;
+            host.send_required(&LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag: 0,
+            });
+        }
+    }
+
     /// How far `book_id`'s background build has got, for the reading footer:
     /// the walk's own count, so it lives and dies with the walk.
     pub fn build_progress(&self, book_id: u32) -> Option<proto::progress::JobProgress> {
@@ -829,6 +929,9 @@ impl StorageTask {
         }
         if self.title_adoption_retry {
             return self.title_adoption_refusals;
+        }
+        if self.reading_reload_step(sd_library, last_request).is_some() {
+            return 0;
         }
         if self.title_index_step_eligible(sd_library, last_request) {
             return if self.title_job.is_none()
@@ -965,6 +1068,21 @@ impl StorageTask {
             // will announce it again on an otherwise idle reader. Let the
             // storage loop's existing backoff govern the next notification.
             self.announce_title_index(host, sd_library);
+            return;
+        }
+        if let Some((book_id, handle, chapter, page)) =
+            self.reading_reload_step(sd_library, last_request)
+        {
+            self.reading_reload_slice(
+                card,
+                host,
+                sd_library,
+                font_metrics,
+                book_id,
+                handle,
+                chapter,
+                page,
+            );
             return;
         }
         if self.title_index_retry_revision != Some(sd_library.title_index_revision()) {

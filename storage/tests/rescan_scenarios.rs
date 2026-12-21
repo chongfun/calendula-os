@@ -1492,3 +1492,110 @@ fn reading_controls_stay_visible_after_catalog_refresh() {
         &device.store
     ));
 }
+
+#[test]
+fn moved_active_book_restores_section_and_falls_back_when_cache_missing() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 425));
+    let mut device = open_after_boot(&card, "86", "Beta.epub");
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.page, 0);
+    let pages_before = device.store.page_count();
+    assert!(pages_before > 0);
+    let page_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(page_req, &device.store));
+    let mut fb_page = display::fb::Framebuffer::new();
+    storage::views::render(&mut fb_page, page_req, &device.store);
+
+    // Part A: moving the active book carries its pagination cache, so the
+    // resident reading section must restore from the moved owner right away.
+    card.rename("BOOKS/86/Beta.epub", "BOOKS/86/MOVED/Beta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    let req = device.app.render_request(app_core::RenderKind::Page);
+    assert_eq!(
+        device.store.page_count(),
+        pages_before,
+        "moved active book must restore its resident section from the carried cache"
+    );
+    assert_eq!(
+        device
+            .store
+            .loaded_book_snapshot()
+            .expect("loaded moved book")
+            .path,
+        "86/MOVED/Beta.epub"
+    );
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+
+    device.press(Button::Confirm);
+    device.press(Button::Previous);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.reading_overlay, app_core::ReadingOverlay::None);
+    assert_eq!(device.app.page, 0);
+    let after_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(
+        after_req,
+        &device.store
+    ));
+    let mut fb_after = display::fb::Framebuffer::new();
+    storage::views::render(&mut fb_after, after_req, &device.store);
+    assert_eq!(fb_after.bytes(), fb_page.bytes());
+
+    // Part B: when the moved book has no cache to carry, restoration leaves the
+    // arena empty and background_step must reload/rebuild instead of stranding
+    // the reader on a loading plate.
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    card.rename("BOOKS/86/MOVED/Beta.epub", "BOOKS/86/MOVED2/Beta.epub");
+    let log_before = device.log.len();
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(
+        device.store.page_count(),
+        0,
+        "missing cache must exercise the reload fallback"
+    );
+    assert!(
+        device.task.background_owed(&device.store, device.frame()),
+        "empty reading arena must schedule the idle reload fallback"
+    );
+
+    device.press(Button::Confirm);
+    device.press(Button::Previous);
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.reading_overlay, app_core::ReadingOverlay::None);
+    assert_eq!(device.app.page, 0);
+    assert_eq!(device.store.page_count(), pages_before);
+    let rebuilt_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(
+        rebuilt_req,
+        &device.store
+    ));
+    assert!(
+        device.log[log_before..].iter().any(|event| matches!(
+            event,
+            LibraryEvent::Loaded {
+                text_replaced: true,
+                ..
+            }
+        )),
+        "fallback must emit Loaded(text_replaced: true): {:?}",
+        &device.log[log_before..]
+    );
+    let mut fb_rebuilt = display::fb::Framebuffer::new();
+    storage::views::render(&mut fb_rebuilt, rebuilt_req, &device.store);
+    assert_eq!(fb_rebuilt.bytes(), fb_page.bytes());
+}

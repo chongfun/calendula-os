@@ -4292,3 +4292,46 @@ fn removing_last_book_during_pending_type_relayout_routes_to_home() {
     assert!(!device.app.touch_relayout_pending);
     assert_eq!(device.app.active_book_epoch, None);
 }
+
+#[test]
+fn failed_sd_mount_during_refresh_keeps_resident_section_and_touch_targets() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 426));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let pages_before = device.store.page_count();
+    assert!(pages_before > 0);
+    let req = device.app.render_request(RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+    let mut fb_before = display::fb::Framebuffer::new();
+    let mut map_before = ui::hit_map::HitMap::EMPTY;
+    storage::views::render_with_hit_map(&mut fb_before, req, &device.store, &mut map_before);
+    assert!(
+        map_before.len() >= 3,
+        "expected reading touch targets, got {}",
+        map_before.len()
+    );
+
+    card.disk.refuse_next_reads(u32::MAX);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_reads(0);
+
+    assert_eq!(
+        device.store.page_count(),
+        pages_before,
+        "failed SD mount must leave the resident reading section intact"
+    );
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+    let mut fb_after = display::fb::Framebuffer::new();
+    let mut map_after = ui::hit_map::HitMap::EMPTY;
+    storage::views::render_with_hit_map(&mut fb_after, req, &device.store, &mut map_after);
+    assert_eq!(map_after.len(), map_before.len());
+    assert_eq!(fb_after.bytes(), fb_before.bytes());
+}
