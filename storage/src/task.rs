@@ -759,12 +759,15 @@ impl StorageTask {
         }) {
             return None;
         }
+        // Only reload books verified on a live catalog row; deleted or
+        // unrebound books are left to explicit reader actions so an idle slice
+        // does not mark them unreadable and close an open overlay.
         if sd_library.text_holds_toc()
             || sd_library.reader_status() != BookLoadStatus::Ready
             || sd_library.page_count() > 0
             || sd_library.portrait() != app_core::is_portrait(request.orientation)
             || sd_library.type_settings() != request.type_settings()
-            || sd_library.loaded_reader_handle() != Some(handle)
+            || sd_library.loaded_reader_row(request.book_id).is_none()
         {
             return None;
         }
