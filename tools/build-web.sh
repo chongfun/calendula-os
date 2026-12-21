@@ -2,10 +2,10 @@
 # Build the browser emulator wasm for every supported board and stage the
 # static site (web assets + one wasm per board) into OUT_DIR.
 #
-# The panel geometry is compile-time in the firmware, so each board is a
-# separate wasm build. The crate always emits x4_web_emulator.wasm, so each
-# board is built in turn and copied under a per-board name; index.html loads
-# the right one from the ?board= query parameter (default x3).
+# The panel geometry is compile-time in the firmware, so each geometry is a
+# separate wasm build. The crate always emits x4_web_emulator.wasm, so this
+# script builds each one in turn and copies it under a per-board name.
+# index.html picks one from ?board=. The default, x4-pro, loads the X4 build.
 #
 # Usage: tools/build-web.sh [OUT_DIR]     (default: _site)
 set -euo pipefail

@@ -1,8 +1,10 @@
 # CalendulaOS
 
-Open firmware for the Xteink X3 and X4 e-readers. Bare-metal Rust, `no_std` on
-an ESP32-C3, no heap on the reading path, ~350 ms page turns on warm X4,
-~354 ms on X3, with the next page staged ahead of the press.
+Open firmware for Xteink e-readers: the X4 Pro, X4 and X3. It is bare-metal
+Rust, `no_std` on the X4 Pro's ESP32-S3 and the X4 and X3's ESP32-C3, with no
+heap on the reading path. The X4 Pro is the reference board and runs a
+touch-first shell with a cool and warm frontlight. The X4 and X3 keep their
+button-driven shell and stay supported.
 
 [![Flashing](https://img.shields.io/badge/Flashing-2b2b2b?style=flat)](docs/FLASHING.md)
 [![Custom fonts](https://img.shields.io/badge/Custom_fonts-2b2b2b?style=flat)](docs/CUSTOM_FONTS.md)
@@ -11,14 +13,15 @@ an ESP32-C3, no heap on the reading path, ~350 ms page turns on warm X4,
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/home-dark.png">
-    <img alt="The CalendulaOS site running the browser emulator: an Xteink X3 held in portrait, showing the home sheet for Alice's Adventures in Wonderland" src="docs/home.png" width="440">
+    <img alt="The CalendulaOS site running the browser emulator: an Xteink X4 Pro held in portrait, showing the touch home screen for Alice's Adventures in Wonderland" src="docs/home.png" width="440">
   </picture>
 </p>
 
 To look before you flash, [try the emulator](https://chongfun.github.io/calendula-os/)
-in your browser — the firmware's own app and rendering code compiled to
+in your browser. It is the firmware's own app and rendering code compiled to
 WebAssembly, driving a simulated e-ink panel with a shelf of public-domain
-books.
+books. It opens as an X4 Pro you can tap and swipe. The X4 and X3 are one
+click away.
 
 ## Features
 
@@ -46,10 +49,29 @@ books.
   per batch. For a 147-section book the directory-entry move phase drops from
   about 6,400 block reads to 500; the whole carry, which also re-binds every
   header, is about 1,900
-- **Fast page turns** — next page prepared ahead of time while you read; ~300 ms waveform on warm X4, 307 ms on X3
+- **Fast page turns**: about 553 ms from press to settled page on the X4 Pro
+  (480 ms waveform). The X4 and X3 prepare the next page while you read, and
+  turn in about 350 ms on a warm X4 (300 ms waveform) and 354 ms on the X3
+  (307 ms)
 - **Refresh policy** — fast only, clean on wake, or periodic clean pass
 - **Durable progress** — two-generation writes so an interrupted flush never
   loses your place
+
+### Touch and light on the X4 Pro
+
+- **A shell drawn for fingers**: Home, Library, Contents, Settings and
+  Wireless show controls you tap. Swipe to page through a list. Library,
+  Contents and Settings show the page count at the top left, and a tap on the
+  center of the footer returns Home, goes up a folder, or resumes your book
+- **Reading by touch**: tap either side of the page or swipe to turn it. Tap
+  the center for the reading hub, with chapter steps, Library, Contents,
+  Home, and an Aa sheet that changes the type over the live page
+- **Frontlight**: cool and warm light. While reading, slide along the left
+  edge for brightness and the right edge for warmth. Double-tap Home to
+  switch the light on or off. Settings has both controls too, and the reader
+  remembers them
+- **Keys when you want them**: the two side keys turn pages, and the
+  capacitive Home pad goes Home
 
 ### Library & sync
 
@@ -57,6 +79,9 @@ books.
 - **Title-aware folders** — known EPUB titles sort above folders; unknown
   titles use readable filenames while an idle metadata pass discovers the
   real EPUB titles without opening the books
+- **Lists by key on the X4 and X3**: press Previous or Next to move one row in
+  Library or Contents. Hold either key to page through the list. Repeats
+  stop at the first or last page
 - **Local Wi-Fi shelf** — upload, list, and delete books from your browser
 - **Zero-config onboarding** — no stored credentials? the reader raises a
   WPA2 hotspot with a per-session password, captive portal, and QR code
@@ -67,38 +92,55 @@ books.
 
 ### Installing & recovery
 
-- **Three ways in** — the web flasher over USB, an SD-card image for units that
+- **Three ways in on the X4 and X3**: the web flasher over USB, an SD-card image for units that
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
-- **A recovery anchor** — updates install to the far OTA slot and slot 0 stays
+- **Two ways in on the X4 Pro**: esptool over USB, or an in-app update from
+  the card (`FWUPDX4P.BIN`). Releases after v0.10.0 publish X4 Pro images.
+  Until one is out, build them with `tools/build-release.sh x4-pro`. The web
+  flasher does not cover the X4 Pro yet
+- **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
+  (**Right + Power** on the X4 Pro)
 - **A wrong-board guard** — the X3 and X4 are the same chip, so flashing one
   board's image onto the other used to boot into a blank or scrambled screen
   with no explanation. The device now detects the board at startup, stops, and
   tries to write `BOARDID.TXT` to the SD card naming the image to flash
-  instead. With no card in the slot it says the same thing over serial
+  instead. With no card in the slot it says the same thing over serial. The
+  X4 Pro is a different chip with its own image identity, and its updater
+  refuses an image built for another board
 
 ## Devices
 
-The **X3 is the reference board** — developed, bench-measured, and selected by
-default in the emulator and web flasher. The X4 is fully supported;
-`tools/check.sh all` covers both boards. The maintainer only has an X3, so X4
-changes are host-verified.
+| Board | Chip and firmware | Panel | Input | Status |
+| --- | --- | --- | --- | --- |
+| **X4 Pro** | ESP32-S3, `fw-s3` | 800 × 480 | Touch, two side keys, Home pad, frontlight | Reference. Developed and bench-measured on hardware |
+| **X3** | ESP32-C3, `fw-c3` with `device-x3` | 792 × 528 | Front and side keys | Supported. Tested on hardware |
+| **X4** | ESP32-C3, `fw-c3` | 800 × 480 | Front and side keys | Supported. Host-verified only |
 
-The board is a compile-time feature (workspace default is X4); X3 commands carry
+The **X4 Pro is the reference board**. It is the maintainer's daily reader,
+developed and bench-measured on hardware, and the emulator opens with it. The
+X3 is still tested on hardware. The maintainer has no X4, so X4 changes are
+host-verified. All three stay supported. `tools/check.sh all` covers the X4
+and X3, plus the X4 Pro once `tools/setup-s3.sh` has installed its toolchain.
+
+The X4 Pro is its own platform and its own crate. On the two ESP32-C3 readers
+the board is a compile-time feature (workspace default is X4); X3 commands carry
 `--features device-x3`. X3 firmware now enables RTOS light sleep by default;
 add `no-light-sleep` (`--features device-x3,no-light-sleep`) to disable it for
 troubleshooting or comparative power measurements. X4 still uses ordinary idle
 `wfi` by default. `--no-default-features` disables serial telemetry, not X3
 light sleep.
 
-Newer production runs of both readers ship a different panel controller behind
+Newer production runs of the X3 and X4 ship a different panel controller behind
 the same glass and case — a UC8279d in place of the X3's UC8253, a UC8179 in
 place of the X4's SSD1677 — and nothing on the outside tells you which one you
 have. The reader asks the panel directly once per power-on — waking from sleep
 reuses the answer — and writes it to `/READER/PROBE.TXT` on the card, so a unit
 that renders wrong can be diagnosed without a serial cable. Drivers for the two
 newer controllers are not written yet; a unit carrying one runs the existing
-driver, exactly as it did before the check existed.
+driver, exactly as it did before the check existed. The X4 Pro has shipped
+with more than one controller as well. Its firmware picks the SSD1677 or the
+UC8179/UC8279 driver from the same probe at boot.
 
 ## Development
 
@@ -109,12 +151,16 @@ in the checkout fetches exactly what CI builds with. Then the flashing tool:
 ```sh
 rustup toolchain install
 cargo install espflash
+tools/setup-s3.sh                                         # X4 Pro: the pinned ESP32-S3 toolchain
 ./tools/install-hooks.sh                                  # optional: git hooks for local feedback
 ```
 
 ```sh
-tools/cargo-c3.sh run -p fw-c3 --release --features device-x3   # build, flash, serial monitor
+tools/build-release.sh x4-pro                             # X4 Pro: build images into target/release-images/
+tools/cargo-c3.sh run -p fw-c3 --release --features device-x3   # X3: build, flash, serial monitor
+tools/cargo-c3.sh run -p fw-c3 --release                  # X4: build, flash, serial monitor
 tools/check.sh fast                                       # fmt, clippy, host tests
+tools/check.sh s3                                         # X4 Pro firmware lint and stack check
 tools/check.sh emulator                                   # X3 + X4 golden frames, web emulator
 tools/check.sh all                                        # complete required Rust/firmware verification, before a pull request
 ```
@@ -130,26 +176,21 @@ plain host. Bare `cargo check` and `cargo test` select the shared host crates
 explicit host `--target` in scripted checks, and avoid `--workspace` for host
 builds because it includes the firmware crates.
 
-X4 Pro (ESP32-S3) support lives in `fw-s3` (`tools/setup-s3.sh`,
+The X4 Pro (ESP32-S3) firmware lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/cargo-s3.sh`, checked with `tools/check.sh s3`, packaged with
 `tools/build-release.sh x4-pro`), with board-specific wiring isolated in
 `fw-s3/src/board/` (`x4_pro`) and its 1-bit SDMMC transport in
-`fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images.
-X4 Pro uses the TouchFirst shell: tap visible controls, swipe to page
-through lists or turn reading pages, tap the reading center to open navigation,
-and use the capacitive Home pad or physical page keys for shortcuts.
-Library, Contents, and Settings show the page count at the top left.
-Tap the center of the footer to return Home, go up a folder, or resume your book.
-On X3 and X4, press Previous or Next to move one row in Library or Contents.
-Hold either key to page through the list. Repeats stop at the first or last page.
+`fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images and
+runs the touch-first shell described under Features.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
-The browser emulator builds one wasm per board:
+`tools/build-web.sh` builds one emulator wasm per panel geometry. The X4 Pro
+runs the X4 build with the touch-first input model:
 
 ```sh
-tools/build-web.sh _site                # X3 + X4 wasm + index.html into _site/
-python3 -m http.server -d _site 8000    # http://localhost:8000 — add ?board=x4 for the X4
+tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/
+python3 -m http.server -d _site 8000    # http://localhost:8000 opens the X4 Pro; ?board=x4 or ?board=x3 for the others
 ```
 
 `.github/workflows/pages.yml` publishes on push to `main`.
@@ -160,14 +201,16 @@ merges and releases.
 
 ```sh
 tools/bench/bench.py channel-stress --host                        # host-only concurrency checks
-tools/bench/bench.py page-turn --port /dev/cu.usbmodem101 --turns 50
+tools/bench/bench.py page-turn --port /dev/cu.usbmodem101 --turns 50 --board x4-pro
 ```
 
 ## Flashing
 
+On the X4 Pro, build with `tools/build-release.sh x4-pro` and write
+`firmware-x4-pro.bin` to `0x10000` with esptool. On the X4 and X3,
 `tools/cargo-c3.sh run -p fw-c3 --release` flashes over USB. Tagged releases publish app and SD
 images for units without a toolchain or with USB disabled;
-[docs/FLASHING.md](docs/FLASHING.md) covers all three paths.
+[docs/FLASHING.md](docs/FLASHING.md) covers every path.
 
 ## Documentation
 
@@ -190,6 +233,8 @@ images for units without a toolchain or with USB disabled;
   for panel addressing behavior
 - [Crosspoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
   for the community reverse-engineering behind X3 device support
+- [FreeInk SDK](https://github.com/Free-Ink/freeink-sdk) for the X4 Pro
+  hardware profile and frontlight curve
 
 ## License
 
