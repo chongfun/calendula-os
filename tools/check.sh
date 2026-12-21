@@ -399,7 +399,14 @@ case "$COMMAND" in
         fi
         ;;
     s3)
-        run_parallel "s3-lint ${1:-x4-pro}" "s3-stack-frames ${1:-x4-pro}"
+        S3_BOARD="${1:-x4-pro}"
+        # run_parallel splits a check on spaces, so refuse a board holding one
+        # here. The checks then judge the board as one word.
+        if [[ "$S3_BOARD" =~ [[:space:]] ]]; then
+            echo "usage: $0 s3 [x4-pro]" >&2
+            exit 2
+        fi
+        run_parallel "s3-lint $S3_BOARD" "s3-stack-frames $S3_BOARD"
         ;;
     ruff)
         # Python lint and formatting, configured in ruff.toml at the repo
