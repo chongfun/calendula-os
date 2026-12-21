@@ -1045,6 +1045,7 @@ pub async fn run(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlateMode {
     Standard,
+    BootIndexing,
     RescanStart(u32),
     RescanProgress(u32),
     TypeRelayout(u32),
@@ -1070,7 +1071,7 @@ async fn flush_plate(
     plate_mode: PlateMode,
 ) {
     let publish_plate = |map: &ui::hit_map::HitMap| match plate_mode {
-        PlateMode::Standard => fw_common::publish_touch_frame(map),
+        PlateMode::Standard | PlateMode::BootIndexing => fw_common::publish_touch_frame(map),
         PlateMode::RescanStart(request_id) => {
             fw_common::publish_touch_frame_for_rescan_plate(map, request_id, false)
         }
@@ -1101,7 +1102,9 @@ async fn flush_plate(
     }
     if panel.flush(fb, prev_fb, mode, false, false).await.is_ok() {
         publish_plate(hit_map);
-        if request.view == AppView::Reading {
+        if matches!(plate_mode, PlateMode::BootIndexing) {
+            refresh_planner.record_boot_plate(request, mode);
+        } else if request.view == AppView::Reading {
             refresh_planner.record_loading_plate(request, mode);
         } else {
             refresh_planner.record_render_showing(request, mode, false);
@@ -1193,7 +1196,11 @@ impl crate::sd_session::DisplayPainter<BoardPanel> for CatalogRefreshPainter<'_>
                 self.refresh_planner,
                 request,
                 self.hit_map,
-                PlateMode::Standard,
+                if self.progress.boot_scan() {
+                    PlateMode::BootIndexing
+                } else {
+                    PlateMode::Standard
+                },
             ),
             &self.waker,
         );

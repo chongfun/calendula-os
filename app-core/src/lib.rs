@@ -694,8 +694,7 @@ impl RefreshPlanner {
         mode: RefreshMode,
         shows_picture: bool,
     ) {
-        self.record_render(request, mode);
-        self.last_showed_picture = shows_picture;
+        self.record_render_inner(request, mode, Some(shows_picture), false, false);
     }
 
     /// The frame a rescan's progress repaint draws: the rescan note on the
@@ -810,13 +809,28 @@ impl RefreshPlanner {
     }
 
     pub fn record_render(&mut self, request: RenderRequest, mode: RefreshMode) {
-        let is_boot_plate =
-            request.library_rescanning && (self.last_request.is_none() || self.last_is_boot_plate);
-        let woke_on_boot_plate = self.last_request.is_none()
-            && self.panel_shows_sleep_screen
-            && request.library_rescanning;
-        let keep_wake_full = mode != RefreshMode::Full
-            && (woke_on_boot_plate || (self.wake_full_pending && is_boot_plate));
+        self.record_render_inner(request, mode, None, false, false);
+    }
+
+    /// Records a boot-time indexing plate rendered before the first genuine
+    /// shell frame. Tracks boot-plate provenance explicitly so a later shell
+    /// rescan overlay is never mistaken for a boot plate, and preserves an
+    /// owed full-on-wake refresh until the first real render honors it.
+    pub fn record_boot_plate(&mut self, request: RenderRequest, mode: RefreshMode) {
+        let woke_on_boot_plate = self.last_request.is_none() && self.panel_shows_sleep_screen;
+        let keep_wake_full =
+            mode != RefreshMode::Full && (woke_on_boot_plate || self.wake_full_pending);
+        self.record_render_inner(request, mode, Some(false), true, keep_wake_full);
+    }
+
+    fn record_render_inner(
+        &mut self,
+        request: RenderRequest,
+        mode: RefreshMode,
+        showed_picture: Option<bool>,
+        is_boot_plate: bool,
+        keep_wake_full: bool,
+    ) {
         self.screen_on = true;
         self.last_request = Some(request);
         self.panel_shows_sleep_screen = false;
@@ -824,6 +838,9 @@ impl RefreshPlanner {
         self.panel_shows_loading_plate = false;
         self.wake_full_pending = keep_wake_full;
         self.last_is_boot_plate = is_boot_plate;
+        if let Some(shows_picture) = showed_picture {
+            self.last_showed_picture = shows_picture;
+        }
         if mode == RefreshMode::Fast {
             self.fast_refreshes = self.fast_refreshes.saturating_add(1);
         } else {
@@ -14151,7 +14168,7 @@ mod tests {
         assert_eq!(boot_frame.footer_percent, Some(15));
         assert!(boot_frame.library_rescanning);
         assert_eq!(wake_planner.mode_for(boot_frame), RefreshMode::FastClean);
-        wake_planner.record_render(boot_frame, RefreshMode::FastClean);
+        wake_planner.record_boot_plate(boot_frame, RefreshMode::FastClean);
 
         // Subsequent progress ticks are fast and strictly rising.
         assert_eq!(wake_planner.catalog_refresh_progress_frame(15), None);
@@ -14160,7 +14177,7 @@ mod tests {
             .catalog_refresh_progress_frame(42)
             .expect("rising tick");
         assert_eq!(wake_planner.mode_for(next), RefreshMode::Fast);
-        wake_planner.record_render(next, RefreshMode::Fast);
+        wake_planner.record_boot_plate(next, RefreshMode::Fast);
 
         // Marking the finished boot plate ensures the real boot render cleans it
         // under FastOnly, and still pays Full when the restored policy is FullOnWake.
@@ -14188,13 +14205,13 @@ mod tests {
         let mut wake_full = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
         let boot_15 = wake_full.catalog_refresh_boot_frame(15);
         assert_eq!(wake_full.mode_for(boot_15), RefreshMode::FastClean);
-        wake_full.record_render(boot_15, RefreshMode::FastClean);
+        wake_full.record_boot_plate(boot_15, RefreshMode::FastClean);
 
         let boot_42 = wake_full
             .catalog_refresh_progress_frame(42)
             .expect("rising tick");
         assert_eq!(wake_full.mode_for(boot_42), RefreshMode::Fast);
-        wake_full.record_render(boot_42, RefreshMode::Fast);
+        wake_full.record_boot_plate(boot_42, RefreshMode::Fast);
 
         wake_full.mark_loading_plate();
         let home_full = RenderRequest {
@@ -14209,7 +14226,7 @@ mod tests {
         let mut wake_fast = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
         let plate = wake_fast.catalog_refresh_boot_frame(15);
         assert_eq!(wake_fast.mode_for(plate), RefreshMode::FastClean);
-        wake_fast.record_render(plate, RefreshMode::FastClean);
+        wake_fast.record_boot_plate(plate, RefreshMode::FastClean);
         wake_fast.mark_loading_plate();
         let home_fast = RenderRequest {
             refresh_policy: RefreshPolicy::FastOnly,
@@ -14223,7 +14240,7 @@ mod tests {
         let mut cold = RefreshPlanner::new();
         let cold_plate = cold.catalog_refresh_boot_frame(15);
         assert_eq!(cold.mode_for(cold_plate), RefreshMode::Full);
-        cold.record_render(cold_plate, RefreshMode::Full);
+        cold.record_boot_plate(cold_plate, RefreshMode::Full);
         cold.mark_loading_plate();
         assert_eq!(cold.mode_for(home_full), RefreshMode::FastClean);
     }
@@ -14232,16 +14249,37 @@ mod tests {
     fn boot_indexing_plate_is_excluded_from_last_app_request_but_real_rescan_is_kept() {
         let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
         let plate = planner.catalog_refresh_boot_frame(15);
-        planner.record_render(plate, RefreshMode::FastClean);
+        planner.record_boot_plate(plate, RefreshMode::FastClean);
         assert_eq!(planner.last_request(), Some(plate));
         assert_eq!(planner.last_app_request(), None);
 
         let tick = planner
             .catalog_refresh_progress_frame(42)
             .expect("progress tick");
-        planner.record_render(tick, RefreshMode::Fast);
+        planner.record_boot_plate(tick, RefreshMode::Fast);
         assert_eq!(planner.last_request(), Some(tick));
         assert_eq!(planner.last_app_request(), None);
+
+        // A genuine Library rescan recorded via record_render right after a boot
+        // plate is never mistaken for a boot plate.
+        let after_boot_rescan = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(50),
+            ..in_library(0, 3).render_request(RenderKind::Page)
+        };
+        planner.record_render(after_boot_rescan, RefreshMode::Fast);
+        assert_eq!(planner.last_app_request(), Some(after_boot_rescan));
+
+        // A genuine Library rescan recorded as the very first frame (no prior
+        // boot plate) is also preserved as last_app_request.
+        let mut fresh = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let first_rescan = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(25),
+            ..in_library(0, 3).render_request(RenderKind::Page)
+        };
+        fresh.record_render(first_rescan, RefreshMode::FastClean);
+        assert_eq!(fresh.last_app_request(), Some(first_rescan));
 
         // Once a genuine app frame renders, sleep selects it.
         let library = in_library(0, 3).render_request(RenderKind::Page);

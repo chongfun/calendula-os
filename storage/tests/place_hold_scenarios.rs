@@ -852,3 +852,110 @@ fn reading_reload_fallback_keeps_pending_place_hold() {
     };
     assert_eq!(after.anchor, before.anchor);
 }
+
+#[test]
+fn reading_reload_fallback_without_existing_hold_protects_saved_place() {
+    let card = shelf();
+    let mut device = Device::wake(&card);
+    open(&mut device, FIRST);
+    device.settle();
+    device.turn(5);
+    let saved_page = device.app.page;
+    assert_eq!(saved_page, 5);
+    let id = copy_id(&device);
+    assert!(
+        device
+            .task
+            .flush_pending_progress(&mut device.card, &mut device.store),
+        "flushing coalesced progress must persist page 5"
+    );
+    assert_eq!(device.app.page, saved_page);
+    assert!(device.task.pending_place.is_none());
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist before cache removal");
+    };
+
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_none());
+
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    let fallback = device
+        .host
+        .events
+        .iter()
+        .find_map(|event| match *event {
+            app_core::LibraryEvent::Loaded {
+                position: Some(pos),
+                text_replaced: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Loaded fallback after out-of-range reload, got {:?}",
+                device.host.events
+            )
+        });
+    assert!(
+        device.task.pending_place.is_some(),
+        "reload fallback without an existing hold must install a fallback hold"
+    );
+
+    let mut fallback_persisted = device.app.persisted();
+    fallback_persisted.screen = fallback;
+    let fallback_record = storage::task::record_for_persisted(&device.store, fallback_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &fallback_record),
+        "fallback landing {fallback} must remain protected against saves"
+    );
+
+    device.send(StorageCommand::StoreProgress {
+        state: fallback_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert_eq!(device.power_pressed(), None, "the sleep proceeded");
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive fallback reload and sleep");
+    };
+    assert_eq!(after.anchor, before.anchor);
+
+    let away = if fallback > 0 { fallback - 1 } else { 1 };
+    assert_ne!(away, fallback);
+    let mut away_persisted = device.app.persisted();
+    away_persisted.screen = away;
+    let away_record = storage::task::record_for_persisted(&device.store, away_persisted);
+    assert!(
+        storage::task::place_may_be_replaced(&mut device.task.pending_place, &away_record),
+        "explicit navigation off fallback {fallback} to {away} must retire the fallback hold"
+    );
+    assert!(device.task.pending_place.is_none());
+}

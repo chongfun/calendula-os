@@ -866,16 +866,48 @@ impl StorageTask {
         {
             rebind_pending_place_row(sd_library, &mut self.pending_place, book_id, row);
             if let Some(fallback) = landed_position {
-                if let Some(waiting) = self.pending_place.as_mut() {
-                    if waiting.hold.book_id() == book_id
-                        && waiting.source_identity == source_identity(sd_library, book_id)
+                let id = source_identity(sd_library, book_id);
+                let updated = match self.pending_place.as_mut() {
+                    Some(waiting)
+                        if waiting.hold.book_id() == book_id && waiting.source_identity == id =>
                     {
                         // The reload's fallback is not a reader choice; keep both
                         // the old landing and the fallback protected against saves.
                         waiting.hold.settled_on(fallback);
                         waiting.stopped = true;
                         waiting.paused_away = false;
+                        true
                     }
+                    _ => false,
+                };
+                if !updated {
+                    // The reload fell back without an existing hold; guard the
+                    // unchosen fallback so autosave or sleep cannot overwrite
+                    // the durable reading place until the reader navigates away.
+                    self.pending_place = Some(PendingPlace {
+                        hold: app_core::storage_loop::PlaceHold::new(book_id, fallback),
+                        index: row as u16,
+                        source_identity: id,
+                        place: book_build::SavedPlace::Place {
+                            anchor: proto::anchor::ContentAnchor::at(0, 0),
+                            exact: false,
+                            progression: None,
+                        },
+                        refusals: 0,
+                        stopped: true,
+                        paused_away: false,
+                        chosen: false,
+                        awaiting_landing: false,
+                        fallback_hold: true,
+                        relayout_request_id: None,
+                        resolved_page: None,
+                        #[cfg(feature = "touch-ui")]
+                        canceled_relayout: false,
+                        #[cfg(feature = "touch-ui")]
+                        deferred_pointer: None,
+                        #[cfg(feature = "touch-ui")]
+                        rollback_layout: None,
+                    });
                 }
             }
             host.send_loaded(&LibraryEvent::Loaded {

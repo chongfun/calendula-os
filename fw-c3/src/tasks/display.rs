@@ -1114,7 +1114,7 @@ pub async fn run(
                                 &mut refresh_planner,
                                 &mut prev_prestaged,
                                 loading_request,
-                                quick_allowed,
+                                PlateKind::Standard { quick_allowed },
                             )
                             .await;
                         }
@@ -1208,7 +1208,9 @@ pub async fn run(
                                 &mut refresh_planner,
                                 &mut prev_prestaged,
                                 note,
-                                false,
+                                PlateKind::Standard {
+                                    quick_allowed: false,
+                                },
                             )
                             .await;
                         }
@@ -1218,6 +1220,12 @@ pub async fn run(
             },
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlateKind {
+    Standard { quick_allowed: bool },
+    BootIndexing,
 }
 
 /// Flush a plate already drawn into `fb`: a frame painted ahead of work that
@@ -1232,8 +1240,12 @@ async fn flush_plate(
     refresh_planner: &mut RefreshPlanner,
     prev_prestaged: &mut bool,
     request: RenderRequest,
-    quick_allowed: bool,
+    kind: PlateKind,
 ) {
+    let quick_allowed = match kind {
+        PlateKind::Standard { quick_allowed } => quick_allowed,
+        PlateKind::BootIndexing => false,
+    };
     // A plate shows no picture, but it may replace one.
     let mode = refresh_planner.mode_for_frame(request, false);
     // A plate is often the frame already on the glass: an extend of the
@@ -1263,7 +1275,9 @@ async fn flush_plate(
         // Held, not deferred like the render path's: no prestage follows a
         // plate, so there is no nearer owner for the interval than here.
         settle.wait().await;
-        if request.view == AppView::Reading {
+        if matches!(kind, PlateKind::BootIndexing) {
+            refresh_planner.record_boot_plate(request, mode);
+        } else if request.view == AppView::Reading {
             refresh_planner.record_loading_plate(request, mode);
         } else {
             refresh_planner.record_render_showing(request, mode, false);
@@ -1312,7 +1326,9 @@ impl crate::sd_session::SessionPainter for RescanPainter<'_> {
                 self.refresh_planner,
                 self.prev_prestaged,
                 request,
-                false,
+                PlateKind::Standard {
+                    quick_allowed: false,
+                },
             ),
             &self.waker,
         );
@@ -1375,7 +1391,13 @@ impl crate::sd_session::SessionPainter for CatalogRefreshPainter<'_> {
                 self.refresh_planner,
                 self.prev_prestaged,
                 request,
-                false,
+                if self.progress.boot_scan() {
+                    PlateKind::BootIndexing
+                } else {
+                    PlateKind::Standard {
+                        quick_allowed: false,
+                    }
+                },
             ),
             &self.waker,
         );
