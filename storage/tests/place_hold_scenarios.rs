@@ -1124,3 +1124,61 @@ fn reading_reload_fallback_without_existing_hold_protects_saved_place() {
     );
     assert!(device.task.pending_place.is_none());
 }
+
+#[test]
+fn reading_reload_fallback_keeps_active_place_restore_live() {
+    let card = shelf();
+    let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
+    assert!(device.task.pending_place.is_some());
+    assert_ne!(device.app.page, deep);
+
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_some());
+
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    assert!(
+        device.host.events.iter().any(|event| matches!(
+            event,
+            app_core::LibraryEvent::Loaded {
+                position: Some(_),
+                text_replaced: true,
+                ..
+            }
+        )),
+        "expected Loaded fallback after out-of-range reload, got {:?}",
+        device.host.events
+    );
+    device.settle();
+    assert_eq!(
+        device.app.page, deep,
+        "unfinished saved-place restore must complete once pagination reaches deep: {:?}",
+        device.log
+    );
+}

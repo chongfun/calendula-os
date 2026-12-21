@@ -862,8 +862,11 @@ impl RefreshPlanner {
 
     /// A loading plate shares the requested Reading view and book with its
     /// eventual page, but must be cleared before that page is displayed.
+    /// Preserve an owed wake `Full` until a `Full` refresh or non-plate render
+    /// settles it.
     pub fn record_loading_plate(&mut self, request: RenderRequest, mode: RefreshMode) {
-        self.record_render_showing(request, mode, false);
+        let keep_wake_full = mode != RefreshMode::Full && self.wake_full_pending;
+        self.record_render_inner(request, mode, Some(false), false, keep_wake_full);
         self.panel_shows_loading_plate = true;
     }
 
@@ -14257,6 +14260,37 @@ mod tests {
         cold.record_boot_plate(cold_plate, RefreshMode::Full);
         cold.mark_loading_plate();
         assert_eq!(cold.mode_for(home_full), RefreshMode::FastClean);
+    }
+
+    #[test]
+    fn loading_plate_after_slow_wake_boot_plate_preserves_full_on_wake() {
+        let reading_full = RenderRequest {
+            view: AppView::Reading,
+            book_id: 10,
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+
+        // Non-Full loading plate keeps wake_full_pending for the real Reading frame.
+        let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot_15 = planner.catalog_refresh_boot_frame(15);
+        assert_eq!(planner.mode_for(boot_15), RefreshMode::FastClean);
+        planner.record_boot_plate(boot_15, RefreshMode::FastClean);
+        planner.mark_loading_plate();
+
+        planner.record_loading_plate(reading_full, RefreshMode::FastClean);
+        assert_eq!(planner.mode_for(reading_full), RefreshMode::Full);
+        planner.record_render(reading_full, RefreshMode::Full);
+        assert_eq!(planner.mode_for(reading_full), RefreshMode::Fast);
+
+        // A Full loading plate already satisfied FullOnWake, so the real frame
+        // only needs FastClean to clear the plate.
+        let mut full_plate = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot = full_plate.catalog_refresh_boot_frame(15);
+        full_plate.record_boot_plate(boot, RefreshMode::FastClean);
+        full_plate.mark_loading_plate();
+        full_plate.record_loading_plate(reading_full, RefreshMode::Full);
+        assert_eq!(full_plate.mode_for(reading_full), RefreshMode::FastClean);
     }
 
     #[test]

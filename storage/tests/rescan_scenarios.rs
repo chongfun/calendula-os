@@ -1767,3 +1767,59 @@ fn refresh_during_first_build_brings_the_page_back() {
     assert!(device.store.page_count() > 0, "{:?}", device.log);
     assert!(device.store.holds_global_page(page), "{:?}", device.log);
 }
+
+#[test]
+fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = Card::blank();
+        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 429));
+        let mut device = open_after_boot(&card, "86", "Beta.epub");
+        device.settle();
+        device.turn(2);
+        let page = device.app.page;
+        assert_eq!(page, 2);
+        let book_id = device.app.book_id;
+        assert!(device
+            .task
+            .flush_pending_progress(&mut device.card, &mut device.store));
+        assert!(device.task.pending_place.is_none());
+
+        clear_book_caches(&card);
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        let epoch_before = device.store.catalog_epoch();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 2
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+            || device.store.page_count() != 0
+        {
+            continue;
+        }
+        assert!(device.task.pending_place.is_none(), "probe {probe}");
+        exercised = true;
+
+        device.settle();
+        assert!(
+            device.store.loaded_reader_row(book_id).is_some(),
+            "probe {probe}: idle reload must rebind the active handle after recovery"
+        );
+        assert!(device.store.page_count() > 0, "probe {probe}");
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert_eq!(device.app.page, page, "probe {probe}: {:?}", device.log);
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that leaves no loaded row and an empty arena after a refused post-scan lookup"
+    );
+}
