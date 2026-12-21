@@ -347,6 +347,17 @@ impl Card {
         image[entry + 12..entry + 16].copy_from_slice(&part_blocks.to_le_bytes());
         image[510] = 0x55;
         image[511] = 0xAA;
+        Card::from_image(image)
+    }
+
+    /// Returns a separate card with the same blocks, its own write counts and
+    /// no fault armed, so a scenario can start many times from one prepared
+    /// card.
+    pub fn duplicate(&self) -> Card {
+        Card::from_image(self.disk.bytes.borrow().clone())
+    }
+
+    fn from_image(image: Vec<u8>) -> Card {
         Card {
             disk: Disk {
                 bytes: Rc::new(RefCell::new(image)),
