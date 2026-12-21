@@ -3,29 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CalendulaOS · lightweight firmware for the Xteink X3 and X4</title>
+<title>CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3</title>
 <link rel="icon" href="calendula.svg">
-<meta name="description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://chongfun.github.io/calendula-os/">
-<meta property="og:title" content="CalendulaOS · lightweight firmware for the Xteink X3 and X4">
-<meta property="og:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta property="og:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3">
+<meta property="og:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta property="og:image" content="https://chongfun.github.io/calendula-os/home.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="760">
 <meta property="og:image:alt" content="The CalendulaOS site showing the browser emulator home menu with Alice's Adventures in Wonderland selected">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="CalendulaOS · lightweight firmware for the Xteink X3 and X4">
-<meta name="twitter:description" content="Lightweight open firmware for the Xteink X3 and X4 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
+<meta name="twitter:title" content="CalendulaOS · lightweight firmware for the Xteink X4 Pro, X4 and X3">
+<meta name="twitter:description" content="Lightweight open firmware for the Xteink X4 Pro, X4 and X3 e-readers. Try it in your browser, then flash it to your reader over USB or from an SD card.">
 <meta name="twitter:image" content="https://chongfun.github.io/calendula-os/home.png">
 <script>
 // The board wasm is picked by ?board= at runtime, so a static preload can't
-// name it. Kick the multi-megabyte download off during HTML parse instead of
+// name it. The X4 Pro (the default) shares the X4's panel geometry and runs
+// the X4 build, so only ?board=x3 loads the other one. Kick the multi-megabyte
+// download off during HTML parse instead of
 // waiting for the module script at the bottom of the page. `crossorigin`
 // makes the preload's request mode match the fetch() the module script
 // issues, so the browser reuses this download instead of starting a second.
 (function () {
-  var board = new URLSearchParams(location.search).get("board") === "x4" ? "x4" : "x3";
+  var board = new URLSearchParams(location.search).get("board") === "x3" ? "x3" : "x4";
   var link = document.createElement("link");
   link.rel = "preload";
   link.as = "fetch";
@@ -169,13 +171,15 @@
     transform: translateX(-50%);
     width: clamp(150px, 25vw, 230px);
   }
-  .device.x3 .pagerocker { display: none; }
+  .device.x3 .pagerocker,
+  .device.x4-pro .pagerocker { display: none; }
   
   .edgetab.powertab {
     right: clamp(28px, 5vw, 56px);
     width: clamp(48px, 7vw, 68px);
   }
-  .device.x3 .powertab {
+  .device.x3 .powertab,
+  .device.x4-pro .powertab {
     top: auto;
     bottom: clamp(28px, 5vw, 56px);
     right: -9px;
@@ -222,8 +226,9 @@
   
 
   
-  /* X3 side buttons */
-  .device.x3 .side-left {
+  /* X3 and X4 Pro side buttons */
+  .device.x3 .side-left,
+  .device.x4-pro .side-left {
     top: -9px;
     bottom: auto;
     right: 132px; /* 16.4mm from physical top (original right edge) */
@@ -237,13 +242,42 @@
       0 2px 2px rgba(40,36,28,.25) inset,
       0 -2px 3px rgba(40,36,28,.4);
   }
-  .device.x3 .side-right {
+  .device.x3 .side-right,
+  .device.x4-pro .side-right {
     bottom: -9px;
     right: 132px; /* 16.4mm from physical top */
     width: 129px;
     height: 10px;
     border-radius: 0 0 4px 4px;
   }
+  /* The X4 Pro has no front keys. Its chin holds one round capacitive Home
+     pad, so the key column widens to fill the chin and centers the pad. */
+  .device.x4-pro { padding-left: 0; }
+  .device.x4-pro .body { gap: 0; }
+  .device.x4-pro .sidekeys { width: clamp(60px, 9.5vw, 98px); }
+  .device.x4-pro .slot { display: none; }
+  .homepad { display: none; }
+  .device.x4-pro .homepad {
+    display: block;
+    appearance: none;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: clamp(22px, 3.4vw, 30px);
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%);
+    padding: 0;
+    border: 1px solid var(--key-line);
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 30%, var(--bezel-edge), var(--bezel) 72%);
+    box-shadow:
+      0 1px 3px rgba(50,46,38,.28) inset,
+      0 1px 0 rgba(255,255,255,.65);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .device.x4-pro .homepad:active { background: var(--key); }
+  .homepad:focus-visible { outline: 2px solid var(--led); outline-offset: 2px; }
   .rocker {
     position: relative;
     width: 100%;
@@ -373,6 +407,10 @@
   @media (max-width: 560px) {
     .hints .kbonly { display: none; }
   }
+  /* Hints follow the input model. These rules only hide, so the narrow-screen
+     rule above still wins for the keyboard hints. */
+  body:not(.touch-first) .hints .touchonly { display: none; }
+  body.touch-first .hints .keysonly { display: none; }
   :root{ --card:#f4f0e7; --well:#ece6d7; --line:#a29a86; }
 
   /* ---------------------------------------------- warm landing (minimal) */
@@ -434,7 +472,10 @@
   .stage + .stage{ margin-top:26px; }
   .stitle{ font-size:13px; color:var(--label); margin-bottom:12px; }
   .stitle .no{ color:var(--cal); font-weight:600; margin-right:8px; }
-  .devs{ display:grid; grid-template-columns:1fr 1fr; gap:11px; }
+  .devs{ display:grid; grid-template-columns:repeat(3,1fr); gap:11px; }
+  .pronote{ font-size:13px; color:var(--prose); line-height:1.6; margin:-6px 0 18px; max-width:60ch; }
+  .pronote a{ color:var(--cal); text-decoration:none; }
+  .pronote a:hover{ text-decoration:underline; }
   .dev{ font:inherit; text-align:left; color:inherit; cursor:pointer; transition:.14s;
     background:var(--well); border:0; border-radius:14px; padding:14px 16px; }
   .dev b{ display:block; font-weight:600; font-size:15px; margin-bottom:2px; }
@@ -492,7 +533,8 @@
     }
   }
   .install .rel{ margin-top:20px; font-size:13px; } .install .rel a{ color:var(--cal); text-decoration:none; }
-  @media(max-width:520px){ .asset{ grid-template-columns:1fr 1fr; } .devs{ grid-template-columns:1fr; } }
+  @media(max-width:600px){ .devs{ grid-template-columns:1fr; } }
+  @media(max-width:520px){ .asset{ grid-template-columns:1fr 1fr; } }
 
   esp-web-install-button{ display:inline-flex; vertical-align:middle; }
   .flashbtn{ cursor:pointer; }
@@ -513,8 +555,8 @@
 
 <div class="intro">
   <h1>CalendulaOS</h1>
-  <p class="lead">Lightweight firmware for the Xteink X3 and X4 e-readers.</p>
-</div><div class="device portrait" id="device" aria-label="Simulated Xteink X4 e-reader">
+  <p class="lead">Lightweight firmware for the Xteink X4 Pro, X4 and X3 e-readers.</p>
+</div><div class="device portrait" id="device" aria-label="Simulated Xteink X4 Pro e-reader">
   <div class="body">
     <div class="sidekeys" aria-label="Front keys">
       <div class="slot s1"><div class="rocker">
@@ -525,6 +567,7 @@
         <button id="k-prev" aria-label="Previous"></button>
         <button id="k-next" aria-label="Next"></button>
       </div></div>
+      <button type="button" class="homepad" id="k-home" title="Home" aria-label="Home"></button>
     </div>
     <div class="screen"><canvas id="panel" width="800" height="480"></canvas></div>
   </div>
@@ -545,17 +588,21 @@
 </div>
 
 <div class="hints">
-  <span class="boardswitch">board: <a id="sw-x3" href="?board=x3">X3</a> <a id="sw-x4" href="?board=x4">X4</a></span>
+  <span class="boardswitch">board: <a id="sw-x4-pro" href="?board=x4-pro">X4 Pro</a> <a id="sw-x4" href="?board=x4">X4</a> <a id="sw-x3" href="?board=x3">X3</a></span>
+  <span class="touchonly">tap or swipe the screen</span>
   <span class="kbonly"><kbd>←</kbd> <kbd>→</kbd> turn pages</span>
-  <span class="kbonly"><kbd>Enter</kbd> confirm</span>
-  <span class="kbonly"><kbd>Esc</kbd> back</span>
+  <span class="kbonly keysonly"><kbd>Enter</kbd> confirm</span>
+  <span class="kbonly keysonly"><kbd>Esc</kbd> back</span>
+  <span class="kbonly touchonly"><kbd>H</kbd> home</span>
   <span class="kbonly"><kbd>Q</kbd> sleep</span>
 </div>
 
 <main>
     <p>
       The emulator above runs the app and rendering code of CalendulaOS,
-      compiled to WebAssembly, in a simulated e-ink panel.
+      compiled to WebAssembly, in a simulated e-ink panel. It starts as an
+      X4 Pro, so you can tap and swipe the screen as you would on the reader.
+      The X4 and X3 run the same firmware with their front keys.
     </p>
   </main>
 
@@ -566,12 +613,13 @@
     <div class="stage">
       <p class="stitle"><span class="no">1</span>Choose your device</p>
       <div class="devs">
-        <button type="button" class="dev" data-dev="x3" aria-pressed="false"><b>Xteink X3</b><span>528 × 792 · pogo pins</span><span class="pick">Selected</span></button>
+        <button type="button" class="dev" data-dev="x4-pro" aria-pressed="false"><b>Xteink X4 Pro</b><span>480 × 800 · touch</span><span class="pick">Selected</span></button>
         <button type="button" class="dev" data-dev="x4" aria-pressed="false"><b>Xteink X4</b><span>480 × 800 · USB-C</span><span class="pick">Selected</span></button>
+        <button type="button" class="dev" data-dev="x3" aria-pressed="false"><b>Xteink X3</b><span>528 × 792 · pogo pins</span><span class="pick">Selected</span></button>
       </div>
       <div class="detect">
         <button type="button" class="detectbtn" id="detect">Check my reader over USB</button>
-        <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure which one you have? If CalendulaOS is already installed, the reader can tell us itself.</p>
+        <p class="detectnote" id="detectnote" role="status" aria-live="polite">Not sure whether you have an X4 or an X3? If CalendulaOS is already installed, the reader can tell us itself.</p>
       </div>
     </div>
     <div class="stage">
@@ -584,6 +632,11 @@
       <!-- Announced: a disabled button leaves the tab order, so without this a
            keyboard user meets an unreachable control and no reason why. -->
       <div class="status" id="status" role="status" aria-live="polite"><span class="dot"></span><span id="st">Choose your device above to continue.</span></div>
+      <!-- Shown only for the X4 Pro. Its images are built by the release
+           workflow, but no published release carries them yet, so there is
+           nothing on this origin to flash or download. Wire a manifest and
+           the downloads here once a release does. -->
+      <p class="pronote" id="pronote" hidden>X4 Pro images are not in a release yet, so there is nothing to flash or download for it here. For now, build the image from source and flash it with esptool. The <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#xteink-x4-pro">X4 Pro steps are in the docs</a>.</p>
       <div class="acts">
         <!-- `disabled` is the real gate: the installer listens for a bubbling
              click, and `pointer-events:none` stops the mouse but not Enter or
@@ -641,8 +694,13 @@
 
 <script>
 (async function () {
-  // Board via ?board=x4 (default x3). Each board is a separate wasm build.
+  // Board via ?board= (default x4-pro). The X4 Pro has the X4's panel
+  // geometry, so it runs the X4 wasm with the touch-first input model and a
+  // frontlight. The X3 is a separate wasm build.
   const BOARDS = {
+    "x4-pro": { name: "Xteink X4 Pro", short: "X4 Pro", w: 800, h: 480,
+          wasm: "x4_web_emulator.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
+          pageTurn: "~553 ms measured, 480 ms panel busy", busyMs: 480, touchFirst: true },
     x4: { name: "Xteink X4", short: "X4", w: 800, h: 480,
           wasm: "x4_web_emulator.wasm", panel: "GDEQ0426T82 · 800 × 480 · 1-bit", res: "800 × 480",
           pageTurn: "~473 ms measured, 421 ms panel busy", busyMs: 421 },
@@ -652,17 +710,19 @@
   };
   const searchParams = new URLSearchParams(location.search);
   const boardParam = searchParams.get("board");
-  const board = BOARDS[boardParam] ? boardParam : "x3";
+  const board = Object.hasOwn(BOARDS, boardParam || "") ? boardParam : "x4-pro";
   const cfg = BOARDS[board];
   const WIDTH = cfg.w, HEIGHT = cfg.h;
   const modelParam = (searchParams.get("model") || "").toLowerCase();
-  const touchFirstModel = modelParam === "touch-first" || modelParam === "touch_first";
+  // ?model=touch-first still puts the touch shell on any board's panel.
+  const touchFirstModel = !!cfg.touchFirst ||
+    modelParam === "touch-first" || modelParam === "touch_first";
   const touchEnabled = touchFirstModel || ["1", "true"].includes(
     searchParams.get("touch") || "",
   );
   if (touchEnabled || modelParam) {
     const touchParam = searchParams.get("touch");
-    for (const id of ["sw-x3", "sw-x4"]) {
+    for (const id of ["sw-x4-pro", "sw-x4", "sw-x3"]) {
       const link = document.getElementById(id);
       if (!link) continue;
       const url = new URL(link.getAttribute("href"), location.href);
@@ -695,6 +755,7 @@
   document.getElementById("device").setAttribute("aria-label", "Simulated " + cfg.name + " e-reader");
   document.getElementById("sw-" + board).classList.add("active");
   device.classList.add(board);
+  document.body.classList.toggle("touch-first", touchFirstModel);
 
   // All frame compositing happens on an offscreen canvas at the panel's
   // native resolution (WIDTH x HEIGHT); present() then scales it onto the
@@ -1126,6 +1187,14 @@
   ]) {
     document.getElementById(id).addEventListener("click", () => press(code));
   }
+  // The X4 Pro's capacitive Home pad and the H key both call this.
+  function homeTap() {
+    if (busy || typeof wasm.x4_home_tap !== "function") return;
+    cancelActiveTouch(performance.now());
+    wasm.x4_home_tap(performance.now());
+    presentPendingFrame();
+  }
+  document.getElementById("k-home").addEventListener("click", homeTap);
   addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     // Keys meant for a control stay with it: Enter opens a link or presses a
@@ -1145,11 +1214,7 @@
     if (touchFirstModel && (event.key === "h" || event.key === "H") &&
         typeof wasm.x4_home_tap === "function") {
       event.preventDefault();
-      if (!busy) {
-        cancelActiveTouch(performance.now());
-        wasm.x4_home_tap(performance.now());
-        presentPendingFrame();
-      }
+      homeTap();
       return;
     }
     if (map[event.key] !== undefined) {
@@ -1173,7 +1238,11 @@
   const FW={x4:R+"firmware-x4.bin", x3:R+"firmware-x3.bin"};
   const SD={x4:R+"update.bin", x3:R+"update-x3.bin"};
   const IMG={x4:"firmware-x4.bin", x3:"firmware-x3.bin"};
-  const NAME={x4:"Xteink X4", x3:"Xteink X3"};
+  const NAME={"x4-pro":"Xteink X4 Pro", x4:"Xteink X4", x3:"Xteink X3"};
+  // The X4 Pro can be chosen but has no image yet. FW, SD and IMG get an
+  // entry for it once a release carries its files.
+  const flashable=dev=>Object.hasOwn(FW,dev);
+  const pronote=document.getElementById("pronote");
 
   const btns=document.querySelectorAll(".dev");
   const img=document.getElementById("img"), dl=document.getElementById("dl"), sd=document.getElementById("sd");
@@ -1183,15 +1252,17 @@
   let chosen=null;
 
   function gate(){
-    const ready=hasSerial&&chosen;
+    const ready=hasSerial&&chosen&&flashable(chosen);
     // `disabled`, not `aria-disabled`: the latter is advisory, and the
     // installer acts on any click that reaches it.
     if(flash){ flash.disabled=!ready; flash.classList.toggle("off",!ready); }
     if(!hasSerial) return;  // the unsupported-browser message below owns the status line
-    if(st) st.textContent = chosen
-      ? "Ready to flash the "+NAME[chosen]+". You’ll choose the USB port next."
-      : "Choose your device above to continue.";
-    if(status) status.classList.toggle("no",!chosen);
+    if(st) st.textContent = !chosen
+      ? "Choose your device above to continue."
+      : flashable(chosen)
+        ? "Ready to flash the "+NAME[chosen]+". You'll choose the USB port next."
+        : "Web flashing is not available for the "+NAME[chosen]+" yet.";
+    if(status) status.classList.toggle("no",!chosen||!flashable(chosen));
   }
 
   // `.off` stops the pointer, but an anchor with an href stays focusable and
@@ -1205,13 +1276,25 @@
     link.removeAttribute("tabindex");
   }
 
+  function disableDownload(link){
+    if(!link) return;
+    link.href="#";
+    link.classList.add("off");
+    link.setAttribute("aria-disabled","true");
+    link.setAttribute("tabindex","-1");
+  }
+
   function set(dev){
     chosen=dev;
     const fl=document.getElementById("flasher");
-    if(fl) fl.manifest = dev==="x3" ? "manifest-x3.json" : "manifest-x4.json";
-    if(img) img.textContent=IMG[dev];
-    enableDownload(dl, FW[dev]);
-    enableDownload(sd, SD[dev]);
+    const can=flashable(dev);
+    // The installer reads `manifest` inside its click handler, so clearing it
+    // disarms a manifest left over from an earlier X4 or X3 choice.
+    if(fl) fl.manifest = !can ? undefined : dev==="x3" ? "manifest-x3.json" : "manifest-x4.json";
+    if(img) img.textContent = can ? IMG[dev] : "not released yet";
+    if(pronote) pronote.hidden=can;
+    if(can){ enableDownload(dl, FW[dev]); enableDownload(sd, SD[dev]); }
+    else{ disableDownload(dl); disableDownload(sd); }
     btns.forEach(b=>{
       const on=b.dataset.dev===dev;
       b.classList.toggle("on",on);
@@ -1226,7 +1309,7 @@
   // here with it), but an unset param no longer becomes an X3 -- which made
   // flashing the wrong image one missed click for every X4 owner.
   const qBoard=new URLSearchParams(window.location.search).get("board");
-  if(qBoard==="x3"||qBoard==="x4") set(qBoard); else gate();
+  if(Object.hasOwn(NAME,qBoard||"")) set(qBoard); else gate();
 
   // --- Ask the reader which board it is -----------------------------------
   //

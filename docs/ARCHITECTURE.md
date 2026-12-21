@@ -985,7 +985,8 @@ rule.
 
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
-the `BezelKeys` default. An unchanged-layout Library or Settings return
+the `BezelKeys` default. The web page opens on `?board=x4-pro`, which loads the
+X4 build and selects `TouchFirst` with the frontlight available. An unchanged-layout Library or Settings return
 preserves the exact requested position, including chapter/page zero:
 `resume_at_start: false` prevents the open sequence from interpreting zero
 as a request to load an older saved place. The exact return also preserves
@@ -2474,7 +2475,7 @@ Build, check, and deploy:
 
 ```sh
 tools/build-web.sh _site          # page, books, and one wasm per board
-python3 -m http.server -d _site   # local check; X3 by default, ?board=x4 for the X4
+python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
 tools/check.sh web-emulator       # fmt, clippy, and host tests, both boards
 ```
 
