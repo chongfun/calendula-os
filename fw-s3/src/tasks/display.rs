@@ -652,7 +652,7 @@ pub async fn run(
                     };
 
                 let request = held_restore
-                    .request_for_sleep(refresh_planner.last_request())
+                    .request_for_sleep(refresh_planner.last_app_request())
                     .or_else(|| {
                         sleep_request_from_saved_state(
                             &mut media.card(),

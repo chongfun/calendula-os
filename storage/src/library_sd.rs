@@ -2118,10 +2118,10 @@ pub fn load_reader_entry_checked(
         app_core::ReaderSource::sd(u16::try_from(handle).map_err(|_| ReaderFault::Missing)?)
             .book_id();
     let snapshot = library.retained_reader_snapshot(handle);
-    let identity = library
-        .loaded_book_identity(book_id)
-        .or_else(|| library.reading_book_identity(book_id))
-        .or_else(|| snapshot.map(|book| book.identity));
+    let identity = snapshot
+        .map(|book| book.identity)
+        .or_else(|| library.loaded_book_identity(book_id))
+        .or_else(|| library.reading_book_identity(book_id));
     if identity.is_none() && library.active_index() == Some(handle) {
         library.bind_reader_handle(handle, handle);
         return Ok(handle);

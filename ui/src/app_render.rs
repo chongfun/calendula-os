@@ -453,11 +453,14 @@ pub fn render_catalog_refresh_footer(fb: &mut Framebuffer, request: RenderReques
         );
         return;
     }
+    let library_sheet_open = request.view == AppView::Library
+        && matches!(request.library_menu, app_core::LibraryMenu::Sheet { .. });
     crate::render::redraw_catalog_refresh_footer(
         fb,
         ui_orientation(request.orientation),
         request.footer_percent,
-        request.view == AppView::Library && request.frontlight_available,
+        request.view == AppView::Library && request.frontlight_available && !library_sheet_open,
+        library_sheet_open,
     );
 }
 

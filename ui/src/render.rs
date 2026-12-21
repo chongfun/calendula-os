@@ -1060,22 +1060,33 @@ pub(crate) fn redraw_rescan_footer(
 
 /// Clear the entire footer row of any shell view (preserving the landscape
 /// battery corner) and draw the rescan note and progress rule at `percent`.
+/// When a BezelKeys Library actions sheet is open, position both the clear
+/// and progress overlay strictly below the sheet's bottom border.
 pub(crate) fn redraw_catalog_refresh_footer(
     fb: &mut Framebuffer,
     orientation: UiOrientation,
     percent: Option<u8>,
     library_touch_hint: bool,
+    library_sheet_open: bool,
 ) {
     let layout = ShellLayout::for_orientation(orientation);
     // The landscape touch hint sits above the footer clear and can reach
     // into the mirrored battery column. Erase its exact glyphs, including
     // their full ascent, without widening the clear into the battery.
-    if library_touch_hint && !layout.portrait {
+    if library_touch_hint && !library_sheet_open && !layout.portrait {
         landscape_library_touch_hint(fb, layout, true);
     }
     let font = literata_small(FontStyle::Italic);
-    let (note_y, rule_y) = rescan_lines(layout);
-    let y = note_y - font.baseline as i16 - 2;
+    let (note_y, rule_y) = if library_sheet_open {
+        (layout.footer_y() + 2, layout.footer_y() + 14)
+    } else {
+        rescan_lines(layout)
+    };
+    let y = if library_sheet_open {
+        (note_y - font.baseline as i16).max(layout.footer_y() - 15)
+    } else {
+        note_y - font.baseline as i16 - 2
+    };
     let h = rule_y + 5 - y;
     let (x, right) = if layout.portrait {
         (layout.content_x, layout.content_right)
@@ -1089,7 +1100,19 @@ pub(crate) fn redraw_catalog_refresh_footer(
         Rect::new(x as u16, y as u16, (right - x) as u16, h as u16),
         true,
     );
-    rescan_footer(fb, layout, percent);
+    if library_sheet_open {
+        draw_text_centered(fb, font, RESCAN_NOTE, layout.heading_cx, note_y);
+        let permille = percent.map_or(0, |p| u16::from(p) * 10);
+        progress_rule(
+            fb,
+            layout.heading_cx - RESCAN_RULE_WIDTH / 2,
+            rule_y,
+            RESCAN_RULE_WIDTH,
+            permille,
+        );
+    } else {
+        rescan_footer(fb, layout, percent);
+    }
 }
 
 fn indexing_plate_geometry(fb: &Framebuffer) -> (i16, i16, i16) {
@@ -4846,6 +4869,7 @@ mod tests {
                     orientation,
                     Some(45),
                     frontlight_available,
+                    false,
                 );
 
                 let mut expected = Framebuffer::new();
@@ -4862,6 +4886,96 @@ mod tests {
                     overlaid.bytes() == expected.bytes(),
                     "{orientation:?}, touch={frontlight_available}: catalog refresh footer should cleanly replace resting library footer"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_refresh_footer_preserves_open_library_actions_sheet() {
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::LandscapeButtonsTop,
+            UiOrientation::PortraitButtonsLeft,
+            UiOrientation::PortraitButtonsRight,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let sheet_bottom = (layout.footer_y() - 16) as usize;
+            for frontlight_available in [false, true] {
+                let open_sheet = UiShell {
+                    frontlight_available,
+                    library_move_pending: false,
+                    library_rescanning: false,
+                    library_rescan_percent: None,
+                    library_menu: app_core::LibraryMenu::Sheet { row: 0 },
+                    ..rescan_shell(orientation, None)
+                };
+                let mut base = Framebuffer::new();
+                base.set_frame(frame_for(orientation));
+                render_shell(&mut base, &open_sheet);
+
+                let mut overlaid = Framebuffer::new();
+                overlaid.set_frame(frame_for(orientation));
+                overlaid.copy_from(&base);
+                redraw_catalog_refresh_footer(
+                    &mut overlaid,
+                    orientation,
+                    Some(25),
+                    frontlight_available,
+                    true,
+                );
+
+                let mut updated = Framebuffer::new();
+                updated.set_frame(frame_for(orientation));
+                updated.copy_from(&overlaid);
+                redraw_catalog_refresh_footer(
+                    &mut updated,
+                    orientation,
+                    Some(75),
+                    frontlight_available,
+                    true,
+                );
+
+                let mut direct = Framebuffer::new();
+                direct.set_frame(frame_for(orientation));
+                direct.copy_from(&base);
+                redraw_catalog_refresh_footer(
+                    &mut direct,
+                    orientation,
+                    Some(75),
+                    frontlight_available,
+                    true,
+                );
+
+                assert_eq!(
+                    updated.bytes(),
+                    direct.bytes(),
+                    "{orientation:?}, touch={frontlight_available}: sheet progress update should match fresh overlay"
+                );
+                for y in 0..sheet_bottom {
+                    for x in 0..base.frame_width() {
+                        assert_eq!(
+                            overlaid.pixel(x, y),
+                            base.pixel(x, y),
+                            "open sheet pixel modified at ({x}, {y}) for {orientation:?}, touch={frontlight_available}"
+                        );
+                    }
+                }
+                if !layout.portrait {
+                    let (bat_x0, bat_x1) = if layout.mirrored {
+                        (0usize, (WIDTH as i16 - FOOTER_RIGHT + 64) as usize)
+                    } else {
+                        ((FOOTER_RIGHT - 64) as usize, WIDTH)
+                    };
+                    for y in sheet_bottom..HEIGHT {
+                        for x in bat_x0..bat_x1 {
+                            assert_eq!(
+                                overlaid.pixel(x, y),
+                                base.pixel(x, y),
+                                "landscape battery corner modified at ({x}, {y}) for {orientation:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

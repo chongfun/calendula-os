@@ -1606,10 +1606,8 @@ impl ReaderStore {
     /// The retained owner for a reader command. A staged row from a different
     /// open is not evidence about the book the app is still reading.
     pub fn retained_reader_snapshot(&self, handle: usize) -> Option<BookSnapshot<'_>> {
-        if self.loaded_reader_handle() == Some(handle) {
-            if let Some(book) = self.loaded_book_snapshot() {
-                return Some(book);
-            }
+        if self.loaded_reader_handle() == Some(handle) && self.loaded_identity != (0, 0) {
+            return self.loaded_book_snapshot();
         }
         if self.active_reader_handle == Some(handle) {
             return self.active_book_snapshot();
