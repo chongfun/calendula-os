@@ -1,10 +1,10 @@
 # CalendulaOS
 
-Open firmware for Xteink e-readers: the X4 Pro, X4 and X3. Bare-metal Rust,
-`no_std` on the X4 Pro's ESP32-S3 and the X4 and X3's ESP32-C3, no heap on the
-reading path. The X4 Pro is the reference board and runs a touch-first shell
-with a cool and warm frontlight. The X4 and X3 keep their button-driven shell
-and stay supported.
+Open firmware for Xteink e-readers: the X4 Pro, X4 and X3. It is bare-metal
+Rust, `no_std` on the X4 Pro's ESP32-S3 and the X4 and X3's ESP32-C3, with no
+heap on the reading path. The X4 Pro is the reference board and runs a
+touch-first shell with a cool and warm frontlight. The X4 and X3 keep their
+button-driven shell and stay supported.
 
 [![Flashing](https://img.shields.io/badge/Flashing-2b2b2b?style=flat)](docs/FLASHING.md)
 [![Custom fonts](https://img.shields.io/badge/Custom_fonts-2b2b2b?style=flat)](docs/CUSTOM_FONTS.md)
@@ -181,12 +181,12 @@ The X4 Pro (ESP32-S3) firmware lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/build-release.sh x4-pro`), with board-specific wiring isolated in
 `fw-s3/src/board/` (`x4_pro`) and its 1-bit SDMMC transport in
 `fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images and
-runs the TouchFirst shell described under Features.
+runs the touch-first shell described under Features.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
-The browser emulator builds one wasm per panel geometry. The X4 Pro runs the
-X4 build with the touch-first input model:
+`tools/build-web.sh` builds one emulator wasm per panel geometry. The X4 Pro
+runs the X4 build with the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/
