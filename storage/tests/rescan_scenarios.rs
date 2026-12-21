@@ -1823,3 +1823,102 @@ fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place(
         "expected a probe that leaves no loaded row and an empty arena after a refused post-scan lookup"
     );
 }
+
+#[test]
+fn second_refresh_proving_book_missing_clears_reading_reload_rebind_permission() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = Card::blank();
+        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 430));
+        let mut device = open_after_boot(&card, "86", "Beta.epub");
+        device.settle();
+        let book_id = device.app.book_id;
+        assert!(device
+            .task
+            .flush_pending_progress(&mut device.card, &mut device.store));
+        assert!(device.task.pending_place.is_none());
+
+        clear_book_caches(&card);
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        let epoch_before = device.store.catalog_epoch();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 2
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+            || device.store.page_count() != 0
+        {
+            continue;
+        }
+        assert!(device.task.background_owed(&device.store, device.frame()));
+        exercised = true;
+
+        card.delete("BOOKS/86/Beta.epub");
+        device.log.clear();
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        device.settle();
+        assert!(
+            device.store.loaded_reader_row(book_id).is_none(),
+            "probe {probe}: deleted book must remain unresolved"
+        );
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+            )),
+            "probe {probe}: second refresh proving book missing must not trigger idle reload: {:?}",
+            device.log
+        );
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that leaves an empty arena and refuses the post-scan lookup"
+    );
+}
+
+#[test]
+fn load_chapters_without_borrowing_text_arena_preserves_reading_reload_owed() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 431));
+    let mut device = open_after_boot(&card, "86", "Beta.epub");
+    device.settle();
+    let book_id = device.app.book_id;
+    let index = app_core::ReaderSource::from_book_id(book_id)
+        .sd_index()
+        .expect("SD book index");
+
+    clear_book_caches(&card);
+    card.rename("BOOKS/86/Beta.epub", "BOOKS/86/MOVED/Beta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.background_owed(&device.store, device.frame()));
+
+    device.store.clear_toc();
+    assert_eq!(device.store.overview_chapter_count(), 0);
+    device.send(StorageCommand::LoadChapters {
+        request_id: device.host.latest_request,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert!(!device.store.text_holds_toc());
+    assert_eq!(device.store.page_count(), 0);
+    assert!(
+        device.task.background_owed(&device.store, device.frame()),
+        "LoadChapters that did not borrow the text arena must preserve reading_reload_owed"
+    );
+
+    device.settle();
+    assert!(device.store.page_count() > 0);
+}

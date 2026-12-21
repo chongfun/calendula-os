@@ -763,10 +763,11 @@ impl StorageTask {
             .is_some_and(|waiting| waiting.rebind_owed && !waiting.stopped)
     }
 
-    /// Retry the rebind a refused post-scan lookup deferred. `true` when the
-    /// card refused again, which spends the slice. After `PLACE_READ_REFUSALS`
-    /// refusals the book is reported unreadable, as the reading reload does,
-    /// and the hold stays.
+    /// Retry the rebind a refused post-scan lookup deferred. `true` when this
+    /// slice is spent (either the card refused again, or a resolved rebind
+    /// yields so an owed reading reload runs before the old walk). After
+    /// `PLACE_READ_REFUSALS` refusals the book is reported unreadable, as the
+    /// reading reload does, and the hold stays.
     fn place_rebind_slice(
         &mut self,
         card: &mut impl Card,
@@ -789,12 +790,15 @@ impl StorageTask {
         };
         let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
         if lookup != Err(ReaderFault::Card) {
+            if let ReadingReload::Owed { rebind_allowed } = &mut self.reading_reload_owed {
+                *rebind_allowed = false;
+            }
             if let Some(event) =
                 rebind_place_after_scan(sd_library, &mut self.pending_place, handle, true, lookup)
             {
                 host.send_required(&event);
             }
-            return false;
+            return lookup.is_ok() && self.reading_reload_owed != ReadingReload::None;
         }
         let Some(waiting) = self.pending_place.as_mut() else {
             return true;
@@ -810,6 +814,7 @@ impl StorageTask {
         sd_library.reader_resolution_failed(handle);
         sd_library.set_reader_fault(ReaderFault::Card);
         self.background_build = None;
+        self.reading_reload_owed = ReadingReload::None;
         host.send_required(&LibraryEvent::BookOpenUnreadable {
             book_id,
             request_tag: 0,
@@ -828,6 +833,9 @@ impl StorageTask {
         let ReadingReload::Owed { rebind_allowed } = self.reading_reload_owed else {
             return None;
         };
+        if self.place_rebind_owed() {
+            return None;
+        }
         let request = last_request.filter(|request| request.view == AppView::Reading)?;
         let handle = ReaderStore::selected_book_index(request.book_id)?;
         #[cfg(feature = "touch-ui")]
@@ -3615,12 +3623,12 @@ pub fn handle_storage_command(
                     ReadingReload::None
                 } else {
                     ReadingReload::Owed {
-                        rebind_allowed: scan.reader_lookup_refused,
+                        rebind_allowed: scan.reader_lookup_refused == Some(true),
                     }
                 };
-            } else if scan.reader_lookup_refused {
+            } else if let Some(refused) = scan.reader_lookup_refused {
                 if let ReadingReload::Owed { rebind_allowed } = reading_reload_owed {
-                    *rebind_allowed = true;
+                    *rebind_allowed = refused;
                 }
             }
             // Past the write, this is an ordinary refresh whatever its scan
@@ -4432,7 +4440,7 @@ pub fn handle_storage_command(
                 None,
                 true,
             );
-            if ok {
+            if ok && sd_library.text_holds_toc() {
                 *reading_reload_owed = ReadingReload::None;
             }
             slog!(
@@ -5529,7 +5537,7 @@ pub fn restore_saved_state(
 struct ScanBooksOutcome {
     #[cfg(feature = "touch-ui")]
     retired_place_wait: Option<LibraryEvent>,
-    reader_lookup_refused: bool,
+    reader_lookup_refused: Option<bool>,
 }
 
 impl ScanBooksOutcome {
@@ -5585,11 +5593,11 @@ fn scan_books_after_flush(
     }
     #[cfg(feature = "touch-ui")]
     let mut retired_place_wait = None;
-    let mut reader_lookup_refused = false;
+    let mut reader_lookup_refused = None;
     if sd_library.catalog_epoch() != epoch {
         if let Some(handle) = sd_library.reader_handle() {
             let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
-            reader_lookup_refused = lookup == Err(ReaderFault::Card);
+            reader_lookup_refused = Some(lookup == Err(ReaderFault::Card));
             let retired =
                 rebind_place_after_scan(sd_library, pending_place, handle, held_owner, lookup);
             #[cfg(feature = "touch-ui")]
