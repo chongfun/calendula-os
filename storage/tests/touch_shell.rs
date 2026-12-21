@@ -4164,3 +4164,131 @@ fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_r
     assert!(ord.task.pending_progress.is_some());
     assert!(!ord.task.pending_progress_global_only);
 }
+
+#[test]
+fn removing_last_book_during_pending_chapter_jump_routes_to_home() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 36, 423));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    let book_id = device.app.book_id;
+    let index = ReaderSource::from_book_id(book_id).sd_index().unwrap();
+    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.task.pending_place.is_some());
+    assert!(device.app.touch_place_pending);
+    assert!(device.store.book_index_is_partial());
+
+    card.delete("BOOKS/Alpha.epub");
+    let before = device.log.len();
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    let events = &device.log[before..];
+    let scanned_pos = events
+        .iter()
+        .position(|e| matches!(e, LibraryEvent::Scanned { count: 0, .. }))
+        .unwrap_or_else(|| panic!("expected Scanned {{ count: 0 }}, got {events:?}"));
+    let failed_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("expected BookOpenFailed(catalog_mismatch), got {events:?}"));
+    assert!(
+        scanned_pos < failed_pos,
+        "Scanned(0) must precede BookOpenFailed so TouchFirst lands on Home: {events:?}"
+    );
+    assert_eq!(device.app.library_count, 0);
+    assert_eq!(device.app.view, AppView::Home);
+    assert!(!device.app.touch_place_pending);
+    assert_eq!(device.app.active_book_epoch, None);
+}
+
+#[test]
+fn removing_last_book_during_pending_type_relayout_routes_to_home() {
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 424));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache_dir}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    assert!(device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert!(device.app.touch_relayout_pending);
+
+    card.delete("BOOKS/Alpha.epub");
+    let before = device.log.len();
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    let events = &device.log[before..];
+    let scanned_pos = events
+        .iter()
+        .position(|e| matches!(e, LibraryEvent::Scanned { count: 0, .. }))
+        .unwrap_or_else(|| panic!("expected Scanned {{ count: 0 }}, got {events:?}"));
+    let failed_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("expected BookOpenFailed(catalog_mismatch), got {events:?}"));
+    assert!(
+        scanned_pos < failed_pos,
+        "Scanned(0) must precede BookOpenFailed so TouchFirst lands on Home: {events:?}"
+    );
+    assert_eq!(device.app.library_count, 0);
+    assert_eq!(device.app.view, AppView::Home);
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.app.active_book_epoch, None);
+}

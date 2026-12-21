@@ -1408,3 +1408,87 @@ fn a_book_added_to_an_empty_card_while_off_is_listed() {
     );
     assert_eq!(device.store.catalog_count(), 1, "the catalog caught up");
 }
+
+#[test]
+fn reading_controls_stay_visible_after_catalog_refresh() {
+    let card = Card::blank();
+    card.put("BOOKS/Shelf/Beta.epub", &epub("Beta", 36, 412));
+    Device::wake(&card).sleep();
+    let mut device = open_after_boot(&card, "Shelf", "Beta.epub");
+    device.settle();
+    // Ensure we have a multi-section book index so another section exists.
+    assert!(
+        device.store.book_sections.len() >= 2,
+        "expected a multi-section EPUB, got {} section(s)",
+        device.store.book_sections.len()
+    );
+    let page_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(page_req, &device.store));
+    let mut fb_page = display::fb::Framebuffer::new();
+    storage::views::render(&mut fb_page, page_req, &device.store);
+
+    // Add a book that sorts ahead of Shelf/Beta.epub so the catalog shifts rows.
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 4, 413));
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+
+    // The resident reading section must be restored after scanning.
+    let page_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(
+        device.store.page_count() > 0,
+        "resident reading section must be restored after RefreshCatalog"
+    );
+    assert!(!storage::views::reader_shows_plate(page_req, &device.store));
+
+    // Pressing Confirm opens BezelSheet; it must render visibly without deferral.
+    device.press(Button::Confirm);
+    assert_eq!(
+        device.app.reading_overlay,
+        app_core::ReadingOverlay::BezelSheet
+    );
+    let menu_req = device.app.render_request(app_core::RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(menu_req, &device.store));
+    assert!(!storage::views::reader_section_loads_quickly(
+        menu_req,
+        &device.store
+    ));
+    let mut fb_menu = display::fb::Framebuffer::new();
+    storage::views::render(&mut fb_menu, menu_req, &device.store);
+    assert_ne!(
+        fb_menu.bytes(),
+        fb_page.bytes(),
+        "bezel sheet overlay must change the rendered framebuffer"
+    );
+
+    // Even if a post-scan restore failed and left the arena empty, neither
+    // opening nor dismissing an overlay on the current page may be deferred.
+    device.store.clear_lines();
+    assert!(storage::views::reader_shows_plate(menu_req, &device.store));
+    assert!(!storage::views::reader_section_loads_quickly(
+        menu_req,
+        &device.store
+    ));
+    let mut dismissed_req = menu_req;
+    dismissed_req.reading_overlay = app_core::ReadingOverlay::None;
+    assert!(storage::views::reader_shows_plate(
+        dismissed_req,
+        &device.store
+    ));
+    assert!(!storage::views::reader_section_loads_quickly(
+        dismissed_req,
+        &device.store
+    ));
+
+    // Turning to a page in a different indexed section with no overlay still
+    // qualifies for quick-section deferral.
+    let section_end = device
+        .store
+        .current_section_start_page
+        .saturating_add(u32::from(device.store.current_section_page_count));
+    let mut next_section_req = dismissed_req;
+    next_section_req.page = section_end;
+    assert!(storage::views::reader_section_loads_quickly(
+        next_section_req,
+        &device.store
+    ));
+}

@@ -864,7 +864,9 @@ fn ui_library_status(status: LibraryScanStatus) -> UiLibraryStatus {
 /// Whether the store holds the page `request` asks for, laid out as the
 /// request wants it.
 fn reading_buffer_ready(request: RenderRequest, sd_library: &ReaderStore) -> bool {
-    reading_layout_ready(request, sd_library) && sd_library.holds_global_page(request.page)
+    reading_layout_ready(request, sd_library)
+        && sd_library.page_count() > 0
+        && sd_library.holds_global_page(request.page)
 }
 
 /// Whether the store holds the book `request` reads, laid out as the
@@ -996,8 +998,10 @@ pub fn reader_section_loads_quickly(request: RenderRequest, sd_library: &ReaderS
         return false;
     };
     request.view == AppView::Reading
+        && request.reading_overlay.is_none()
         && reading_layout_ready(request, sd_library)
         && sd_library.reader_status() == BookLoadStatus::Ready
+        && !sd_library.holds_global_page(request.page)
         && sd_library.section_indexed(index, request.page)
 }
 
@@ -1017,6 +1021,7 @@ fn draw_sd_reader_page_with(
     {
         if sd_library.loaded_reader_handle() == ReaderStore::selected_book_index(request.book_id)
             && sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
             && sd_library.holds_global_page(request.page)
         {
             let plan = layout::ReaderPagePlan::new(sd_library, request.page);

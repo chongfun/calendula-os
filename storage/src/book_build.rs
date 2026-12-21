@@ -1878,6 +1878,94 @@ impl CatalogTocWindow {
     }
 }
 
+/// The resident reading section that a catalog scan borrows the text arena from.
+pub(crate) struct CatalogReadingSection {
+    start_page: u32,
+    source_identity: (u32, u32),
+}
+
+impl CatalogReadingSection {
+    fn capture(library: &ReaderStore) -> Option<Self> {
+        if library.text_holds_toc()
+            || library.reader_status() != BookLoadStatus::Ready
+            || library.page_count() == 0
+            || !library.book_cache_ready()
+        {
+            return None;
+        }
+        Some(Self {
+            start_page: library.current_section_start_page,
+            source_identity: library.loaded_book_snapshot()?.identity,
+        })
+    }
+
+    #[inline(never)]
+    fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+        if library.text_holds_toc()
+            || library.reader_status() != BookLoadStatus::Ready
+            || !library.book_cache_ready()
+        {
+            return;
+        }
+        // A moved book has a new identity and no cache under its new locator yet.
+        let Some(book) = library.loaded_book_snapshot() else {
+            return;
+        };
+        if book.identity != self.source_identity {
+            return;
+        }
+        let Ok(path) = LibraryPath::parse(book.path) else {
+            return;
+        };
+        let key = proto::cache::cache_key_from(book.identity.0);
+        let owner = proto::cache::CacheOwner {
+            key: key.as_str(),
+            root: book.root,
+            locator: path.as_str(),
+        };
+        let restored = card
+            .with_root(|root| {
+                matches!(
+                    files::load_v2_section_by_global_page(
+                        root,
+                        &owner,
+                        book.identity,
+                        self.start_page,
+                        library,
+                    ),
+                    CacheLoadResult::Hit { .. }
+                )
+            })
+            .unwrap_or(false);
+        if !restored {
+            library.clear_lines();
+            slog!("storage: catalog refresh could not restore the resident reading section");
+        }
+    }
+}
+
+/// The Contents window or reading section that a catalog scan borrows the text arena from.
+pub(crate) enum CatalogArenaState {
+    Toc(CatalogTocWindow),
+    Reading(CatalogReadingSection),
+}
+
+impl CatalogArenaState {
+    pub(crate) fn capture(library: &ReaderStore) -> Option<Self> {
+        if let Some(toc) = CatalogTocWindow::capture(library) {
+            return Some(Self::Toc(toc));
+        }
+        CatalogReadingSection::capture(library).map(Self::Reading)
+    }
+
+    pub(crate) fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+        match self {
+            Self::Toc(toc) => toc.restore(card, library),
+            Self::Reading(section) => section.restore(card, library),
+        }
+    }
+}
+
 /// Resolve a chapter's TOC record independently of collapsed viewport state.
 /// Unlike `ensure_toc_window`, this cannot evict the selected entry just
 /// before `JumpChapter` reads its spine and page.

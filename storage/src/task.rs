@@ -488,10 +488,8 @@ impl StorageTask {
         }
         #[cfg(feature = "touch-ui")]
         let epoch_before = sd_library.catalog_epoch();
-        if !scan_books_after_flush(
+        let Some(scan) = scan_books_after_flush(
             card,
-            #[cfg(feature = "touch-ui")]
-            host,
             sd_library,
             &mut self.pending_progress,
             #[cfg(feature = "touch-ui")]
@@ -499,12 +497,18 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
             &mut self.catalog_refresh,
-        ) {
+        ) else {
             // Nothing moved, and the page is still resident for the next
             // pick to write.
             host.send_required(&LibraryEvent::RowFailed { request_id });
             return;
-        }
+        };
+        restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
+        host.send(&LibraryEvent::Scanned {
+            count: sd_library.catalog_count_u16(),
+            catalog_epoch: sd_library.catalog_epoch(),
+        });
+        scan.send_retired_wait(host);
         #[cfg(feature = "touch-ui")]
         retire_relayout_after_scan(
             card,
@@ -515,11 +519,6 @@ impl StorageTask {
             &mut self.background_build,
             Some(&mut self.epub_scratch),
         );
-        restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
-        host.send(&LibraryEvent::Scanned {
-            count: sd_library.catalog_count_u16(),
-            catalog_epoch: sd_library.catalog_epoch(),
-        });
         // A failed scan may leave the old catalog in place. It cannot prove
         // that the physical row which prompted this scan still exists.
         if crate::library_sd::live_book(card, at, &locator, size)
@@ -3268,11 +3267,9 @@ pub fn handle_storage_command(
                 Some(epub_scratch),
             );
             restore_or_flush_frontlight(card, host, frontlight);
-            let toc_window = book_build::CatalogTocWindow::capture(sd_library);
-            if !scan_books_after_flush(
+            let arena = book_build::CatalogArenaState::capture(sd_library);
+            let Some(scan) = scan_books_after_flush(
                 card,
-                #[cfg(feature = "touch-ui")]
-                host,
                 sd_library,
                 pending_progress,
                 #[cfg(feature = "touch-ui")]
@@ -3280,16 +3277,26 @@ pub fn handle_storage_command(
                 last_progress_write,
                 pending_place,
                 catalog_refresh,
-            ) {
+            ) else {
                 catalog_refresh.owed = true;
                 catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
                 return;
+            };
+            // Restore the TOC window or reading section before any app or
+            // synthetic shell render can read it. Even a fast scan borrows the
+            // text arena.
+            if let Some(arena) = arena {
+                arena.restore(card, sd_library);
             }
-            // Restore the TOC before any app or synthetic shell render can
-            // read it. Even a fast scan borrows the text arena.
-            if let Some(window) = toc_window {
-                window.restore(card, sd_library);
-            }
+            // Past the write, this is an ordinary refresh whatever its scan
+            // did, so the refused writes' backoff is spent.
+            *catalog_refresh = CatalogRefresh::default();
+            restore_saved_state(card, host, sd_library, state_restored, false);
+            host.send(&LibraryEvent::Scanned {
+                count: sd_library.catalog_count_u16(),
+                catalog_epoch: sd_library.catalog_epoch(),
+            });
+            scan.send_retired_wait(host);
             #[cfg(feature = "touch-ui")]
             retire_relayout_after_scan(
                 card,
@@ -3300,14 +3307,6 @@ pub fn handle_storage_command(
                 background_build,
                 Some(epub_scratch),
             );
-            // Past the write, this is an ordinary refresh whatever its scan
-            // did, so the refused writes' backoff is spent.
-            *catalog_refresh = CatalogRefresh::default();
-            restore_saved_state(card, host, sd_library, state_restored, false);
-            host.send(&LibraryEvent::Scanned {
-                count: sd_library.catalog_count_u16(),
-                catalog_epoch: sd_library.catalog_epoch(),
-            });
             if let Some(landing) = stale_landing {
                 relist_after_stale_refresh(card, host, sd_library, portrait, landing);
             } else {
@@ -5184,21 +5183,35 @@ pub fn restore_saved_state(
     });
 }
 
+struct ScanBooksOutcome {
+    #[cfg(feature = "touch-ui")]
+    retired_place_wait: Option<LibraryEvent>,
+}
+
+impl ScanBooksOutcome {
+    fn send_retired_wait(self, host: &mut impl Host) {
+        #[cfg(feature = "touch-ui")]
+        if let Some(event) = self.retired_place_wait {
+            host.send_required(&event);
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        let _ = host;
+    }
+}
+
 /// Scan the card after writing any coalesced position, or not at all. The
 /// scan borrows the text arena and drops the resident pages, after which the
-/// reader's page has no anchor and its place record cannot be written. False
+/// reader's page has no anchor and its place record cannot be written. `None`
 /// when the write was refused, which leaves it owed and the pages resident.
-#[cfg_attr(feature = "touch-ui", expect(clippy::too_many_arguments))] // Scan, progress flush and required touch reply share the owner.
 fn scan_books_after_flush(
     card: &mut impl Card,
-    #[cfg(feature = "touch-ui")] host: &mut impl Host,
     sd_library: &mut ReaderStore,
     pending_progress: &mut Option<AppStateRecord>,
     #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
-) -> bool {
+) -> Option<ScanBooksOutcome> {
     if !flush_pending_progress_with_mode(
         card,
         sd_library,
@@ -5211,7 +5224,7 @@ fn scan_books_after_flush(
         pending_place,
     ) {
         slog!("sd: the reading position would not save; not scanning over it");
-        return false;
+        return None;
     }
     // A scan that lands is the refresh any refused one was owed. One that
     // fails leaves it as it was: still owed after a pick's scan, and settled
@@ -5226,6 +5239,8 @@ fn scan_books_after_flush(
     if crate::library_sd::scan_books(card, sd_library) {
         *catalog_refresh = CatalogRefresh::default();
     }
+    #[cfg(feature = "touch-ui")]
+    let mut retired_place_wait = None;
     if sd_library.catalog_epoch() != epoch {
         if let Some(handle) = sd_library.reader_handle() {
             let row = crate::library_sd::load_reader_entry(card, sd_library, handle);
@@ -5247,13 +5262,14 @@ fn scan_books_after_flush(
                     }
                     if moved || rebound.is_none() {
                         // The wait is about to stop, so a later background
-                        // slice cannot send its usual mismatch reply. Settle
-                        // it now even if the app misses the Scanned event.
-                        // Type relayouts have their own tagged reply in
-                        // retire_relayout_after_scan.
+                        // slice cannot send its usual mismatch reply. Return
+                        // it so callers emit it after Scanned (updating
+                        // library_count first) and still settle the wait if
+                        // Scanned is dropped. Type relayouts have their own
+                        // tagged reply in retire_relayout_after_scan.
                         #[cfg(feature = "touch-ui")]
                         if !waiting.stopped && waiting.relayout_request_id.is_none() {
-                            host.send_required(&LibraryEvent::BookOpenFailed {
+                            retired_place_wait = Some(LibraryEvent::BookOpenFailed {
                                 book_id,
                                 catalog_mismatch: true,
                                 catalog_epoch: Some(sd_library.catalog_epoch()),
@@ -5272,7 +5288,10 @@ fn scan_books_after_flush(
             }
         }
     }
-    true
+    Some(ScanBooksOutcome {
+        #[cfg(feature = "touch-ui")]
+        retired_place_wait,
+    })
 }
 
 pub fn flush_pending_progress(
