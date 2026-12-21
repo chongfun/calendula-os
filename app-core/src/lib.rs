@@ -481,6 +481,10 @@ pub struct RefreshPlanner {
     /// The frame on the glass shows a picture: an image block, a halftone
     /// field large enough to ghost, not an image inside a line.
     last_showed_picture: bool,
+    /// A boot indexing plate ran `FastClean` over the sleep screen before the
+    /// user's refresh policy was restored. Keep the wake `Full` obligation
+    /// until the first non-plate render honors or declines it.
+    wake_full_pending: bool,
 }
 
 /// Per-scan display state. A failed shell flush must not turn the scan into
@@ -550,6 +554,7 @@ impl RefreshPlanner {
             sleep_frame_held: false,
             panel_shows_loading_plate: false,
             last_showed_picture: false,
+            wake_full_pending: false,
         }
     }
 
@@ -606,6 +611,9 @@ impl RefreshPlanner {
             };
         };
         if !self.fast_refresh_enabled || !self.screen_on {
+            return RefreshMode::Full;
+        }
+        if self.wake_full_pending && request.refresh_policy == RefreshPolicy::FullOnWake {
             return RefreshMode::Full;
         }
         // A type-settings or orientation change redraws whole text columns;
@@ -787,11 +795,17 @@ impl RefreshPlanner {
     }
 
     pub fn record_render(&mut self, request: RenderRequest, mode: RefreshMode) {
+        let woke_on_boot_plate = self.last_request.is_none()
+            && self.panel_shows_sleep_screen
+            && request.library_rescanning;
+        let keep_wake_full = mode != RefreshMode::Full
+            && (woke_on_boot_plate || (self.wake_full_pending && request.library_rescanning));
         self.screen_on = true;
         self.last_request = Some(request);
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        self.wake_full_pending = keep_wake_full;
         if mode == RefreshMode::Fast {
             self.fast_refreshes = self.fast_refreshes.saturating_add(1);
         } else {
@@ -818,6 +832,9 @@ impl RefreshPlanner {
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        if !request.library_rescanning {
+            self.wake_full_pending = false;
+        }
     }
 
     /// Records the panel powering down at the end of the sleep handshake.
@@ -835,6 +852,7 @@ impl RefreshPlanner {
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
         self.last_showed_picture = false;
+        self.wake_full_pending = false;
     }
 
     /// The previous-frame buffer matches the panel's retained sleep image.
@@ -857,6 +875,7 @@ impl RefreshPlanner {
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        self.wake_full_pending = false;
     }
 
     fn needs_clean_library_refresh(request: RenderRequest, last: RenderRequest) -> bool {
@@ -14122,11 +14141,17 @@ mod tests {
         assert_eq!(wake_planner.mode_for(next), RefreshMode::Fast);
         wake_planner.record_render(next, RefreshMode::Fast);
 
-        // Marking the finished boot plate ensures the real boot render cleans it,
-        // even if it lands on Library with 0 books.
+        // Marking the finished boot plate ensures the real boot render cleans it
+        // under FastOnly, and still pays Full when the restored policy is FullOnWake.
         wake_planner.mark_loading_plate();
         let real_library = in_library(0, 0).render_request(RenderKind::Page);
-        assert_eq!(wake_planner.mode_for(real_library), RefreshMode::FastClean);
+        assert_eq!(real_library.refresh_policy, RefreshPolicy::FullOnWake);
+        assert_eq!(wake_planner.mode_for(real_library), RefreshMode::Full);
+        let fast_library = RenderRequest {
+            refresh_policy: RefreshPolicy::FastOnly,
+            ..real_library
+        };
+        assert_eq!(wake_planner.mode_for(fast_library), RefreshMode::FastClean);
 
         // Cold boot with unknown glass still gets a Full refresh for the plate.
         let cold_planner = RefreshPlanner::new();
@@ -14134,6 +14159,52 @@ mod tests {
             cold_planner.mode_for(cold_planner.catalog_refresh_boot_frame(15)),
             RefreshMode::Full
         );
+    }
+
+    #[test]
+    fn slow_wake_catalog_scan_honors_full_on_wake_on_first_real_render() {
+        // 1. FullOnWake still gets Full after a slow wake boot indexing plate.
+        let mut wake_full = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot_15 = wake_full.catalog_refresh_boot_frame(15);
+        assert_eq!(wake_full.mode_for(boot_15), RefreshMode::FastClean);
+        wake_full.record_render(boot_15, RefreshMode::FastClean);
+
+        let boot_42 = wake_full
+            .catalog_refresh_progress_frame(42)
+            .expect("rising tick");
+        assert_eq!(wake_full.mode_for(boot_42), RefreshMode::Fast);
+        wake_full.record_render(boot_42, RefreshMode::Fast);
+
+        wake_full.mark_loading_plate();
+        let home_full = RenderRequest {
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(wake_full.mode_for(home_full), RefreshMode::Full);
+        wake_full.record_render(home_full, RefreshMode::Full);
+        assert_eq!(wake_full.mode_for(home_full), RefreshMode::Fast);
+
+        // 2. FastOnly gets FastClean and clears the wake obligation.
+        let mut wake_fast = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let plate = wake_fast.catalog_refresh_boot_frame(15);
+        assert_eq!(wake_fast.mode_for(plate), RefreshMode::FastClean);
+        wake_fast.record_render(plate, RefreshMode::FastClean);
+        wake_fast.mark_loading_plate();
+        let home_fast = RenderRequest {
+            refresh_policy: RefreshPolicy::FastOnly,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(wake_fast.mode_for(home_fast), RefreshMode::FastClean);
+        wake_fast.record_render(home_fast, RefreshMode::FastClean);
+        assert_eq!(wake_fast.mode_for(home_full), RefreshMode::Fast);
+
+        // 3. Cold boot already paid Full for the indexing plate; Home only cleans it.
+        let mut cold = RefreshPlanner::new();
+        let cold_plate = cold.catalog_refresh_boot_frame(15);
+        assert_eq!(cold.mode_for(cold_plate), RefreshMode::Full);
+        cold.record_render(cold_plate, RefreshMode::Full);
+        cold.mark_loading_plate();
+        assert_eq!(cold.mode_for(home_full), RefreshMode::FastClean);
     }
 
     #[test]

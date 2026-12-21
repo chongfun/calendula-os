@@ -2631,6 +2631,23 @@ fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderReque
     }
 }
 
+fn rebind_pending_place_row(
+    sd_library: &ReaderStore,
+    pending_place: &mut Option<PendingPlace>,
+    book_id: u32,
+    row: usize,
+) {
+    let Some(waiting) = pending_place.as_mut() else {
+        return;
+    };
+    if waiting.hold.book_id() == book_id
+        && waiting.source_identity == source_identity(sd_library, book_id)
+        && sd_library.loaded_reader_row(book_id) == Some(row)
+    {
+        waiting.index = row as u16;
+    }
+}
+
 fn pending_place_due(waiting: &PendingPlace, last_request: Option<RenderRequest>) -> bool {
     !waiting.stopped && (!waiting.awaiting_landing || jump_landing_settled(waiting, last_request))
 }
@@ -3568,6 +3585,9 @@ pub fn handle_storage_command(
                             }
                         };
                         row = resolved as u16;
+                        if !row_open && (exact_return || open.is_extend()) {
+                            rebind_pending_place_row(sd_library, pending_place, book_id, resolved);
+                        }
                         if (exact_return || open.is_extend())
                             && pending_place.as_ref().is_some_and(|waiting| {
                                 waiting.index != row
@@ -4061,6 +4081,7 @@ pub fn handle_storage_command(
                 emit_chapters_loaded(host, sd_library, request_id, book_id);
                 return;
             };
+            rebind_pending_place_row(sd_library, pending_place, book_id, index);
             // The overview opens with the cursor on the current chapter, so
             // center the first TOC window there.
             let ok = book_build::ensure_toc_window(

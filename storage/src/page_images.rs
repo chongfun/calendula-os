@@ -61,7 +61,7 @@ pub fn draw_page<D, T, const ND: usize, const NF: usize, const NV: usize>(
     let started = clock();
     let shows = source.image_mode() == 0
         && source.book_has_images()
-        && ReaderStore::selected_book_index(book_id) == source.loaded_index
+        && source.loaded_reader_row(book_id).is_some()
         && ui::reading::page_has_images(source, page);
     let dir = if shows {
         crate::book_images::book_cache_dir(root, source.cache_key())
