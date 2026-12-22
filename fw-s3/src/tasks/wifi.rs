@@ -223,7 +223,8 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     esp_println::println!("upload: serving at {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
     // Minted once per session and kept in RAM only; the reset ends it.
     let token = mint_shelf_token(|| rng.random());
-    send_event(SyncEvent::Serving(ip, token));
+    // Waits for room: no later event carries the token.
+    SYNC_EVENTS.send(SyncEvent::Serving(ip, token)).await;
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,

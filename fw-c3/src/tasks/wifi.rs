@@ -227,7 +227,8 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     let token = app_core::ShelfToken::DEMO;
     #[cfg(not(feature = "powercut-selftest"))]
     let token = wifi_server::mint_shelf_token(|| rng.random());
-    send_event(SyncEvent::Serving(ip, token));
+    // Waits for room: no later event carries the token.
+    SYNC_EVENTS.send(SyncEvent::Serving(ip, token)).await;
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,
