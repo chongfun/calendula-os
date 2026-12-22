@@ -11,4 +11,6 @@ __pycache__/
 .venv-font/
 /web/x4_web_emulator.wasm
 /web/x3_web_emulator.wasm
+/web/x4_web_reader.wasm
+/web/x3_web_reader.wasm
 /_site/
