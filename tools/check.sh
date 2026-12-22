@@ -289,6 +289,14 @@ case "$COMMAND" in
             cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown \
                 --features device-x3 -- -D warnings
         done
+
+        # The font converter is a workspace too. It has no board in it.
+        WEB_MANIFEST=(--manifest-path tools/web-fonts/Cargo.toml)
+        echo "Checking web-fonts formatting, clippy and tests..."
+        cargo fmt "${WEB_MANIFEST[@]}" -- --check
+        cargo clippy "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets -- -D warnings
+        cargo test "${WEB_MANIFEST[@]}" --target "$HOST_TARGET"
+        cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown -- -D warnings
         ;;
     build-firmware)
         echo "Building firmware for X4..."

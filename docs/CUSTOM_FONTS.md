@@ -12,7 +12,12 @@ installed, Settings stays unchanged.
 
 1. Pick the font files you want to use. A regular TTF/OTF face is required.
    Italic, bold, and bold italic faces are optional.
-2. Build `CUSTOM.FNT` from a checkout of this repo:
+2. Make `CUSTOM.FNT`. The easy way is in the browser, on
+   [Convert a font](https://chongfun.github.io/calendula-os/fonts.html). Choose
+   the files, type a name and download the pack. The page shows how the font
+   looks at the three reading sizes. The font files are not uploaded.
+
+   Or build it from a checkout of this repo:
 
    ```sh
    python3 tools/build_font_pack.py build \
@@ -56,8 +61,30 @@ breaks and page counts.
 - Raw `.ttf` and `.otf` files on the SD card are ignored.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Keep font licensing in mind. Only install fonts you have the right to use.
-- The website does not build or upload custom fonts yet; the local converter is
-  the current user path.
+- The website makes packs but does not send them to the reader. Copy the file to
+  the SD card yourself.
+- A variable font is converted at its default weight and width.
+
+## How the two converters compare
+
+Both write the same format, with the same sizes, characters, kerning pairs and
+ink cut. The Python tool draws with FreeType and HarfBuzz. The website uses
+their Rust ports, `skrifa` and `harfrust`, in `tools/web-fonts`.
+
+The files are not byte for byte the same, because the ports differ from FreeType
+in small ways. Measured over every character of seven fonts at all three sizes,
+at least 99.5 percent of advances and 96.7 percent of glyph boxes are equal, and
+at most 1.5 percent of the ink moves. Kerning is equal. The two packs have
+different identities, so changing from one to the other makes books rebuild
+their page cache.
+
+To compare them on another font, build a pack with each and run:
+
+```sh
+cd tools/web-fonts
+cargo run --release --example build -- WEB.FNT Regular.ttf
+cargo run --release --example build -- --compare TOOL.FNT WEB.FNT
+```
 
 ## Developer compile-in path
 

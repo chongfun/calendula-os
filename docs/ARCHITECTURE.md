@@ -2538,10 +2538,30 @@ page takes files up to 100 MB and saves nothing for an opened book, so its place
 is gone once the page is closed. Sleep and wake keep the module running and put
 the page back, where the device restarts. Wi-Fi answers that the radio failed.
 
+### Converting a font
+
+`web/fonts.html` turns a visitor's TTF or OTF files into a `CUSTOM.FNT` pack.
+Its wasm module is `tools/web-fonts`, which no other page loads and which is
+fetched when the first font is chosen. The pack format and the choices in it
+are those of `tools/build_font_pack.py`, and a change to one needs the same
+change in the other. The tests hold the module to answers from that tool and
+read each pack with `proto::font_pack`.
+
+- `glyph.rs` shapes one character with `harfrust` and takes its outline from
+  `skrifa`, hinted for one bit to get the box and for gray to get the ink. These
+  are ports of the HarfBuzz and FreeType that the tool draws with
+- `raster.rs` counts coverage in FreeType's whole-number steps, because hinted
+  stems often sit exactly on the ink cut
+- `kerning.rs` reads the `kern` and GPOS pairs, and `pack.rs` lays out the file
+
+The faces are drawn one call at a time so the page can show progress. The font
+files stay in the module's memory. `docs/CUSTOM_FONTS.md` has measured
+differences from the Python tool.
+
 Build, check, and deploy:
 
 ```sh
-tools/build-web.sh _site          # page, books, and two wasm modules per board
+tools/build-web.sh _site          # pages, books, two wasm modules per board, the font converter
 python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
 tools/check.sh web-emulator       # fmt, clippy, and host tests for both modules, both boards
 ```

@@ -13,4 +13,5 @@ __pycache__/
 /web/x3_web_emulator.wasm
 /web/x4_web_reader.wasm
 /web/x3_web_reader.wasm
+/web/web_fonts.wasm
 /_site/

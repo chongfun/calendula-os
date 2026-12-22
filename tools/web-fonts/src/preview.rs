@@ -1,0 +1,72 @@
+//! A sample of a finished pack, read back through the firmware's own decoder.
+
+use proto::font_pack::{
+    font_pack_codepoint_index, FontPackFaceRecord, FontPackHeader, FONT_PACK_FACE_RECORD_BYTES,
+    FONT_PACK_METRIC_BYTES,
+};
+
+/// The width of an X4 page, so lines break about where a reader's would.
+pub const WIDTH: usize = 480;
+const MARGIN: i32 = 12;
+const PAPER: [u8; 4] = [238, 236, 226, 255];
+const INK: [u8; 4] = [22, 22, 20, 255];
+const SAMPLE: &str = "\u{201C}How quickly daft jumping zebras vex!\u{201D} It was 9:45, and \
+                      the fox had 1,206 reasons to go home: a caf\u{E9}, na\u{EF}ve hope, \
+                      and an old letter.";
+
+/// Draws the sample in one face of the pack, as RGBA rows of [`WIDTH`].
+pub fn draw(pack: &[u8], face: usize) -> Option<Vec<u8>> {
+    let header = FontPackHeader::decode(pack).ok()?;
+    let at = header.face_table_offset as usize + face * FONT_PACK_FACE_RECORD_BYTES;
+    let face = FontPackFaceRecord::decode(pack.get(at..)?).ok()?;
+    let metric = |letter: char| -> Option<&[u8]> {
+        let index = font_pack_codepoint_index(u16::try_from(u32::from(letter)).ok()?)?;
+        let at = face.metrics_offset as usize + index * FONT_PACK_METRIC_BYTES;
+        pack.get(at..at + FONT_PACK_METRIC_BYTES)
+    };
+    // In sixteenths of a pixel.
+    let advance = |letter| metric(letter).map_or(0, |m| i32::from(m[10]) | i32::from(m[11]) << 8);
+    let space = advance(' ');
+
+    let mut lines: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut x = 0;
+    for word in SAMPLE.split(' ') {
+        let width: i32 = word.chars().map(advance).sum();
+        if x > 0 && x + width > (WIDTH as i32 - 2 * MARGIN) * 16 {
+            lines.push(Vec::new());
+            x = 0;
+        }
+        lines.last_mut()?.push(word);
+        x += width + space;
+    }
+
+    let line_height = i32::from(face.line_height);
+    let height = lines.len() * usize::from(face.line_height) + 2 * MARGIN as usize;
+    let mut out = PAPER.repeat(WIDTH * height);
+    for (row, words) in lines.iter().enumerate() {
+        let baseline = MARGIN + row as i32 * line_height + i32::from(face.baseline);
+        let mut pen = MARGIN * 16;
+        for letter in words.join(" ").chars() {
+            let Some(m) = metric(letter) else { continue };
+            let bitmap =
+                face.bitmap_offset as usize + u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as usize;
+            let (width, rows) = (usize::from(m[6]), usize::from(m[7]));
+            let left = (pen + 8) / 16 + i32::from(m[8] as i8);
+            let top = baseline + i32::from(m[9] as i8);
+            for y in 0..rows {
+                for x in 0..width {
+                    let byte = pack.get(bitmap + y * width.div_ceil(8) + x / 8)?;
+                    let (px, py) = (left + x as i32, top + y as i32);
+                    let inside =
+                        (0..WIDTH as i32).contains(&px) && (0..height as i32).contains(&py);
+                    if inside && byte & (0x80 >> (x % 8)) != 0 {
+                        let at = (py as usize * WIDTH + px as usize) * 4;
+                        out[at..at + 4].copy_from_slice(&INK);
+                    }
+                }
+            }
+            pen += advance(letter);
+        }
+    }
+    Some(out)
+}
