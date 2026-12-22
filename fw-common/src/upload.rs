@@ -100,15 +100,47 @@ pub static UPLOAD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub enum UploadCommand {
     /// Write or delete a book. Answered on `UPLOAD_RESULTS`.
     Change(UploadBegin),
-    /// Read the browser's book list from `offset` into `buffer`. Answered on
-    /// `SHELF_PIECES`, which hands the buffer back. Needs no catalog to be
-    /// invalidated and no journal to be settled, so looking at the shelf
-    /// costs the next boot nothing.
+    /// Change something that is not a book, and so leaves the catalog as it
+    /// is. Answered on `UPLOAD_RESULTS`.
+    File(FileChange),
+    /// Read one of the browser's lists from `offset` into `buffer`. Answered
+    /// on `SHELF_PIECES`, which hands the buffer back. The catalog stays valid,
+    /// so the next boot does not have to rebuild it.
     List {
+        what: Listing,
         offset: u32,
         buffer: &'static mut [u8],
     },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    /// `len` bytes of font pack follow on `UPLOAD_CHUNKS`.
+    InstallFont {
+        len: u32,
+    },
+    RemoveFont,
+}
+
+impl FileChange {
+    /// Whether a body follows. Code that refuses the change must still take
+    /// the body off the channel.
+    pub fn has_body(self) -> bool {
+        matches!(self, Self::InstallFont { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    Books,
+    Font,
+}
+
+/// How a change ended. A refusal carries what the browser shows for it.
+pub type Outcome = Result<(), &'static str>;
+
+/// The refusal with nothing more useful to say.
+pub const FAILED: Outcome = Err("failed");
 
 /// The answer to [`UploadCommand::List`]: `None` when there is no list to
 /// read, or the card did not answer.
