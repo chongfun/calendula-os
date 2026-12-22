@@ -249,8 +249,7 @@ Current code status:
   credentials persist through StoreWifiCredentials into /READER/WIFI.BIN
   and the next session joins as a station. The join QR is encoded at
   render time by ui/src/join_qr.rs from the session PSK and this device's
-  PortalSsid, neither of which is a build-time constant;
-  tools/generate_qr.py bakes only the fixed portal-URL QR. Stack region
+  PortalSsid, neither of which is a build-time constant. Stack region
   after the portal: ~38.9 KB.
 - Browser EPUB upload validated end to end on hardware June 11 2026: a
   2.4 MB EPUB traveled browser -> Wi-Fi -> loaned buffers -> /BOOKS and

@@ -37,6 +37,7 @@ const PSK_ALPHABET: &[u8] = app_core::PSK_ALPHABET;
 // mint_portal_psk's 6-bit draws can only reach indexes 0..=63; a longer
 // alphabet would silently leave its tail characters unmintable.
 const _: () = assert!(PSK_ALPHABET.len() <= 64);
+const _: () = assert!(app_core::SHELF_TOKEN_ALPHABET.len() <= 64);
 
 /// Caller-supplied RX/TX byte buffers for a captive-portal UDP socket.
 /// Allocated from the Wi-Fi session's loaned heap by the chip crate so
@@ -134,20 +135,31 @@ impl ExtraUploadRoutes for NoExtraRoutes {
 /// firmware.bin — so it is drawn fresh here and travels only on the
 /// screen's QR. Six-bit rejection sampling keeps the draw uniform over
 /// the 55-character alphabet.
-pub fn mint_portal_psk(mut next_u32: impl FnMut() -> u32) -> app_core::PortalPsk {
-    let mut bytes = [0u8; app_core::PortalPsk::LEN];
+pub fn mint_portal_psk(next_u32: impl FnMut() -> u32) -> app_core::PortalPsk {
+    // Every byte was drawn from PSK_ALPHABET, so validation cannot fail.
+    app_core::PortalPsk::new(draw_secret(PSK_ALPHABET, next_u32)).expect("minted PSK must be valid")
+}
+
+/// Mints the token this serving session's address carries, drawn the way
+/// [`mint_portal_psk`] draws its password.
+pub fn mint_shelf_token(next_u32: impl FnMut() -> u32) -> app_core::ShelfToken {
+    app_core::ShelfToken::new(draw_secret(app_core::SHELF_TOKEN_ALPHABET, next_u32))
+        .expect("every byte was drawn from the token alphabet")
+}
+
+fn draw_secret<const N: usize>(alphabet: &[u8], mut next_u32: impl FnMut() -> u32) -> [u8; N] {
+    let mut bytes = [0u8; N];
     let mut filled = 0;
-    while filled < bytes.len() {
+    while filled < N {
         for byte in next_u32().to_le_bytes() {
             let draw = (byte & 0x3F) as usize;
-            if draw < PSK_ALPHABET.len() && filled < bytes.len() {
-                bytes[filled] = PSK_ALPHABET[draw];
+            if draw < alphabet.len() && filled < N {
+                bytes[filled] = alphabet[draw];
                 filled += 1;
             }
         }
     }
-    // Every byte was drawn from PSK_ALPHABET, so validation cannot fail.
-    app_core::PortalPsk::new(bytes).expect("minted PSK must be valid")
+    bytes
 }
 
 pub fn send_event(event: SyncEvent) {
@@ -284,7 +296,11 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"drop=document.getElementById('drop'),"##,
     r##"input=document.getElementById('files'),"##,
     r##"dash=' '+String.fromCharCode(8212)+' ',"##,
-    r##"pause=()=>new Promise(d=>setTimeout(d,800));"##,
+    r##"pause=()=>new Promise(d=>setTimeout(d,800)),"##,
+    // The session's secret is the first part of the address this page was
+    // opened at. Reading it from there keeps the page itself a constant and
+    // the secret out of a saved copy of it.
+    r##"base='/'+location.pathname.split('/')[1];"##,
     // The reader serves one connection at a time and listens again only
     // after closing the last connection, so every request waits its turn in
     // one queue with a pause between turns to let the reader return to accept.
@@ -298,7 +314,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"n.textContent=text}"##,
     r##"async function load(){let text=null;"##,
     r##"for(let i=0;i<10&&text===null;i++){try{"##,
-    r##"const r=await fetch('/list');if(r.ok)text=await r.text();}"##,
+    r##"const r=await fetch(base+'/list');if(r.ok)text=await r.text();}"##,
     r##"catch(e){}if(text===null)await pause()}"##,
     r##"if(text===null){shelf.textContent='';"##,
     r##"shelf.appendChild(row('— the card did not answer —'));return}"##,
@@ -313,7 +329,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"b.disabled=true;const token=Math.floor(Math.random()*1e9)+1;"##,
     r##"later(async()=>{let ok=false;const end=Date.now()+25000;"##,
     r##"for(let i=0;i<10&&Date.now()<end;i++){try{"##,
-    r##"const r=await fetch('/delete?name='+encodeURIComponent(open)+"##,
+    r##"const r=await fetch(base+'/delete?name='+encodeURIComponent(open)+"##,
     r##"(flag==='R'?'&root=1':'')+'&token='+token,{method:'POST'});"##,
     r##"ok=r.ok;break}"##,
     r##"catch(e){if(i<9&&Date.now()<end)await pause()}}"##,
@@ -329,7 +345,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     // discarded, and one stored but unanswered is replaced by its own bytes.
     r##"later(()=>new Promise(done=>{let tries=0;function go(){"##,
     r##"const xhr=new XMLHttpRequest();let sent=false;"##,
-    r##"xhr.open('POST','/upload?name='+encodeURIComponent(f.name));"##,
+    r##"xhr.open('POST',base+'/upload?name='+encodeURIComponent(f.name));"##,
     r##"xhr.upload.onprogress=e=>{if(e.loaded>0)sent=true;"##,
     r##"if(e.lengthComputable)bar.value=e.loaded/e.total};"##,
     r##"xhr.onloadend=()=>{if(xhr.status===0&&!sent&&++tries<10){setTimeout(go,800);return}"##,
@@ -347,6 +363,18 @@ pub const UPLOAD_PAGE: &str = concat!(
     // first turn: a book dropped while the card is still being read waits.
     r##"later(load);"##,
     r##"</script></body></html>"##,
+);
+
+/// The answer to any request without this session's token. It says the same
+/// whatever was wrong, and points a person who typed only the IP address at
+/// the rest of it.
+const REFUSED_PAGE: &str = concat!(
+    "<!doctype html><html lang=en><head><meta charset=utf-8>",
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\">",
+    "<title>CalendulaOS</title></head><body>",
+    "<h1>Page not found</h1>",
+    "<p>Open the full address shown on the reader's Wireless screen, ",
+    "or scan the code there.</p></body></html>",
 );
 
 /// Ensure an active SD upload session is ready, coordinating with any session
@@ -377,16 +405,19 @@ pub async fn ensure_upload_session(browser_activity: &mut Option<Instant>) {
 pub async fn serve_uploads(
     stack: Stack<'static>,
     buffers: UploadServerBuffers,
+    token: app_core::ShelfToken,
     hooks: WifiServerHooks,
 ) -> ! {
-    serve_uploads_with_routes(stack, buffers, hooks, NoExtraRoutes).await
+    serve_uploads_with_routes(stack, buffers, token, hooks, NoExtraRoutes).await
 }
 
 /// Serve the browser book-shelf HTTP server on port 80, allowing optional
-/// build-specific routes to run ahead of the built-in shelf routes.
+/// build-specific routes to run ahead of the built-in shelf routes. Every
+/// route, those included, answers only under `/<token>`.
 pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     stack: Stack<'static>,
     buffers: UploadServerBuffers,
+    token: app_core::ShelfToken,
     hooks: WifiServerHooks,
     mut extra_routes: R,
 ) -> ! {
@@ -453,6 +484,23 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             socket.close();
             continue;
         };
+        // Ahead of everything else, so a refused request can neither open a
+        // card session nor keep the reader awake. The routes below then see
+        // the path that follows the token, with its query in place. An
+        // unread body goes with the connection: nothing has been handed to
+        // the card writer yet, so there is nothing to drain.
+        let full_path_at = method_len + 1;
+        let Some(prefix) = request_buf
+            .get(full_path_at..full_path_at + path_len)
+            .and_then(|path| token.strip_path_prefix(path))
+        else {
+            let _ = write_http_response(&mut socket, "404 Not Found", REFUSED_PAGE).await;
+            socket.close();
+            let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
+            continue;
+        };
+        let path_at = full_path_at + prefix;
+        let path_len = path_len - prefix;
         note_browser_activity(&mut browser_activity);
         // A sleep-ended session may have died while this server was idle
         // (or between requests): consume the interrupt now so this request
@@ -462,7 +510,6 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         }
         // Reborrow the pieces by index so the buffer stays usable for the
         // body bytes that arrived with the headers.
-        let path_at = method_len + 1;
         let is_post = request_buf.get(..method_len).is_some_and(|m| m == b"POST");
 
         let handled_extra = if let Some(path_mut) = request_buf.get_mut(path_at..path_at + path_len)
@@ -1137,6 +1184,32 @@ mod tests {
         assert_eq!(psk.as_str().len(), app_core::PortalPsk::LEN);
         for b in psk.as_str().bytes() {
             assert!(PSK_ALPHABET.contains(&b));
+        }
+    }
+
+    #[test]
+    fn mint_shelf_token_draws_only_from_its_alphabet() {
+        let mut state = 0x3F3F_3F00u32;
+        let token = mint_shelf_token(|| {
+            let out = state;
+            state = state.wrapping_add(0x0102_0304);
+            out
+        });
+        assert_eq!(token.as_str().len(), app_core::ShelfToken::LEN);
+        for byte in token.as_str().bytes() {
+            assert!(app_core::SHELF_TOKEN_ALPHABET.contains(&byte));
+        }
+    }
+
+    #[test]
+    fn every_request_the_page_makes_carries_the_token() {
+        // A route the page asks for at the root would be refused.
+        for bare in ["fetch('/", "'POST','/"] {
+            assert!(!UPLOAD_PAGE.contains(bare), "{bare}");
+        }
+        for route in ["/list'", "/delete?name='", "/upload?name='"] {
+            let route = std::format!("base+'{route}");
+            assert!(UPLOAD_PAGE.contains(&route), "{route}");
         }
     }
 }

@@ -608,7 +608,10 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
             app_core::PortalPsk::EMULATOR_DEMO,
             app_core::PortalSsid::EMULATOR_DEMO,
         )),
-        "Serving" | "serving" => Ok(SyncEvent::Serving(step.ip.unwrap_or([192, 168, 0, 233]))),
+        "Serving" | "serving" => Ok(SyncEvent::Serving(
+            step.ip.unwrap_or([192, 168, 0, 233]),
+            app_core::ShelfToken::DEMO,
+        )),
         "NetworkSaved" | "network-saved" => Ok(SyncEvent::NetworkSaved(
             app_core::WifiSsid::new(step.ssid.as_deref().unwrap_or("HOME-WIFI"))
                 .ok_or_else(|| "bad ssid".to_string())?,
@@ -647,7 +650,7 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::Connecting => "connecting",
         SyncStatus::Connected(_) => "connected",
         SyncStatus::PortalUp(..) => "portal-up",
-        SyncStatus::Serving(_) => "serving",
+        SyncStatus::Serving(..) => "serving",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",
     }

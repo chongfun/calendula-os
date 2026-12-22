@@ -4,7 +4,7 @@
 pub use app_core::LibraryMenu;
 #[cfg(feature = "touch-ui")]
 pub use app_core::UiInputModel;
-use app_core::{PortalPsk, PortalSsid};
+use app_core::{PortalPsk, PortalSsid, ShelfToken};
 
 pub mod app_render;
 pub mod custom_font;
@@ -17,7 +17,6 @@ pub mod hit_map {
 pub mod icons;
 pub mod join_qr;
 pub mod layout;
-pub mod qr_generated;
 pub mod reading;
 pub mod render;
 #[cfg(feature = "touch-ui")]
@@ -70,7 +69,7 @@ pub enum UiSyncStatus {
     /// rather than raw bytes so its redacted `Debug` keeps the live
     /// password out of any formatted UI state.
     PortalUp(PortalPsk, PortalSsid),
-    Serving([u8; 4]),
+    Serving([u8; 4], ShelfToken),
     CredentialsSaved,
     Error(&'static str),
 }

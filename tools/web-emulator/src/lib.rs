@@ -591,7 +591,10 @@ impl WebEmulator {
                 ));
                 self.ops.push((
                     now + 2600.0,
-                    Op::Sync(SyncEvent::Serving([192, 168, 1, 27])),
+                    Op::Sync(SyncEvent::Serving(
+                        [192, 168, 1, 27],
+                        app_core::ShelfToken::DEMO,
+                    )),
                 ));
             } else {
                 // No saved network: the onboarding hotspot comes up (with

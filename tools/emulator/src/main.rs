@@ -3068,12 +3068,18 @@ mod tests {
         emu.input(Button::Previous);
         assert_eq!(emu.state.view, app_core::AppView::Wireless);
         emu.input(Button::Confirm);
-        emu.sync_event(app_core::SyncEvent::Serving([192, 168, 0, 233]));
+        emu.sync_event(app_core::SyncEvent::Serving(
+            [192, 168, 0, 233],
+            app_core::ShelfToken::DEMO,
+        ));
 
         emu.input(Button::Power);
         assert_eq!(emu.state.sync_status, app_core::SyncStatus::Idle);
         // Late events while asleep are dropped without panic or mutating status.
-        emu.sync_event(app_core::SyncEvent::Serving([192, 168, 0, 233]));
+        emu.sync_event(app_core::SyncEvent::Serving(
+            [192, 168, 0, 233],
+            app_core::ShelfToken::DEMO,
+        ));
         assert_eq!(emu.state.sync_status, app_core::SyncStatus::Idle);
 
         emu.input(Button::Power);

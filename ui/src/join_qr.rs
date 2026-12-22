@@ -1,8 +1,9 @@
-//! Runtime encoder for the onboarding hotspot's join QR.
+//! Runtime encoders for the Wireless screen's two QR codes: the onboarding
+//! hotspot's join code, and the address of the book shelf.
 //!
 //! The hotspot's WPA2 PSK is minted per portal session on the device, so
-//! the join code cannot be a build-time constant the way `qr_generated`'s
-//! portal-URL QR is: the `WIFI:T:WPA;S:<ssid>;P:<psk>;;` payload is
+//! the join code cannot be a build-time constant, and neither can an address
+//! with a token in it. The `WIFI:T:WPA;S:<ssid>;P:<psk>;;` payload is
 //! assembled and encoded when the sync-portal screen renders, which is
 //! not latency-sensitive. Encoding is Nayuki's qrcodegen in its no-heap
 //! port (`qrcodegen-no-heap`, MIT) — `no_std`, caller-provided buffers —
@@ -34,9 +35,27 @@ pub fn encode<'a>(
     temp: &mut [u8; BUFFER_LEN],
     out: &'a mut [u8; BUFFER_LEN],
 ) -> Option<QrCode<'a>> {
+    encode_parts(&["WIFI:T:WPA;S:", ssid, ";P:", psk, ";;"], temp, out)
+}
+
+/// Encodes the shelf's address, already spelled as `<ip>/<token>`. The
+/// longest is 29 bytes with its scheme, which version 3 holds at EC level M.
+pub fn encode_shelf_url<'a>(
+    address: &str,
+    temp: &mut [u8; BUFFER_LEN],
+    out: &'a mut [u8; BUFFER_LEN],
+) -> Option<QrCode<'a>> {
+    encode_parts(&["http://", address], temp, out)
+}
+
+fn encode_parts<'a>(
+    parts: &[&str],
+    temp: &mut [u8; BUFFER_LEN],
+    out: &'a mut [u8; BUFFER_LEN],
+) -> Option<QrCode<'a>> {
     let mut payload = [0u8; 64];
     let mut len = 0;
-    for part in ["WIFI:T:WPA;S:", ssid, ";P:", psk, ";;"] {
+    for part in parts {
         let bytes = part.as_bytes();
         if len + bytes.len() > payload.len() {
             return None;

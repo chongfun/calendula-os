@@ -221,7 +221,13 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
 
     let stack = session.stack;
     esp_println::println!("upload: serving at {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
-    send_event(SyncEvent::Serving(ip));
+    // Minted once per session and kept in RAM only; the reset ends it.
+    // The power-cut campaign's host script cannot read the screen.
+    #[cfg(feature = "powercut-selftest")]
+    let token = app_core::ShelfToken::DEMO;
+    #[cfg(not(feature = "powercut-selftest"))]
+    let token = wifi_server::mint_shelf_token(|| rng.random());
+    send_event(SyncEvent::Serving(ip, token));
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,
@@ -237,9 +243,10 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         heap_stats: || (esp_alloc::HEAP.used(), esp_alloc::HEAP.free()),
     };
     #[cfg(feature = "powercut-selftest")]
-    let server = wifi_server::serve_uploads_with_routes(stack, buffers, hooks, PowercutRoutes);
+    let server =
+        wifi_server::serve_uploads_with_routes(stack, buffers, token, hooks, PowercutRoutes);
     #[cfg(not(feature = "powercut-selftest"))]
-    let server = wifi_server::serve_uploads(stack, buffers, hooks);
+    let server = wifi_server::serve_uploads(stack, buffers, token, hooks);
     select(exit_after_uploads(reset_now), server).await;
     unreachable!()
 }

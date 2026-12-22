@@ -28,11 +28,11 @@ use esp_radio::wifi::{
     WifiController,
 };
 use fw_common::wifi_server::{
-    exit_after_uploads, mint_portal_psk, park_until_exit, persist_frontlight_before_exit,
-    push_network_option, record_ap_hint, send_event, serve_captive_dhcp, serve_captive_dns,
-    serve_onboarding_http, serve_uploads, PortalHttpBuffers, SyncUdpBuffers, UploadServerBuffers,
-    WifiServerHooks, DHCP_UDP_BUF_LEN, DNS_UDP_BUF_LEN, PORTAL_IP, PORTAL_SUBNET_PREFIX,
-    UPLOAD_STAGING_BUF_LEN,
+    exit_after_uploads, mint_portal_psk, mint_shelf_token, park_until_exit,
+    persist_frontlight_before_exit, push_network_option, record_ap_hint, send_event,
+    serve_captive_dhcp, serve_captive_dns, serve_onboarding_http, serve_uploads, PortalHttpBuffers,
+    SyncUdpBuffers, UploadServerBuffers, WifiServerHooks, DHCP_UDP_BUF_LEN, DNS_UDP_BUF_LEN,
+    PORTAL_IP, PORTAL_SUBNET_PREFIX, UPLOAD_STAGING_BUF_LEN,
 };
 use fw_common::{
     StorageCommand, SyncCommand, SyncEvent, STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS,
@@ -221,7 +221,9 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
 
     let stack = session.stack;
     esp_println::println!("upload: serving at {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
-    send_event(SyncEvent::Serving(ip));
+    // Minted once per session and kept in RAM only; the reset ends it.
+    let token = mint_shelf_token(|| rng.random());
+    send_event(SyncEvent::Serving(ip, token));
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,
@@ -238,7 +240,7 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     };
     select(
         exit_after_uploads(reset_now),
-        serve_uploads(stack, buffers, hooks),
+        serve_uploads(stack, buffers, token, hooks),
     )
     .await;
     unreachable!()
