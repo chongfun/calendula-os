@@ -205,55 +205,69 @@ fn glass(device: &mut Device) -> Vec<u8> {
     glass_with(device, &mut GlyphCache::new())
 }
 
-/// [`glass`], with the glyphs `glyphs` already holds.
+/// [`glass`], with the glyphs `glyphs` already holds and the device's metric cache.
 fn glass_with(device: &mut Device, glyphs: &mut GlyphCache) -> Vec<u8> {
-    use storage::card::Card as _;
     let request = device.frame().expect("a frame is up");
-    let store = &*device.store;
-    let metrics = &mut *device.metrics;
+    glass_with_caches(
+        &mut device.card,
+        &device.store,
+        request,
+        &mut device.metrics,
+        glyphs,
+    )
+}
+
+/// Draw `request` as the display task draws a card page, reusing `metrics`
+/// and `glyphs` directly.
+fn glass_with_caches(
+    card: &mut support::SessionCard,
+    store: &reader_cache::store::ReaderStore,
+    request: app_core::RenderRequest,
+    metrics: &mut storage::custom_font::MetricCache,
+    glyphs: &mut GlyphCache,
+) -> Vec<u8> {
+    use storage::card::Card as _;
     let custom = storage::views::custom_face_on_card(request, store);
     let mut fb = Framebuffer::new();
     let mut band = [0u8; 4096];
-    device
-        .card
-        .with_root(|root| {
-            if custom {
-                // The page render falls back to the built-in face when the
-                // SD face cannot draw, which would hide a broken draw here.
-                let page = reader_cache::layout::ReaderPagePlan::new(store, request.page).page();
-                let mut scratch = Framebuffer::new();
-                scratch.set_frame(ui::app_render::fb_frame(request.orientation));
-                assert_eq!(
-                    storage::custom_font::draw_reading_page_body(
-                        root,
-                        &mut scratch,
-                        store,
-                        metrics,
-                        glyphs,
-                        page,
-                        &mut || true,
-                        |_, _| {},
-                    ),
-                    DrawOutcome::Complete,
-                    "the SD face draws the page itself"
-                );
-            }
-            let fonts = FontCaches {
-                metrics,
-                glyphs: Some(glyphs),
-            };
-            storage::views::render_reader_from_root(
-                &mut fb,
-                request,
-                store,
-                fonts,
-                root,
-                &mut band,
-                custom,
-                || 0,
+    card.with_root(|root| {
+        if custom {
+            // The page render falls back to the built-in face when the
+            // SD face cannot draw, which would hide a broken draw here.
+            let page = reader_cache::layout::ReaderPagePlan::new(store, request.page).page();
+            let mut scratch = Framebuffer::new();
+            scratch.set_frame(ui::app_render::fb_frame(request.orientation));
+            assert_eq!(
+                storage::custom_font::draw_reading_page_body(
+                    root,
+                    &mut scratch,
+                    store,
+                    metrics,
+                    glyphs,
+                    page,
+                    &mut || true,
+                    |_, _| {},
+                ),
+                DrawOutcome::Complete,
+                "the SD face draws the page itself"
             );
-        })
-        .expect("card root");
+        }
+        let fonts = FontCaches {
+            metrics,
+            glyphs: Some(glyphs),
+        };
+        storage::views::render_reader_from_root(
+            &mut fb,
+            request,
+            store,
+            fonts,
+            root,
+            &mut band,
+            custom,
+            || 0,
+        );
+    })
+    .expect("card root");
     fb.bytes().to_vec()
 }
 
@@ -265,20 +279,37 @@ fn ahead(
     glyphs: &mut GlyphCache,
     go_on: impl FnMut() -> bool,
 ) -> Option<Vec<u8>> {
-    use storage::card::Card as _;
     let request = device.frame().expect("a frame is up");
-    let store = &*device.store;
+    ahead_with_caches(
+        &mut device.card,
+        &device.store,
+        request,
+        &mut device.metrics,
+        glyphs,
+        go_on,
+    )
+}
+
+/// [`ahead`], reusing `metrics` and `glyphs` directly.
+fn ahead_with_caches(
+    card: &mut support::SessionCard,
+    store: &reader_cache::store::ReaderStore,
+    request: app_core::RenderRequest,
+    metrics: &mut storage::custom_font::MetricCache,
+    glyphs: &mut GlyphCache,
+    go_on: impl FnMut() -> bool,
+) -> Option<Vec<u8>> {
+    use storage::card::Card as _;
     assert!(
         storage::views::page_can_be_staged(request, store),
         "a text page in the SD face is staged"
     );
     let fonts = FontCaches {
-        metrics: &mut device.metrics,
+        metrics,
         glyphs: Some(glyphs),
     };
     let mut fb = Framebuffer::new();
-    let finished = device
-        .card
+    let finished = card
         .with_root(|root| {
             storage::views::render_reader_from_root_while(
                 &mut fb,
@@ -627,7 +658,7 @@ fn a_failed_kerning_read_during_draw_fails_instead_of_completing() {
     use storage::card::Card as _;
 
     let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0012, true);
-    let card = card_with(Some(pack));
+    let card = card_with(Some(pack.clone()));
     let mut device = reading_in_pack(&card);
     let request = device.frame().expect("a frame is up");
     let store = &*device.store;
@@ -672,6 +703,18 @@ fn a_failed_kerning_read_during_draw_fails_instead_of_completing() {
     );
 
     // Search for the read that loads the kerning table while metrics are warm.
+    let pack_start = device
+        .card
+        .disk
+        .find_aligned_bytes(&pack)
+        .expect("CUSTOM.FNT lies contiguously on the freshly formatted card");
+    let kerning_len = (regular.kerning_count as usize)
+        .min(proto::font_pack::FONT_PACK_MAX_KERNING_PAIRS)
+        * proto::font_pack::FONT_PACK_KERNING_BYTES;
+    assert!(kerning_len > 0, "regular face must carry kerning pairs");
+    let kerning_start = pack_start + regular.kerning_offset as usize;
+    let kerning_end = kerning_start + kerning_len;
+
     let identity = store.custom_font_identity();
     let mut saw_kerning_failure = false;
     for fault_at in 0..64 {
@@ -694,11 +737,20 @@ fn a_failed_kerning_read_during_draw_fails_instead_of_completing() {
             })
         };
         let consumed = !device.card.disk.read_refusal_armed();
+        let refused_blocks = device.card.disk.last_refused_read_blocks();
         device.card.disk.refuse_read_in(None);
         let Ok(outcome) = draw_result else {
             continue;
         };
+        let overlaps_kerning = |blocks: Option<(u32, u32)>| {
+            blocks.is_some_and(|(start, count)| {
+                let read_start = start as usize * 512;
+                let read_end = read_start + count as usize * 512;
+                read_start < kerning_end && read_end > kerning_start
+            })
+        };
         if consumed
+            && overlaps_kerning(refused_blocks)
             && metrics
                 .kerning(identity, regular, b'A' as u16, b'V' as u16)
                 .is_none()
@@ -709,8 +761,26 @@ fn a_failed_kerning_read_during_draw_fails_instead_of_completing() {
                 "fault at read {fault_at} during cold kerning load must fail the draw"
             );
             device.card.disk.refuse_read_in(Some(fault_at));
-            let staged = ahead(&mut device, &mut GlyphCache::new(), || true);
+            let staged = ahead_with_caches(
+                &mut device.card,
+                &device.store,
+                request,
+                &mut metrics,
+                &mut GlyphCache::new(),
+                || true,
+            );
+            let staged_refused = device.card.disk.last_refused_read_blocks();
             device.card.disk.refuse_read_in(None);
+            assert!(
+                overlaps_kerning(staged_refused),
+                "staging fault at read {fault_at} must also refuse a kerning-table read"
+            );
+            assert!(
+                metrics
+                    .kerning(identity, regular, b'A' as u16, b'V' as u16)
+                    .is_none(),
+                "failed kerning load during staging must leave the table unloaded"
+            );
             assert!(
                 staged.is_none(),
                 "a kerning read failure must not stage a degraded frame"
@@ -772,7 +842,13 @@ fn a_press_cancels_cold_metric_and_kerning_loads_within_one_read() {
             "cold draw must stop at the first refused ask (stop_at={stop_at})"
         );
         // Drawing again with the same caches must recover the exact frame.
-        let recovered = glass_with(&mut device, &mut glyphs);
+        let recovered = glass_with_caches(
+            &mut device.card,
+            &device.store,
+            request,
+            &mut metrics,
+            &mut glyphs,
+        );
         assert_eq!(
             differing_pixels(&recovered, &fresh),
             0,
