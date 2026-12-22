@@ -5271,13 +5271,14 @@ impl CustomLineInkCursor {
         T: TimeSource,
     {
         let mut previous = self.previous;
+        let start_style = self.style;
         let ok = crate::custom_font::for_each_metric(
             root,
             library,
             metrics,
             self.settings.size,
             self.settings.weight,
-            self.style,
+            start_style,
             text,
             &mut previous,
             |style, glyph| {
@@ -5285,6 +5286,22 @@ impl CustomLineInkCursor {
                 self.push_glyph(glyph);
             },
         );
+        // `for_each_metric` invokes the callback only for visible glyphs, so
+        // a marker-only or marker-ending chunk leaves `self.style` behind.
+        // Mirror `StyledInkCursor::push_str` so subsequent calls use the
+        // marker's style (and `previous` was already cleared by `took_marker`).
+        if text.contains(display::font::STYLE_MARKER) {
+            let mut style = start_style;
+            let mut chars = text.chars();
+            while let Some(ch) = chars.next() {
+                if ch == display::font::STYLE_MARKER {
+                    if let Some(code) = chars.next() {
+                        style = display::font::style_from_marker_code(code).unwrap_or(style);
+                    }
+                }
+            }
+            self.style = style;
+        }
         self.previous = previous;
         ok
     }

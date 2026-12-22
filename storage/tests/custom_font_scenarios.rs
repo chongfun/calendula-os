@@ -1089,3 +1089,56 @@ fn soft_hyphen_split_includes_kerning_into_hyphen() {
         "hyphenated line width {width}px must fit within line limit {limit}px"
     );
 }
+
+/// When a soft-hyphenated word begins with a style change (with or without a
+/// preceding space), the split-word head fit checks must measure the head in
+/// the new style so SD-font line breaks match the built-in face.
+#[test]
+fn soft_hyphen_split_after_style_change_uses_new_style() {
+    let mut long_word = String::new();
+    for i in 0..24 {
+        if i > 0 {
+            long_word.push('\u{00AD}');
+        }
+        long_word.push_str("WW");
+    }
+    let mut text = String::new();
+    for p in 0..16 {
+        let prefix = "word ".repeat(3 + (p % 7));
+        let sep = if p % 2 == 0 { "" } else { " " };
+        text.push_str("<p>");
+        text.push_str(&prefix);
+        text.push_str("lead");
+        text.push_str(sep);
+        text.push_str("<strong>");
+        text.push_str(&long_word);
+        text.push_str("</strong></p>");
+    }
+    let epub = epub_with_body("StyledSoftHyphen", &text, 52);
+
+    let built_in_card = Card::blank();
+    built_in_card.put(&format!("BOOKS/{BOOK}"), &epub);
+    let kerned_card = Card::blank();
+    kerned_card.put(&format!("BOOKS/{BOOK}"), &epub);
+    kerned_card.make_short_folder("READER");
+    kerned_card.make_short_folder("READER/FONTS");
+    kerned_card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &literata_pack("Literata Pack", 0x4B45_524E_4544_0017, true),
+    );
+
+    let want = read(&built_in_card, FontFamily::Literata, Alignment::Left);
+    let got = read(&kerned_card, FontFamily::Custom, Alignment::Left);
+    assert!(
+        want.iter()
+            .flat_map(|(lines, _)| lines)
+            .any(|line| line.contains(display::font::STYLE_MARKER) && line.ends_with('-')),
+        "fixture must exercise a style-changed soft-hyphen split ending in '-'"
+    );
+    for (page, ((want_lines, _), (got_lines, _))) in want.iter().zip(&got).enumerate() {
+        assert_eq!(
+            got_lines, want_lines,
+            "page {page}: style-changed soft-hyphen splits must match built-in Literata"
+        );
+    }
+}
