@@ -60,6 +60,12 @@ impl DhcpServer {
         0
     }
 
+    /// Whether `reply`, encoded by [`Self::handle`], gives a device its
+    /// address for good: it has joined.
+    pub fn grants_lease(reply: &[u8]) -> bool {
+        option_value(reply.get(DHCP_OPTIONS_AT..).unwrap_or(&[]), 53) == Some(&[DHCP_ACK])
+    }
+
     /// Handles one received UDP payload from port 67. Returns the reply
     /// length when the packet warrants a broadcast reply from `out`.
     pub fn handle(&mut self, request: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -219,6 +225,38 @@ pub fn dns_answer(query: &[u8], portal_ip: [u8; 4], out: &mut [u8]) -> Option<us
 // HTTP request side
 // ------------------------------------------------------------------
 
+/// What Apple's devices expect of a network that reaches the internet.
+pub const APPLE_ONLINE_PAGE: &str =
+    "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
+
+/// Answers a phone's check for a sign-in page on the book hotspot. An iPhone
+/// leaves the network if the sheet closes before the check succeeds, so the
+/// check passes once the sheet has loaded the reader's note.
+#[derive(Default)]
+pub struct SignInCheck {
+    note_shown: bool,
+}
+
+impl SignInCheck {
+    pub const fn new() -> Self {
+        Self { note_shown: false }
+    }
+
+    /// Whether to answer this request with [`APPLE_ONLINE_PAGE`] rather than
+    /// the note. `head` is the raw request line and headers.
+    pub fn passes(&mut self, head: &[u8]) -> bool {
+        const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
+        if head
+            .windows(APPLE_CHECK.len())
+            .any(|window| window == APPLE_CHECK)
+        {
+            return self.note_shown;
+        }
+        self.note_shown = true;
+        false
+    }
+}
+
 pub struct HttpRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -361,6 +399,40 @@ mod tests {
         packet.extend_from_slice(extra);
         packet.push(255);
         packet
+    }
+
+    #[test]
+    fn an_iphones_check_passes_only_after_its_sheet_has_the_note() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let mut sign_in = SignInCheck::new();
+        assert!(!sign_in.passes(check));
+        assert!(!sign_in.passes(check), "asked again before the sheet opens");
+        assert!(!sign_in.passes(sheet));
+        assert!(sign_in.passes(check));
+        assert!(!sign_in.passes(sheet), "the note stays readable");
+    }
+
+    #[test]
+    fn a_device_has_joined_once_its_address_is_confirmed() {
+        let mut server = DhcpServer::new([192, 168, 4, 1]);
+        let mut out = [0u8; DHCP_REPLY_LEN];
+        let mut request = [0u8; 300];
+        request[0] = BOOTREQUEST;
+        request[236..240].copy_from_slice(&DHCP_MAGIC);
+        let options = |kind, ip: u8| [53, 1, kind, 50, 4, 192, 168, 4, ip, 255];
+        for (kind, ip, joined) in [
+            (DHCP_DISCOVER, 2, false),
+            (DHCP_REQUEST, 9, false),
+            (DHCP_REQUEST, 2, true),
+        ] {
+            request[240..250].copy_from_slice(&options(kind, ip));
+            let len = server.handle(&request, &mut out).unwrap();
+            assert_eq!(DhcpServer::grants_lease(&out[..len]), joined, "{kind} {ip}");
+        }
+        assert!(!DhcpServer::grants_lease(&[]));
+        assert!(!DhcpServer::grants_lease(&out[..241]));
     }
 
     #[test]

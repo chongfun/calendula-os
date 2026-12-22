@@ -1,0 +1,18 @@
+# Next on the Wireless screen raises the book hotspot instead of joining the
+# saved network. The join code stays up until a phone has an address.
+
+[[steps]]
+sync = "NetworkSaved"
+
+[[steps]]
+button = "Previous"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+sync = "HotspotUp"
+
+[expect]
+view = "Wireless"
+sync_status = "hotspot-up"

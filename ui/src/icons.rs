@@ -66,6 +66,7 @@ pub fn icon_for_label(label: &str) -> &'static Icon {
         "change" => &PENCIL,
         "connect" | "done" | "select" => &CHECK,
         "forget" => &TRASH,
+        "hotspot" => &MAST,
         "set up" => &PLUS,
         "again" => &REFRESH,
         _ => &HELP,
@@ -413,6 +414,35 @@ static TRASH: Icon = icon([
     "                        ",
 ]);
 
+/// A mast sending both ways: the reader as its own network.
+#[rustfmt::skip]
+static MAST: Icon = icon([
+    "                        ",
+    "                        ",
+    "    ##            ##    ",
+    "   ##              ##   ",
+    "  ###  #        #  ###  ",
+    "  ##   ##      ##   ##  ",
+    "  ##  ##        ##  ##  ",
+    "  #   ##  ####  ##   #  ",
+    " ##   #   ####   #   ## ",
+    " ##   #   ####   #   ## ",
+    "  #   ##  ####  ##   #  ",
+    "  ##  ##   ##   ##  ##  ",
+    "  ##   ##  ##  ##   ##  ",
+    "  ###  #   ##   #  ###  ",
+    "   ##      ##      ##   ",
+    "    ##     ##     ##    ",
+    "           ##           ",
+    "           ##           ",
+    "           ##           ",
+    "        ########        ",
+    "        ########        ",
+    "                        ",
+    "                        ",
+    "                        ",
+]);
+
 #[rustfmt::skip]
 static PLUS: Icon = icon([
     "                        ",
@@ -508,7 +538,7 @@ mod tests {
     fn every_strip_label_has_its_own_glyph() {
         for label in [
             "again", "cancel", "change", "close", "connect", "contents", "continue", "done",
-            "forget", "home", "library", "next", "open", "previous", "select", "set up",
+            "forget", "home", "hotspot", "library", "next", "open", "previous", "select", "set up",
             "settings", "up", "wireless",
         ] {
             assert!(!core::ptr::eq(icon_for_label(label), &HELP), "{label}");
