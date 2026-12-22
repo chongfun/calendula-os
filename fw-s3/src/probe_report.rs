@@ -2,17 +2,19 @@
 
 use crate::board::BoardProbe;
 use core::fmt::Write as _;
-use embedded_sdmmc::Mode;
-use storage::card::Card;
+use embedded_sdmmc::{BlockDevice, Mode};
+use storage::card::Root;
 use storage::library_sd::{open_or_make_dir, CATALOG_ROOT_DIR};
 
 const REPORT_FILE: &str = "PROBE.TXT";
 const REPORT_BYTES: usize = 640;
 
-pub(crate) fn write<C: Card>(card: &mut C, diag: &BoardProbe) {
+/// Write the report in the caller's session.
+#[inline(never)]
+pub(crate) fn write<D: BlockDevice>(root: &Root<'_, D>, diag: &BoardProbe) {
     let mut text = heapless::String::<REPORT_BYTES>::new();
     render(&mut text, diag);
-    let written = card.with_root(|root| {
+    let written = (|| {
         let shelf = upload_store::library::open_library_root(root).map_err(|_| ())?;
         upload_store::reclaim::recover(root, shelf.as_ref()).map_err(|_| ())?;
         drop(shelf);
@@ -22,11 +24,10 @@ pub(crate) fn write<C: Card>(card: &mut C, diag: &BoardProbe) {
             .map_err(|_| ())?;
         file.write(text.as_bytes()).map_err(|_| ())?;
         file.close().map_err(|_| ())
-    });
+    })();
     match written {
-        Ok(Ok(())) => esp_println::println!("probe: wrote {}/{}", CATALOG_ROOT_DIR, REPORT_FILE),
-        Ok(Err(())) => esp_println::println!("probe: report write failed"),
-        Err(error) => esp_println::println!("probe: report skipped: {:?}", error),
+        Ok(()) => esp_println::println!("probe: wrote {}/{}", CATALOG_ROOT_DIR, REPORT_FILE),
+        Err(()) => esp_println::println!("probe: report write failed"),
     }
 }
 

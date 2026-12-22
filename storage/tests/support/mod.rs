@@ -577,6 +577,7 @@ impl Card {
     pub fn for_storage(&self) -> SessionCard {
         SessionCard {
             disk: self.disk.clone(),
+            sessions: 0,
             progress: ProgressLog::default(),
             refuse_read_after_mount: None,
         }
@@ -1643,6 +1644,16 @@ impl Device {
     pub fn wake_queued_only(card: &Card) -> Device {
         let mut device = Device::power_on(card);
         device.run_queued();
+        device
+    }
+
+    /// As [`Self::wake`], with a card that refuses the first mount.
+    pub fn wake_refusing_one_mount(card: &Card) -> Device {
+        let mut device = Device::power_on(card);
+        device.card.disk.refuse_next_reads(1);
+        device.run_queued();
+        assert!(!device.saw(|event| matches!(event, LibraryEvent::Restored { .. })));
+        device.settle();
         device
     }
 
