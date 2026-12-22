@@ -159,6 +159,7 @@ jobs:
         with:
           workspaces: |
             tools/web-emulator -> target
+            tools/web-reader -> target
           cache-bin: "false"
       # Its own cargo workspace, like tools/emulator: the fmt, clippy, and
       # test jobs above never reach it, and the Pages build only proves it
