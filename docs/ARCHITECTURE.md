@@ -366,7 +366,8 @@ the single SPI owner, so display refresh and SD transactions cannot overlap, but
 the user-facing view is always drawn from the latest already-owned snapshot.
 SD/FAT access goes through an SD session: the board I/O task deselects the
 display, clocks the bus down for the card (400 kHz identification with wake
-clocks, then 25 MHz data), opens the FAT root, performs one storage action,
+clocks, then 25 MHz data), opens the FAT root, performs one storage action or a
+short run of them (`storage::card::in_one_session`),
 clocks two idle bytes with both chip selects high so the card can go idle, and
 restores the panel's display SPI clock before returning to EPD work. The card stays powered
 between sessions while the device is awake, so only the first session runs the
@@ -1811,6 +1812,21 @@ directories while leaving the durable state files intact. Files renders the curr
 snapshot immediately. It may show “Library unavailable” before any successful
 cache/scan, and “No books found” only after a completed scan proves the card
 has no EPUBs.
+
+A wake opens one card session (`StorageTask::boot`). It applies a staged
+firmware update and writes the probe report, and an update that acted ends the
+boot there. Then it reads the saved network, the font manifest and the
+frontlight, settles interrupted uploads, loads the catalog snapshot, restores
+the book and lists the library. A wake into reading also loads the saved page
+from the book's cache, at the layout the saved settings give, and the app's
+first open finds it in RAM. The preload only reads. With no complete cache, a
+place the cache cannot resolve, or an open that asks for anything else, the
+open does the work in its own sessions. Pictures and custom font glyphs are
+read when the page is drawn.
+
+The same steps run again when a `LoadCatalogCache` command arrives later. A
+frontlight write still owed and a Type relayout still waiting then run in
+sessions of their own first, the relayout because it can rebuild a book.
 
 Boot keeps a catalog that still loads, so a card edited on a computer while
 the device was off has a snapshot older than its contents. Browsing walks the

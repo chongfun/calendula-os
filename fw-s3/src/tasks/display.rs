@@ -109,19 +109,32 @@ pub async fn run(
         ConstStaticCell::new(ui::hit_map::HitMap::EMPTY);
     let hit_map = DISPLAY_HIT_MAP.take();
 
-    #[allow(clippy::redundant_closure)]
-    // Generic `fn` item cannot coerce directly to `for<'a> FnOnce`.
-    match media.with_root(|root| crate::ota_update::apply_pending_update(root)) {
-        Ok(outcome) if outcome.needs_reset() => {
-            esp_println::println!("s3-display: {:?}; resetting", outcome);
-            embassy_time::Timer::after(Duration::from_millis(50)).await;
-            esp_hal::system::software_reset();
-        }
-        Ok(_) => {}
-        Err(err) => esp_println::println!("s3-display: ota check skipped: {:?}", err),
+    // The app queues this load before it first waits, so the boot can do the
+    // load in the same card session as the update check.
+    let first = STORAGE_COMMANDS.receive().await;
+    let mut check = UpdateCheck {
+        probe_diag: &probe_diag,
+        outcome: None,
+    };
+    let went_on = storage_task.boot(
+        &mut media.card(),
+        &mut FwHost,
+        sd_library,
+        last_portrait(&refresh_planner),
+        woke_on_sleep_screen.is_some_and(|screen| screen.reading),
+        &mut check,
+    );
+    if !went_on {
+        esp_println::println!("s3-display: {:?}; resetting", check.outcome);
+        embassy_time::Timer::after(Duration::from_millis(50)).await;
+        esp_hal::system::software_reset();
     }
-
-    crate::probe_report::write(&mut media.card(), &probe_diag);
+    if check.outcome.is_none() {
+        esp_println::println!("s3-display: no card; update check and probe report skipped");
+    }
+    if !matches!(first, StorageCommand::LoadCatalogCache) {
+        storage::task::Host::requeue(&mut FwHost, first);
+    }
 
     #[cfg(feature = "ota-selftest")]
     if crate::ota_update::run_selftest() {
@@ -1446,6 +1459,31 @@ fn hold_woken_sleep_frame(
         request.chapter,
         start.elapsed().as_micros(),
     );
+}
+
+/// The boot's first use of the card.
+struct UpdateCheck<'p> {
+    probe_diag: &'p crate::epd_probe::ProbeDiag,
+    /// What the update check did, or `None` when the card never opened.
+    outcome: Option<crate::ota_update::UpdateOutcome>,
+}
+
+impl<C: storage::card::Card> storage::card::BootCheck<C> for UpdateCheck<'_> {
+    // Out of line, so its frame is gone before the catalog load runs.
+    #[inline(never)]
+    fn run<'a>(&mut self, root: &storage::card::Root<'a, C::Device<'a>>) -> bool
+    where
+        C: 'a,
+    {
+        let outcome = crate::ota_update::apply_pending_update(root);
+        self.outcome = Some(outcome);
+        // A boot about to reset leaves the report to the new image.
+        let goes_on = !outcome.needs_reset();
+        if goes_on {
+            crate::probe_report::write(root, self.probe_diag);
+        }
+        goes_on
+    }
 }
 
 fn last_portrait(planner: &RefreshPlanner) -> bool {

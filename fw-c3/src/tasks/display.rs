@@ -160,26 +160,33 @@ pub async fn run(
     // button wake — wifi-staged updates are not the only source. The no-
     // trigger probe costs one failed open on the mounted root, and the cold
     // card init it pays is one the first render's SD reads would pay anyway.
-    match crate::sd_session::with_root(
-        &mut epd,
-        &mut sd_cs,
-        crate::ota_update::apply_pending_update,
-    ) {
-        Ok(outcome) if outcome.needs_reset() => {
-            esp_println::println!("display: {:?}; resetting", outcome);
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
-            esp_hal::system::software_reset();
-        }
-        Ok(_) => {}
-        Err(e) => esp_println::println!("display: update check skipped: {:?}", e),
+    //
+    // The app queues this load before it first waits, so the boot can do the
+    // load in the same card session as the update check.
+    let first = STORAGE_COMMANDS.receive().await;
+    let mut check = UpdateCheck {
+        probe_diag: &probe_diag,
+        outcome: None,
+    };
+    let went_on = storage_task.boot(
+        &mut crate::sd_session::card(&mut epd, &mut sd_cs),
+        &mut FwHost,
+        sd_library,
+        last_portrait(&refresh_planner),
+        woke_on_sleep_screen.is_some_and(|screen| screen.reading),
+        &mut check,
+    );
+    if !went_on {
+        esp_println::println!("display: {:?}; resetting", check.outcome);
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+        esp_hal::system::software_reset();
     }
-
-    // Park the boot probe's verdict on the card. It goes here, on the storage
-    // task, because SD access lives behind this task's shared SPI bus — and
-    // after the update check, so a boot that is about to reflash and reset
-    // does not spend a card write on a report the new image will rewrite. The
-    // card is warm by now, so this is a file write, not another cold acquire.
-    crate::probe_report::write(&mut epd, &mut sd_cs, &probe_diag);
+    if check.outcome.is_none() {
+        esp_println::println!("display: no card; update check and probe report skipped");
+    }
+    if !matches!(first, StorageCommand::LoadCatalogCache) {
+        storage::task::Host::requeue(&mut FwHost, first);
+    }
 
     // Flash-path self-test (feature `ota-selftest` only, off in release): copy
     // the running image into the inactive slot and boot into it, once. A card-
@@ -1764,6 +1771,31 @@ fn hold_woken_sleep_frame(
         request.chapter,
         start.elapsed().as_micros(),
     );
+}
+
+/// The boot's first use of the card.
+struct UpdateCheck<'p> {
+    probe_diag: &'p crate::epd_probe::ProbeDiag,
+    /// What the update check did, or `None` when the card never opened.
+    outcome: Option<crate::ota_update::UpdateOutcome>,
+}
+
+impl<'c> storage::card::BootCheck<crate::sd_session::FwCard<'c>> for UpdateCheck<'_> {
+    // Out of line, so its frame is gone before the catalog load runs.
+    #[inline(never)]
+    fn run<'a>(&mut self, root: &crate::sd_session::SdRoot<'a>) -> bool
+    where
+        crate::sd_session::FwCard<'c>: 'a,
+    {
+        let outcome = crate::ota_update::apply_pending_update(root);
+        self.outcome = Some(outcome);
+        // A boot about to reset leaves the report to the new image.
+        let goes_on = !outcome.needs_reset();
+        if goes_on {
+            crate::probe_report::write(root, self.probe_diag);
+        }
+        goes_on
+    }
 }
 
 fn last_portrait(planner: &RefreshPlanner) -> bool {
