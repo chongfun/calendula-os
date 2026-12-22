@@ -6,7 +6,7 @@
 use app_core::ShelfName;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, Ipv4Address, Stack};
-use embassy_time::{with_deadline, Duration, Instant};
+use embassy_time::{with_deadline, with_timeout, Duration, Instant};
 use proto::mdns::{self, Target, MAX_REPLY, MULTICAST_IP, PORT};
 
 /// Memory for the socket and one packet each way, split from a loaned buffer.
@@ -148,8 +148,12 @@ impl Mdns<'_> {
         }
     }
 
+    /// Given up on after a moment. With the link down nothing leaves the
+    /// socket's queue, and `claim` would wait for room in it while nobody
+    /// listens for the reader's Exit.
     async fn multicast(&self, len: usize) {
         let group = (IpAddress::Ipv4(MULTICAST_IP.into()), PORT);
-        let _ = self.socket.send_to(&self.reply[..len], group).await;
+        let send = self.socket.send_to(&self.reply[..len], group);
+        let _ = with_timeout(Duration::from_millis(250), send).await;
     }
 }
