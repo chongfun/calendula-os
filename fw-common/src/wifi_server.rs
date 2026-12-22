@@ -442,9 +442,9 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         if socket.accept(80).await.is_err() {
             continue;
         }
-        upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
 
         let mut filled = 0;
+        let mut admitted = false;
         let head = loop {
             if filled == request_buf.len() {
                 break None;
@@ -471,6 +471,15 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                 break None;
             }
             filled += read;
+            // Holds off idle sleep, so only for a request carrying the token.
+            // Set before the headers are in, since those can be slow.
+            if !admitted
+                && captive::request_line_path(&request_buf[..filled])
+                    .is_some_and(|path| token.strip_path_prefix(path).is_some())
+            {
+                admitted = true;
+                upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
+            }
             if let Some(head) = captive::parse_request_head(&request_buf[..filled]) {
                 break Some((
                     head.method.len(),

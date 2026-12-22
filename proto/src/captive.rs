@@ -262,6 +262,15 @@ pub fn parse_request_head(raw: &[u8]) -> Option<HttpRequestHead<'_>> {
     })
 }
 
+/// The request's path as soon as the first line is whole, ahead of the
+/// headers. It is the path [`parse_request_head`] reports once they are in.
+pub fn request_line_path(raw: &[u8]) -> Option<&[u8]> {
+    let end = raw.iter().position(|&byte| byte == b'\n')?;
+    let line = raw.get(..end)?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.split(|&byte| byte == b' ').nth(1)
+}
+
 /// Splits a buffered request once the header/body boundary and declared
 /// content length are present. `None` means keep reading.
 pub fn parse_request(raw: &[u8]) -> Option<HttpRequest<'_>> {
@@ -486,6 +495,24 @@ mod tests {
         assert_eq!(head.content_length, 1_048_576);
         assert_eq!(&raw[head.body_start..], b"PK..");
         assert!(parse_request_head(b"POST /upload HTTP/1.1\r\nContent-").is_none());
+    }
+
+    /// The path is known once its line is whole and not a byte sooner: a
+    /// session token cut short must not be compared as if it had all arrived.
+    #[test]
+    fn the_path_is_ready_when_its_line_ends() {
+        let raw = b"POST /k3y/upload?name=a.epub HTTP/1.1\r\nContent-Length: 1\r\n\r\nP";
+        let line_end = raw.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        for cut in 0..line_end {
+            assert_eq!(request_line_path(&raw[..cut]), None, "cut at {cut}");
+        }
+        for cut in line_end..=raw.len() {
+            let path = request_line_path(&raw[..cut]).unwrap();
+            assert_eq!(path, b"/k3y/upload?name=a.epub", "cut at {cut}");
+        }
+        let head = parse_request_head(raw).unwrap();
+        assert_eq!(request_line_path(raw), Some(head.path.as_bytes()));
+        assert_eq!(request_line_path(b"\r\n\r\n"), None);
     }
 
     #[test]
