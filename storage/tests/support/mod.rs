@@ -753,6 +753,18 @@ impl SessionCard {
     }
 }
 
+/// The firmware update check, which only the boards have.
+struct StandInCheck<F>(F);
+
+impl<F: FnMut() -> bool> storage::card::BootCheck<SessionCard> for StandInCheck<F> {
+    fn run<'a>(&mut self, _root: &Root<'a, Disk>) -> bool
+    where
+        SessionCard: 'a,
+    {
+        (self.0)()
+    }
+}
+
 impl storage::card::Card for SessionCard {
     type Device<'a>
         = Disk
@@ -1224,6 +1236,7 @@ impl Device {
     /// catalog loaded and the library listed.
     pub fn wake(card: &Card) -> Device {
         let mut device = Device::power_on(card);
+        assert!(device.boot(false, || true));
         device.settle();
         device
     }
@@ -1233,22 +1246,60 @@ impl Device {
     /// test, as it waits for the firmware's loop.
     pub fn wake_queued_only(card: &Card) -> Device {
         let mut device = Device::power_on(card);
+        assert!(device.boot(false, || true));
         device.run_queued();
         device
+    }
+
+    /// The wake from a sleep that began on a reading page, through the queued
+    /// commands the restore leads to.
+    pub fn wake_into_reading(card: &Card) -> Device {
+        let mut device = Device::power_on(card);
+        device.app = ReaderState::boot_into_reading();
+        assert!(device.boot(true, || true));
+        device.run_queued();
+        device
+    }
+
+    /// As [`Self::wake_into_reading`], without loading the page ahead of the
+    /// open that asks for it.
+    pub fn wake_into_reading_unloaded(card: &Card) -> Device {
+        let mut device = Device::power_on(card);
+        device.app = ReaderState::boot_into_reading();
+        assert!(device.boot(false, || true));
+        device.run_queued();
+        device
+    }
+
+    /// The storage task's boot, before its loop: `check` stands for the
+    /// firmware update check. False when that asked for a reset.
+    pub fn boot(&mut self, into_reading: bool, check: impl FnMut() -> bool) -> bool {
+        let portrait = app_core::is_portrait(self.app.orientation);
+        let went_on = self.task.boot(
+            &mut self.card,
+            &mut self.host,
+            &mut self.store,
+            portrait,
+            into_reading,
+            &mut StandInCheck(check),
+        );
+        self.deliver();
+        went_on
     }
 
     /// As [`Self::wake`], with a card that refuses the first mount.
     pub fn wake_refusing_one_mount(card: &Card) -> Device {
         let mut device = Device::power_on(card);
         device.card.disk.refuse_next_reads(1);
+        assert!(device.boot(false, || panic!("no card to check")));
         device.run_queued();
         assert!(!device.saw(|event| matches!(event, LibraryEvent::Restored { .. })));
         device.settle();
         device
     }
 
-    /// The first frame, with the catalog load the app asks for queued.
-    fn power_on(card: &Card) -> Device {
+    /// The first frame, with nothing read from the card yet.
+    pub fn power_on(card: &Card) -> Device {
         let mut device = Device {
             card: SessionCard {
                 disk: card.disk.clone(),
@@ -1274,8 +1325,6 @@ impl Device {
             before_rescan: Vec::new(),
         };
         device.render();
-        // The app asks for the catalog once the first frame settles.
-        device.queue.push_back(StorageCommand::LoadCatalogCache);
         device
     }
 
@@ -1830,6 +1879,20 @@ impl Device {
                     continue;
                 }
             }
+            // As the app task does: a restore into Reading continues the
+            // restored book, rather than switching from the boot placeholder.
+            let before = if matches!(event, LibraryEvent::Restored { .. })
+                && before.view == AppView::Home
+                && self.app.view == AppView::Reading
+            {
+                ReaderState {
+                    view: before.view,
+                    selection: before.selection,
+                    ..self.app
+                }
+            } else {
+                before
+            };
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
             let rolled_back = matches!(

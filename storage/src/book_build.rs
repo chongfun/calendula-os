@@ -2573,6 +2573,62 @@ pub fn target_layout_cached(
     .unwrap_or(false)
 }
 
+/// Load `page` of the staged book from a complete cache, or load nothing.
+/// Unlike [`build_or_load_book_cache`] this never builds, writes or needs
+/// the scratch, so it is shallow enough for a shared session.
+#[inline(never)]
+pub(crate) fn load_cached_page(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    index: usize,
+    chapter: u16,
+    page: u32,
+) -> bool {
+    let Some(entry) = library.catalog_entry(index) else {
+        return false;
+    };
+    let source_identity = (entry.source_hash, entry.byte_size);
+    let Some((at, path)) = book_locator(library, index) else {
+        return false;
+    };
+    let cache_key = proto::cache::cache_key_from(source_identity.0);
+    library.clear_toc_total();
+    library.begin_book_load();
+    library.set_cache_key(cache_key.as_str());
+    library.set_layout_bound_unmet(false);
+    let hit = card
+        .with_root(|root| {
+            let owner = proto::cache::CacheOwner {
+                key: cache_key.as_str(),
+                root: at,
+                locator: path.as_str(),
+            };
+            try_load_v2_book_cache(
+                root,
+                &owner,
+                source_identity,
+                page,
+                library,
+                Instant::now(),
+                "wake",
+                false,
+            )
+        })
+        .unwrap_or(false);
+    if hit {
+        library.finish_book_load(index, chapter, BookLoadStatus::Ready);
+    } else {
+        forget_loaded_page(library);
+    }
+    hit
+}
+
+/// Leave the store with no book, as a boot starts it.
+pub(crate) fn forget_loaded_page(library: &mut ReaderStore) {
+    library.begin_book_load();
+    library.set_reader_status(BookLoadStatus::Empty);
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments)] // Cache identity, the page wanted, the store, and the walk the decision needs
 fn try_load_v2_book_cache<

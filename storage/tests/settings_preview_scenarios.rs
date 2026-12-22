@@ -254,6 +254,44 @@ fn render_settings_with_card(
     (fb_card, fb_fallback)
 }
 
+/// A page set in the card's own font is only its cache's once that font is
+/// known, so the wake reads the manifest before it loads the page. A font
+/// removed while the device slept leaves the page to the open.
+#[test]
+fn a_wake_loads_a_custom_font_page_ahead_only_while_the_font_is_there() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 4, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &build_synthetic_font_pack("CustomSpec", 0x1234_5678_9ABC_DEF0, SyntheticGlyphs::Normal),
+    );
+    let mut device = Device::wake(&card);
+    device.app.font_family = display::font::FontFamily::Custom;
+    device.open_library();
+    device.choose("Sample.epub");
+    device.turn(3);
+    let page = device.app.page;
+    device.sleep();
+
+    let woken = Device::wake_into_reading(&card);
+    assert_eq!(woken.app.font_family, display::font::FontFamily::Custom);
+    assert_eq!((woken.app.view, woken.app.page), (AppView::Reading, page));
+    assert_eq!(woken.card.sessions, 1);
+    drop(woken);
+
+    card.delete("READER/FONTS/CUSTOM.FNT");
+    let mut woken = Device::wake_into_reading(&card);
+    woken.settle();
+    assert_eq!(
+        woken.app.type_settings().family,
+        display::font::FontFamily::Literata
+    );
+    assert_eq!(woken.app.view, AppView::Reading);
+    assert!(woken.card.sessions > 1);
+}
+
 #[test]
 fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() {
     let card = Card::blank();

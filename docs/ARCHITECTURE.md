@@ -1813,13 +1813,20 @@ snapshot immediately. It may show “Library unavailable” before any successfu
 cache/scan, and “No books found” only after a completed scan proves the card
 has no EPUBs.
 
-A wake opens two card sessions before the saved book is restored. The first
-checks for a firmware update and writes the probe report. The second reads the
-saved network, the font manifest and the frontlight, settles interrupted
-uploads, loads the catalog snapshot, restores the book and lists the library.
-Two things split the second one. A frontlight write still owed and a Type
-relayout still waiting both run in sessions of their own first, the relayout
-because it can rebuild a book.
+A wake opens one card session (`StorageTask::boot`). It applies a staged
+firmware update and writes the probe report, and an update that acted ends the
+boot there. Then it reads the saved network, the font manifest and the
+frontlight, settles interrupted uploads, loads the catalog snapshot, restores
+the book and lists the library. A wake into reading also loads the saved page
+from the book's cache, at the layout the saved settings give, and the app's
+first open finds it in RAM. The preload only reads. With no complete cache, a
+place the cache cannot resolve, or an open that asks for anything else, the
+open does the work in its own sessions. Pictures and custom font glyphs are
+read when the page is drawn.
+
+The same steps run again when a `LoadCatalogCache` command arrives later. A
+frontlight write still owed and a Type relayout still waiting then run in
+sessions of their own first, the relayout because it can rebuild a book.
 
 Boot keeps a catalog that still loads, so a card edited on a computer while
 the device was off has a snapshot older than its contents. Browsing walks the

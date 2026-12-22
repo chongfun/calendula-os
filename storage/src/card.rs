@@ -131,6 +131,29 @@ pub fn in_one_session<C: Card, R>(
     }
 }
 
+/// What a boot does on the card before it trusts anything there.
+///
+/// A trait and not a closure, whose `for<'a>` would ask `C` to be `'static`.
+pub trait BootCheck<C: Card> {
+    /// Whether the boot goes on. False means it ends in a reset.
+    fn run<'a>(&mut self, root: &Root<'a, C::Device<'a>>) -> bool
+    where
+        C: 'a;
+}
+
+/// [`in_one_session`], with `check` run on the root before the steps. When
+/// it answers false the steps never run, and this returns `None`.
+pub fn in_one_session_after<C: Card, R>(
+    card: &mut C,
+    check: &mut impl BootCheck<C>,
+    mut steps: impl for<'s, 'r> FnMut(&mut OpenRoot<'s, 'r, C::Device<'r>>) -> R,
+) -> Option<R> {
+    match card.with_root(|root| check.run(root).then(|| steps(&mut OpenRoot(Ok(root))))) {
+        Ok(value) => value,
+        Err(error) => Some(steps(&mut OpenRoot(Err(error)))),
+    }
+}
+
 /// Board-level storage transport beneath [`impl_transport_card!`] and generic
 /// upload sessions.
 ///
