@@ -656,7 +656,7 @@
     <p class="txt">For an X4 Pro that already runs CalendulaOS with a valid CalendulaOS recovery anchor in slot 0. A first install goes over USB.</p>
     <ul class="sdsteps">
       <li><span class="n">1</span> Download the SD image.</li>
-      <li><span class="n">2</span> Copy it to the root of the SD card as <b>FWUPDX4P.BIN</b>.</li>
+      <li><span class="n">2</span> Copy it to the root of the SD card as <b>FWUPDX4P.BIN</b> (delete any old <b>READER/PROBE.TXT</b> on the card if you want to confirm the version after restarting).</li>
       <li><span class="n">3</span> Restart the reader. If it is running from slot 1, it bounces through slot 0 first and restarts twice. When the update succeeds, it deletes <b>FWUPDX4P.BIN</b> and starts the new firmware.</li>
     </ul>
     </div>
@@ -671,7 +671,7 @@
     </div>
     <a class="dl2 off" href="#" id="sd" aria-disabled="true" tabindex="-1">Download SD image &#8595;</a>
     <div data-boards="x4-pro" hidden>
-    <p class="txt">If slot 0 holds foreign firmware or an incomplete image (for example after an interrupted USB flash), or if the handoff after writing fails, the reader still deletes <b>FWUPDX4P.BIN</b> and keeps running the previous firmware. Confirm the running version in <b>READER/PROBE.TXT</b> on the SD card; if it did not change, flash the X4 Pro image over USB above (holding <b>Right</b> + <b>Power</b> while it restarts if needed) to restore slot 0 before trying another SD update.</p>
+    <p class="txt">If slot 0 holds foreign firmware or an incomplete image (for example after an interrupted USB flash), or if the handoff after writing fails, the reader still deletes <b>FWUPDX4P.BIN</b> and keeps running the previous firmware. On a normal boot, the reader writes a fresh <b>READER/PROBE.TXT</b> with its running version, though an SD write failure can skip refreshing an existing file; delete it before updating so only a newly written file is present. If <b>READER/PROBE.TXT</b> was not recreated or still shows the old version, flash the X4 Pro image over USB above (holding <b>Right</b> + <b>Power</b> while it restarts if needed) to restore slot 0 before trying another SD update.</p>
     </div>
     <div data-boards="x4 x3" hidden>
     <p class="txt">Already running Calendula? Use <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDX3.BIN">FWUPDX3.BIN</a> on X3 or <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDATE.BIN">FWUPDATE.BIN</a> on X4 and reboot normally.</p>
