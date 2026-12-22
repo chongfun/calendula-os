@@ -1,5 +1,7 @@
 use crate::display_flush::Epd;
-use crate::upload::{ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
+use crate::upload::{
+    FileChange, Listing, Outcome, ShelfPiece, UploadBegin, UploadChunk, UploadCommand, FAILED,
+};
 use crate::{
     DISPLAY_COMMANDS, POWER_EVENTS, SHELF_PIECES, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS,
     UPLOAD_RETURNS, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
@@ -831,10 +833,22 @@ where
     loop {
         match wake().await {
             Woken::Command(UploadCommand::Change(begin)) => return Ok(SessionInput::Change(begin)),
-            Woken::Command(UploadCommand::List { offset, buffer }) => {
-                let piece = fw_common::upload::shelf_list_usable()
-                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
-                    .flatten();
+            Woken::Command(UploadCommand::File(change)) => {
+                let outcome = change_file(root, change).await?;
+                esp_println::println!("upload: {:?} {:?}", change, outcome);
+                UPLOAD_RESULTS.send(outcome).await;
+            }
+            Woken::Command(UploadCommand::List {
+                what,
+                offset,
+                buffer,
+            }) => {
+                let piece = match what {
+                    Listing::Books => fw_common::upload::shelf_list_usable()
+                        .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                        .flatten(),
+                    Listing::Font => upload_store::font_slot::read_listing(root, buffer),
+                };
                 SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
             }
             #[cfg(feature = "powercut-selftest")]
@@ -1083,7 +1097,7 @@ where
             if begin.delete { "delete" } else { "write" },
             ok
         );
-        UPLOAD_RESULTS.send(ok).await;
+        UPLOAD_RESULTS.send(if ok { Ok(()) } else { FAILED }).await;
     }
 }
 
@@ -1397,6 +1411,65 @@ where
     }
 }
 
+/// Make a change that is not to a book. `Err` is Sleep or wireless Exit ending
+/// the session part way, which leaves what was installed in place.
+async fn change_file<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    change: FileChange,
+) -> Result<Outcome, UploadSessionExit>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use upload_store::font_slot::{self, FontUpload};
+    let len = match change {
+        FileChange::RemoveFont => return Ok(font_slot::remove(root).map_err(|e| e.reason())),
+        FileChange::InstallFont { len } => len,
+    };
+    let mut upload = match FontUpload::begin(root, len) {
+        Ok(upload) => upload,
+        Err(error) => {
+            drain_until_end().await?;
+            return Ok(Err(error.reason()));
+        }
+    };
+    loop {
+        let chunk = match next_upload_chunk().await {
+            Ok(chunk) => chunk,
+            Err(exit) => {
+                upload.abandon();
+                return Err(exit);
+            }
+        };
+        let wrote = match &chunk.buffer {
+            Some(buffer) if !chunk.abort => upload.write(&buffer[..chunk.len.min(buffer.len())]),
+            _ => Ok(()),
+        };
+        let (last, abort) = (chunk.last, chunk.abort);
+        recycle(chunk).await;
+        if abort {
+            upload.abandon();
+            return Ok(FAILED);
+        }
+        if let Err(error) = wrote {
+            upload.abandon();
+            if !last {
+                drain_until_end().await?;
+            }
+            return Ok(Err(error.reason()));
+        }
+        if last {
+            return Ok(upload.install(root).map_err(|e| e.reason()));
+        }
+    }
+}
+
 /// Consumes one file's worth of chunks without a file to write into.
 async fn drain_until_end() -> Result<(), UploadSessionExit> {
     loop {
@@ -1509,6 +1582,14 @@ async fn refuse_uploads_until_exit(first: Option<SessionInput>) -> UploadSession
                     return exit;
                 }
             }
+            Either::First(UploadCommand::File(change)) => {
+                if change.has_body() {
+                    if let Err(exit) = drain_until_end().await {
+                        return exit;
+                    }
+                }
+                UPLOAD_RESULTS.send(FAILED).await;
+            }
             Either::First(UploadCommand::List { buffer, .. }) => {
                 SHELF_PIECES
                     .send(ShelfPiece {
@@ -1551,6 +1632,6 @@ async fn refuse_change(begin: &UploadBegin) -> Result<(), UploadSessionExit> {
     if !begin.delete {
         drain_until_end().await?;
     }
-    UPLOAD_RESULTS.send(false).await;
+    UPLOAD_RESULTS.send(FAILED).await;
     Ok(())
 }
