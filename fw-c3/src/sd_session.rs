@@ -1039,6 +1039,7 @@ where
                 Ok(()) => true,
                 Err(error) => {
                     esp_println::println!("upload: delete refused: {:?}", error);
+                    upload_store::shelf_list::note_delete_failed(root, error);
                     false
                 }
             };
@@ -1367,12 +1368,17 @@ where
     // swap completes here or at the next mount, never half way.
     let rng = esp_hal::rng::Rng::new();
     match staged.install(root, books, &mut || rng.random()) {
-        Ok(landed) => UploadWrite::Finished(landed),
+        Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
+        Ok(None) => {
+            upload_store::shelf_list::note_install_failed(root, None);
+            UploadWrite::Finished(None)
+        }
         Err(error) => {
             // Worth naming: from the outside every one of these is the same
             // silent `ok=false`, and they call for different things — Card is
             // the card, Busy is a record this session must wait out.
             esp_println::println!("upload: '{}' not installed: {:?}", begin.long_name, error);
+            upload_store::shelf_list::note_install_failed(root, Some(error));
             UploadWrite::Finished(None)
         }
     }

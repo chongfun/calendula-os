@@ -3261,3 +3261,99 @@ fn a_change_does_not_start_a_browser_list() {
     upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
     assert_eq!(listed(&root), None);
 }
+
+/// What the list says is in `/BOOKS`, if there is still a list.
+fn listed_in_books(root: &Dir<'_>) -> Option<Vec<std::string::String>> {
+    let books = listed(root)?.into_iter();
+    Some(
+        books
+            .filter(|(flag, _, _)| flag == "B")
+            .map(|(_, alias, _)| alias)
+            .collect(),
+    )
+}
+
+fn alias_on_shelf(books: &Dir<'_>) -> Vec<std::string::String> {
+    let held = holder_of(books, BOOK_NAME).into_iter();
+    held.map(|held| held.alias.as_str().to_string()).collect()
+}
+
+/// A delete can fail after the book is gone, or be finished later from its
+/// journal. Wherever the card stops answering, the list either still matches
+/// the shelf afterwards or is not there.
+#[test]
+fn a_delete_that_fails_part_way_leaves_no_stale_browser_list() {
+    let mut gone_despite_the_error = 0;
+    for cut in 0.. {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, books) = open_dirs(&mgr);
+        start_list(&root);
+        let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+        upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+
+        disk.cut_writes_from(Some(cut));
+        let place = reclaim::Place::Books;
+        let result = reclaim::reclaim_entry(&root, Some(&books), place, landed.alias.as_str());
+        disk.cut_writes_from(None);
+        let Err(error) = result else {
+            break;
+        };
+        upload_store::shelf_list::note_delete_failed(&root, error);
+
+        reclaim::recover(&root, Some(&books)).expect("recovers");
+        let shelf = alias_on_shelf(&books);
+        gone_despite_the_error += u32::from(shelf.is_empty());
+        if let Some(list) = listed_in_books(&root) {
+            assert_eq!(list, shelf, "cut at {cut}: {error:?}");
+        }
+    }
+    assert!(gone_despite_the_error > 0, "no cut reached the case");
+}
+
+/// The same for an upload, which can be on the shelf by the time it fails.
+#[test]
+fn an_install_that_fails_part_way_leaves_no_stale_browser_list() {
+    let mut landed_despite_the_error = 0;
+    for cut in 0.. {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, books) = open_dirs(&mgr);
+        start_list(&root);
+        let mut staged = StagedUpload::begin(&root, &books, BOOK_NAME, None).expect("stage");
+        staged.write(&new_body()).expect("stream");
+
+        disk.cut_writes_from(Some(cut));
+        let result = staged.install(&root, &books, &mut words());
+        disk.cut_writes_from(None);
+        let error = match result {
+            Ok(landed) => {
+                assert!(landed.is_some(), "cut at {cut}: nothing to roll back to");
+                break;
+            }
+            Err(error) => error,
+        };
+        upload_store::shelf_list::note_install_failed(&root, Some(error));
+
+        recover_installs(&root, &books);
+        let shelf = alias_on_shelf(&books);
+        landed_despite_the_error += u32::from(!shelf.is_empty());
+        if let Some(list) = listed_in_books(&root) {
+            assert_eq!(list, shelf, "cut at {cut}: {error:?}");
+        }
+    }
+    assert!(landed_despite_the_error > 0, "no cut reached the case");
+}
+
+/// A request refused before it touched the shelf costs the browser nothing.
+#[test]
+fn a_refused_change_keeps_the_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    start_list(&root);
+    upload_store::shelf_list::note_delete_failed(&root, reclaim::ReclaimError::NotAFile);
+    upload_store::shelf_list::note_install_failed(&root, Some(install::InstallError::Empty));
+    assert_eq!(listed(&root).expect("a list").len(), 1);
+    upload_store::shelf_list::note_install_failed(&root, None);
+    assert_eq!(listed(&root), None, "a rollback can move the old alias");
+}

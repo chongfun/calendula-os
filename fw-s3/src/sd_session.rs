@@ -297,9 +297,19 @@ async fn serve_uploads<
             } else {
                 upload_store::reclaim::Place::Root
             };
-            let removed =
-                upload_store::reclaim::reclaim_entry(root, Some(books), place, begin.name.as_str())
-                    .is_ok();
+            let removed = match upload_store::reclaim::reclaim_entry(
+                root,
+                Some(books),
+                place,
+                begin.name.as_str(),
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    esp_println::println!("s3-upload: delete refused: {:?}", error);
+                    upload_store::shelf_list::note_delete_failed(root, error);
+                    false
+                }
+            };
             if removed {
                 if begin.in_books {
                     upload_store::delete_upload_sidecars(root, begin.name.as_str());
@@ -527,9 +537,14 @@ async fn write_one_book<
     }
     let rng = Rng::new();
     match staged.install(root, books, &mut || rng.random()) {
-        Ok(landed) => UploadWrite::Finished(landed),
+        Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
+        Ok(None) => {
+            upload_store::shelf_list::note_install_failed(root, None);
+            UploadWrite::Finished(None)
+        }
         Err(err) => {
             esp_println::println!("s3-upload: install '{}' err={:?}", begin.long_name, err);
+            upload_store::shelf_list::note_install_failed(root, Some(err));
             UploadWrite::Finished(None)
         }
     }

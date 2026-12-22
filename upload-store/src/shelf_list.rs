@@ -23,7 +23,8 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::cache::CACHE_ROOT_DIR;
 
-use crate::install::Landed;
+use crate::install::{InstallError, Landed};
+use crate::reclaim::ReclaimError;
 use crate::{clear_cache_file, open_or_make_dir};
 
 const SHELF_LIST_FILE: &str = "SHELF.TXT";
@@ -180,6 +181,45 @@ pub fn note_removed<D, T, const MD: usize, const MF: usize, const MV: usize>(
     let flag = if in_books { 'B' } else { 'R' };
     let written = writeln!(line, "-{flag}|{alias}").map_err(|_| ());
     append(root, written.map(|()| line));
+}
+
+/// An install ended without a landing to list. `None` is one that was rolled
+/// back, which can leave the old book under another alias.
+///
+/// The list goes unless the install was refused before it touched the shelf.
+/// A book can be in place by the time a later step fails.
+pub fn note_install_failed<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    root: &Directory<'_, D, T, MD, MF, MV>,
+    error: Option<InstallError>,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use InstallError::{Ambiguous, Busy, Card, Empty, Ledger, Malformed};
+    match error {
+        Some(Ambiguous | Empty | Malformed) => {}
+        Some(Busy | Card | Ledger) | None => {
+            clear_cache_file(root, SHELF_LIST_FILE);
+        }
+    }
+}
+
+/// A delete did not finish. The list goes unless the delete was refused
+/// before it began. Otherwise the book may be gone already, or go when the
+/// journal is next replayed.
+pub fn note_delete_failed<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    root: &Directory<'_, D, T, MD, MF, MV>,
+    error: ReclaimError,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    match error {
+        ReclaimError::NotAFile | ReclaimError::Unrecognized | ReclaimError::Busy => {}
+        ReclaimError::Card | ReclaimError::ShelfMissing => {
+            clear_cache_file(root, SHELF_LIST_FILE);
+        }
+    }
 }
 
 /// Read the list from `offset` into `out`. `None` when there is no list, or

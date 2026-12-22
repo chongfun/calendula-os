@@ -327,7 +327,9 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"const p=line.split('|');"##,
     r##"if(p[0]==='!TRUNCATED'){missing=p[2]-p[1];continue}"##,
     r##"if(p[0][0]==='-'){books.delete(p[0][1]+'|'+p[1]);continue}"##,
-    r##"const key=p[0]==='F'?line:p[0]+'|'+p[1];books.delete(key);"##,
+    // A book in a folder has no alias, and two there can read the same. No
+    // later line names one, so each gets a key of its own.
+    r##"const key=p[0]==='F'?{}:p[0]+'|'+p[1];books.delete(key);"##,
     r##"books.set(key,[p[0],p[1],p.slice(2,-1).join('|')])}"##,
     r##"if(!books.size&&!missing){shelf.appendChild(row('— nothing yet —'))}"##,
     r##"for(const[flag,open,label]of books.values()){"##,
