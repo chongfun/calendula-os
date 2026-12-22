@@ -11,10 +11,12 @@
 //! The pure pieces — name derivation, label shaping, identity-sidecar
 //! parsing — live in `proto::upload` so host `cargo test` covers them.
 
-use app_core::{AppView, RenderRequest};
+use crate::DISPLAY_COMMANDS;
+use app_core::{AppView, DisplayCommand, RenderRequest};
 use core::cell::Cell;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::channel::Channel;
 // riscv32imc has no CAS; portable-atomic provides it on single-core.
 use portable_atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -113,6 +115,28 @@ pub fn owe_render(request: &RenderRequest) -> bool {
     let owed = (request.view == AppView::Wireless).then_some(*request);
     OWED_RENDER.lock(|cell| cell.set(owed));
     owed.is_some()
+}
+
+/// Whether to end the session so `request` can be drawn now, between two
+/// uploads. It goes back on the display queue, so the loop draws it and
+/// answers the app. The app takes no taps until it has that answer, and an
+/// owed render is drawn without one.
+pub fn end_for_render(request: RenderRequest) -> bool {
+    requeue_render(&DISPLAY_COMMANDS, request)
+}
+
+fn requeue_render<const N: usize>(
+    queue: &Channel<CriticalSectionRawMutex, DisplayCommand, N>,
+    request: RenderRequest,
+) -> bool {
+    if !owe_render(&request) {
+        return false;
+    }
+    let requeued = queue.try_send(DisplayCommand::Render(request));
+    if requeued.is_ok() {
+        take_owed_render();
+    }
+    requeued.is_ok()
 }
 
 pub fn render_is_owed() -> bool {
@@ -215,10 +239,11 @@ pub struct UploadChunk {
 #[cfg(test)]
 mod tests {
     use super::{
-        exit_needs_stop, frontlight_exit_action, owe_render, render_is_owed, take_owed_render,
-        FrontlightExitAction, SessionState,
+        exit_needs_stop, frontlight_exit_action, owe_render, render_is_owed, requeue_render,
+        take_owed_render, FrontlightExitAction, SessionState,
     };
-    use app_core::{AppView, ReaderState, RenderKind};
+    use app_core::{AppView, DisplayCommand, ReaderState, RenderKind};
+    use embassy_sync::channel::Channel;
 
     /// The question about a new firmware image arrives while a session holds
     /// the card. It has to reach the panel, and the latest one wins.
@@ -235,10 +260,25 @@ mod tests {
         assert_eq!(take_owed_render(), Some(second));
         assert_eq!(take_owed_render(), None);
 
+        // Between two uploads it goes back on the queue. Drawn as an owed
+        // render, it would not be answered and the app would take no taps.
+        let queue = Channel::<_, _, 1>::new();
+        assert!(owe_render(&first));
+        assert!(requeue_render(&queue, second));
+        assert!(!render_is_owed(), "drawn once, not twice");
+        assert_eq!(
+            queue.try_receive().ok(),
+            Some(DisplayCommand::Render(second))
+        );
+
         assert!(owe_render(&first));
         state.view = AppView::Home;
-        assert!(!owe_render(&state.render_request(RenderKind::Page)));
+        assert!(!requeue_render(
+            &queue,
+            state.render_request(RenderKind::Page)
+        ));
         assert!(!render_is_owed(), "leaving drops what was owed");
+        assert!(queue.is_empty());
     }
 
     #[test]

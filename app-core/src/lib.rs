@@ -5190,6 +5190,8 @@ impl ReaderState {
             AppView::Wireless => {
                 if self.sync_status == SyncStatus::ForgetPending {
                     self.sync_status = SyncStatus::Idle;
+                } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
+                    self.sync_status = SyncStatus::Serving(address);
                 } else {
                     self.view = AppView::Home;
                     self.selection = 0;
@@ -8732,6 +8734,38 @@ mod tests {
         assert_eq!(
             declined.sync_command_since(&asked),
             Some(SyncCommand::DiscardFirmware)
+        );
+    }
+
+    /// "Not now" on a touch board. The shelf stays open and the image goes.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn declining_a_sent_firmware_image_by_touch_keeps_the_shelf_open() {
+        let mut asked = ReaderState::boot();
+        asked.input_model = UiInputModel::TouchFirst;
+        asked.view = AppView::Wireless;
+        let address = ShelfAddress::demo([10, 0, 0, 2]);
+        asked.sync_status = SyncStatus::FirmwareReady(address, Some([0, 12, 0]));
+        let tap = |action| {
+            asked.apply_input(
+                ReducerContext::new(1, 3),
+                InputEvent::Touch {
+                    action,
+                    frame_epoch: 0,
+                },
+            )
+        };
+        let declined = tap(touch::UiAction::Back);
+        assert_eq!(declined.view, AppView::Wireless);
+        assert_eq!(declined.sync_status, SyncStatus::Serving(address));
+        assert_eq!(
+            declined.sync_command_since(&asked),
+            Some(SyncCommand::DiscardFirmware)
+        );
+        let install = tap(touch::UiAction::InstallFirmware);
+        assert_eq!(
+            install.sync_command_since(&asked),
+            Some(SyncCommand::InstallFirmware)
         );
     }
 

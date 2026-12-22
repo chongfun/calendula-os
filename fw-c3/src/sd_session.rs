@@ -890,7 +890,7 @@ where
                 });
             }
             Woken::Display(DisplayCommand::Render(request)) => {
-                if crate::upload::owe_render(&request) {
+                if crate::upload::end_for_render(request) {
                     return Err(close_for_render());
                 }
                 settle_undrawn_render();
@@ -1697,7 +1697,7 @@ async fn refuse_uploads_until_exit(first: Option<SessionInput>) -> UploadSession
                 };
             }
             Either::Second(Either::Second(DisplayCommand::Render(request))) => {
-                if crate::upload::owe_render(&request) {
+                if crate::upload::end_for_render(request) {
                     return close_for_render();
                 }
                 settle_undrawn_render();

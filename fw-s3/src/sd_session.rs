@@ -253,7 +253,7 @@ async fn next_change<
                 continue;
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::Render(request)))) => {
-                if fw_common::upload::owe_render(&request) {
+                if fw_common::upload::end_for_render(request) {
                     return Err(close_for_render());
                 }
                 settle_undrawn_render();
@@ -907,7 +907,7 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
                 }
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::Render(request)))) => {
-                if fw_common::upload::owe_render(&request) {
+                if fw_common::upload::end_for_render(request) {
                     return close_for_render();
                 }
                 settle_undrawn_render();
