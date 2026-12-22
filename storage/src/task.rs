@@ -906,10 +906,10 @@ impl StorageTask {
         );
         apply_build_outcome(&mut self.background_build, outcome, book_id);
         let mut landed_position = None;
-        if sd_library.reader_status() == BookLoadStatus::Ready
-            && !sd_library.covers_global_page(row, page)
-            && !sd_library.holds_global_page(page)
-        {
+        let requested_readable = sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
+            && sd_library.holds_global_page(page);
+        if !requested_readable {
             let pages = sd_library.advertised_page_count();
             let first_fallback = if page >= pages && pages > 0 {
                 pages - 1
@@ -3619,7 +3619,12 @@ pub fn handle_storage_command(
             // text arena. Preserve any outstanding obligation when no arena
             // was captured (for instance, a refresh while already empty).
             if let Some(arena) = arena {
-                *reading_reload_owed = if arena.restore(card, sd_library) {
+                let walk_is_live = book_build::build_walk_is_live(
+                    sd_library,
+                    background_build.map(|pending| pending.book_id),
+                    epub_scratch.as_deref(),
+                );
+                *reading_reload_owed = if arena.restore(card, sd_library, walk_is_live) {
                     ReadingReload::None
                 } else {
                     ReadingReload::Owed {

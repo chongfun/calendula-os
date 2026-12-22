@@ -1883,6 +1883,30 @@ pub(crate) struct CatalogReadingSection {
     start_page: u32,
 }
 
+/// Whether a suspended progressive build still belongs to the currently loaded
+/// book owner, layout, and resident section table.
+pub fn build_walk_is_live(
+    library: &ReaderStore,
+    background_book_id: Option<u32>,
+    scratch: Option<&ReaderCacheScratch<'_>>,
+) -> bool {
+    let Some(book_id) = background_book_id else {
+        return false;
+    };
+    if library.loaded_reader_row(book_id).is_none() {
+        return false;
+    }
+    let Some(book) = library.loaded_book_snapshot() else {
+        return false;
+    };
+    let Some(resume) = scratch.and_then(|s| s.resume) else {
+        return false;
+    };
+    resume.source_identity == book.identity
+        && resume.layout == library.layout_key()
+        && library.book_sections.len() == usize::from(resume.section_count)
+}
+
 impl CatalogReadingSection {
     fn capture(library: &ReaderStore) -> Option<Self> {
         if library.text_holds_toc()
@@ -1899,7 +1923,7 @@ impl CatalogReadingSection {
     }
 
     #[inline(never)]
-    fn restore(self, card: &mut impl Card, library: &mut ReaderStore) -> bool {
+    fn restore(self, card: &mut impl Card, library: &mut ReaderStore, walk_is_live: bool) -> bool {
         // A scan that failed before borrowing the text arena (for example, an
         // unreadable card mount) leaves the resident reading section intact.
         if library.text_holds_toc()
@@ -1925,8 +1949,15 @@ impl CatalogReadingSection {
             root: book.root,
             locator: path.as_str(),
         };
+        let check_unfinished = library.book_index_is_partial() && !walk_is_live;
         let restored = card
             .with_root(|root| {
+                if check_unfinished
+                    && files::v2_book_index_unfinished(root, &owner, book.identity, library)
+                        != Some(false)
+                {
+                    return false;
+                }
                 matches!(
                     files::load_v2_section_by_global_page(
                         root,
@@ -1961,13 +1992,18 @@ impl CatalogArenaState {
         CatalogReadingSection::capture(library).map(Self::Reading)
     }
 
-    pub(crate) fn restore(self, card: &mut impl Card, library: &mut ReaderStore) -> bool {
+    pub(crate) fn restore(
+        self,
+        card: &mut impl Card,
+        library: &mut ReaderStore,
+        walk_is_live: bool,
+    ) -> bool {
         match self {
             Self::Toc(toc) => {
                 toc.restore(card, library);
                 true
             }
-            Self::Reading(section) => section.restore(card, library),
+            Self::Reading(section) => section.restore(card, library, walk_is_live),
         }
     }
 }

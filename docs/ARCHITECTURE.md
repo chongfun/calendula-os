@@ -1682,22 +1682,25 @@ copy ID when known), and stages the verified physical row separately from the
 handle. A rescan rebinds the loaded row before restoring a Contents window.
 Chapter jumps, page extensions, image work and position writes continue to
 name that same book in storage. Under `TouchFirst`, an open SD Reading or
-Chapters session is nevertheless invalidated when the catalog epoch advances;
-the reader must select the book again from Library (or returns to Home if the
-catalog is empty). A fenced Library pick still uses its actual catalog row,
-so a new selection cannot inherit the old handle's owner. If resolution fails,
-reading commands refuse rather than falling back to the replacement row, and
-an unreadable catalog is reported as a card fault rather than a missing book.
+Chapters session is nevertheless invalidated once the app receives the new
+catalog epoch (via `Scanned` or a mismatch reply; a dropped `Scanned` notice
+does not itself invalidate the session); the reader must select the book again
+from Library (or returns to Home if the catalog is empty). A fenced Library
+pick still uses its actual catalog row, so a new selection cannot inherit the
+old handle's owner. If resolution fails, reading commands refuse rather than
+falling back to the replacement row, and an unreadable catalog is reported as a
+card fault rather than a missing book.
 A proved move rebinds any saved-place hold belonging to that loaded copy,
 stopping the wait when its old pagination is no longer usable without letting
 a provisional page replace the saved place. If a changed catalog stops an
 active touch place wait, storage sends a required mismatch reply during the
 scan even when the optional `Scanned` notice is missed. The persistence hold
 remains until the reader chooses another place; Type relayouts retain their
-separate tagged cancellation reply. A card that refuses the rebind's lookup
-proves nothing about the row, so the wait stays live and an idle slice retries
-the rebind before any step reads the row. Repeated refusals report the book
-unreadable, not missing, and keep the hold.
+separate tagged cancellation reply. When no move was proved, a card that refuses
+the rebind's lookup proves nothing about the row, so the wait stays live and an
+idle slice retries the rebind before any step reads the row; if the scan proved
+a move, the wait stops even when the lookup returns a card fault. Repeated
+refusals report the book unreadable, not missing, and keep the hold.
 
 A pick of a book the card holds and the catalog does not (a computer added or
 moved books while the device was off) rescans before it answers, and that scan

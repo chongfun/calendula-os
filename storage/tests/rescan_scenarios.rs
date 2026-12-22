@@ -1922,3 +1922,161 @@ fn load_chapters_without_borrowing_text_arena_preserves_reading_reload_owed() {
     device.settle();
     assert!(device.store.page_count() > 0);
 }
+
+#[test]
+fn reading_reload_falls_back_after_section_read_error_and_holds_place() {
+    let mut exercised = false;
+    for probe in 0..400 {
+        let card = Card::blank();
+        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 428));
+        let mut device = open_after_boot(&card, "86", "Beta.epub");
+        device.settle();
+        let total_pages = device.app.sd_page_count;
+        assert!(total_pages > 1);
+        let page = total_pages - 1;
+        device.turn(page);
+        assert_eq!(device.app.page, page);
+        let book_id = device.app.book_id;
+        assert!(device
+            .task
+            .flush_pending_progress(&mut device.card, &mut device.store));
+        assert!(device.task.pending_place.is_none());
+
+        clear_book_caches(&card);
+        card.rename("BOOKS/86/Beta.epub", "BOOKS/86/MOVED/Beta.epub");
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        assert_eq!(device.store.page_count(), 0);
+        let frame = device.frame();
+        assert!(device.task.background_owed(&device.store, frame));
+
+        device.host.events.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.task.background_step(
+            &mut device.card,
+            &mut device.host,
+            &mut device.store,
+            &mut device.metrics,
+            frame,
+        );
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        let fell_back_to_zero = device.host.events.iter().any(|event| {
+            matches!(
+                event,
+                LibraryEvent::Loaded {
+                    pages,
+                    position: Some(0),
+                    text_replaced: true,
+                    ..
+                } if *pages == total_pages
+            )
+        });
+        let unreadable = device.host.events.iter().any(|event| {
+            matches!(
+                event,
+                LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+            )
+        });
+        if !fell_back_to_zero || unreadable {
+            continue;
+        }
+        assert!(device.store.holds_global_page(0), "probe {probe}");
+        assert!(
+            device.task.pending_place.is_some(),
+            "probe {probe}: fallback persistence hold must protect the saved place"
+        );
+        let saved_before = device.store.loaded_reader_row(book_id).and_then(|row| {
+            storage::book_build::load_position(&mut device.card, &device.store, row)
+        });
+        assert_eq!(saved_before.map(|(_, p)| p), Some(page), "probe {probe}");
+
+        let ctx = app_core::ReducerContext::new(1, 4);
+        let events = device.host.events.clone();
+        for event in events {
+            device.app = device.app.apply_library_event(ctx, event);
+        }
+        assert_eq!(device.app.page, 0, "probe {probe}");
+        device.send(app_core::store_progress_command(&device.app));
+        device.run_queued();
+        assert!(
+            device
+                .task
+                .flush_pending_progress(&mut device.card, &mut device.store),
+            "probe {probe}"
+        );
+        let saved_after = device.store.loaded_reader_row(book_id).and_then(|row| {
+            storage::book_build::load_position(&mut device.card, &device.store, row)
+        });
+        assert_eq!(
+            saved_after.map(|(_, p)| p),
+            Some(page),
+            "probe {probe}: saving the unchosen fallback must not overwrite page {page}"
+        );
+        exercised = true;
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that triggers SectionRead fallback recovery on reading_reload_slice"
+    );
+}
+
+#[test]
+fn move_during_first_build_rebuilds_past_partial_frontier() {
+    let card = Card::blank();
+    card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 427));
+    {
+        // Settle once so CLAIM.BIN records the source digest that lets a later
+        // scan prove the move and carry the unfinished pagination cache.
+        let mut first = open_after_boot(&card, "86", "Beta.epub");
+        first.settle();
+        first.sleep();
+    }
+    clear_book_caches(&card);
+
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("86");
+    device.point_at("Beta.epub");
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert!(
+        device.store.book_index_is_partial() && device.task.background_build.is_some(),
+        "the first walk is still building"
+    );
+    let partial_pages = device.store.advertised_page_count();
+    let page = device.app.page;
+
+    card.rename("BOOKS/86/Beta.epub", "BOOKS/Moved/Beta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(
+        device.store.loaded_book_snapshot().map(|b| b.path),
+        Some("Moved/Beta.epub"),
+        "scan must prove the move and rebind the loaded owner"
+    );
+    assert_eq!(
+        device.store.page_count(),
+        0,
+        "unfinished carried cache must be rejected after a move drops its walk"
+    );
+    assert!(device.task.background_owed(&device.store, device.frame()));
+
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert!(!device.app.book_unreadable());
+    assert!(!device.store.book_index_is_partial());
+    let final_pages = device.store.advertised_page_count();
+    assert!(
+        final_pages > partial_pages,
+        "expected rebuild past partial frontier {partial_pages}, got {final_pages}"
+    );
+    assert_eq!(device.app.sd_page_count, final_pages);
+    assert_eq!(device.app.sd_total_pages, final_pages);
+    assert!(device.store.holds_global_page(page), "{:?}", device.log);
+}
