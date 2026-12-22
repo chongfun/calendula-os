@@ -832,7 +832,9 @@ where
         match wake().await {
             Woken::Command(UploadCommand::Change(begin)) => return Ok(SessionInput::Change(begin)),
             Woken::Command(UploadCommand::List { offset, buffer }) => {
-                let piece = upload_store::shelf_list::read_piece(root, offset, buffer);
+                let piece = fw_common::upload::shelf_list_usable()
+                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                    .flatten();
                 SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
             }
             #[cfg(feature = "powercut-selftest")]
@@ -1039,7 +1041,9 @@ where
                 Ok(()) => true,
                 Err(error) => {
                     esp_println::println!("upload: delete refused: {:?}", error);
-                    upload_store::shelf_list::note_delete_failed(root, error);
+                    fw_common::upload::shelf_list_noted(
+                        upload_store::shelf_list::note_delete_failed(root, error),
+                    );
                     false
                 }
             };
@@ -1047,18 +1051,22 @@ where
                 if begin.in_books {
                     upload_store::delete_upload_sidecars(root, begin.name.as_str());
                 }
-                upload_store::shelf_list::note_removed(root, begin.in_books, begin.name.as_str());
+                fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_removed(
+                    root,
+                    begin.in_books,
+                    begin.name.as_str(),
+                ));
             }
             removed
         } else {
             match write_one_book(root, books, &begin).await {
                 UploadWrite::Finished(landed) => {
                     if let Some(landed) = &landed {
-                        upload_store::shelf_list::note_landed(
+                        fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_landed(
                             root,
                             landed,
                             begin.long_name.as_str(),
-                        );
+                        ));
                     }
                     landed.is_some()
                 }
@@ -1370,7 +1378,9 @@ where
     match staged.install(root, books, &mut || rng.random()) {
         Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
         Ok(None) => {
-            upload_store::shelf_list::note_install_failed(root, None);
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root, None,
+            ));
             UploadWrite::Finished(None)
         }
         Err(error) => {
@@ -1378,7 +1388,10 @@ where
             // silent `ok=false`, and they call for different things — Card is
             // the card, Busy is a record this session must wait out.
             esp_println::println!("upload: '{}' not installed: {:?}", begin.long_name, error);
-            upload_store::shelf_list::note_install_failed(root, Some(error));
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root,
+                Some(error),
+            ));
             UploadWrite::Finished(None)
         }
     }

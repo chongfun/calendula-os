@@ -15,7 +15,9 @@
 //! ```
 //!
 //! It is a view, not a record. Nothing decides what is on the card from it,
-//! and a session that cannot keep it true removes it.
+//! and a session that cannot keep it true removes it. A card that refuses
+//! the removal too leaves the old list readable, so every change here says
+//! whether the list can still be served, and the session remembers.
 
 use core::fmt::Write as _;
 
@@ -113,8 +115,9 @@ where
     }
 }
 
-/// Replace the list with what `fill` writes. On any failure there is no list
-/// afterwards, rather than part of one that reads as the whole.
+/// Replace the list with what `fill` writes. On any failure the list is
+/// removed, rather than left as a part that reads as the whole, and the
+/// answer is false.
 pub fn write_list<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     buffer: &mut [u8],
@@ -148,39 +151,47 @@ where
 }
 
 /// A book reached `/BOOKS`. The one it replaced, if any, goes with it.
+///
+/// This and the three below answer false when the list is wrong and would
+/// not go, after which it must not be served.
+#[must_use]
 pub fn note_landed<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     landed: &Landed,
     long_name: &str,
-) where
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    if let Some(replaced) = &landed.replaced {
-        note_removed(root, true, replaced.as_str());
-    }
+    let unlisted = match &landed.replaced {
+        Some(replaced) => note_removed(root, true, replaced.as_str()),
+        None => true,
+    };
     let mut label = String::<64>::new();
     proto::upload::derive_catalog_label(long_name, &mut label);
     let size = u32::try_from(landed.source.byte_len()).unwrap_or(u32::MAX);
     let at = Listed::Books {
         alias: landed.alias.as_str(),
     };
-    append(root, book_line(at, label.as_str(), size));
+    append(root, book_line(at, label.as_str(), size)) && unlisted
 }
 
 /// A book left `/BOOKS`, or the card root.
+#[must_use]
 pub fn note_removed<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     in_books: bool,
     alias: &str,
-) where
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let mut line = String::new();
     let flag = if in_books { 'B' } else { 'R' };
     let written = writeln!(line, "-{flag}|{alias}").map_err(|_| ());
-    append(root, written.map(|()| line));
+    append(root, written.map(|()| line))
 }
 
 /// An install ended without a landing to list. `None` is one that was rolled
@@ -188,37 +199,37 @@ pub fn note_removed<D, T, const MD: usize, const MF: usize, const MV: usize>(
 ///
 /// The list goes unless the install was refused before it touched the shelf.
 /// A book can be in place by the time a later step fails.
+#[must_use]
 pub fn note_install_failed<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     error: Option<InstallError>,
-) where
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     use InstallError::{Ambiguous, Busy, Card, Empty, Ledger, Malformed};
     match error {
-        Some(Ambiguous | Empty | Malformed) => {}
-        Some(Busy | Card | Ledger) | None => {
-            clear_cache_file(root, SHELF_LIST_FILE);
-        }
+        Some(Ambiguous | Empty | Malformed) => true,
+        Some(Busy | Card | Ledger) | None => clear_cache_file(root, SHELF_LIST_FILE),
     }
 }
 
 /// A delete did not finish. The list goes unless the delete was refused
 /// before it began. Otherwise the book may be gone already, or go when the
 /// journal is next replayed.
+#[must_use]
 pub fn note_delete_failed<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     error: ReclaimError,
-) where
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     match error {
-        ReclaimError::NotAFile | ReclaimError::Unrecognized | ReclaimError::Busy => {}
-        ReclaimError::Card | ReclaimError::ShelfMissing => {
-            clear_cache_file(root, SHELF_LIST_FILE);
-        }
+        ReclaimError::NotAFile | ReclaimError::Unrecognized | ReclaimError::Busy => true,
+        ReclaimError::Card | ReclaimError::ShelfMissing => clear_cache_file(root, SHELF_LIST_FILE),
     }
 }
 
@@ -268,11 +279,12 @@ fn book_line(at: Listed<'_>, label: &str, byte_size: u32) -> Result<String<LINE_
 }
 
 /// Add one line. A list that could not take it no longer matches the card,
-/// so it goes.
+/// so it goes. False when it would not go either.
 fn append<D, T, const MD: usize, const MF: usize, const MV: usize>(
     root: &Directory<'_, D, T, MD, MF, MV>,
     line: Result<String<LINE_BYTES>, ()>,
-) where
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
@@ -286,7 +298,5 @@ fn append<D, T, const MD: usize, const MF: usize, const MV: usize>(
         file.write(line.as_bytes()).map_err(|_| ())?;
         file.close().map_err(|_| ())
     });
-    if appended.is_err() {
-        clear_cache_file(root, SHELF_LIST_FILE);
-    }
+    appended.is_ok() || clear_cache_file(root, SHELF_LIST_FILE)
 }

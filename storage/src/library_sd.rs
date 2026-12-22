@@ -2772,10 +2772,23 @@ where
 /// the card writes. See [`upload_store::shelf_list`] for the format and for
 /// how a session keeps it true afterwards.
 ///
+/// An interrupted reclaim is finished first, since the list allocates and
+/// could be handed a cluster the replay is about to free. Without that there
+/// is no list.
+///
 /// Returns false when there is no list to serve, which the browser is told.
+/// An old one can still be on the card then.
 #[inline(never)]
 pub fn write_shelf_list(card: &mut impl Card, buffer: &mut [u8]) -> bool {
     card.with_root(|root| {
+        let settled = match upload_store::library::open_library_root(root) {
+            Ok(books) => upload_store::reclaim::recover(root, books.as_ref()).is_ok(),
+            Err(_) => false,
+        };
+        if !settled {
+            slog!("sd: storage recovery unfinished; no list for the browser");
+            return false;
+        }
         upload_store::shelf_list::write_list(root, buffer, |list| {
             with_catalog_file(root, |file, count| {
                 seek_to_record(file, 0)?;

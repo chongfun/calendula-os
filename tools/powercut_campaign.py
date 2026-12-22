@@ -596,7 +596,8 @@ def parse_listing(body):
         if len(parts) != 3 or parts[0] not in ("B", "R"):
             raise AssertionError(f"malformed listing line: {line!r}")
         in_books = parts[0] == "B"
-        books = [b for b in books if (b.in_books, b.open_name) != (in_books, parts[1])]
+        # A second line for a name nothing removed is kept, so that
+        # `read_shelf` can fail on it.
         books.append(Book(in_books, parts[1], parts[2], int(size)))
     return books
 
@@ -1806,6 +1807,10 @@ class TestPowercutCampaign(unittest.TestCase):
             [(b.open_name, b.label, b.size) for b in books],
             [("C.EPU", "Kept", 5), ("A.EPU", "New", 20)],
         )
+
+    def test_keeps_a_name_the_card_holds_twice(self):
+        books = parse_listing("B|A.EPU|One|10\nB|A.EPU|Two|20\n")
+        self.assertEqual([b.label for b in books], ["One", "Two"])
 
     def test_refuses_a_malformed_listing(self):
         for body in ("B|A.EPU|12\n", "X|A.EPU|Label|12\n", "nonsense|1\n"):

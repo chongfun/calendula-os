@@ -26,6 +26,27 @@ pub enum SessionState {
 
 pub static UPLOAD_SESSION_STATE: AtomicU8 = AtomicU8::new(SessionState::Inactive as u8);
 
+/// Whether the browser's list on the card can be served. Kept here because a
+/// card that refuses a change can refuse to give up the old list as well.
+static SHELF_LIST_USABLE: AtomicBool = AtomicBool::new(false);
+
+/// A session's list was written, or was not.
+pub fn shelf_list_written(written: bool) {
+    SHELF_LIST_USABLE.store(written, Ordering::SeqCst);
+}
+
+/// The answer from one of the `upload_store::shelf_list` notes. A list that
+/// went wrong stays unusable until another session writes a new one.
+pub fn shelf_list_noted(usable: bool) {
+    if !usable {
+        SHELF_LIST_USABLE.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn shelf_list_usable() -> bool {
+    SHELF_LIST_USABLE.load(Ordering::SeqCst)
+}
+
 pub fn session_state() -> SessionState {
     match UPLOAD_SESSION_STATE.load(Ordering::SeqCst) {
         1 => SessionState::Active,

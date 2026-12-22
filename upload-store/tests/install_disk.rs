@@ -3170,17 +3170,23 @@ fn listed(root: &Dir<'_>) -> Option<Vec<(String<8>, std::string::String, std::st
     let text = core::str::from_utf8(&buffer[..piece.len]).expect("text");
     let mut books = Vec::new();
     for line in text.lines() {
-        let mut fields = line.split('|');
-        let flag = fields.next().expect("a flag");
-        let name = fields.next().expect("a name").to_string();
+        let (flag, rest) = line.split_once('|').expect("a flag");
         let (flag, going) = match flag.strip_prefix('-') {
             Some(flag) => (flag, true),
             None => (flag, false),
         };
+        // The size comes off the end, since a label may hold the separator.
+        let (name, label) = if going {
+            (rest, "")
+        } else {
+            let (book, _size) = rest.rsplit_once('|').expect("a size");
+            book.split_once('|').expect("a label")
+        };
+        let name = name.to_string();
         let flag: String<8> = flag.parse().expect("a short flag");
         books.retain(|(at, held, _)| (at, held) != (&flag, &name));
         if !going {
-            books.push((flag, name, fields.next().expect("a label").to_string()));
+            books.push((flag, name, label.to_string()));
         }
     }
     Some(books)
@@ -3213,18 +3219,30 @@ fn the_browser_list_follows_an_upload_a_replacement_and_a_delete() {
 
     let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
     assert_eq!(landed.replaced, None);
-    upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
     assert_eq!(listed(&root).expect("a list").len(), 2);
 
     let again = landing(&root, &books, BOOK_NAME, &new_body()).expect("replaces");
     assert_eq!(again.replaced.as_ref(), Some(&landed.alias));
-    upload_store::shelf_list::note_landed(&root, &again, BOOK_NAME);
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &again, BOOK_NAME
+    ));
     let now = listed(&root).expect("a list");
     assert_eq!(now.len(), 2, "one book, listed once: {now:?}");
     assert_eq!(now[1].1, again.alias.as_str());
 
-    upload_store::shelf_list::note_removed(&root, true, again.alias.as_str());
-    assert_eq!(labels(&root), ["Loose "], "only the untouched book is left");
+    assert!(upload_store::shelf_list::note_removed(
+        &root,
+        true,
+        again.alias.as_str()
+    ));
+    assert_eq!(
+        labels(&root),
+        ["Loose | and long"],
+        "only the untouched book is left"
+    );
 }
 
 /// The book stored before long names existed answers to an alias of its own,
@@ -3240,12 +3258,16 @@ fn a_replaced_book_under_another_alias_leaves_the_browser_list() {
         replaced: replaced.map(short),
         source,
     };
-    upload_store::shelf_list::note_landed(&root, &landed("OLD12345.EPU", None), "Dune.epub");
-    upload_store::shelf_list::note_landed(
+    assert!(upload_store::shelf_list::note_landed(
+        &root,
+        &landed("OLD12345.EPU", None),
+        "Dune.epub"
+    ));
+    assert!(upload_store::shelf_list::note_landed(
         &root,
         &landed("DUNE~1.EPU", Some("OLD12345.EPU")),
         "Dune.epub",
-    );
+    ));
     let now = listed(&root).expect("a list");
     assert_eq!(now.len(), 2, "{now:?}");
     assert_eq!(now[1].1, "DUNE~1.EPU");
@@ -3258,7 +3280,9 @@ fn a_change_does_not_start_a_browser_list() {
     let mgr = open_mgr(new_card());
     let (root, books) = open_dirs(&mgr);
     let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
-    upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
     assert_eq!(listed(&root), None);
 }
 
@@ -3290,7 +3314,9 @@ fn a_delete_that_fails_part_way_leaves_no_stale_browser_list() {
         let (root, books) = open_dirs(&mgr);
         start_list(&root);
         let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
-        upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+        assert!(upload_store::shelf_list::note_landed(
+            &root, &landed, BOOK_NAME
+        ));
 
         disk.cut_writes_from(Some(cut));
         let place = reclaim::Place::Books;
@@ -3299,7 +3325,7 @@ fn a_delete_that_fails_part_way_leaves_no_stale_browser_list() {
         let Err(error) = result else {
             break;
         };
-        upload_store::shelf_list::note_delete_failed(&root, error);
+        assert!(upload_store::shelf_list::note_delete_failed(&root, error));
 
         reclaim::recover(&root, Some(&books)).expect("recovers");
         let shelf = alias_on_shelf(&books);
@@ -3333,7 +3359,10 @@ fn an_install_that_fails_part_way_leaves_no_stale_browser_list() {
             }
             Err(error) => error,
         };
-        upload_store::shelf_list::note_install_failed(&root, Some(error));
+        assert!(upload_store::shelf_list::note_install_failed(
+            &root,
+            Some(error)
+        ));
 
         recover_installs(&root, &books);
         let shelf = alias_on_shelf(&books);
@@ -3351,9 +3380,40 @@ fn a_refused_change_keeps_the_browser_list() {
     let mgr = open_mgr(new_card());
     let (root, _books) = open_dirs(&mgr);
     start_list(&root);
-    upload_store::shelf_list::note_delete_failed(&root, reclaim::ReclaimError::NotAFile);
-    upload_store::shelf_list::note_install_failed(&root, Some(install::InstallError::Empty));
+    assert!(upload_store::shelf_list::note_delete_failed(
+        &root,
+        reclaim::ReclaimError::NotAFile
+    ));
+    assert!(upload_store::shelf_list::note_install_failed(
+        &root,
+        Some(install::InstallError::Empty)
+    ));
     assert_eq!(listed(&root).expect("a list").len(), 1);
-    upload_store::shelf_list::note_install_failed(&root, None);
+    assert!(upload_store::shelf_list::note_install_failed(&root, None));
     assert_eq!(listed(&root), None, "a rollback can move the old alias");
+}
+
+/// A card that refuses a change can refuse the list's removal as well. The
+/// old list can then still be read, so the session has to be told.
+#[test]
+fn a_list_that_will_not_go_is_reported() {
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, books) = open_dirs(&mgr);
+    start_list(&root);
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    disk.cut_writes_from(Some(0));
+    assert!(!upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
+    assert!(!upload_store::shelf_list::note_removed(
+        &root,
+        false,
+        "LOOSE.EPU"
+    ));
+    assert!(!upload_store::shelf_list::note_install_failed(&root, None));
+    let error = reclaim::ReclaimError::Card;
+    assert!(!upload_store::shelf_list::note_delete_failed(&root, error));
+    disk.cut_writes_from(None);
+    assert_eq!(labels(&root), ["Loose | and long"], "still readable");
 }

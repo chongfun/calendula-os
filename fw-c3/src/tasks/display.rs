@@ -1744,7 +1744,9 @@ impl storage::task::Host for FwHost {
             password: record.password,
             password_len: record.password_len,
         });
-        if !crate::library_sd::write_shelf_list(card, loan.http_b) {
+        let listed = crate::library_sd::write_shelf_list(card, loan.http_b);
+        fw_common::upload::shelf_list_written(listed);
+        if !listed {
             esp_println::println!("storage: no book list for the browser");
         }
         if crate::SYNC_LOANS.try_send(Ok(loan)).is_err() {

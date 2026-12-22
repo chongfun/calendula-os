@@ -189,7 +189,9 @@ async fn next_change<
             }
             Either::First(Either::First(UploadCommand::Change(begin))) => return Ok(begin),
             Either::First(Either::First(UploadCommand::List { offset, buffer })) => {
-                let piece = upload_store::shelf_list::read_piece(root, offset, buffer);
+                let piece = fw_common::upload::shelf_list_usable()
+                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                    .flatten();
                 SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
             }
             Either::First(Either::Second(Either::First(()))) => {
@@ -306,7 +308,9 @@ async fn serve_uploads<
                 Ok(()) => true,
                 Err(error) => {
                     esp_println::println!("s3-upload: delete refused: {:?}", error);
-                    upload_store::shelf_list::note_delete_failed(root, error);
+                    fw_common::upload::shelf_list_noted(
+                        upload_store::shelf_list::note_delete_failed(root, error),
+                    );
                     false
                 }
             };
@@ -314,18 +318,22 @@ async fn serve_uploads<
                 if begin.in_books {
                     upload_store::delete_upload_sidecars(root, begin.name.as_str());
                 }
-                upload_store::shelf_list::note_removed(root, begin.in_books, begin.name.as_str());
+                fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_removed(
+                    root,
+                    begin.in_books,
+                    begin.name.as_str(),
+                ));
             }
             removed
         } else {
             match write_one_book(root, books, &begin, frontlight, frontlight_tracker).await {
                 UploadWrite::Finished(landed) => {
                     if let Some(landed) = &landed {
-                        upload_store::shelf_list::note_landed(
+                        fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_landed(
                             root,
                             landed,
                             begin.long_name.as_str(),
-                        );
+                        ));
                     }
                     landed.is_some()
                 }
@@ -539,12 +547,17 @@ async fn write_one_book<
     match staged.install(root, books, &mut || rng.random()) {
         Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
         Ok(None) => {
-            upload_store::shelf_list::note_install_failed(root, None);
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root, None,
+            ));
             UploadWrite::Finished(None)
         }
         Err(err) => {
             esp_println::println!("s3-upload: install '{}' err={:?}", begin.long_name, err);
-            upload_store::shelf_list::note_install_failed(root, Some(err));
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root,
+                Some(err),
+            ));
             UploadWrite::Finished(None)
         }
     }
