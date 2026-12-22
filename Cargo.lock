@@ -682,7 +682,7 @@ dependencies = [
 [[package]]
 name = "embedded-sdmmc"
 version = "0.10.0"
-source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=430c69e3ed2172a17122037f05c4bfdf22a8c2ae#430c69e3ed2172a17122037f05c4bfdf22a8c2ae"
+source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=146a5adcc6615e40949812c5a1c6193d3363c033#146a5adcc6615e40949812c5a1c6193d3363c033"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
@@ -699,7 +699,7 @@ dependencies = [
 [[package]]
 name = "embedded-sdmmc-types"
 version = "0.1.0"
-source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=430c69e3ed2172a17122037f05c4bfdf22a8c2ae#430c69e3ed2172a17122037f05c4bfdf22a8c2ae"
+source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=146a5adcc6615e40949812c5a1c6193d3363c033#146a5adcc6615e40949812c5a1c6193d3363c033"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
