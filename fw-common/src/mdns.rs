@@ -78,14 +78,14 @@ pub struct Mdns<'a> {
 
 impl Mdns<'_> {
     /// Settle on a name: the short one, or this reader's own when another
-    /// device answers to that. Takes three quarters of a second, which is how
+    /// device answers to that or is asking for it with a better claim. Takes three quarters of a second, which is how
     /// long the standard gives a holder to speak up.
     pub async fn claim(&mut self, device_tail: [u8; 3]) -> ShelfName {
         let shared = ShelfName::Shared;
         let mut label = [0u8; ShelfName::LEN];
         let label = shared.write_into(&mut label);
         for _ in 0..3 {
-            let Some(len) = mdns::encode_probe(label, self.reply) else {
+            let Some(len) = mdns::encode_probe(label, self.ip, self.reply) else {
                 break;
             };
             self.multicast(len).await;

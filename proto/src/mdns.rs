@@ -46,12 +46,16 @@ pub struct Reply {
     pub target: Target,
 }
 
-/// Ask whether anyone holds `label` already, before using it (8.1).
-pub fn encode_probe(label: &str, out: &mut [u8]) -> Option<usize> {
-    let mut packet = Packet::start(out, 0, 0, 1, 0, 0)?;
+/// Ask whether anyone holds `label` already, before using it (8.1). The
+/// address we mean to give it goes along, so that two devices asking at once
+/// can tell which of them has it (8.2).
+pub fn encode_probe(label: &str, ip: [u8; 4], out: &mut [u8]) -> Option<usize> {
+    let mut packet = Packet::start(out, 0, 0, 1, 0, 1, 0)?;
     packet.name(label)?;
     packet.u16(TYPE_ANY)?;
     packet.u16(CLASS_IN | CLASS_TOP_BIT)?;
+    packet.bytes(&NAME_POINTER)?;
+    packet.record(TYPE_A, CLASS_IN, TTL_SECS, &ip)?;
     Some(packet.at)
 }
 
@@ -60,36 +64,48 @@ pub fn encode_announcement(label: &str, ip: [u8; 4], out: &mut [u8]) -> Option<u
     encode_records(label, Some(ip), out)
 }
 
-/// Whether `packet` is another device saying `label` is its own. A record
-/// giving `ip`, our own address, is not a rival.
+/// Whether `packet` means `label` is not ours to take: another device saying
+/// it is its own, or one asking for it at the same time and winning the
+/// tie-break. A record giving `ip`, our own address, is not a rival.
 pub fn names_a_rival(packet: &[u8], label: &str, ip: [u8; 4]) -> bool {
     rival(packet, label, ip).unwrap_or(false)
 }
 
 fn rival(packet: &[u8], label: &str, ip: [u8; 4]) -> Option<bool> {
     let header = packet.get(..HEADER)?;
-    // A response, standard opcode.
-    if header[2] & 0xF8 != 0x80 {
-        return Some(false);
-    }
+    let is_response = match header[2] & 0xF8 {
+        0x80 => true,
+        0x00 => false,
+        _ => return Some(false),
+    };
     let mut at = HEADER;
     for _ in 0..be16(packet, 4)? {
         at = match_name(packet, at, label)?.1.checked_add(4)?;
     }
-    let records =
-        u32::from(be16(packet, 6)?) + u32::from(be16(packet, 8)?) + u32::from(be16(packet, 10)?);
-    for _ in 0..records {
+    let answers = u32::from(be16(packet, 6)?);
+    let proposed = answers..answers + u32::from(be16(packet, 8)?);
+    let records = proposed.end + u32::from(be16(packet, 10)?);
+    // The first of a rival's proposed records in the standard's order, which
+    // is the one that meets our only record.
+    let mut first: Option<(u16, u16, &[u8])> = None;
+    for index in 0..records {
         let (ours, next) = match_name(packet, at, label)?;
         let kind = be16(packet, next)?;
+        let class = be16(packet, next + 2)? & !CLASS_TOP_BIT;
         let data = next + 10;
         let len = usize::from(be16(packet, next + 8)?);
         let value = packet.get(data..data + len)?;
-        if ours && matches!(kind, TYPE_A | TYPE_AAAA) && value != ip {
+        if ours && is_response && matches!(kind, TYPE_A | TYPE_AAAA) && value != ip {
             return Some(true);
+        }
+        if ours && !is_response && proposed.contains(&index) {
+            let record = (class, kind, value);
+            first = Some(first.map_or(record, |held| held.min(record)));
         }
         at = data + len;
     }
-    Some(false)
+    // The later record in the order keeps the name (8.2.1).
+    Some(first.is_some_and(|theirs| theirs > (CLASS_IN, TYPE_A, &ip[..])))
 }
 
 /// The answer to one received packet, if it asks about `label`.
@@ -156,8 +172,8 @@ pub fn handle_query(
 /// that an IPv4 address is all this name has (6.1).
 fn encode_records(label: &str, ip: Option<[u8; 4]>, out: &mut [u8]) -> Option<usize> {
     let mut packet = match ip {
-        Some(_) => Packet::start(out, 0, 0x84, 0, 1, 1)?,
-        None => Packet::start(out, 0, 0x84, 0, 1, 0)?,
+        Some(_) => Packet::start(out, 0, 0x84, 0, 1, 0, 1)?,
+        None => Packet::start(out, 0, 0x84, 0, 1, 0, 0)?,
     };
     packet.name(label)?;
     if let Some(ip) = ip {
@@ -178,7 +194,7 @@ fn encode_legacy(
     ip: [u8; 4],
     out: &mut [u8],
 ) -> Option<usize> {
-    let mut packet = Packet::start(out, id, 0x84, 1, 1, 0)?;
+    let mut packet = Packet::start(out, id, 0x84, 1, 1, 0, 0)?;
     packet.name(label)?;
     packet.u16(kind)?;
     packet.u16(class)?;
@@ -199,6 +215,7 @@ impl<'a> Packet<'a> {
         flags: u8,
         questions: u16,
         answers: u16,
+        authority: u16,
         additional: u16,
     ) -> Option<Self> {
         let mut packet = Self { out, at: 0 };
@@ -206,7 +223,7 @@ impl<'a> Packet<'a> {
         packet.bytes(&[flags, 0])?;
         packet.u16(questions)?;
         packet.u16(answers)?;
-        packet.u16(0)?;
+        packet.u16(authority)?;
         packet.u16(additional)?;
         Some(packet)
     }
@@ -450,8 +467,11 @@ mod tests {
     #[test]
     fn a_probe_finds_the_reader_already_using_the_name() {
         let mut probe = [0u8; MAX_REPLY];
-        let len = encode_probe(NAME, &mut probe).unwrap();
-        assert_eq!(&probe[..len], query(0, &[(&ours(), TYPE_ANY, QU)]));
+        let len = encode_probe(NAME, IP, &mut probe).unwrap();
+        let mut expected = query(0, &[(&ours(), TYPE_ANY, QU)]);
+        expected[9] = 1;
+        expected.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 168, 1, 42]);
+        assert_eq!(&probe[..len], expected);
         // The reader holding the name answers the probe, and that answer
         // reads as a rival from any other address.
         let (answer, target) = ask(&probe[..len], PORT).unwrap();
@@ -459,8 +479,57 @@ mod tests {
         assert!(names_a_rival(&answer, NAME, [192, 168, 1, 43]));
         assert!(!names_a_rival(&answer, NAME, IP), "our own record");
         assert!(!names_a_rival(&answer, "calendula-de110a", [1; 4]));
-        // Somebody else asking is not a claim.
+        // Our own probe, heard back, is not a claim. Nor is an ordinary
+        // question from somebody looking for the reader.
         assert!(!names_a_rival(&probe[..len], NAME, IP));
+        let question = query(0, &[(&ours(), TYPE_A, CLASS_IN)]);
+        assert!(!names_a_rival(&question, NAME, IP));
+    }
+
+    /// Neither of two readers starting together has the name yet, so neither
+    /// answers the other. Exactly one of them has to give way.
+    #[test]
+    fn two_readers_asking_at_once_agree_on_who_gives_way() {
+        let probe = |ip| {
+            let mut out = [0u8; MAX_REPLY];
+            let len = encode_probe(NAME, ip, &mut out).unwrap();
+            out[..len].to_vec()
+        };
+        for (low, high) in [
+            ([192, 168, 1, 42], [192, 168, 1, 43]),
+            ([192, 168, 1, 99], [192, 168, 1, 200]),
+            ([10, 0, 0, 255], [10, 0, 1, 0]),
+        ] {
+            assert!(names_a_rival(&probe(high), NAME, low));
+            assert!(!names_a_rival(&probe(low), NAME, high));
+            assert!(!names_a_rival(&probe(high), "calendula-de110a", low));
+        }
+        // A cut probe settles nothing.
+        let whole = probe([192, 168, 1, 43]);
+        for cut in 0..whole.len() {
+            assert!(!names_a_rival(&whole[..cut], NAME, IP), "cut at {cut}");
+        }
+    }
+
+    /// A rival with more than an IPv4 address is compared by its first record
+    /// in the standard's order, whichever came first in the packet.
+    #[test]
+    fn a_rivals_records_are_compared_in_order() {
+        let probe = |first_v6: bool, last: u8| {
+            let mut packet = query(0, &[(&ours(), TYPE_ANY, QU)]);
+            packet[9] = 2;
+            let mut v4 = std::vec![0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 120, 0, 4];
+            v4.extend([192, 168, 1, last]);
+            let mut v6 = std::vec![0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 120, 0, 16];
+            v6.extend([0xFE; 16]);
+            let records = if first_v6 { [v6, v4] } else { [v4, v6] };
+            packet.extend(records.concat());
+            packet
+        };
+        for first_v6 in [true, false] {
+            assert!(names_a_rival(&probe(first_v6, 43), NAME, IP));
+            assert!(!names_a_rival(&probe(first_v6, 41), NAME, IP));
+        }
     }
 
     #[test]
