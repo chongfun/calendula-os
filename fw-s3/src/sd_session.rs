@@ -167,6 +167,9 @@ async fn next_change<
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Result<UploadBegin, UploadSessionExit> {
     loop {
+        if render_is_due() {
+            return Err(close_for_render());
+        }
         if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
         {
             frontlight.set(b, w);
@@ -249,10 +252,11 @@ async fn next_change<
                 }
                 continue;
             }
-            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
-                crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
-                    chapter_cursor: None,
-                });
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(request)))) => {
+                if fw_common::upload::owe_render(&request) {
+                    return Err(close_for_render());
+                }
+                settle_undrawn_render();
                 continue;
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {
@@ -480,6 +484,12 @@ async fn finish_upload_session<T: StorageTransport>(
             UPLOAD_STOPPED.send(frontlight_saved).await;
             None
         }
+        UploadSessionExit::Render => {
+            if UPLOAD_STOP_REQUESTS.try_receive().is_ok() {
+                UPLOAD_STOPPED.send(frontlight_saved).await;
+            }
+            None
+        }
     }
 }
 
@@ -490,6 +500,9 @@ enum UploadSessionExit {
         trigger: SleepTrigger,
     },
     Wireless,
+    /// The display loop has a screen to draw. The browser's next request
+    /// opens a session again.
+    Render,
 }
 
 enum UploadWrite {
@@ -767,14 +780,35 @@ async fn next_upload_chunk<F: FrontlightControl>(
                     frontlight.set(b, w);
                 }
             }
-            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
-                crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
-                    chapter_cursor: None,
-                });
+            // Drawn when the transfer is over.
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(request)))) => {
+                fw_common::upload::owe_render(&request);
+                settle_undrawn_render();
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {}
         }
     }
+}
+
+/// Whether a screen kept from a transfer can be drawn now. A request that is
+/// already waiting goes first.
+fn render_is_due() -> bool {
+    fw_common::upload::render_is_owed() && UPLOAD_BEGINS.is_empty()
+}
+
+/// End the session so the display loop can draw. Nothing may be awaited
+/// between finding no request waiting and this, or one could be stranded.
+fn close_for_render() -> UploadSessionExit {
+    fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
+    fw_common::UPLOAD_SESSION_READY.signal(());
+    UploadSessionExit::Render
+}
+
+/// The app sends no further render until the last is answered for.
+fn settle_undrawn_render() {
+    crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
+        chapter_cursor: None,
+    });
 }
 
 async fn recycle(chunk: UploadChunk) {
@@ -794,6 +828,9 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
         }
     }
     loop {
+        if render_is_due() {
+            return close_for_render();
+        }
         if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
         {
             frontlight.set(b, w);
@@ -869,10 +906,11 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
                     frontlight.set(b, w);
                 }
             }
-            Either::First(Either::Second(Either::Second(DisplayCommand::Render(_)))) => {
-                crate::tasks::display::send_display_event(&app_core::DisplayEvent::Settled {
-                    chapter_cursor: None,
-                });
+            Either::First(Either::Second(Either::Second(DisplayCommand::Render(request)))) => {
+                if fw_common::upload::owe_render(&request) {
+                    return close_for_render();
+                }
+                settle_undrawn_render();
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {}
         }
