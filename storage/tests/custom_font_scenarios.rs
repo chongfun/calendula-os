@@ -568,3 +568,278 @@ fn a_page_drawn_ahead_is_given_up_when_the_pack_cannot_draw_it() {
     storage::views::render(&mut built_in, request, store);
     assert_eq!(differing_pixels(&fallback, built_in.bytes()), 0);
 }
+
+/// A justified line where punctuation attaches to the preceding glyph without
+/// a space (`"V , next"` -> `"V, next"`) must carry `CustomLineInkCursor.previous`
+/// into `measure.join` so SD layout breaks where built-in Literata does.
+#[test]
+fn justified_punctuation_join_uses_preceding_glyph_kerning() {
+    let font = ui::reading::body_font(TypeSettings::DEFAULT, FontStyle::Regular);
+    assert_ne!(
+        font.kerning_adjust_fp(b'V' as u16, b',' as u16),
+        0,
+        "built-in Literata must kern (V, comma) for this regression to distinguish the bug"
+    );
+    let mut text = String::new();
+    for p in 0..18 {
+        text.push_str("<p>");
+        for _ in 0..24 {
+            text.push_str(if p % 2 == 0 {
+                "V , Wave "
+            } else {
+                "T , AVATAR "
+            });
+        }
+        text.push_str("</p>");
+    }
+    let built_in_card = Card::blank();
+    built_in_card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("PunctJoin", &text, 41),
+    );
+    let kerned_card = Card::blank();
+    kerned_card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("PunctJoin", &text, 41),
+    );
+    kerned_card.make_short_folder("READER");
+    kerned_card.make_short_folder("READER/FONTS");
+    kerned_card.put_short(
+        "READER/FONTS/CUSTOM.FNT",
+        &literata_pack("Literata Pack", 0x4B45_524E_4544_0011, true),
+    );
+
+    let want = read(&built_in_card, FontFamily::Literata, Alignment::Justified);
+    let got = read(&kerned_card, FontFamily::Custom, Alignment::Justified);
+    for (page, ((want_lines, _), (got_lines, _))) in want.iter().zip(&got).enumerate() {
+        assert_eq!(
+            got_lines, want_lines,
+            "page {page}: justified punctuation join must match built-in line breaks"
+        );
+    }
+}
+
+/// A nonresident kerning-table read failure during page drawing must return
+/// `DrawOutcome::Failed` (and stage nothing) rather than returning
+/// `DrawOutcome::Complete` with an unkerned pair.
+#[test]
+fn a_failed_kerning_read_during_draw_fails_instead_of_completing() {
+    use storage::card::Card as _;
+
+    let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0012, true);
+    let card = card_with(Some(pack));
+    let mut device = reading_in_pack(&card);
+    let request = device.frame().expect("a frame is up");
+    let store = &*device.store;
+    let page = reader_cache::layout::ReaderPagePlan::new(store, request.page).page();
+    let regular = store
+        .custom_font_face(proto::font_pack::FONT_PACK_SIZE_MEDIUM, 0)
+        .expect("medium regular face");
+
+    // Warm ASCII metrics without loading any kerning table: single-character
+    // runs have no preceding glyph, so kerning tables stay cold.
+    let mut metrics = storage::custom_font::MetricCache::new();
+    let mut glyphs = GlyphCache::new();
+    device
+        .card
+        .with_root(|root| {
+            for ch in ' '..='~' {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                assert!(storage::custom_font::for_each_metric(
+                    root,
+                    store,
+                    &mut metrics,
+                    store.type_settings().size,
+                    store.type_settings().weight,
+                    FontStyle::Regular,
+                    s,
+                    &mut None,
+                    |_, _| {},
+                ));
+            }
+        })
+        .expect("warm metrics");
+    assert_eq!(
+        metrics.kerning(
+            store.custom_font_identity(),
+            regular,
+            b'A' as u16,
+            b'V' as u16
+        ),
+        None,
+        "kerning table must still be cold before the failing draw"
+    );
+
+    // Search for the read that loads the kerning table while metrics are warm.
+    let identity = store.custom_font_identity();
+    let mut saw_kerning_failure = false;
+    for fault_at in 0..64 {
+        let mut fb = Framebuffer::new();
+        fb.set_frame(ui::app_render::fb_frame(request.orientation));
+        device.card.disk.refuse_read_in(Some(fault_at));
+        let draw_result = {
+            let store = &*device.store;
+            device.card.with_root(|root| {
+                storage::custom_font::draw_reading_page_body(
+                    root,
+                    &mut fb,
+                    store,
+                    &mut metrics,
+                    &mut glyphs,
+                    page,
+                    &mut || true,
+                    |_, _| {},
+                )
+            })
+        };
+        let consumed = !device.card.disk.read_refusal_armed();
+        device.card.disk.refuse_read_in(None);
+        let Ok(outcome) = draw_result else {
+            continue;
+        };
+        if consumed
+            && metrics
+                .kerning(identity, regular, b'A' as u16, b'V' as u16)
+                .is_none()
+        {
+            assert_eq!(
+                outcome,
+                DrawOutcome::Failed,
+                "fault at read {fault_at} during cold kerning load must fail the draw"
+            );
+            device.card.disk.refuse_read_in(Some(fault_at));
+            let staged = ahead(&mut device, &mut GlyphCache::new(), || true);
+            device.card.disk.refuse_read_in(None);
+            assert!(
+                staged.is_none(),
+                "a kerning read failure must not stage a degraded frame"
+            );
+            saw_kerning_failure = true;
+            break;
+        }
+    }
+    assert!(
+        saw_kerning_failure,
+        "test must hit a read failure while the kerning table is still unloaded"
+    );
+}
+
+/// Ahead drawing checks `go_on` before cold metric fills and every kerning
+/// chunk read, so a press stops the draw at once instead of draining up to
+/// 32 chunk reads first.
+#[test]
+fn a_press_cancels_cold_metric_and_kerning_loads_within_one_read() {
+    use storage::card::Card as _;
+    let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0013, true);
+    let card = card_with(Some(pack));
+    let mut device = reading_in_pack(&card);
+    let fresh = glass(&mut device);
+    let request = device.frame().expect("a frame is up");
+    let page = reader_cache::layout::ReaderPagePlan::new(&device.store, request.page).page();
+
+    for stop_at in [0, 1, 2, 3, 5] {
+        let mut metrics = storage::custom_font::MetricCache::new();
+        let mut glyphs = GlyphCache::new();
+        let mut asked = 0u32;
+        let mut fb = Framebuffer::new();
+        fb.set_frame(ui::app_render::fb_frame(request.orientation));
+        let outcome = {
+            let store = &*device.store;
+            device
+                .card
+                .with_root(|root| {
+                    storage::custom_font::draw_reading_page_body(
+                        root,
+                        &mut fb,
+                        store,
+                        &mut metrics,
+                        &mut glyphs,
+                        page,
+                        &mut || {
+                            asked += 1;
+                            asked <= stop_at
+                        },
+                        |_, _| {},
+                    )
+                })
+                .expect("card root")
+        };
+        assert_eq!(outcome, DrawOutcome::Aborted, "stop_at={stop_at}");
+        assert_eq!(
+            asked,
+            stop_at + 1,
+            "cold draw must stop at the first refused ask (stop_at={stop_at})"
+        );
+        // Drawing again with the same caches must recover the exact frame.
+        let recovered = glass_with(&mut device, &mut glyphs);
+        assert_eq!(
+            differing_pixels(&recovered, &fresh),
+            0,
+            "recovering after cold abort at ask {stop_at}"
+        );
+    }
+}
+
+/// If a kerning-table read fails during pagination, the book still opens and
+/// stays readable, but `BOOK.BIN` is not certified complete (`partial=true`,
+/// `resume_spine != 0`), so reopening after the card recovers rebuilds the
+/// section cache cleanly instead of reusing unkerned line breaks.
+#[test]
+fn degraded_kerning_build_is_not_certified_for_reuse() {
+    let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0014, true);
+    let mut degraded_card = None;
+    let mut degraded_writes = 0u64;
+
+    for fault_at in 0..256u32 {
+        let card = card_with(Some(pack.clone()));
+        let mut device = Device::wake(&card);
+        device.app.font_family = FontFamily::Custom;
+        device.open_library();
+        device.point_at(BOOK);
+        card.disk.refuse_read_in(Some(fault_at));
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        let consumed = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if device.app.view != AppView::Reading {
+            continue;
+        }
+        device.settle();
+        if consumed && device.store.kerning_degraded() {
+            assert!(
+                device.store.book_index_is_partial(),
+                "degraded kerning build at read {fault_at} must not publish a complete index"
+            );
+            degraded_writes = card.disk.section_header_writes();
+            device.sleep();
+            degraded_card = Some(card);
+            break;
+        }
+    }
+
+    let card = degraded_card.expect("found a read failure that degraded kerning during build");
+    let mut reopened = Device::wake(&card);
+    reopened.app.font_family = FontFamily::Custom;
+    reopened.open_library();
+    reopened.point_at(BOOK);
+    reopened.press_only(Button::Confirm);
+    reopened.run_queued();
+    reopened.settle();
+    assert_eq!(reopened.app.view, AppView::Reading);
+    assert!(
+        card.disk.section_header_writes() > degraded_writes,
+        "reopening after a degraded kerning build must rebuild sections"
+    );
+    assert!(!reopened.store.kerning_degraded());
+    assert!(
+        !reopened.store.book_index_is_partial(),
+        "clean reopen must publish a complete index"
+    );
+    let want = read(&card_with(None), FontFamily::Literata, Alignment::Justified);
+    let got_lines = lines(&reopened);
+    assert_eq!(
+        got_lines, want[0].0,
+        "rebuilt page 0 must match built-in Literata line breaks"
+    );
+}

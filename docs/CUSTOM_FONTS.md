@@ -62,9 +62,9 @@ The reader keeps a face's pairs in RAM while that face is in use. The X4 holds
 two faces' pairs and the X3 holds one, so on the X3 a paragraph that switches
 between regular and italic reads the pack a little more often.
 
-A firmware that changes how a custom typeface is measured rebuilds the page
-cache of books set in it, once, the next time each is opened. Books set in the
-built-in typefaces keep their caches.
+A firmware that changes how a custom typeface is measured rebuilds cached
+books once on next open when a pack is installed, because cache acceptance
+checks the pack identity. Cards without a pack keep their caches.
 
 ## Page turns
 

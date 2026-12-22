@@ -92,6 +92,9 @@ pub struct BookBuildResume {
     /// Sections already written into the on-disk index. The walk's own frontier
     /// runs ahead of this between publishes; see `publish::INDEX_PUBLISH_SECTIONS`.
     published_sections: u16,
+    /// Whether an SD-font kerning table failed to read during an earlier step
+    /// of this walk. Rides in existing tail padding (still 28 bytes).
+    kerning_degraded: bool,
     /// The layout this walk is paginating for.
     ///
     /// Part of what makes a resume ours, now that a book can hold a stored
@@ -728,6 +731,7 @@ where
     // Nothing is owed until this open's eviction says so, and what the book
     // before this one owed says nothing about this one.
     library.set_layout_bound_unmet(false);
+    library.set_kerning_degraded(false);
     // The cache is reachable only with a provable owner: the key and every
     // artifact identity are 32-bit hashes a twin can share, so a row whose
     // locator is not resident gets no cache access, only the build path.
@@ -3089,12 +3093,15 @@ where
     // A continuation adopts the counters of the steps before it; a fresh build
     // clears the table in the store so sections append in place.
     let (mut section_count, mut total_pages, mut saw_spine, resumed_partial) = match resume {
-        Some(state) => (
-            state.section_count as usize,
-            state.total_pages,
-            true,
-            state.book_partial,
-        ),
+        Some(state) => {
+            library.set_kerning_degraded(state.kerning_degraded);
+            (
+                state.section_count as usize,
+                state.total_pages,
+                true,
+                state.book_partial,
+            )
+        }
         None => {
             library.book_sections.clear();
             (0usize, 0u32, false, false)
@@ -3550,6 +3557,7 @@ where
             // Replaced below by whichever tail runs; a first open always
             // publishes, a continuation only past the batching threshold.
             published_sections: 0,
+            kerning_degraded: library.kerning_degraded(),
             layout: library.layout_key(),
         };
         return if resume.is_none() {
@@ -5257,12 +5265,13 @@ impl CustomLineInkCursor {
         library: &ReaderStore,
         metrics: &mut crate::custom_font::MetricCache,
         text: &str,
-    ) where
+    ) -> bool
+    where
         D: embedded_sdmmc::BlockDevice,
         T: TimeSource,
     {
         let mut previous = self.previous;
-        crate::custom_font::for_each_metric(
+        let ok = crate::custom_font::for_each_metric(
             root,
             library,
             metrics,
@@ -5277,6 +5286,7 @@ impl CustomLineInkCursor {
             },
         );
         self.previous = previous;
+        ok
     }
 
     fn push_glyph(&mut self, glyph: ui::custom_font::RunGlyph) {
@@ -5354,7 +5364,9 @@ where
         match line_ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                cursor.push_str(root, library, font_metrics, text);
+                if !cursor.push_str(root, library, font_metrics, text) {
+                    library.set_kerning_degraded(true);
+                }
             }
         }
     }
@@ -5552,7 +5564,11 @@ where
             carry_first.map(|cut| self.library.trim_to_page_boundary(cut, full_pages - 1));
 
         self.library.set_cached_spine(self.spine_index);
-        self.library.set_section_partial(partial);
+        // Mark degraded kerning sections partial too so `reindex_layout_from_sections`
+        // and `target_layout_is_cached` refuse to re-certify them even if another
+        // layout later overwrites `BOOK.BIN`.
+        self.library
+            .set_section_partial(partial || self.library.kerning_degraded());
         // True if this section finishes the current spine item.
         self.library.set_section_ends_spine(!carry_incomplete);
         let section_id = (*self.section_count).min(u16::MAX as usize) as u16;
@@ -6398,11 +6414,12 @@ fn push_window_piece<
     let restyle = (style != sink.line_style).then_some(style);
     let (piece, join) = match &mut sink.line_ink {
         LineInkCursor::BuiltIn(cursor) => cursor.push_word(space, restyle, text),
-        LineInkCursor::Custom(_) => {
+        LineInkCursor::Custom(cursor) => {
+            let previous_glyph = cursor.previous;
             let mut measure =
                 SinkMeasure::new(sink.root, sink.library, sink.font_metrics, sink.hyphenation);
             let piece = measure.piece(text, style, false);
-            let previous = (sink.line_style, None);
+            let previous = (sink.line_style, previous_glyph);
             let join = match line_was_empty {
                 true => 0,
                 false => measure.join(previous, space, style, piece.first),
@@ -7017,7 +7034,7 @@ struct SinkMeasure<
     T: TimeSource,
 {
     root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    library: &'m ReaderStore,
+    library: &'m mut ReaderStore,
     metrics: &'m mut crate::custom_font::MetricCache,
     settings: TypeSettings,
     hyphenation: Hyphenation,
@@ -7039,7 +7056,7 @@ where
 {
     fn new(
         root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-        library: &'m ReaderStore,
+        library: &'m mut ReaderStore,
         metrics: &'m mut crate::custom_font::MetricCache,
         hyphenation: Hyphenation,
     ) -> Self {
@@ -7060,9 +7077,10 @@ where
     }
 
     /// The kerning between two drawn glyphs of the SD face `style` is set
-    /// in.
+    /// in. Marks `kerning_degraded` on the store when a nonresident table
+    /// cannot be opened or read.
     fn kerning(&mut self, style: FontStyle, left: u16, right: u16) -> i32 {
-        crate::custom_font::kerning(
+        match crate::custom_font::kerning(
             self.root,
             self.library,
             &mut *self.metrics,
@@ -7071,7 +7089,13 @@ where
             style,
             left,
             right,
-        )
+        ) {
+            Some(adjust) => adjust,
+            None => {
+                self.library.set_kerning_degraded(true);
+                0
+            }
+        }
     }
 
     /// One for a repair, whose pieces the bench counts.
@@ -7086,7 +7110,9 @@ where
         match ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                cursor.push_str(self.root, self.library, &mut *self.metrics, text);
+                if !cursor.push_str(self.root, self.library, &mut *self.metrics, text) {
+                    self.library.set_kerning_degraded(true);
+                }
             }
         }
     }
@@ -7116,7 +7142,7 @@ where
             // them in a built-in face.
             let mut previous = None;
             for run in text.split(SOFT_HYPHEN).chain(hyphen.then_some("-")) {
-                crate::custom_font::for_each_metric(
+                if !crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
                     &mut *self.metrics,
@@ -7136,7 +7162,9 @@ where
                         piece.first.get_or_insert(glyph.drawn);
                         piece.last = Some(glyph.drawn);
                     },
-                );
+                ) {
+                    self.library.set_kerning_degraded(true);
+                }
             }
         } else {
             let font = body_font(self.settings, style);

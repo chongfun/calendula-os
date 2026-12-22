@@ -678,6 +678,7 @@ pub struct ReaderStore {
     /// this layout's orientation (see [`ImageNote`]).
     image_note: ImageNote,
     pub(crate) layout_bound_unmet: bool,
+    pub(crate) kerning_degraded: bool,
     pub book_sections: SectionTable,
     pub(crate) toc_text: [u8; MAX_SD_TOC_TEXT_BYTES],
     pub(crate) toc_text_len: usize,
@@ -853,6 +854,7 @@ impl ReaderStore {
             book_has_images: false,
             image_note: ImageNote::NOTHING,
             layout_bound_unmet: false,
+            kerning_degraded: false,
             book_sections: SectionTable::new(),
             toc_text: [0; MAX_SD_TOC_TEXT_BYTES],
             toc_text_len: 0,
@@ -2869,6 +2871,18 @@ impl ReaderStore {
 
     pub fn set_layout_bound_unmet(&mut self, unmet: bool) {
         self.layout_bound_unmet = unmet;
+    }
+
+    /// `true` when an SD-font kerning table could not be opened or read
+    /// during the current build. Publishers refuse to certify `BOOK.BIN` as
+    /// complete (`resume_spine == 0`) while it is set, keeping the current
+    /// open readable while forcing a clean rebuild on next open/restart.
+    pub fn kerning_degraded(&self) -> bool {
+        self.kerning_degraded
+    }
+
+    pub fn set_kerning_degraded(&mut self, degraded: bool) {
+        self.kerning_degraded = degraded;
     }
 
     pub fn advertised_page_count(&self) -> u32 {
@@ -5112,6 +5126,9 @@ mod tests {
             ("the catalog", |s| s.catalog_epoch += 1),
             ("the name of the font pack", |s| {
                 let _ = s.custom_font_name.push_str("Name");
+            }),
+            ("a degraded kerning build flag", |s| {
+                s.kerning_degraded = true
             }),
         ];
         let base = store_reading_three_pages();
