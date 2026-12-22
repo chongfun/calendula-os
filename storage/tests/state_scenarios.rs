@@ -3,7 +3,7 @@
 
 mod support;
 
-use app_core::{AppView, ReaderSource, StorageCommand};
+use app_core::{AppView, LibraryEvent, ReaderSource, StorageCommand};
 use reader_cache::files::read_position_file;
 use support::{epub, Card, Device};
 
@@ -81,4 +81,33 @@ fn a_settings_save_before_any_open_leaves_the_books_position_alone() {
             .any(|name| card.read(&format!("READER/{name}")).is_some()),
         "the settings still landed"
     );
+}
+
+/// A boot onto a saved book loads the catalog snapshot, restores the book and
+/// lists the library. Every session it opens is a remount the reader waits
+/// for, so this pins how many there are.
+#[test]
+fn a_boot_onto_a_saved_book_opens_few_card_sessions() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 1));
+    card.put("BOOKS/Beta.epub", &epub("Beta", 6, 2));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Beta.epub");
+    device.turn(5);
+    let book_id = device.app.book_id;
+    device.sleep();
+
+    let woken = Device::wake_queued_only(&card);
+    assert!(
+        woken.saw(|event| matches!(
+            event,
+            LibraryEvent::Restored { book_id: restored, page: 5, page_count, .. }
+                if *restored == book_id && *page_count > 0
+        )),
+        "{:?}",
+        woken.log
+    );
+    assert!(woken.saw(|event| matches!(event, LibraryEvent::FolderListed { .. })));
+    assert_eq!(woken.card.sessions, 12);
 }
