@@ -607,6 +607,12 @@ impl HeldSleepRestore {
         self.pending
     }
 
+    /// The original shell outranks the transient plate on the panel when
+    /// another sleep supersedes a pending restore.
+    pub fn request_for_sleep(&self, last_request: Option<RenderRequest>) -> Option<RenderRequest> {
+        self.pending.or(last_request)
+    }
+
     pub fn take_for_render(&mut self) -> Option<RenderRequest> {
         self.pending.take()
     }
@@ -1136,6 +1142,26 @@ mod tests {
         assert_eq!(
             issued.cancellation_since(browser, SleepTrigger::Explicit),
             None
+        );
+    }
+
+    #[test]
+    fn sleep_prefers_the_original_shell_to_a_catalog_progress_plate() {
+        let original = ReaderState::boot().render_request(RenderKind::Page);
+        let progress = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(40),
+            ..original
+        };
+        let mut held = HeldSleepRestore::new();
+        assert_eq!(held.request_for_sleep(Some(progress)), Some(progress));
+        held.hold(original);
+        let request = held.request_for_sleep(Some(progress));
+        assert_eq!(request, Some(original));
+        assert!(held.supersede());
+        assert_eq!(
+            app_core::sleep_resume_restore_render(SleepResume::PowerButton, request, false),
+            Some(original)
         );
     }
 

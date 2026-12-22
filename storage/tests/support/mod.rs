@@ -66,6 +66,7 @@ pub struct Disk {
     writes: Rc<Cell<u64>>,
     section_header_writes: Rc<Cell<u64>>,
     refuse_writes: Rc<Cell<u32>>,
+    refuse_reads: Rc<Cell<u32>>,
     fail_after: Rc<Cell<Option<u32>>>,
     land_failing: Rc<Cell<bool>>,
     failed: Rc<Cell<bool>>,
@@ -97,6 +98,11 @@ impl Disk {
     pub fn refuse_next_writes(&self, count: u32) {
         self.refuse_writes.set(count);
         self.fail_after.set(None);
+    }
+
+    /// Refuse the next `count` read commands, as a card that will not mount does.
+    pub fn refuse_next_reads(&self, count: u32) {
+        self.refuse_reads.set(count);
     }
 
     /// Land the next `count` write commands, then refuse every one after,
@@ -202,6 +208,11 @@ impl BlockDevice for Disk {
     type Error = DiskError;
 
     fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), DiskError> {
+        if self.refuse_reads.get() > 0 {
+            self.refuse_reads.set(self.refuse_reads.get() - 1);
+            self.read_failed.set(true);
+            return Err(DiskError);
+        }
         if self.failed.get() {
             if let Some(left) = self.read_fault.get() {
                 if left == 0 {
@@ -364,6 +375,7 @@ impl Card {
                 writes: Rc::new(Cell::new(0)),
                 section_header_writes: Rc::new(Cell::new(0)),
                 refuse_writes: Rc::new(Cell::new(0)),
+                refuse_reads: Rc::new(Cell::new(0)),
                 fail_after: Rc::new(Cell::new(None)),
                 land_failing: Rc::new(Cell::new(false)),
                 failed: Rc::new(Cell::new(false)),

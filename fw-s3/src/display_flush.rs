@@ -53,6 +53,10 @@ impl Epd {
         self.bus.rst_mut()
     }
 
+    pub async fn init_panel(&mut self) -> Result<(), PanelError> {
+        init_panel(self).await
+    }
+
     pub async fn flush(
         &mut self,
         fb: &Framebuffer,

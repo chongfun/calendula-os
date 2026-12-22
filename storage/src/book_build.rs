@@ -393,6 +393,11 @@ pub fn build_or_load_book_cache(
     // untouched — every other route clears it before its first writer runs — so
     // finding the identical value again below is exactly the statement "the
     // cache answered and the walk still owns its records".
+    rebind_build_resume(library, scratch);
+    let same_book = library.loaded_catalog_row_matches(index);
+    if !same_book && library.loaded_index == Some(index) {
+        scratch.resume = None;
+    }
     let entry_resume = scratch.resume;
     slog!(
         "epub: cache open index {} chapter {} target {}",
@@ -404,11 +409,6 @@ pub fn build_or_load_book_cache(
     // book. A jump, a section extension or a reopen of that book keeps it,
     // since the resident list the open reloads is capped and would report a
     // long book short. Any other book, or a row whose file changed, drops it.
-    let same_book = library.loaded_index == Some(index)
-        && library.loaded_identity != (0, 0)
-        && library
-            .catalog_entry(index)
-            .is_some_and(|entry| library.loaded_identity == (entry.source_hash, entry.byte_size));
     if !same_book {
         library.clear_toc_total();
     }
@@ -480,6 +480,23 @@ pub fn build_or_load_book_cache(
 /// exists.
 pub fn clear_build_resume(scratch: &mut ReaderCacheScratch<'_>) {
     scratch.resume = None;
+}
+
+/// A scan can renumber a proved loaded owner without changing its suspended
+/// section table. Only that owner's walk may follow the re-bound row.
+fn rebind_build_resume(library: &ReaderStore, scratch: &mut ReaderCacheScratch<'_>) {
+    let Some(handle) = library.loaded_reader_handle() else {
+        return;
+    };
+    let book_id = app_core::ReaderSource::sd(handle as u16).book_id();
+    let Some(row) = library.loaded_reader_row(book_id) else {
+        return;
+    };
+    if let Some(resume) = scratch.resume.as_mut() {
+        if resume.source_identity == library.loaded_identity {
+            resume.index = row as u16;
+        }
+    }
 }
 
 /// What one background build step left behind.
@@ -558,6 +575,7 @@ pub fn continue_book_build(
 ) -> BackgroundStep {
     // Taken, not borrowed: every path out of here either stores a fresh resume
     // or means the build is over, so the old one must not survive by default.
+    rebind_build_resume(library, scratch);
     let Some(resume) = scratch.resume.take() else {
         // Nothing was suspended, so nothing ended here either — and with no
         // step run, there is nothing new to announce.
@@ -567,11 +585,17 @@ pub fn continue_book_build(
         slog!("epub: build continue lost catalog entry, dropping");
         return BackgroundStep::Abandoned;
     };
-    if !resume.belongs_to(
-        resume.index as usize,
-        (entry.source_hash, entry.byte_size),
-        library.layout_key(),
-    ) || library.book_sections.len() != usize::from(resume.section_count)
+    let row_is_loaded = library.loaded_reader_handle().is_some_and(|handle| {
+        let book_id = app_core::ReaderSource::sd(handle as u16).book_id();
+        library.loaded_reader_row(book_id) == Some(resume.index as usize)
+    });
+    if !row_is_loaded
+        || !resume.belongs_to(
+            resume.index as usize,
+            (entry.source_hash, entry.byte_size),
+            library.layout_key(),
+        )
+        || library.book_sections.len() != usize::from(resume.section_count)
     {
         // A rescan moved a different book under this row, or the resident section
         // table no longer matches the suspended walk. Building its spine into the
@@ -1795,6 +1819,195 @@ fn load_sparse_chapters_into_store(
     .unwrap_or(false)
 }
 
+/// The TOC viewport that a catalog scan borrows the text arena from.
+pub(crate) struct CatalogTocWindow {
+    start: usize,
+    sparse: heapless::Vec<u16, { reader_cache::store::TOC_SPARSE_CAPACITY }>,
+}
+
+impl CatalogTocWindow {
+    pub(crate) fn capture(library: &ReaderStore) -> Option<Self> {
+        if !library.text_holds_toc() {
+            return None;
+        }
+        Some(Self {
+            start: library.toc_window_start(),
+            sparse: heapless::Vec::from_slice(library.toc_sparse_indices()).ok()?,
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn restore(self, card: &mut impl Card, library: &mut ReaderStore) {
+        if library.text_holds_toc() {
+            return;
+        }
+        // The catalog may have reordered rows. Use the retained book owner,
+        // not the new row at the old book index. A followed move updates the
+        // loaded snapshot during the scan.
+        let Some(book) = library.loaded_book_snapshot() else {
+            return;
+        };
+        let Ok(path) = LibraryPath::parse(book.path) else {
+            return;
+        };
+        let source_identity = book.identity;
+        let key = proto::cache::cache_key_from(source_identity.0);
+        let owner = proto::cache::CacheOwner {
+            key: key.as_str(),
+            root: book.root,
+            locator: path.as_str(),
+        };
+        let restored = card
+            .with_root(|root| {
+                if self.sparse.is_empty() {
+                    files::load_v2_toc_into_text(root, &owner, source_identity, library, self.start)
+                } else {
+                    files::load_v2_toc_sparse_into_text(
+                        root,
+                        &owner,
+                        source_identity,
+                        library,
+                        &self.sparse,
+                    )
+                }
+            })
+            .unwrap_or(false);
+        if !restored {
+            slog!("storage: catalog refresh could not restore the Contents window");
+        }
+    }
+}
+
+/// The resident reading section that a catalog scan borrows the text arena from.
+pub(crate) struct CatalogReadingSection {
+    start_page: u32,
+}
+
+/// Whether a suspended progressive build still belongs to the currently loaded
+/// book owner, layout, and resident section table.
+pub fn build_walk_is_live(
+    library: &ReaderStore,
+    background_book_id: Option<u32>,
+    scratch: Option<&ReaderCacheScratch<'_>>,
+) -> bool {
+    let Some(book_id) = background_book_id else {
+        return false;
+    };
+    if library.loaded_reader_row(book_id).is_none() {
+        return false;
+    }
+    let Some(book) = library.loaded_book_snapshot() else {
+        return false;
+    };
+    let Some(resume) = scratch.and_then(|s| s.resume) else {
+        return false;
+    };
+    resume.source_identity == book.identity
+        && resume.layout == library.layout_key()
+        && library.book_sections.len() == usize::from(resume.section_count)
+}
+
+impl CatalogReadingSection {
+    fn capture(library: &ReaderStore) -> Option<Self> {
+        if library.text_holds_toc()
+            || library.reader_status() != BookLoadStatus::Ready
+            || library.page_count() == 0
+            || !library.book_cache_ready()
+        {
+            return None;
+        }
+        library.loaded_book_snapshot()?;
+        Some(Self {
+            start_page: library.current_section_start_page,
+        })
+    }
+
+    #[inline(never)]
+    fn restore(self, card: &mut impl Card, library: &mut ReaderStore, walk_is_live: bool) -> bool {
+        // A scan that failed before borrowing the text arena (for example, an
+        // unreadable card mount) leaves the resident reading section intact.
+        if library.text_holds_toc()
+            || library.reader_status() != BookLoadStatus::Ready
+            || library.page_count() > 0
+        {
+            return true;
+        }
+        if !library.book_cache_ready() {
+            return false;
+        }
+        // Use the retained loaded owner (which `follow_move` updates on a
+        // verified move, along with any carried pagination cache).
+        let Some(book) = library.loaded_book_snapshot() else {
+            return false;
+        };
+        let Ok(path) = LibraryPath::parse(book.path) else {
+            return false;
+        };
+        let key = proto::cache::cache_key_from(book.identity.0);
+        let owner = proto::cache::CacheOwner {
+            key: key.as_str(),
+            root: book.root,
+            locator: path.as_str(),
+        };
+        let check_unfinished = library.book_index_is_partial() && !walk_is_live;
+        let restored = card
+            .with_root(|root| {
+                if check_unfinished
+                    && files::v2_book_index_unfinished(root, &owner, book.identity, library)
+                        != Some(false)
+                {
+                    return false;
+                }
+                matches!(
+                    files::load_v2_section_by_global_page(
+                        root,
+                        &owner,
+                        book.identity,
+                        self.start_page,
+                        library,
+                    ),
+                    CacheLoadResult::Hit { .. }
+                )
+            })
+            .unwrap_or(false);
+        if !restored {
+            library.clear_lines();
+            slog!("storage: catalog refresh could not restore the resident reading section");
+        }
+        restored
+    }
+}
+
+/// The Contents window or reading section that a catalog scan borrows the text arena from.
+pub(crate) enum CatalogArenaState {
+    Toc(CatalogTocWindow),
+    Reading(CatalogReadingSection),
+}
+
+impl CatalogArenaState {
+    pub(crate) fn capture(library: &ReaderStore) -> Option<Self> {
+        if let Some(toc) = CatalogTocWindow::capture(library) {
+            return Some(Self::Toc(toc));
+        }
+        CatalogReadingSection::capture(library).map(Self::Reading)
+    }
+
+    pub(crate) fn restore(
+        self,
+        card: &mut impl Card,
+        library: &mut ReaderStore,
+        walk_is_live: bool,
+    ) -> bool {
+        match self {
+            Self::Toc(toc) => {
+                toc.restore(card, library);
+                true
+            }
+            Self::Reading(section) => section.restore(card, library, walk_is_live),
+        }
+    }
+}
+
 /// Resolve a chapter's TOC record independently of collapsed viewport state.
 /// Unlike `ensure_toc_window`, this cannot evict the selected entry just
 /// before `JumpChapter` reads its spine and page.
@@ -1807,7 +2020,9 @@ pub fn ensure_toc_chapter(
     // The section text arena may still contain a reading page if a jump
     // superseded LoadChapters. The full on-disk count outlives that arena;
     // overview_chapter_count() would see only the 128 resident entries.
-    if chapter >= usize::from(library.chapter_count_for_ui()) {
+    if !library.loaded_catalog_row_matches(index)
+        || chapter >= usize::from(library.chapter_count_for_ui())
+    {
         return false;
     }
     if library.toc_record_loaded(chapter) {
@@ -1922,13 +2137,16 @@ pub fn ensure_toc_viewport(
     chapters_expanded: Option<u16>,
     aligned: bool,
 ) -> bool {
+    if !library.loaded_catalog_row_matches(index) {
+        return false;
+    }
     if visible_rows > reader_cache::store::TOC_SPARSE_CAPACITY {
         return false;
     }
-    let total = library.overview_chapter_count();
-    if total == 0 || visible_rows == 0 {
+    if library.overview_chapter_count() == 0 || visible_rows == 0 {
         return true;
     }
+    let total = usize::from(library.chapter_count_for_ui());
     let mut visible_total = 0usize;
     let mut current_parent = None;
     for c in 0..total {
@@ -1959,10 +2177,13 @@ pub fn ensure_toc_window(
     chapters_expanded: Option<u16>,
     portrait: bool,
 ) -> bool {
-    let total = library.overview_chapter_count();
-    if total == 0 {
+    if !library.loaded_catalog_row_matches(index) {
+        return false;
+    }
+    if library.overview_chapter_count() == 0 {
         return true;
     }
+    let total = usize::from(library.chapter_count_for_ui());
     let mut visible_total = 0usize;
     let mut selected_visible = 0usize;
     let mut expanded_parent_visible = None;

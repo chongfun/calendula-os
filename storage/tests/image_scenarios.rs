@@ -1559,3 +1559,50 @@ fn invalid_persisted_image_mode_cannot_disable_images_in_storage() {
     assert!(device.store.set_image_mode(0));
     assert_eq!(device.store.image_mode(), 0);
 }
+
+#[test]
+fn illustrated_pages_keep_their_pictures_after_catalog_reordering() {
+    let card = Card::blank();
+    card.put("BOOKS/Shelf/Pictures.epub", &picture_book());
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Shelf");
+    device.point_at(BOOK);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+
+    assert_eq!(
+        read_single_image_status(&mut device, "OEBPS/images/plate.png"),
+        proto::image::index::DecodeStatus::Decoded
+    );
+    let initial_row = device.store.loaded_index.expect("loaded book row");
+    let initial_book_id = device.app.book_id;
+    assert_eq!(device.app.page, 0);
+    let before_fb = render_page_bytes(&mut device, 0);
+
+    // Insert a book at /BOOKS root so BOOKS/Shelf/Pictures.epub shifts rows.
+    card.put("BOOKS/A.epub", &support::epub("A", 2, 3));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_ne!(
+        device.store.loaded_index,
+        Some(initial_row),
+        "expected catalog reordering to move the loaded book row"
+    );
+    assert_eq!(device.app.book_id, initial_book_id);
+    assert!(device.store.loaded_reader_row(initial_book_id).is_some());
+
+    device.turn(1);
+    assert!(device.app.page > 0);
+    while device.app.page > 0 {
+        device.press(Button::Previous);
+    }
+    assert_eq!(device.app.page, 0);
+    let after_fb = render_page_bytes(&mut device, 0);
+    assert_eq!(
+        after_fb, before_fb,
+        "illustrated page must still draw its decoded picture after catalog reordering"
+    );
+}

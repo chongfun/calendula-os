@@ -3306,6 +3306,43 @@ where
     .flatten()
 }
 
+/// Whether the book's v2 index header on disk marks an unfinished progressive
+/// build (`resume_spine != 0`) for `source_identity` and the store's active
+/// layout. Returns `None` if `BOOK.BIN` is missing, unreadable, invalid, or
+/// does not match this source and layout.
+pub fn v2_book_index_unfinished<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    owner: &proto::cache::CacheOwner<'_>,
+    source_identity: (u32, u32),
+    library: &ReaderStore,
+) -> Option<bool>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    with_v2_book_file(root, owner, Mode::ReadOnly, |file| {
+        let mut header_bytes = [0u8; BOOK_V2_HEADER_BYTES];
+        read_exact_file(file, &mut header_bytes).ok()?;
+        let header = decode_book_v2_header(&header_bytes).ok()?;
+        if header.source_hash != source_identity.0
+            || header.source_size != source_identity.1
+            || header.font_config
+                != layout::reader_layout_config(library.type_settings(), library.portrait())
+            || header.custom_font_identity != library.custom_font_identity()
+        {
+            return None;
+        }
+        Some(header.resume_spine != 0)
+    })
+    .flatten()
+}
+
 /// Bounds the TOC and label counts a BOOK.BIN header may claim before any
 /// body loader trusts them.
 fn v2_toc_label_bounds_ok(header: &BookV2Header) -> bool {

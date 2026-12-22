@@ -644,3 +644,613 @@ fn a_refused_jump_while_the_place_waits_keeps_it() {
     device.settle();
     assert_eq!(device.app.page, deep, "{:?}", device.log);
 }
+
+/// Moving the copy during a deferred restore retires its old pagination,
+/// but the provisional landing is still not a choice to replace its place.
+#[test]
+fn a_moved_copy_keeps_its_saved_place_hold() {
+    let card = shelf();
+    let (mut device, deep, _, id) = waiting_in_one_session(&card);
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist");
+    };
+    let book_id = device.app.book_id;
+    let old_identity = device.store.persisted_identity(book_id);
+    let provisional = device.app.persisted();
+    assert_ne!(provisional.screen, deep);
+
+    card.rename("BOOKS/Shelf/Alpha.epub", "BOOKS/Shelf/Zeta.epub");
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_ne!(device.store.persisted_identity(book_id), old_identity);
+    assert_eq!(copy_id(&device), id);
+    assert!(device.store.loaded_reader_row(book_id).is_some());
+    // The next due slice used to drop the hold on its stale identity.
+    device.step_background();
+    let record = storage::task::record_for_persisted(&device.store, provisional);
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &record,
+    ));
+    device.task.pending_progress = Some(record);
+    device.sleep();
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive the move");
+    };
+    assert_eq!(after.anchor, before.anchor);
+}
+
+/// If a post-scan catalog lookup suffers a transient read failure after the
+/// catalog renumbered the book, a subsequent Chapters retry rebinds the loaded
+/// row; returning from Chapters must rebind `pending_place.index` too instead
+/// of dropping the hold and overwriting the saved position.
+#[test]
+fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, deep, position, id) = waiting_in_one_session(&card);
+        let PlaceRead::Found(before) = stored_place(&card, id) else {
+            panic!("the saved place must exist");
+        };
+        let book_id = device.app.book_id;
+        let old_row = device.store.loaded_index.expect("loaded book row");
+        let epoch_before = device.store.catalog_epoch();
+        let landed = device.app.page;
+        assert_ne!(landed, deep);
+
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+        {
+            continue;
+        }
+
+        // Portrait: first Confirm opens the key sheet, second enters Chapters.
+        device.press_only(Button::Confirm);
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        assert_eq!(device.app.view, AppView::Chapters, "probe {probe}");
+        let Some(new_row) = device.store.loaded_reader_row(book_id) else {
+            continue;
+        };
+        assert_ne!(
+            new_row, old_row,
+            "probe {probe}: catalog refresh must have shifted Alpha.epub to a new row"
+        );
+        assert!(
+            device.task.pending_place.is_some(),
+            "probe {probe}: hold must survive transient post-scan read failure"
+        );
+
+        // Backing out returns to Reading cleanly (not unreadable) on the rebound row.
+        device.press_only(Button::Back);
+        device.run_queued();
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert_eq!(
+            device.store.reader_status(),
+            reader_cache::store::BookLoadStatus::Ready,
+            "probe {probe}"
+        );
+        assert_eq!(
+            device.store.loaded_reader_row(book_id),
+            Some(new_row),
+            "probe {probe}"
+        );
+        assert_eq!(device.app.page, landed, "probe {probe}");
+        assert!(
+            device.task.pending_place.is_some(),
+            "probe {probe}: returning from Chapters must preserve the hold"
+        );
+
+        exercised = true;
+        // Switching books must run departing close-out without overwriting the saved anchor or position.
+        open(&mut device, SECOND);
+        let PlaceRead::Found(after) = stored_place(&card, id) else {
+            panic!("probe {probe}: saved place vanished");
+        };
+        assert_eq!(after.anchor, before.anchor, "probe {probe}");
+        assert_eq!(position.page(&card), Some(deep), "probe {probe}");
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that fails post-scan reader rebinding, rebinds via Chapters, and returns readable"
+    );
+}
+
+/// A card read refused while a catalog refresh rebinds the open book is not
+/// evidence that the book left its row. The wait for the place must stay
+/// live, with no mismatch reply, and reach the place once a later slice can
+/// read the catalog again.
+#[test]
+fn refused_post_scan_rebind_still_reaches_the_place() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
+        let book_id = device.app.book_id;
+        let epoch_before = device.store.catalog_epoch();
+
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        // Only the probe whose refusal lands on the rebind itself: the scan
+        // finished, renumbered the shelf, and left the book unbound.
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+        {
+            continue;
+        }
+        exercised = true;
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                app_core::LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "probe {probe}: a refused read is not a mismatch: {:?}",
+            device.log
+        );
+
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading, "probe {probe}");
+        assert_eq!(device.app.book_id, book_id, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert!(
+            device.store.loaded_reader_row(book_id).is_some(),
+            "probe {probe}: a later slice rebinds the book"
+        );
+        assert_eq!(device.app.page, deep, "probe {probe}: {:?}", device.log);
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that refuses the post-scan rebind"
+    );
+}
+
+/// A card that keeps refusing the deferred rebind ends the wait as an
+/// unreadable book, not a missing one, and the saved place survives.
+#[test]
+fn a_card_that_keeps_refusing_the_rebind_reports_unreadable_and_keeps_the_place() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, _deep, position, id) = waiting_in_one_session(&card);
+        let PlaceRead::Found(before) = stored_place(&card, id) else {
+            panic!("the saved place must exist");
+        };
+        let saved_page = position.page(&card);
+        let book_id = device.app.book_id;
+        let epoch_before = device.store.catalog_epoch();
+
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+        {
+            continue;
+        }
+        exercised = true;
+
+        // Slices one at a time: with the catalog refused, other background
+        // jobs retry too, and only the firmware's backoff paces them.
+        let unreadable = |log: &[app_core::LibraryEvent]| {
+            log.iter().any(|event| {
+                matches!(
+                    event,
+                    app_core::LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+                )
+            })
+        };
+        card.disk
+            .refuse_reads_with_magic(Some(*proto::catalog::CATALOG_MAGIC));
+        for _ in 0..200 {
+            if unreadable(&device.log) {
+                break;
+            }
+            device.step_background();
+        }
+        card.disk.refuse_reads_with_magic(None);
+        assert!(unreadable(&device.log), "probe {probe}: {:?}", device.log);
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                app_core::LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )),
+            "probe {probe}: {:?}",
+            device.log
+        );
+        assert!(device.app.book_unreadable(), "probe {probe}");
+        assert!(device.task.pending_place.is_some(), "probe {probe}");
+
+        device.sleep();
+        let PlaceRead::Found(after) = stored_place(&card, id) else {
+            panic!("probe {probe}: the saved place vanished");
+        };
+        assert_eq!(after.anchor, before.anchor, "probe {probe}");
+        assert_eq!(position.page(&card), saved_page, "probe {probe}");
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that refuses the post-scan rebind"
+    );
+}
+
+#[test]
+fn reading_reload_fallback_keeps_pending_place_hold() {
+    let card = shelf();
+    let (mut device, deep, _position, id) = waiting_in_one_session(&card);
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist");
+    };
+    assert!(device.task.pending_place.is_some());
+    assert_ne!(device.app.page, deep);
+
+    // Clear the book's cache files without moving it so RefreshCatalog fails
+    // section restoration and arms `reading_reload_owed` while keeping the hold.
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_some());
+
+    // Run the reload slice with a requested page beyond rebuilt coverage.
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    let fallback = device
+        .host
+        .events
+        .iter()
+        .find_map(|event| match *event {
+            app_core::LibraryEvent::Loaded {
+                position: Some(pos),
+                text_replaced: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Loaded fallback after out-of-range reload, got {:?}",
+                device.host.events
+            )
+        });
+
+    let mut fallback_persisted = device.app.persisted();
+    fallback_persisted.screen = fallback;
+    let fallback_record = storage::task::record_for_persisted(&device.store, fallback_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &fallback_record),
+        "fallback landing {fallback} must remain protected by PlaceHold::settled_on"
+    );
+
+    device.send(StorageCommand::StoreProgress {
+        state: fallback_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    device.sleep();
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive fallback reload and sleep");
+    };
+    assert_eq!(after.anchor, before.anchor);
+}
+
+#[test]
+fn reading_reload_fallback_without_existing_hold_protects_saved_place() {
+    let card = shelf();
+    let mut device = Device::wake(&card);
+    open(&mut device, FIRST);
+    device.settle();
+    device.turn(5);
+    let saved_page = device.app.page;
+    assert_eq!(saved_page, 5);
+    let id = copy_id(&device);
+    assert!(
+        device
+            .task
+            .flush_pending_progress(&mut device.card, &mut device.store),
+        "flushing coalesced progress must persist page 5"
+    );
+    assert_eq!(device.app.page, saved_page);
+    assert!(device.task.pending_place.is_none());
+    let PlaceRead::Found(before) = stored_place(&card, id) else {
+        panic!("the saved place must exist before cache removal");
+    };
+
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_none());
+
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    let fallback = device
+        .host
+        .events
+        .iter()
+        .find_map(|event| match *event {
+            app_core::LibraryEvent::Loaded {
+                position: Some(pos),
+                text_replaced: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Loaded fallback after out-of-range reload, got {:?}",
+                device.host.events
+            )
+        });
+    assert!(
+        device.task.pending_place.is_some(),
+        "reload fallback without an existing hold must install a fallback hold"
+    );
+
+    // A save naming the pre-fold page the app still shows must remain held
+    // instead of retiring the fallback hold before Loaded is folded.
+    let mut pre_fold_persisted = device.app.persisted();
+    pre_fold_persisted.screen = out_of_range.page;
+    let pre_fold_record = storage::task::record_for_persisted(&device.store, pre_fold_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &pre_fold_record),
+        "pre-fold save at {} must remain held against fallback {fallback}",
+        out_of_range.page
+    );
+    assert!(device.task.pending_place.is_some());
+    device.send(StorageCommand::StoreProgress {
+        state: pre_fold_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert!(
+        device.task.pending_place.is_some(),
+        "pre-fold StoreProgress must not retire the fallback hold"
+    );
+
+    let mut fallback_persisted = device.app.persisted();
+    fallback_persisted.screen = fallback;
+    let fallback_record = storage::task::record_for_persisted(&device.store, fallback_persisted);
+    assert!(
+        !storage::task::place_may_be_replaced(&mut device.task.pending_place, &fallback_record),
+        "fallback landing {fallback} must remain protected against saves"
+    );
+
+    device.send(StorageCommand::StoreProgress {
+        state: fallback_persisted,
+        catalog_epoch: Some(device.app.catalog_epoch),
+    });
+    device.run_queued();
+    assert_eq!(device.power_pressed(), None, "the sleep proceeded");
+    let PlaceRead::Found(after) = stored_place(&card, id) else {
+        panic!("the saved place must survive fallback reload and sleep");
+    };
+    assert_eq!(after.anchor, before.anchor);
+
+    let away = if fallback > 0 { fallback - 1 } else { 1 };
+    assert_ne!(away, fallback);
+    let mut away_persisted = device.app.persisted();
+    away_persisted.screen = away;
+    let away_record = storage::task::record_for_persisted(&device.store, away_persisted);
+    assert!(
+        storage::task::place_may_be_replaced(&mut device.task.pending_place, &away_record),
+        "explicit navigation off fallback {fallback} to {away} must retire the fallback hold"
+    );
+    assert!(device.task.pending_place.is_none());
+}
+
+#[test]
+fn reading_reload_fallback_keeps_active_place_restore_live() {
+    let card = shelf();
+    let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
+    assert!(device.task.pending_place.is_some());
+    assert_ne!(device.app.page, deep);
+
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_eq!(device.store.page_count(), 0);
+    assert!(device.task.pending_place.is_some());
+
+    let mut out_of_range = device.app.render_request(app_core::RenderKind::Page);
+    out_of_range.page = 200;
+    assert!(device
+        .task
+        .background_owed(&device.store, Some(out_of_range)));
+    device.host.events.clear();
+    device.task.background_step(
+        &mut device.card,
+        &mut device.host,
+        &mut device.store,
+        &mut device.metrics,
+        Some(out_of_range),
+    );
+    assert!(
+        device.host.events.iter().any(|event| matches!(
+            event,
+            app_core::LibraryEvent::Loaded {
+                position: Some(_),
+                text_replaced: true,
+                ..
+            }
+        )),
+        "expected Loaded fallback after out-of-range reload, got {:?}",
+        device.host.events
+    );
+    device.settle();
+    assert_eq!(
+        device.app.page, deep,
+        "unfinished saved-place restore must complete once pagination reaches deep: {:?}",
+        device.log
+    );
+}
+
+#[test]
+fn refused_post_scan_lookup_and_empty_arena_keeps_pending_place_retry_budget() {
+    let mut exercised = false;
+    for probe in 0..200 {
+        let card = shelf();
+        let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
+        let book_id = device.app.book_id;
+        let epoch_before = device.store.catalog_epoch();
+
+        for key in card.list("READER/CACHE2") {
+            let dir = format!("READER/CACHE2/{key}");
+            for name in card.list(&dir) {
+                if name == "SECTIONS" {
+                    let sections = format!("{dir}/SECTIONS");
+                    for sec in card.list(&sections) {
+                        card.delete(&format!("{sections}/{sec}"));
+                    }
+                } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                    card.delete(&format!("{dir}/{name}"));
+                }
+            }
+        }
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        if !fired {
+            break;
+        }
+        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
+            || device.store.catalog_count_u16() != 3
+            || device.store.catalog_epoch() <= epoch_before
+            || device.store.loaded_reader_row(book_id).is_some()
+            || device.store.page_count() != 0
+        {
+            continue;
+        }
+        exercised = true;
+
+        card.disk
+            .refuse_reads_with_magic(Some(*proto::catalog::CATALOG_MAGIC));
+        device.step_background();
+        card.disk.refuse_reads_with_magic(None);
+        assert!(
+            !device.log.iter().any(|event| matches!(
+                event,
+                app_core::LibraryEvent::BookOpenUnreadable { book_id: id, .. } if *id == book_id
+            )),
+            "probe {probe}: single refusal must spend rebind retry budget, not report unreadable: {:?}",
+            device.log
+        );
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+
+        device.settle();
+        assert!(
+            device.store.loaded_reader_row(book_id).is_some(),
+            "probe {probe}: deferred rebind must succeed once card recovers"
+        );
+        assert!(device.store.page_count() > 0, "probe {probe}");
+        assert!(!device.app.book_unreadable(), "probe {probe}");
+        assert_eq!(device.app.page, deep, "probe {probe}: {:?}", device.log);
+        break;
+    }
+    assert!(
+        exercised,
+        "expected a probe that leaves an empty arena and refuses the post-scan lookup"
+    );
+}

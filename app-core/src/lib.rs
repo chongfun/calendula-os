@@ -481,6 +481,69 @@ pub struct RefreshPlanner {
     /// The frame on the glass shows a picture: an image block, a halftone
     /// field large enough to ghost, not an image inside a line.
     last_showed_picture: bool,
+    /// A boot indexing plate ran `FastClean` over the sleep screen before the
+    /// user's refresh policy was restored. Keep the wake `Full` obligation
+    /// until the first non-plate render honors or declines it.
+    wake_full_pending: bool,
+    /// True when `last_request` is a synthetic boot indexing plate rather than
+    /// a real application frame, so sleep falls back to saved state instead of
+    /// retaining the synthetic Library plate.
+    last_is_boot_plate: bool,
+    /// An application frame has reached the panel since boot or the last
+    /// sleep. A failed flush forgets the glass but not this, so a catalog
+    /// refresh after it is not mistaken for a boot scan.
+    shown_app_frame: bool,
+}
+
+/// Per-scan display state. A failed shell flush must not turn the scan into
+/// a boot scan merely because the planner no longer knows the glass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogRefreshProgress {
+    boot_scan: bool,
+    attempted: bool,
+}
+
+impl CatalogRefreshProgress {
+    /// A boot scan is one with no frame to restore and no application frame
+    /// shown yet. Unknown glass after a failed flush is not a boot.
+    pub const fn new(initial_request: Option<RenderRequest>, planner: &RefreshPlanner) -> Self {
+        Self {
+            boot_scan: initial_request.is_none() && !planner.shown_app_frame,
+            attempted: false,
+        }
+    }
+
+    pub const fn boot_scan(&self) -> bool {
+        self.boot_scan
+    }
+
+    pub const fn attempted(&self) -> bool {
+        self.attempted
+    }
+
+    /// After a shell flush fails, stop painting until the normal render path
+    /// can recover the panel. A real boot scan can retry its initial plate.
+    pub fn next_frame(&mut self, planner: &RefreshPlanner, percent: u8) -> Option<RenderRequest> {
+        let frame = if self.boot_scan && planner.last_request().is_none() {
+            Some(planner.catalog_refresh_boot_frame(percent))
+        } else {
+            planner.catalog_refresh_progress_frame(percent)
+        }?;
+        self.attempted = true;
+        Some(frame)
+    }
+
+    /// A changed Library catalog is repainted by the app using its new row
+    /// addresses. Other views need a synthetic restore even if painting failed.
+    pub fn restore_request(
+        &self,
+        original: Option<RenderRequest>,
+        catalog_changed: bool,
+    ) -> Option<RenderRequest> {
+        original.filter(|request| {
+            self.attempted && (request.view != AppView::Library || !catalog_changed)
+        })
+    }
 }
 
 impl Default for RefreshPlanner {
@@ -501,6 +564,9 @@ impl RefreshPlanner {
             sleep_frame_held: false,
             panel_shows_loading_plate: false,
             last_showed_picture: false,
+            wake_full_pending: false,
+            last_is_boot_plate: false,
+            shown_app_frame: false,
         }
     }
 
@@ -527,6 +593,20 @@ impl RefreshPlanner {
 
     pub const fn last_request(&self) -> Option<RenderRequest> {
         self.last_request
+    }
+
+    /// The last genuine application frame, excluding a synthetic boot
+    /// indexing plate so sleep prefers saved reader context over it.
+    pub const fn last_app_request(&self) -> Option<RenderRequest> {
+        if self.last_is_boot_plate {
+            None
+        } else {
+            self.last_request
+        }
+    }
+
+    pub const fn shown_app_frame(&self) -> bool {
+        self.shown_app_frame
     }
 
     /// Whether the panel shows the sleep screen and nothing has been drawn
@@ -557,6 +637,9 @@ impl RefreshPlanner {
             };
         };
         if !self.fast_refresh_enabled || !self.screen_on {
+            return RefreshMode::Full;
+        }
+        if self.wake_full_pending && request.refresh_policy == RefreshPolicy::FullOnWake {
             return RefreshMode::Full;
         }
         // A type-settings or orientation change redraws whole text columns;
@@ -622,8 +705,7 @@ impl RefreshPlanner {
         mode: RefreshMode,
         shows_picture: bool,
     ) {
-        self.record_render(request, mode);
-        self.last_showed_picture = shows_picture;
+        self.record_render_inner(request, mode, Some(shows_picture), false, false);
     }
 
     /// The frame a rescan's progress repaint draws: the rescan note on the
@@ -650,6 +732,55 @@ impl RefreshPlanner {
             RefreshMode::Fast | RefreshMode::FastClean
         )
         .then_some(frame)
+    }
+
+    /// The full-screen indexing plate shown when a boot-time `RefreshCatalog`
+    /// runs long enough to report progress before the first normal render.
+    ///
+    /// Uses `FastOnly` so a deep-sleep wake with a known sleep screen takes
+    /// `FastClean`, while a cold boot with unknown pixels still takes `Full`.
+    pub fn catalog_refresh_boot_frame(&self, percent: u8) -> RenderRequest {
+        RenderRequest {
+            view: AppView::Library,
+            orientation: DisplayOrientation::PortraitButtonsLeft,
+            refresh_policy: RefreshPolicy::FastOnly,
+            library_rescanning: true,
+            footer_percent: Some(percent),
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        }
+    }
+
+    /// The progress frame a `RefreshCatalog` scan draws over an active shell
+    /// screen or an already-painted boot indexing plate. None while the panel
+    /// is off, while showing a Reading page (whose text arena the scan
+    /// borrows), when `percent` has not risen past what is shown, or when
+    /// flushing would require a full waveform.
+    pub fn catalog_refresh_progress_frame(&self, percent: u8) -> Option<RenderRequest> {
+        let last = self.last_request?;
+        if last.view == AppView::Reading {
+            return None;
+        }
+        if last.library_rescanning && last.footer_percent.is_some_and(|shown| shown >= percent) {
+            return None;
+        }
+        let frame = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(percent),
+            ..last
+        };
+        matches!(
+            self.mode_for(frame),
+            RefreshMode::Fast | RefreshMode::FastClean
+        )
+        .then_some(frame)
+    }
+
+    /// Mark the current panel contents as a transient plate so the next normal
+    /// render takes at least `FastClean`, even if it lands on the same view.
+    pub fn mark_loading_plate(&mut self) {
+        if self.screen_on {
+            self.panel_shows_loading_plate = true;
+        }
     }
 
     /// The Reading frame a plate paints ahead of an open or extend: the frame
@@ -689,11 +820,39 @@ impl RefreshPlanner {
     }
 
     pub fn record_render(&mut self, request: RenderRequest, mode: RefreshMode) {
+        self.record_render_inner(request, mode, None, false, false);
+    }
+
+    /// Records a boot-time indexing plate rendered before the first genuine
+    /// shell frame. Tracks boot-plate provenance explicitly so a later shell
+    /// rescan overlay is never mistaken for a boot plate, and preserves an
+    /// owed full-on-wake refresh until the first real render honors it.
+    pub fn record_boot_plate(&mut self, request: RenderRequest, mode: RefreshMode) {
+        let woke_on_boot_plate = self.last_request.is_none() && self.panel_shows_sleep_screen;
+        let keep_wake_full =
+            mode != RefreshMode::Full && (woke_on_boot_plate || self.wake_full_pending);
+        self.record_render_inner(request, mode, Some(false), true, keep_wake_full);
+    }
+
+    fn record_render_inner(
+        &mut self,
+        request: RenderRequest,
+        mode: RefreshMode,
+        showed_picture: Option<bool>,
+        is_boot_plate: bool,
+        keep_wake_full: bool,
+    ) {
         self.screen_on = true;
         self.last_request = Some(request);
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        self.wake_full_pending = keep_wake_full;
+        self.last_is_boot_plate = is_boot_plate;
+        self.shown_app_frame |= !is_boot_plate;
+        if let Some(shows_picture) = showed_picture {
+            self.last_showed_picture = shows_picture;
+        }
         if mode == RefreshMode::Fast {
             self.fast_refreshes = self.fast_refreshes.saturating_add(1);
         } else {
@@ -703,8 +862,11 @@ impl RefreshPlanner {
 
     /// A loading plate shares the requested Reading view and book with its
     /// eventual page, but must be cleared before that page is displayed.
+    /// Preserve an owed wake `Full` until a `Full` refresh or non-plate render
+    /// settles it.
     pub fn record_loading_plate(&mut self, request: RenderRequest, mode: RefreshMode) {
-        self.record_render_showing(request, mode, false);
+        let keep_wake_full = mode != RefreshMode::Full && self.wake_full_pending;
+        self.record_render_inner(request, mode, Some(false), false, keep_wake_full);
         self.panel_shows_loading_plate = true;
     }
 
@@ -720,6 +882,11 @@ impl RefreshPlanner {
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        if !request.library_rescanning {
+            self.wake_full_pending = false;
+            self.last_is_boot_plate = false;
+            self.shown_app_frame = true;
+        }
     }
 
     /// Records the panel powering down at the end of the sleep handshake.
@@ -737,6 +904,9 @@ impl RefreshPlanner {
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
         self.last_showed_picture = false;
+        self.wake_full_pending = false;
+        self.last_is_boot_plate = false;
+        self.shown_app_frame = false;
     }
 
     /// The previous-frame buffer matches the panel's retained sleep image.
@@ -759,6 +929,8 @@ impl RefreshPlanner {
         self.panel_shows_sleep_screen = false;
         self.sleep_frame_held = false;
         self.panel_shows_loading_plate = false;
+        self.wake_full_pending = false;
+        self.last_is_boot_plate = false;
     }
 
     fn needs_clean_library_refresh(request: RenderRequest, last: RenderRequest) -> bool {
@@ -14004,6 +14176,329 @@ mod tests {
             planner.record_render(frame, mode);
         }
         assert!(cleans >= 2, "the clean came due and was recorded: {cleans}");
+    }
+
+    #[test]
+    fn catalog_refresh_boot_frame_cleans_wake_and_full_refreshes_cold_boot() {
+        let mut wake_planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot_frame = wake_planner.catalog_refresh_boot_frame(15);
+        assert_eq!(boot_frame.footer_percent, Some(15));
+        assert!(boot_frame.library_rescanning);
+        assert_eq!(wake_planner.mode_for(boot_frame), RefreshMode::FastClean);
+        wake_planner.record_boot_plate(boot_frame, RefreshMode::FastClean);
+
+        // Subsequent progress ticks are fast and strictly rising.
+        assert_eq!(wake_planner.catalog_refresh_progress_frame(15), None);
+        assert_eq!(wake_planner.catalog_refresh_progress_frame(10), None);
+        let next = wake_planner
+            .catalog_refresh_progress_frame(42)
+            .expect("rising tick");
+        assert_eq!(wake_planner.mode_for(next), RefreshMode::Fast);
+        wake_planner.record_boot_plate(next, RefreshMode::Fast);
+
+        // Marking the finished boot plate ensures the real boot render cleans it
+        // under FastOnly, and still pays Full when the restored policy is FullOnWake.
+        wake_planner.mark_loading_plate();
+        let real_library = in_library(0, 0).render_request(RenderKind::Page);
+        assert_eq!(real_library.refresh_policy, RefreshPolicy::FullOnWake);
+        assert_eq!(wake_planner.mode_for(real_library), RefreshMode::Full);
+        let fast_library = RenderRequest {
+            refresh_policy: RefreshPolicy::FastOnly,
+            ..real_library
+        };
+        assert_eq!(wake_planner.mode_for(fast_library), RefreshMode::FastClean);
+
+        // Cold boot with unknown glass still gets a Full refresh for the plate.
+        let cold_planner = RefreshPlanner::new();
+        assert_eq!(
+            cold_planner.mode_for(cold_planner.catalog_refresh_boot_frame(15)),
+            RefreshMode::Full
+        );
+    }
+
+    #[test]
+    fn slow_wake_catalog_scan_honors_full_on_wake_on_first_real_render() {
+        // 1. FullOnWake still gets Full after a slow wake boot indexing plate.
+        let mut wake_full = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot_15 = wake_full.catalog_refresh_boot_frame(15);
+        assert_eq!(wake_full.mode_for(boot_15), RefreshMode::FastClean);
+        wake_full.record_boot_plate(boot_15, RefreshMode::FastClean);
+
+        let boot_42 = wake_full
+            .catalog_refresh_progress_frame(42)
+            .expect("rising tick");
+        assert_eq!(wake_full.mode_for(boot_42), RefreshMode::Fast);
+        wake_full.record_boot_plate(boot_42, RefreshMode::Fast);
+
+        wake_full.mark_loading_plate();
+        let home_full = RenderRequest {
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(wake_full.mode_for(home_full), RefreshMode::Full);
+        wake_full.record_render(home_full, RefreshMode::Full);
+        assert_eq!(wake_full.mode_for(home_full), RefreshMode::Fast);
+
+        // 2. FastOnly gets FastClean and clears the wake obligation.
+        let mut wake_fast = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let plate = wake_fast.catalog_refresh_boot_frame(15);
+        assert_eq!(wake_fast.mode_for(plate), RefreshMode::FastClean);
+        wake_fast.record_boot_plate(plate, RefreshMode::FastClean);
+        wake_fast.mark_loading_plate();
+        let home_fast = RenderRequest {
+            refresh_policy: RefreshPolicy::FastOnly,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(wake_fast.mode_for(home_fast), RefreshMode::FastClean);
+        wake_fast.record_render(home_fast, RefreshMode::FastClean);
+        assert_eq!(wake_fast.mode_for(home_full), RefreshMode::Fast);
+
+        // 3. Cold boot already paid Full for the indexing plate; Home only cleans it.
+        let mut cold = RefreshPlanner::new();
+        let cold_plate = cold.catalog_refresh_boot_frame(15);
+        assert_eq!(cold.mode_for(cold_plate), RefreshMode::Full);
+        cold.record_boot_plate(cold_plate, RefreshMode::Full);
+        cold.mark_loading_plate();
+        assert_eq!(cold.mode_for(home_full), RefreshMode::FastClean);
+    }
+
+    #[test]
+    fn loading_plate_after_slow_wake_boot_plate_preserves_full_on_wake() {
+        let reading_full = RenderRequest {
+            view: AppView::Reading,
+            book_id: 10,
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+
+        // Non-Full loading plate keeps wake_full_pending for the real Reading frame.
+        let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot_15 = planner.catalog_refresh_boot_frame(15);
+        assert_eq!(planner.mode_for(boot_15), RefreshMode::FastClean);
+        planner.record_boot_plate(boot_15, RefreshMode::FastClean);
+        planner.mark_loading_plate();
+
+        planner.record_loading_plate(reading_full, RefreshMode::FastClean);
+        assert_eq!(planner.mode_for(reading_full), RefreshMode::Full);
+        planner.record_render(reading_full, RefreshMode::Full);
+        assert_eq!(planner.mode_for(reading_full), RefreshMode::Fast);
+
+        // A Full loading plate already satisfied FullOnWake, so the real frame
+        // only needs FastClean to clear the plate.
+        let mut full_plate = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let boot = full_plate.catalog_refresh_boot_frame(15);
+        full_plate.record_boot_plate(boot, RefreshMode::FastClean);
+        full_plate.mark_loading_plate();
+        full_plate.record_loading_plate(reading_full, RefreshMode::Full);
+        assert_eq!(full_plate.mode_for(reading_full), RefreshMode::FastClean);
+    }
+
+    #[test]
+    fn boot_indexing_plate_is_excluded_from_last_app_request_but_real_rescan_is_kept() {
+        let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let plate = planner.catalog_refresh_boot_frame(15);
+        planner.record_boot_plate(plate, RefreshMode::FastClean);
+        assert_eq!(planner.last_request(), Some(plate));
+        assert_eq!(planner.last_app_request(), None);
+
+        let tick = planner
+            .catalog_refresh_progress_frame(42)
+            .expect("progress tick");
+        planner.record_boot_plate(tick, RefreshMode::Fast);
+        assert_eq!(planner.last_request(), Some(tick));
+        assert_eq!(planner.last_app_request(), None);
+
+        // A genuine Library rescan recorded via record_render right after a boot
+        // plate is never mistaken for a boot plate.
+        let after_boot_rescan = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(50),
+            ..in_library(0, 3).render_request(RenderKind::Page)
+        };
+        planner.record_render(after_boot_rescan, RefreshMode::Fast);
+        assert_eq!(planner.last_app_request(), Some(after_boot_rescan));
+
+        // A genuine Library rescan recorded as the very first frame (no prior
+        // boot plate) is also preserved as last_app_request.
+        let mut fresh = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let first_rescan = RenderRequest {
+            library_rescanning: true,
+            footer_percent: Some(25),
+            ..in_library(0, 3).render_request(RenderKind::Page)
+        };
+        fresh.record_render(first_rescan, RefreshMode::FastClean);
+        assert_eq!(fresh.last_app_request(), Some(first_rescan));
+
+        // Once a genuine app frame renders, sleep selects it.
+        let library = in_library(0, 3).render_request(RenderKind::Page);
+        planner.record_render(library, RefreshMode::FastClean);
+        assert_eq!(planner.last_app_request(), Some(library));
+
+        // A real Library rescan frame after a real app frame remains selectable.
+        let rescan = planner
+            .catalog_refresh_progress_frame(50)
+            .expect("rescan overlay");
+        planner.record_render(rescan, RefreshMode::Fast);
+        assert_eq!(planner.last_app_request(), Some(rescan));
+    }
+
+    #[test]
+    fn catalog_refresh_progress_frame_overlays_shell_views_and_skips_reading() {
+        let mut planner = RefreshPlanner::new();
+        let home = ReaderState::boot().render_request(RenderKind::Page);
+        planner.record_render(home, RefreshMode::Full);
+
+        let first = planner
+            .catalog_refresh_progress_frame(20)
+            .expect("overlay over Home");
+        assert_eq!(first.view, AppView::Home);
+        assert!(first.library_rescanning);
+        assert_eq!(first.footer_percent, Some(20));
+        assert_eq!(planner.mode_for(first), RefreshMode::Fast);
+        planner.record_render(first, RefreshMode::Fast);
+
+        assert_eq!(planner.catalog_refresh_progress_frame(20), None);
+        assert_eq!(
+            planner
+                .catalog_refresh_progress_frame(65)
+                .and_then(|f| f.footer_percent),
+            Some(65)
+        );
+
+        // Reading is skipped so prose isn't overwritten while the text arena is borrowed.
+        let reading = press(ReaderState::boot(), Button::Confirm).render_request(RenderKind::Page);
+        assert_eq!(reading.view, AppView::Reading);
+        planner.record_render(reading, RefreshMode::FastClean);
+        assert_eq!(planner.catalog_refresh_progress_frame(70), None);
+    }
+
+    #[test]
+    fn failed_catalog_shell_progress_still_owes_a_restore() {
+        let mut planner = RefreshPlanner::new();
+        let home = ReaderState::boot().render_request(RenderKind::Page);
+        planner.record_render(home, RefreshMode::Full);
+        let mut progress = CatalogRefreshProgress::new(planner.last_request(), &planner);
+        assert_eq!(progress.restore_request(Some(home), false), None);
+        assert!(progress.next_frame(&planner, 20).is_some());
+
+        // The first flush failed, and the next tick must not paint a boot plate.
+        planner.record_failure();
+        assert!(!progress.boot_scan());
+        assert_eq!(progress.next_frame(&planner, 40), None);
+        assert_eq!(progress.restore_request(Some(home), true), Some(home));
+
+        // The synthetic restore uses the normal render path: unknown glass
+        // needs reinitialization and a full waveform.
+        assert_eq!(planner.mode_for(home), RefreshMode::Full);
+    }
+
+    #[test]
+    fn catalog_refresh_completion_restores_shell_but_not_stale_library_rows() {
+        let mut planner = RefreshPlanner::new();
+        let library = in_library(0, 3).render_request(RenderKind::Page);
+        planner.record_render(library, RefreshMode::Full);
+        let mut progress = CatalogRefreshProgress::new(planner.last_request(), &planner);
+        assert!(progress.next_frame(&planner, 20).is_some());
+        assert_eq!(
+            progress.restore_request(Some(library), false),
+            Some(library)
+        );
+        assert_eq!(progress.restore_request(Some(library), true), None);
+
+        let mut planner = RefreshPlanner::new();
+        let mut boot = CatalogRefreshProgress::new(None, &planner);
+        planner.record_failure();
+        assert!(boot.next_frame(&planner, 20).is_some());
+        planner.record_failure();
+        assert!(boot.next_frame(&planner, 40).is_some());
+        assert!(boot.boot_scan());
+        assert_eq!(boot.restore_request(None, true), None);
+    }
+
+    #[test]
+    fn a_refresh_after_a_failed_flush_mid_session_is_not_a_boot_scan() {
+        let mut planner = RefreshPlanner::new();
+        let reading = press(ReaderState::boot(), Button::Confirm).render_request(RenderKind::Page);
+        planner.record_render(reading, RefreshMode::FastClean);
+        // A later page's flush failed: the glass is unknown and nothing is
+        // held to restore.
+        planner.record_failure();
+        let initial = planner.last_app_request();
+        assert_eq!(initial, None);
+        let mut progress = CatalogRefreshProgress::new(initial, &planner);
+        assert!(!progress.boot_scan());
+        assert_eq!(progress.next_frame(&planner, 40), None);
+        assert!(!progress.attempted());
+
+        // A sleep ends the session, so a refresh before the next frame is a
+        // boot scan again.
+        planner.record_sleep(true);
+        assert!(CatalogRefreshProgress::new(None, &planner).boot_scan());
+    }
+
+    #[test]
+    fn consecutive_catalog_refreshes_preserve_original_shell_request() {
+        let mut planner = RefreshPlanner::new();
+        let library = in_library(0, 3).render_request(RenderKind::Page);
+        planner.record_render(library, RefreshMode::Full);
+
+        // First refresh paints a progress frame and holds the original shell request.
+        let mut held: Option<RenderRequest> = None;
+        let first_initial = held.or_else(|| planner.last_request());
+        let mut first = CatalogRefreshProgress::new(first_initial, &planner);
+        let first_progress = first.next_frame(&planner, 25).expect("first progress");
+        planner.record_render(first_progress, RefreshMode::FastClean);
+        held = first.restore_request(first_initial, false);
+        assert_eq!(held, Some(library));
+
+        // Second refresh before the held restore renders must reuse `held`,
+        // not the planner's `library_rescanning` progress frame.
+        let second_initial = held.or_else(|| planner.last_request());
+        let mut second = CatalogRefreshProgress::new(second_initial, &planner);
+        assert!(second.next_frame(&planner, 50).is_some());
+        let restored = second
+            .restore_request(second_initial, false)
+            .expect("second restore");
+        assert_eq!(restored, library);
+        assert!(!restored.library_rescanning);
+        assert_eq!(restored.footer_percent, None);
+
+        // If the second refresh changed the catalog on Library, the held
+        // request is discarded instead of restoring stale row addresses.
+        assert_eq!(second.restore_request(second_initial, true), None);
+    }
+
+    #[test]
+    fn consecutive_boot_catalog_refreshes_preserve_boot_plate_provenance() {
+        let mut planner = RefreshPlanner::new().with_panel_shows_sleep_screen(true);
+        let held: Option<RenderRequest> = None;
+
+        let first_initial = held.or_else(|| planner.last_app_request());
+        assert_eq!(first_initial, None);
+        let mut first = CatalogRefreshProgress::new(first_initial, &planner);
+        assert!(first.boot_scan());
+        let first_frame = first.next_frame(&planner, 15).expect("boot plate 15%");
+        assert_eq!(planner.mode_for(first_frame), RefreshMode::FastClean);
+        planner.record_boot_plate(first_frame, RefreshMode::FastClean);
+        assert_eq!(first.restore_request(first_initial, false), None);
+        planner.mark_loading_plate();
+
+        let second_initial = held.or_else(|| planner.last_app_request());
+        assert_eq!(second_initial, None);
+        let mut second = CatalogRefreshProgress::new(second_initial, &planner);
+        assert!(second.boot_scan());
+        let second_frame = second.next_frame(&planner, 42).expect("boot plate 42%");
+        assert_eq!(planner.mode_for(second_frame), RefreshMode::FastClean);
+        planner.record_boot_plate(second_frame, RefreshMode::FastClean);
+        assert_eq!(second.restore_request(second_initial, false), None);
+        assert_eq!(planner.last_app_request(), None);
+        planner.mark_loading_plate();
+
+        let home_full = RenderRequest {
+            refresh_policy: RefreshPolicy::FullOnWake,
+            ..ReaderState::boot().render_request(RenderKind::Page)
+        };
+        assert_eq!(planner.mode_for(home_full), RefreshMode::Full);
     }
 
     /// Every step of the actions sheet covers or uncovers list rows, so each

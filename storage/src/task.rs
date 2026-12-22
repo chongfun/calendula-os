@@ -17,7 +17,7 @@ use app_core::{
 };
 use embassy_time::Instant;
 use proto::nvm::AppStateRecord;
-use reader_cache::store::{BookLoadStatus, LibraryScanStatus, ReaderStore};
+use reader_cache::store::{BookLoadStatus, LibraryScanStatus, ReaderFault, ReaderStore};
 
 /// What the storage task needs from the firmware, beyond the card.
 pub trait Host {
@@ -101,6 +101,15 @@ pub struct PendingRescan {
     size: u32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadingReload {
+    #[default]
+    None,
+    Owed {
+        rebind_allowed: bool,
+    },
+}
+
 /// The storage task's own state, between commands and background slices.
 #[derive(Default)]
 pub struct StorageTask {
@@ -122,6 +131,9 @@ pub struct StorageTask {
     pub evidence_settled: Option<book_build::EvidencePlace>,
     pub pending_evidence: Option<book_build::SourceEvidenceJob>,
     pub catalog_refresh: CatalogRefresh,
+    /// Set when a catalog refresh could not restore the resident reading
+    /// section, so an idle slice reloads or rebuilds it once.
+    reading_reload_owed: ReadingReload,
     /// The idle image work done since the reader last did anything: a
     /// command clears it, so the window around the page they moved to is
     /// looked at again (unless the store's note covers it).
@@ -430,6 +442,7 @@ impl StorageTask {
             &mut self.background_build,
             &mut self.pending_place,
             &mut self.catalog_refresh,
+            &mut self.reading_reload_owed,
             portrait,
             &mut self.pending_rescan,
             &mut self.frontlight,
@@ -488,7 +501,7 @@ impl StorageTask {
         }
         #[cfg(feature = "touch-ui")]
         let epoch_before = sd_library.catalog_epoch();
-        if !scan_books_after_flush(
+        let Some(scan) = scan_books_after_flush(
             card,
             sd_library,
             &mut self.pending_progress,
@@ -497,12 +510,18 @@ impl StorageTask {
             &mut self.last_progress_write,
             &mut self.pending_place,
             &mut self.catalog_refresh,
-        ) {
+        ) else {
             // Nothing moved, and the page is still resident for the next
             // pick to write.
             host.send_required(&LibraryEvent::RowFailed { request_id });
             return;
-        }
+        };
+        restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
+        host.send(&LibraryEvent::Scanned {
+            count: sd_library.catalog_count_u16(),
+            catalog_epoch: sd_library.catalog_epoch(),
+        });
+        scan.send_retired_wait(host);
         #[cfg(feature = "touch-ui")]
         retire_relayout_after_scan(
             card,
@@ -513,11 +532,6 @@ impl StorageTask {
             &mut self.background_build,
             Some(&mut self.epub_scratch),
         );
-        restore_saved_state(card, host, sd_library, &mut self.state_restored, true);
-        host.send(&LibraryEvent::Scanned {
-            count: sd_library.catalog_count_u16(),
-            catalog_epoch: sd_library.catalog_epoch(),
-        });
         // A failed scan may leave the old catalog in place. It cannot prove
         // that the physical row which prompted this scan still exists.
         if crate::library_sd::live_book(card, at, &locator, size)
@@ -630,6 +644,8 @@ impl StorageTask {
                 .is_some_and(|ready| ready.revision != sd_library.title_index_revision())
             || (sd_library.title_index_requested() && self.title_ready.is_none())
             || self.background_build.is_some()
+            || self.place_rebind_owed()
+            || self.reading_reload_step(sd_library, last_request).is_some()
             || self.image_step(sd_library, last_request).is_some()
             || self
                 .pending_place
@@ -659,9 +675,8 @@ impl StorageTask {
         {
             return None;
         }
-        let index = ReaderStore::selected_book_index(request.book_id)?;
+        let index = sd_library.loaded_reader_row(request.book_id)?;
         if request.image_mode != app_core::ImageMode::Display
-            || sd_library.loaded_index != Some(index)
             || sd_library.reader_status() != BookLoadStatus::Ready
             || sd_library.portrait() != app_core::is_portrait(request.orientation)
             || sd_library.type_settings() != request.type_settings()
@@ -738,6 +753,287 @@ impl StorageTask {
                 place_pending: pending_place_active(&self.pending_place, book_id),
                 #[cfg(feature = "touch-ui")]
                 jump_landing: app_core::JumpLanding::Chosen,
+            });
+        }
+    }
+
+    fn place_rebind_owed(&self) -> bool {
+        self.pending_place
+            .as_ref()
+            .is_some_and(|waiting| waiting.rebind_owed && !waiting.stopped)
+    }
+
+    /// Retry the rebind a refused post-scan lookup deferred. `true` when this
+    /// slice is spent (either the card refused again, or a resolved rebind
+    /// yields so an owed reading reload runs before the old walk). After
+    /// `PLACE_READ_REFUSALS` refusals the book is reported unreadable, as the
+    /// reading reload does, and the hold stays.
+    fn place_rebind_slice(
+        &mut self,
+        card: &mut impl Card,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+    ) -> bool {
+        if !self.place_rebind_owed() {
+            return false;
+        }
+        let Some(waiting) = self.pending_place.as_mut() else {
+            return false;
+        };
+        let book_id = waiting.hold.book_id();
+        let held_owner = sd_library.loaded_book_identity(book_id) == Some(waiting.source_identity);
+        let Some(handle) = ReaderStore::selected_book_index(book_id).filter(|_| held_owner) else {
+            // Another book is loaded now, and the place slice's own row check
+            // settles this wait.
+            waiting.rebind_owed = false;
+            return false;
+        };
+        let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
+        if lookup != Err(ReaderFault::Card) {
+            if let ReadingReload::Owed { rebind_allowed } = &mut self.reading_reload_owed {
+                *rebind_allowed = false;
+            }
+            if let Some(event) =
+                rebind_place_after_scan(sd_library, &mut self.pending_place, handle, true, lookup)
+            {
+                host.send_required(&event);
+            }
+            return lookup.is_ok() && self.reading_reload_owed != ReadingReload::None;
+        }
+        let Some(waiting) = self.pending_place.as_mut() else {
+            return true;
+        };
+        waiting.refusals = waiting.refusals.saturating_add(1);
+        if waiting.refusals < PLACE_READ_REFUSALS {
+            return true;
+        }
+        slog!("restore: the card kept refusing the place's rebind");
+        waiting.rebind_owed = false;
+        waiting.stopped = true;
+        waiting.paused_away = false;
+        sd_library.reader_resolution_failed(handle);
+        sd_library.set_reader_fault(ReaderFault::Card);
+        self.background_build = None;
+        self.reading_reload_owed = ReadingReload::None;
+        host.send_required(&LibraryEvent::BookOpenUnreadable {
+            book_id,
+            request_tag: 0,
+        });
+        true
+    }
+
+    /// Whether an active Reading frame's arena was left empty while the book
+    /// stays marked `Ready` (for instance after a scan whose section restore
+    /// could not hit the card), so an idle slice should reload or rebuild it.
+    fn reading_reload_step(
+        &self,
+        sd_library: &ReaderStore,
+        last_request: Option<RenderRequest>,
+    ) -> Option<(u32, usize, u16, u32)> {
+        let ReadingReload::Owed { rebind_allowed } = self.reading_reload_owed else {
+            return None;
+        };
+        if self.place_rebind_owed() {
+            return None;
+        }
+        let request = last_request.filter(|request| request.view == AppView::Reading)?;
+        let handle = ReaderStore::selected_book_index(request.book_id)?;
+        #[cfg(feature = "touch-ui")]
+        if self.pending_place.as_ref().is_some_and(|waiting| {
+            waiting.canceled_relayout || (!waiting.stopped && waiting.relayout_request_id.is_some())
+        }) {
+            return None;
+        }
+        // Only reload books verified on a live catalog row (or whose active
+        // handle hit a transient card refusal during post-scan rebind); deleted
+        // books are left to explicit reader actions so an idle slice does not
+        // mark them unreadable and close an open overlay.
+        if sd_library.text_holds_toc()
+            || sd_library.reader_status() != BookLoadStatus::Ready
+            || sd_library.page_count() > 0
+            || sd_library.portrait() != app_core::is_portrait(request.orientation)
+            || sd_library.type_settings() != request.type_settings()
+            || (sd_library.loaded_reader_row(request.book_id).is_none()
+                && !(rebind_allowed && sd_library.reader_handle() == Some(handle)))
+        {
+            return None;
+        }
+        Some((request.book_id, handle, request.chapter, request.page))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reading_reload_slice(
+        &mut self,
+        card: &mut impl Card,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+        font_metrics: &mut crate::custom_font::MetricCache,
+        book_id: u32,
+        handle: usize,
+        chapter: u16,
+        page: u32,
+    ) {
+        self.reading_reload_owed = ReadingReload::None;
+        let row = match crate::library_sd::load_reader_entry_checked(card, sd_library, handle) {
+            Ok(row) => row,
+            Err(fault) => {
+                sd_library.reader_resolution_failed(handle);
+                sd_library.set_reader_fault(fault);
+                self.background_build = None;
+                if let Some(waiting) = self.pending_place.as_mut() {
+                    if waiting.hold.book_id() == book_id {
+                        waiting.stopped = true;
+                        waiting.paused_away = false;
+                    }
+                }
+                host.send_required(&LibraryEvent::BookOpenUnreadable {
+                    book_id,
+                    request_tag: 0,
+                });
+                return;
+            }
+        };
+        let scratch = host.ensure_scratch(&mut self.epub_scratch);
+        let outcome = book_build::build_or_load_book_cache(
+            card,
+            sd_library,
+            row,
+            chapter,
+            page as usize,
+            scratch,
+            font_metrics,
+        );
+        apply_build_outcome(&mut self.background_build, outcome, book_id);
+        let mut landed_position = None;
+        let requested_readable = sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
+            && sd_library.holds_global_page(page);
+        if !requested_readable {
+            let pages = sd_library.advertised_page_count();
+            let first_fallback = if page >= pages && pages > 0 {
+                pages - 1
+            } else {
+                0
+            };
+            for candidate in [first_fallback, 0] {
+                if candidate == page {
+                    continue;
+                }
+                if load_target_page(
+                    card,
+                    host,
+                    sd_library,
+                    row as u16,
+                    candidate,
+                    book_id,
+                    &mut self.epub_scratch,
+                    font_metrics,
+                    &mut self.background_build,
+                ) {
+                    landed_position = Some(candidate);
+                    break;
+                }
+                if candidate == 0 {
+                    break;
+                }
+            }
+        }
+        let target_page = landed_position.unwrap_or(page);
+        if sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
+            && sd_library.holds_global_page(target_page)
+        {
+            rebind_pending_place_row(sd_library, &mut self.pending_place, book_id, row);
+            if let Some(fallback) = landed_position {
+                let id = source_identity(sd_library, book_id);
+                let updated = match self.pending_place.as_mut() {
+                    Some(waiting)
+                        if waiting.hold.book_id() == book_id && waiting.source_identity == id =>
+                    {
+                        // The reload's fallback is not a reader choice; keep both
+                        // the old landing and the fallback protected against saves
+                        // and leave any unfinished restore live for later slices.
+                        let moved = waiting.hold.landed() != fallback;
+                        waiting.hold.settled_on(fallback);
+                        waiting.paused_away = false;
+                        waiting.resolved_page = None;
+                        if moved {
+                            waiting.awaiting_landing = true;
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if !updated {
+                    // The reload fell back without an existing hold; guard the
+                    // unchosen fallback so autosave or sleep cannot overwrite
+                    // the durable reading place until the reader navigates away.
+                    self.pending_place = Some(PendingPlace {
+                        hold: {
+                            let mut hold = app_core::storage_loop::PlaceHold::new(book_id, page);
+                            hold.settled_on(fallback);
+                            hold
+                        },
+                        index: row as u16,
+                        source_identity: id,
+                        place: book_build::SavedPlace::Place {
+                            anchor: proto::anchor::ContentAnchor::at(0, 0),
+                            exact: false,
+                            progression: None,
+                        },
+                        refusals: 0,
+                        stopped: true,
+                        paused_away: false,
+                        chosen: false,
+                        awaiting_landing: false,
+                        fallback_hold: true,
+                        relayout_request_id: None,
+                        resolved_page: None,
+                        rebind_owed: false,
+                        #[cfg(feature = "touch-ui")]
+                        canceled_relayout: false,
+                        #[cfg(feature = "touch-ui")]
+                        deferred_pointer: None,
+                        #[cfg(feature = "touch-ui")]
+                        rollback_layout: None,
+                    });
+                }
+            }
+            host.send_loaded(&LibraryEvent::Loaded {
+                book_id,
+                pages: sd_library.advertised_page_count(),
+                complete: !sd_library.book_index_is_partial(),
+                chapters: sd_library.chapter_count_for_ui(),
+                current_chapter: sd_library.current_chapter(),
+                chapter_pages: reader_cache::store::chapter_pages_for_event(sd_library),
+                chapter_subsections: reader_cache::store::chapter_subsections_for_event(sd_library),
+                position: landed_position,
+                text_replaced: true,
+                request_tag: 0,
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(
+                    sd_library.type_settings(),
+                    sd_library.portrait(),
+                )),
+                #[cfg(feature = "touch-ui")]
+                place_pending: pending_place_active(&self.pending_place, book_id),
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
+            });
+        } else {
+            if sd_library.reader_status() == BookLoadStatus::Ready {
+                sd_library.set_reader_status(BookLoadStatus::Error);
+            }
+            self.background_build = None;
+            if let Some(waiting) = self.pending_place.as_mut() {
+                if waiting.hold.book_id() == book_id {
+                    waiting.stopped = true;
+                    waiting.paused_away = false;
+                }
+            }
+            host.send_required(&LibraryEvent::BookOpenUnreadable {
+                book_id,
+                request_tag: 0,
             });
         }
     }
@@ -830,6 +1126,9 @@ impl StorageTask {
         if self.title_adoption_retry {
             return self.title_adoption_refusals;
         }
+        if self.reading_reload_step(sd_library, last_request).is_some() {
+            return 0;
+        }
         if self.title_index_step_eligible(sd_library, last_request) {
             return if self.title_job.is_none()
                 && self.title_index_retry_revision == Some(sd_library.title_index_revision())
@@ -838,6 +1137,12 @@ impl StorageTask {
             } else {
                 0
             };
+        }
+        if self.place_rebind_owed() {
+            return self
+                .pending_place
+                .as_ref()
+                .map_or(0, |waiting| waiting.refusals);
         }
         if self
             .image_step_eligible(sd_library, last_request, active_relayout)
@@ -967,6 +1272,21 @@ impl StorageTask {
             self.announce_title_index(host, sd_library);
             return;
         }
+        if let Some((book_id, handle, chapter, page)) =
+            self.reading_reload_step(sd_library, last_request)
+        {
+            self.reading_reload_slice(
+                card,
+                host,
+                sd_library,
+                font_metrics,
+                book_id,
+                handle,
+                chapter,
+                page,
+            );
+            return;
+        }
         if self.title_index_retry_revision != Some(sd_library.title_index_revision()) {
             // The previous failures belonged to an older catalog; a new
             // generation gets a fresh retry budget.
@@ -1079,6 +1399,11 @@ impl StorageTask {
         let active_relayout_id = host.active_type_relayout_request_id();
         #[cfg(feature = "touch-ui")]
         if self.retire_stale_relayout(active_relayout_id) {
+            return;
+        }
+        // Every step below checks the loaded row, so a rebind a refused
+        // read deferred goes first.
+        if self.place_rebind_slice(card, host, sd_library) {
             return;
         }
         // The images around the page on screen come before the walk: they
@@ -1202,7 +1527,7 @@ impl StorageTask {
                             && !pending_place_active(&self.pending_place, book_id)
                             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
                         {
-                            if !pending_row_matches(sd_library, pending_row_identity) {
+                            if !pending_row_matches(sd_library, book_id, pending_row_identity) {
                                 if let Some(waiting) = self.pending_place.as_mut() {
                                     waiting.relayout_request_id = None;
                                     waiting.deferred_pointer = None;
@@ -1702,7 +2027,9 @@ impl StorageTask {
                 PlaceOutcome::Moved(_) | PlaceOutcome::Unreadable
             )
             && !sd_library.covers_global_page(
-                ReaderStore::selected_book_index(pending.book_id).unwrap_or(usize::MAX),
+                sd_library
+                    .loaded_reader_row(pending.book_id)
+                    .unwrap_or(usize::MAX),
                 reader_page,
             )
         {
@@ -1773,7 +2100,7 @@ impl StorageTask {
         if was_place_pending
             && !pending_place_active(&self.pending_place, pending.book_id)
             && !self.pending_place.as_ref().is_some_and(|w| w.paused_away)
-            && !pending_row_matches(sd_library, pending_row_identity)
+            && !pending_row_matches(sd_library, pending.book_id, pending_row_identity)
         {
             if let Some(waiting) = self.pending_place.as_mut() {
                 waiting.relayout_request_id = None;
@@ -2070,7 +2397,11 @@ fn retire_relayout_after_scan(
         return;
     };
     let catalog_changed = sd_library.catalog_epoch() != epoch_before
-        || !pending_row_matches(sd_library, Some((waiting.index, waiting.source_identity)));
+        || !pending_row_matches(
+            sd_library,
+            waiting.hold.book_id(),
+            Some((waiting.index, waiting.source_identity)),
+        );
     let custom_lost = !sd_library.custom_font_available()
         && (sd_library.type_settings().family == display::font::FontFamily::Custom
             || waiting
@@ -2264,9 +2595,10 @@ fn resolve_pending_place(
     }
     // The row is about to be dereferenced, so it has to still be the book this
     // place was read from.
-    let row_holds_it = sd_library
-        .catalog_entry(waiting.index as usize)
-        .is_some_and(|entry| (entry.source_hash, entry.byte_size) == waiting.source_identity);
+    let row_holds_it = sd_library.loaded_reader_row(book_id) == Some(waiting.index as usize)
+        && sd_library
+            .catalog_entry(waiting.index as usize)
+            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == waiting.source_identity);
     if !row_holds_it {
         slog!("restore: the row this place was waiting on holds another book");
         *pending_place = None;
@@ -2584,11 +2916,16 @@ fn pending_place_active(pending_place: &Option<PendingPlace>, book_id: u32) -> b
 }
 
 #[cfg(feature = "touch-ui")]
-fn pending_row_matches(sd_library: &ReaderStore, identity: Option<(u16, (u32, u32))>) -> bool {
+fn pending_row_matches(
+    sd_library: &ReaderStore,
+    book_id: u32,
+    identity: Option<(u16, (u32, u32))>,
+) -> bool {
     identity.is_some_and(|(index, source_identity)| {
-        sd_library
-            .catalog_entry(index as usize)
-            .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
+        sd_library.loaded_reader_row(book_id) == Some(index as usize)
+            && sd_library
+                .catalog_entry(index as usize)
+                .is_some_and(|entry| (entry.source_hash, entry.byte_size) == source_identity)
     })
 }
 
@@ -2615,6 +2952,24 @@ fn jump_landing_settled(waiting: &PendingPlace, last_request: Option<RenderReque
         }
         AppView::Chapters => false,
         AppView::Home | AppView::Library | AppView::Settings | AppView::Wireless => true,
+    }
+}
+
+fn rebind_pending_place_row(
+    sd_library: &ReaderStore,
+    pending_place: &mut Option<PendingPlace>,
+    book_id: u32,
+    row: usize,
+) {
+    let Some(waiting) = pending_place.as_mut() else {
+        return;
+    };
+    if waiting.hold.book_id() == book_id
+        && waiting.source_identity == source_identity(sd_library, book_id)
+        && sd_library.loaded_reader_row(book_id) == Some(row)
+    {
+        waiting.index = row as u16;
+        waiting.rebind_owed = false;
     }
 }
 
@@ -2666,6 +3021,11 @@ pub struct PendingPlace {
     /// Target page queued by `PlaceOutcome::Moved(page)` so background build slices
     /// keep its section resident until `display`'s `last_request` advances to `page`.
     resolved_page: Option<u32>,
+    /// A scan advanced the catalog epoch and the card refused the lookup that
+    /// rebinds this place's book to its new row. A refused read does not show
+    /// that the book left, so the wait stays live and an idle slice retries
+    /// the rebind before anything dereferences the row.
+    rebind_owed: bool,
     /// Set when an in-flight Type relayout is retired/canceled so subsequent
     /// idle image slices never announce the abandoned provisional layout.
     #[cfg(feature = "touch-ui")]
@@ -3046,6 +3406,7 @@ pub fn handle_storage_command(
     background_build: &mut Option<BackgroundBuild>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
+    reading_reload_owed: &mut ReadingReload,
     portrait: bool,
     pending_rescan: &mut Option<PendingRescan>,
     frontlight: &mut FrontlightPersist,
@@ -3238,7 +3599,8 @@ pub fn handle_storage_command(
                 Some(epub_scratch),
             );
             restore_or_flush_frontlight(card, host, frontlight);
-            if !scan_books_after_flush(
+            let arena = book_build::CatalogArenaState::capture(sd_library);
+            let Some(scan) = scan_books_after_flush(
                 card,
                 sd_library,
                 pending_progress,
@@ -3247,11 +3609,42 @@ pub fn handle_storage_command(
                 last_progress_write,
                 pending_place,
                 catalog_refresh,
-            ) {
+            ) else {
                 catalog_refresh.owed = true;
                 catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
                 return;
+            };
+            // Restore the TOC window or reading section before any app or
+            // synthetic shell render can read it. Even a fast scan borrows the
+            // text arena. Preserve any outstanding obligation when no arena
+            // was captured (for instance, a refresh while already empty).
+            if let Some(arena) = arena {
+                let walk_is_live = book_build::build_walk_is_live(
+                    sd_library,
+                    background_build.map(|pending| pending.book_id),
+                    epub_scratch.as_deref(),
+                );
+                *reading_reload_owed = if arena.restore(card, sd_library, walk_is_live) {
+                    ReadingReload::None
+                } else {
+                    ReadingReload::Owed {
+                        rebind_allowed: scan.reader_lookup_refused == Some(true),
+                    }
+                };
+            } else if let Some(refused) = scan.reader_lookup_refused {
+                if let ReadingReload::Owed { rebind_allowed } = reading_reload_owed {
+                    *rebind_allowed = refused;
+                }
             }
+            // Past the write, this is an ordinary refresh whatever its scan
+            // did, so the refused writes' backoff is spent.
+            *catalog_refresh = CatalogRefresh::default();
+            restore_saved_state(card, host, sd_library, state_restored, false);
+            host.send(&LibraryEvent::Scanned {
+                count: sd_library.catalog_count_u16(),
+                catalog_epoch: sd_library.catalog_epoch(),
+            });
+            scan.send_retired_wait(host);
             #[cfg(feature = "touch-ui")]
             retire_relayout_after_scan(
                 card,
@@ -3262,14 +3655,6 @@ pub fn handle_storage_command(
                 background_build,
                 Some(epub_scratch),
             );
-            // Past the write, this is an ordinary refresh whatever its scan
-            // did, so the refused writes' backoff is spent.
-            *catalog_refresh = CatalogRefresh::default();
-            restore_saved_state(card, host, sd_library, state_restored, false);
-            host.send(&LibraryEvent::Scanned {
-                count: sd_library.catalog_count_u16(),
-                catalog_epoch: sd_library.catalog_epoch(),
-            });
             if let Some(landing) = stale_landing {
                 relist_after_stale_refresh(card, host, sd_library, portrait, landing);
             } else {
@@ -3369,6 +3754,16 @@ pub fn handle_storage_command(
                 bool,
                 u32,
             )> = None;
+            // Keep OpenSequence's app handle unchanged. Its card-facing actions
+            // use the physical row resolved at StageBook, after close-out.
+            let mut row = index;
+            let row_open = matches!(
+                command,
+                StorageCommand::OpenBook {
+                    catalog_epoch: Some(_),
+                    ..
+                }
+            );
             // `Some(ram_hit)` once a section load was reached; a transaction the
             // close-out refused never gets that far and must not report an open
             // that did not happen.
@@ -3476,20 +3871,27 @@ pub fn handle_storage_command(
                         // Read this book's catalog record into the active-entry
                         // slot so the reader pipeline (load_position,
                         // build_or_load) resolves it from the card rather than
-                        // the list window. A failure leaves the entry unset and
-                        // the open falls through to the usual bad-index error.
-                        crate::library_sd::load_active_entry(card, sd_library, index as usize);
-                        if (exact_return || open.is_extend())
-                            && pending_place.as_ref().is_some_and(|waiting| {
-                                waiting.index != index
-                                    || waiting.source_identity
-                                        != source_identity(sd_library, book_id)
-                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
-                                        != app_core::storage_loop::HoldVerdict::Held
-                            })
-                        {
-                            *pending_place = None;
-                        }
+                        // the list window. An unfenced open names a reader
+                        // handle, not a row; resolve it only after close-out.
+                        let resolved = if row_open {
+                            if crate::library_sd::load_active_entry(
+                                card,
+                                sd_library,
+                                index as usize,
+                            ) {
+                                sd_library.bind_reader_handle(index as usize, index as usize);
+                                Ok(index as usize)
+                            } else {
+                                // The fenced pick already proved the live file.
+                                Err(ReaderFault::Card)
+                            }
+                        } else {
+                            crate::library_sd::load_reader_entry_checked(
+                                card,
+                                sd_library,
+                                index as usize,
+                            )
+                        };
                         // Adopt the command's type settings before the RAM fast
                         // path: a settings change drops the loaded page
                         // coverage, so the request falls through to the cache
@@ -3500,22 +3902,58 @@ pub fn handle_storage_command(
                             ..
                         } = command
                         {
-                            if prev.book_id == book_id
-                                && sd_library.loaded_index == Some(usize::from(index))
-                                && sd_library.reader_status() == BookLoadStatus::Ready
-                            {
-                                relayout_rollback_layout = Some((
-                                    index,
-                                    sd_library.type_settings(),
-                                    sd_library.portrait(),
-                                    prev.screen,
-                                ));
+                            if let Ok(resolved_row) = resolved {
+                                if prev.book_id == book_id
+                                    && sd_library.loaded_reader_row(book_id) == Some(resolved_row)
+                                    && sd_library.reader_status() == BookLoadStatus::Ready
+                                {
+                                    relayout_rollback_layout = Some((
+                                        resolved_row as u16,
+                                        sd_library.type_settings(),
+                                        sd_library.portrait(),
+                                        prev.screen,
+                                    ));
+                                }
                             }
                         }
+                        // Adopt the requested layout even when resolution fails,
+                        // so the matching reader error replaces the loading plate.
+                        // On success this also invalidates old page coverage
+                        // before the RAM fast path.
                         sd_library.set_layout(type_settings, portrait);
+                        let resolved = match resolved {
+                            Ok(row) => row,
+                            Err(fault) => {
+                                if row_open && !exact_return {
+                                    sd_library.row_staging_failed(index as usize);
+                                } else {
+                                    sd_library.reader_resolution_failed(index as usize);
+                                }
+                                sd_library.set_reader_fault(fault);
+                                landed_nothing = true;
+                                open.section_failed();
+                                continue;
+                            }
+                        };
+                        row = resolved as u16;
+                        if !row_open && (exact_return || open.is_extend()) {
+                            rebind_pending_place_row(sd_library, pending_place, book_id, resolved);
+                        }
+                        if (exact_return || open.is_extend())
+                            && pending_place.as_ref().is_some_and(|waiting| {
+                                waiting.index != row
+                                    || waiting.source_identity
+                                        != source_identity(sd_library, book_id)
+                                    || waiting.hold.verdict(book_id, u32::from(open.target_page()))
+                                        != app_core::storage_loop::HoldVerdict::Held
+                            })
+                        {
+                            *pending_place = None;
+                        }
                         open.staged();
                     }
-                    OpenAction::LoadSavedPosition { index } => {
+                    OpenAction::LoadSavedPosition { .. } => {
+                        let index = row;
                         // The place is read here and resolved after the load:
                         // it names content, and which page that content falls
                         // on is decided by the pagination this open is about
@@ -3536,16 +3974,15 @@ pub fn handle_storage_command(
                             );
                         }
                     }
-                    OpenAction::LoadSection {
-                        index,
-                        chapter,
-                        page,
-                    } => {
+                    OpenAction::LoadSection { chapter, page, .. } => {
+                        *reading_reload_owed = ReadingReload::None;
+                        let index = row;
                         // The requested page is usually inside the section
                         // window that is already loaded; answering from RAM
                         // keeps ordinary page turns free of card init, FAT, and
                         // cache-file traffic.
-                        let ram_hit = sd_library.covers_global_page(index as usize, page as u32);
+                        let ram_hit = sd_library.loaded_reader_row(book_id) == Some(index as usize)
+                            && sd_library.covers_global_page(index as usize, page as u32);
                         section_loaded = Some(ram_hit);
                         if ram_hit {
                             slog!(
@@ -3750,6 +4187,7 @@ pub fn handle_storage_command(
                                     .active_type_relayout_request_id()
                                     .filter(|&active| active == request_id && !reached),
                                 resolved_page: None,
+                                rebind_owed: false,
                                 #[cfg(feature = "touch-ui")]
                                 canceled_relayout: false,
                                 #[cfg(feature = "touch-ui")]
@@ -3873,7 +4311,7 @@ pub fn handle_storage_command(
                             host,
                             sd_library,
                             epub_scratch,
-                            index as usize,
+                            row as usize,
                             shown,
                             request_id,
                         );
@@ -3906,6 +4344,7 @@ pub fn handle_storage_command(
                 }
             }
             if sd_library.title_reland_owed() {
+                let index = row;
                 let place = sd_library
                     .book_location(index as usize)
                     .and_then(|(at, path)| {
@@ -3982,17 +4421,33 @@ pub fn handle_storage_command(
                 });
                 return;
             }
-            crate::library_sd::load_active_entry(card, sd_library, index as usize);
+            let Some(index) =
+                crate::library_sd::load_reader_entry(card, sd_library, index as usize)
+            else {
+                // A TOC read is not a book open. Keep any same-book metadata
+                // on a refused read, but never report another book's chapters.
+                if sd_library.loaded_reader_handle() != Some(index as usize) {
+                    sd_library.reader_resolution_failed(index as usize);
+                }
+                // Even on failure the admitted request must settle the app's
+                // chapter touch fence. Back or a jump can retry the reader.
+                emit_chapters_loaded(host, sd_library, request_id, book_id);
+                return;
+            };
+            rebind_pending_place_row(sd_library, pending_place, book_id, index);
             // The overview opens with the cursor on the current chapter, so
             // center the first TOC window there.
             let ok = book_build::ensure_toc_window(
                 card,
                 sd_library,
-                index as usize,
+                index,
                 sd_library.current_chapter() as usize,
                 None,
                 true,
             );
+            if ok && sd_library.text_holds_toc() {
+                *reading_reload_owed = ReadingReload::None;
+            }
             slog!(
                 "storage: chapters loaded book_id={} ok={} count={}",
                 book_id,
@@ -4027,8 +4482,24 @@ pub fn handle_storage_command(
                 });
                 return;
             }
-            crate::library_sd::load_active_entry(card, sd_library, index as usize);
             sd_library.set_layout(type_settings, portrait);
+            let row = match crate::library_sd::load_reader_entry_checked(
+                card,
+                sd_library,
+                index as usize,
+            ) {
+                Ok(row) => row,
+                Err(fault) => {
+                    sd_library.reader_resolution_failed(index as usize);
+                    sd_library.set_reader_fault(fault);
+                    host.send_loaded(&LibraryEvent::BookOpenUnreadable {
+                        book_id,
+                        request_tag: app_core::loaded_request_tag(request_id),
+                    });
+                    return;
+                }
+            };
+            let index = row as u16;
             // Do not load the collapsed viewport here: it can be far from
             // the selected subsection. Keep the selected on-disk record in
             // the text arena before resolving its spine or page.
@@ -4110,6 +4581,7 @@ pub fn handle_storage_command(
                 font_metrics,
             );
             apply_build_outcome(background_build, outcome, book_id);
+            *reading_reload_owed = ReadingReload::None;
             // A failed build may have cleared the reader buffer. Touch jumps
             // first try to restore the actual origin, then the first page,
             // then the unreadable plate. Bezel jumps retain their old policy.
@@ -4206,6 +4678,7 @@ pub fn handle_storage_command(
                     fallback_hold: true,
                     relayout_request_id: None,
                     resolved_page: None,
+                    rebind_owed: false,
                     #[cfg(feature = "touch-ui")]
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
@@ -4231,6 +4704,7 @@ pub fn handle_storage_command(
                     fallback_hold: false,
                     relayout_request_id: None,
                     resolved_page: None,
+                    rebind_owed: false,
                     #[cfg(feature = "touch-ui")]
                     canceled_relayout: false,
                     #[cfg(feature = "touch-ui")]
@@ -4809,7 +5283,7 @@ fn close_out_departing_book_with_mode(
 }
 
 pub fn source_identity(library: &ReaderStore, book_id: u32) -> (u32, u32) {
-    library.current_catalog_identity(book_id)
+    library.persisted_identity(book_id)
 }
 
 pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> AppStateRecord {
@@ -4817,7 +5291,7 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
     // the catalog may have been rebuilt under that row since it opened.
     let (source_hash, source_size) = library.persisted_identity(state.book_id);
     let chapter = if ReaderSource::from_book_id(state.book_id).is_sd()
-        && library.loaded_index == ReaderStore::selected_book_index(state.book_id)
+        && library.loaded_reader_handle() == ReaderStore::selected_book_index(state.book_id)
     {
         library.current_chapter()
     } else {
@@ -5065,9 +5539,26 @@ pub fn restore_saved_state(
     });
 }
 
+struct ScanBooksOutcome {
+    #[cfg(feature = "touch-ui")]
+    retired_place_wait: Option<LibraryEvent>,
+    reader_lookup_refused: Option<bool>,
+}
+
+impl ScanBooksOutcome {
+    fn send_retired_wait(self, host: &mut impl Host) {
+        #[cfg(feature = "touch-ui")]
+        if let Some(event) = self.retired_place_wait {
+            host.send_required(&event);
+        }
+        #[cfg(not(feature = "touch-ui"))]
+        let _ = host;
+    }
+}
+
 /// Scan the card after writing any coalesced position, or not at all. The
 /// scan borrows the text arena and drops the resident pages, after which the
-/// reader's page has no anchor and its place record cannot be written. False
+/// reader's page has no anchor and its place record cannot be written. `None`
 /// when the write was refused, which leaves it owed and the pages resident.
 fn scan_books_after_flush(
     card: &mut impl Card,
@@ -5077,7 +5568,7 @@ fn scan_books_after_flush(
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
-) -> bool {
+) -> Option<ScanBooksOutcome> {
     if !flush_pending_progress_with_mode(
         card,
         sd_library,
@@ -5090,15 +5581,101 @@ fn scan_books_after_flush(
         pending_place,
     ) {
         slog!("sd: the reading position would not save; not scanning over it");
-        return false;
+        return None;
     }
     // A scan that lands is the refresh any refused one was owed. One that
     // fails leaves it as it was: still owed after a pick's scan, and settled
     // by the RefreshCatalog arm after the refresh's own.
+    let epoch = sd_library.catalog_epoch();
+    // Snapshot the hold's owner before the scan can change its locator
+    // identity. Only the retained loaded owner, not a catalog row, proves
+    // that follow_move is changing this hold's copy.
+    let held_owner = pending_place.as_ref().is_some_and(|waiting| {
+        sd_library.loaded_book_identity(waiting.hold.book_id()) == Some(waiting.source_identity)
+    });
     if crate::library_sd::scan_books(card, sd_library) {
         *catalog_refresh = CatalogRefresh::default();
     }
-    true
+    #[cfg(feature = "touch-ui")]
+    let mut retired_place_wait = None;
+    let mut reader_lookup_refused = None;
+    if sd_library.catalog_epoch() != epoch {
+        if let Some(handle) = sd_library.reader_handle() {
+            let lookup = crate::library_sd::load_reader_entry_checked(card, sd_library, handle);
+            reader_lookup_refused = Some(lookup == Err(ReaderFault::Card));
+            let retired =
+                rebind_place_after_scan(sd_library, pending_place, handle, held_owner, lookup);
+            #[cfg(feature = "touch-ui")]
+            {
+                retired_place_wait = retired;
+            }
+            #[cfg(not(feature = "touch-ui"))]
+            let _ = retired;
+        }
+    }
+    Some(ScanBooksOutcome {
+        #[cfg(feature = "touch-ui")]
+        retired_place_wait,
+        reader_lookup_refused,
+    })
+}
+
+/// Rebind a held place to its book's row after a scan advanced the catalog
+/// epoch, returning the mismatch reply owed when the wait had to stop. A card
+/// refusal is not a mismatch: the wait stays live with `rebind_owed` set.
+fn rebind_place_after_scan(
+    sd_library: &ReaderStore,
+    pending_place: &mut Option<PendingPlace>,
+    handle: usize,
+    held_owner: bool,
+    lookup: Result<usize, ReaderFault>,
+) -> Option<LibraryEvent> {
+    let waiting = pending_place.as_mut()?;
+    let book_id = ReaderSource::sd(u16::try_from(handle).ok()?).book_id();
+    if !held_owner || waiting.hold.book_id() != book_id {
+        return None;
+    }
+    // Only follow_move can change this retained identity during the scan.
+    // Rebind to the verified loaded row, not to whatever took the old index.
+    let identity = sd_library.loaded_book_identity(book_id);
+    let moved = identity.is_some_and(|id| id != waiting.source_identity);
+    if let Some(identity) = identity {
+        waiting.source_identity = identity;
+    }
+    waiting.rebind_owed = !moved && lookup == Err(ReaderFault::Card);
+    if waiting.rebind_owed {
+        slog!("restore: the card refused the place's rebind; asking again later");
+        return None;
+    }
+    let rebound = lookup
+        .ok()
+        .filter(|&row| sd_library.loaded_reader_row(book_id) == Some(row));
+    if let Some(row) = rebound {
+        waiting.index = row as u16;
+        if !moved {
+            return None;
+        }
+    }
+    // The wait is about to stop, so a later background slice cannot send its
+    // usual mismatch reply. Return it so callers emit it after Scanned
+    // (updating library_count first) and still settle the wait if Scanned is
+    // dropped. Type relayouts have their own tagged reply in
+    // retire_relayout_after_scan.
+    let reply =
+        (cfg!(feature = "touch-ui") && !waiting.stopped && waiting.relayout_request_id.is_none())
+            .then(|| LibraryEvent::BookOpenFailed {
+                book_id,
+                catalog_mismatch: true,
+                catalog_epoch: Some(sd_library.catalog_epoch()),
+                request_tag: 0,
+            });
+    // A move retires the old locator's pagination; a lookup that answered
+    // with another row likewise cannot resolve the anchor. Stop asking, but
+    // keep the persistence hold on a page the reader did not choose.
+    waiting.stopped = true;
+    waiting.paused_away = false;
+    waiting.resolved_page = None;
+    reply
 }
 
 pub fn flush_pending_progress(
@@ -5489,6 +6066,7 @@ mod tests {
         let mut background_build = None;
         let mut pending_place = None;
         let mut catalog_refresh = CatalogRefresh::default();
+        let mut reading_reload_owed = ReadingReload::None;
         let mut pending_rescan = None;
         let mut frontlight = FrontlightPersist::default();
         let book_id = app_core::ReaderSource::sd(0).book_id();
@@ -5515,6 +6093,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
@@ -5557,6 +6136,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
@@ -5586,6 +6166,7 @@ mod tests {
             &mut background_build,
             &mut pending_place,
             &mut catalog_refresh,
+            &mut reading_reload_owed,
             true,
             &mut pending_rescan,
             &mut frontlight,
@@ -5657,6 +6238,7 @@ mod tests {
             fallback_hold: false,
             relayout_request_id: None,
             resolved_page: None,
+            rebind_owed: false,
             canceled_relayout: false,
             deferred_pointer: None,
             rollback_layout: None,
@@ -5703,6 +6285,7 @@ mod tests {
             fallback_hold: false,
             relayout_request_id: Some(77),
             resolved_page: None,
+            rebind_owed: false,
             canceled_relayout: false,
             deferred_pointer: None,
             rollback_layout: Some(rollback),
@@ -5716,5 +6299,87 @@ mod tests {
         // Ordinary (non-relayout) unreadable place clears pending_place as before.
         preserve_relayout_after_unreadable_place(&mut pending, false);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn rebind_place_after_scan_retires_moved_wait_while_keeping_rebound_row() {
+        let mut sd_library = ReaderStore::new();
+        let old_id = (0x1111_2222, 100);
+        let new_id = (0x3333_4444, 100);
+        let root = proto::library_path::BookRoot::Library;
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        sd_library.set_active_entry(
+            0,
+            "Alpha",
+            Some(root),
+            "Shelf/Alpha.epub",
+            old_id.1,
+            old_id.0,
+            None,
+            None,
+        );
+        assert!(sd_library.adopt_active_as_reading_book(0));
+        sd_library.finish_book_load(0, 0, BookLoadStatus::Ready);
+        sd_library.follow_move(old_id, new_id, root, "Shelf/Zeta.epub");
+        sd_library.set_active_entry(
+            2,
+            "Zeta",
+            Some(root),
+            "Shelf/Zeta.epub",
+            new_id.1,
+            new_id.0,
+            None,
+            None,
+        );
+        sd_library.bind_reader_handle(2, 0);
+        assert_eq!(sd_library.loaded_reader_row(book_id), Some(2));
+        assert_eq!(sd_library.loaded_book_identity(book_id), Some(new_id));
+
+        let mut pending = Some(PendingPlace {
+            hold: app_core::storage_loop::PlaceHold::new(book_id, 0),
+            index: 0,
+            source_identity: old_id,
+            place: book_build::SavedPlace::Place {
+                anchor: proto::anchor::ContentAnchor::at(4, 12),
+                exact: true,
+                progression: None,
+            },
+            refusals: 0,
+            stopped: false,
+            paused_away: true,
+            chosen: false,
+            awaiting_landing: false,
+            fallback_hold: false,
+            relayout_request_id: None,
+            resolved_page: Some(5),
+            rebind_owed: true,
+            #[cfg(feature = "touch-ui")]
+            canceled_relayout: false,
+            #[cfg(feature = "touch-ui")]
+            deferred_pointer: None,
+            #[cfg(feature = "touch-ui")]
+            rollback_layout: None,
+        });
+
+        let event = rebind_place_after_scan(&sd_library, &mut pending, 0, true, Ok(2));
+        let waiting = pending.as_ref().expect("persistence hold must remain");
+        assert_eq!(waiting.index, 2);
+        assert_eq!(waiting.source_identity, new_id);
+        assert!(!waiting.rebind_owed);
+        assert!(waiting.stopped);
+        assert!(!waiting.paused_away);
+        assert_eq!(waiting.resolved_page, None);
+        #[cfg(feature = "touch-ui")]
+        assert!(matches!(
+            event,
+            Some(LibraryEvent::BookOpenFailed {
+                book_id: ev_book,
+                catalog_mismatch: true,
+                request_tag: 0,
+                ..
+            }) if ev_book == book_id
+        ));
+        #[cfg(not(feature = "touch-ui"))]
+        assert!(event.is_none());
     }
 }

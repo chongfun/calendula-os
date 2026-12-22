@@ -1383,7 +1383,10 @@ fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
         &mut device.sync,
         app_core::is_portrait(device.app.orientation),
     );
-    device.host.events.clear();
+    device
+        .host
+        .events
+        .retain(|event| !matches!(event, LibraryEvent::Scanned { .. }));
 
     let landed_req = Some(device.app.render_request(RenderKind::Page));
     device.task.background_step(
@@ -1393,7 +1396,12 @@ fn pending_place_row_mismatch_emits_catalog_mismatch_instead_of_stale_loaded() {
         &mut device.metrics,
         landed_req,
     );
-    assert!(device.task.pending_place.is_none());
+    // A stopped wait still protects the unchosen landing against a save.
+    let provisional = storage::task::record_for_persisted(&device.store, device.app.persisted());
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &provisional,
+    ));
     assert!(
         device.host.events.iter().any(|e| matches!(
             e,
@@ -2081,7 +2089,10 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
         &mut device.sync,
         app_core::is_portrait(device.app.orientation),
     );
-    device.host.events.clear();
+    device
+        .host
+        .events
+        .retain(|event| !matches!(event, LibraryEvent::Scanned { .. }));
 
     if device.task.background_owed(&device.store, landed_req) {
         device.task.background_step(
@@ -2092,6 +2103,11 @@ fn abandoned_background_build_with_changed_catalog_row_reports_catalog_mismatch(
             landed_req,
         );
     }
+    let provisional = storage::task::record_for_persisted(&device.store, device.app.persisted());
+    assert!(!storage::task::place_may_be_replaced(
+        &mut device.task.pending_place,
+        &provisional,
+    ));
     assert!(device.host.events.iter().any(|evt| matches!(
         evt,
         LibraryEvent::BookOpenFailed {
@@ -4147,4 +4163,181 @@ fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_r
     card.disk.refuse_writes_with_magic(None);
     assert!(ord.task.pending_progress.is_some());
     assert!(!ord.task.pending_progress_global_only);
+}
+
+#[test]
+fn removing_last_book_during_pending_chapter_jump_routes_to_home() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 36, 423));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    let book_id = device.app.book_id;
+    let index = ReaderSource::from_book_id(book_id).sd_index().unwrap();
+    let target_chapter = device.app.sd_chapter_count.saturating_sub(2);
+    let request_id = device.host.latest_request.wrapping_add(1).max(1);
+    device.host.latest_request = request_id;
+    device.send(app_core::StorageCommand::JumpChapter {
+        request_id,
+        book_id,
+        index,
+        catalog_epoch: Some(device.app.catalog_epoch),
+        chapter: target_chapter,
+        origin_chapter: device.app.chapter,
+        origin_page: device.app.page,
+        type_settings: device.app.type_settings(),
+        portrait: app_core::is_portrait(device.app.orientation),
+    });
+    device.run_queued();
+    assert!(device.task.pending_place.is_some());
+    assert!(device.app.touch_place_pending);
+    assert!(device.store.book_index_is_partial());
+
+    card.delete("BOOKS/Alpha.epub");
+    let before = device.log.len();
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    let events = &device.log[before..];
+    let scanned_pos = events
+        .iter()
+        .position(|e| matches!(e, LibraryEvent::Scanned { count: 0, .. }))
+        .unwrap_or_else(|| panic!("expected Scanned {{ count: 0 }}, got {events:?}"));
+    let failed_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("expected BookOpenFailed(catalog_mismatch), got {events:?}"));
+    assert!(
+        scanned_pos < failed_pos,
+        "Scanned(0) must precede BookOpenFailed so TouchFirst lands on Home: {events:?}"
+    );
+    assert_eq!(device.app.library_count, 0);
+    assert_eq!(device.app.view, AppView::Home);
+    assert!(!device.app.touch_place_pending);
+    assert_eq!(device.app.active_book_epoch, None);
+}
+
+#[test]
+fn removing_last_book_during_pending_type_relayout_routes_to_home() {
+    use display::font::FontSize;
+
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 24, 424));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    for _ in 0..8 {
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::ChapterNext);
+    }
+    let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+    card.delete(&format!("{cache_dir}/CONT.BIN"));
+    device.touch_only(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Large),
+    });
+    device.run_queued();
+    assert!(device
+        .task
+        .type_relayout_place_pending(device.host.type_relayout_request_id));
+    assert!(device.app.touch_relayout_pending);
+
+    card.delete("BOOKS/Alpha.epub");
+    let before = device.log.len();
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    let events = &device.log[before..];
+    let scanned_pos = events
+        .iter()
+        .position(|e| matches!(e, LibraryEvent::Scanned { count: 0, .. }))
+        .unwrap_or_else(|| panic!("expected Scanned {{ count: 0 }}, got {events:?}"));
+    let failed_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LibraryEvent::BookOpenFailed {
+                    catalog_mismatch: true,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("expected BookOpenFailed(catalog_mismatch), got {events:?}"));
+    assert!(
+        scanned_pos < failed_pos,
+        "Scanned(0) must precede BookOpenFailed so TouchFirst lands on Home: {events:?}"
+    );
+    assert_eq!(device.app.library_count, 0);
+    assert_eq!(device.app.view, AppView::Home);
+    assert!(!device.app.touch_relayout_pending);
+    assert_eq!(device.app.active_book_epoch, None);
+}
+
+#[test]
+fn failed_sd_mount_during_refresh_keeps_resident_section_and_touch_targets() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 426));
+
+    let mut device = touch_device(&card);
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    let pages_before = device.store.page_count();
+    assert!(pages_before > 0);
+    let req = device.app.render_request(RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(req, &device.store));
+    let mut fb_before = display::fb::Framebuffer::new();
+    let mut map_before = ui::hit_map::HitMap::EMPTY;
+    storage::views::render_with_hit_map(&mut fb_before, req, &device.store, &mut map_before);
+    assert!(
+        map_before.len() >= 3,
+        "expected reading touch targets, got {}",
+        map_before.len()
+    );
+
+    card.disk.refuse_next_reads(u32::MAX);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_reads(0);
+
+    assert_eq!(
+        device.store.page_count(),
+        pages_before,
+        "failed SD mount must leave the resident reading section intact"
+    );
+    assert_eq!(device.app.view, AppView::Reading);
+    assert!(!device.app.book_unreadable());
+    let req_after = device.app.render_request(RenderKind::Page);
+    assert!(!storage::views::reader_shows_plate(
+        req_after,
+        &device.store
+    ));
+    let mut fb_after = display::fb::Framebuffer::new();
+    let mut map_after = ui::hit_map::HitMap::EMPTY;
+    storage::views::render_with_hit_map(&mut fb_after, req_after, &device.store, &mut map_after);
+    assert_eq!(map_after.len(), map_before.len());
+    assert_eq!(fb_after.bytes(), fb_before.bytes());
 }
