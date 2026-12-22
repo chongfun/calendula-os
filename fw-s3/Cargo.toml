@@ -29,7 +29,7 @@ upload-store = { path = "../upload-store" }
 reader-cache = { path = "../reader-cache", features = ["esp-log"] }
 storage = { path = "../storage", features = ["esp-log"] }
 # Same upstream-v0.10 fork pin as the root workspace manifest.
-embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "146a5adcc6615e40949812c5a1c6193d3363c033", default-features = false }
+embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "985d07aa53812f90ef636fabace3b0ee284e0bab", default-features = false }
 heapless = "0.9.0"
 # ESP32-S3 has native 32-bit atomics; do NOT enable unsafe-assume-single-core.
 portable-atomic = "1.10.0"

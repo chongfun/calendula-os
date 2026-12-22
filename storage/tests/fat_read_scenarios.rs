@@ -368,6 +368,21 @@ fn following_a_file_does_not_reread_its_fat_sector() {
     most("folder", reads.folder_pages, 2);
 }
 
+/// A file's chain crosses many FAT sectors when the file is large or badly
+/// fragmented. The driver's seek checkpoints keep a jump back from following
+/// it from the start again. Without them these counts were 30, 25 and 38.
+#[test]
+fn a_jump_back_does_not_follow_the_whole_chain_again() {
+    let large = measure(1, 12 << 20);
+    large.print("12 MB book");
+    assert!(large.first_open.fat <= 18, "{:?}", large.first_open);
+
+    let scattered = measure(8, 1 << 20);
+    scattered.print("1 MB book, one cluster in 8 free");
+    assert!(scattered.first_open.fat <= 18, "{:?}", scattered.first_open);
+    assert!(scattered.font_page.fat <= 6, "{:?}", scattered.font_page);
+}
+
 /// The figures behind the driver's caching, for larger books and cards with
 /// little room left. Run with `--ignored --nocapture`.
 #[test]
