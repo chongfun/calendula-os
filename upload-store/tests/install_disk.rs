@@ -3160,3 +3160,104 @@ fn words() -> impl FnMut() -> u32 {
         state
     }
 }
+
+/// The browser's list after its lines are applied in order, as the shelf page
+/// applies them: `(flag, alias, label)`.
+fn listed(root: &Dir<'_>) -> Option<Vec<(String<8>, std::string::String, std::string::String)>> {
+    let mut buffer = [0u8; 4096];
+    let piece = upload_store::shelf_list::read_piece(root, 0, &mut buffer)?;
+    assert_eq!(piece.len as u32, piece.total);
+    let text = core::str::from_utf8(&buffer[..piece.len]).expect("text");
+    let mut books = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('|');
+        let flag = fields.next().expect("a flag");
+        let name = fields.next().expect("a name").to_string();
+        let (flag, going) = match flag.strip_prefix('-') {
+            Some(flag) => (flag, true),
+            None => (flag, false),
+        };
+        let flag: String<8> = flag.parse().expect("a short flag");
+        books.retain(|(at, held, _)| (at, held) != (&flag, &name));
+        if !going {
+            books.push((flag, name, fields.next().expect("a label").to_string()));
+        }
+    }
+    Some(books)
+}
+
+fn labels(root: &Dir<'_>) -> Vec<std::string::String> {
+    let books = listed(root).expect("a list");
+    books.into_iter().map(|(_, _, label)| label).collect()
+}
+
+fn start_list(root: &Dir<'_>) {
+    assert!(upload_store::shelf_list::write_list(
+        root,
+        &mut [0u8; 512],
+        |list| {
+            list.book(
+                upload_store::shelf_list::Listed::Root { alias: "LOOSE.EPU" },
+                "Loose | and\nlong",
+                9,
+            )
+        }
+    ));
+}
+
+#[test]
+fn the_browser_list_follows_an_upload_a_replacement_and_a_delete() {
+    let mgr = open_mgr(new_card());
+    let (root, books) = open_dirs(&mgr);
+    start_list(&root);
+
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    assert_eq!(landed.replaced, None);
+    upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+    assert_eq!(listed(&root).expect("a list").len(), 2);
+
+    let again = landing(&root, &books, BOOK_NAME, &new_body()).expect("replaces");
+    assert_eq!(again.replaced.as_ref(), Some(&landed.alias));
+    upload_store::shelf_list::note_landed(&root, &again, BOOK_NAME);
+    let now = listed(&root).expect("a list");
+    assert_eq!(now.len(), 2, "one book, listed once: {now:?}");
+    assert_eq!(now[1].1, again.alias.as_str());
+
+    upload_store::shelf_list::note_removed(&root, true, again.alias.as_str());
+    assert_eq!(labels(&root), ["Loose "], "only the untouched book is left");
+}
+
+/// The book stored before long names existed answers to an alias of its own,
+/// so its line has to be taken back by name.
+#[test]
+fn a_replaced_book_under_another_alias_leaves_the_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    start_list(&root);
+    let source = proto::source::SourceHasher::new().finish();
+    let landed = |alias: &str, replaced: Option<&str>| Landed {
+        alias: short(alias),
+        replaced: replaced.map(short),
+        source,
+    };
+    upload_store::shelf_list::note_landed(&root, &landed("OLD12345.EPU", None), "Dune.epub");
+    upload_store::shelf_list::note_landed(
+        &root,
+        &landed("DUNE~1.EPU", Some("OLD12345.EPU")),
+        "Dune.epub",
+    );
+    let now = listed(&root).expect("a list");
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert_eq!(now[1].1, "DUNE~1.EPU");
+}
+
+/// A change the list cannot record leaves no list, and a card that had none
+/// is not given one holding only the change.
+#[test]
+fn a_change_does_not_start_a_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, books) = open_dirs(&mgr);
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    upload_store::shelf_list::note_landed(&root, &landed, BOOK_NAME);
+    assert_eq!(listed(&root), None);
+}

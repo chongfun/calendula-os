@@ -5,11 +5,11 @@
 //! machines, and loaned-heap buffer allocation, then hand the initialized
 //! network stack and static buffers into this module.
 
-use crate::upload::{self, UploadBegin, UploadChunk};
+use crate::upload::{self, ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
 use crate::{
-    PowerEvent, StorageCommand, SyncCommand, SyncEvent, POWER_EVENTS, STORAGE_COMMANDS,
-    SYNC_COMMANDS, SYNC_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_INTERRUPTS, UPLOAD_RESULTS,
-    UPLOAD_RETURNS, UPLOAD_SESSION_READY, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
+    PowerEvent, StorageCommand, SyncCommand, SyncEvent, POWER_EVENTS, SHELF_PIECES,
+    STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_INTERRUPTS,
+    UPLOAD_RESULTS, UPLOAD_RETURNS, UPLOAD_SESSION_READY, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
     WIFI_STORAGE_RESULTS,
 };
 use app_core::{SyncError, WifiCredentials};
@@ -52,8 +52,6 @@ pub struct UploadServerBuffers {
     pub tcp_rx: &'static mut [u8],
     pub tcp_tx: &'static mut [u8],
     pub request_buf: &'static mut [u8],
-    pub catalog: &'static mut [u8],
-    pub catalog_len: usize,
     pub staging: [&'static mut [u8]; 2],
 }
 
@@ -260,6 +258,8 @@ pub async fn park_until_exit(reset_now: fn() -> !) -> ! {
 pub const UPLOAD_PAGE: &str = concat!(
     r##"<!doctype html><html><head>"##,
     r##"<meta charset=utf-8>"##,
+    // No icon to ask for: every request takes the reader's one connection.
+    r##"<link rel=icon href='data:,'>"##,
     r##"<meta name=viewport content="width=device-width,initial-scale=1">"##,
     r##"<title>Books · CalendulaOS</title><style>"##,
     r##"body{font-family:Georgia,'Times New Roman',serif;margin:3em auto;"##,
@@ -320,8 +320,18 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"shelf.appendChild(row('— the card did not answer —'));return}"##,
     r##"shelf.textContent='';"##,
     r##"const lines=text.split(String.fromCharCode(10)).filter(Boolean);"##,
-    r##"if(!lines.length){shelf.appendChild(row('— nothing yet —'))}"##,
-    r##"for(const line of lines){const[flag,open,label]=line.split('|');"##,
+    // Applied in order: a later line can take a book back off the shelf or
+    // list it again. A line ends in the book's size, so whatever is left in
+    // the middle is the title, separators and all.
+    r##"const books=new Map();let missing=0;for(const line of lines){"##,
+    r##"const p=line.split('|');"##,
+    r##"if(p[0]==='!TRUNCATED'){missing=p[2]-p[1];continue}"##,
+    r##"if(p[0][0]==='-'){books.delete(p[0][1]+'|'+p[1]);continue}"##,
+    r##"const key=p[0]==='F'?line:p[0]+'|'+p[1];books.delete(key);"##,
+    r##"books.set(key,[p[0],p[1],p.slice(2,-1).join('|')])}"##,
+    r##"if(!books.size&&!missing){shelf.appendChild(row('— nothing yet —'))}"##,
+    r##"for(const[flag,open,label]of books.values()){"##,
+    r##"if(flag==='F'){shelf.appendChild(row(open+' / '+label));continue}"##,
     r##"const li=row(label||open);"##,
     r##"const b=document.createElement('button');b.type='button';b.className='del';"##,
     r##"b.textContent='remove';b.onclick=()=>{"##,
@@ -334,8 +344,12 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"ok=r.ok;break}"##,
     r##"catch(e){if(i<9&&Date.now()<end)await pause()}}"##,
     r##"if(ok)li.remove();else{b.disabled=false;note(li,dash+'not removed')}})};"##,
-    r##"li.appendChild(b);shelf.appendChild(li)}}"##,
-    r##"function send(files){for(const f of [...files]){"##,
+    r##"li.appendChild(b);shelf.appendChild(li)}"##,
+    r##"if(missing)shelf.appendChild(row(dash+missing+"##,
+    r##"' more could not be listed'+dash))}"##,
+    // The list is read again once the last of the waiting books is in.
+    r##"let sending=0;"##,
+    r##"function send(files){for(const f of [...files]){sending++;"##,
     r##"const li=row(f.name);const bar=document.createElement('progress');"##,
     r##"bar.max=1;bar.value=0;li.appendChild(bar);queue.appendChild(li);"##,
     // The reader listens again only after it has closed the last connection,
@@ -350,7 +364,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"if(e.lengthComputable)bar.value=e.loaded/e.total};"##,
     r##"xhr.onloadend=()=>{if(xhr.status===0&&!sent&&++tries<10){setTimeout(go,800);return}"##,
     r##"bar.remove();note(li,xhr.status===200?' ✓':dash+'failed');"##,
-    r##"done()};xhr.send(f)}go()}))}}"##,
+    r##"done();if(!--sending)later(load)};xhr.send(f)}go()}))}}"##,
     r##"drop.onclick=()=>input.click();"##,
     // Cleared once read, so picking the same file again (a retry after a
     // failure) is a change the browser reports.
@@ -425,8 +439,6 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         tcp_rx,
         tcp_tx,
         request_buf,
-        catalog,
-        catalog_len,
         staging: [staging_a, staging_b],
     } = buffers;
     let mut pool: heapless::Vec<&'static mut [u8], 2> = heapless::Vec::new();
@@ -552,15 +564,10 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             let is_delete = is_post && route == b"/delete";
 
             if is_list {
-                let listing =
-                    core::str::from_utf8(&catalog[..catalog_len.min(catalog.len())]).unwrap_or("");
-                let _ = write_http_response_with_type(
-                    &mut socket,
-                    "200 OK",
-                    "text/plain; charset=utf-8",
-                    listing,
-                )
-                .await;
+                if !send_shelf_list(&mut socket, &mut pool, &mut browser_activity).await {
+                    let _ = write_http_response(&mut socket, "503 Service Unavailable", "no list")
+                        .await;
+                }
             } else if is_delete {
                 let mut path_bytes = request_buf.get_mut(path_at..path_at + path_len);
                 let in_books = path_bytes
@@ -591,13 +598,13 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                         } else {
                             ensure_upload_session(&mut browser_activity).await;
                             UPLOAD_BEGINS
-                                .send(UploadBegin {
+                                .send(UploadCommand::Change(UploadBegin {
                                     name: name.clone(),
                                     long_name: proto::upload::UploadFilename::new(),
                                     delete: true,
                                     in_books,
                                     legacy: None,
-                                })
+                                }))
                                 .await;
                             let success =
                                 match select(UPLOAD_RESULTS.receive(), UPLOAD_INTERRUPTS.wait())
@@ -690,6 +697,72 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     }
 }
 
+/// Send the book list, a buffer at a time, straight off the card.
+///
+/// The length comes with the first piece and goes out in the header, so a
+/// list that stops part way is a failed request in the browser rather than a
+/// short list. Returns false while nothing has been sent, which leaves the
+/// caller to answer.
+async fn send_shelf_list(
+    socket: &mut TcpSocket<'_>,
+    pool: &mut heapless::Vec<&'static mut [u8], 2>,
+    browser_activity: &mut Option<Instant>,
+) -> bool {
+    let mut offset = 0u32;
+    loop {
+        // Between pieces too: a sleep can close the session while the
+        // browser is taking its time over the last one.
+        ensure_upload_session(browser_activity).await;
+        let Some(buffer) = pool.pop() else {
+            return offset > 0;
+        };
+        UPLOAD_BEGINS
+            .send(UploadCommand::List { offset, buffer })
+            .await;
+        let ShelfPiece { buffer, piece } =
+            match select(SHELF_PIECES.receive(), UPLOAD_INTERRUPTS.wait()).await {
+                Either::First(answer) => answer,
+                Either::Second(()) => {
+                    reclaim_upload_pipeline(pool);
+                    return offset > 0;
+                }
+            };
+        let sent = match piece {
+            None => Err(offset > 0),
+            Some(piece) => {
+                let body = &buffer[..piece.len.min(buffer.len())];
+                let head = if offset == 0 {
+                    write_http_head(
+                        socket,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        piece.total as usize,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                };
+                let wrote = match head {
+                    Ok(()) => write_all(socket, body).await,
+                    Err(error) => Err(error),
+                };
+                offset += body.len() as u32;
+                // An empty piece before the end is a list that shrank, which
+                // a browser learns from the length it was promised.
+                if wrote.is_err() || body.is_empty() || offset >= piece.total {
+                    Err(true)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let _ = pool.push(buffer);
+        if let Err(answered) = sent {
+            return answered;
+        }
+    }
+}
+
 /// How one book stream ended: a writer verdict, or the session dying
 /// underneath it (sleep won while the body was still streaming), which
 /// obliges the caller to start a fresh session for the next request.
@@ -759,7 +832,14 @@ fn admit_request(raw: &[u8], token: app_core::ShelfToken, activity: &mut Option<
 /// unblocking the two receive sides is enough to cancel the producer.
 fn reclaim_upload_pipeline(pool: &mut heapless::Vec<&'static mut [u8], 2>) {
     crate::runtime_log!("upload: session interrupted; reclaiming pipeline");
-    while UPLOAD_BEGINS.try_receive().is_ok() {}
+    while let Ok(command) = UPLOAD_BEGINS.try_receive() {
+        if let UploadCommand::List { buffer, .. } = command {
+            let _ = pool.push(buffer);
+        }
+    }
+    while let Ok(piece) = SHELF_PIECES.try_receive() {
+        let _ = pool.push(piece.buffer);
+    }
     while let Ok(chunk) = UPLOAD_CHUNKS.try_receive() {
         if let Some(buffer) = chunk.buffer {
             let _ = pool.push(buffer);
@@ -787,7 +867,7 @@ async fn stream_book(
 ) -> StreamOutcome {
     crate::runtime_log!("upload: '{}' {} bytes", begin.name, content_length);
     upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
-    UPLOAD_BEGINS.send(begin).await;
+    UPLOAD_BEGINS.send(UploadCommand::Change(begin)).await;
 
     let mut leftover = &request_buf[leftover];
     if leftover.len() > content_length {
@@ -1158,9 +1238,20 @@ pub async fn write_http_response_with_type(
     content_type: &str,
     body: &str,
 ) -> Result<(), embassy_net::tcp::Error> {
-    let mut length = [0u8; 8];
+    write_http_head(socket, status, content_type, body.len()).await?;
+    write_all(socket, body.as_bytes()).await
+}
+
+async fn write_http_head(
+    socket: &mut TcpSocket<'_>,
+    status: &str,
+    content_type: &str,
+    content_length: usize,
+) -> Result<(), embassy_net::tcp::Error> {
+    // Ten digits hold any `usize` on these boards.
+    let mut length = [0u8; 10];
     let mut at = length.len();
-    let mut value = body.len();
+    let mut value = content_length;
     loop {
         at -= 1;
         length[at] = b'0' + (value % 10) as u8;
@@ -1175,8 +1266,7 @@ pub async fn write_http_response_with_type(
     write_all(socket, content_type.as_bytes()).await?;
     write_all(socket, b"\r\ncontent-length: ").await?;
     write_all(socket, &length[at..]).await?;
-    write_all(socket, b"\r\nconnection: close\r\n\r\n").await?;
-    write_all(socket, body.as_bytes()).await
+    write_all(socket, b"\r\nconnection: close\r\n\r\n").await
 }
 
 async fn write_all(
@@ -1196,6 +1286,30 @@ async fn write_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_list_gives_its_buffer_back() {
+        let _global_guard = crate::channels::test_global_lock();
+        let buffer =
+            || -> &'static mut [u8] { std::boxed::Box::leak(std::boxed::Box::new([0; 4])) };
+        let mut pool = heapless::Vec::new();
+        // One read not yet picked up by the card's owner, one answered but
+        // not yet sent to the browser.
+        let asked = UploadCommand::List {
+            offset: 0,
+            buffer: buffer(),
+        };
+        assert!(UPLOAD_BEGINS.try_send(asked).is_ok());
+        let answered = ShelfPiece {
+            buffer: buffer(),
+            piece: None,
+        };
+        assert!(SHELF_PIECES.try_send(answered).is_ok());
+        reclaim_upload_pipeline(&mut pool);
+        assert_eq!(pool.len(), 2);
+        assert!(UPLOAD_BEGINS.try_receive().is_err());
+        assert!(SHELF_PIECES.try_receive().is_err());
+    }
 
     #[test]
     fn valid_short_name_accepts_book_alias_and_rejects_directories() {

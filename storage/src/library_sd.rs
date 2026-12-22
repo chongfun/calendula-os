@@ -2768,117 +2768,66 @@ where
     (staged, truncated)
 }
 
-/// The listing's trailing `|byte_size`, which only a campaign build carries.
-/// Empty otherwise, so a shipping listing keeps its three fields.
-fn listing_size_field(record: &CatalogRecord) -> String<16> {
-    #[cfg(feature = "powercut-selftest")]
-    {
-        use core::fmt::Write as _;
-        let mut field = String::new();
-        let _ = write!(field, "|{}", record.byte_size);
-        field
-    }
-    #[cfg(not(feature = "powercut-selftest"))]
-    {
-        let _ = record;
-        String::new()
-    }
-}
-
-/// Stream the whole catalog into the browser shelf buffer as
-/// `flag|open_name|label` lines (B = /BOOKS, R = card root). Truncates to the
-/// buffer; returns the bytes written.
+/// Write the browser shelf's list from the catalog, using `buffer` to batch
+/// the card writes. See [`upload_store::shelf_list`] for the format and for
+/// how a session keeps it true afterwards.
 ///
-/// A `powercut-selftest` build appends `|byte_size` to each line and, if the
-/// buffer ran out, a final `!TRUNCATED|written|total` line. Neither is in a
-/// shipping build. The browser destructures only the first three fields, so
-/// the extra one is invisible to it; the durability campaign requires both,
-/// because a listing it cannot tell is complete is a baseline it cannot
-/// prove untouched, and a size is the difference between "a book with this
-/// name exists" and "the book that was written is the book that is there".
+/// Returns false when there is no list to serve, which the browser is told.
 #[inline(never)]
-pub fn write_catalog_listing(card: &mut impl Card, out: &mut [u8]) -> usize {
+pub fn write_shelf_list(card: &mut impl Card, buffer: &mut [u8]) -> bool {
     card.with_root(|root| {
-        with_catalog_file(root, |file, count| {
-            seek_to_record(file, 0)?;
-            let mut record = [0u8; CATALOG_RECORD_BYTES];
-            let mut at = 0usize;
-            // Room kept back for the truncation marker, which is only worth
-            // writing when there is space left to write it in.
-            #[cfg(feature = "powercut-selftest")]
-            const TRUNCATION_MARKER_BYTES: usize = 32;
-            #[cfg(not(feature = "powercut-selftest"))]
-            const TRUNCATION_MARKER_BYTES: usize = 0;
-            let budget = out.len().saturating_sub(TRUNCATION_MARKER_BYTES);
-            let mut written = 0u16;
-            let mut truncated = false;
-            for _ in 0..count as usize {
-                if read_exact_file(file, &mut record).is_err() {
-                    truncated = true;
-                    break;
+        upload_store::shelf_list::write_list(root, buffer, |list| {
+            with_catalog_file(root, |file, count| {
+                seek_to_record(file, 0)?;
+                let mut record = [0u8; CATALOG_RECORD_BYTES];
+                for listed in 0..count {
+                    if read_exact_file(file, &mut record).is_err() {
+                        return Ok(list.cut_short(listed, count));
+                    }
+                    if list_catalog_record(list, &decode_catalog_record(&record)).is_err() {
+                        return Ok(Err(()));
+                    }
                 }
-                let decoded = decode_catalog_record(&record);
-                // The shelf shows the same label as the Library list: the
-                // persisted title when the book has one, else the stem label.
-                let mut label = String::<64>::new();
-                if decoded.title.is_empty() {
-                    derive_catalog_label(decoded.display_name.as_str(), &mut label);
-                } else {
-                    let _ = label.push_str(decoded.title.as_str());
-                }
-                // The shelf addresses a book by flag and alias, which can
-                // only name the two directories uploads have ever landed in.
-                // A book deeper than that has no line in this format, so it
-                // is left out rather than given a line naming something else.
-                let flag = match decoded
-                    .root
-                    .and_then(|at| upload_store::shelf_placement(at, decoded.path.as_str()))
-                {
-                    Some(upload_store::ShelfPlacement::Shelf) => b'B',
-                    Some(upload_store::ShelfPlacement::Root) => b'R',
-                    None => continue,
-                };
-                let open_name = decoded.upload_alias.as_bytes();
-                let size_field = listing_size_field(&decoded);
-                let line_len = 1 + 1 + open_name.len() + 1 + label.len() + size_field.len() + 1;
-                if at + line_len > budget {
-                    truncated = true;
-                    break;
-                }
-                out[at] = flag;
-                at += 1;
-                out[at] = b'|';
-                at += 1;
-                out[at..at + open_name.len()].copy_from_slice(open_name);
-                at += open_name.len();
-                out[at] = b'|';
-                at += 1;
-                out[at..at + label.len()].copy_from_slice(label.as_bytes());
-                at += label.len();
-                out[at..at + size_field.len()].copy_from_slice(size_field.as_bytes());
-                at += size_field.len();
-                out[at] = b'\n';
-                at += 1;
-                written += 1;
-            }
-            #[cfg(feature = "powercut-selftest")]
-            if truncated {
-                use core::fmt::Write as _;
-                let mut marker = String::<32>::new();
-                let _ = writeln!(marker, "!TRUNCATED|{}|{}", written, count);
-                if at + marker.len() <= out.len() {
-                    out[at..at + marker.len()].copy_from_slice(marker.as_bytes());
-                    at += marker.len();
-                }
-            }
-            #[cfg(not(feature = "powercut-selftest"))]
-            let _ = (written, truncated);
-            Ok(at)
+                Ok(Ok(()))
+            })
+            .unwrap_or(Err(()))
         })
     })
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or(0)
+    .unwrap_or(false)
+}
+
+fn list_catalog_record<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    list: &mut upload_store::shelf_list::ShelfListWriter<'_, '_, D, T, MD, MF, MV>,
+    record: &CatalogRecord,
+) -> Result<(), ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use upload_store::shelf_list::Listed;
+    // The shelf shows the same label as the Library list: the persisted title
+    // when the book has one, else the stem label.
+    let mut label = String::<64>::new();
+    if record.title.is_empty() {
+        derive_catalog_label(record.display_name.as_str(), &mut label);
+    } else {
+        let _ = label.push_str(record.title.as_str());
+    }
+    let alias = record.upload_alias.as_str();
+    let path = record.path.as_str();
+    let at = match record
+        .root
+        .and_then(|at| upload_store::shelf_placement(at, path))
+    {
+        Some(upload_store::ShelfPlacement::Shelf) => Listed::Books { alias },
+        Some(upload_store::ShelfPlacement::Root) => Listed::Root { alias },
+        None => Listed::Folder {
+            path: path
+                .rsplit_once(proto::library_path::SEPARATOR)
+                .map_or("", |(folder, _)| folder),
+        },
+    };
+    list.book(at, label.as_str(), record.byte_size)
 }
 
 #[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.

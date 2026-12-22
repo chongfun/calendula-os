@@ -233,8 +233,8 @@ token, because the campaign script cannot read the screen.
 
 The page lists the catalog, shows real upload progress, and offers per-book
 removal. It reads the token from its own address. Routes, all after
-`/<token>`: `GET /` serves the page, `GET /list` returns the catalog
-snapshot shipped with the loan, `POST /upload?name=` streams raw EPUB
+`/<token>`: `GET /` serves the page, `GET /list` returns the book
+list, `POST /upload?name=` streams raw EPUB
 bytes, and `POST /delete?name=` removes a book (card-root entries carry
 `root=1`; uploads always land in /BOOKS). A delete names a book's 8.3 alias
 as the listing gives it, ending `.EPU`; anything else, and any directory, is
@@ -243,6 +243,21 @@ task — still the single SD owner — through `fw_common::upload`'s two-buffer
 ping-pong (re-exported as `fw_c3::upload`): 4 KB chunks carry loaned buffers one way and the buffers come
 back on a return channel once written. The display task holds one
 interruptible SD session for the upload phase.
+
+The list is a text file, `/READER/SHELF.TXT`
+(`upload_store::shelf_list`). The display task writes it from the catalog
+when it grants the loan, so it carries the Library's titles and has no size
+limit. A session then appends one line for each book that lands or goes, and
+the page applies the lines in order. `/list` asks the display task for the
+file a 4 KB piece at a time and sends its full length first, so a list that
+stops part way is a failed request in the browser, not a short list. If the
+file cannot be kept true it is removed, and `/list` answers 503. Books in
+folders are listed without a remove link, because a delete names a book by
+its alias in `/BOOKS` or at the card root.
+
+Reading the list changes nothing. The session clears the catalog and settles
+the journals when the first upload or delete arrives, so a session that was
+only looked at costs the next boot no scan.
 
 Bytes stream into `/READER/UPLOAD` under an opaque name with no long name,
 so nothing enters the library namespace until the file is complete and an

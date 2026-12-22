@@ -56,9 +56,6 @@ pub struct SyncLoan {
     /// `None` means this session joins by scanning, which is also what a
     /// stale or unreadable hint degrades to.
     pub wifi_hint: Option<app_core::WifiApHint>,
-    /// Bytes of catalog listing written into `http_b` by the display task
-    /// (`flag|open_name|label` lines) for the shelf page to serve.
-    pub catalog_len: usize,
 }
 
 struct PrevFbSlot(UnsafeCell<MaybeUninit<display::fb::Framebuffer>>);
@@ -147,7 +144,6 @@ pub(crate) fn dismantle_scratch(
             http_b: core::slice::from_raw_parts_mut(regions.tail.ptr, regions.tail.len),
             wifi: None,
             wifi_hint: None,
-            catalog_len: 0,
         }
     }
 }

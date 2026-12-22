@@ -1362,6 +1362,8 @@ fn legacy_alias(prefix: &str, tail: u32) -> ShortName {
 pub struct Landed {
     /// The 8.3 name the book now answers to.
     pub alias: ShortName,
+    /// The 8.3 name of the book this one took the place of.
+    pub replaced: Option<ShortName>,
     /// The identity of the bytes that landed.
     pub source: SourceDigest,
 }
@@ -1673,7 +1675,11 @@ where
                 // intent standing for the next mount to resolve by reading
                 // the destination; the book is on the shelf either way.
                 crate::replace::settle(root, Landing::New).map_err(ledger_error)?;
-                Ok(Some(Landed { alias, source }))
+                Ok(Some(Landed {
+                    alias,
+                    replaced: intent.old.map(|old| old.alias),
+                    source,
+                }))
             }
             // `observe` proved the destination was this upload's file a moment
             // ago, so the name being gone or on another file means something

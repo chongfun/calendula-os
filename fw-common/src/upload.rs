@@ -75,6 +75,27 @@ pub static UPLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Backward-compatible flag: true when the upload session is Active.
 pub static UPLOAD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// One request to the card's owner while a session is open.
+pub enum UploadCommand {
+    /// Write or delete a book. Answered on `UPLOAD_RESULTS`.
+    Change(UploadBegin),
+    /// Read the browser's book list from `offset` into `buffer`. Answered on
+    /// `SHELF_PIECES`, which hands the buffer back. Needs no catalog to be
+    /// invalidated and no journal to be settled, so looking at the shelf
+    /// costs the next boot nothing.
+    List {
+        offset: u32,
+        buffer: &'static mut [u8],
+    },
+}
+
+/// The answer to [`UploadCommand::List`]: `None` when there is no list to
+/// read, or the card did not answer.
+pub struct ShelfPiece {
+    pub buffer: &'static mut [u8],
+    pub piece: Option<upload_store::shelf_list::Piece>,
+}
+
 pub struct UploadBegin {
     /// The 8.3 name to delete. Empty for uploads: which alias a book lands
     /// under is the installer's to choose, once the file is complete and it
