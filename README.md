@@ -99,10 +99,8 @@ click away.
 
 - **Three ways in on the X4 and X3**: the web flasher over USB, an SD-card image for units that
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
-- **Two ways in on the X4 Pro**: esptool over USB, or an in-app update from
-  the card (`FWUPDX4P.BIN`). Releases after v0.10.0 publish X4 Pro images.
-  Until one is out, build them with `tools/build-release.sh x4-pro`. The web
-  flasher does not cover the X4 Pro yet
+- **Two ways in on the X4 Pro**: the web flasher or esptool over USB, or an
+  in-app update from the card (`FWUPDX4P.BIN`)
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
   (**Right + Power** on the X4 Pro)
@@ -214,7 +212,9 @@ tools/bench/bench.py page-turn --port /dev/cu.usbmodem101 --turns 50 --board x4-
 On the X4 Pro, build with `tools/build-release.sh x4-pro` and write
 `firmware-x4-pro.bin` to `0x10000` with esptool. On the X4 and X3,
 `tools/cargo-c3.sh run -p fw-c3 --release` flashes over USB. Tagged releases publish app and SD
-images for units without a toolchain or with USB disabled;
+images for units without a toolchain or with USB disabled, and the
+[web flasher](https://chongfun.github.io/calendula-os/) installs them on all
+three boards;
 [docs/FLASHING.md](docs/FLASHING.md) covers every path.
 
 ## Documentation

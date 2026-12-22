@@ -9,7 +9,8 @@
 #                    env!("CARGO_PKG_VERSION"), so the tag lies unless this matches.
 #   Cargo.lock       refreshed by the build below.
 #   web/index.html   the flasher's Version cell, Size cell (measured from the
-#                    freshly built image), and the "vX.Y.Z release notes" line.
+#                    freshly built X4 and X4 Pro images), and the "vX.Y.Z
+#                    release notes" line.
 #
 # What it deliberately does NOT do: commit, push, tag, or touch GitHub.
 # The release itself is created by CI when a v* tag is pushed — never
@@ -121,17 +122,25 @@ verify_image "$OUT_X3" "$(expected_identity IDENTITY_X3)"
 
 echo "==> building X4-Pro release image to verify its stamps and refresh fw-s3/Cargo.lock"
 tools/build-release.sh x4-pro >/dev/null
-verify_image "target/release-images/firmware-x4-pro.bin" "$(expected_identity IDENTITY_X4_PRO)"
+FW_PRO=target/release-images/firmware-x4-pro.bin
+verify_image "$FW_PRO" "$(expected_identity IDENTITY_X4_PRO)"
+BYTES_PRO=$(stat -f%z "$FW_PRO" 2>/dev/null || stat -c%s "$FW_PRO")
+SIZE_PRO=$(awk "BEGIN{printf \"%.1f\", $BYTES_PRO/1048576}")
 
-echo "==> web/index.html labels -> v$VER, ~$SIZE MB"
-export SIZE
+# The Size cell shows the X4 image's size, and the X3 image matches it to a
+# tenth of a megabyte. The X4 Pro image's size differs, and the page swaps it
+# in from the data-size-x4-pro attribute when that board is chosen.
+echo "==> web/index.html labels -> v$VER, ~$SIZE MB, X4 Pro ~$SIZE_PRO MB"
+export SIZE SIZE_PRO
 perl -pi -e '
   s|(<span class="k">Version</span><b>)v[0-9][^<]*|${1}v$ENV{VER}|;
-  s|(<span class="k">Size</span><b>)~[0-9.]+ MB|${1}~$ENV{SIZE} MB|;
+  s|(<span class="k">Size</span><b id="size" data-size-x4-pro=")~[0-9.]+ MB(">)~[0-9.]+ MB|${1}~$ENV{SIZE_PRO} MB${2}~$ENV{SIZE} MB|;
   s|v[0-9][0-9.]* release notes|v$ENV{VER} release notes|;
 ' web/index.html
 grep -q "<b>v$VER</b>" web/index.html || {
   echo "error: version label not updated in web/index.html" >&2; exit 1; }
+grep -q "data-size-x4-pro=\"~$SIZE_PRO MB\">~$SIZE MB</b>" web/index.html || {
+  echo "error: size labels not updated in web/index.html" >&2; exit 1; }
 
 echo
 echo "Prepared. Changed files:"

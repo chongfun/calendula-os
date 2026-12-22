@@ -98,14 +98,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
+          patterns=(
+            --pattern firmware-x4.bin --pattern firmware-x3.bin
+            --pattern update.bin --pattern update-x3.bin
+            --pattern FWUPDX3.BIN
+          )
+          required=(firmware-x4.bin firmware-x3.bin update.bin update-x3.bin)
+          # Older tagged checkouts (v0.10.0 and earlier) only serve the X4 and
+          # X3; require the X4 Pro assets only when the checked-out site offers
+          # X4 Pro flashing.
+          if [ -f web/manifest-x4-pro.json ]; then
+            patterns+=(--pattern firmware-x4-pro.bin --pattern FWUPDX4P.BIN)
+            required+=(firmware-x4-pro.bin FWUPDX4P.BIN)
+          fi
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern firmware-x4.bin --pattern firmware-x3.bin \
-            --pattern update.bin --pattern update-x3.bin \
-            --pattern FWUPDX3.BIN --dir _site
+            "${patterns[@]}" --dir _site
           # Patterns are alternatives: the download succeeds even when one
           # matches nothing. Every same-origin download link on the page must
           # exist, or the deploy would publish a 404 install path.
-          for asset in firmware-x4.bin firmware-x3.bin update.bin update-x3.bin; do
+          for asset in "${required[@]}"; do
             test -f "_site/$asset" || { echo "missing release asset: $asset" >&2; exit 1; }
           done
           tools/verify_web_flasher.sh _site

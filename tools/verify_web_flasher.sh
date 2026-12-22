@@ -30,8 +30,21 @@ ERASE_GATE = (
     ".every((t=>e.parts.some((e=>e.offset===t))))))?"
 )
 
+# The page serves two chip families. The installer refuses a manifest with no
+# build for the connected chip, so each manifest must name its own board's
+# chip and image and nothing else. A new board needs an entry here.
+BOARDS = {
+    "manifest-x4.json": ("ESP32-C3", "firmware-x4.bin"),
+    "manifest-x3.json": ("ESP32-C3", "firmware-x3.bin"),
+    "manifest-x4-pro.json": ("ESP32-S3", "firmware-x4-pro.bin"),
+}
+
 
 def check_manifest(name, manifest):
+    board = BOARDS.get(pathlib.Path(name).name)
+    if board is None:
+        raise SystemExit(f"{name}: no chip and image declared for this manifest")
+    chip, image = board
     if manifest.get("new_install_prompt_erase") is not False:
         raise SystemExit(f"{name}: app-only installs must not prompt for erase")
     if manifest.get("full_erase_allowed") is not False:
@@ -43,6 +56,10 @@ def check_manifest(name, manifest):
         parts = build.get("parts") or []
         if not parts or any(part.get("offset") != 0x10000 for part in parts):
             raise SystemExit(f"{name}: app-only parts must all target 0x10000")
+        if build.get("chipFamily") != chip:
+            raise SystemExit(f"{name}: every build must be for {chip}")
+        if [part.get("path") for part in parts] != [image]:
+            raise SystemExit(f"{name}: the one part must be {image}")
 
 
 def check_dialog(name, dialog):
@@ -95,8 +112,9 @@ def check_dialog_hash(name, data):
 
 
 manifests = sorted(site.glob("manifest-x*.json"))
-if not manifests:
-    raise SystemExit(f"{site}: no flasher manifests found")
+missing = sorted(set(BOARDS) - {path.name for path in manifests})
+if missing:
+    raise SystemExit(f"{site}: flasher manifests missing: {', '.join(missing)}")
 for manifest_path in manifests:
     check_manifest(manifest_path, json.loads(manifest_path.read_text()))
 
@@ -171,7 +189,14 @@ expect_rejection(
     dialog_bytes + b" ",
 )
 
-manifest = json.loads(manifests[0].read_text())
+CHIPS = sorted({chip for chip, _ in BOARDS.values()})
+IMAGES = sorted({image for _, image in BOARDS.values()})
+
+
+def other(value, choices):
+    return next(choice for choice in choices if choice != value)
+
+
 for label, mutate in (
     ("full_erase_allowed set to true", lambda m: m.update(full_erase_allowed=True)),
     (
@@ -186,10 +211,38 @@ for label, mutate in (
         "part moved off the app offset",
         lambda m: m["builds"][0]["parts"][0].update(offset=0),
     ),
+    (
+        "image swapped for another board's",
+        lambda m: m["builds"][0]["parts"][0].update(
+            path=other(m["builds"][0]["parts"][0]["path"], IMAGES)
+        ),
+    ),
+    (
+        "chip family swapped",
+        lambda m: m["builds"][0].update(
+            chipFamily=other(m["builds"][0]["chipFamily"], CHIPS)
+        ),
+    ),
+    (
+        "build added for the other chip family",
+        lambda m: m["builds"].append(
+            dict(
+                copy.deepcopy(m["builds"][0]),
+                chipFamily=other(m["builds"][0]["chipFamily"], CHIPS),
+            )
+        ),
+    ),
 ):
-    mutant = copy.deepcopy(manifest)
-    mutate(mutant)
-    expect_rejection(label, check_manifest, manifests[0], mutant)
+    for manifest_path in manifests:
+        mutant = json.loads(manifest_path.read_text())
+        mutate(mutant)
+        expect_rejection(label, check_manifest, manifest_path, mutant)
+expect_rejection(
+    "manifest for an undeclared board",
+    check_manifest,
+    site / "manifest-x5.json",
+    json.loads(manifests[0].read_text()),
+)
 PY
 
 if [[ ${2:-} == --safety-only ]]; then
@@ -212,4 +265,27 @@ for manifest in "$site_dir"/manifest-x*.json; do
   done < <(awk -F '"' '/"path"[[:space:]]*:/{print $4}' "$manifest")
 done
 
-echo "web flasher is app-only, non-erasing, same-origin, and complete"
+# A manifest names a chip, and the image it points at must be built for it.
+# An ESP app image starts with 0xE9 and holds its chip ID at offset 12.
+python3 - "$site_dir" <<'PY'
+import json
+import pathlib
+import sys
+
+CHIP_IDS = {"ESP32-C3": 5, "ESP32-S3": 9}
+site = pathlib.Path(sys.argv[1])
+for manifest_path in sorted(site.glob("manifest-x*.json")):
+    for build in json.loads(manifest_path.read_text())["builds"]:
+        for part in build["parts"]:
+            header = (site / part["path"]).read_bytes()[:14]
+            if len(header) < 14 or header[0] != 0xE9:
+                raise SystemExit(f"{part['path']}: not an ESP app image")
+            chip_id = int.from_bytes(header[12:14], "little")
+            if chip_id != CHIP_IDS[build["chipFamily"]]:
+                raise SystemExit(
+                    f"{part['path']}: built for chip ID {chip_id}, but"
+                    f" {manifest_path.name} offers it to {build['chipFamily']}"
+                )
+PY
+
+echo "web flasher is app-only, non-erasing, same-origin, complete, and chip-matched"
