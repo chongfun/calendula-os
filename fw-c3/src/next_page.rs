@@ -36,9 +36,10 @@
 //!
 //! Staging never holds up a press for long. It starts only when no
 //! command is queued, and gives way to any press counted since the app
-//! made its prediction: the draw asks before each line, the BW write before
-//! each band (and also stops for any queued command). A press is therefore
-//! handled within a line's draw, a band's transfer, or one store
+//! make its prediction: the draw asks before each SD setup step, font-file
+//! lookup, line, and chunk read; the BW write before each band (and also stops
+//! for any queued command). A press is therefore handled within the in-flight
+//! read (and session close), a line's draw, a band's transfer, or one store
 //! digest (`bench: stage digest_us`) of when it would be otherwise.
 //! The input task runs at interrupt priority, so the count moves even while
 //! the draw holds the thread executor. An abandoned stage leaves BW RAM
@@ -247,7 +248,7 @@ fn render_page_while(
     request: RenderRequest,
     store: &ReaderStore,
     fonts: Fonts<'_>,
-    go_on: impl FnMut() -> bool,
+    go_on: impl Fn() -> bool,
 ) -> bool {
     let custom = crate::views::custom_face_on_card(request, store)
         && !display::font::builtin_custom_available();
@@ -258,12 +259,12 @@ fn render_page_while(
     let _awake = crate::light_sleep::inhibit_light_sleep();
     let Fonts { metrics, glyphs } = fonts;
     glyphs.with(|glyphs| {
-        crate::sd_session::with_root(epd, sd_cs, |root| {
+        crate::sd_session::with_root_while(epd, sd_cs, &go_on, |root| {
             let fonts = crate::custom_font::FontCaches {
                 metrics,
                 glyphs: Some(glyphs),
             };
-            crate::views::render_custom_page_while(fb, request, store, fonts, root, go_on)
+            crate::views::render_custom_page_while(fb, request, store, fonts, root, &go_on)
         })
         .unwrap_or(false)
     })

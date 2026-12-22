@@ -793,8 +793,10 @@ plane, and writes it to the panel's new-frame plane.
 A page set in a typeface from an SD font pack is staged too. Its glyphs come
 from the card, so the display task, which owns the card's bus, opens an SD
 session for the draw and holds the light-sleep inhibitor until it ends. The
-draw is the one the press's own render makes
-(`storage::views::render_reader_from_root_while`). If the pack cannot draw
+session checks `BUTTON_PRESSES` across card acquisition, warm-to-cold retry,
+volume/root open, and font-file lookup before reaching the per-line and
+per-chunk checks inside the draw (`fw_c3::sd_session::with_root_while`,
+`storage::views::render_reader_from_root_while`). If the pack cannot draw
 the page, nothing is staged and the press's render falls back to the
 built-in face. On the X4 the glyph bitmaps one page read stay in a
 3 KiB cache (`fw_c3::views::GlyphStore`) for the next page. The X3 has no

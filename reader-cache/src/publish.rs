@@ -150,7 +150,10 @@ where
             cache_log!("cache: pruned {} orphaned section files", pruned);
         }
     }
-    library.commit_book_index(total_pages, publish_partial);
+    // Keep the in-memory index partial only when the walk itself stopped
+    // short; `publish_partial` / `publish_resume_spine` stay unfinished on
+    // disk so the next open rebuilds after kerning degraded.
+    library.commit_book_index(total_pages, book_partial);
     let hit = matches!(
         files::load_v2_section_by_global_page(
             root,

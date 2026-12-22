@@ -278,12 +278,21 @@ where
     if !source.custom_font_available() {
         return DrawOutcome::Failed;
     }
+    if !go_on() {
+        return DrawOutcome::Aborted;
+    }
     let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
         return DrawOutcome::Failed;
     };
+    if !go_on() {
+        return DrawOutcome::Aborted;
+    }
     let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
         return DrawOutcome::Failed;
     };
+    if !go_on() {
+        return DrawOutcome::Aborted;
+    }
     let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
         return DrawOutcome::Failed;
     };

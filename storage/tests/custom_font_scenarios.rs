@@ -27,6 +27,17 @@ const PARAGRAPHS: usize = 90;
 /// The built-in Literata faces as a font pack, with their kerning pairs
 /// when `kerned`.
 fn literata_pack(name: &str, identity: u64, kerned: bool) -> Vec<u8> {
+    literata_pack_with_pairs(name, identity, kerned, &[])
+}
+
+/// [`literata_pack`], overriding or adding `extra_pairs` `(left, right, adjust_fp)`
+/// in each face's kerning table.
+fn literata_pack_with_pairs(
+    name: &str,
+    identity: u64,
+    kerned: bool,
+    extra_pairs: &[(u16, u16, i16)],
+) -> Vec<u8> {
     let codepoints: Vec<u16> = (0..=u16::MAX)
         .filter(|codepoint| font_pack_codepoint_index(*codepoint).is_some())
         .collect();
@@ -77,12 +88,30 @@ fn literata_pack(name: &str, identity: u64, kerned: bool) -> Vec<u8> {
                 bitmap.extend_from_slice(rows);
             }
             let mut kerning = Vec::new();
+            let mut pairs = Vec::new();
             if kerned {
                 for pair in font.kerning {
-                    kerning.extend_from_slice(&pair.left.to_le_bytes());
-                    kerning.extend_from_slice(&pair.right.to_le_bytes());
-                    kerning.extend_from_slice(&pair.adjust_fp.to_le_bytes());
+                    pairs.push((pair.left, pair.right, pair.adjust_fp));
                 }
+            }
+            for &(left, right, adjust_fp) in extra_pairs {
+                if let Some(existing) = pairs.iter_mut().find(|(l, r, _)| *l == left && *r == right)
+                {
+                    existing.2 = adjust_fp;
+                } else {
+                    pairs.push((left, right, adjust_fp));
+                }
+            }
+            pairs.sort_by_key(|&(left, right, _)| {
+                (
+                    proto::font_pack::font_pack_kerning_index(left).unwrap_or(u8::MAX),
+                    proto::font_pack::font_pack_kerning_index(right).unwrap_or(u8::MAX),
+                )
+            });
+            for (left, right, adjust_fp) in pairs {
+                kerning.extend_from_slice(&left.to_le_bytes());
+                kerning.extend_from_slice(&right.to_le_bytes());
+                kerning.extend_from_slice(&adjust_fp.to_le_bytes());
             }
             let metrics_offset = data_offset + data.len();
             data.extend_from_slice(&metrics);
@@ -808,7 +837,7 @@ fn a_press_cancels_cold_metric_and_kerning_loads_within_one_read() {
     let request = device.frame().expect("a frame is up");
     let page = reader_cache::layout::ReaderPagePlan::new(&device.store, request.page).page();
 
-    for stop_at in [0, 1, 2, 3, 5] {
+    for stop_at in [0, 1, 2, 3, 4, 6, 8] {
         let mut metrics = storage::custom_font::MetricCache::new();
         let mut glyphs = GlyphCache::new();
         let mut asked = 0u32;
@@ -883,9 +912,56 @@ fn degraded_kerning_build_is_not_certified_for_reuse() {
         }
         device.settle();
         if consumed && device.store.kerning_degraded() {
+            let row = device
+                .store
+                .loaded_reader_row(device.app.book_id)
+                .expect("loaded book row");
+            let current_page = device.frame().expect("frame").page;
             assert!(
-                device.store.book_index_is_partial(),
-                "degraded kerning build at read {fault_at} must not publish a complete index"
+                !device.store.book_index_is_partial(),
+                "completed degraded build at read {fault_at} stays non-partial in memory"
+            );
+            assert!(
+                device.store.covers_global_page(row, current_page),
+                "resident degraded section at read {fault_at} remains usable in this open"
+            );
+            let cache_key = device.store.cache_key().to_string();
+            let layout = device.store.layout_key();
+            let (book_partial, book_resume, sec_partial, sec_degraded) = card.session(|root| {
+                use embedded_sdmmc::Mode;
+                let books = root
+                    .open_dir(proto::cache::CACHE_ROOT_DIR)
+                    .expect("cache root")
+                    .open_dir(proto::cache::CACHE_V2_DIR)
+                    .expect("v2 cache dir");
+                let book_dir = books.open_dir(cache_key.as_str()).expect("book dir");
+                let book_file = book_dir
+                    .open_file_in_dir(proto::cache::CACHE_BOOK_FILE, Mode::ReadOnly)
+                    .expect("BOOK.BIN");
+                let mut bh = [0u8; proto::cache::BOOK_V2_HEADER_BYTES];
+                reader_cache::files::read_exact_file(&book_file, &mut bh).expect("read BOOK.BIN");
+                let book = proto::cache::decode_book_v2_header(&bh).expect("decode BOOK.BIN");
+                let sections = book_dir
+                    .open_dir(proto::cache::CACHE_SECTIONS_DIR)
+                    .expect("sections dir");
+                let mut name =
+                    heapless::String::<{ proto::cache::CACHE_SECTION_FILE_BYTES }>::new();
+                proto::cache::section_file_name(layout, 0, &mut name);
+                let sec_file = sections
+                    .open_file_in_dir(name.as_str(), Mode::ReadOnly)
+                    .expect("section 0");
+                let mut sh = [0u8; proto::cache::SECTION_V2_HEADER_BYTES];
+                reader_cache::files::read_exact_file(&sec_file, &mut sh).expect("read section 0");
+                let sec = proto::cache::decode_section_v2_header(&sh).expect("decode section 0");
+                (book.partial, book.resume_spine, sec.partial, sec.degraded)
+            });
+            assert!(
+                book_partial && book_resume != 0,
+                "degraded BOOK.BIN at read {fault_at} must stay unfinished on disk"
+            );
+            assert!(
+                sec_degraded && !sec_partial,
+                "degraded section 0 at read {fault_at} must set degraded without partial"
             );
             degraded_writes = card.disk.section_header_writes();
             device.sleep();
@@ -917,5 +993,99 @@ fn degraded_kerning_build_is_not_certified_for_reuse() {
     assert_eq!(
         got_lines, want[0].0,
         "rebuilt page 0 must match built-in Literata line breaks"
+    );
+}
+
+/// Soft-hyphen word splitting must measure the trailing `-` against each
+/// candidate head's cursor so `(last_glyph, '-')` kerning determines whether
+/// the hyphenated head fits within the line limit.
+#[test]
+fn soft_hyphen_split_includes_kerning_into_hyphen() {
+    use storage::card::Card as _;
+
+    // Use a strong positive (b, -) adjustment (+16 px = 256 in 12.4 fixed-point)
+    // so an unkerned hyphen measurement accepts a head that actually overflows.
+    let positive_pack = literata_pack_with_pairs(
+        "Literata Hyphen+",
+        0x4B45_524E_4544_0015,
+        true,
+        &[(b'b' as u16, b'-' as u16, 255)],
+    );
+    let neutral_pack = literata_pack_with_pairs(
+        "Literata Hyphen0",
+        0x4B45_524E_4544_0016,
+        true,
+        &[(b'b' as u16, b'-' as u16, 0)],
+    );
+    // Repeating `bb` separated by soft hyphens forces a split mid-word on the
+    // first line, with `-` following `b`.
+    let mut word = String::new();
+    for i in 0..80 {
+        if i > 0 {
+            word.push('\u{00AD}');
+        }
+        word.push_str("bb");
+    }
+    let epub = epub_with_body("SoftHyphen", &format!("<p>{word}</p>"), 51);
+    let make_card = |pack: Vec<u8>| {
+        let card = Card::blank();
+        card.put(&format!("BOOKS/{BOOK}"), &epub);
+        card.make_short_folder("READER");
+        card.make_short_folder("READER/FONTS");
+        card.put_short("READER/FONTS/CUSTOM.FNT", &pack);
+        card
+    };
+
+    let positive_card = make_card(positive_pack);
+    let neutral_card = make_card(neutral_pack);
+    let mut positive_dev = reading_in_pack(&positive_card);
+    let neutral_dev = reading_in_pack(&neutral_card);
+
+    let pos_first = positive_dev.store.block_text(0).to_string();
+    let neu_first = neutral_dev.store.block_text(0).to_string();
+    assert!(
+        pos_first.ends_with('-'),
+        "positive pack line 0 must break with a hyphen: {pos_first:?}"
+    );
+    assert!(
+        neu_first.ends_with('-'),
+        "neutral pack line 0 must break with a hyphen: {neu_first:?}"
+    );
+    assert!(
+        pos_first.len() < neu_first.len(),
+        "positive (b, -) kerning must shorten the hyphenated head ({pos_first:?} vs {neu_first:?})"
+    );
+
+    let store = &*positive_dev.store;
+    let page_box = ReadingBlocks::page_box(store);
+    let limit = page_box.right - page_box.left;
+    let settings = store.type_settings();
+    let mut metrics = storage::custom_font::MetricCache::new();
+    let mut previous = None;
+    let mut width_fp = 0i32;
+    positive_dev
+        .card
+        .with_root(|root| {
+            assert!(storage::custom_font::for_each_metric(
+                root,
+                store,
+                &mut metrics,
+                settings.size,
+                settings.weight,
+                FontStyle::Regular,
+                &pos_first,
+                &mut previous,
+                |_, glyph| {
+                    if let Some(metric) = glyph.metric {
+                        width_fp += glyph.kern_fp + i32::from(metric.advance_fp);
+                    }
+                },
+            ));
+        })
+        .expect("measure line 0");
+    let width = (width_fp + 8) >> 4;
+    assert!(
+        width <= i32::from(limit),
+        "hyphenated line width {width}px must fit within line limit {limit}px"
     );
 }

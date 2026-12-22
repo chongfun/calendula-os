@@ -5564,11 +5564,11 @@ where
             carry_first.map(|cut| self.library.trim_to_page_boundary(cut, full_pages - 1));
 
         self.library.set_cached_spine(self.spine_index);
-        // Mark degraded kerning sections partial too so `reindex_layout_from_sections`
-        // and `target_layout_is_cached` refuse to re-certify them even if another
-        // layout later overwrites `BOOK.BIN`.
-        self.library
-            .set_section_partial(partial || self.library.kerning_degraded());
+        // Keep `section_partial` true only when the section itself stopped
+        // short, so resident pages stay usable in this open; degraded kerning
+        // is persisted separately in `SectionV2Header.degraded` by
+        // `write_v2_section_body` so reindex/reuse checks still reject it.
+        self.library.set_section_partial(partial);
         // True if this section finishes the current spine item.
         self.library.set_section_ends_spine(!carry_incomplete);
         let section_id = (*self.section_count).min(u16::MAX as usize) as u16;
@@ -6474,25 +6474,25 @@ where
         let _ = append_style_marker(&mut lead, placement.style);
     }
     sink.push_line_ink_str(lead.as_str());
-    let hyphen_width = {
-        let before = sink.line_ink_width();
-        let head_ink = sink.line_ink;
-        sink.push_line_ink_str("-");
-        let width = sink.line_ink_width() - before;
-        sink.line_ink = head_ink;
-        width
-    };
-    // Head width (with its hyphen) at each character boundary that still
-    // fits; `fits_to` ends up at the longest head that does.
-    let mut head_widths = heapless::Vec::<(u16, i16), HEAD_WIDTH_SLOTS>::new();
+    // Fit check (without and with a trailing hyphen) at each character
+    // boundary that still fits; measuring `-` against each candidate cursor
+    // includes kerning between the head's last glyph and `-`.
+    let mut head_fits = heapless::Vec::<(u16, bool, bool), HEAD_WIDTH_SLOTS>::new();
     let mut fits_to = 0;
     let mut encoded = [0u8; 4];
     for (index, ch) in piece.char_indices() {
-        let with_hyphen = sink.line_ink_width() + hyphen_width;
-        if with_hyphen + x_eff > limit || head_widths.is_full() {
+        let fits_plain = sink.line_ink_width() + x_eff <= limit;
+        let fits_hyphen = {
+            let head_ink = sink.line_ink;
+            sink.push_line_ink_str("-");
+            let fits = sink.line_ink_width() + x_eff <= limit;
+            sink.line_ink = head_ink;
+            fits
+        };
+        if (!fits_plain && !fits_hyphen) || head_fits.is_full() {
             break;
         }
-        let _ = head_widths.push((index as u16, with_hyphen));
+        let _ = head_fits.push((index as u16, fits_plain, fits_hyphen));
         fits_to = index;
         if ch != SOFT_HYPHEN {
             sink.push_line_ink_str(ch.encode_utf8(&mut encoded));
@@ -6522,16 +6522,15 @@ where
     }
     // The longest break whose head fits; a dash break draws no hyphen.
     let item = breaks.iter().rev().copied().find(|item| {
-        head_widths
+        head_fits
             .iter()
-            .find(|(offset, _)| usize::from(*offset) == item.head_end)
-            .is_some_and(|(_, with_hyphen)| {
-                let width = if item.hyphen {
-                    *with_hyphen
+            .find(|(offset, _, _)| usize::from(*offset) == item.head_end)
+            .is_some_and(|(_, fits_plain, fits_hyphen)| {
+                if item.hyphen {
+                    *fits_hyphen
                 } else {
-                    with_hyphen - hyphen_width
-                };
-                width + x_eff <= limit
+                    *fits_plain
+                }
             })
     })?;
     if append_styled_word(
