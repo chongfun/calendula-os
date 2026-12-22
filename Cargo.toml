@@ -136,24 +136,26 @@ resolver = "2"
 # other, and a custom-font page read its FAT sector 33 times. It costs 520
 # bytes in each VolumeManager. On the C3 boards that is a bigger frame for
 # each card session, and 520 bytes of .bss for the one the display task holds.
-# storage/tests/fat_read_scenarios.rs holds the read counts. A table of seek
-# checkpoints per open file was measured on top of it and left out: a chain is
-# short once its FAT sector stays cached (#500).
+# storage/tests/fat_read_scenarios.rs holds the read counts.
 #
-# Regression coverage for all eleven of our changes lives in the fork, not here:
+# The twelfth remembers 16 places along the chain of the open file followed
+# furthest, so a seek back starts from the nearest one. It costs 80 bytes in
+# each VolumeManager and helps large books and badly fragmented cards.
+#
+# Regression coverage for all twelve of our changes lives in the fork, not here:
 # tests/fat_chain_errors.rs for the error-propagation fixes, tests/move_file.rs
 # for the move, the link, the recorded cluster, the short-named pair, the
 # batched move and its torn-sector sweep,
 # tests/free_clusters.rs for the reclaim primitives, tests/read_file.rs for
-# read_blocks, tests/cache_slots.rs for the two cache slots, and the unit
-# tests in src/sdcard/spi.rs for the CSD read and
+# read_blocks, tests/cache_slots.rs for the two cache slots,
+# tests/seek_checkpoints.rs for seeks, and the unit tests in src/sdcard/spi.rs for the CSD read and
 # the SPI stop paths. A bump that loses them would still compile here, so run
 # the fork's suite when moving the rev. The fork we branched from is
 # unmaintained, so there is no upstream issue or PR to track.
 # Pinned in one place: three manifests drifting apart is how a rev bump
 # turns into a partial upgrade, with two crates compiled against
 # different definitions of the same types.
-embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "146a5adcc6615e40949812c5a1c6193d3363c033", default-features = false }
+embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "985d07aa53812f90ef636fabace3b0ee284e0bab", default-features = false }
 
 [workspace.lints.rust]
 # Edition 2021 allows unsafe operations bare inside `unsafe fn`; require an

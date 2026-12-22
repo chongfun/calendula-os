@@ -1442,9 +1442,11 @@ file names in the firmware path.
 
 Each card session's `VolumeManager` caches two sectors: one of the FAT, and one
 of data or directory entries. Following a file's cluster chain and reading the
-file therefore do not evict each other. A seek backward still follows the chain
-from the start of the file, which costs one read per FAT sector the chain
-crosses (2 MB of an unfragmented file at 16 KB clusters).
+file therefore do not evict each other. It also remembers up to 16 places along
+the chain of the open file followed furthest, and a seek backward in that file
+starts from the nearest one. In any other file a seek backward follows the
+chain from the start, which costs one read per FAT sector the chain crosses
+(2 MB of an unfragmented file at 16 KB clusters).
 
 The Library screen is the card's own folder tree. It shows one folder at a
 time: that folder's books, then the folders inside it, each folder marked by a
@@ -2721,7 +2723,7 @@ flash/NVM fallback remains separate from the record format.
 | Cold-boot full refresh | 3.5 s |
 | Reopen a cached book | tens of milliseconds |
 | RAM | 400 KB SRAM, no PSRAM |
-| Usable stack | linked region about 44.7 KB on X4 (35.5 KB on X3); the link fails below 27 KB (`fw-c3/build.rs`) |
+| Usable stack | linked region about 44.6 KB on X4 (35.4 KB on X3); the link fails below 27 KB (`fw-c3/build.rs`) |
 | Framebuffers | two (active + previous-frame), 1 bpp each: 48,000 B (X4) or 52,272 B (X3) |
 
 ## Bring-up checklist
