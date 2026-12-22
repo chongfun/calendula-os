@@ -108,6 +108,8 @@ click away.
   shipped with USB flashing disabled in eFuse, or an in-app update from the card
 - **Two ways in on the X4 Pro**: the web flasher or esptool over USB, or an
   in-app update from the card (`FWUPDX4P.BIN`)
+- **Updates over Wi-Fi**: once CalendulaOS is installed, drop the update file
+  on the reader's browser page and confirm it on the reader's own screen
 - **A recovery anchor**: updates install to the far OTA slot and slot 0 stays
   pinned as the anchor, so holding **Back + Up** at reset boots back into it
   (**Right + Power** on the X4 Pro)

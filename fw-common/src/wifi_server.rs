@@ -9,10 +9,10 @@ use crate::upload::{
     self, FileChange, Listing, ShelfPiece, UploadBegin, UploadChunk, UploadCommand,
 };
 use crate::{
-    PowerEvent, StorageCommand, SyncCommand, SyncEvent, POWER_EVENTS, SHELF_PIECES,
-    STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_INTERRUPTS,
-    UPLOAD_RESULTS, UPLOAD_RETURNS, UPLOAD_SESSION_READY, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
-    WIFI_STORAGE_RESULTS,
+    FirmwareAnswer, PowerEvent, StorageCommand, SyncCommand, SyncEvent, FIRMWARE_ANSWERS,
+    POWER_EVENTS, SHELF_PIECES, STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS, UPLOAD_BEGINS,
+    UPLOAD_CHUNKS, UPLOAD_INTERRUPTS, UPLOAD_RESULTS, UPLOAD_RETURNS, UPLOAD_SESSION_READY,
+    UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS, WIFI_STORAGE_RESULTS,
 };
 use app_core::{SyncError, WifiCredentials};
 use embassy_futures::join::join3;
@@ -249,12 +249,17 @@ pub async fn persist_frontlight_before_exit() -> bool {
 /// Refuses reset on SD failure and allows the next Exit to retry.
 pub async fn exit_after_uploads(reset_now: fn() -> !) -> ! {
     loop {
-        if let SyncCommand::Exit = SYNC_COMMANDS.receive().await {
-            if persist_frontlight_before_exit().await {
-                reset_now();
+        match SYNC_COMMANDS.receive().await {
+            SyncCommand::Exit => {
+                if persist_frontlight_before_exit().await {
+                    reset_now();
+                }
+                crate::runtime_log!("wifi: exit refused; frontlight settings not persisted");
+                send_event(SyncEvent::Failed(SyncError::Storage));
             }
-            crate::runtime_log!("wifi: exit refused; frontlight settings not persisted");
-            send_event(SyncEvent::Failed(SyncError::Storage));
+            SyncCommand::InstallFirmware => FIRMWARE_ANSWERS.signal(FirmwareAnswer::Install),
+            SyncCommand::DiscardFirmware => FIRMWARE_ANSWERS.signal(FirmwareAnswer::Discard),
+            SyncCommand::Start | SyncCommand::StartHotspot => {}
         }
     }
 }
@@ -298,9 +303,9 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"</style></head><body>"##,
     r##"<h2>Books</h2><ul id=shelf><li><i>reading the card …</i></li></ul>"##,
     r##"<h2>Font</h2><ul id=font></ul>"##,
-    r##"<h2>Add books or a font</h2>"##,
-    r##"<button id=drop type=button>drop EPUB or .fnt files here — or click to choose</button>"##,
-    r##"<input id=files type=file accept=.epub,.fnt multiple hidden>"##,
+    r##"<h2>Add books, a font or an update</h2>"##,
+    r##"<button id=drop type=button>drop EPUB, .fnt or .bin files here — or click to choose</button>"##,
+    r##"<input id=files type=file accept=.epub,.fnt,.bin multiple hidden>"##,
     r##"<ul id=queue></ul>"##,
     r##"<footer>changes appear on the reader after it restarts ·"##,
     r##" press <b>done</b> there to finish</footer>"##,
@@ -385,7 +390,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     // The list is read again once the last of the waiting books is in.
     r##"let sending=0;"##,
     r##"function send(files){for(const f of [...files]){"##,
-    r##"const pack=/\.fnt$/i.test(f.name);"##,
+    r##"const pack=/\.fnt$/i.test(f.name),firmware=/\.bin$/i.test(f.name);"##,
     r##"if(pack&&installed&&!confirm('Replace '+installed+' with '+f.name+'?'))continue;"##,
     r##"sending++;const li=row(f.name);const bar=document.createElement('progress');"##,
     r##"bar.max=1;bar.value=0;li.appendChild(bar);queue.appendChild(li);"##,
@@ -396,11 +401,11 @@ pub const UPLOAD_PAGE: &str = concat!(
     // discarded, and one stored but unanswered is replaced by its own bytes.
     r##"later(()=>new Promise(done=>{let tries=0;function go(){"##,
     r##"const xhr=new XMLHttpRequest();let sent=false;"##,
-    r##"xhr.open('POST',base+(pack?'/font':'/upload')+'?name='+encodeURIComponent(f.name));"##,
+    r##"xhr.open('POST',base+(pack?'/font':firmware?'/firmware':'/upload')+'?name='+encodeURIComponent(f.name));"##,
     r##"xhr.upload.onprogress=e=>{if(e.loaded>0)sent=true;"##,
     r##"if(e.lengthComputable)bar.value=e.loaded/e.total};"##,
     r##"xhr.onloadend=()=>{if(xhr.status===0&&!sent&&++tries<10){setTimeout(go,800);return}"##,
-    r##"bar.remove();note(li,xhr.status===200?' ✓':dash+(xhr.responseText||'failed'));"##,
+    r##"bar.remove();note(li,xhr.status===200?(firmware?dash+'now answer on the reader':' ✓'):dash+(xhr.responseText||'failed'));"##,
     r##"done();if(!--sending){later(load);later(loadFont)}};xhr.send(f)}go()}))}}"##,
     r##"drop.onclick=()=>input.click();"##,
     // Cleared once read, so picking the same file again (a retry after a
@@ -548,12 +553,25 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     let mut browser_activity = None;
     let mut delete_cache = proto::upload::DeleteTokenCache::new();
     let mut sign_in = captive::SignInCheck::new();
+    let mut firmware_waiting = false;
 
     loop {
         upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
         let mut socket = TcpSocket::new(stack, &mut *tcp_rx, &mut *tcp_tx);
         socket.set_timeout(Some(Duration::from_secs(30)));
-        if socket.accept(80).await.is_err() {
+        let answer = match select(socket.accept(80), FIRMWARE_ANSWERS.wait()).await {
+            Either::First(Ok(())) => None,
+            Either::First(Err(_)) => continue,
+            Either::Second(answer) => Some(answer),
+        };
+        if let Some(answer) = answer {
+            upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
+            if core::mem::take(&mut firmware_waiting) {
+                answer_firmware(answer, &mut pool, &mut browser_activity).await;
+            } else if answer == FirmwareAnswer::Install {
+                // A sleep cut the upload off after the question was asked.
+                send_event(SyncEvent::Failed(SyncError::Storage));
+            }
             continue;
         }
         // Left by a writer that closed before this connection opened. The
@@ -679,6 +697,9 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     len: u32::try_from(content_length).unwrap_or(u32::MAX),
                 }),
                 b"/font-delete" if is_post => Some(FileChange::RemoveFont),
+                b"/firmware" if is_post => Some(FileChange::StageFirmware {
+                    len: u32::try_from(content_length).unwrap_or(u32::MAX),
+                }),
                 _ => None,
             };
             let is_delete = is_post && route == b"/delete";
@@ -688,6 +709,17 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     let _ = write_http_response(&mut socket, "503 Service Unavailable", "no list")
                         .await;
                 }
+            } else if firmware_waiting
+                && matches!(file_change, Some(FileChange::StageFirmware { .. }))
+            {
+                // The screen names the image that waits, so another must not
+                // take its place there.
+                let _ = write_http_response(
+                    &mut socket,
+                    "409 Conflict",
+                    "answer the question on the reader first",
+                )
+                .await;
             } else if let Some(change) = file_change {
                 ensure_upload_session(&mut browser_activity).await;
                 let command = UploadCommand::File(change);
@@ -707,6 +739,9 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                     UPLOAD_BEGINS.send(command).await;
                     change_outcome(&mut pool).await
                 };
+                if matches!(change, FileChange::StageFirmware { .. }) && outcome.is_ok() {
+                    firmware_waiting = true;
+                }
                 let (status, body) = match outcome {
                     Ok(()) => ("200 OK", "done"),
                     Err(reason) => ("422 Unprocessable Content", reason),
@@ -826,6 +861,31 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         }
         socket.close();
         let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
+    }
+}
+
+/// Carry out what the person at the reader decided about the staged image. An
+/// image that could not be moved is reported on the screen, and the reader
+/// stays on the firmware it has.
+async fn answer_firmware(
+    answer: FirmwareAnswer,
+    pool: &mut heapless::Vec<&'static mut [u8], 2>,
+    browser_activity: &mut Option<Instant>,
+) {
+    ensure_upload_session(browser_activity).await;
+    let change = match answer {
+        FirmwareAnswer::Install => FileChange::ArmFirmware,
+        FirmwareAnswer::Discard => FileChange::DiscardFirmware,
+    };
+    UPLOAD_BEGINS.send(UploadCommand::File(change)).await;
+    let outcome = change_outcome(pool).await;
+    if answer == FirmwareAnswer::Install {
+        match outcome {
+            // An ordinary exit saves the light setting before the reset. The
+            // updater runs at the start of the next boot.
+            Ok(()) => SYNC_COMMANDS.send(SyncCommand::Exit).await,
+            Err(_) => send_event(SyncEvent::Failed(SyncError::Storage)),
+        }
     }
 }
 
@@ -1576,7 +1636,7 @@ mod tests {
             "read('/fonts')",
             "base+'/delete?name='",
             "base+'/font-delete'",
-            "'POST',base+(pack?'/font':'/upload')+'?name='",
+            "'POST',base+(pack?'/font':firmware?'/firmware':'/upload')+'?name='",
         ] {
             assert!(UPLOAD_PAGE.contains(made), "{made}");
         }

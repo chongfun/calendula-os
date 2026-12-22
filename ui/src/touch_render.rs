@@ -2562,7 +2562,10 @@ fn render_wireless(
         | UiSyncStatus::StartingHotspot
         | UiSyncStatus::HotspotUp(_, _)
         | UiSyncStatus::PortalUp(_, _) => "cancel",
-        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => "done",
+        UiSyncStatus::FirmwareReady(_) => "not now",
+        UiSyncStatus::CredentialsSaved
+        | UiSyncStatus::Serving(..)
+        | UiSyncStatus::InstallingFirmware => "done",
         UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error(_) => "home",
     };
     draw_header(
@@ -2733,6 +2736,36 @@ fn render_wireless(
             let rect = centered_button_rect(layout, below, 200);
             draw_box_button(fb, rect, btn_font, "Done", true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
+        }
+        UiSyncStatus::FirmwareReady(version) => {
+            let mut buf = [0u8; 48];
+            draw_text_centered(
+                fb,
+                body,
+                crate::render::firmware_question(&mut buf, version),
+                layout.heading_cx,
+                note_y,
+            );
+            for (at, line) in crate::render::FIRMWARE_HINT.into_iter().enumerate() {
+                draw_text_centered(
+                    fb,
+                    small_italic,
+                    line,
+                    layout.heading_cx,
+                    hint_y + 26 * at as i16,
+                );
+            }
+            let (left, right) = paired_button_rects(layout, btn_y);
+            draw_box_button(fb, left, btn_font, "Install", true, false);
+            draw_box_button(fb, right, btn_font, "Not now", false, false);
+            push_target(
+                hit_map,
+                HitTarget::tap_only(left, UiAction::InstallFirmware),
+            );
+            push_target(hit_map, HitTarget::tap_only(right, UiAction::Back));
+        }
+        UiSyncStatus::InstallingFirmware => {
+            draw_centered_note(fb, layout, crate::render::INSTALLING_FIRMWARE);
         }
         UiSyncStatus::CredentialsSaved => {
             draw_text_centered(fb, body, "wi-fi saved", layout.heading_cx, note_y);
@@ -4372,6 +4405,8 @@ mod tests {
                 UiSyncStatus::StartingHotspot,
                 UiSyncStatus::HotspotUp(psk, ssid),
                 UiSyncStatus::Serving(app_core::ShelfAddress::demo([255; 4])),
+                UiSyncStatus::FirmwareReady(Some([255; 3])),
+                UiSyncStatus::InstallingFirmware,
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error("radio failed"),
             ] {

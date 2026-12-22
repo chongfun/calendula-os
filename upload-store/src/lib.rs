@@ -23,6 +23,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod firmware_slot;
 pub mod font_slot;
 pub mod install;
 pub mod ledger;
@@ -31,10 +32,69 @@ pub mod reclaim;
 pub mod replace;
 pub mod shelf_list;
 
-use embedded_sdmmc::{Block, Directory, Mode, TimeSource};
+use embedded_sdmmc::{Block, ClusterId, Directory, Mode, TimeSource};
 use heapless::String;
 use proto::cache::CACHE_ROOT_DIR;
 use proto::library_path::BookRoot;
+
+/// A file the browser sends that is not a book. The card's owner writes each
+/// chunk as it lands, then calls `finish` or `abandon`. A refusal carries what
+/// the browser shows beside the file.
+pub trait Incoming<D, T, const MD: usize, const MF: usize, const MV: usize>: Sized
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn write(&mut self, bytes: &[u8]) -> Result<(), &'static str>;
+    fn abandon(self);
+    fn finish(self, root: &Directory<'_, D, T, MD, MF, MV>) -> Result<(), &'static str>;
+}
+
+/// The card would not answer, or has no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CardError;
+
+/// The first cluster of `name`, or `None` when there is no such file.
+pub(crate) fn chain<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    dir: &Directory<'_, D, T, MD, MF, MV>,
+    name: &str,
+) -> Result<Option<ClusterId>, CardError>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    match dir.find_directory_entry(name) {
+        Ok(entry) => Ok(Some(entry.cluster)),
+        Err(embedded_sdmmc::Error::NotFound) => Ok(None),
+        Err(_) => Err(CardError),
+    }
+}
+
+/// Take `name` away and leave its clusters to the other name on them.
+pub(crate) fn unlink<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    dir: &Directory<'_, D, T, MD, MF, MV>,
+    name: &str,
+) -> Result<(), CardError>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    dir.unlink_entry_in_dir(name).map_err(|_| CardError)
+}
+
+pub(crate) fn delete<D, T, const MD: usize, const MF: usize, const MV: usize>(
+    dir: &Directory<'_, D, T, MD, MF, MV>,
+    name: &str,
+) -> Result<(), CardError>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    match remove_file_reclaiming_clusters(dir, name) {
+        RemoveStatus::Removed | RemoveStatus::Absent => Ok(()),
+        RemoveStatus::Failed => Err(CardError),
+    }
+}
 
 /// Subdir under the cache root holding one `<8.3-stem>.TXT` per book uploaded before
 /// uploads carried a long name of their own, each with that book's real

@@ -62,9 +62,9 @@ pub fn icon_for_label(label: &str) -> &'static Icon {
         "settings" => &TUNE,
         "previous" => &CHEVRON_LEFT,
         "next" => &CHEVRON_RIGHT,
-        "close" | "cancel" => &CROSS,
+        "close" | "cancel" | "not now" => &CROSS,
         "change" => &PENCIL,
-        "connect" | "done" | "select" => &CHECK,
+        "connect" | "done" | "install" | "select" => &CHECK,
         "forget" => &TRASH,
         "hotspot" => &MAST,
         "set up" => &PLUS,
@@ -538,8 +538,8 @@ mod tests {
     fn every_strip_label_has_its_own_glyph() {
         for label in [
             "again", "cancel", "change", "close", "connect", "contents", "continue", "done",
-            "forget", "home", "hotspot", "library", "next", "open", "previous", "select", "set up",
-            "settings", "up", "wireless",
+            "forget", "home", "hotspot", "install", "library", "next", "not now", "open",
+            "previous", "select", "set up", "settings", "up", "wireless",
         ] {
             assert!(!core::ptr::eq(icon_for_label(label), &HELP), "{label}");
         }

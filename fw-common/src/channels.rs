@@ -751,6 +751,16 @@ pub static UPLOAD_FRONTLIGHT_SAVE_FAILED: portable_atomic::AtomicBool =
 /// sleep resets before anything reads it. Wireless Exit doesn't raise it —
 /// that path ends in a reset behind the UPLOAD_STOPPED handshake.
 pub static UPLOAD_INTERRUPTS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The answer to the firmware question on the Wireless screen. The book server
+/// takes it between requests, because it owns the way to the card's writer.
+pub static FIRMWARE_ANSWERS: Signal<CriticalSectionRawMutex, FirmwareAnswer> = Signal::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareAnswer {
+    Install,
+    Discard,
+}
+
 /// Whether a StoreWifiCredentials write landed AND read back identically
 /// through the boot-time read path; the portal waits on this before it
 /// may show the success page.

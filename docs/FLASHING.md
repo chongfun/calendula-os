@@ -300,6 +300,15 @@ with no computer — this is what keeps a locked unit from being a one-way trip:
 > has to go through a computer or the OEM updater — see
 > [Migrating an install from before the anchor](#migrating-an-install-from-before-the-anchor).
 
+To update over Wi-Fi, open **Wireless** on the reader, open its page in a
+browser, and drop the update file for your board on it (`FWUPDATE.BIN`,
+`FWUPDX3.BIN` or `FWUPDX4P.BIN`). The reader checks the file and asks on its
+own screen before it installs anything. Choose **Install** there, and it
+restarts and updates itself the way step 2 describes. The reader refuses a
+file for another board, and the browser shows why.
+
+To update from a computer with a card reader:
+
 1. Copy a new app image to the card root as **`FWUPDATE.BIN`** (the file
    `tools/build-release.sh` produces for X4; the `FWUPDATE.BIN` name
    is the one-shot trigger, kept distinct from a permanent `update.bin` you may

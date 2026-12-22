@@ -718,6 +718,67 @@ pub const APP_DESC_PROJECT_NAME_OFFSET: u32 = 0x20 + 48;
 /// Length of the descriptor's fixed-width `project_name` field.
 pub const APP_DESC_PROJECT_NAME_LEN: usize = 32;
 
+/// `esp_app_desc_t.version`, 16 bytes into the same descriptor.
+const APP_DESC_VERSION_OFFSET: usize = 0x20 + 16;
+const APP_DESC_VERSION_LEN: usize = 32;
+
+/// The leading bytes of an image, which name its board, chip and version.
+pub const UPLOAD_HEAD_BYTES: usize =
+    APP_DESC_PROJECT_NAME_OFFSET as usize + APP_DESC_PROJECT_NAME_LEN;
+
+/// Major, minor and patch, or `None` for an image that numbers itself some
+/// other way.
+pub type FirmwareVersion = Option<[u8; 3]>;
+
+/// Why an image from the browser is turned away by its first bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadRefusal {
+    /// Not an app image, not one of ours, or one with no hash to check.
+    NotFirmware,
+    /// Ours, for another board or an updater this one must not install.
+    WrongReader,
+}
+
+/// Read what an image says it is, before any of its contents are checked.
+///
+/// The hash is required here, though the boot-time updater does without it: a
+/// file that crossed a network should prove that it arrived whole.
+pub fn check_upload_head(
+    head: &[u8; UPLOAD_HEAD_BYTES],
+    chip_id: u16,
+    running_identity: &str,
+) -> Result<FirmwareVersion, UploadRefusal> {
+    let mut name = [0; APP_DESC_PROJECT_NAME_LEN];
+    name.copy_from_slice(&head[APP_DESC_PROJECT_NAME_OFFSET as usize..]);
+    let ours = project_name(&name).starts_with(b"CalendulaOS");
+    if head[0] != IMAGE_MAGIC || !ours || head[23] == 0 {
+        return Err(UploadRefusal::NotFirmware);
+    }
+    if u16::from_le_bytes([head[12], head[13]]) != chip_id
+        || !staged_image_is_installable(&name, running_identity.as_bytes())
+    {
+        return Err(UploadRefusal::WrongReader);
+    }
+    let version = &head[APP_DESC_VERSION_OFFSET..][..APP_DESC_VERSION_LEN];
+    Ok(parse_version(version))
+}
+
+/// `1.2.3`, with anything after the patch number ignored.
+fn parse_version(field: &[u8]) -> FirmwareVersion {
+    let text = field.split(|&b| b == 0).next()?;
+    let mut parts = text.splitn(3, |&b| b == b'.');
+    let mut out = [0; 3];
+    for (at, slot) in out.iter_mut().enumerate() {
+        let part = parts.next()?;
+        let digits = part.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits < part.len() && at < 2 {
+            return None;
+        }
+        *slot = core::str::from_utf8(&part[..digits]).ok()?.parse().ok()?;
+    }
+    Some(out)
+}
+
 /// The firmware identity each device build stamps into its app descriptor, and
 /// compares an anchor against before bouncing an update into it.
 ///
@@ -2851,5 +2912,27 @@ mod tests {
         assert_eq!(s3_mmu_index(0x4280_0000), Some(0x80));
         assert_eq!(s3_mmu_index(0x3FFF_FFFF), None);
         assert_eq!(s3_mmu_index(0x4400_0000), None);
+    }
+
+    #[test]
+    fn a_version_is_three_numbers() {
+        let field = |text: &str| {
+            let mut out = [0; APP_DESC_VERSION_LEN];
+            out[..text.len()].copy_from_slice(text.as_bytes());
+            out
+        };
+        for (text, parsed) in [
+            ("0.12.3", Some([0, 12, 3])),
+            ("1.0.0-rc1", Some([1, 0, 0])),
+            ("255.255.255", Some([255; 3])),
+            ("256.0.0", None),
+            ("0.12", None),
+            ("0.12.", None),
+            ("0.x1.2", None),
+            ("v0.12.3", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(&field(text)), parsed, "{text}");
+        }
     }
 }

@@ -630,6 +630,7 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
         "Serving" | "serving" => Ok(SyncEvent::Serving(app_core::ShelfAddress::demo(
             step.ip.unwrap_or([192, 168, 0, 233]),
         ))),
+        "FirmwareReady" | "firmware-ready" => Ok(SyncEvent::FirmwareReady(Some([0, 12, 0]))),
         "NetworkSaved" | "network-saved" => Ok(SyncEvent::NetworkSaved(
             app_core::WifiSsid::new(step.ssid.as_deref().unwrap_or("HOME-WIFI"))
                 .ok_or_else(|| "bad ssid".to_string())?,
@@ -671,6 +672,8 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::PortalUp(..) => "portal-up",
         SyncStatus::HotspotUp(..) => "hotspot-up",
         SyncStatus::Serving(..) => "serving",
+        SyncStatus::FirmwareReady(..) => "firmware-ready",
+        SyncStatus::InstallingFirmware => "installing-firmware",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",
     }

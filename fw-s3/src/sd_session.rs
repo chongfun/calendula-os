@@ -592,16 +592,52 @@ async fn change_file<
     frontlight: &mut F,
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> Result<Outcome, UploadSessionExit> {
+    use upload_store::firmware_slot::{self, FirmwareUpload};
     use upload_store::font_slot::{self, FontUpload};
-    let len = match change {
-        FileChange::RemoveFont => return Ok(font_slot::remove(root).map_err(|e| e.reason())),
-        FileChange::InstallFont { len } => len,
-    };
-    let mut upload = match FontUpload::begin(root, len) {
+    const TARGET: firmware_slot::Target = crate::ota_update::UPLOAD_TARGET;
+    match change {
+        FileChange::InstallFont { len } => {
+            let upload = FontUpload::begin(root, len).map_err(|e| e.reason());
+            receive_file(root, upload, frontlight, frontlight_tracker).await
+        }
+        FileChange::RemoveFont => Ok(font_slot::remove(root).map_err(|e| e.reason())),
+        FileChange::StageFirmware { len } => {
+            let upload = FirmwareUpload::begin(root, len, TARGET).map_err(|e| e.reason());
+            let outcome = receive_file(root, upload, frontlight, frontlight_tracker).await?;
+            if outcome.is_ok() {
+                fw_common::wifi_server::send_event(fw_common::SyncEvent::FirmwareReady(
+                    firmware_slot::staged_version(root, TARGET),
+                ));
+            }
+            Ok(outcome)
+        }
+        FileChange::ArmFirmware => Ok(firmware_slot::arm(root, TARGET).map_err(|e| e.reason())),
+        FileChange::DiscardFirmware => {
+            Ok(firmware_slot::discard(root, TARGET).map_err(|e| e.reason()))
+        }
+    }
+}
+
+/// Take a file's bytes off the channel and put them on the card.
+async fn receive_file<
+    D: BlockDevice,
+    T: embedded_sdmmc::TimeSource,
+    F: FrontlightControl,
+    U: upload_store::Incoming<D, T, MD, MF, MV>,
+    const MD: usize,
+    const MF: usize,
+    const MV: usize,
+>(
+    root: &Directory<'_, D, T, MD, MF, MV>,
+    upload: Result<U, &'static str>,
+    frontlight: &mut F,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
+) -> Result<Outcome, UploadSessionExit> {
+    let mut upload = match upload {
         Ok(upload) => upload,
         Err(error) => {
             drain_until_end(frontlight, frontlight_tracker).await?;
-            return Ok(Err(error.reason()));
+            return Ok(Err(error));
         }
     };
     loop {
@@ -627,10 +663,10 @@ async fn change_file<
             if !last {
                 drain_until_end(frontlight, frontlight_tracker).await?;
             }
-            return Ok(Err(error.reason()));
+            return Ok(Err(error));
         }
         if last {
-            return Ok(upload.install(root).map_err(|e| e.reason()));
+            return Ok(upload.finish(root));
         }
     }
 }

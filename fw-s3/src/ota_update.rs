@@ -21,6 +21,15 @@ const PARTITION_TABLE_LEN: usize = 0x1000;
 const OTADATA_SECTOR_STRIDE: u32 = 0x0000_1000;
 const OTA_COUNT: u32 = 2;
 
+/// What the browser shelf may send this reader. An image waits under a name
+/// this module does not look for until the person holding the reader agrees.
+pub const UPLOAD_TARGET: upload_store::firmware_slot::Target =
+    upload_store::firmware_slot::Target {
+        chip_id: crate::board::CHIP_ID,
+        identity: crate::board::BOARD_IDENTITY,
+        trigger: crate::board::OTA_TRIGGER_FILE,
+    };
+
 const SECTOR: usize = 4096;
 const WRITE_CHUNK_BYTES: usize = 1024;
 const WRITE_CHUNK_WORDS: usize = WRITE_CHUNK_BYTES / 4;
@@ -31,6 +40,9 @@ type S3Flash = Flash<'static, Blocking>;
 #[derive(Debug)]
 pub enum UpdateError {
     NoTrigger,
+    /// The trigger may share its clusters with a staged upload, so nothing may
+    /// free them. The next start tries again.
+    Unsettled,
     ReadFile,
     Invalid(ImageError),
     ForeignImage,
@@ -122,7 +134,7 @@ fn read_flash_bytes(flash: &mut S3Flash, offset: u32, mut out: &mut [u8]) -> Res
 pub fn apply_pending_update<D: BlockDevice>(root: &Root<'_, D>) -> UpdateOutcome {
     let staged = match try_apply(root) {
         Ok(staged) => staged,
-        Err(UpdateError::NoTrigger) => return UpdateOutcome::Idle,
+        Err(UpdateError::NoTrigger | UpdateError::Unsettled) => return UpdateOutcome::Idle,
         Err(e) => {
             esp_println::println!("s3-ota: update failed: {:?}", e);
             if matches!(e, UpdateError::Invalid(_) | UpdateError::ForeignImage) {
@@ -221,6 +233,11 @@ struct Staged {
 }
 
 fn try_apply<D: BlockDevice>(root: &Root<'_, D>) -> Result<Staged, UpdateError> {
+    if !upload_store::firmware_slot::settle(root, crate::board::OTA_TRIGGER_FILE)
+        .map_err(|_| UpdateError::Unsettled)?
+    {
+        return Err(UpdateError::NoTrigger);
+    }
     let file = root
         .open_file_in_dir(crate::board::OTA_TRIGGER_FILE, Mode::ReadOnly)
         .map_err(|e| match e {
