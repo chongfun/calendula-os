@@ -1,0 +1,155 @@
+//! Gives the shelf a name on the local network, `calendula.local`.
+//!
+//! The packets are `proto::mdns`; this is the socket and the timing. The
+//! name is a convenience, so every failure here ends in serving without one.
+
+use app_core::ShelfName;
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::{IpAddress, Ipv4Address, Stack};
+use embassy_time::{with_deadline, Duration, Instant};
+use proto::mdns::{self, Target, MAX_REPLY, MULTICAST_IP, PORT};
+
+/// Memory for the socket and one packet each way, split from a loaned buffer.
+pub struct MdnsBuffers {
+    rx_meta: [PacketMetadata; 4],
+    tx_meta: [PacketMetadata; 2],
+    rx: &'static mut [u8],
+    tx: &'static mut [u8],
+    packet: &'static mut [u8],
+    reply: &'static mut [u8],
+}
+
+const PACKET_BYTES: usize = 1024;
+const TX_BYTES: usize = 2 * MAX_REPLY;
+/// What [`MdnsBuffers::split`] needs. A busy network's packets run longer
+/// than ours, and one that does not fit is dropped unread.
+pub const MDNS_BUFFER_BYTES: usize = 2 * PACKET_BYTES + TX_BYTES + MAX_REPLY;
+
+impl MdnsBuffers {
+    pub fn split(buffer: &'static mut [u8]) -> Option<Self> {
+        let (rx, buffer) = buffer.split_at_mut_checked(PACKET_BYTES)?;
+        let (packet, buffer) = buffer.split_at_mut_checked(PACKET_BYTES)?;
+        let (tx, buffer) = buffer.split_at_mut_checked(TX_BYTES)?;
+        let (reply, _) = buffer.split_at_mut_checked(MAX_REPLY)?;
+        Some(Self {
+            rx_meta: [PacketMetadata::EMPTY; 4],
+            tx_meta: [PacketMetadata::EMPTY; 2],
+            rx,
+            tx,
+            packet,
+            reply,
+        })
+    }
+
+    pub fn open<'a>(&'a mut self, stack: Stack<'a>, ip: [u8; 4]) -> Option<Mdns<'a>> {
+        let group = Ipv4Address::from(MULTICAST_IP);
+        if let Err(error) = stack.join_multicast_group(group) {
+            crate::runtime_log!("mdns: cannot join the group ({:?})", error);
+            return None;
+        }
+        let mut socket = UdpSocket::new(
+            stack,
+            &mut self.rx_meta,
+            self.rx,
+            &mut self.tx_meta,
+            self.tx,
+        );
+        // mDNS requires a hop limit of 255, and some receivers check it.
+        socket.set_hop_limit(Some(255));
+        if socket.bind(PORT).is_err() {
+            crate::runtime_log!("mdns: cannot bind");
+            return None;
+        }
+        Some(Mdns {
+            socket,
+            packet: self.packet,
+            reply: self.reply,
+            ip,
+        })
+    }
+}
+
+pub struct Mdns<'a> {
+    socket: UdpSocket<'a>,
+    packet: &'a mut [u8],
+    reply: &'a mut [u8],
+    ip: [u8; 4],
+}
+
+impl Mdns<'_> {
+    /// Settle on a name: the short one, or this reader's own when another
+    /// device answers to that. Takes three quarters of a second, which is how
+    /// long the standard gives a holder to speak up.
+    pub async fn claim(&mut self, device_tail: [u8; 3]) -> ShelfName {
+        let shared = ShelfName::Shared;
+        let mut label = [0u8; ShelfName::LEN];
+        let label = shared.write_into(&mut label);
+        for _ in 0..3 {
+            let Some(len) = mdns::encode_probe(label, self.reply) else {
+                break;
+            };
+            self.multicast(len).await;
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while let Ok(received) =
+                with_deadline(deadline, self.socket.recv_from(self.packet)).await
+            {
+                let Ok((len, _)) = received else { continue };
+                if mdns::names_a_rival(&self.packet[..len], label, self.ip) {
+                    crate::runtime_log!("mdns: {}.local is taken", label);
+                    return ShelfName::Device(device_tail);
+                }
+            }
+        }
+        shared
+    }
+
+    /// Announce `name` and answer for it until the session ends.
+    pub async fn answer(self, name: ShelfName) -> ! {
+        let mut label = [0u8; ShelfName::LEN];
+        let label = name.write_into(&mut label);
+        crate::runtime_log!("mdns: answering for {}.local", label);
+        let mut announcements = 2;
+        let mut next = Instant::now();
+        loop {
+            if announcements > 0 && Instant::now() >= next {
+                if let Some(len) = mdns::encode_announcement(label, self.ip, self.reply) {
+                    self.multicast(len).await;
+                }
+                announcements -= 1;
+                next = Instant::now() + Duration::from_secs(1);
+            }
+            let wait = if announcements > 0 {
+                next
+            } else {
+                Instant::MAX
+            };
+            let Ok(Ok((len, from))) = with_deadline(wait, self.socket.recv_from(self.packet)).await
+            else {
+                continue;
+            };
+            let Some(reply) = mdns::handle_query(
+                &self.packet[..len],
+                from.endpoint.port,
+                label,
+                self.ip,
+                self.reply,
+            ) else {
+                continue;
+            };
+            match reply.target {
+                Target::Multicast => self.multicast(reply.len).await,
+                Target::Unicast => {
+                    let _ = self
+                        .socket
+                        .send_to(&self.reply[..reply.len], from.endpoint)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn multicast(&self, len: usize) {
+        let group = (IpAddress::Ipv4(MULTICAST_IP.into()), PORT);
+        let _ = self.socket.send_to(&self.reply[..len], group).await;
+    }
+}

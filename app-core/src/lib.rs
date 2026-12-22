@@ -3333,6 +3333,54 @@ impl ShelfToken {
     }
 }
 
+/// The name the shelf answers to on the local network, without its `.local`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShelfName {
+    /// `calendula`.
+    Shared,
+    /// `calendula-` and the last three bytes of the MAC, as in the hotspot's
+    /// name, for a reader that found another device using the short one.
+    Device([u8; 3]),
+}
+
+impl ShelfName {
+    pub const LEN: usize = PortalSsid::LEN;
+
+    pub fn write_into<'a>(&self, buf: &'a mut [u8; Self::LEN]) -> &'a str {
+        let len = match self {
+            Self::Shared => PortalSsid::PREFIX.len() - 1,
+            Self::Device(_) => Self::LEN,
+        };
+        let tail = match self {
+            Self::Shared => [0; 3],
+            Self::Device(tail) => *tail,
+        };
+        PortalSsid::from_mac_tail(tail).write_into(buf);
+        buf.make_ascii_lowercase();
+        core::str::from_utf8(&buf[..len]).unwrap_or("")
+    }
+}
+
+/// Where a browser finds the shelf: `http://<ip>/<token>`, or the same with
+/// a name in place of the address when the network gave the reader one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShelfAddress {
+    pub ip: [u8; 4],
+    pub token: ShelfToken,
+    pub name: Option<ShelfName>,
+}
+
+impl ShelfAddress {
+    /// For the emulators' synthetic session.
+    pub const fn demo(ip: [u8; 4]) -> Self {
+        Self {
+            ip,
+            token: ShelfToken::DEMO,
+            name: Some(ShelfName::Shared),
+        }
+    }
+}
+
 /// The reader's true chapter for the page just shown.
 ///
 /// The reducer's page map is capped at [`MAX_SD_CHAPTERS`], so past that cap
@@ -4185,9 +4233,9 @@ pub enum SyncStatus {
     /// The onboarding hotspot is up; the screen renders the join QR and
     /// manual-join password from this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
-    /// Connected and the book server answers at `http://<ip>/<token>` until
-    /// the session ends.
-    Serving([u8; 4], ShelfToken),
+    /// Connected and the book server answers at this address until the
+    /// session ends.
+    Serving(ShelfAddress),
     /// The portal captured and stored credentials; a fresh session will
     /// use them after the reset.
     CredentialsSaved,
@@ -4218,7 +4266,7 @@ pub enum SyncEvent {
     Connected([u8; 4]),
     /// The onboarding hotspot is up, secured with this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
-    Serving([u8; 4], ShelfToken),
+    Serving(ShelfAddress),
     CredentialsSaved(WifiSsid),
     Failed(SyncError),
 }
@@ -6288,7 +6336,7 @@ impl ReaderState {
             SyncEvent::Connecting => SyncStatus::Connecting,
             SyncEvent::Connected(ip) => SyncStatus::Connected(ip),
             SyncEvent::PortalUp(psk, ssid) => SyncStatus::PortalUp(psk, ssid),
-            SyncEvent::Serving(ip, token) => SyncStatus::Serving(ip, token),
+            SyncEvent::Serving(address) => SyncStatus::Serving(address),
             SyncEvent::CredentialsSaved(ssid) => {
                 self.wifi_ssid = ssid.bytes;
                 self.wifi_ssid_len = ssid.len;
@@ -8559,9 +8607,22 @@ mod tests {
     }
 
     #[test]
+    fn the_shelf_name_is_the_hotspots_in_lowercase() {
+        let mut buf = [0u8; ShelfName::LEN];
+        assert_eq!(ShelfName::Shared.write_into(&mut buf), "calendula");
+        assert_eq!(
+            ShelfName::Device([0xDE, 0x11, 0x0A]).write_into(&mut buf),
+            "calendula-de110a"
+        );
+    }
+
+    #[test]
     fn a_shelf_token_stays_out_of_debug_output() {
         extern crate std;
-        let shown = std::format!("{:?}", SyncStatus::Serving([10, 0, 0, 2], ShelfToken::DEMO));
+        let shown = std::format!(
+            "{:?}",
+            SyncStatus::Serving(ShelfAddress::demo([10, 0, 0, 2]))
+        );
         assert!(!shown.contains(ShelfToken::DEMO.as_str()), "{shown}");
     }
 
@@ -9754,10 +9815,10 @@ mod tests {
         let state = with_saved_network(ReaderState::boot());
         let state = press(press(state, Button::Previous), Button::Confirm)
             .apply_sync_event(SyncEvent::Connected([192, 168, 0, 233]))
-            .apply_sync_event(SyncEvent::Serving([192, 168, 0, 233], ShelfToken::DEMO));
+            .apply_sync_event(SyncEvent::Serving(ShelfAddress::demo([192, 168, 0, 233])));
         assert_eq!(
             state.sync_status,
-            SyncStatus::Serving([192, 168, 0, 233], ShelfToken::DEMO)
+            SyncStatus::Serving(ShelfAddress::demo([192, 168, 0, 233]))
         );
         // The screen labels Confirm "done" while serving, so it must exit
         // exactly like Back does (the wifi task defers the reset past any
@@ -11341,7 +11402,8 @@ mod tests {
         assert_eq!(held.sync_status, SyncStatus::Connecting);
         let state = state.apply_sync_event(SyncEvent::Connected([192, 168, 1, 23]));
         assert_eq!(state.sync_status, SyncStatus::Connected([192, 168, 1, 23]));
-        let state = state.apply_sync_event(SyncEvent::Serving([192, 168, 1, 23], ShelfToken::DEMO));
+        let state =
+            state.apply_sync_event(SyncEvent::Serving(ShelfAddress::demo([192, 168, 1, 23])));
 
         // The done press returns Home with the entry status restored.
         let state = press(state, Button::Confirm);

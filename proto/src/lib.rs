@@ -13,6 +13,7 @@ pub mod hyphen;
 pub mod identity;
 pub mod image;
 pub mod library_path;
+pub mod mdns;
 pub mod nvm;
 pub mod ota;
 pub mod progress;
