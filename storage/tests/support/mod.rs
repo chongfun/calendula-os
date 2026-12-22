@@ -668,6 +668,9 @@ fn put_under(root: &Dir<'_>, folders: &[&str], name: &str, bytes: &[u8]) {
 /// the firmware opens one per SPI session.
 pub struct SessionCard {
     pub disk: Disk,
+    /// Sessions opened since power-on. On the firmware each one takes the
+    /// bus from the panel and mounts the volume again.
+    pub sessions: usize,
     /// What a watching panel would have been asked to show.
     pub progress: ProgressLog,
     /// One-shot read fault injected only after the volume and root open.
@@ -737,6 +740,7 @@ impl SessionCard {
         &mut self,
         f: impl FnOnce(&Manager, &Root<'_, Disk>, &mut ProgressLog) -> R,
     ) -> Result<R, SessionError> {
+        self.sessions += 1;
         let mgr: Manager = VolumeManager::new_with_limits(self.disk.clone(), StaticTime, 5000);
         let volume = mgr
             .open_volume(VolumeIdx(0))
@@ -1238,6 +1242,7 @@ impl Device {
         let mut device = Device {
             card: SessionCard {
                 disk: card.disk.clone(),
+                sessions: 0,
                 progress: ProgressLog::default(),
                 refuse_read_after_mount: None,
             },
