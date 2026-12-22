@@ -78,17 +78,19 @@ pub struct Mdns<'a> {
 
 impl Mdns<'_> {
     /// Settle on a name: the short one, or this reader's own when another
-    /// device answers to that or is asking for it with a better claim. Takes three quarters of a second, which is how
-    /// long the standard gives a holder to speak up.
-    pub async fn claim(&mut self, device_tail: [u8; 3]) -> ShelfName {
+    /// device answers to that or is asking for it with a better claim. Takes
+    /// three quarters of a second, which is how long the standard gives a
+    /// holder to speak up. `None` when the network did not take the question.
+    pub async fn claim(&mut self, device_tail: [u8; 3]) -> Option<ShelfName> {
         let shared = ShelfName::Shared;
         let mut label = [0u8; ShelfName::LEN];
         let label = shared.write_into(&mut label);
         for _ in 0..3 {
-            let Some(len) = mdns::encode_probe(label, self.ip, self.reply) else {
-                break;
-            };
-            self.multicast(len).await;
+            let len = mdns::encode_probe(label, self.ip, self.reply)?;
+            if !self.multicast(len).await {
+                crate::runtime_log!("mdns: could not ask for {}.local", label);
+                return None;
+            }
             let deadline = Instant::now() + Duration::from_millis(250);
             while let Ok(received) =
                 with_deadline(deadline, self.socket.recv_from(self.packet)).await
@@ -96,11 +98,11 @@ impl Mdns<'_> {
                 let Ok((len, _)) = received else { continue };
                 if mdns::names_a_rival(&self.packet[..len], label, self.ip) {
                     crate::runtime_log!("mdns: {}.local is taken", label);
-                    return ShelfName::Device(device_tail);
+                    return Some(ShelfName::Device(device_tail));
                 }
             }
         }
-        shared
+        Some(shared)
     }
 
     /// Announce `name` and answer for it until the session ends.
@@ -137,7 +139,9 @@ impl Mdns<'_> {
                 continue;
             };
             match reply.target {
-                Target::Multicast => self.multicast(reply.len).await,
+                Target::Multicast => {
+                    self.multicast(reply.len).await;
+                }
                 Target::Unicast => {
                     let _ = self
                         .socket
@@ -148,12 +152,15 @@ impl Mdns<'_> {
         }
     }
 
-    /// Given up on after a moment. With the link down nothing leaves the
+    /// Whether it was sent. Given up on after a moment. With the link down nothing leaves the
     /// socket's queue, and `claim` would wait for room in it while nobody
     /// listens for the reader's Exit.
-    async fn multicast(&self, len: usize) {
+    async fn multicast(&self, len: usize) -> bool {
         let group = (IpAddress::Ipv4(MULTICAST_IP.into()), PORT);
         let send = self.socket.send_to(&self.reply[..len], group);
-        let _ = with_timeout(Duration::from_millis(250), send).await;
+        matches!(
+            with_timeout(Duration::from_millis(250), send).await,
+            Ok(Ok(()))
+        )
     }
 }

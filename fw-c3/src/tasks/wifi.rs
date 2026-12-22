@@ -239,7 +239,7 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         .as_mut()
         .and_then(|buffers| buffers.open(stack, ip));
     let name = match &mut mdns {
-        Some(mdns) => Some(mdns.claim(device_tail()).await),
+        Some(mdns) => mdns.claim(device_tail()).await,
         None => None,
     };
     let answer_name = async {
