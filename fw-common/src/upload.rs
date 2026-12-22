@@ -120,13 +120,21 @@ pub enum FileChange {
         len: u32,
     },
     RemoveFont,
+    /// `len` bytes of firmware image follow on `UPLOAD_CHUNKS`. Nothing is
+    /// installed before an [`Self::ArmFirmware`].
+    StageFirmware {
+        len: u32,
+    },
+    /// Hand the staged image to the boot-time updater.
+    ArmFirmware,
+    DiscardFirmware,
 }
 
 impl FileChange {
     /// Whether a body follows. Code that refuses the change must still take
     /// the body off the channel.
     pub fn has_body(self) -> bool {
-        matches!(self, Self::InstallFont { .. })
+        matches!(self, Self::InstallFont { .. } | Self::StageFirmware { .. })
     }
 }
 
@@ -148,6 +156,15 @@ pub enum Outcome {
 impl Outcome {
     pub const fn is_done(self) -> bool {
         matches!(self, Self::Done)
+    }
+}
+
+impl From<Result<(), &'static str>> for Outcome {
+    fn from(result: Result<(), &'static str>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(reason) => Self::Failed(reason),
+        }
     }
 }
 

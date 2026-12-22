@@ -1,0 +1,21 @@
+# A checked firmware image arrives while the shelf is up. The screen names its
+# version and waits for an answer.
+
+[[steps]]
+sync = "NetworkSaved"
+
+[[steps]]
+button = "Previous"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+sync = "Serving"
+
+[[steps]]
+sync = "FirmwareReady"
+
+[expect]
+view = "Wireless"
+sync_status = "firmware-ready"

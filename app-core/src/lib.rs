@@ -3706,6 +3706,10 @@ impl ShelfName {
     }
 }
 
+/// Major, minor and patch of a firmware image, or `None` for one that numbers
+/// itself some other way.
+pub type FirmwareVersion = Option<[u8; 3]>;
+
 /// Where a browser finds the shelf: `http://<ip>/<token>`, or the same with
 /// a name in place of the address when the network gave the reader one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4594,6 +4598,12 @@ pub enum SyncStatus {
     /// Connected and the book server answers at this address until the
     /// session ends.
     Serving(ShelfAddress),
+    /// The browser sent a checked firmware image, and it installs only if the
+    /// person holding the reader says so. The shelf is still up behind this.
+    FirmwareReady(ShelfAddress, FirmwareVersion),
+    /// Install was chosen. The session restarts the reader once the image is
+    /// where the boot-time updater looks.
+    InstallingFirmware,
     /// The portal captured and stored credentials; a fresh session will
     /// use them after the reset.
     CredentialsSaved,
@@ -4636,6 +4646,8 @@ pub enum SyncEvent {
     /// The book hotspot is up and waiting for a phone.
     HotspotUp(PortalPsk, PortalSsid),
     Serving(ShelfAddress),
+    /// A checked firmware image waits for its answer.
+    FirmwareReady(FirmwareVersion),
     CredentialsSaved(WifiSsid),
     Failed(SyncError),
 }
@@ -4649,6 +4661,10 @@ pub enum SyncCommand {
     Start,
     /// Serve the shelf on the reader's own hotspot, saved network or not.
     StartHotspot,
+    /// Install the waiting firmware image, then restart.
+    InstallFirmware,
+    /// Drop the waiting firmware image and go on serving.
+    DiscardFirmware,
     Exit,
 }
 
@@ -6009,6 +6025,7 @@ impl ReaderState {
                     next.wifi_ssid_len = 0;
                     next.sync_status = SyncStatus::NotConfigured;
                 }
+                SyncStatus::FirmwareReady(..) => next = next.install_firmware(),
                 SyncStatus::CredentialsSaved | SyncStatus::Serving(..) => {
                     next.view = AppView::Home;
                     next.selection = 0;
@@ -6023,6 +6040,8 @@ impl ReaderState {
                 // the idle screen rather than leaving the view.
                 if self.sync_status == SyncStatus::ForgetPending {
                     next.sync_status = SyncStatus::Idle;
+                } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
+                    next.sync_status = SyncStatus::Serving(address);
                 } else {
                     // Leaving after the radio started maps to
                     // SyncCommand::Exit in the app shell, which resets the
@@ -6932,6 +6951,12 @@ impl ReaderState {
             SyncEvent::PortalUp(psk, ssid) => SyncStatus::PortalUp(psk, ssid),
             SyncEvent::HotspotUp(psk, ssid) => SyncStatus::HotspotUp(psk, ssid),
             SyncEvent::Serving(address) => SyncStatus::Serving(address),
+            SyncEvent::FirmwareReady(version) => match self.sync_status {
+                SyncStatus::Serving(address) | SyncStatus::FirmwareReady(address, _) => {
+                    SyncStatus::FirmwareReady(address, version)
+                }
+                status => status,
+            },
             SyncEvent::CredentialsSaved(ssid) => {
                 self.wifi_ssid = ssid.bytes;
                 self.wifi_ssid_len = ssid.len;
@@ -6978,6 +7003,15 @@ impl ReaderState {
         self
     }
 
+    fn install_firmware(mut self) -> Self {
+        if self.view == AppView::Wireless
+            && matches!(self.sync_status, SyncStatus::FirmwareReady(..))
+        {
+            self.sync_status = SyncStatus::InstallingFirmware;
+        }
+        self
+    }
+
     fn reset_wireless_session(&mut self) {
         self.sync_status = self.wireless_entry_status();
         self.sync_hotspot = false;
@@ -6985,13 +7019,19 @@ impl ReaderState {
 
     /// Return the session command that `self` requests and `previous`
     /// did not.
-    pub fn sync_start_since(&self, previous: &Self) -> Option<SyncCommand> {
+    pub fn sync_command_since(&self, previous: &Self) -> Option<SyncCommand> {
         if self.sync_status == previous.sync_status {
             return None;
         }
         match self.sync_status {
             SyncStatus::Starting => Some(SyncCommand::Start),
             SyncStatus::StartingHotspot => Some(SyncCommand::StartHotspot),
+            SyncStatus::InstallingFirmware => Some(SyncCommand::InstallFirmware),
+            SyncStatus::Serving(_)
+                if matches!(previous.sync_status, SyncStatus::FirmwareReady(..)) =>
+            {
+                Some(SyncCommand::DiscardFirmware)
+            }
             _ => None,
         }
     }
@@ -8808,6 +8848,7 @@ impl ReaderState {
             }
             touch::UiAction::StartPortal => self.start_or_retry_sync(),
             touch::UiAction::StartHotspot => self.start_hotspot(),
+            touch::UiAction::InstallFirmware => self.install_firmware(),
             touch::UiAction::ForgetWifi => {
                 let mut next = self;
                 if next.view == AppView::Wireless {
@@ -9701,6 +9742,51 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_firmware_image_installs_only_on_confirm() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let mut serving = ReaderState::boot();
+        serving.view = AppView::Wireless;
+        let version = Some([0, 12, 0]);
+        // No session is serving, so there is no question to answer.
+        assert_eq!(
+            serving.apply_sync_event(SyncEvent::FirmwareReady(version)),
+            serving
+        );
+
+        let address = ShelfAddress::demo([10, 0, 0, 2]);
+        serving.sync_status = SyncStatus::Serving(address);
+        let asked = serving.apply_sync_event(SyncEvent::FirmwareReady(version));
+        assert_eq!(
+            asked.sync_status,
+            SyncStatus::FirmwareReady(address, version)
+        );
+        assert_eq!(asked.sync_command_since(&serving), None);
+
+        for button in [Button::Next, Button::Previous] {
+            let same = asked.apply_input(ctx, press(button));
+            assert_eq!(same.sync_status, asked.sync_status);
+            assert_eq!(same.sync_command_since(&asked), None);
+        }
+        let install = asked.apply_input(ctx, press(Button::Confirm));
+        assert_eq!(install.sync_status, SyncStatus::InstallingFirmware);
+        assert_eq!(
+            install.sync_command_since(&asked),
+            Some(SyncCommand::InstallFirmware)
+        );
+        let declined = asked.apply_input(ctx, press(Button::Back));
+        assert_eq!(declined.view, AppView::Wireless);
+        assert_eq!(declined.sync_status, SyncStatus::Serving(address));
+        assert_eq!(
+            declined.sync_command_since(&asked),
+            Some(SyncCommand::DiscardFirmware)
+        );
+    }
+
+    #[test]
     fn the_hotspot_starts_only_from_an_unused_wireless_screen() {
         let press = |button| InputEvent::Sample {
             button: Some(button),
@@ -9720,7 +9806,7 @@ mod tests {
             idle.sync_status = status;
             let next = idle.apply_input(ctx, press(Button::Next));
             let command = starts.then_some(SyncCommand::StartHotspot);
-            assert_eq!(next.sync_start_since(&idle), command, "{status:?}");
+            assert_eq!(next.sync_command_since(&idle), command, "{status:?}");
             assert_eq!(next.view, AppView::Wireless);
         }
         // The saved network is still there for the next session.
@@ -9753,7 +9839,7 @@ mod tests {
         let started = idle.apply_input(ctx, press(Button::Next));
         assert_eq!(started.sync_status, SyncStatus::StartingHotspot);
         assert_eq!(
-            started.sync_start_since(&idle),
+            started.sync_command_since(&idle),
             Some(SyncCommand::StartHotspot)
         );
 
@@ -9763,7 +9849,7 @@ mod tests {
         let retried = failed.apply_input(ctx, press(Button::Confirm));
         assert_eq!(retried.sync_status, SyncStatus::StartingHotspot);
         assert_eq!(
-            retried.sync_start_since(&failed),
+            retried.sync_command_since(&failed),
             Some(SyncCommand::StartHotspot)
         );
 
@@ -9778,7 +9864,7 @@ mod tests {
             );
             assert_eq!(touch_retried.sync_status, SyncStatus::StartingHotspot);
             assert_eq!(
-                touch_retried.sync_start_since(&failed),
+                touch_retried.sync_command_since(&failed),
                 Some(SyncCommand::StartHotspot)
             );
         }
@@ -9792,7 +9878,7 @@ mod tests {
         let station = reentered.apply_input(ctx, press(Button::Confirm));
         assert_eq!(station.sync_status, SyncStatus::Starting);
         assert_eq!(
-            station.sync_start_since(&reentered),
+            station.sync_command_since(&reentered),
             Some(SyncCommand::Start)
         );
     }
@@ -9814,7 +9900,7 @@ mod tests {
             (Button::Confirm, SyncCommand::Start),
         ] {
             let started = idle.apply_input(ctx, press(start_button));
-            assert_eq!(started.sync_start_since(&idle), Some(expected_cmd));
+            assert_eq!(started.sync_command_since(&idle), Some(expected_cmd));
 
             let failed = started.apply_sync_event(SyncEvent::Failed(SyncError::RadioInit));
             assert_eq!(failed.sync_status, SyncStatus::Error(SyncError::RadioInit));
@@ -9822,7 +9908,7 @@ mod tests {
 
             let ignored = failed.apply_input(ctx, press(Button::Confirm));
             assert_eq!(ignored.sync_status, SyncStatus::Error(SyncError::RadioInit));
-            assert_eq!(ignored.sync_start_since(&failed), None);
+            assert_eq!(ignored.sync_command_since(&failed), None);
 
             #[cfg(feature = "touch-ui")]
             {
@@ -9837,7 +9923,7 @@ mod tests {
                     touch_ignored.sync_status,
                     SyncStatus::Error(SyncError::RadioInit)
                 );
-                assert_eq!(touch_ignored.sync_start_since(&failed), None);
+                assert_eq!(touch_ignored.sync_command_since(&failed), None);
             }
 
             let home = failed.apply_input(ctx, press(Button::Back));
@@ -9852,7 +9938,10 @@ mod tests {
             let failed = started.apply_sync_event(SyncEvent::Failed(error));
             let retried = failed.apply_input(ctx, press(Button::Confirm));
             assert_eq!(retried.sync_status, SyncStatus::Starting);
-            assert_eq!(retried.sync_start_since(&failed), Some(SyncCommand::Start));
+            assert_eq!(
+                retried.sync_command_since(&failed),
+                Some(SyncCommand::Start)
+            );
         }
     }
 
