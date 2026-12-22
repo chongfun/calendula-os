@@ -142,8 +142,9 @@ reuses the answer — and writes it to `/READER/PROBE.TXT` on the card, so a uni
 that renders wrong can be diagnosed without a serial cable. Drivers for the two
 newer controllers are not written yet; a unit carrying one runs the existing
 driver, exactly as it did before the check existed. The X4 Pro has shipped
-with more than one controller as well. Its firmware picks the SSD1677 or the
-UC8179/UC8279 driver from the same probe at boot.
+with more than one controller as well. Its firmware picks the SSD1677, UC8179
+or UC8279 driver from the same probe at boot. The UC8179 driver follows a
+recorded command sequence and has not been tried on a UC8179 unit.
 
 ## Development
 

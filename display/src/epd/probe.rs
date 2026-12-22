@@ -338,16 +338,15 @@ impl X4ControllerVariant {
 
 /// Resolve the X4-family controller from a probe verdict and `VER` bytes.
 ///
-/// Only [`ProbeVerdict::Uc81xxConfirmed`] promotes away from the default
-/// [`X4ControllerVariant::Ssd1677`]. Within UltraChip parts, `LUT_VER`
-/// (`VER` byte 2) separates `UC8279` (`0x02`/`0x68`/`0x69`) from `UC8179`.
+/// The `LUT_VER` IDs come from FreeInk's `XteinkDetect`, which also treats an
+/// unlisted ID on a confirmed UltraChip part as a UC8179.
 pub const fn resolve_x4_controller(
     verdict: ProbeVerdict,
     ver: &[u8; VER_BYTES],
 ) -> X4ControllerVariant {
     match verdict {
         ProbeVerdict::Uc81xxConfirmed => match lut_ver(ver) {
-            0x02 | 0x68 | 0x69 => X4ControllerVariant::Uc8279X4,
+            0x02 | 0x03 | 0x41 | 0x42 | 0x67 | 0x68 | 0x69 => X4ControllerVariant::Uc8279X4,
             _ => X4ControllerVariant::Uc8179,
         },
         ProbeVerdict::DefaultAssumed | ProbeVerdict::Inconclusive => X4ControllerVariant::Ssd1677,
@@ -804,7 +803,7 @@ mod tests {
             resolve_x4_controller(ProbeVerdict::Uc81xxConfirmed, &UC8179.ver),
             X4ControllerVariant::Uc8179
         );
-        for other_lut in [0x00, 0x01, 0x03, 0x67, 0x6A, 0xFF] {
+        for other_lut in [0x00, 0x01, 0x40, 0x43, 0x6A, 0xFF] {
             let ver = [0x00, 0x00, other_lut, 0xFF, 0xFF];
             assert_eq!(
                 resolve_x4_controller(ProbeVerdict::Uc81xxConfirmed, &ver),
@@ -812,7 +811,7 @@ mod tests {
             );
         }
 
-        for uc8279_lut in [0x02, 0x68, 0x69] {
+        for uc8279_lut in [0x02, 0x03, 0x41, 0x42, 0x67, 0x68, 0x69] {
             let ver = [0x00, 0x0F, uc8279_lut, 0x01, 0x00];
             assert_eq!(
                 resolve_x4_controller(ProbeVerdict::Uc81xxConfirmed, &ver),

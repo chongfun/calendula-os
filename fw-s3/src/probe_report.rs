@@ -15,7 +15,8 @@ const REPORT_BYTES: usize = 640;
 pub const fn active_driver_token(variant: X4ControllerVariant) -> &'static str {
     match variant {
         X4ControllerVariant::Ssd1677 => "ssd1677",
-        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => "uc8279-x4",
+        X4ControllerVariant::Uc8279X4 => "uc8279-x4",
+        X4ControllerVariant::Uc8179 => "uc8179",
     }
 }
 
@@ -43,7 +44,7 @@ const _: () = {
     ));
     assert!(eq_bytes(
         active_driver_token(X4ControllerVariant::Uc8179).as_bytes(),
-        b"uc8279-x4"
+        b"uc8179"
     ));
 };
 
