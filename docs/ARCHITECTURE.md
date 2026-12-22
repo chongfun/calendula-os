@@ -1440,6 +1440,12 @@ flag (byte 35).
 Cache paths use FAT 8.3-safe names because `embedded-sdmmc` operates on short
 file names in the firmware path.
 
+Each card session's `VolumeManager` caches two sectors: one of the FAT, and one
+of data or directory entries. Following a file's cluster chain and reading the
+file therefore do not evict each other. A seek backward still follows the chain
+from the start of the file, which costs one read per FAT sector the chain
+crosses (2 MB of an unfragmented file at 16 KB clusters).
+
 The Library screen is the card's own folder tree. It shows one folder at a
 time: that folder's books, then the folders inside it, each folder marked by a
 trailing separator rather than by any difference in weight or shade, since the
@@ -1761,14 +1767,15 @@ the rows cannot be redrawn, since the scan holds the catalog and the arena)
 and flushes it with `flush_plate`, polled to completion with the display
 task's own waker, because the scan holds the executor anyway and embassy-time
 files timers only under a task's waker. Then it deselects the panel and
-restores the card clock. The volume manager's block cache and open handles
-are untouched, and the card, deselected between operations, carries on. A
-repaint costs about 380 ms on the X3, so a 13 s scan pays about 1.5 s for five
-of them. The planner gates it (`RefreshPlanner::rescan_progress_frame`): only
-over the note, only rising, and only on a fast refresh or the one-flicker
-clean a FullEveryTen policy has come due for. The paint runs at the
-bottom of the scan's hash, the deepest point of the scan: about 24 KB with the
-display task's poll frame, against the X3's 32 KB stack region.
+restores the card clock. The volume manager drops its two cached sectors, its
+open handles are untouched, and the card, deselected between operations,
+carries on. A repaint costs about 380 ms on the X3, so a 13 s scan pays about
+1.5 s for five of them. The planner gates it
+(`RefreshPlanner::rescan_progress_frame`): only over the note, only rising,
+and only on a fast refresh or the one-flicker clean a FullEveryTen policy has
+come due for. The paint runs at the bottom of the scan's hash, the deepest
+point of the scan: about 24 KB with the display task's poll frame, against the
+X3's 32 KB stack region.
 
 Behind that list, `/READER/CATALOG.BIN` (v15: `X4CT` magic, u16 book count,
 507-byte records with a cached 16-byte `BookId`, bounded series, title
@@ -2714,7 +2721,7 @@ flash/NVM fallback remains separate from the record format.
 | Cold-boot full refresh | 3.5 s |
 | Reopen a cached book | tens of milliseconds |
 | RAM | 400 KB SRAM, no PSRAM |
-| Usable stack | linked region about 44.5 KB on X4 (35.9 KB on X3); the link fails below 27 KB (`fw-c3/build.rs`) |
+| Usable stack | linked region about 44.7 KB on X4 (35.5 KB on X3); the link fails below 27 KB (`fw-c3/build.rs`) |
 | Framebuffers | two (active + previous-frame), 1 bpp each: 48,000 B (X4) or 52,272 B (X3) |
 
 ## Bring-up checklist

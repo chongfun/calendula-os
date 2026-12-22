@@ -58,12 +58,33 @@ pub struct BookReads {
     pub epub: bool,
 }
 
+/// Reads the card has answered, split by what they were for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadSplit {
+    /// Sectors read from either copy of the FAT. Each is a command of its own.
+    pub fat: u32,
+    /// Read commands for everything else.
+    pub other_calls: u32,
+    /// Blocks those commands read.
+    pub other_blocks: u32,
+}
+
+impl ReadSplit {
+    /// Every read command.
+    pub fn calls(self) -> u32 {
+        self.fat + self.other_calls
+    }
+}
+
 /// An SD card's blocks in RAM, shared between the device and the computer
 /// that edits it while the device is off.
 #[derive(Clone)]
 pub struct Disk {
     bytes: Rc<RefCell<Vec<u8>>>,
     writes: Rc<Cell<u64>>,
+    /// The blocks both copies of the FAT occupy, to split `reads` by.
+    fat_blocks: (u32, u32),
+    reads: Rc<Cell<ReadSplit>>,
     section_header_writes: Rc<Cell<u64>>,
     refuse_writes: Rc<Cell<u32>>,
     refuse_reads: Rc<Cell<u32>>,
@@ -86,6 +107,13 @@ impl Disk {
     /// rebuilt without relying on log lines.
     pub fn writes(&self) -> u64 {
         self.writes.get()
+    }
+
+    /// Count the reads `operation` makes, FAT sectors apart from the rest.
+    pub fn count_reads(&self, operation: impl FnOnce()) -> ReadSplit {
+        self.reads.set(ReadSplit::default());
+        operation();
+        self.reads.get()
     }
 
     /// Writes of a section-cache header, not book-index or progress writes.
@@ -231,6 +259,14 @@ impl BlockDevice for Disk {
             Some(n) => self.refuse_read_in.set(Some(n - 1)),
             None => {}
         }
+        let mut split = self.reads.get();
+        if (self.fat_blocks.0..self.fat_blocks.1).contains(&start.0) {
+            split.fat += blocks.len() as u32;
+        } else {
+            split.other_calls += 1;
+            split.other_blocks += blocks.len() as u32;
+        }
+        self.reads.set(split);
         let bytes = self.bytes.borrow();
         for (i, block) in blocks.iter_mut().enumerate() {
             let at = (start.0 as usize + i) * BLOCK_BYTES;
@@ -331,7 +367,7 @@ impl BlockDevice for Disk {
     }
 
     fn num_blocks(&self) -> Result<BlockCount, DiskError> {
-        Ok(BlockCount(DISK_BLOCKS))
+        Ok(BlockCount((self.bytes.borrow().len() / BLOCK_BYTES) as u32))
     }
 }
 
@@ -361,6 +397,45 @@ impl Card {
         Card::from_image(image)
     }
 
+    /// A freshly formatted FAT32 card with 16 KB clusters, as the cards the
+    /// device reads have. With `one_free_in` over 1, only every such cluster
+    /// is free, so each file is written in pieces that far apart.
+    ///
+    /// FAT32 needs over 65,525 clusters, so this is a gigabyte. The pages
+    /// nothing writes stay untouched zeros.
+    pub fn blank_fat32(one_free_in: u32) -> Card {
+        const CLUSTER_BLOCKS: u32 = 32;
+        const CLUSTERS: u32 = 66_000;
+        const RESERVED_BLOCKS: u32 = 1024;
+        let part_blocks = CLUSTERS * CLUSTER_BLOCKS + RESERVED_BLOCKS;
+        let mut image = vec![0u8; (PART_START_BLOCK + part_blocks) as usize * BLOCK_BYTES];
+        let part_at = PART_START_BLOCK as usize * BLOCK_BYTES;
+        fatfs::format_volume(
+            std::io::Cursor::new(&mut image[part_at..]),
+            fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat32)
+                .bytes_per_cluster(CLUSTER_BLOCKS * BLOCK_BYTES as u32),
+        )
+        .expect("format the partition");
+        let entry = 446;
+        image[entry + 4] = 0x0C;
+        image[entry + 8..entry + 12].copy_from_slice(&PART_START_BLOCK.to_le_bytes());
+        image[entry + 12..entry + 16].copy_from_slice(&part_blocks.to_le_bytes());
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        let (start, end) = fat_blocks(&image);
+        for fat in [start, start + (end - start) / 2] {
+            // Clusters 2 up to the root directory's stay as formatted.
+            for cluster in 8..CLUSTERS {
+                if cluster % one_free_in != 0 {
+                    let at = fat as usize * BLOCK_BYTES + cluster as usize * 4;
+                    image[at..at + 4].copy_from_slice(&0x0FFF_FFF7u32.to_le_bytes());
+                }
+            }
+        }
+        Card::from_image(image)
+    }
+
     /// Returns a separate card with the same blocks, its own write counts and
     /// no fault armed, so a scenario can start many times from one prepared
     /// card.
@@ -371,6 +446,8 @@ impl Card {
     fn from_image(image: Vec<u8>) -> Card {
         Card {
             disk: Disk {
+                fat_blocks: fat_blocks(&image),
+                reads: Rc::default(),
                 bytes: Rc::new(RefCell::new(image)),
                 writes: Rc::new(Cell::new(0)),
                 section_header_writes: Rc::new(Cell::new(0)),
@@ -597,6 +674,18 @@ impl Card {
             Some(body)
         })
     }
+}
+
+/// The blocks both copies of the FAT occupy, from the partition's boot sector.
+fn fat_blocks(image: &[u8]) -> (u32, u32) {
+    let bpb = &image[PART_START_BLOCK as usize * BLOCK_BYTES..];
+    let half = |at: usize| u32::from(u16::from_le_bytes([bpb[at], bpb[at + 1]]));
+    let fat_size = match half(22) {
+        0 => u32::from_le_bytes([bpb[36], bpb[37], bpb[38], bpb[39]]),
+        short => short,
+    };
+    let start = PART_START_BLOCK + half(14);
+    (start, start + u32::from(bpb[16]) * fat_size)
 }
 
 type Dir<'a> = Directory<'a, Disk, StaticTime, 8, 8, 1>;
