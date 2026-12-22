@@ -472,13 +472,16 @@ pub async fn serve_hotspot(
 ) -> ! {
     let mut waiting = true;
     let joined = || {
-        if core::mem::take(&mut waiting) {
+        if waiting {
             note_browser_activity(&mut None);
-            send_event(SyncEvent::Serving(app_core::ShelfAddress {
+            let address = app_core::ShelfAddress {
                 ip: PORTAL_IP,
                 token,
                 name: None,
-            }));
+            };
+            // Tried again at the next lease if the queue is full: no later
+            // event carries the token.
+            waiting = SYNC_EVENTS.try_send(SyncEvent::Serving(address)).is_err();
         }
     };
     let shelf = serve_uploads_with_routes(
