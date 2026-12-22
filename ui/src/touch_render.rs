@@ -2559,6 +2559,8 @@ fn render_wireless(
         | UiSyncStatus::Starting
         | UiSyncStatus::Connecting
         | UiSyncStatus::Connected(_)
+        | UiSyncStatus::StartingHotspot
+        | UiSyncStatus::HotspotUp(_, _)
         | UiSyncStatus::PortalUp(_, _) => "cancel",
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => "done",
         UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error(_) => "home",
@@ -2600,6 +2602,7 @@ fn render_wireless(
             let rect = centered_button_rect(layout, btn_y, 200);
             draw_box_button(fb, rect, btn_font, "Set up", true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
+            draw_hotspot_offer(fb, layout, btn_y + 72, hit_map);
         }
         UiSyncStatus::Idle => {
             let mut buf = [0u8; 48];
@@ -2621,6 +2624,7 @@ fn render_wireless(
             draw_box_button(fb, right, btn_font, "Forget", false, false);
             push_target(hit_map, HitTarget::tap_only(left, UiAction::StartPortal));
             push_target(hit_map, HitTarget::tap_only(right, UiAction::ForgetWifi));
+            draw_hotspot_offer(fb, layout, btn_y + 72, hit_map);
         }
         UiSyncStatus::ForgetPending => {
             let mut buf = [0u8; 48];
@@ -2646,6 +2650,9 @@ fn render_wireless(
         UiSyncStatus::Starting | UiSyncStatus::Connecting => {
             draw_centered_note(fb, layout, "joining wi-fi \u{2026}");
         }
+        UiSyncStatus::StartingHotspot => {
+            draw_centered_note(fb, layout, "starting the hotspot \u{2026}");
+        }
         UiSyncStatus::Connected(ip) => {
             let mut buf = [0u8; 40];
             let mut cursor = 0;
@@ -2653,7 +2660,7 @@ fn render_wireless(
             push_ipv4(&mut buf, &mut cursor, ip);
             draw_centered_note(fb, layout, text_in(&buf, cursor));
         }
-        UiSyncStatus::PortalUp(psk, ssid) => {
+        UiSyncStatus::PortalUp(psk, ssid) | UiSyncStatus::HotspotUp(psk, ssid) => {
             let psk_text = psk.as_str();
             let mut temp = [0u8; crate::join_qr::BUFFER_LEN];
             let mut out = [0u8; crate::join_qr::BUFFER_LEN];
@@ -2692,7 +2699,15 @@ fn render_wireless(
 
             let full_hint =
                 "then enter your wi-fi in the page that opens \u{00b7} http://192.168.4.1";
-            if measure_text(small_italic, full_hint) as i16 <= layout.content_width() {
+            if matches!(shell.sync_status, UiSyncStatus::HotspotUp(..)) {
+                draw_text_centered(
+                    fb,
+                    small_italic,
+                    crate::render::HOTSPOT_JOINED_HINT,
+                    layout.heading_cx,
+                    cap_y + 64,
+                );
+            } else if measure_text(small_italic, full_hint) as i16 <= layout.content_width() {
                 draw_text_centered(fb, small_italic, full_hint, layout.heading_cx, cap_y + 64);
             } else {
                 draw_text_centered(
@@ -2744,6 +2759,26 @@ fn render_wireless(
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
         }
     }
+}
+
+/// Draw the hotspot offer below the buttons that need a network.
+fn draw_hotspot_offer(
+    fb: &mut Framebuffer,
+    layout: TouchLayout,
+    y: i16,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let rect = centered_button_rect(layout, y, 200);
+    let font = literata_small(FontStyle::Regular);
+    draw_box_button(fb, rect, font, "Use hotspot", false, false);
+    push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartHotspot));
+    draw_text_centered(
+        fb,
+        literata_small(FontStyle::Italic),
+        crate::render::HOTSPOT_HINT,
+        layout.heading_cx,
+        y + 56 + 30,
+    );
 }
 
 fn centered_button_rect(layout: TouchLayout, y: i16, width: i16) -> Rect {
@@ -4334,6 +4369,8 @@ mod tests {
                 UiSyncStatus::Connecting,
                 UiSyncStatus::Connected([192, 168, 1, 20]),
                 UiSyncStatus::PortalUp(psk, ssid),
+                UiSyncStatus::StartingHotspot,
+                UiSyncStatus::HotspotUp(psk, ssid),
                 UiSyncStatus::Serving(app_core::ShelfAddress::demo([255; 4])),
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error("radio failed"),

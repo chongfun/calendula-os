@@ -567,8 +567,8 @@ impl WebEmulator {
             );
         }
 
-        if (self.state.sync_status == SyncStatus::Starting
-            && previous.sync_status != SyncStatus::Starting)
+        let sync_start = self.state.sync_start_since(&previous);
+        if sync_start.is_some()
             || (previous.sync_status == SyncStatus::ForgetPending
                 && self.state.sync_status == SyncStatus::NotConfigured
                 && self.state.view == AppView::Wireless)
@@ -576,9 +576,23 @@ impl WebEmulator {
             dispatched_any_command = true;
         }
 
-        if self.state.sync_status == SyncStatus::Starting
-            && previous.sync_status != SyncStatus::Starting
-        {
+        if sync_start == Some(app_core::SyncCommand::StartHotspot) {
+            // The hotspot comes up, and a pretend phone joins it.
+            self.ops.push((
+                now + 900.0,
+                Op::Sync(SyncEvent::HotspotUp(
+                    app_core::PortalPsk::EMULATOR_DEMO,
+                    app_core::PortalSsid::EMULATOR_DEMO,
+                )),
+            ));
+            self.ops.push((
+                now + 7000.0,
+                Op::Sync(SyncEvent::Serving(app_core::ShelfAddress {
+                    name: None,
+                    ..app_core::ShelfAddress::demo([192, 168, 4, 1])
+                })),
+            ));
+        } else if sync_start.is_some() {
             if self.state.wifi_network_saved() {
                 // The real session joins the network and then serves the book
                 // upload page until the user finishes; there is no separate
@@ -2867,6 +2881,19 @@ mod tests {
             SyncStatus::Idle,
             "no step of the old session lands on the new screen"
         );
+    }
+
+    #[test]
+    fn the_hotspot_shows_its_join_code_and_then_the_shelf() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        emu.input(Button::Previous, 3000.0);
+        emu.input(Button::Next, 3100.0);
+        assert_eq!(emu.state.sync_status, SyncStatus::StartingHotspot);
+        emu.tick(4100.0);
+        assert!(matches!(emu.state.sync_status, SyncStatus::HotspotUp(..)));
+        emu.tick(10_200.0);
+        assert!(matches!(emu.state.sync_status, SyncStatus::Serving(..)));
     }
 
     #[test]

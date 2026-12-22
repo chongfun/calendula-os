@@ -13,6 +13,7 @@ use crate::{
     WIFI_STORAGE_RESULTS,
 };
 use app_core::{SyncError, WifiCredentials};
+use embassy_futures::join::join3;
 use embassy_futures::select::{select, Either};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -53,6 +54,16 @@ pub struct UploadServerBuffers {
     pub tcp_tx: &'static mut [u8],
     pub request_buf: &'static mut [u8],
     pub staging: [&'static mut [u8]; 2],
+}
+
+/// What the shelf server says to a request without this session's token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Strangers {
+    /// Say only that the page does not exist.
+    Refuse,
+    /// Point to the reader's screen. On the reader's own hotspot, a phone's
+    /// sign-in sheet sends this request.
+    Direct,
 }
 
 /// Caller-supplied static/loaned buffers for the onboarding portal HTTP server.
@@ -393,6 +404,20 @@ const REFUSED_PAGE: &str = concat!(
     "or scan the code there.</p></body></html>",
 );
 
+/// What a phone sees on joining the book hotspot. It does not give the
+/// address away: the hotspot answers for every site, so a page left open in
+/// the phone's browser could read this one.
+const JOINED_PAGE: &str = concat!(
+    "<!doctype html><html lang=en><head><meta charset=utf-8>",
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\">",
+    "<title>CalendulaOS</title></head><body>",
+    "<h1>You are connected to the reader</h1>",
+    "<p>The reader's screen now shows a new code and an address.</p>",
+    "<p>Close this page and stay on this network. Then scan the code ",
+    "with your camera, or type the address in your browser.</p>",
+    "</body></html>",
+);
+
 /// Ensure an active SD upload session is ready, coordinating with any session
 /// currently tearing down so commands do not begin against a dying session.
 pub async fn ensure_upload_session(browser_activity: &mut Option<Instant>) {
@@ -424,7 +449,53 @@ pub async fn serve_uploads(
     token: app_core::ShelfToken,
     hooks: WifiServerHooks,
 ) -> ! {
-    serve_uploads_with_routes(stack, buffers, token, hooks, NoExtraRoutes).await
+    serve_uploads_with_routes(
+        stack,
+        buffers,
+        token,
+        Strangers::Refuse,
+        hooks,
+        NoExtraRoutes,
+    )
+    .await
+}
+
+/// Serve the shelf on the reader's own hotspot. The screen moves from the
+/// join code to the shelf's address when the first device joins.
+pub async fn serve_hotspot(
+    stack: Stack<'static>,
+    dhcp: SyncUdpBuffers,
+    dns: SyncUdpBuffers,
+    buffers: UploadServerBuffers,
+    token: app_core::ShelfToken,
+    hooks: WifiServerHooks,
+) -> ! {
+    let mut waiting = true;
+    let joined = || {
+        if core::mem::take(&mut waiting) {
+            note_browser_activity(&mut None);
+            send_event(SyncEvent::Serving(app_core::ShelfAddress {
+                ip: PORTAL_IP,
+                token,
+                name: None,
+            }));
+        }
+    };
+    let shelf = serve_uploads_with_routes(
+        stack,
+        buffers,
+        token,
+        Strangers::Direct,
+        hooks,
+        NoExtraRoutes,
+    );
+    join3(
+        serve_captive_dhcp(stack, dhcp, joined),
+        serve_captive_dns(stack, dns),
+        shelf,
+    )
+    .await;
+    unreachable!()
 }
 
 /// Serve the browser book-shelf HTTP server on port 80, allowing optional
@@ -434,6 +505,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     stack: Stack<'static>,
     buffers: UploadServerBuffers,
     token: app_core::ShelfToken,
+    strangers: Strangers,
     hooks: WifiServerHooks,
     mut extra_routes: R,
 ) -> ! {
@@ -448,6 +520,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     let _ = pool.push(staging_b);
     let mut browser_activity = None;
     let mut delete_cache = proto::upload::DeleteTokenCache::new();
+    let mut sign_in = captive::SignInCheck::new();
 
     loop {
         upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
@@ -522,7 +595,14 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             .get(full_path_at..full_path_at + path_len)
             .and_then(|path| token.strip_path_prefix(path))
         else {
-            let _ = write_http_response(&mut socket, "404 Not Found", REFUSED_PAGE).await;
+            let (status, page) = match strangers {
+                Strangers::Refuse => ("404 Not Found", REFUSED_PAGE),
+                Strangers::Direct if sign_in.passes(&request_buf[..body_start]) => {
+                    ("200 OK", captive::APPLE_ONLINE_PAGE)
+                }
+                Strangers::Direct => ("200 OK", JOINED_PAGE),
+            };
+            let _ = write_http_response(&mut socket, status, page).await;
             let unread = content_length.saturating_sub(filled - body_start);
             let read = async |buf: &mut [u8]| socket.read(buf).await.unwrap_or(0);
             let _ = with_timeout(REFUSED_BODY_LIMIT, discard_body(read, request_buf, unread)).await;
@@ -1008,7 +1088,12 @@ const SAVED_PAGE: &str = concat!(
 );
 
 /// Serve the captive DHCP responder on UDP port 67.
-pub async fn serve_captive_dhcp(stack: Stack<'static>, udp_buffers: SyncUdpBuffers) -> ! {
+/// `on_lease` runs each time a device is given its address.
+pub async fn serve_captive_dhcp(
+    stack: Stack<'static>,
+    udp_buffers: SyncUdpBuffers,
+    mut on_lease: impl FnMut(),
+) -> ! {
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
     let mut socket = UdpSocket::new(
@@ -1038,6 +1123,9 @@ pub async fn serve_captive_dhcp(stack: Stack<'static>, udp_buffers: SyncUdpBuffe
                     (IpAddress::v4(255, 255, 255, 255), DHCP_CLIENT_PORT),
                 )
                 .await;
+            if captive::DhcpServer::grants_lease(&reply[..reply_len]) {
+                on_lease();
+            }
         }
     }
 }

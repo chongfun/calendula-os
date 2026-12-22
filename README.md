@@ -92,6 +92,8 @@ click away.
   without it. If the screen also shows an address ending in `.local`, that one
   works in place of the numbers on most networks. Another device can claim a
   name, so on a network you share with strangers use the code or the numbers
+- **Books without a network**: the reader can raise its own password-protected
+  hotspot and serve the same shelf on it
 - **Zero-config onboarding** — no stored credentials? the reader raises a
   WPA2 hotspot with a per-session password, captive portal, and QR code;
   nearby network names are listed strongest first without duplicates

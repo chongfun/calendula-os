@@ -2645,6 +2645,12 @@ pub fn draw_settings_preview_builtin(
     )
 }
 
+/// What the hotspot offer says under the network's own line.
+pub(crate) const HOTSPOT_HINT: &str = "hotspot connects a phone straight to the reader";
+
+/// What to do after joining, under a hotspot's join code.
+pub(crate) const HOTSPOT_JOINED_HINT: &str = "then the address of your books appears here";
+
 fn render_wireless(
     fb: &mut Framebuffer,
     shell: &UiShell<'_>,
@@ -2674,7 +2680,19 @@ fn render_wireless(
         UiSyncStatus::Idle => dash_key(fb, layout, 2, "forget", false, hit_map),
         _ => dash_unused(fb, layout, 2),
     }
-    dash_unused(fb, layout, 3);
+    match shell.sync_status {
+        UiSyncStatus::Idle | UiSyncStatus::NotConfigured => {
+            dash_key(fb, layout, 3, "hotspot", false, hit_map);
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Italic),
+                HOTSPOT_HINT,
+                layout.heading_cx,
+                if layout.portrait { 358 } else { 308 },
+            );
+        }
+        _ => dash_unused(fb, layout, 3),
+    }
     heading(fb, layout, "Wireless");
 
     let hint_y = if layout.portrait { 330 } else { 280 };
@@ -2722,6 +2740,9 @@ fn render_wireless(
         UiSyncStatus::Starting | UiSyncStatus::Connecting => {
             centered_note(fb, layout, "joining wi-fi \u{2026}");
         }
+        UiSyncStatus::StartingHotspot => {
+            centered_note(fb, layout, "starting the hotspot \u{2026}");
+        }
         UiSyncStatus::Connected(ip) => {
             let mut buf = [0u8; 40];
             let mut cursor = 0;
@@ -2729,7 +2750,7 @@ fn render_wireless(
             push_ipv4(&mut buf, &mut cursor, ip);
             centered_note(fb, layout, text_in(&buf, cursor));
         }
-        UiSyncStatus::PortalUp(psk, ssid) => {
+        UiSyncStatus::PortalUp(psk, ssid) | UiSyncStatus::HotspotUp(psk, ssid) => {
             // The QR joins the WPA2 hotspot, whose PSK this session
             // minted; the captive DNS then raises the phone's sign-in
             // sheet with the credential form. The QR is encoded here at
@@ -2773,7 +2794,10 @@ fn render_wireless(
             draw_text_centered(
                 fb,
                 literata_small(FontStyle::Italic),
-                "then enter your wi-fi in the page that opens \u{00b7} http://192.168.4.1",
+                match shell.sync_status {
+                    UiSyncStatus::HotspotUp(..) => HOTSPOT_JOINED_HINT,
+                    _ => "then enter your wi-fi in the page that opens \u{00b7} http://192.168.4.1",
+                },
                 layout.heading_cx,
                 416,
             );

@@ -794,9 +794,7 @@ impl Emulator {
                 }
                 self.last_storage = Some(command);
             }
-            if self.state.sync_status == app_core::SyncStatus::Starting
-                && previous.sync_status != app_core::SyncStatus::Starting
-            {
+            if self.state.sync_start_since(&previous).is_some() {
                 dispatched_any_command = true;
             }
             if previous.sync_status == app_core::SyncStatus::ForgetPending
@@ -4698,7 +4696,7 @@ mod tests {
         assert_eq!(emu.state().view, AppView::Reading);
         let mut emu = Emulator::boot(None);
 
-        // Home rail slot 2 opens Wireless; Wireless whitespace & inactive slot 3 do nothing.
+        // Home rail slot 2 opens Wireless; Wireless whitespace does nothing.
         let rail_y = (emu.fb.frame_height() - 24) as u16;
         let third_x = (emu.fb.frame_width() * 5 / 8) as u16;
         emu.touch_down(third_x, rail_y, 200, None);
@@ -4707,9 +4705,16 @@ mod tests {
         let wifi_state = emu.state();
         emu.touch_down(200, 300, 300, None);
         emu.touch_up(Some((200, 300)), 340);
-        emu.touch_down((emu.fb.frame_width() * 7 / 8) as u16, rail_y, 400, None);
-        emu.touch_up(Some(((emu.fb.frame_width() * 7 / 8) as u16, rail_y)), 440);
         assert_eq!(emu.state(), wifi_state);
+
+        // Its slot 3 asks for the hotspot.
+        let fourth_x = (emu.fb.frame_width() * 7 / 8) as u16;
+        emu.touch_down(fourth_x, rail_y, 400, None);
+        emu.touch_up(Some((fourth_x, rail_y)), 440);
+        assert_eq!(
+            emu.state().sync_status,
+            app_core::SyncStatus::StartingHotspot
+        );
 
         // Return Home and enter Library with two books and one folder.
         emu.input(Button::Back);

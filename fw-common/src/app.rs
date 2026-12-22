@@ -3177,12 +3177,12 @@ fn reducer_context() -> ReducerContext {
     ReducerContext::new(catalog::book_count(), catalog::chapter_count())
 }
 
-/// Confirm on the Wireless screen arms `Starting`; leaving the screen after
+/// A press on the Wireless screen arms `Starting` or `StartingHotspot`; leaving the screen after
 /// the radio ran has to reset the device because the loaned memory can
 /// never come back.
 fn sync_command_for_transition(previous: &ReaderState, next: &ReaderState) -> Option<SyncCommand> {
-    if previous.sync_status != SyncStatus::Starting && next.sync_status == SyncStatus::Starting {
-        return Some(SyncCommand::Start);
+    if let Some(start) = next.sync_start_since(previous) {
+        return Some(start);
     }
     if previous.view == AppView::Wireless && next.view != AppView::Wireless {
         let radio_ran = !matches!(

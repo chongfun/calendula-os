@@ -1,0 +1,75 @@
+# TouchFirst Wireless in landscape: tap "Use hotspot", then the join code.
+input_model = "touch-first"
+frontlight = true
+
+# Open Settings (400, 768) -> pick Landscape (row 6: 320, 492) -> footer Home.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 320
+y = 492
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 320
+y = 492
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 400
+y = 476
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 476
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 400
+y = 472
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 472
+advance_ms = 40
+
+[[steps]]
+sync = "NetworkSaved"
+
+[[steps]]
+touch = "down"
+x = 400
+y = 386
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 386
+advance_ms = 40
+
+[[steps]]
+sync = "HotspotUp"
+
+[expect]
+view = "Wireless"
+orientation = "landscape-bottom"
+sync_status = "hotspot-up"

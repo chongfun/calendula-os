@@ -623,6 +623,10 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
             app_core::PortalPsk::EMULATOR_DEMO,
             app_core::PortalSsid::EMULATOR_DEMO,
         )),
+        "HotspotUp" | "hotspot-up" => Ok(SyncEvent::HotspotUp(
+            app_core::PortalPsk::EMULATOR_DEMO,
+            app_core::PortalSsid::EMULATOR_DEMO,
+        )),
         "Serving" | "serving" => Ok(SyncEvent::Serving(app_core::ShelfAddress::demo(
             step.ip.unwrap_or([192, 168, 0, 233]),
         ))),
@@ -661,9 +665,11 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::Idle => "idle",
         SyncStatus::ForgetPending => "forget-pending",
         SyncStatus::Starting => "starting",
+        SyncStatus::StartingHotspot => "starting-hotspot",
         SyncStatus::Connecting => "connecting",
         SyncStatus::Connected(_) => "connected",
         SyncStatus::PortalUp(..) => "portal-up",
+        SyncStatus::HotspotUp(..) => "hotspot-up",
         SyncStatus::Serving(..) => "serving",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",
