@@ -109,19 +109,25 @@ pub async fn run(
         ConstStaticCell::new(ui::hit_map::HitMap::EMPTY);
     let hit_map = DISPLAY_HIT_MAP.take();
 
-    #[allow(clippy::redundant_closure)]
-    // Generic `fn` item cannot coerce directly to `for<'a> FnOnce`.
-    match media.with_root(|root| crate::ota_update::apply_pending_update(root)) {
+    // The report waits for the update check, so a boot about to reset does not
+    // write one the new image will rewrite.
+    match media.with_root(|root| {
+        let outcome = crate::ota_update::apply_pending_update(root);
+        if !outcome.needs_reset() {
+            crate::probe_report::write(root, &probe_diag);
+        }
+        outcome
+    }) {
         Ok(outcome) if outcome.needs_reset() => {
             esp_println::println!("s3-display: {:?}; resetting", outcome);
             embassy_time::Timer::after(Duration::from_millis(50)).await;
             esp_hal::system::software_reset();
         }
         Ok(_) => {}
-        Err(err) => esp_println::println!("s3-display: ota check skipped: {:?}", err),
+        Err(err) => {
+            esp_println::println!("s3-display: ota check and probe report skipped: {:?}", err)
+        }
     }
-
-    crate::probe_report::write(&mut media.card(), &probe_diag);
 
     #[cfg(feature = "ota-selftest")]
     if crate::ota_update::run_selftest() {

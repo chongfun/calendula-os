@@ -6,7 +6,7 @@
 //! request, and the sync memory loan.
 
 use crate::book_build::{self, ReaderCacheScratch};
-use crate::card::Card;
+use crate::card::{in_one_session, Card};
 use crate::image_decode::{IdleImageStep, IdleImageWork};
 use crate::image_session::{self, ImagePass};
 use crate::metadata::{self, MetadataDiscovery, ProbeOutcome};
@@ -530,7 +530,7 @@ impl StorageTask {
             epoch_before,
             &mut self.pending_place,
             &mut self.background_build,
-            Some(&mut self.epub_scratch),
+            &mut self.epub_scratch,
         );
         // A failed scan may leave the old catalog in place. It cannot prove
         // that the physical row which prompted this scan still exists.
@@ -2380,6 +2380,15 @@ fn recover_relayout_rollback(
     }
 }
 
+/// What [`retire_relayout_after_scan`] still owes the card once the wait is
+/// stopped.
+#[cfg(feature = "touch-ui")]
+struct RelayoutRollback {
+    layout: Option<(u16, display::font::TypeSettings, bool, u32)>,
+    book_id: u32,
+    request_id: u32,
+}
+
 #[cfg(feature = "touch-ui")]
 fn retire_relayout_after_scan(
     card: &mut impl Card,
@@ -2388,14 +2397,47 @@ fn retire_relayout_after_scan(
     epoch_before: u32,
     pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
-    epub_scratch: Option<&mut Option<&'static mut ReaderCacheScratch<'static>>>,
+    epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
 ) {
-    let Some(waiting) = pending_place.as_ref() else {
+    let Some(rollback) = stop_relayout_after_scan(
+        host,
+        sd_library,
+        epoch_before,
+        pending_place,
+        background_build,
+        true,
+    ) else {
         return;
     };
-    let Some(request_id) = waiting.relayout_request_id else {
-        return;
-    };
+    let mut empty_metrics = crate::custom_font::MetricCache::new();
+    recover_relayout_rollback(
+        card,
+        host,
+        sd_library,
+        epub_scratch,
+        Some(&mut empty_metrics),
+        pending_place,
+        background_build,
+        rollback.layout,
+        rollback.book_id,
+        app_core::loaded_request_tag(rollback.request_id),
+    );
+}
+
+/// Stop a relayout the catalog or the font no longer supports, without the
+/// card. With `may_roll_back`, a relayout that only lost its font is returned
+/// for the caller to roll back; every other one is answered here.
+#[cfg(feature = "touch-ui")]
+fn stop_relayout_after_scan(
+    host: &mut impl Host,
+    sd_library: &ReaderStore,
+    epoch_before: u32,
+    pending_place: &mut Option<PendingPlace>,
+    background_build: &mut Option<BackgroundBuild>,
+    may_roll_back: bool,
+) -> Option<RelayoutRollback> {
+    let waiting = pending_place.as_ref()?;
+    let request_id = waiting.relayout_request_id?;
     let catalog_changed = sd_library.catalog_epoch() != epoch_before
         || !pending_row_matches(
             sd_library,
@@ -2408,7 +2450,7 @@ fn retire_relayout_after_scan(
                 .deferred_pointer
                 .is_some_and(|p| p.font_family == display::font::FontFamily::Custom as u8));
     if !catalog_changed && !custom_lost {
-        return;
+        return None;
     }
     let book_id = waiting.hold.book_id();
     let rollback = if !catalog_changed {
@@ -2426,23 +2468,12 @@ fn retire_relayout_after_scan(
         waiting.rollback_layout = None;
     }
     *background_build = None;
-    if !catalog_changed {
-        if let Some(scratch) = epub_scratch {
-            let mut empty_metrics = crate::custom_font::MetricCache::new();
-            recover_relayout_rollback(
-                card,
-                host,
-                sd_library,
-                scratch,
-                Some(&mut empty_metrics),
-                pending_place,
-                background_build,
-                rollback,
-                book_id,
-                app_core::loaded_request_tag(request_id),
-            );
-            return;
-        }
+    if !catalog_changed && may_roll_back {
+        return Some(RelayoutRollback {
+            layout: rollback,
+            book_id,
+            request_id,
+        });
     }
     // Required so even if Scanned is dropped under queue pressure, app-task
     // releases its TypeRelayout hold, input gate, and deferred sleep gate.
@@ -2452,6 +2483,7 @@ fn retire_relayout_after_scan(
         catalog_epoch: catalog_changed.then(|| sd_library.catalog_epoch()),
         request_tag: app_core::loaded_request_tag(request_id),
     });
+    None
 }
 
 /// The page the reader is on in `book_id`, or `None` when no Reading render
@@ -3381,6 +3413,72 @@ fn emit_chapters_loaded(
     });
 }
 
+/// The boot's probes of the card that no book depends on for its place: the
+/// saved network, so the Wireless screen can offer connect or forget
+/// honestly, and the custom font, which has to be known before a page set in
+/// it is laid out or matched to its cache.
+#[inline(never)]
+fn load_network_and_font(card: &mut impl Card, host: &mut impl Host, sd_library: &mut ReaderStore) {
+    if let Some(record) = book_build::load_wifi_credentials(card) {
+        let ssid = app_core::WifiSsid {
+            bytes: record.ssid,
+            len: record.ssid_len,
+        };
+        slog!("wifi: saved network '{}'", ssid.as_str());
+        host.network_saved(ssid);
+    } else {
+        slog!("wifi: no saved network");
+    }
+    book_build::load_custom_font_manifest(card, sd_library);
+    host.send(&LibraryEvent::CustomFont {
+        available: sd_library.custom_font_available(),
+    });
+}
+
+/// Serve the catalog snapshot, restore the saved book against it and list
+/// the library, or queue the scan that has to come first.
+#[inline(never)]
+#[cfg_attr(feature = "touch-ui", allow(clippy::too_many_arguments))]
+fn load_catalog_and_restore(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    sd_library: &mut ReaderStore,
+    state_restored: &mut StateRestore,
+    #[cfg(feature = "touch-ui")] epoch_before: u32,
+    #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
+    #[cfg(feature = "touch-ui")] background_build: &mut Option<BackgroundBuild>,
+    portrait: bool,
+) {
+    if !crate::library_sd::load_catalog_cache(card, sd_library) {
+        host.requeue(StorageCommand::RefreshCatalog);
+        return;
+    }
+    #[cfg(feature = "touch-ui")]
+    let _ = stop_relayout_after_scan(
+        host,
+        sd_library,
+        epoch_before,
+        pending_place,
+        background_build,
+        false,
+    );
+    // Restored goes out first so the very next Home repaint already shows the
+    // saved book; the Scanned default then sees an SD book active and leaves
+    // it alone.
+    restore_saved_state(card, host, sd_library, state_restored, false);
+    // Restoring a missing or replaced active book already queued the same
+    // catalog refresh that stale membership would ask for. Do not enqueue a
+    // second scan behind it.
+    if *state_restored == StateRestore::AfterScan {
+        sd_library.mark_stale_catalog_refresh_requested();
+    }
+    host.send(&LibraryEvent::Scanned {
+        count: sd_library.catalog_count_u16(),
+        catalog_epoch: sd_library.catalog_epoch(),
+    });
+    relist_library_folder(card, host, sd_library, portrait);
+}
+
 /// Apply one admitted storage command, updating the store and reporting
 /// outcomes through `host`. `portrait` selects the folder listing's layout.
 /// A stale pick whose progress flush succeeds is announced and retained in
@@ -3511,40 +3609,39 @@ pub fn handle_storage_command(
             host.grant_sync_loan(card, scratch);
         }
         StorageCommand::LoadCatalogCache => {
-            // Boot-time probe: name the saved network so the Wireless
-            // screen can offer connect/forget honestly. The command runs
-            // once per boot, before any session can start.
-            if let Some(record) = book_build::load_wifi_credentials(card) {
-                let ssid = app_core::WifiSsid {
-                    bytes: record.ssid,
-                    len: record.ssid_len,
-                };
-                slog!("wifi: saved network '{}'", ssid.as_str());
-                host.network_saved(ssid);
-            } else {
-                slog!("wifi: no saved network");
-            }
-            book_build::load_custom_font_manifest(card, sd_library);
-            host.send(&LibraryEvent::CustomFont {
-                available: sd_library.custom_font_available(),
-            });
+            // One card session on a boot, where the reader waits for each.
+            // Retiring a relayout can rebuild a book, too deep for the
+            // session's stack, and a refused frontlight write can leave its
+            // block in the session's cache. Neither is owed on a boot.
+            let apart = frontlight.pending.is_some()
+                || pending_place
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.relayout_request_id.is_some());
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
-            // Retire an active Custom TypeRelayout as soon as Custom disappears,
-            // even if the subsequent flush fails before scanning the catalog, so a
-            // later build slice cannot finish as Custom under Literata state.
-            #[cfg(feature = "touch-ui")]
-            retire_relayout_after_scan(
-                card,
-                host,
-                sd_library,
-                epoch_before,
-                pending_place,
-                background_build,
-                Some(epub_scratch),
-            );
-            restore_or_flush_frontlight(card, host, frontlight);
-            if crate::library_sd::load_catalog_cache(card, sd_library) {
+            in_one_session(card, |card| {
+                load_network_and_font(card, host, sd_library);
+                if !apart {
+                    restore_or_flush_frontlight(card, host, frontlight);
+                    load_catalog_and_restore(
+                        card,
+                        host,
+                        sd_library,
+                        state_restored,
+                        #[cfg(feature = "touch-ui")]
+                        epoch_before,
+                        #[cfg(feature = "touch-ui")]
+                        pending_place,
+                        #[cfg(feature = "touch-ui")]
+                        background_build,
+                        portrait,
+                    );
+                }
+            });
+            if apart {
+                // Retire an active Custom TypeRelayout as soon as Custom disappears,
+                // even if the subsequent flush fails before scanning the catalog, so a
+                // later build slice cannot finish as Custom under Literata state.
                 #[cfg(feature = "touch-ui")]
                 retire_relayout_after_scan(
                     card,
@@ -3553,26 +3650,24 @@ pub fn handle_storage_command(
                     epoch_before,
                     pending_place,
                     background_build,
-                    None,
+                    epub_scratch,
                 );
-                // Restored goes out first so the very next Home repaint
-                // already shows the saved book; the Scanned default then
-                // sees an SD book active and leaves it alone.
-                restore_saved_state(card, host, sd_library, state_restored, false);
-                // Restoring a missing or replaced active book already queued
-                // the same catalog refresh that stale membership would ask
-                // for. Do not enqueue a second scan behind it.
-                if *state_restored == StateRestore::AfterScan {
-                    sd_library.mark_stale_catalog_refresh_requested();
-                }
-                let count = sd_library.catalog_count_u16();
-                host.send(&LibraryEvent::Scanned {
-                    count,
-                    catalog_epoch: sd_library.catalog_epoch(),
+                restore_or_flush_frontlight(card, host, frontlight);
+                in_one_session(card, |card| {
+                    load_catalog_and_restore(
+                        card,
+                        host,
+                        sd_library,
+                        state_restored,
+                        #[cfg(feature = "touch-ui")]
+                        epoch_before,
+                        #[cfg(feature = "touch-ui")]
+                        pending_place,
+                        #[cfg(feature = "touch-ui")]
+                        background_build,
+                        portrait,
+                    );
                 });
-                relist_library_folder(card, host, sd_library, portrait);
-            } else {
-                host.requeue(StorageCommand::RefreshCatalog);
             }
         }
         StorageCommand::RefreshCatalog => {
@@ -3596,7 +3691,7 @@ pub fn handle_storage_command(
                 epoch_before,
                 pending_place,
                 background_build,
-                Some(epub_scratch),
+                epub_scratch,
             );
             restore_or_flush_frontlight(card, host, frontlight);
             let arena = book_build::CatalogArenaState::capture(sd_library);
@@ -3653,7 +3748,7 @@ pub fn handle_storage_command(
                 epoch_before,
                 pending_place,
                 background_build,
-                Some(epub_scratch),
+                epub_scratch,
             );
             if let Some(landing) = stale_landing {
                 relist_after_stale_refresh(card, host, sd_library, portrait, landing);
@@ -5420,6 +5515,20 @@ pub fn restore_saved_state(
         return;
     }
     *state_restored = StateRestore::Done;
+    in_one_session(card, |card| {
+        restore_from_card(card, host, library, state_restored, after_scan);
+    });
+}
+
+/// [`restore_saved_state`] once it is due, all in the caller's session.
+#[inline(never)]
+fn restore_from_card(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    library: &mut ReaderStore,
+    state_restored: &mut StateRestore,
+    after_scan: bool,
+) {
     let Some(record) = book_build::load_app_state(card) else {
         slog!("restore: no usable durable state");
         return;

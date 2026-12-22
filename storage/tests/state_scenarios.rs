@@ -85,9 +85,9 @@ fn a_settings_save_before_any_open_leaves_the_books_position_alone() {
 
 /// A boot onto a saved book loads the catalog snapshot, restores the book and
 /// lists the library. Every session it opens is a remount the reader waits
-/// for, so this pins how many there are.
+/// for, so they share one.
 #[test]
-fn a_boot_onto_a_saved_book_opens_few_card_sessions() {
+fn a_boot_onto_a_saved_book_opens_one_card_session() {
     let card = Card::blank();
     card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 1));
     card.put("BOOKS/Beta.epub", &epub("Beta", 6, 2));
@@ -109,5 +109,30 @@ fn a_boot_onto_a_saved_book_opens_few_card_sessions() {
         woken.log
     );
     assert!(woken.saw(|event| matches!(event, LibraryEvent::FolderListed { .. })));
-    assert_eq!(woken.card.sessions, 12);
+    assert_eq!(woken.card.sessions, 1);
+}
+
+/// The session every restore step shares will not open. Each step reports its
+/// own failure, and the scan that follows still brings the book back.
+#[test]
+fn a_boot_whose_first_mount_is_refused_restores_after_a_scan() {
+    let card = Card::blank();
+    card.put("BOOKS/Alpha.epub", &epub("Alpha", 6, 1));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Alpha.epub");
+    device.turn(3);
+    let book_id = device.app.book_id;
+    device.sleep();
+
+    let woken = Device::wake_refusing_one_mount(&card);
+    assert!(woken.saw(|event| matches!(event, LibraryEvent::CustomFont { available: false })));
+    assert!(
+        woken.saw(|event| matches!(
+            event,
+            LibraryEvent::Restored { book_id: restored, page: 3, .. } if *restored == book_id
+        )),
+        "{:?}",
+        woken.log
+    );
 }

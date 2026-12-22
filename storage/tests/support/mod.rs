@@ -1237,6 +1237,16 @@ impl Device {
         device
     }
 
+    /// As [`Self::wake`], with a card that refuses the first mount.
+    pub fn wake_refusing_one_mount(card: &Card) -> Device {
+        let mut device = Device::power_on(card);
+        device.card.disk.refuse_next_reads(1);
+        device.run_queued();
+        assert!(!device.saw(|event| matches!(event, LibraryEvent::Restored { .. })));
+        device.settle();
+        device
+    }
+
     /// The first frame, with the catalog load the app asks for queued.
     fn power_on(card: &Card) -> Device {
         let mut device = Device {

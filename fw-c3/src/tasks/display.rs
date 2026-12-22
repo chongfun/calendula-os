@@ -160,26 +160,26 @@ pub async fn run(
     // button wake — wifi-staged updates are not the only source. The no-
     // trigger probe costs one failed open on the mounted root, and the cold
     // card init it pays is one the first render's SD reads would pay anyway.
-    match crate::sd_session::with_root(
-        &mut epd,
-        &mut sd_cs,
-        crate::ota_update::apply_pending_update,
-    ) {
+    //
+    // The boot probe's verdict is parked on the card in the same session. It
+    // goes after the update check, so a boot that is about to reflash and
+    // reset does not spend a card write on a report the new image will
+    // rewrite.
+    match crate::sd_session::with_root(&mut epd, &mut sd_cs, |root| {
+        let outcome = crate::ota_update::apply_pending_update(root);
+        if !outcome.needs_reset() {
+            crate::probe_report::write(root, &probe_diag);
+        }
+        outcome
+    }) {
         Ok(outcome) if outcome.needs_reset() => {
             esp_println::println!("display: {:?}; resetting", outcome);
             embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
             esp_hal::system::software_reset();
         }
         Ok(_) => {}
-        Err(e) => esp_println::println!("display: update check skipped: {:?}", e),
+        Err(e) => esp_println::println!("display: update check and probe report skipped: {:?}", e),
     }
-
-    // Park the boot probe's verdict on the card. It goes here, on the storage
-    // task, because SD access lives behind this task's shared SPI bus — and
-    // after the update check, so a boot that is about to reflash and reset
-    // does not spend a card write on a report the new image will rewrite. The
-    // card is warm by now, so this is a file write, not another cold acquire.
-    crate::probe_report::write(&mut epd, &mut sd_cs, &probe_diag);
 
     // Flash-path self-test (feature `ota-selftest` only, off in release): copy
     // the running image into the inactive slot and boot into it, once. A card-

@@ -74,7 +74,8 @@ pub trait Card {
     where
         Self: 'a;
 
-    /// Run `f` against the card's root directory.
+    /// Run `f` against the card's root directory. An `Err` means `f` never
+    /// ran.
     fn with_root<R>(
         &mut self,
         f: impl for<'a> FnOnce(&Root<'a, Self::Device<'a>>) -> R,
@@ -95,6 +96,38 @@ pub trait Card {
         f: impl for<'a> FnOnce(&Root<'a, Self::Device<'a>>, &mut dyn ProgressSink) -> R,
     ) -> Result<R, SessionError> {
         self.with_root(|root| f(root, &mut Silent))
+    }
+}
+
+/// The root of an open session as a [`Card`], so steps written against a card
+/// can share it. The volume manager sits under them on the stack, so keep
+/// book builds out.
+pub struct OpenRoot<'s, 'r, D: BlockDevice>(Result<&'s Root<'r, D>, SessionError>);
+
+impl<D: BlockDevice> Card for OpenRoot<'_, '_, D> {
+    type Device<'a>
+        = D
+    where
+        Self: 'a;
+
+    fn with_root<R>(
+        &mut self,
+        f: impl for<'a> FnOnce(&Root<'a, D>) -> R,
+    ) -> Result<R, SessionError> {
+        self.0.map(f)
+    }
+}
+
+/// Run `steps` in one session. When the session will not open they run once
+/// anyway, against a card that refuses each of them, so every step still
+/// reports its own failure.
+pub fn in_one_session<C: Card, R>(
+    card: &mut C,
+    mut steps: impl for<'s, 'r> FnMut(&mut OpenRoot<'s, 'r, C::Device<'r>>) -> R,
+) -> R {
+    match card.with_root(|root| steps(&mut OpenRoot(Ok(root)))) {
+        Ok(value) => value,
+        Err(error) => steps(&mut OpenRoot(Err(error))),
     }
 }
 
