@@ -6,7 +6,7 @@
 //! request, and the sync memory loan.
 
 use crate::book_build::{self, ReaderCacheScratch};
-use crate::card::{in_one_session, Card};
+use crate::card::{in_one_session, in_one_session_after, BootCheck, Card};
 use crate::image_decode::{CoverOutcome, IdleImageStep, IdleImageWork};
 use crate::image_session::{self, ImagePass};
 use crate::metadata::{self, MetadataDiscovery, ProbeOutcome};
@@ -156,6 +156,63 @@ pub struct StorageTask {
     title_adoption_retry: bool,
     title_adoption_refusals: u8,
     frontlight: FrontlightPersist,
+    /// The page a wake loaded ahead of the open that will ask for it.
+    preloaded: Option<PreloadedPage>,
+}
+
+/// The book a boot handed to the app, as the app will ask to open it.
+struct RestoredBook {
+    index: u16,
+    page: u32,
+    type_settings: display::font::TypeSettings,
+    portrait: bool,
+}
+
+/// A restored book's saved page, resident before the app opens the book.
+#[derive(Clone, Copy)]
+pub struct PreloadedPage {
+    index: u16,
+    catalog_epoch: u32,
+    font_list: u8,
+    font_pack_identity: u64,
+    place: Option<book_build::SavedPlace>,
+    target: book_build::PlaceTarget,
+    page: u32,
+}
+
+impl PreloadedPage {
+    /// Whether `command` is the open this page was loaded for, and the page
+    /// is still resident. Anything else opens the book the usual way.
+    fn answers(&self, command: &StorageCommand, library: &ReaderStore) -> bool {
+        let StorageCommand::OpenBook {
+            book_id,
+            index,
+            type_settings,
+            portrait,
+            previous: None,
+            pointer: None,
+            catalog_epoch,
+            resolve_place: true,
+            ..
+        } = *command
+        else {
+            return false;
+        };
+        let pack_identity = if type_settings.family == display::font::FontFamily::Custom {
+            library.font_pack_identity(type_settings.pack)
+        } else {
+            0
+        };
+        index == self.index
+            && self.catalog_epoch == library.catalog_epoch()
+            && self.font_list == library.font_list()
+            && self.font_pack_identity == pack_identity
+            && catalog_epoch.is_none_or(|named| named == self.catalog_epoch)
+            && type_settings == library.type_settings()
+            && portrait == library.portrait()
+            && library.loaded_reader_row(book_id) == Some(usize::from(index))
+            && library.covers_global_page(usize::from(index), self.page)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -387,6 +444,74 @@ impl StorageTask {
         }
     }
 
+    /// Run `check`, then the boot's catalog load, in one card session. When
+    /// `check` answers false the load never runs and this returns false. A
+    /// card that will not open skips the check.
+    ///
+    /// `into_reading` says the app opens the restored book at once, so a
+    /// complete cache gives up its page here too.
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)] // Card, host, store, fonts, orientation, reading wake, and the check.
+    #[must_use = "the check may have asked for a reset"]
+    pub fn boot<C: Card>(
+        &mut self,
+        card: &mut C,
+        host: &mut impl Host,
+        sd_library: &mut ReaderStore,
+        font_metrics: &mut crate::custom_font::MetricCache,
+        portrait: bool,
+        into_reading: bool,
+        check: &mut impl BootCheck<C>,
+    ) -> bool {
+        let Self {
+            pending_settings,
+            state_restored,
+            pending_place,
+            background_build,
+            frontlight,
+            preloaded,
+            ..
+        } = self;
+        #[cfg(not(feature = "touch-ui"))]
+        let _ = (pending_place, background_build);
+        #[cfg(feature = "touch-ui")]
+        let epoch_before = sd_library.catalog_epoch();
+        let went_on = in_one_session_after(card, check, |card| {
+            load_network_and_font(
+                card,
+                host,
+                sd_library,
+                font_metrics,
+                pending_settings,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+            );
+            restore_or_flush_frontlight(card, host, frontlight);
+            let restored = load_catalog_and_restore(
+                card,
+                host,
+                sd_library,
+                state_restored,
+                #[cfg(feature = "touch-ui")]
+                epoch_before,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+                #[cfg(feature = "touch-ui")]
+                background_build,
+                portrait,
+            );
+            // Last, so nothing after it can take the text arena back.
+            if let Some(book) = restored.filter(|_| into_reading) {
+                *preloaded = preload_page(card, sd_library, font_metrics, &book);
+            }
+        })
+        .is_some();
+        if went_on {
+            self.announce_title_index(host, sd_library);
+        }
+        went_on
+    }
+
     /// Run one storage command.
     ///
     /// Every entry point here is out of line, so the arms' multi-KB scratch
@@ -453,6 +578,7 @@ impl StorageTask {
             portrait,
             &mut self.pending_rescan,
             &mut self.frontlight,
+            &mut self.preloaded,
         );
         self.scratch_loaned = sync_session.active();
         self.announce_title_index(host, sd_library);
@@ -3587,10 +3713,10 @@ fn load_catalog_and_restore(
     #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
     #[cfg(feature = "touch-ui")] background_build: &mut Option<BackgroundBuild>,
     portrait: bool,
-) {
+) -> Option<RestoredBook> {
     if !crate::library_sd::load_catalog_cache(card, sd_library) {
         host.requeue(StorageCommand::RefreshCatalog);
-        return;
+        return None;
     }
     #[cfg(feature = "touch-ui")]
     let _ = stop_relayout_after_scan(
@@ -3604,7 +3730,7 @@ fn load_catalog_and_restore(
     // Restored goes out first so the very next Home repaint already shows the
     // saved book; the Scanned default then sees an SD book active and leaves
     // it alone.
-    restore_saved_state(card, host, sd_library, state_restored, false);
+    let restored = restore_book(card, host, sd_library, state_restored, false);
     // Restoring a missing or replaced active book already queued the same
     // catalog refresh that stale membership would ask for. Do not enqueue a
     // second scan behind it.
@@ -3616,6 +3742,69 @@ fn load_catalog_and_restore(
         catalog_epoch: sd_library.catalog_epoch(),
     });
     relist_library_folder(card, host, sd_library, portrait);
+    restored
+}
+
+/// Load the restored book's saved page from its cache, at the layout the app
+/// will open it with. `None` leaves the open to do all of it, which is what a
+/// missing or unfinished cache needs.
+#[inline(never)]
+fn preload_page(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    fonts: &mut crate::custom_font::MetricCache,
+    book: &RestoredBook,
+) -> Option<PreloadedPage> {
+    let index = usize::from(book.index);
+    let place = book_build::load_place(card, library, index);
+    let (chapter, page) = match place {
+        Some(book_build::SavedPlace::Unreadable) => return None,
+        Some(place @ book_build::SavedPlace::Page { .. }) => place.provisional(),
+        // The page the restore counted is the place's own unless the layout
+        // changed since, and it saves reading the wrong section first.
+        Some(place) => (place.provisional().0, book.page),
+        None => (0, book.page),
+    };
+    book_build::adopt_layout(card, library, fonts, book.type_settings, book.portrait);
+    if !book_build::load_cached_page(card, library, index, chapter, page) {
+        slog!("restore: page {} not preloaded; no complete cache", page);
+        return None;
+    }
+    let target = match place {
+        Some(place) => book_build::resolve_place(card, library, index, place),
+        None => book_build::PlaceTarget::Keep,
+    };
+    let landing = match target {
+        book_build::PlaceTarget::Page(landing) => landing,
+        book_build::PlaceTarget::Keep => page,
+        // The open settles these with the store as a boot leaves it.
+        book_build::PlaceTarget::Extend(_) | book_build::PlaceTarget::Unavailable => {
+            book_build::forget_loaded_page(library);
+            return None;
+        }
+    };
+    if !library.covers_global_page(index, landing)
+        && !book_build::load_cached_page(card, library, index, chapter, landing)
+    {
+        return None;
+    }
+    slog!("restore: page {} preloaded", landing);
+    let font_pack_identity = if book.type_settings.family == display::font::FontFamily::Custom {
+        library.font_pack_identity(book.type_settings.pack)
+    } else {
+        0
+    };
+    library
+        .covers_global_page(index, landing)
+        .then_some(PreloadedPage {
+            index: book.index,
+            catalog_epoch: library.catalog_epoch(),
+            font_list: library.font_list(),
+            font_pack_identity,
+            place,
+            target,
+            page: landing,
+        })
 }
 
 /// Apply one admitted storage command, updating the store and reporting
@@ -3647,6 +3836,7 @@ pub fn handle_storage_command(
     portrait: bool,
     pending_rescan: &mut Option<PendingRescan>,
     frontlight: &mut FrontlightPersist,
+    preloaded: &mut Option<PreloadedPage>,
 ) {
     // The session decides what may run: progress writes stay alive during a
     // sync session (they are cheap and harmless); everything
@@ -3768,7 +3958,7 @@ pub fn handle_storage_command(
                 );
                 if !apart {
                     restore_or_flush_frontlight(card, host, frontlight);
-                    load_catalog_and_restore(
+                    let _ = load_catalog_and_restore(
                         card,
                         host,
                         sd_library,
@@ -3800,7 +3990,7 @@ pub fn handle_storage_command(
                 );
                 restore_or_flush_frontlight(card, host, frontlight);
                 in_one_session(card, |card| {
-                    load_catalog_and_restore(
+                    let _ = load_catalog_and_restore(
                         card,
                         host,
                         sd_library,
@@ -3838,6 +4028,7 @@ pub fn handle_storage_command(
                 catalog_refresh.refuse();
                 return;
             }
+            *preloaded = None;
             rescan_font_packs(
                 card,
                 host,
@@ -3964,18 +4155,25 @@ pub fn handle_storage_command(
                 slog!("storage: extend skipped; its font pack left its place");
                 return;
             }
+            // Only the first open after the boot can be the one it is for.
+            let preloaded = preloaded
+                .take()
+                .filter(|page| page.answers(&command, sd_library));
             // A Library pick crosses the app queue before returning as this
             // open. The catalog epoch fences the row; check the exact live
             // place and size again before a cache hit can bypass the EPUB.
             // Gate on matching catalog_epoch so a card read refusal cannot mask
-            // an already-detected epoch mismatch.
-            if matches!(
-                command,
-                StorageCommand::OpenBook {
-                    catalog_epoch: Some(named),
-                    ..
-                } if named == sd_library.catalog_epoch()
-            ) {
+            // an already-detected epoch mismatch. The boot checked the file
+            // of a preloaded page.
+            if preloaded.is_none()
+                && matches!(
+                    command,
+                    StorageCommand::OpenBook {
+                        catalog_epoch: Some(named),
+                        ..
+                    } if named == sd_library.catalog_epoch()
+                )
+            {
                 match crate::library_sd::live_catalog_book(card, index) {
                     crate::library_sd::LiveBook::Present => {}
                     crate::library_sd::LiveBook::Missing => {
@@ -4234,13 +4432,21 @@ pub fn handle_storage_command(
                         // it names content, and which page that content falls
                         // on is decided by the pagination this open is about
                         // to build.
-                        opening_place = book_build::load_place(card, sd_library, index as usize);
-                        // If unreadable, keep the incoming position and retry
-                        // resolution after loading the section.
-                        open.saved_position(opening_place.and_then(|place| match place {
-                            book_build::SavedPlace::Unreadable => None,
-                            place => Some(place.provisional()),
-                        }));
+                        if let Some(page) = preloaded {
+                            opening_place = page.place;
+                            open.saved_position(
+                                opening_place.map(|place| (place.provisional().0, page.page)),
+                            );
+                        } else {
+                            opening_place =
+                                book_build::load_place(card, sd_library, index as usize);
+                            // If unreadable, keep the incoming position and retry
+                            // resolution after loading the section.
+                            open.saved_position(opening_place.and_then(|place| match place {
+                                book_build::SavedPlace::Unreadable => None,
+                                place => Some(place.provisional()),
+                            }));
+                        }
                         if open.resumed() {
                             slog!(
                                 "storage: resume book {} at chapter {} screen {}",
@@ -4355,8 +4561,15 @@ pub fn handle_storage_command(
                         // and the walk runs in slices so page turns keep
                         // working while it does.
                         if let Some(place) = opening_place.take() {
-                            let resolved =
-                                book_build::resolve_place(card, sd_library, index as usize, place);
+                            let resolved = match preloaded {
+                                Some(page) => page.target,
+                                None => book_build::resolve_place(
+                                    card,
+                                    sd_library,
+                                    index as usize,
+                                    place,
+                                ),
+                            };
                             let landing = u32::from(open.target_page());
                             // Where the open actually leaves the reader. The
                             // ladder below can settle somewhere other than the
@@ -4383,7 +4596,7 @@ pub fn handle_storage_command(
                                     );
                                     if loaded {
                                         landed_nothing = false;
-                                        section_loaded = Some(false);
+                                        section_loaded = Some(preloaded.is_some());
                                         open.resolve_place(target);
                                         settled = target;
                                         reached = true;
@@ -4588,7 +4801,8 @@ pub fn handle_storage_command(
                             shown,
                             request_id,
                         );
-                        let text_replaced = !matches!(section_loaded, Some(true));
+                        let text_replaced =
+                            preloaded.is_some() || !matches!(section_loaded, Some(true));
                         host.send_loaded(&LibraryEvent::Loaded {
                             book_id,
                             pages: sd_library.advertised_page_count(),
@@ -5701,6 +5915,17 @@ pub fn restore_saved_state(
     state_restored: &mut StateRestore,
     retry_missed: bool,
 ) {
+    let _ = restore_book(card, host, library, state_restored, retry_missed);
+}
+
+/// [`restore_saved_state`], returning the book it named to the app.
+fn restore_book(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    library: &mut ReaderStore,
+    state_restored: &mut StateRestore,
+    retry_missed: bool,
+) -> Option<RestoredBook> {
     let after_scan = *state_restored == StateRestore::AfterScan;
     let due = match *state_restored {
         StateRestore::Pending | StateRestore::AfterScan => true,
@@ -5708,15 +5933,15 @@ pub fn restore_saved_state(
         StateRestore::Done => false,
     };
     if !due || (library.catalog_is_empty() && !after_scan) {
-        return;
+        return None;
     }
     *state_restored = StateRestore::Done;
     in_one_session(card, |card| {
-        restore_from_card(card, host, library, state_restored, after_scan);
-    });
+        restore_from_card(card, host, library, state_restored, after_scan)
+    })
 }
 
-/// [`restore_saved_state`] once it is due, all in the caller's session.
+/// [`restore_book`] once it is due, all in the caller's session.
 #[inline(never)]
 fn restore_from_card(
     card: &mut impl Card,
@@ -5724,10 +5949,10 @@ fn restore_from_card(
     library: &mut ReaderStore,
     state_restored: &mut StateRestore,
     after_scan: bool,
-) {
+) -> Option<RestoredBook> {
     let Some(record) = book_build::load_app_state(card) else {
         slog!("restore: no usable durable state");
-        return;
+        return None;
     };
     book_build::hold_unlisted_font_pack(library, &record);
     let (_, restored_image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
@@ -5738,7 +5963,7 @@ fn restore_from_card(
         *state_restored = StateRestore::Missed;
         library.set_image_mode(restored_image_mode);
         host.send_required(&settings_restored(library, &record));
-        return;
+        return None;
     }
     let Some(index) = crate::library_sd::find_index_by_identity(
         card,
@@ -5756,7 +5981,7 @@ fn restore_from_card(
         // the defaults over them.
         library.set_image_mode(restored_image_mode);
         host.send_required(&settings_restored(library, &record));
-        return;
+        return None;
     };
     // Stage the restored book's catalog entry so the position, colophon, and
     // page-count reads below resolve it, and so the first Home paint names it
@@ -5790,7 +6015,7 @@ fn restore_from_card(
             *state_restored = StateRestore::Missed;
             library.set_image_mode(restored_image_mode);
             host.send_required(&settings_restored(library, &record));
-            return;
+            return None;
         }
         slog!(
             "restore: index={} is not the saved book on the card ({:?}); rescanning",
@@ -5799,7 +6024,7 @@ fn restore_from_card(
         );
         *state_restored = StateRestore::AfterScan;
         host.requeue(StorageCommand::RefreshCatalog);
-        return;
+        return None;
     }
     // The app is about to hold this book under `index` without opening it,
     // and staging the row under the Library cursor replaces the active entry.
@@ -5827,7 +6052,7 @@ fn restore_from_card(
         book_build::restore_book_page_count(card, usize::from(index), library, &record);
     let (alignment, image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
     library.set_image_mode(image_mode);
-    host.send_required(&LibraryEvent::Restored {
+    let event = LibraryEvent::Restored {
         book_id: ReaderSource::sd(index).book_id(),
         catalog_epoch: library.catalog_epoch(),
         chapter,
@@ -5844,7 +6069,16 @@ fn restore_from_card(
         image_mode,
         margins: proto::nvm::unpack_margins(record.alignment),
         clock_format: proto::nvm::unpack_clock_format(record.alignment),
-    });
+    };
+    host.send_required(&event);
+    let (type_settings, portrait) =
+        app_core::ReaderState::layout_after_restore(&event, library.font_pack_count())?;
+    Some(RestoredBook {
+        index,
+        page: screen,
+        type_settings,
+        portrait,
+    })
 }
 
 struct ScanBooksOutcome {
@@ -6401,6 +6635,7 @@ mod tests {
             true,
             &mut pending_rescan,
             &mut frontlight,
+            &mut None,
         );
 
         assert_eq!(host.loaded_count, 1);
@@ -6443,6 +6678,7 @@ mod tests {
             true,
             &mut pending_rescan,
             &mut frontlight,
+            &mut None,
         );
         assert_eq!(host.loaded_count, 1);
         assert!(host.last_loaded.is_none());
@@ -6472,6 +6708,7 @@ mod tests {
             true,
             &mut pending_rescan,
             &mut frontlight,
+            &mut None,
         );
         assert_eq!(host.loaded_count, 2);
         assert!(matches!(
