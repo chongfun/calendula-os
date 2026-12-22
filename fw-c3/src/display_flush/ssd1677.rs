@@ -1,12 +1,12 @@
 use super::{Epd, PanelError, PanelSettle};
 use display::epd::{
     quick_turn_frames, quick_turn_lut, ram_x_counter, ram_x_range, ram_y_counter, ram_y_range,
-    update_control_1, update_control_2, RefreshMode, SpiOp, CMD_DEEP_SLEEP,
-    CMD_DISPLAY_UPDATE_CTRL1, CMD_DISPLAY_UPDATE_CTRL2, CMD_GATE_VOLTAGE, CMD_MASTER_ACTIVATION,
-    CMD_SET_RAM_X_COUNTER, CMD_SET_RAM_X_RANGE, CMD_SET_RAM_Y_COUNTER, CMD_SET_RAM_Y_RANGE,
-    CMD_SOURCE_VOLTAGE, CMD_WRITE_LUT, CMD_WRITE_RAM_BW, CMD_WRITE_RAM_RED, CMD_WRITE_TEMPERATURE,
-    CMD_WRITE_VCOM, FAST_CLEAN_TEMPERATURE, FAST_GATE_VOLTAGE, FAST_SOURCE_VOLTAGES, FAST_VCOM,
-    INIT_SEQUENCE, UPDATE_SEQUENCE_LOAD_TEMP,
+    red_ram_source, update_control_1, update_control_2, RedRamSource, RefreshMode, SpiOp,
+    CMD_DEEP_SLEEP, CMD_DISPLAY_UPDATE_CTRL1, CMD_DISPLAY_UPDATE_CTRL2, CMD_GATE_VOLTAGE,
+    CMD_MASTER_ACTIVATION, CMD_SET_RAM_X_COUNTER, CMD_SET_RAM_X_RANGE, CMD_SET_RAM_Y_COUNTER,
+    CMD_SET_RAM_Y_RANGE, CMD_SOURCE_VOLTAGE, CMD_WRITE_LUT, CMD_WRITE_RAM_BW, CMD_WRITE_RAM_RED,
+    CMD_WRITE_TEMPERATURE, CMD_WRITE_VCOM, FAST_CLEAN_TEMPERATURE, FAST_GATE_VOLTAGE,
+    FAST_SOURCE_VOLTAGES, FAST_VCOM, INIT_SEQUENCE, UPDATE_SEQUENCE_LOAD_TEMP,
 };
 use display::fb::Framebuffer;
 use display::{Rect, BAND_ROWS, HEIGHT};
@@ -104,12 +104,11 @@ async fn refresh(
     prev_staged: bool,
     quick_allowed: bool,
 ) -> Result<PanelSettle, PanelError> {
-    if mode == RefreshMode::Fast {
-        if prev_staged {
-            // The previous frame was prestaged into RED RAM right after the
-            // last refresh settled, so this page turn streams only BW.
-            bench_log!("display: RED RAM already holds previous");
-        } else {
+    match red_ram_source(mode, prev_staged) {
+        // The previous frame was prestaged into RED RAM right after the
+        // last refresh settled, so this page turn streams only BW.
+        None => bench_log!("display: RED RAM already holds previous"),
+        Some(RedRamSource::Previous) => {
             let red_start = Instant::now();
             write_ram(epd, CMD_WRITE_RAM_RED, prev_fb).await?;
             bench_log!(
@@ -117,13 +116,14 @@ async fn refresh(
                 red_start.elapsed().as_millis()
             );
         }
-    } else {
-        let red_start = Instant::now();
-        write_ram(epd, CMD_WRITE_RAM_RED, fb).await?;
-        bench_log!(
-            "display: write RED RAM current {} ms",
-            red_start.elapsed().as_millis()
-        );
+        Some(RedRamSource::Current) => {
+            let red_start = Instant::now();
+            write_ram(epd, CMD_WRITE_RAM_RED, fb).await?;
+            bench_log!(
+                "display: write RED RAM current {} ms",
+                red_start.elapsed().as_millis()
+            );
+        }
     }
 
     bench_log!("display: refresh activate");
