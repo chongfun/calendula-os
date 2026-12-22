@@ -7,6 +7,7 @@ on:
       - "web/**"
       - "tools/verify_web_flasher.sh"
       - "tools/web-emulator/**"
+      - "tools/web-fonts/**"
       - "tools/build-web.sh"
       - "app-core/**"
       - "display/**"

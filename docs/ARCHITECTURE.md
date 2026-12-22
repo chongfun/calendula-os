@@ -3457,10 +3457,30 @@ crate carries small stand-ins for it:
   page-in-chapter footer, loading book plate) — a change to that chrome in
   firmware needs the same change mirrored in `tools/web-emulator/src/lib.rs`
 
+### Converting a font
+
+`web/fonts.html` turns a visitor's TTF or OTF files into a `CUSTOM.FNT` pack.
+Its wasm module is `tools/web-fonts`, which no other page loads and which is
+fetched when the first font is chosen. The pack format and the choices in it
+are those of `tools/build_font_pack.py`, and a change to one needs the same
+change in the other. The tests hold the module to answers from that tool and
+read each pack with `proto::font_pack`.
+
+- `glyph.rs` shapes one character with `harfrust` and takes its outline from
+  `skrifa`, hinted for one bit to get the box and for gray to get the ink. These
+  are ports of the HarfBuzz and FreeType that the tool draws with
+- `raster.rs` counts coverage in FreeType's whole-number steps, because hinted
+  stems often sit exactly on the ink cut
+- `kerning.rs` reads the `kern` and GPOS pairs, and `pack.rs` lays out the file
+
+The faces are drawn one call at a time so the page can show progress. The font
+files stay in the module's memory. `docs/CUSTOM_FONTS.md` has measured
+differences from the Python tool.
+
 Build, check, and deploy:
 
 ```sh
-tools/build-web.sh _site          # page, books, and one wasm per board
+tools/build-web.sh _site          # pages, books, one wasm per board, and the font converter
 python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
 tools/check.sh web-emulator       # fmt, clippy, and host tests, both boards
 ```

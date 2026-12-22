@@ -1,0 +1,32 @@
+# The font studio: turns a visitor's font files into a `CUSTOM.FNT` pack in the
+# browser. It is a module of its own because only a visitor who converts a font
+# needs it.
+[package]
+name = "x4-web-fonts"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+proto = { path = "../../proto" }
+# `tools/build_font_pack.py` draws with FreeType and shapes with HarfBuzz. These
+# are the Rust ports of the two, so a pack from the page is close to one from
+# the tool. Plain outlines without FreeType's hinting are not: they changed 13
+# to 22 percent of the ink in hinted fonts. Pinned, since a new release can move a glyph.
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
+harfrust = "=0.16.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Reading a whole font in the tests is slow without this.
+[profile.dev]
+opt-level = 1

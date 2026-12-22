@@ -1,0 +1,280 @@
+//! Pair kerning, by the rules of `kerning_entries` in
+//! `tools/fontgen_common.py`: the `kern` table first, then the pair lookups of
+//! the GPOS `kern` feature over it.
+
+use std::collections::BTreeMap;
+
+use skrifa::{
+    raw::{types::Tag, TableProvider},
+    FontRef, MetadataProvider,
+};
+
+/// Printable ASCII and the marks that sit against letters.
+const CODEPOINTS: [(u16, u16); 4] = [
+    (0x20, 0x7E),
+    (0x2013, 0x2014),
+    (0x2018, 0x2019),
+    (0x201C, 0x201D),
+];
+const ELLIPSIS: u16 = 0x2026;
+/// Half a pixel, in sixteenths. Less than that cannot be seen.
+const MIN_ADJUST: i32 = 8;
+const MAX_PAIRS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pair {
+    pub left: u16,
+    pub right: u16,
+    /// In sixteenths of a pixel.
+    pub adjust: i16,
+}
+
+/// Adjustments in font units, by glyph.
+type Adjustments = BTreeMap<(u16, u16), i16>;
+/// The codepoints that kern, by the glyph that draws them.
+type Glyphs = BTreeMap<u16, Vec<u16>>;
+
+/// The kerning of one font file, before it is scaled to a size.
+pub struct Kerning {
+    glyphs: Glyphs,
+    adjustments: Adjustments,
+    units_per_em: i32,
+}
+
+impl Kerning {
+    pub fn new(font: &FontRef) -> Self {
+        let mut glyphs = Glyphs::new();
+        let charmap = font.charmap();
+        let codepoints = CODEPOINTS
+            .iter()
+            .flat_map(|&(first, last)| first..=last)
+            .chain([ELLIPSIS]);
+        for codepoint in codepoints {
+            let glyph = charmap.map(u32::from(codepoint));
+            if let Some(glyph) = glyph.and_then(|id| u16::try_from(id.to_u32()).ok()) {
+                glyphs.entry(glyph).or_default().push(codepoint);
+            }
+        }
+        let table = |tag: &[u8; 4]| {
+            let data = font.data_for_tag(Tag::new(tag));
+            Table(data.map_or(&[][..], |data| data.as_bytes()))
+        };
+        let mut adjustments = Adjustments::new();
+        // A table that ends early keeps the pairs read so far.
+        let _ = read_kern(table(b"kern"), &glyphs, &mut adjustments);
+        let _ = read_gpos(table(b"GPOS"), &glyphs, &mut adjustments);
+        Self {
+            glyphs,
+            adjustments,
+            units_per_em: i32::from(table(b"head").u16(18).unwrap_or(0)).max(1),
+        }
+    }
+
+    /// The pairs at `px`, sorted by codepoint. When there are too many, the
+    /// largest adjustments stay.
+    pub fn pairs(&self, px: u8) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        for ((left, right), &value) in &self.adjustments {
+            let scaled = i32::from(value) * i32::from(px) * 16;
+            let adjust = (f64::from(scaled) / f64::from(self.units_per_em)).round_ties_even();
+            let adjust = adjust.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            if i32::from(adjust).abs() < MIN_ADJUST {
+                continue;
+            }
+            for &left in &self.glyphs[left] {
+                for &right in &self.glyphs[right] {
+                    pairs.push(Pair {
+                        left,
+                        right,
+                        adjust,
+                    });
+                }
+            }
+        }
+        pairs.sort_by_key(|pair| (-i32::from(pair.adjust).abs(), pair.left, pair.right));
+        pairs.truncate(MAX_PAIRS);
+        pairs.sort();
+        pairs
+    }
+}
+
+/// Font data from some offset on. Reads past the end give `None`.
+#[derive(Clone, Copy)]
+struct Table<'a>(&'a [u8]);
+
+impl<'a> Table<'a> {
+    fn u16(self, at: usize) -> Option<u16> {
+        let bytes = self.0.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn size(self, at: usize) -> Option<usize> {
+        self.u16(at).map(usize::from)
+    }
+
+    fn i16(self, at: usize) -> Option<i16> {
+        self.u16(at).map(|value| value as i16)
+    }
+
+    fn from(self, at: usize) -> Option<Self> {
+        self.0.get(at..).map(Table)
+    }
+
+    /// The table that the 16-bit offset at `at` points to.
+    fn follow(self, at: usize) -> Option<Self> {
+        self.from(self.size(at)?)
+    }
+}
+
+fn read_kern(kern: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> {
+    if kern.u16(0)? != 0 {
+        return None;
+    }
+    let mut table = kern.from(4)?;
+    for _ in 0..kern.u16(2)? {
+        let coverage = table.u16(4)?;
+        // Format 0, horizontal.
+        if coverage >> 8 == 0 && coverage & 1 == 1 {
+            for pair in 0..table.size(6)? {
+                let at = 14 + pair * 6;
+                let key = (table.u16(at)?, table.u16(at + 2)?);
+                insert(glyphs, out, key, table.i16(at + 4)?);
+            }
+        }
+        table = table.from(table.size(2)?)?;
+    }
+    Some(())
+}
+
+fn insert(glyphs: &Glyphs, out: &mut Adjustments, key: (u16, u16), value: i16) {
+    if value != 0 && glyphs.contains_key(&key.0) && glyphs.contains_key(&key.1) {
+        out.insert(key, value);
+    }
+}
+
+fn read_gpos(gpos: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> {
+    let features = gpos.follow(6)?;
+    let lookups = gpos.follow(8)?;
+    let mut wanted = std::collections::BTreeSet::new();
+    for i in 0..features.size(0)? {
+        let record = 2 + i * 6;
+        if features.0.get(record..record + 4)? == b"kern" {
+            let feature = features.follow(record + 4)?;
+            for j in 0..feature.size(2)? {
+                wanted.insert(feature.size(4 + j * 2)?);
+            }
+        }
+    }
+    for index in wanted {
+        if index >= lookups.size(0)? {
+            continue;
+        }
+        let lookup = lookups.follow(2 + index * 2)?;
+        let kind = lookup.u16(0)?;
+        for i in 0..lookup.size(4)? {
+            let subtable = lookup.follow(6 + i * 2)?;
+            match kind {
+                2 => {
+                    let _ = read_pairs(subtable, glyphs, out);
+                }
+                // An extension record around a pair subtable.
+                9 if subtable.u16(0)? == 1 && subtable.u16(2)? == 2 => {
+                    let far = subtable.size(4)? << 16 | subtable.size(6)?;
+                    let _ = read_pairs(subtable.from(far)?, glyphs, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(())
+}
+
+/// The bytes of a value record, and where in it the advance change is.
+fn value_record(format: u16) -> (usize, Option<usize>) {
+    let bytes = |format: u16| (format & 0xFF).count_ones() as usize * 2;
+    let advance = (format & 4 != 0).then(|| bytes(format & 3));
+    (bytes(format), advance)
+}
+
+fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> {
+    let coverage = table.follow(2)?;
+    let (first_len, advance) = value_record(table.u16(4)?);
+    let (second_len, _) = value_record(table.u16(6)?);
+    let Some(advance) = advance else {
+        return Some(());
+    };
+    match table.u16(0)? {
+        1 => {
+            for &first in glyphs.keys() {
+                let Some(index) = coverage_index(coverage, first) else {
+                    continue;
+                };
+                if index >= table.size(8)? {
+                    continue;
+                }
+                let set = table.follow(10 + index * 2)?;
+                for i in 0..set.size(0)? {
+                    let at = 2 + i * (2 + first_len + second_len);
+                    let value = set.i16(at + 2 + advance)?;
+                    insert(glyphs, out, (first, set.u16(at)?), value);
+                }
+            }
+        }
+        2 => {
+            let (classes1, classes2) = (table.follow(8)?, table.follow(10)?);
+            let (count1, count2) = (table.size(12)?, table.size(14)?);
+            for &first in glyphs.keys() {
+                if coverage_index(coverage, first).is_none() {
+                    continue;
+                }
+                let class1 = class_of(classes1, first).unwrap_or(0);
+                for &second in glyphs.keys() {
+                    // The tool leaves a second glyph with no class alone.
+                    let Some(class2) = class_of(classes2, second) else {
+                        continue;
+                    };
+                    if class1 < count1 && class2 < count2 {
+                        let cell = (class1 * count2 + class2) * (first_len + second_len);
+                        let value = table.i16(16 + cell + advance)?;
+                        insert(glyphs, out, (first, second), value);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+fn coverage_index(coverage: Table, glyph: u16) -> Option<usize> {
+    let count = coverage.size(2)?;
+    if coverage.u16(0)? == 1 {
+        return (0..count).find(|i| coverage.u16(4 + i * 2) == Some(glyph));
+    }
+    let mut before = 0;
+    for i in 0..count {
+        let (first, last) = (coverage.u16(4 + i * 6)?, coverage.u16(6 + i * 6)?);
+        if (first..=last).contains(&glyph) {
+            return Some(before + usize::from(glyph - first));
+        }
+        before += usize::from(last.checked_sub(first)?) + 1;
+    }
+    None
+}
+
+/// The class the table gives a glyph, or `None` when it does not name it.
+fn class_of(classes: Table, glyph: u16) -> Option<usize> {
+    if classes.u16(0)? == 1 {
+        let index = usize::from(glyph.checked_sub(classes.u16(2)?)?);
+        return (index < classes.size(4)?)
+            .then(|| classes.size(6 + index * 2))
+            .flatten();
+    }
+    (0..classes.size(2)?).find_map(|i| {
+        let at = 4 + i * 6;
+        (classes.u16(at)?..=classes.u16(at + 2)?)
+            .contains(&glyph)
+            .then(|| classes.size(at + 4))
+            .flatten()
+    })
+}

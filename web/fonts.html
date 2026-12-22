@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Convert a font · CalendulaOS</title>
+<link rel="icon" href="calendula.svg">
+<meta name="description" content="Turn a TTF or OTF font into a CUSTOM.FNT pack for a CalendulaOS reader. The font stays in your browser.">
+<style>
+  /* The colors of index.html, without its web font: this page asks no other
+     site for anything while it holds somebody's font files. */
+  :root { --desk: #ffffff; --text: #26231c; --prose: #433d31; --label: #6b655a;
+    --card: #f4f0e7; --line: #a29a86; --cal: #8a5200; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --desk: #0d1117; --text: #eeece2; --prose: #cdc5b3; --label: #a8a294;
+      --card: #241f17; --line: #6d654f; --cal: #f0b429; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 18px 64px; background: var(--desk); color: var(--text);
+    font: 17px/1.6 Literata, Georgia, serif; }
+  .page { max-width: 640px; margin: 0 auto; }
+  a { color: var(--cal); }
+  h1 { font-weight: 400; font-size: clamp(30px, 5vw, 42px); line-height: 1.1; margin: 28px 0 12px; }
+  h2 { font-weight: 400; font-size: 23px; margin: 36px 0 8px; }
+  p { margin: 0 0 12px; color: var(--prose); }
+  .face { background: var(--card); border-radius: 12px; padding: 12px 16px; margin: 0 0 10px; }
+  .face label, .field label { display: block; font-weight: 600; }
+  .face input, .field input, select, button { font: inherit; font-size: 16px; }
+  .face input { max-width: 100%; margin: 4px 0; }
+  .note { font-size: 15px; margin: 0; }
+  .note:empty { display: none; }
+  .field input, select { padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--desk); color: var(--text); }
+  .field input { width: 100%; }
+  button, .download { display: inline-block; padding: 11px 22px; border-radius: 11px; cursor: pointer; }
+  button { border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  [hidden] { display: none !important; }
+  .face button { padding: 5px 12px; }
+  .main, .download { border: 1px solid #8a6200; background: #e8b40c; color: #161614;
+    text-decoration: none; }
+  button[disabled] { opacity: .6; cursor: default; }
+  :focus-visible { outline: 3px solid var(--cal); outline-offset: 2px; }
+  #status { min-height: 1.6em; margin: 14px 0; }
+  canvas { display: block; width: 480px; max-width: 100%; height: auto; border-radius: 6px;
+    border: 1px solid var(--line); margin: 4px 0 14px; }
+  li { color: var(--prose); margin-bottom: 6px; }
+  code { font-size: 15px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div class="page">
+<nav><a href="./">Back to CalendulaOS</a></nav>
+<main>
+  <h1>Convert a font</h1>
+  <p>A CalendulaOS reader can use one font of your own. It needs the font as a
+    file named <code>CUSTOM.FNT</code>. This page makes that file from a TTF or
+    OTF font.</p>
+  <p>Your font files stay in your browser. They are not uploaded.</p>
+
+  <form id="form" novalidate>
+    <h2>1. Choose the font files</h2>
+    <p id="license"><b>Check the license first.</b> Only convert fonts you have
+      the right to use. Some licenses do not allow a font to be converted or
+      shared in another form.</p>
+    <div id="faces"></div>
+
+    <h2>2. Name it</h2>
+    <div class="field">
+      <label for="name">Name to show on the reader</label>
+      <input id="name" type="text" autocomplete="off" spellcheck="false">
+    </div>
+
+    <h2>3. Make the file</h2>
+    <button type="submit" class="main" id="build">Make CUSTOM.FNT</button>
+    <p id="status" role="status"></p>
+  </form>
+
+  <section id="result" aria-labelledby="result-title" hidden>
+    <h2 id="result-title" tabindex="-1">Your font is ready</h2>
+    <p id="summary"></p>
+    <p><a class="download" id="download" download="CUSTOM.FNT">Download CUSTOM.FNT</a></p>
+    <h2>How it looks</h2>
+    <p><label for="style">Style</label>
+      <select id="style">
+        <option value="0">Regular</option>
+        <option value="1">Italic</option>
+        <option value="2">Bold</option>
+        <option value="3">Bold italic</option>
+      </select></p>
+    <div id="previews"></div>
+    <h2>Put it on your reader</h2>
+    <ol>
+      <li>Put the reader's SD card in your computer.</li>
+      <li>Open the <code>READER</code> folder on the card. Make a folder in it
+        named <code>FONTS</code> if there is none.</li>
+      <li>Copy <code>CUSTOM.FNT</code> into <code>FONTS</code>.</li>
+      <li>Eject the card, put it back and restart the reader.</li>
+      <li>Open Settings and choose the font under Typeface.</li>
+    </ol>
+  </section>
+</main>
+</div>
+
+<script>
+(function () {
+  const STYLES = ["Regular", "Italic", "Bold", "Bold italic"];
+  const HINTS = [
+    "You need this one.",
+    "Optional. Without it, italic text uses Regular.",
+    "Optional. Without it, bold text uses Regular.",
+    "Optional. Without it, this uses Bold, or Regular.",
+  ];
+  const SIZES = ["Small", "Medium", "Large"];
+  const SAMPLE = "\u201cHow quickly daft jumping zebras vex!\u201d It was 9:45, and the fox " +
+    "had 1,206 reasons to go home: a caf\u00e9, na\u00efve hope, and an old letter.";
+  const MAX_FONT_BYTES = 32 * 1024 * 1024;
+  const CHARACTERS = 1631;
+  const FONT_ERRORS = {
+    1: "This file is damaged, or it is not a TTF or OTF font.",
+    2: "This is a web font (WOFF). Look for the TTF or OTF version of it.",
+    3: "This font has no outlines the reader can use.",
+  };
+  // What x4f_build_step answers, as in tools/web-fonts/src/lib.rs.
+  const DONE = 0, WORKING = 5;
+
+  const byId = (id) => document.getElementById(id);
+  const status = byId("status"), result = byId("result"), button = byId("build");
+  const nameField = byId("name");
+  const chosen = [null, null, null, null];
+  let module = null;   // compiled once, when the first font is chosen
+  let studio = null;   // the instance that holds the finished pack
+  let packUrl = null;
+  let nameFrom = "";   // the name this page filled in itself
+
+  // Each use starts from a fresh instance, so one bad font cannot spoil the
+  // next build.
+  async function open() {
+    if (!module) {
+      try {
+        module = await WebAssembly.compileStreaming(fetch("web_fonts.wasm"));
+      } catch (err) {
+        console.error("converter download failed", err);
+        throw new Error("The converter did not download. Check your connection and try again.");
+      }
+    }
+    return (await WebAssembly.instantiate(module, {})).exports;
+  }
+
+  // Any call can grow memory, so the view is made after the address is known.
+  function put(at, wasm, bytes) {
+    new Uint8Array(wasm.memory.buffer, at, bytes.length).set(bytes);
+  }
+
+  async function load(wasm, style, file) {
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch (_) {
+      throw new Error("Your browser could not read " + file.name + ".");
+    }
+    put(wasm.x4f_font_buffer(bytes.length), wasm, bytes);
+    return wasm.x4f_font_set(style);
+  }
+
+  function forget() {
+    result.hidden = true;
+    status.textContent = "";
+    studio = null;
+    if (packUrl) URL.revokeObjectURL(packUrl);
+    packUrl = null;
+  }
+
+  const faces = STYLES.map((label, style) => {
+    const row = document.createElement("div");
+    row.className = "face";
+    row.innerHTML =
+      '<label></label><input type="file" accept=".ttf,.otf,.ttc,font/ttf,font/otf">' +
+      '<p class="note"></p><p class="note" role="status"></p><button type="button" hidden></button>';
+    const [title, input, hint, note, remove] = row.children;
+    title.textContent = label;
+    title.htmlFor = input.id = "face-" + style;
+    hint.textContent = HINTS[style];
+    hint.id = "hint-" + style;
+    note.id = "note-" + style;
+    input.setAttribute("aria-describedby", hint.id + " " + note.id + " license");
+    remove.textContent = "Remove " + label;
+    byId("faces").append(row);
+
+    let turn = 0;
+    const clear = (message) => {
+      chosen[style] = null;
+      input.value = "";
+      remove.hidden = true;
+      note.textContent = message;
+      input.toggleAttribute("aria-invalid", message !== "");
+    };
+    input.addEventListener("change", async () => {
+      const file = input.files[0];
+      const mine = ++turn;
+      forget();
+      if (!file) return clear("");
+      chosen[style] = null;
+      note.textContent = "Checking " + file.name + "\u2026";
+      let problem = null, covered = 0;
+      try {
+        if (file.size > MAX_FONT_BYTES) {
+          problem = "This file is larger than 32 MB, which is the most this page takes.";
+        } else {
+          const wasm = await open();
+          problem = FONT_ERRORS[await load(wasm, style, file)] || null;
+          covered = wasm.x4f_font_covered(style);
+        }
+      } catch (err) {
+        problem = err instanceof WebAssembly.RuntimeError ? FONT_ERRORS[1] : err.message;
+      }
+      // Another file was chosen while this one was read.
+      if (mine !== turn) return;
+      if (problem) return clear(file.name + " was not added. " + problem);
+      chosen[style] = file;
+      remove.hidden = false;
+      input.removeAttribute("aria-invalid");
+      note.textContent = "Added. It has " + covered.toLocaleString("en-US") + " of the " +
+        CHARACTERS.toLocaleString("en-US") + " characters the reader can show.";
+      if (style === 0 && nameField.value === nameFrom) {
+        nameFrom = file.name.replace(/\.[^.]*$/, "").replace(/[-_ ]*regular$/i, "")
+          .replace(/[-_]+/g, " ").trim().slice(0, 40);
+        nameField.value = nameFrom;
+      }
+    });
+    remove.addEventListener("click", () => {
+      turn++;
+      forget();
+      clear("");
+      input.focus();
+    });
+    return input;
+  });
+  nameField.addEventListener("input", forget);
+
+  function letter(problem) {
+    const code = problem & 0xffff;
+    return "'" + String.fromCodePoint(code) + "' (U+" +
+      code.toString(16).toUpperCase().padStart(4, "0") + ") in " + STYLES[problem >> 16];
+  }
+
+  async function build() {
+    const wasm = await open();
+    for (let style = 0; style < 4; style++) {
+      if (chosen[style] && await load(wasm, style, chosen[style])) {
+        throw new Error(chosen[style].name + " changed since you added it. Choose it again.");
+      }
+    }
+    const room = wasm.x4f_name_buffer_len();
+    const name = new TextEncoder().encode(nameField.value.trim()).subarray(0, room);
+    put(wasm.x4f_name_buffer(), wasm, name);
+    let answer = wasm.x4f_build_start(name.length);
+    const steps = wasm.x4f_build_steps();
+    for (let step = 1; answer === WORKING; step++) {
+      status.textContent = "Working. Part " + step + " of " + steps + ".";
+      // Lets the page draw and answer between faces.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      answer = wasm.x4f_build_step();
+    }
+    if (answer !== DONE) {
+      throw new Error({
+        1: "Choose a Regular font first.",
+        2: "Type a name first.",
+        3: "The name is too long. Use 63 letters or fewer. Accented letters count twice.",
+        4: "The letter " + letter(wasm.x4f_problem()) + " is too large for the reader.",
+      }[answer]);
+    }
+    return wasm;
+  }
+
+  function preview() {
+    const style = Number(byId("style").value);
+    byId("previews").replaceChildren(...SIZES.flatMap((size, index) => {
+      const height = studio.x4f_preview_draw(index, style), width = studio.x4f_preview_width();
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", size + " " + STYLES[style] + " sample: " + SAMPLE);
+      const pixels = new Uint8ClampedArray(
+        studio.memory.buffer, studio.x4f_preview(), width * height * 4).slice();
+      canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+      const title = document.createElement("p");
+      title.className = "note";
+      title.textContent = size;
+      return [title, canvas];
+    }));
+  }
+  byId("style").addEventListener("change", preview);
+
+  byId("form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    forget();
+    // The two mistakes the page can point at.
+    if (!chosen[0]) {
+      status.textContent = "Choose a Regular font first.";
+      return faces[0].focus();
+    }
+    if (!nameField.value.trim()) {
+      status.textContent = "Type a name first.";
+      return nameField.focus();
+    }
+    const fields = document.querySelectorAll("#form input, #form button");
+    fields.forEach((field) => { field.disabled = true; });
+    try {
+      studio = await build();
+      const at = studio.x4f_pack(), len = studio.x4f_pack_len();
+      const bytes = new Uint8Array(studio.memory.buffer, at, len).slice();
+      packUrl = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+      byId("download").href = packUrl;
+      const large = studio.x4f_pack_too_big();
+      byId("summary").textContent = "The file is " + (len / 1e6).toFixed(1) + " MB." +
+        (large ? " Some characters are too large for the reader, which leaves them out. " +
+          "There are " + large + " of them across all sizes and styles." : "");
+      preview();
+      result.hidden = false;
+      status.textContent = "Done. The file is ready to download below.";
+    } catch (err) {
+      console.error("font build failed", err);
+      forget();
+      status.textContent = err instanceof WebAssembly.RuntimeError
+        ? "The converter stopped on these fonts. One of them may be damaged."
+        : err.message;
+    }
+    fields.forEach((field) => { field.disabled = false; });
+    (result.hidden ? button : byId("result-title")).focus();
+  });
+
+  // A font dropped beside a picker would open in place of this page.
+  for (const type of ["dragover", "drop"]) {
+    addEventListener(type, (event) => {
+      if (!event.target.closest || !event.target.closest('input[type="file"]')) event.preventDefault();
+    });
+  }
+})();
+</script>
+</body>
+</html>
