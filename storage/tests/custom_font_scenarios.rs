@@ -1142,3 +1142,83 @@ fn soft_hyphen_split_after_style_change_uses_new_style() {
         );
     }
 }
+
+/// A press arriving during the first block read of a cold ASCII metric fill
+/// must abort before reading the rest of the metric table and leave no
+/// partial slot resident in `MetricCache`.
+#[test]
+fn a_press_during_cold_metric_fill_aborts_before_finishing_the_table() {
+    use storage::card::Card as _;
+
+    let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0018, true);
+    let card = card_with(Some(pack.clone()));
+    let mut device = reading_in_pack(&card);
+    let fresh = glass(&mut device);
+    let request = device.frame().expect("a frame is up");
+    let store = &*device.store;
+    let page = reader_cache::layout::ReaderPagePlan::new(store, request.page).page();
+    let regular = store
+        .custom_font_face(proto::font_pack::FONT_PACK_SIZE_MEDIUM, 0)
+        .expect("medium regular face");
+    let identity = store.custom_font_identity();
+
+    let pack_start = device
+        .card
+        .disk
+        .find_aligned_bytes(&pack)
+        .expect("CUSTOM.FNT lies contiguously on the freshly formatted card");
+    let metrics_start = pack_start + regular.metrics_offset as usize;
+    // Printable ASCII ' '..='~' fills one contiguous metric-cache slot.
+    let metrics_end = metrics_start + 95 * proto::font_pack::FONT_PACK_METRIC_BYTES;
+
+    let mut metrics = storage::custom_font::MetricCache::new();
+    let mut glyphs = GlyphCache::new();
+    let mut fb = Framebuffer::new();
+    fb.set_frame(ui::app_render::fb_frame(request.orientation));
+    let disk = device.card.disk.clone();
+    disk.watch_reads_in(Some((metrics_start, metrics_end)));
+    let outcome = device
+        .card
+        .with_root(|root| {
+            storage::custom_font::draw_reading_page_body(
+                root,
+                &mut fb,
+                store,
+                &mut metrics,
+                &mut glyphs,
+                page,
+                // Simulate a press latching as soon as the first metric-table block read runs.
+                &mut || disk.watched_reads() == 0,
+                |_, _| {},
+            )
+        })
+        .expect("card root");
+    let metric_reads = disk.watched_reads();
+    disk.watch_reads_in(None);
+
+    assert_eq!(
+        outcome,
+        DrawOutcome::Aborted,
+        "a press during cold metric fill must abort the draw"
+    );
+    assert_eq!(
+        metric_reads, 1,
+        "cold metric fill must stop after the single in-flight read instead of draining the table"
+    );
+    assert!(
+        metrics.lookup(identity, regular, 'A').is_none(),
+        "an aborted cold metric fill must not leave a valid metric slot behind"
+    );
+    let recovered = glass_with_caches(
+        &mut device.card,
+        &device.store,
+        request,
+        &mut metrics,
+        &mut glyphs,
+    );
+    assert_eq!(
+        differing_pixels(&recovered, &fresh),
+        0,
+        "recovering after mid-metric-fill abort must draw the exact frame"
+    );
+}

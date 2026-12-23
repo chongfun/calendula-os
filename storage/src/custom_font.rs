@@ -166,7 +166,7 @@ where
         }
         self.file.seek_from_start(offset).ok()?;
         for record in records.iter_mut() {
-            read_full(self.file, record)?;
+            read_full_while(self.file, record, self.go_on, self.aborted)?;
         }
         Some(())
     }
@@ -177,7 +177,7 @@ where
             return None;
         }
         self.file.seek_from_start(offset).ok()?;
-        read_full(self.file, bytes)
+        read_full_while(self.file, bytes, self.go_on, self.aborted)
     }
 }
 
@@ -1050,7 +1050,7 @@ where
                 return None;
             }
             file.seek_from_start(offset).ok()?;
-            read_full(file, bytes)
+            read_full_while(file, bytes, *go_on, aborted)
         })?;
         // Same whole-glyph blit the built-in faces take: it batches the
         // portrait column writes eight rows at a time instead of paying a
@@ -1265,6 +1265,33 @@ where
     T: TimeSource,
 {
     while !buf.is_empty() {
+        let read = file.read(buf).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let tmp = buf;
+        buf = &mut tmp[read..];
+    }
+    Some(())
+}
+
+/// As [`read_full`], checking `go_on` before every `File::read` call,
+/// including partial-read retries.
+fn read_full_while<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    mut buf: &mut [u8],
+    go_on: &mut dyn FnMut() -> bool,
+    aborted: &mut bool,
+) -> Option<()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    while !buf.is_empty() {
+        if !go_on() {
+            *aborted = true;
+            return None;
+        }
         let read = file.read(buf).ok()?;
         if read == 0 {
             return None;
