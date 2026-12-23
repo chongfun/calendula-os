@@ -220,6 +220,11 @@ where
 /// Write `payload` as the next generation of an A/B file pair, overwriting
 /// the *older* side so the newest survivor is never the one mid-write, then
 /// prove the write by re-reading it through the validating read path.
+///
+/// `earlier_len` is the payload length of a record earlier firmware left in
+/// the same pair, when it had another one. Such a record is still read until
+/// one of this length lands, so it is a survivor too: the write goes to the
+/// other side and numbers on from it.
 fn write_two_generation<
     D,
     T,
@@ -231,14 +236,19 @@ fn write_two_generation<
     names: [&str; 2],
     magic: [u8; 4],
     payload: &[u8],
+    earlier_len: Option<usize>,
 ) -> Result<(), ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let mut scratch = [0u8; DURABLE_MAX_BYTES];
-    let a = read_generation_file(directory, names[0], magic, &mut scratch[..payload.len()]);
-    let b = read_generation_file(directory, names[1], magic, &mut scratch[..payload.len()]);
+    let mut a = read_generation_file(directory, names[0], magic, &mut scratch[..payload.len()]);
+    let mut b = read_generation_file(directory, names[1], magic, &mut scratch[..payload.len()]);
+    if let (GenerationRead::Absent, GenerationRead::Absent, Some(len)) = (a, b, earlier_len) {
+        a = read_generation_file(directory, names[0], magic, &mut scratch[..len]);
+        b = read_generation_file(directory, names[1], magic, &mut scratch[..len]);
+    }
     // Whatever this write lands has to beat what the other side holds, and
     // only a side that read cleanly says what that is. One readable side sets
     // the number and the write goes to the other, overwriting it. With
@@ -491,6 +501,7 @@ where
             position,
         }
         .encode(),
+        None,
     )
     .map_err(|_| PlaceDenied::Fault)
 }
@@ -916,6 +927,7 @@ where
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &encode_position(chapter, screen),
+        None,
     )
     .map_err(|_| ClaimDenied::Fault)
 }
@@ -1024,6 +1036,7 @@ where
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &encode_position(chapter, screen),
+        None,
     )
     .map_err(|_| ClaimDenied::Fault)?;
     Ok(true)
@@ -2833,6 +2846,7 @@ where
         STATE_GENERATIONS,
         STATE_DURABLE_MAGIC,
         &record.encode(),
+        Some(proto::nvm::AppStateRecord::V5_ENCODED_LEN),
     )
 }
 
@@ -2931,6 +2945,7 @@ where
         LIGHT_GENERATIONS,
         LIGHT_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 
@@ -3424,6 +3439,7 @@ where
         WIFI_GENERATIONS,
         WIFI_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 
@@ -3489,6 +3505,7 @@ where
         WIFI_HINT_GENERATIONS,
         WIFI_HINT_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 

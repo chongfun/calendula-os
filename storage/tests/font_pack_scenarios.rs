@@ -343,6 +343,141 @@ fn a_state_file_from_before_packs_were_told_apart_names_custom_fnt() {
     assert_eq!(again.app.font_pack, 1);
 }
 
+/// The generation in the frame of the state file `name`.
+fn generation_of(card: &Card, name: &str) -> Option<u32> {
+    let bytes = card.read(&format!("READER/{name}"))?;
+    let mut payload = vec![0u8; bytes.len().checked_sub(proto::durable::DURABLE_OVERHEAD)?];
+    proto::durable::decode_durable_record(*b"MGST", &bytes, &mut payload)
+}
+
+#[test]
+fn the_first_save_after_an_upgrade_keeps_the_old_state_until_it_lands() {
+    use proto::nvm::AppStateRecord;
+    let mut old = AppStateRecord::new(7);
+    old.screen = 41;
+    old.font_size = 2;
+    let mut new = old;
+    new.screen = 42;
+    new.font_pack = KERNED;
+
+    // The state files the earlier firmware can leave, by generation, and
+    // the one that holds the newest state. A generation wraps at the end.
+    for (files, live) in [
+        (&[("STATEA.BIN", 1)][..], 0),
+        (&[("STATEB.BIN", 9)][..], 1),
+        (&[("STATEA.BIN", 9), ("STATEB.BIN", 8)][..], 0),
+        (&[("STATEA.BIN", 9), ("STATEB.BIN", 10)][..], 1),
+        (
+            &[("STATEA.BIN", u32::MAX), ("STATEB.BIN", u32::MAX - 1)][..],
+            0,
+        ),
+    ] {
+        let names = ["STATEA.BIN", "STATEB.BIN"];
+        let prepared = card_with(&[]);
+        for &(name, generation) in files {
+            let mut record = old;
+            if name != names[live] {
+                record.screen = 1;
+            }
+            let mut framed = [0u8; proto::durable::DURABLE_MAX_BYTES];
+            let len = proto::durable::encode_durable_record(
+                *b"MGST",
+                generation,
+                &v5_payload(record),
+                &mut framed,
+            )
+            .expect("the old record fits");
+            prepared.put_short(&format!("READER/{name}"), &framed[..len]);
+        }
+        let live_generation = generation_of(&prepared, names[live]).expect("the live state");
+        assert_eq!(
+            prepared.session(reader_cache::files::read_state_file),
+            Some(old)
+        );
+
+        // Cut the first save at each write, then let one through.
+        let mut writes = 0;
+        loop {
+            let card = prepared.duplicate();
+            card.disk.fail_after_writes(writes);
+            let saved = card.session(|root| reader_cache::files::write_state_file(root, new));
+            let cut = card.disk.failed();
+            card.disk.refuse_next_writes(0);
+            let read = card.session(reader_cache::files::read_state_file);
+            assert!(
+                read == Some(old) || read == Some(new),
+                "{files:?} cut at write {writes}: {read:?}"
+            );
+            if cut {
+                // The next save still works, and is the one that is read.
+                card.session(|root| reader_cache::files::write_state_file(root, new))
+                    .expect("the card answers again");
+                assert_eq!(
+                    card.session(reader_cache::files::read_state_file),
+                    Some(new)
+                );
+                writes += 1;
+                continue;
+            }
+            saved.expect("nothing refused the save");
+            assert_eq!(read, Some(new));
+            assert_eq!(
+                generation_of(&card, names[live]),
+                Some(live_generation),
+                "the old state stays until the save after this one"
+            );
+            assert_eq!(
+                generation_of(&card, names[1 - live]),
+                Some(live_generation.wrapping_add(1))
+            );
+            // The save after it takes the old side and is newer still.
+            let mut later = new;
+            later.screen = 43;
+            card.session(|root| reader_cache::files::write_state_file(root, later))
+                .expect("a second save");
+            assert_eq!(
+                card.session(reader_cache::files::read_state_file),
+                Some(later)
+            );
+            break;
+        }
+        assert!(writes > 0, "a save writes the card");
+    }
+}
+
+#[test]
+fn a_save_is_refused_while_an_old_state_cannot_be_read() {
+    let mut old = proto::nvm::AppStateRecord::new(7);
+    old.screen = 41;
+    let prepared = card_with(&[]);
+    let mut framed = [0u8; proto::durable::DURABLE_MAX_BYTES];
+    let len = proto::durable::encode_durable_record(*b"MGST", 9, &v5_payload(old), &mut framed)
+        .expect("the old record fits");
+    prepared.put_short("READER/STATEA.BIN", &framed[..len]);
+
+    let mut new = old;
+    new.screen = 42;
+    // Refuse each read of the save in turn, until the save has none left.
+    for reads in 0.. {
+        let card = prepared.duplicate();
+        let saved = card.session(|root| {
+            card.disk.refuse_read_in(Some(reads));
+            reader_cache::files::write_state_file(root, new)
+        });
+        let refused = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        let read = card.session(reader_cache::files::read_state_file);
+        assert!(
+            read == Some(old) || read == Some(new),
+            "read {reads} refused, {saved:?}: {read:?}"
+        );
+        if !refused {
+            assert_eq!(read, Some(new));
+            break;
+        }
+    }
+}
+
 #[test]
 fn a_pack_swapped_under_the_list_is_not_read_as_the_listed_one() {
     let card = two_packs();
@@ -369,6 +504,13 @@ fn a_pack_swapped_under_the_list_is_not_read_as_the_listed_one() {
     assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
     assert_eq!(device.store.custom_font_identity(), 0);
     let fallback = pages(&mut device);
+    let mut built_in = Device::wake(&two_packs());
+    open_book(&mut built_in);
+    assert_eq!(
+        fallback,
+        pages(&mut built_in),
+        "a page drawn in Literata is measured in Literata"
+    );
     device.sleep();
 
     // The next boot lists the pack that is there, and the choice is gone
@@ -508,6 +650,159 @@ mod type_sheet {
             pack => SettingValue::FontPack(pack),
         }));
         lines(&device)
+    }
+
+    /// The Type sheet over a book in the pack `BRAVO.FNT`, the only one on
+    /// the card, with a new size chosen and its relayout still owed.
+    fn relayout_owed_in_bravo(value: UiAction) -> (Card, Device) {
+        let card = card_with(&[("BRAVO.FNT", literata_pack("Kerned Pack", KERNED, true))]);
+        card.delete(&format!("BOOKS/{BOOK}"));
+        card.put(&format!("BOOKS/{BOOK}"), &support::epub("Packs", 24, 424));
+        let mut device = Device::wake(&card);
+        device.app.font_family = FontFamily::Custom;
+        device.app = device.app.with_input_model(UiInputModel::TouchFirst);
+        device.app.frontlight_available = true;
+        device.touch(UiAction::OpenView(AppView::Library));
+        device.touch(UiAction::ListRow {
+            view: AppView::Library,
+            row: 0,
+            toggle_expand: false,
+        });
+        for _ in 0..8 {
+            device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            device.touch(UiAction::ChapterNext);
+        }
+        assert_eq!(device.store.custom_font_file(), Some("BRAVO.FNT"));
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
+        let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
+        card.delete(&format!("{cache_dir}/CONT.BIN"));
+        device.touch_only(value);
+        device.run_queued();
+        assert!(
+            device
+                .task
+                .type_relayout_place_pending(device.host.type_relayout_request_id),
+            "{:?}",
+            device.log
+        );
+        (card, device)
+    }
+
+    /// Neither side ends up in the pack that took the old one's place.
+    fn assert_not_in_alpha(device: &Device) {
+        assert!(!device.app.touch_relayout_pending, "{:?}", device.log);
+        assert_eq!(
+            (device.app.font_family, device.app.font_pack),
+            (FontFamily::Literata, 0),
+            "{:?}",
+            device.log
+        );
+        assert_ne!(device.store.custom_font_file(), Some("ALPHA.FNT"));
+        assert!(!device.store.custom_font_available());
+    }
+
+    #[test]
+    fn a_relayout_does_not_roll_back_into_the_pack_that_took_its_place() {
+        let (card, mut device) = relayout_owed_in_bravo(UiAction::SetSetting {
+            key: SettingKey::FontSize,
+            value: SettingValue::FontSize(display::font::FontSize::Large),
+        });
+        card.put_short(
+            "READER/FONTS/ALPHA.FNT",
+            &literata_pack("Bare Pack", BARE, false),
+        );
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        assert_eq!(device.app.font_packs(), 2);
+        assert_not_in_alpha(&device);
+        assert_eq!(device.app.font_size, display::font::FontSize::Medium);
+
+        // The book opens again in the face the app shows.
+        device.touch(UiAction::Home);
+        device.touch(UiAction::OpenView(AppView::Library));
+        device.touch(UiAction::ListRow {
+            view: AppView::Library,
+            row: 0,
+            toggle_expand: false,
+        });
+        assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+        assert!(!device.app.book_unreadable());
+        assert_settled(&device, FontFamily::Literata, 0, None);
+    }
+
+    /// Put `pack` on the card and scan while the relayout is owed and the
+    /// position will not save, so the refresh stops after the packs are
+    /// listed and the relayout goes on. Then have the relayout fail.
+    fn scan_and_fail_the_relayout(card: &Card, device: &mut Device, file: &str, pack: &[u8]) {
+        let owed = |device: &Device| {
+            device
+                .task
+                .type_relayout_place_pending(device.host.type_relayout_request_id)
+        };
+        card.put_short(&format!("READER/FONTS/{file}"), pack);
+        let record = storage::task::record_for_persisted(&device.store, device.app.persisted());
+        device.task.pending_progress = Some(record);
+        device.task.pending_progress_global_only = true;
+        card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.run_queued();
+        assert_eq!(device.app.font_packs(), 2);
+        assert_eq!(device.app.font_family, FontFamily::Merriweather);
+        assert!(owed(device), "{:?}", device.log);
+        for _ in 0..8 {
+            if !owed(device) {
+                break;
+            }
+            card.disk.refuse_read_in(Some(0));
+            device.step_background();
+        }
+        card.disk.refuse_read_in(None);
+        assert!(!owed(device), "{:?}", device.log);
+        card.disk.refuse_writes_with_magic(None);
+    }
+
+    #[test]
+    fn a_relayout_out_of_a_pack_that_moved_does_not_fail_back_into_another() {
+        let (card, mut device) =
+            relayout_owed_in_bravo(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
+        scan_and_fail_the_relayout(
+            &card,
+            &mut device,
+            "ALPHA.FNT",
+            &literata_pack("Bare Pack", BARE, false),
+        );
+        assert_not_in_alpha(&device);
+        assert!(device.app.book_unreadable(), "the reader is asked to retry");
+    }
+
+    #[test]
+    fn a_relayout_rolls_back_into_its_pack_when_the_scan_kept_its_place() {
+        let (card, mut device) =
+            relayout_owed_in_bravo(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
+        scan_and_fail_the_relayout(&card, &mut device, "ZEBRA.FNT", &tiny_pack("Zebra", 78));
+        assert_settled(&device, FontFamily::Custom, 0, Some("BRAVO.FNT"));
+        assert!(!device.app.book_unreadable());
+    }
+
+    /// A refresh that reaches the catalog scan ends the relayout itself, and
+    /// the app puts its own rollback back.
+    #[test]
+    fn a_rescan_that_ends_a_relayout_does_not_restore_another_pack() {
+        let (card, mut device) =
+            relayout_owed_in_bravo(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
+        card.put_short(
+            "READER/FONTS/ALPHA.FNT",
+            &literata_pack("Bare Pack", BARE, false),
+        );
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        assert_eq!(device.app.font_packs(), 2);
+        assert!(!device.app.touch_relayout_pending);
+        assert_eq!(
+            (device.app.font_family, device.app.font_pack),
+            (FontFamily::Literata, 0)
+        );
     }
 
     #[test]

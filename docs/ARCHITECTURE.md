@@ -2302,7 +2302,9 @@ spacing).
 Version 6 adds the identity of the chosen SD font pack, eight bytes before the
 checksum, so the record is 44 bytes where versions 4 and 5 are 36. An older
 record is still read and names no pack: its custom family means the pack in
-`CUSTOM.FNT`, or the first pack listed.
+`CUSTOM.FNT`, or the first pack listed. The first save after an upgrade counts
+the older record as the live generation: it goes to the other file and numbers
+on from it, so the old state is there until the new one has landed.
 
 ### SD font packs
 
@@ -2319,12 +2321,16 @@ card and the app agree on a pack by identity: the state record stores it, and
 `storage::book_build::typeface_of_record` turns it back into a place at boot.
 A missing identity falls back to Literata and keeps the reader's place. A
 rescan that moves or removes the chosen pack does the same
-(`LibraryEvent::CustomFont { count, kept }`).
+(`LibraryEvent::CustomFont { count, kept }`). It also marks the pack lost in a
+rollback held by either side (`display::font::LOST_FONT_PACK`), so a relayout
+that fails after the rescan does not go back to the pack now at that place. The
+reader gets the unreadable-book page and Literata, as when the pack is gone.
 
 One pack's face records are resident. `storage::book_build::adopt_layout`
 reads the layout pack's faces when the layout is set. Until they are resident
 `ReaderStore::custom_font_identity` is zero, so pages measured without the
-pack are not cached under it. One pack's display name is resident too, read by
+pack are not cached under it. When the faces cannot be read, the page is both
+measured and drawn in Literata. One pack's display name is resident too, read by
 the display task before it draws Settings or the Type sheet.
 
 `COVER.BIN` is an optional cover sidecar for the same cache key. It stores

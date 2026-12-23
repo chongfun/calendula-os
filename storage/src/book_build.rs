@@ -2501,7 +2501,8 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
 }
 
 /// Make the faces of the layout's pack resident when the layout is set in
-/// one. A pack that cannot be read leaves the Custom typeface unavailable.
+/// one. A pack that cannot be read leaves the Custom typeface unavailable,
+/// and pages are then measured and drawn in the built-in fallback.
 #[inline(never)]
 pub fn load_layout_font_pack(card: &mut impl Card, library: &mut ReaderStore) {
     if library.custom_font_faces_wanted().is_none() {
@@ -5249,7 +5250,7 @@ where
         window_buf: &'a mut [u8],
     ) -> Self {
         library.clear_lines();
-        let type_settings = library.type_settings();
+        let line_ink = LineInkCursor::new(library, FontStyle::Regular);
         let page_box = library.page_box();
         Self {
             library,
@@ -5263,7 +5264,7 @@ where
             write_micros,
             spine_index,
             line: String::new(),
-            line_ink: LineInkCursor::new(type_settings, FontStyle::Regular),
+            line_ink,
             line_role: TextRole::Body,
             line_align: TextAlign::Justify,
             line_style: FontStyle::Regular,
@@ -5302,9 +5303,20 @@ enum LineInkCursor {
     Custom(CustomLineInkCursor),
 }
 
+/// Whether lines are measured in the SD face. Only while its faces are
+/// resident: without them the page is drawn in the face
+/// `display::font::custom_weighted` falls back to, so it is measured in that
+/// one too.
+fn measures_in_sd_face(library: &ReaderStore) -> bool {
+    library.type_settings().family == FontFamily::Custom
+        && !display::font::builtin_custom_available()
+        && library.custom_font_available()
+}
+
 impl LineInkCursor {
-    fn new(settings: TypeSettings, default_style: FontStyle) -> Self {
-        if settings.family == FontFamily::Custom && !display::font::builtin_custom_available() {
+    fn new(library: &ReaderStore, default_style: FontStyle) -> Self {
+        let settings = library.type_settings();
+        if measures_in_sd_face(library) {
             Self::Custom(CustomLineInkCursor::new(settings, default_style))
         } else {
             Self::BuiltIn(StyledInkCursor::new(settings, default_style))
@@ -5448,7 +5460,7 @@ where
     T: TimeSource,
 {
     fn reset_line_ink(&mut self) {
-        self.line_ink = LineInkCursor::new(self.library.type_settings(), FontStyle::Regular);
+        self.line_ink = LineInkCursor::new(self.library, FontStyle::Regular);
     }
 
     fn push_line_ink_str(&mut self, text: &str) {
@@ -7177,15 +7189,14 @@ where
         hyphenation: Hyphenation,
     ) -> Self {
         let settings = library.type_settings();
+        let custom = measures_in_sd_face(library);
         Self {
             root,
             library,
             metrics,
             settings,
             hyphenation,
-            // As `LineInkCursor::new` chooses.
-            custom: settings.family == FontFamily::Custom
-                && !display::font::builtin_custom_available(),
+            custom,
             space_advances: [0; 4],
             space_glyphs: [b' ' as u16; 4],
             repairing: false,

@@ -2389,6 +2389,25 @@ pub struct BookOpenRollback {
     pub image_mode: ImageMode,
 }
 
+#[cfg(feature = "touch-ui")]
+impl BookOpenRollback {
+    /// Fold a font pack rescan ([`LibraryEvent::CustomFont`]) that arrives
+    /// while the open is in flight. The rollback names its pack by place, so
+    /// one whose place now holds another pack is lost, and restoring falls
+    /// back as it does for a pack the card no longer has.
+    pub fn font_packs_rescanned(&mut self, kept: u8) {
+        if self.font_family == FontFamily::Custom && !font_pack_kept(kept, self.font_pack) {
+            self.font_pack = display::font::LOST_FONT_PACK;
+        }
+    }
+}
+
+/// Whether the place `pack` names the same font pack it did before a rescan,
+/// by the `kept` bits of [`LibraryEvent::CustomFont`].
+pub const fn font_pack_kept(kept: u8, pack: u8) -> bool {
+    pack < display::font::MAX_FONT_PACKS && kept >> pack & 1 != 0
+}
+
 /// How a book-open transaction ended.
 ///
 /// The policy is deliberately strict, and the strictness is what removes the
@@ -5629,7 +5648,7 @@ impl ReaderState {
                 self.custom_font_available = count > 0;
                 self.font_pack_count = count;
                 // The place the reader chose may now name another pack.
-                let moved = kept.checked_shr(u32::from(self.font_pack)).unwrap_or(0) & 1 == 0;
+                let moved = !font_pack_kept(kept, self.font_pack);
                 if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
                     self.set_typeface(FontFamily::Literata, 0);
                 }

@@ -2380,6 +2380,32 @@ fn recover_relayout_rollback(
     }
 }
 
+/// List the card's font packs again and tell the app what moved.
+fn rescan_font_packs(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    sd_library: &mut ReaderStore,
+    #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
+) {
+    let kept = book_build::scan_font_packs(card, sd_library);
+    // A relayout's way back names its pack by place in the list just replaced.
+    #[cfg(feature = "touch-ui")]
+    if let Some((_, settings, _, _)) = pending_place
+        .as_mut()
+        .and_then(|waiting| waiting.rollback_layout.as_mut())
+    {
+        if settings.family == display::font::FontFamily::Custom
+            && !app_core::font_pack_kept(kept, settings.pack)
+        {
+            settings.pack = display::font::LOST_FONT_PACK;
+        }
+    }
+    host.send(&LibraryEvent::CustomFont {
+        count: sd_library.font_pack_count(),
+        kept,
+    });
+}
+
 #[cfg(feature = "touch-ui")]
 fn retire_relayout_after_scan(
     card: &mut impl Card,
@@ -3530,11 +3556,13 @@ pub fn handle_storage_command(
             } else {
                 slog!("wifi: no saved network");
             }
-            let kept = book_build::scan_font_packs(card, sd_library);
-            host.send(&LibraryEvent::CustomFont {
-                count: sd_library.font_pack_count(),
-                kept,
-            });
+            rescan_font_packs(
+                card,
+                host,
+                sd_library,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+            );
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
             // Retire an active Custom TypeRelayout as soon as Custom disappears,
@@ -3586,11 +3614,13 @@ pub fn handle_storage_command(
             let stale_landing = sd_library
                 .stale_catalog_refresh_requested()
                 .then(|| stale_landing(sd_library));
-            let kept = book_build::scan_font_packs(card, sd_library);
-            host.send(&LibraryEvent::CustomFont {
-                count: sd_library.font_pack_count(),
-                kept,
-            });
+            rescan_font_packs(
+                card,
+                host,
+                sd_library,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+            );
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
             // Retire an active Custom TypeRelayout as soon as Custom disappears,

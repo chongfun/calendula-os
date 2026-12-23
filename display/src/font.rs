@@ -308,6 +308,11 @@ pub struct TypeSettings {
 /// The most SD font packs a card's list holds.
 pub const MAX_FONT_PACKS: u8 = 8;
 
+/// A pack place no list has. A layout kept to go back to names it once a
+/// rescan gave its place to another pack, so going back finds no pack rather
+/// than the wrong one.
+pub const LOST_FONT_PACK: u8 = MAX_FONT_PACKS;
+
 impl TypeSettings {
     pub const DEFAULT: Self = Self {
         size: FontSize::Medium,

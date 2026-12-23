@@ -1662,6 +1662,12 @@ fn fold_library_event_with_relayout(
 ) -> bool {
     #[cfg(feature = "touch-ui")]
     sync_dismissed_type_relayout(state, type_relayout);
+    #[cfg(feature = "touch-ui")]
+    if let (crate::LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
+        (event, open_rollback.as_mut())
+    {
+        rollback.font_packs_rescanned(*kept);
+    }
     if let crate::LibraryEvent::BookOpenFailed {
         book_id,
         catalog_mismatch,
@@ -4855,6 +4861,69 @@ mod frontlight_progress_tests {
         assert_eq!(state.view, AppView::Reading);
         assert_eq!((state.chapter, state.page), (1, 4));
         assert!(state.book_unreadable());
+    }
+
+    /// A font rescan between a relayout's start and its refusal decides
+    /// whether going back finds the pack the reader was in.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_refused_relayout_goes_back_only_to_a_pack_the_rescan_kept() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let literata = ReaderState::boot().font_family;
+        for (kept, stays) in [(0b10, true), (0b01, false)] {
+            let mut state =
+                ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+            state.view = AppView::Reading;
+            state.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
+            state.book_id = book_id;
+            state.sd_page_count = 12;
+            state.catalog_epoch = 2;
+            state.active_book_epoch = Some(2);
+            state.custom_font_available = true;
+            state.font_pack_count = 2;
+            state.stamp_page_layout();
+            state = state.apply_input(
+                ctx,
+                app_core::InputEvent::Touch {
+                    action: app_core::touch::UiAction::SetSetting {
+                        key: app_core::SettingKey::FontFamily,
+                        value: app_core::SettingValue::FontPack(1),
+                    },
+                    frame_epoch: 0,
+                },
+            );
+            let chosen = state.font_family;
+            assert_ne!(chosen, literata);
+            assert_eq!(state.font_pack, 1);
+
+            let mut opening_book = Some(book_id);
+            let mut opening_request_tag = Some(7u16);
+            let mut open_hold_kind = Some(app_core::OpenHoldKind::TypeRelayout);
+            let mut open_rollback = Some(state.open_rollback());
+            for event in [
+                crate::LibraryEvent::CustomFont { count: 3, kept },
+                crate::LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: false,
+                    catalog_epoch: None,
+                    request_tag: 7,
+                },
+            ] {
+                super::fold_library_event(
+                    ctx,
+                    &mut state,
+                    &mut opening_book,
+                    &mut opening_request_tag,
+                    &mut open_hold_kind,
+                    &mut open_rollback,
+                    false,
+                    &event,
+                );
+            }
+            let landed = if stays { (chosen, 1) } else { (literata, 0) };
+            assert_eq!((state.font_family, state.font_pack), landed, "{kept:#b}");
+        }
     }
 
     #[cfg(feature = "touch-ui")]

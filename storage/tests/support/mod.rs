@@ -1879,6 +1879,12 @@ impl Device {
         let events = std::mem::take(&mut self.host.events);
         for event in events {
             self.log.push(event);
+            #[cfg(feature = "touch-ui")]
+            if let (LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
+                (event, self.open_rollback.as_mut())
+            {
+                rollback.font_packs_rescanned(kept);
+            }
             let before = self.app;
             #[cfg(feature = "touch-ui")]
             let matched_jump = self.open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
