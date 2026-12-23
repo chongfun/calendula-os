@@ -893,6 +893,24 @@ fn a_press_cancels_cold_metric_and_kerning_loads_within_one_read() {
 #[test]
 fn degraded_kerning_build_is_not_certified_for_reuse() {
     let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0014, true);
+    let probe_card = card_with(Some(pack.clone()));
+    let probe = reading_in_pack(&probe_card);
+    let regular = probe
+        .store
+        .custom_font_face(proto::font_pack::FONT_PACK_SIZE_MEDIUM, 0)
+        .expect("medium regular face");
+    let pack_start = probe_card
+        .disk
+        .find_aligned_bytes(&pack)
+        .expect("CUSTOM.FNT lies contiguously on the freshly formatted card");
+    let kerning_len = (regular.kerning_count as usize)
+        .min(proto::font_pack::FONT_PACK_MAX_KERNING_PAIRS)
+        * proto::font_pack::FONT_PACK_KERNING_BYTES;
+    assert!(kerning_len > 0, "regular face must carry kerning pairs");
+    let kerning_start = pack_start + regular.kerning_offset as usize;
+    let kerning_end = kerning_start + kerning_len;
+    drop(probe);
+
     let mut degraded_card = None;
     let mut degraded_writes = 0u64;
 
@@ -906,12 +924,22 @@ fn degraded_kerning_build_is_not_certified_for_reuse() {
         device.press_only(Button::Confirm);
         device.run_queued();
         let consumed = !card.disk.read_refusal_armed();
+        let refused = card.disk.last_refused_read_blocks();
         card.disk.refuse_read_in(None);
+        let hit_kerning = refused.is_some_and(|(start, count)| {
+            let read_start = start as usize * 512;
+            let read_end = read_start + count as usize * 512;
+            read_start < kerning_end && read_end > kerning_start
+        });
         if device.app.view != AppView::Reading {
             continue;
         }
         device.settle();
-        if consumed && device.store.kerning_degraded() {
+        if consumed && hit_kerning {
+            assert!(
+                device.store.kerning_degraded(),
+                "kerning read failure at read {fault_at} must mark the build degraded"
+            );
             let row = device
                 .store
                 .loaded_reader_row(device.app.book_id)
@@ -1220,5 +1248,135 @@ fn a_press_during_cold_metric_fill_aborts_before_finishing_the_table() {
         differing_pixels(&recovered, &fresh),
         0,
         "recovering after mid-metric-fill abort must draw the exact frame"
+    );
+}
+
+/// A metric-table read failure during pagination must mark the build
+/// degraded (`SectionV2Header.degraded = true`, `BOOK.BIN` unfinished) while
+/// keeping the open readable, so reopening rebuilds cleanly instead of
+/// reusing fallback-advance line breaks.
+#[test]
+fn degraded_metric_read_during_build_is_not_certified_for_reuse() {
+    let pack = literata_pack("Literata Pack", 0x4B45_524E_4544_0019, true);
+    let probe_card = card_with(Some(pack.clone()));
+    let probe = reading_in_pack(&probe_card);
+    let regular = probe
+        .store
+        .custom_font_face(proto::font_pack::FONT_PACK_SIZE_MEDIUM, 0)
+        .expect("medium regular face");
+    let pack_start = probe_card
+        .disk
+        .find_aligned_bytes(&pack)
+        .expect("CUSTOM.FNT lies contiguously on the freshly formatted card");
+    let metrics_start = pack_start + regular.metrics_offset as usize;
+    let metrics_end = metrics_start + 95 * proto::font_pack::FONT_PACK_METRIC_BYTES;
+    drop(probe);
+
+    let mut degraded_card = None;
+    let mut degraded_writes = 0u64;
+    for fault_at in 0..256u32 {
+        let card = card_with(Some(pack.clone()));
+        let mut device = Device::wake(&card);
+        device.app.font_family = FontFamily::Custom;
+        device.open_library();
+        device.point_at(BOOK);
+        card.disk.refuse_read_in(Some(fault_at));
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        let consumed = !card.disk.read_refusal_armed();
+        let refused = card.disk.last_refused_read_blocks();
+        card.disk.refuse_read_in(None);
+        let hit_metrics = refused.is_some_and(|(start, count)| {
+            let read_start = start as usize * 512;
+            let read_end = read_start + count as usize * 512;
+            read_start < metrics_end && read_end > metrics_start
+        });
+        if device.app.view != AppView::Reading {
+            continue;
+        }
+        device.settle();
+        if consumed && hit_metrics {
+            assert!(
+                device.store.kerning_degraded(),
+                "metric read failure at read {fault_at} must mark the build degraded"
+            );
+            let row = device
+                .store
+                .loaded_reader_row(device.app.book_id)
+                .expect("loaded book row");
+            let current_page = device.frame().expect("frame").page;
+            assert!(
+                !device.store.book_index_is_partial(),
+                "completed degraded build at read {fault_at} stays non-partial in memory"
+            );
+            assert!(
+                device.store.covers_global_page(row, current_page),
+                "resident degraded section at read {fault_at} remains usable in this open"
+            );
+            let cache_key = device.store.cache_key().to_string();
+            let layout = device.store.layout_key();
+            let (book_partial, book_resume, sec_partial, sec_degraded) = card.session(|root| {
+                use embedded_sdmmc::Mode;
+                let books = root
+                    .open_dir(proto::cache::CACHE_ROOT_DIR)
+                    .expect("cache root")
+                    .open_dir(proto::cache::CACHE_V2_DIR)
+                    .expect("v2 cache dir");
+                let book_dir = books.open_dir(cache_key.as_str()).expect("book dir");
+                let book_file = book_dir
+                    .open_file_in_dir(proto::cache::CACHE_BOOK_FILE, Mode::ReadOnly)
+                    .expect("BOOK.BIN");
+                let mut bh = [0u8; proto::cache::BOOK_V2_HEADER_BYTES];
+                reader_cache::files::read_exact_file(&book_file, &mut bh).expect("read BOOK.BIN");
+                let book = proto::cache::decode_book_v2_header(&bh).expect("decode BOOK.BIN");
+                let sections = book_dir
+                    .open_dir(proto::cache::CACHE_SECTIONS_DIR)
+                    .expect("sections dir");
+                let mut name =
+                    heapless::String::<{ proto::cache::CACHE_SECTION_FILE_BYTES }>::new();
+                proto::cache::section_file_name(layout, 0, &mut name);
+                let sec_file = sections
+                    .open_file_in_dir(name.as_str(), Mode::ReadOnly)
+                    .expect("section 0");
+                let mut sh = [0u8; proto::cache::SECTION_V2_HEADER_BYTES];
+                reader_cache::files::read_exact_file(&sec_file, &mut sh).expect("read section 0");
+                let sec = proto::cache::decode_section_v2_header(&sh).expect("decode section 0");
+                (book.partial, book.resume_spine, sec.partial, sec.degraded)
+            });
+            assert!(
+                book_partial && book_resume != 0,
+                "degraded BOOK.BIN at read {fault_at} must stay unfinished on disk"
+            );
+            assert!(
+                sec_degraded && !sec_partial,
+                "degraded section 0 at read {fault_at} must set degraded without partial"
+            );
+            degraded_writes = card.disk.section_header_writes();
+            device.sleep();
+            degraded_card = Some(card);
+            break;
+        }
+    }
+
+    let card = degraded_card.expect("found a read failure that hit the ASCII metric table");
+    let mut reopened = Device::wake(&card);
+    reopened.app.font_family = FontFamily::Custom;
+    reopened.open_library();
+    reopened.point_at(BOOK);
+    reopened.press_only(Button::Confirm);
+    reopened.run_queued();
+    reopened.settle();
+    assert_eq!(reopened.app.view, AppView::Reading);
+    assert!(
+        card.disk.section_header_writes() > degraded_writes,
+        "reopening after a degraded metric build must rebuild sections"
+    );
+    assert!(!reopened.store.kerning_degraded());
+    assert!(!reopened.store.book_index_is_partial());
+    let want = read(&card_with(None), FontFamily::Literata, Alignment::Justified);
+    let got_lines = lines(&reopened);
+    assert_eq!(
+        got_lines, want[0].0,
+        "rebuilt page 0 must match built-in Literata line breaks"
     );
 }

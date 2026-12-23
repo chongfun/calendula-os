@@ -1013,7 +1013,10 @@ where
             go_on: *go_on,
             aborted,
         };
-        cache.fill_and_lookup(&mut reader, identity, face, ch)
+        match cache.fill_and_lookup(&mut reader, identity, face, ch) {
+            ui::custom_font::MetricLookup::Found(metric) => Some(metric),
+            ui::custom_font::MetricLookup::Missing | ui::custom_font::MetricLookup::IoError => None,
+        }
     }
 
     fn draw_glyph_bitmap(

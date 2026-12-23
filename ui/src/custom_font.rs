@@ -329,14 +329,17 @@ impl MetricCache {
         identity: u64,
         face: FontPackFaceRecord,
         ch: char,
-    ) -> Option<GlyphMetric> {
+    ) -> MetricLookup {
         let Some(index) = Self::ascii_index(ch) else {
             let codepoint = u16::try_from(ch as u32).unwrap_or(b'?' as u16);
             let key = (identity, face.metrics_offset, codepoint);
             if let Some(slot) = self.non_ascii.iter().find(|slot| slot.key == Some(key)) {
-                return Some(slot.metric);
+                return MetricLookup::Found(slot.metric);
             }
-            let metric = metric_for_char(reader, face, ch)?;
+            let metric = match metric_for_char(reader, face, ch) {
+                MetricLookup::Found(metric) => metric,
+                other => return other,
+            };
             let slot_index = self
                 .non_ascii
                 .iter()
@@ -351,11 +354,11 @@ impl MetricCache {
                 key: Some(key),
                 metric,
             };
-            return Some(metric);
+            return MetricLookup::Found(metric);
         };
         let key = (identity, face.metrics_offset);
         if let Some(slot) = self.slots.iter().find(|slot| slot.key == Some(key)) {
-            return Some(decode_metric(&slot.records[index]));
+            return MetricLookup::Found(decode_metric(&slot.records[index]));
         }
         if (face.metric_count as usize) < ASCII_METRIC_COUNT {
             return metric_for_char(reader, face, ch);
@@ -371,9 +374,14 @@ impl MetricCache {
             });
         let slot = &mut self.slots[slot_index];
         slot.key = None;
-        reader.read_records(face.metrics_offset, &mut slot.records)?;
+        if reader
+            .read_records(face.metrics_offset, &mut slot.records)
+            .is_none()
+        {
+            return MetricLookup::IoError;
+        }
         slot.key = Some(key);
-        Some(decode_metric(&slot.records[index]))
+        MetricLookup::Found(decode_metric(&slot.records[index]))
     }
 
     /// The kerning between two drawn glyphs of a face, in 12.4 fixed-point
@@ -478,8 +486,9 @@ impl RunGlyph {
 }
 
 /// Resolve one character. `None` only under [`Access::Cache`], when the
-/// cache cannot answer and the pack must be opened. Sets `kerning_ok` to
-/// `false` if a nonresident kerning table could not be read or opened.
+/// cache cannot answer and the pack must be opened. Sets `pack_ok` to
+/// `false` if the pack could not be opened on a cache miss, a metric read
+/// failed, or a nonresident kerning table could not be read.
 fn resolve(
     cache: &mut MetricCache,
     access: &mut Access<'_>,
@@ -487,7 +496,7 @@ fn resolve(
     face: Option<FontPackFaceRecord>,
     ch: char,
     previous: Option<u16>,
-    kerning_ok: &mut bool,
+    pack_ok: &mut bool,
 ) -> Option<RunGlyph> {
     let Some(face) = face else {
         // The pack has no face for this style; opening it cannot help.
@@ -495,8 +504,21 @@ fn resolve(
     };
     let metric = match access {
         Access::Cache => Some(cache.lookup(identity, face, ch)?),
-        Access::Pack(reader) => cache.fill_and_lookup(&mut **reader, identity, face, ch),
-        Access::Unopenable => cache.lookup(identity, face, ch),
+        Access::Pack(reader) => match cache.fill_and_lookup(&mut **reader, identity, face, ch) {
+            MetricLookup::Found(metric) => Some(metric),
+            MetricLookup::Missing => None,
+            MetricLookup::IoError => {
+                *pack_ok = false;
+                None
+            }
+        },
+        Access::Unopenable => match cache.lookup(identity, face, ch) {
+            Some(metric) => Some(metric),
+            None => {
+                *pack_ok = false;
+                None
+            }
+        },
     };
     let Some(metric) = metric else {
         return Some(RunGlyph::MISSING);
@@ -510,7 +532,7 @@ fn resolve(
                 match cache.load_and_kern(&mut **reader, identity, face, left, drawn) {
                     Some(adjust) => adjust,
                     None => {
-                        *kerning_ok = false;
+                        *pack_ok = false;
                         0
                     }
                 }
@@ -518,7 +540,7 @@ fn resolve(
             Access::Unopenable => match cache.kerning(identity, face, left, drawn) {
                 Some(adjust) => adjust,
                 None => {
-                    *kerning_ok = false;
+                    *pack_ok = false;
                     0
                 }
             },
@@ -532,8 +554,10 @@ fn resolve(
 }
 
 /// Measure a whole styled text run, opening the font pack only if the run
-/// actually needs it. Returns `false` when a nonresident kerning table could
-/// not be read or opened (the affected pairs fall back to zero adjustment).
+/// actually needs it. Returns `false` when the pack could not be opened on
+/// a cache miss, a metric read failed, or a nonresident kerning table could
+/// not be read (affected glyphs fall back to missing and affected pairs to
+/// zero adjustment).
 ///
 /// `visit` takes each character's style and its [`RunGlyph`]. `previous` is
 /// the glyph the run's first character kerns against and comes back as the
@@ -704,7 +728,9 @@ fn finish_run(
 /// glyph sits there, so drawing takes [`display::font::raised_digit`].
 pub const RAISED_DIGIT_OFFSET: u32 = u32::MAX;
 
-enum MetricLookup {
+/// Result of looking up one glyph metric from an open pack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricLookup {
     Found(GlyphMetric),
     Missing,
     IoError,
@@ -718,26 +744,23 @@ fn metric_for_char(
     reader: &mut dyn PackReader,
     face: FontPackFaceRecord,
     ch: char,
-) -> Option<GlyphMetric> {
+) -> MetricLookup {
     let codepoint = if ch as u32 > u16::MAX as u32 {
         b'?' as u16
     } else {
         ch as u16
     };
     match metric(reader, face, codepoint) {
-        MetricLookup::Found(found) => Some(found),
-        MetricLookup::IoError => None,
+        MetricLookup::Found(found) => MetricLookup::Found(found),
+        MetricLookup::IoError => MetricLookup::IoError,
         MetricLookup::Missing => {
             if let Some((raised, _)) = display::font::raised_digit(codepoint, face.baseline) {
-                return Some(GlyphMetric {
+                return MetricLookup::Found(GlyphMetric {
                     offset: RAISED_DIGIT_OFFSET,
                     ..raised
                 });
             }
-            match metric(reader, face, b'?' as u16) {
-                MetricLookup::Found(fallback) => Some(fallback),
-                MetricLookup::Missing | MetricLookup::IoError => None,
-            }
+            metric(reader, face, b'?' as u16)
         }
     }
 }
@@ -976,11 +999,17 @@ mod tests {
         let mut pack = FakePack::with_faces(&[regular]);
         for ch in ['¹', '²', '³'] {
             let index = font_pack_codepoint_index(ch as u16).unwrap();
-            let native = metric_for_char(&mut FakeReader(&pack), regular, ch).unwrap();
+            let MetricLookup::Found(native) = metric_for_char(&mut FakeReader(&pack), regular, ch)
+            else {
+                panic!("expected native metric for {ch}");
+            };
             assert_eq!(native.offset, index as u32);
             let at = METRICS_OFFSET as usize + index * FONT_PACK_METRIC_BYTES;
             pack.bytes[at..at + FONT_PACK_METRIC_BYTES].fill(0);
-            let raised = metric_for_char(&mut FakeReader(&pack), regular, ch).unwrap();
+            let MetricLookup::Found(raised) = metric_for_char(&mut FakeReader(&pack), regular, ch)
+            else {
+                panic!("expected raised digit fallback for {ch}");
+            };
             assert_eq!(raised.offset, RAISED_DIGIT_OFFSET);
             assert!(raised.len > 0);
         }
@@ -1230,13 +1259,13 @@ mod tests {
         };
         assert_eq!(
             cache.fill_and_lookup(&mut reader, IDENTITY, regular, '\u{00B9}'),
-            None
+            MetricLookup::IoError
         );
 
         reader.fail.set(false);
         assert_eq!(
             cache.fill_and_lookup(&mut reader, IDENTITY, regular, '\u{00B9}'),
-            Some(native),
+            MetricLookup::Found(native),
             "recovered read must return the pack's native glyph rather than a cached sentinel"
         );
     }
@@ -1565,10 +1594,15 @@ mod tests {
 
         pack.openable.set(false);
 
+        let (seen, ok) = kerns_checked(&pack, &mut cache, regular, "AV\u{2019}", &mut None);
         assert_eq!(
-            kerns(&pack, &mut cache, regular, "AV\u{2019}", &mut None),
+            seen,
             [0, -24, 0],
             "the uncached quote has no metric, so nothing kerns into it"
+        );
+        assert!(
+            !ok,
+            "an uncached glyph on an unopenable pack must report degraded"
         );
     }
 
@@ -1652,5 +1686,79 @@ mod tests {
         assert_ne!(layout_identity(IDENTITY), IDENTITY);
         assert_ne!(layout_identity(IDENTITY), layout_identity(IDENTITY ^ 1));
         assert_ne!(layout_identity(IDENTITY), 0);
+    }
+
+    #[test]
+    fn for_each_metric_reports_metric_io_and_open_failures_but_not_missing_glyphs() {
+        struct FailingPack;
+        impl PackSource for FailingPack {
+            fn with_reader(&self, read: &mut dyn FnMut(&mut dyn PackReader)) -> bool {
+                struct FailReader;
+                impl PackReader for FailReader {
+                    fn read_records(&mut self, _: u32, _: &mut [MetricRecord]) -> Option<()> {
+                        None
+                    }
+                    fn read_bytes(&mut self, _: u32, _: &mut [u8]) -> Option<()> {
+                        None
+                    }
+                }
+                read(&mut FailReader);
+                true
+            }
+        }
+        struct UnopenablePack;
+        impl PackSource for UnopenablePack {
+            fn with_reader(&self, _: &mut dyn FnMut(&mut dyn PackReader)) -> bool {
+                false
+            }
+        }
+
+        let regular = face(0, METRICS_OFFSET);
+        let mut cache = MetricCache::new();
+        let mut prev = None;
+        let ok = for_each_metric(
+            &FailingPack,
+            &mut cache,
+            IDENTITY,
+            |_| Some(regular),
+            "A",
+            FontStyle::Regular,
+            &mut prev,
+            |_, glyph| assert_eq!(glyph.metric, None),
+        );
+        assert!(!ok, "ASCII slot read failure must report degraded");
+
+        let mut cache = MetricCache::new();
+        let mut prev = None;
+        let ok = for_each_metric(
+            &UnopenablePack,
+            &mut cache,
+            IDENTITY,
+            |_| Some(regular),
+            "A",
+            FontStyle::Regular,
+            &mut prev,
+            |_, glyph| assert_eq!(glyph.metric, None),
+        );
+        assert!(!ok, "unopenable pack on cache miss must report degraded");
+
+        let empty_face = FontPackFaceRecord {
+            metric_count: 0,
+            ..regular
+        };
+        let pack = FakePack::with_faces(&[empty_face]);
+        let mut cache = MetricCache::new();
+        let mut prev = None;
+        let ok = for_each_metric(
+            &pack,
+            &mut cache,
+            IDENTITY,
+            |_| Some(empty_face),
+            "A",
+            FontStyle::Regular,
+            &mut prev,
+            |_, glyph| assert_eq!(glyph.metric, None),
+        );
+        assert!(ok, "genuinely absent glyph on readable pack stays clean");
     }
 }
