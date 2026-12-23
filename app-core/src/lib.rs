@@ -2682,7 +2682,13 @@ pub fn storage_command_for_transition(
             // keeps the reading page even if the list cursor moved.
             let past_table =
                 usize::from(next.chapter) >= MAX_SD_CHAPTERS && next.page != previous.page;
-            return if next.chapter != previous.chapter || past_table {
+            // A font pack rescan took the typeface away under the list, so
+            // the page left is a number in a layout that is gone.
+            let layout_gone = next
+                .page_layout
+                .is_some_and(|counted| counted != next.layout_stamp());
+            let picked_under_it = layout_gone && next.page != previous.page;
+            return if next.chapter != previous.chapter || past_table || picked_under_it {
                 Some(StorageCommand::JumpChapter {
                     request_id,
                     book_id: next.book_id,
@@ -2694,6 +2700,17 @@ pub fn storage_command_for_transition(
                     type_settings: next.type_settings(),
                     portrait: is_portrait(next.orientation),
                 })
+            } else if layout_gone {
+                // The storage task saved the place before it listed the packs.
+                let pointer = Some(PointerSettings::from_persisted(next.persisted()));
+                Some(open_book_command(
+                    next,
+                    index,
+                    request_id,
+                    None,
+                    pointer,
+                    chapters_fence,
+                ))
             } else {
                 Some(extend_section_command(next, index, request_id))
             };
@@ -2876,6 +2893,7 @@ fn departing_record(previous: &ReaderState, next: &ReaderState) -> PersistedAppS
         front_buttons: now.front_buttons,
         alignment: now.alignment,
         margins: now.margins,
+        font_list: now.font_list,
         image_mode: now.image_mode,
         frontlight_available: now.frontlight_available,
         frontlight_brightness: now.frontlight_brightness,
@@ -3505,7 +3523,8 @@ pub enum LibraryEvent {
     },
     /// The card's SD font packs were listed. `kept` has a bit set for each
     /// place in the list that names the same pack as before the listing.
-    CustomFont { count: u8, kept: u8 },
+    /// `list` numbers the list, and moves when a place in it is lost.
+    CustomFont { count: u8, kept: u8, list: u8 },
     Restored {
         book_id: u32,
         catalog_epoch: u32,
@@ -4306,6 +4325,9 @@ pub struct PersistedAppState {
     pub alignment: u8,
     pub image_mode: u8,
     pub margins: u8,
+    /// The list of font packs `font_family` names a place in, by the `list`
+    /// of [`LibraryEvent::CustomFont`]. Zero under a built-in family.
+    pub font_list: u8,
     pub frontlight_available: bool,
     pub frontlight_brightness: u8,
     pub frontlight_warmth: u8,
@@ -4394,6 +4416,9 @@ pub struct ReaderState {
     /// Which SD font pack `FontFamily::Custom` names, as its place in the
     /// card's list. Zero under the built-in families.
     pub font_pack: u8,
+    /// Which list of the card's packs `font_pack` counts in, by the `list`
+    /// of [`LibraryEvent::CustomFont`].
+    pub font_list: u8,
     pub alignment: Alignment,
     pub margins: Margins,
     pub image_mode: ImageMode,
@@ -4566,6 +4591,7 @@ impl ReaderState {
             font_weight: FontWeight::Normal,
             font_family: FontFamily::Literata,
             font_pack: 0,
+            font_list: 0,
             alignment: Alignment::Justified,
             margins: Margins::Narrow,
             image_mode: ImageMode::Display,
@@ -5712,9 +5738,10 @@ impl ReaderState {
                     }
                 }
             }
-            LibraryEvent::CustomFont { count, kept } => {
+            LibraryEvent::CustomFont { count, kept, list } => {
                 self.custom_font_available = count > 0;
                 self.font_pack_count = count;
+                self.font_list = list;
                 self.page_layout = self
                     .page_layout
                     .map(|stamp| stamp_after_font_rescan(stamp, kept));
@@ -6288,6 +6315,11 @@ impl ReaderState {
             alignment: self.alignment as u8,
             image_mode: self.image_mode as u8,
             margins: self.margins as u8,
+            font_list: if self.font_family == FontFamily::Custom {
+                self.font_list
+            } else {
+                0
+            },
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
             frontlight_warmth: self.frontlight_warmth,
@@ -10355,7 +10387,11 @@ mod tests {
             LibraryEvent::LibraryUnreadable {
                 browse_epoch: EPOCH,
             },
-            LibraryEvent::CustomFont { count: 1, kept: 1 },
+            LibraryEvent::CustomFont {
+                count: 1,
+                kept: 1,
+                list: 0,
+            },
         ]
     }
 
@@ -11888,7 +11924,11 @@ mod tests {
             None
         );
         assert_eq!(
-            open_answered_for(&LibraryEvent::CustomFont { count: 1, kept: 1 }),
+            open_answered_for(&LibraryEvent::CustomFont {
+                count: 1,
+                kept: 1,
+                list: 0
+            }),
             None
         );
     }
@@ -13568,7 +13608,14 @@ mod tests {
     #[test]
     fn settings_typeface_cycles_custom_only_when_available() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 1, kept: 1 });
+        state = state.apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 1,
+                kept: 1,
+                list: 0,
+            },
+        );
         assert_eq!(state.selection, 0);
         let state = press(state, Button::Confirm);
         assert_eq!(state.font_family, FontFamily::Merriweather);
@@ -13583,7 +13630,14 @@ mod tests {
         let mut state = ReaderState::boot();
         state.custom_font_available = true;
         state.font_family = FontFamily::Custom;
-        let state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0, kept: 0 });
+        let state = state.apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 0,
+                kept: 0,
+                list: 0,
+            },
+        );
         assert_eq!(state.font_family, FontFamily::Literata);
         assert!(!state.custom_font_available);
     }
@@ -13591,7 +13645,14 @@ mod tests {
     #[test]
     fn settings_typeface_cycles_through_every_pack_on_the_card() {
         let mut state = press(ReaderState::boot(), Button::Next);
-        state = state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        state = state.apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 3,
+                kept: 0,
+                list: 0,
+            },
+        );
         let mut seen = [(FontFamily::Literata, 0); 6];
         for typeface in &mut seen {
             state = press(state, Button::Confirm);
@@ -13612,8 +13673,14 @@ mod tests {
 
     #[test]
     fn a_pack_list_that_moves_the_chosen_pack_falls_back_to_literata() {
-        let mut state = ReaderState::boot()
-            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        let mut state = ReaderState::boot().apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 3,
+                kept: 0,
+                list: 0,
+            },
+        );
         state.font_family = FontFamily::Custom;
         state.font_pack = 2;
         let typeface = |event| {
@@ -13623,17 +13690,20 @@ mod tests {
         let same = LibraryEvent::CustomFont {
             count: 4,
             kept: 0b0111,
+            list: 0,
         };
         assert_eq!(typeface(same), (FontFamily::Custom, 2));
         // Place 2 names another pack now.
         let moved = LibraryEvent::CustomFont {
             count: 3,
             kept: 0b011,
+            list: 0,
         };
         assert_eq!(typeface(moved), (FontFamily::Literata, 0));
         let shorter = LibraryEvent::CustomFont {
             count: 2,
             kept: 0b111,
+            list: 0,
         };
         assert_eq!(typeface(shorter), (FontFamily::Literata, 0));
     }
@@ -13642,8 +13712,14 @@ mod tests {
     /// takes its place, in the state and in a rollback alike.
     #[test]
     fn a_page_counted_in_a_lost_pack_is_not_current_in_the_next_one() {
-        let mut state = ReaderState::boot()
-            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        let mut state = ReaderState::boot().apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 3,
+                kept: 0,
+                list: 0,
+            },
+        );
         state.view = AppView::Reading;
         state.book_id = ReaderSource::sd(0).book_id();
         state.page = 5;
@@ -13664,8 +13740,14 @@ mod tests {
         for (kept, current) in [(0b010, true), (0b101, false)] {
             let mut rollback = state.open_rollback();
             rollback.font_packs_rescanned(kept);
-            let mut next =
-                state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept });
+            let mut next = state.apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count: 3,
+                    kept,
+                    list: 0,
+                },
+            );
             assert_eq!(reading_typeface_lost(&state, &next), !current);
             assert_eq!(rollback.page_layout, next.page_layout);
             assert_eq!(next.page_layout == counted, current);
@@ -13679,8 +13761,14 @@ mod tests {
     #[test]
     fn the_saved_typeface_names_the_pack_as_well_as_the_family() {
         let with_packs = |count| {
-            ReaderState::boot()
-                .apply_library_event(CTX, LibraryEvent::CustomFont { count, kept: 0 })
+            ReaderState::boot().apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count,
+                    kept: 0,
+                    list: 0,
+                },
+            )
         };
         let mut state = with_packs(3);
         state.font_family = FontFamily::Custom;
@@ -15103,6 +15191,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins: 0,
+            font_list: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_warmth: 0,
@@ -17281,8 +17370,14 @@ mod tests {
 
         // The Typeface control names a pack by its place in the card's
         // list, and a place the list does not have is refused.
-        let two_packs =
-            sheet.apply_library_event(CTX, LibraryEvent::CustomFont { count: 2, kept: 0 });
+        let two_packs = sheet.apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 2,
+                kept: 0,
+                list: 0,
+            },
+        );
         let set_pack = |pack| {
             let next = two_packs.apply_input(
                 CTX,
@@ -18482,8 +18577,14 @@ mod tests {
             },
         );
         // Custom font becomes unavailable while the failed open is in flight.
-        let unavailable =
-            resized.apply_library_event(CTX, LibraryEvent::CustomFont { count: 0, kept: 0 });
+        let unavailable = resized.apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 0,
+                kept: 0,
+                list: 0,
+            },
+        );
         assert!(!unavailable.custom_font_available);
         assert_eq!(unavailable.font_family, FontFamily::Literata);
 

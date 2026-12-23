@@ -4891,8 +4891,14 @@ mod frontlight_progress_tests {
         let ctx = ReducerContext::new(1, 3);
         let book_id = app_core::ReaderSource::sd(0).book_id();
         let literata = ReaderState::boot().type_settings();
-        let mut chosen = ReaderState::boot()
-            .apply_library_event(ctx, crate::LibraryEvent::CustomFont { count: 1, kept: 0 });
+        let mut chosen = ReaderState::boot().apply_library_event(
+            ctx,
+            crate::LibraryEvent::CustomFont {
+                count: 1,
+                kept: 0,
+                list: 0,
+            },
+        );
         chosen.view = AppView::Settings;
         while chosen.type_settings().typeface() < 2 {
             chosen = chosen.apply_input(ctx, InputEvent::button(Button::Confirm));
@@ -5006,8 +5012,14 @@ mod frontlight_progress_tests {
             (0b10, false, true),
             (0b10, true, false),
         ] {
-            let mut state = ReaderState::boot()
-                .apply_library_event(ctx, crate::LibraryEvent::CustomFont { count: 2, kept: 0 });
+            let mut state = ReaderState::boot().apply_library_event(
+                ctx,
+                crate::LibraryEvent::CustomFont {
+                    count: 2,
+                    kept: 0,
+                    list: 0,
+                },
+            );
             while state.font_family == literata || state.type_settings().typeface() < 2 {
                 state.view = AppView::Settings;
                 state.selection = 0;
@@ -5027,7 +5039,11 @@ mod frontlight_progress_tests {
                 &mut opening.then_some(app_core::OpenHoldKind::OpenBook),
                 &mut None,
                 false,
-                &crate::LibraryEvent::CustomFont { count: 2, kept },
+                &crate::LibraryEvent::CustomFont {
+                    count: 2,
+                    kept,
+                    list: 0,
+                },
             );
             assert_eq!(repaint, repaints, "{kept:#b} opening: {opening}");
             if repaint {
@@ -5084,7 +5100,11 @@ mod frontlight_progress_tests {
             let mut open_hold_kind = Some(app_core::OpenHoldKind::TypeRelayout);
             let mut open_rollback = Some(state.open_rollback());
             for event in [
-                crate::LibraryEvent::CustomFont { count: 3, kept },
+                crate::LibraryEvent::CustomFont {
+                    count: 3,
+                    kept,
+                    list: 0,
+                },
                 crate::LibraryEvent::BookOpenFailed {
                     book_id,
                     catalog_mismatch: false,
@@ -5290,7 +5310,11 @@ mod frontlight_progress_tests {
         assert!(library_event_affects_view(
             &finished,
             &with_custom,
-            &crate::LibraryEvent::CustomFont { count: 1, kept: 1 }
+            &crate::LibraryEvent::CustomFont {
+                count: 1,
+                kept: 1,
+                list: 0
+            }
         ));
 
         // A queued Home after Loaded must bypass the open gate too. The
@@ -5668,7 +5692,11 @@ mod frontlight_progress_tests {
         let mut reader_relayout_pending = false;
         let mut next_page = super::NextPageOffer::new();
         let mut type_relayout = TypeRelayoutState::default();
-        let event = crate::LibraryEvent::CustomFont { count: 0, kept: 0 };
+        let event = crate::LibraryEvent::CustomFont {
+            count: 0,
+            kept: 0,
+            list: 0,
+        };
         let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
         {
             let mut fut = core::pin::pin!(super::handle_library_event(
@@ -5737,7 +5765,11 @@ mod frontlight_progress_tests {
         let mut relayout2 = false;
         let mut next2 = super::NextPageOffer::new();
         let mut tracker2 = TypeRelayoutState::default();
-        let avail_event = crate::LibraryEvent::CustomFont { count: 1, kept: 1 };
+        let avail_event = crate::LibraryEvent::CustomFont {
+            count: 1,
+            kept: 1,
+            list: 0,
+        };
         {
             let mut fut2 = core::pin::pin!(super::handle_library_event(
                 ctx,

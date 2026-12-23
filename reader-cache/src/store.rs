@@ -829,6 +829,19 @@ pub struct ReaderStore {
     font_pack_ids: [u64; MAX_FONT_PACKS],
     font_pack_files: [FontPackFile; MAX_FONT_PACKS],
     font_pack_count: u8,
+    /// Numbers the list. Moves when a place in it is lost, since a command
+    /// sent before that names its pack by the list the app knew.
+    font_list: u8,
+    /// The places that kept their pack when `font_list` last moved.
+    font_list_kept: u8,
+    /// The layout's pack left its place after the layout was adopted, so
+    /// page numbers counted in it name nothing the store can look up.
+    layout_pack_lost: bool,
+}
+
+/// A bit for each place in a list of `count` font packs.
+const fn font_places(count: u8) -> u8 {
+    ((1u16 << count) - 1) as u8
 }
 
 impl ReaderStore {
@@ -958,6 +971,9 @@ impl ReaderStore {
                 len: 0,
             }; MAX_FONT_PACKS],
             font_pack_count: 0,
+            font_list: 0,
+            font_list_kept: 0,
+            layout_pack_lost: false,
         }
     }
 
@@ -1121,6 +1137,14 @@ impl ReaderStore {
                 kept |= 1 << at;
             }
         }
+        if kept != font_places(self.font_pack_count) {
+            self.font_list = self.font_list.wrapping_add(1);
+            self.font_list_kept = kept;
+            let pack = self.type_settings.pack;
+            self.layout_pack_lost |= self.type_settings.family == display::font::FontFamily::Custom
+                && pack < self.font_pack_count
+                && kept >> pack & 1 == 0;
+        }
         let name_kept = usize::from(self.custom_font_name_pack) < count
             && kept & (1 << self.custom_font_name_pack) != 0;
         if !name_kept {
@@ -1138,6 +1162,32 @@ impl ReaderStore {
             self.clear_font_pack_faces();
         }
         kept
+    }
+
+    /// The number of the pack list, for [`Self::font_place_kept`].
+    pub fn font_list(&self) -> u8 {
+        self.font_list
+    }
+
+    /// Whether place `pack` in the list numbered `list` still names the pack
+    /// it named there. Only the last change is known, so a place in any
+    /// older list counts as lost.
+    pub fn font_place_kept(&self, list: u8, pack: u8) -> bool {
+        list == self.font_list
+            || (list.wrapping_add(1) == self.font_list
+                && usize::from(pack) < MAX_FONT_PACKS
+                && self.font_list_kept >> pack & 1 != 0)
+    }
+
+    /// Whether the layout is still the one set in a pack that has since left
+    /// its place. Adopting any layout ends it.
+    pub fn layout_pack_lost(&self) -> bool {
+        self.layout_pack_lost
+    }
+
+    /// The answer of [`Self::set_font_packs`] for a list left as it is.
+    pub fn every_font_place(&self) -> u8 {
+        font_places(self.font_pack_count)
     }
 
     /// Make `faces` the resident faces, read from the pack `identity`.
@@ -1331,9 +1381,10 @@ impl ReaderStore {
     /// orientation change rebuilds it from the EPUB) instead of serving
     /// pages paginated under the old one.
     pub fn set_layout(&mut self, settings: TypeSettings, portrait: bool) {
-        if self.type_settings == settings && self.portrait == portrait {
+        if self.type_settings == settings && self.portrait == portrait && !self.layout_pack_lost {
             return;
         }
+        self.layout_pack_lost = false;
         self.type_settings = settings;
         self.portrait = portrait;
         self.drop_page_coverage();
@@ -5425,6 +5476,14 @@ mod tests {
         ]);
         assert_eq!(kept, 0b0011);
         assert_eq!(store.font_pack_name(1), "Bravo");
+        let list = store.font_list();
+        assert!(store.font_place_kept(list, 2));
+        assert!(store.font_place_kept(list - 1, 1));
+        assert!(!store.font_place_kept(list - 1, 2), "replaced");
+        assert!(
+            !store.font_place_kept(list.wrapping_sub(2), 0),
+            "older than is known"
+        );
 
         // A pack that sorts first moves every place.
         let kept = store.set_font_packs(&[pack(5, "0.FNT"), pack(11, "A.FNT"), pack(22, "B.FNT")]);
@@ -5437,8 +5496,14 @@ mod tests {
         store.set_layout(custom(2), true);
         store.set_font_pack_faces(22, &[]);
         assert!(store.custom_font_available());
+        assert!(!store.layout_pack_lost());
+        store.set_font_packs(&[pack(5, "0.FNT"), pack(11, "A.FNT"), pack(22, "B.FNT")]);
+        assert!(!store.layout_pack_lost());
         store.set_font_packs(&[pack(5, "0.FNT")]);
         assert!(!store.custom_font_available());
+        assert!(store.layout_pack_lost());
+        store.set_layout(custom(2), true);
+        assert!(!store.layout_pack_lost(), "the layout was adopted again");
         store.set_font_packs(&[]);
         assert_eq!(store.font_pack_count(), 0);
     }

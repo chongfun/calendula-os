@@ -202,7 +202,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     });
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { count: 0, kept: 0 },
+        LibraryEvent::CustomFont {
+            count: 0,
+            kept: 0,
+            list: 0,
+        },
     );
     let no_custom_map = render_and_assert_invariants(&device, "Settings without custom");
     assert!(!no_custom_map.targets().iter().any(|t| matches!(
@@ -215,7 +219,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
 
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { count: 1, kept: 1 },
+        LibraryEvent::CustomFont {
+            count: 1,
+            kept: 1,
+            list: 0,
+        },
     );
     let custom_map = render_and_assert_invariants(&device, "Settings with custom");
     assert!(custom_map.targets().iter().any(|t| matches!(
@@ -3972,6 +3980,14 @@ fn relayout_unreadable_place_outcome_tries_outgoing_layout_before_error() {
 
 #[test]
 fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() {
+    // A record that owes no place does not hold up the listing. One that owes
+    // a page does, until the card takes it.
+    for global_only in [true, false] {
+        flush_refusal_retires_lost_custom_font_relayout(global_only);
+    }
+}
+
+fn flush_refusal_retires_lost_custom_font_relayout(global_only: bool) {
     use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
     use display::font::{FontFamily, FontSize};
 
@@ -4023,11 +4039,23 @@ fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() 
         &device.store,
         device.app.persisted(),
     ));
+    device.task.pending_progress_global_only = global_only;
     let log_before = device.log.len();
     card.disk.refuse_next_writes(u32::MAX);
     device.send(app_core::StorageCommand::RefreshCatalog);
     device.run_queued();
     card.disk.refuse_next_writes(0);
+    if !global_only {
+        assert!(device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id));
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+        assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+        assert!(device.task.catalog_refresh.owed);
+        // The retry a background slice makes.
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.run_queued();
+    }
 
     assert!(!device
         .task

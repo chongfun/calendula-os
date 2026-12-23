@@ -1809,7 +1809,7 @@ impl Device {
 
     /// Apply the next queued command. False with nothing queued, or while a
     /// rescan is owed: storage stands down for the pick's second half.
-    fn handle_one(&mut self) -> bool {
+    pub fn handle_one(&mut self) -> bool {
         self.handle_one_with(|_| {})
     }
 
@@ -2068,10 +2068,10 @@ impl Device {
                     continue;
                 }
             }
-            // The app task owes nothing for a font rescan the page being read
-            // does not show.
+            // The app task owes nothing for a font rescan the screen does not
+            // show, not even a save of the typeface it fell back to.
             if matches!(event, LibraryEvent::CustomFont { .. })
-                && self.app.view == AppView::Reading
+                && self.app.view != AppView::Settings
                 && !self.app.reading_overlay.is_touch_type_sheet()
                 && (self.opening_book.is_some()
                     || !app_core::reading_typeface_lost(&before, &self.app))

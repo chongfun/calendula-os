@@ -1273,7 +1273,11 @@ pub fn store_app_state(
     // not abandon the previous one's place.
     let sd_index = app_core::ReaderSource::from_book_id(record.book_id).sd_index();
     card.with_root(|root| {
-        let position = if library
+        let position = if library.layout_pack_lost() {
+            // The page was counted in a font pack that has left its place.
+            // The rescan saved the reader's place before it changed the list.
+            Ok(())
+        } else if library
             .loaded_book_snapshot()
             .is_some_and(|l| (record.source_hash, record.source_size) == l.identity)
         {
@@ -1338,6 +1342,10 @@ pub fn store_book_position(
     let Some(_) = app_core::ReaderSource::from_book_id(record.book_id).sd_index() else {
         return true;
     };
+    if library.layout_pack_lost() {
+        // As in `store_app_state`: the card holds the place already.
+        return true;
+    }
     let stored = card
         .with_root(|root| {
             if library
@@ -2469,6 +2477,11 @@ pub fn store_frontlight_in_root<D: embedded_sdmmc::BlockDevice>(
 /// The result has a bit set for each place in the list that names the same
 /// pack as before. The layout's faces stay as they are: a place that now
 /// names another pack is a lost typeface, not a new one to load.
+///
+/// A card that refuses a read is asked once more, since a pack missed here
+/// costs the reader the typeface they chose. When it still will not answer
+/// for the whole folder, the list stays as it is. With no list yet, as at
+/// boot, the packs it did read are better than none.
 #[inline(never)]
 pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     if display::font::builtin_custom_available() {
@@ -2484,9 +2497,21 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
         );
     }
     let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
-    let count = card
-        .with_root(|root| files::scan_font_packs(root, &mut packs))
-        .unwrap_or(0);
+    let mut ask = || {
+        card.with_root(|root| files::scan_font_packs(root, &mut packs))
+            .unwrap_or(Err(()))
+    };
+    let scan = match ask() {
+        Ok(scan) if !scan.unread => Ok(scan),
+        _ => ask(),
+    };
+    let count = match scan {
+        Ok(scan) if !scan.unread || library.font_pack_count() == 0 => scan.count,
+        _ => {
+            slog!("font: the card would not list its packs");
+            return library.every_font_place();
+        }
+    };
     for pack in &packs[..count] {
         slog!(
             "font: pack {} identity={:016x}",

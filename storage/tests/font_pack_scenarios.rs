@@ -10,7 +10,7 @@ use display::font::{FontFamily, TypeSettings};
 use proto::font_pack::{
     FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_HEADER_BYTES, FONT_PACK_MAGIC, FONT_PACK_VERSION,
 };
-use support::{epub_with_body, kerned_prose, literata_pack, Card, Device};
+use support::{epub_with_body, epub_with_files, kerned_prose, literata_pack, Card, Device};
 
 const BOOK: &str = "Packs.epub";
 /// The pack that breaks lines as the built-in Literata does.
@@ -599,17 +599,22 @@ fn a_rescan_that_drops_the_pack_being_read_sets_the_page_in_literata() {
     assert!(!device.app.book_unreadable());
 }
 
-/// A two-pack card whose book numbers every word.
-fn numbered_words() -> Card {
-    let card = two_packs();
-    let body: String = (0..120)
+/// Paragraphs of 40 words that number `count` words from `first`.
+fn numbered_paragraphs(first: usize, count: usize) -> String {
+    (0..count / 40)
         .map(|paragraph| {
             let words: String = (0..40)
-                .map(|word| format!("AVATo{:05}Ty ", paragraph * 40 + word))
+                .map(|word| format!("AVATo{:05}Ty ", first + paragraph * 40 + word))
                 .collect();
             format!("<p>{words}</p>")
         })
-        .collect();
+        .collect()
+}
+
+/// A two-pack card whose book numbers every word.
+fn numbered_words() -> Card {
+    let card = two_packs();
+    let body = numbered_paragraphs(0, 4800);
     card.delete(&format!("BOOKS/{BOOK}"));
     card.put(
         &format!("BOOKS/{BOOK}"),
@@ -688,6 +693,290 @@ fn an_open_queued_behind_a_rescan_that_drops_its_pack_lands_in_literata() {
         let page = word_numbers(&device);
         assert!(page.contains(&left_at), "{case}: {left_at} not in {page:?}");
     }
+}
+
+/// A page turned while the packs are being listed again is counted in a pack
+/// the store no longer has at that place. The book opens in Literata at the
+/// place saved before the listing, one page back at most.
+#[test]
+fn a_page_turned_behind_a_rescan_that_drops_its_pack_keeps_its_place() {
+    for case in 0..8 {
+        let [gone, back, due] = [1, 2, 4].map(|bit| case & bit != 0);
+        let case = format!("pack gone: {gone}, left and came back: {back}, due: {due}");
+        let card = numbered_words();
+        let mut device = reading_in(&card, 0);
+        device.turn(40);
+        if gone {
+            card.delete("READER/FONTS/ALPHA.FNT");
+        } else {
+            card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        }
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        let left_at = word_numbers(&device)[0];
+        let counted = device.app.page;
+        device.press_only(Button::Next);
+        if due {
+            // The turn is written at once and not held for a later write.
+            assert!(device.handle_one());
+            device.task.last_progress_write = None;
+        }
+        if back {
+            while device.app.view != AppView::Home {
+                device.press_only(Button::Back);
+            }
+            device.press_only(Button::Confirm);
+        }
+        device.run_queued();
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading, "{case}");
+        assert_eq!(device.app.font_family, FontFamily::Literata, "{case}");
+        let page = word_numbers(&device);
+        assert!(page.contains(&left_at), "{case}: {left_at} not in {page:?}");
+        assert_ne!(device.app.page, counted, "{case}: the page numbers differ");
+    }
+}
+
+/// The card refuses every write, the place included, when the packs are
+/// listed again. The page the reader reached is not lost.
+#[test]
+fn a_rescan_over_a_card_that_refuses_the_place_keeps_the_page_reached() {
+    for gone in [false, true] {
+        let card = numbered_words();
+        let mut device = reading_in(&card, 0);
+        device.turn(4);
+        let left_at = word_numbers(&device)[0];
+        while device.app.view != AppView::Home {
+            device.press(Button::Back);
+        }
+        assert!(device.task.pending_progress.is_some(), "a turn is unsaved");
+        if gone {
+            card.delete("READER/FONTS/ALPHA.FNT");
+        } else {
+            card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        }
+        card.disk.fail_after_writes(0);
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.press_only(Button::Confirm);
+        device.run_queued();
+        card.disk.refuse_next_writes(0);
+        device.settle();
+        for _ in 0..4 {
+            device.step_background();
+            device.settle();
+        }
+        if device.app.view != AppView::Reading {
+            device.press(Button::Confirm);
+            device.settle();
+        }
+        assert_eq!(device.app.view, AppView::Reading, "pack gone: {gone}");
+        assert_eq!(device.app.font_family, FontFamily::Literata, "gone: {gone}");
+        let page = word_numbers(&device);
+        assert!(
+            page.contains(&left_at),
+            "pack gone: {gone}: {left_at} not in {page:?}"
+        );
+    }
+}
+
+/// Settings sent before the app hears about a rescan name their pack by the
+/// old list. They are not saved as the pack that took the place.
+#[test]
+fn settings_sent_behind_a_rescan_do_not_name_the_pack_that_took_the_place() {
+    for (kept, family, identity) in [
+        (true, FontFamily::Custom, BARE),
+        (false, FontFamily::Literata, 0),
+    ] {
+        let card = two_packs();
+        let mut device = Device::wake(&card);
+        device.app.font_family = FontFamily::Custom;
+        device.app.font_pack = 0;
+        let (file, pack) = if kept {
+            ("READER/FONTS/ZEBRA.FNT", tiny_pack("Zebra", 78))
+        } else {
+            ("READER/FONTS/AARDVARK.FNT", tiny_pack("Aardvark", 77))
+        };
+        card.put_short(file, &pack);
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.send(app_core::StorageCommand::StoreSettings {
+            state: device.app.persisted(),
+        });
+        device.run_queued();
+        let saved = card
+            .session(reader_cache::files::read_state_file)
+            .expect("the settings are saved");
+        assert_eq!(
+            (saved.font_family, saved.font_pack),
+            (family as u8, identity),
+            "place kept: {kept}"
+        );
+    }
+}
+
+/// A card that will not answer says nothing about its packs, so the reader
+/// keeps the one in use.
+#[test]
+fn a_rescan_the_card_does_not_answer_keeps_the_packs() {
+    let card = two_packs();
+    let mut device = reading_in(&card, 1);
+    for reads in 0..40 {
+        card.disk.refuse_read_in(Some(reads));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        card.disk.refuse_read_in(None);
+        assert_eq!(device.app.font_packs(), 2, "read {reads}");
+        assert_eq!(device.app.font_family, FontFamily::Custom, "read {reads}");
+        assert_eq!(device.app.font_pack, 1, "read {reads}");
+    }
+    // The folder answers and the packs in it do not.
+    card.disk.refuse_reads_with_magic(Some(*FONT_PACK_MAGIC));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_reads_with_magic(None);
+    assert_eq!(device.app.font_packs(), 2);
+    card.disk.refuse_next_reads(u32::MAX);
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    card.disk.refuse_next_reads(0);
+    assert_eq!(device.app.font_packs(), 2);
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+}
+
+/// One refused read at boot hides no pack. It costs the reader a saved pack
+/// only where it costs them a built-in typeface too, in the state file.
+#[test]
+fn a_boot_that_misses_one_read_lists_every_pack() {
+    let boots_that_lose = |family, pack| {
+        let card = two_packs();
+        let mut device = Device::wake(&card);
+        device.app.font_family = family;
+        device.app.font_pack = pack;
+        open_book(&mut device);
+        device.sleep();
+        let mut lost = Vec::new();
+        for reads in 0..60 {
+            card.disk.refuse_read_in(Some(reads));
+            let device = Device::wake(&card);
+            card.disk.refuse_read_in(None);
+            assert_eq!(device.app.font_packs(), 2, "read {reads}");
+            if (device.app.font_family, device.app.font_pack) != (family, pack) {
+                lost.push(reads);
+            }
+        }
+        lost
+    };
+    assert_eq!(
+        boots_that_lose(FontFamily::Custom, 1),
+        boots_that_lose(FontFamily::Merriweather, 0)
+    );
+}
+
+/// The chapter list is up when the pack goes. Backing out of it returns to
+/// the reader's place, not to the old page number in the new typeface.
+/// Choosing the chapter being read still goes to where it starts.
+#[test]
+fn a_rescan_under_the_chapter_list_keeps_the_place() {
+    for (leave, at_start) in [(Button::Back, false), (Button::Confirm, true)] {
+        let card = numbered_words();
+        let mut device = reading_in(&card, 0);
+        device.turn(40);
+        let left_at = word_numbers(&device)[0];
+        // The first press shows the key sheet, the second acts on it.
+        device.press(Button::Confirm);
+        device.press(Button::Confirm);
+        assert_eq!(device.app.view, AppView::Chapters);
+        card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        assert_eq!(device.app.font_family, FontFamily::Literata);
+        device.press(leave);
+        device.settle();
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.store.type_settings(), device.app.type_settings());
+        let page = word_numbers(&device);
+        let expected = if at_start { 0 } else { left_at };
+        assert!(
+            page.contains(&expected),
+            "{leave:?}: {expected} not in {page:?}"
+        );
+    }
+}
+
+/// A chapter chosen after the pack went starts on another page in Literata
+/// than it did in the pack, whether or not it is the one being read.
+#[test]
+fn a_chapter_chosen_after_its_pack_went_opens_where_it_starts() {
+    const WORDS: usize = 4800;
+    for other in [false, true] {
+        let bodies: Vec<(String, String)> = (0..3)
+            .map(|chapter| {
+                let text = numbered_paragraphs(chapter * WORDS, WORDS);
+                (format!("ch{chapter}.xhtml"), text)
+            })
+            .collect();
+        let chapters: Vec<(&str, &str)> = bodies
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        let card = two_packs();
+        card.delete(&format!("BOOKS/{BOOK}"));
+        card.put(
+            &format!("BOOKS/{BOOK}"),
+            &epub_with_files("Packs", &chapters, &[], 17),
+        );
+        let mut device = reading_in(&card, 0);
+        while word_numbers(&device)[0] < 2 * WORDS as u32 {
+            device.turn(1);
+        }
+        let start_in_the_pack = device.app.page;
+        device.turn(if other { 0 } else { 3 });
+        if other {
+            while word_numbers(&device)[0] >= 2 * WORDS as u32 {
+                device.press(Button::Previous);
+            }
+        }
+        device.press(Button::Confirm);
+        device.press(Button::Confirm);
+        assert_eq!(device.app.view, AppView::Chapters);
+        if other {
+            device.press(Button::Next);
+        }
+        assert_eq!(device.app.selection, 2);
+        card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        device.press(Button::Confirm);
+        assert_eq!(device.app.view, AppView::Reading, "other: {other}");
+        assert_eq!(device.app.font_family, FontFamily::Literata);
+        assert_eq!(word_numbers(&device)[0], 2 * WORDS as u32, "other: {other}");
+        assert_ne!(
+            device.app.page, start_in_the_pack,
+            "the page numbers differ"
+        );
+    }
+}
+
+/// An extend sent before the app hears of a rescan asks for a page counted in
+/// the lost pack. It does not load that number from another pack.
+#[test]
+fn an_extend_behind_a_rescan_does_not_load_from_the_pack_that_took_the_place() {
+    let card = numbered_words();
+    let mut device = reading_in(&card, 0);
+    device.turn(4);
+    let reading = device.app;
+    while device.app.view != AppView::Home {
+        device.press(Button::Back);
+    }
+    card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert!(device.store.layout_pack_lost());
+    let request = device.host.latest_request;
+    let index = app_core::ReaderSource::from_book_id(reading.book_id)
+        .sd_index()
+        .expect("a book on the card");
+    device.send(app_core::extend_section_command(&reading, index, request));
+    device.run_queued();
+    assert!(device.store.layout_pack_lost(), "no layout was adopted");
 }
 
 #[test]

@@ -3139,11 +3139,21 @@ impl FontPackBatch {
     }
 }
 
-/// List the font packs on the card into `packs`, in file name order, and
-/// return how many there are. Only each file's header is read. A file that
-/// is not a whole pack is passed over, and so is a second copy of a pack.
+/// What [`scan_font_packs`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontPackScan {
+    pub count: usize,
+    /// The card would not read the header of a file, which was passed over.
+    pub unread: bool,
+}
+
+/// List the font packs on the card into `packs`, in file name order. Only
+/// each file's header is read. A file that is not a whole pack is passed
+/// over, and so is a second copy of a pack. `Err` when the card would not
+/// say what the folder holds, which is not the same as holding no packs.
 /// Each walk of the folder takes the next names in order, so files that are
 /// not packs, such as the sidecars a Mac leaves, cost walks but hide nothing.
+#[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.
 pub fn scan_font_packs<
     D,
     T,
@@ -3153,19 +3163,27 @@ pub fn scan_font_packs<
 >(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     packs: &mut [FontPackEntry; MAX_FONT_PACKS],
-) -> usize
+) -> Result<FontPackScan, ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     use core::fmt::Write;
-    let Ok(cache_root) = root.open_dir(CACHE_ROOT_DIR) else {
-        return 0;
+    use embedded_sdmmc::Error::{NotFound, OpenedFileAsDir};
+    let mut scan = FontPackScan {
+        count: 0,
+        unread: false,
     };
-    let Ok(fonts) = cache_root.open_dir(FONT_PACK_DIR) else {
-        return 0;
+    let cache_root = match root.open_dir(CACHE_ROOT_DIR) {
+        Ok(dir) => dir,
+        Err(NotFound | OpenedFileAsDir) => return Ok(scan),
+        Err(_) => return Err(()),
     };
-    let mut count = 0;
+    let fonts = match cache_root.open_dir(FONT_PACK_DIR) {
+        Ok(dir) => dir,
+        Err(NotFound | OpenedFileAsDir) => return Ok(scan),
+        Err(_) => return Err(()),
+    };
     let mut after = None;
     loop {
         let mut batch = FontPackBatch::after(after);
@@ -3179,26 +3197,31 @@ where
             ControlFlow::Continue(())
         });
         if walked.is_err() {
-            break;
+            return Err(());
         }
         for file in batch.files() {
-            let Some(header) = read_font_pack_header(&fonts, file.as_str()) else {
-                continue;
+            let header = match read_font_pack_header(&fonts, file.as_str()) {
+                Ok(Some(header)) => header,
+                Ok(None) => continue,
+                Err(()) => {
+                    scan.unread = true;
+                    continue;
+                }
             };
             if header.identity == 0
-                || packs[..count]
+                || packs[..scan.count]
                     .iter()
                     .any(|known| known.identity == header.identity)
             {
                 continue;
             }
-            packs[count] = FontPackEntry {
+            packs[scan.count] = FontPackEntry {
                 identity: header.identity,
                 file: *file,
             };
-            count += 1;
-            if count == packs.len() {
-                return count;
+            scan.count += 1;
+            if scan.count == packs.len() {
+                return Ok(scan);
             }
         }
         if !batch.is_full() {
@@ -3206,10 +3229,11 @@ where
         }
         after = batch.files().last().copied();
     }
-    count
+    Ok(scan)
 }
 
-/// The header of a pack file, when the file is as long as it says.
+/// The header of a pack file, when the file is as long as it says. `Err`
+/// when the card would not read it.
 fn read_font_pack_header<
     D,
     T,
@@ -3219,12 +3243,14 @@ fn read_font_pack_header<
 >(
     fonts: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     name: &str,
-) -> Option<FontPackHeader>
+) -> Result<Option<FontPackHeader>, ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let file = fonts.open_file_in_dir(name, Mode::ReadOnly).ok()?;
+    let file = fonts
+        .open_file_in_dir(name, Mode::ReadOnly)
+        .map_err(|_| ())?;
     read_open_font_pack_header(&file)
 }
 
@@ -3236,17 +3262,18 @@ fn read_open_font_pack_header<
     const MAX_VOLUMES: usize,
 >(
     file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-) -> Option<FontPackHeader>
+) -> Result<Option<FontPackHeader>, ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
-    if file.read(&mut header_bytes).ok()? != FONT_PACK_HEADER_BYTES {
-        return None;
+    if file.read(&mut header_bytes).map_err(|_| ())? != FONT_PACK_HEADER_BYTES {
+        return Ok(None);
     }
-    let header = FontPackHeader::decode(&header_bytes).ok()?;
-    (file.length() == header.total_len).then_some(header)
+    Ok(FontPackHeader::decode(&header_bytes)
+        .ok()
+        .filter(|header| file.length() == header.total_len))
 }
 
 /// Make the faces of the layout's pack resident, when the layout is set in
@@ -3326,7 +3353,7 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let header = read_open_font_pack_header(file)?;
+    let header = read_open_font_pack_header(file).ok()??;
     if header.identity != identity {
         return None;
     }
@@ -3366,7 +3393,7 @@ where
     let cache_root = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let fonts = cache_root.open_dir(FONT_PACK_DIR).ok()?;
     let file = fonts.open_file_in_dir(name, Mode::ReadOnly).ok()?;
-    let header = read_open_font_pack_header(&file)?;
+    let header = read_open_font_pack_header(&file).ok()??;
     if header.identity != identity {
         return None;
     }
@@ -3402,7 +3429,7 @@ where
     let cache_root = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let fonts = cache_root.open_dir(FONT_PACK_DIR).ok()?;
     let file = fonts.open_file_in_dir(name, Mode::ReadOnly).ok()?;
-    let header = read_open_font_pack_header(&file)?;
+    let header = read_open_font_pack_header(&file).ok()??;
     if header.identity != identity {
         return None;
     }
