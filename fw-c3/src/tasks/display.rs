@@ -144,6 +144,7 @@ pub async fn run(
     static FONT_METRICS: ConstStaticCell<crate::custom_font::MetricCache> =
         ConstStaticCell::new(crate::custom_font::MetricCache::new());
     let font_metrics = FONT_METRICS.take();
+    let mut font_glyphs = crate::views::GlyphStore::take();
 
     // No panel init here: the init guard in the loop's render and Sleep arms
     // (fresh planner: screen off, no last request) owns the boot init, as it
@@ -236,6 +237,7 @@ pub async fn run(
         // An unrelated queued command, such as StageNext or SetFrontlight,
         // cannot replace the sleep frame. Drain DISPLAY_COMMANDS first so a
         // queued Render/Sleep supersedes any held restore before it paints.
+        let mut idle_pending = false;
         let (incoming, is_stage, is_restore) = if let Some(req) = DISPLAY_COMMANDS
             .is_empty()
             .then(|| held_restore.take_for_render())
@@ -248,7 +250,8 @@ pub async fn run(
                 true,
             )
         } else {
-            let stage_due = next_page.due(due.is_some());
+            idle_pending = due.is_some();
+            let stage_due = next_page.due(idle_pending);
             // Release the display boot hold only during the command/background
             // scheduler wait. Reacquire before any SPI, panel or SD work.
             crate::light_sleep::release(crate::light_sleep::Hold::Display);
@@ -291,12 +294,28 @@ pub async fn run(
             res
         };
         if is_stage {
+            // The page is drawn with the progress rule its render will show.
+            let percent = next_page
+                .book()
+                .and_then(|book| storage_task.build_progress(book))
+                .map(proto::progress::JobProgress::percent);
             if !next_page
                 .stage(
                     &mut epd,
+                    &mut sd_cs,
                     fb,
-                    sd_library,
-                    refresh_planner.screen_on() && prev_prestaged && !sync_session.active(),
+                    crate::views::Fonts {
+                        metrics: &mut *font_metrics,
+                        glyphs: &mut font_glyphs,
+                    },
+                    crate::next_page::StageNow {
+                        store: sd_library,
+                        panel_ready: refresh_planner.screen_on()
+                            && prev_prestaged
+                            && !sync_session.active(),
+                        idle_pending,
+                        percent,
+                    },
                 )
                 .await
             {
@@ -340,7 +359,11 @@ pub async fn run(
                         font_metrics,
                         refresh_planner.last_request(),
                     );
-                    next_page.idle_ran(sd_library);
+                    let percent = next_page
+                        .book()
+                        .and_then(|book| storage_task.build_progress(book))
+                        .map(proto::progress::JobProgress::percent);
+                    next_page.idle_ran(sd_library, percent);
                 }
                 // The branch is pending with nothing owed.
                 None => {}
@@ -444,7 +467,10 @@ pub async fn run(
                         fb,
                         request,
                         sd_library,
-                        font_metrics,
+                        crate::views::Fonts {
+                            metrics: &mut *font_metrics,
+                            glyphs: &mut font_glyphs,
+                        },
                         &mut storage_task.epub_scratch,
                         shows_images,
                     )
@@ -459,7 +485,10 @@ pub async fn run(
                             fb,
                             request,
                             sd_library,
-                            font_metrics,
+                            crate::views::Fonts {
+                                metrics: &mut *font_metrics,
+                                glyphs: &mut font_glyphs,
+                            },
                         );
                     }
                 }
@@ -634,7 +663,18 @@ pub async fn run(
                     // Draw the staged page again from scratch and compare.
                     #[cfg(feature = "bench-selftest")]
                     if staged {
-                        crate::next_page::check_staged(fb, prev_fb, request, sd_library);
+                        crate::next_page::check_staged(
+                            &mut epd,
+                            &mut sd_cs,
+                            fb,
+                            prev_fb,
+                            request,
+                            sd_library,
+                            crate::views::Fonts {
+                                metrics: &mut *font_metrics,
+                                glyphs: &mut font_glyphs,
+                            },
+                        );
                     }
                     // Emitted here, at the settle, and not after the prestage
                     // below. This timestamp is what the bench pairs each input
@@ -1538,7 +1578,7 @@ fn render_reader_from_card(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    fonts: crate::views::Fonts<'_>,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     shows_images: bool,
 ) -> bool {
@@ -1548,36 +1588,35 @@ fn render_reader_from_card(
     let custom = request.font_family == display::font::FontFamily::Custom
         && !display::font::builtin_custom_available()
         && sd_library.custom_font_available();
-    let Some(scratch) = epub_scratch.as_deref_mut().filter(|_| shows_images) else {
-        if !custom {
-            return false;
-        }
+    let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {
+        Some(scratch) => scratch.image_band(),
+        None if custom => &mut [][..],
+        None => return false,
+    };
+    let crate::views::Fonts { metrics, glyphs } = fonts;
+    if !custom {
+        // Only the SD face draws through the glyph cache.
         return crate::sd_session::with_root(epd, sd_cs, |root| {
+            let fonts = crate::custom_font::FontCaches {
+                metrics,
+                glyphs: None,
+            };
             crate::views::render_reader_from_root(
-                fb,
-                request,
-                sd_library,
-                font_metrics,
-                root,
-                &mut [],
-                true,
+                fb, request, sd_library, fonts, root, band, false,
             );
         })
         .is_ok();
-    };
-    let band = scratch.image_band();
-    crate::sd_session::with_root(epd, sd_cs, |root| {
-        crate::views::render_reader_from_root(
-            fb,
-            request,
-            sd_library,
-            font_metrics,
-            root,
-            band,
-            custom,
-        );
+    }
+    glyphs.with(|glyphs| {
+        crate::sd_session::with_root(epd, sd_cs, |root| {
+            let fonts = crate::custom_font::FontCaches {
+                metrics,
+                glyphs: Some(glyphs),
+            };
+            crate::views::render_reader_from_root(fb, request, sd_library, fonts, root, band, true);
+        })
+        .is_ok()
     })
-    .is_ok()
 }
 
 #[inline(never)]
@@ -1587,16 +1626,15 @@ fn render_settings_custom_preview_from_card(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    fonts: crate::views::Fonts<'_>,
 ) {
-    let _ = crate::sd_session::with_root(epd, sd_cs, |root| {
-        crate::views::overlay_settings_custom_preview_from_root(
-            fb,
-            request,
-            sd_library,
-            font_metrics,
-            root,
-        );
+    let crate::views::Fonts { metrics, glyphs } = fonts;
+    glyphs.with(|glyphs| {
+        let _ = crate::sd_session::with_root(epd, sd_cs, |root| {
+            crate::views::overlay_settings_custom_preview_from_root(
+                fb, request, sd_library, metrics, glyphs, root,
+            );
+        });
     });
 }
 

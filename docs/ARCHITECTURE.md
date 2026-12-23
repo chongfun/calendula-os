@@ -785,48 +785,87 @@ flight.
 
 The display task (`fw_c3::next_page`) stages the page when it belongs to the
 loaded book, is resident in the store in the layout the request names, and
-draws from RAM: no images on it and not the custom face from the card, both
-of which draw inside an SD session. It draws the page into the framebuffer,
-the frame on screen staying in the previous-frame buffer and plane, and
-writes it to the panel's new-frame plane. When the press's render arrives for
+has no images on it. A page with images draws through the image band inside
+an SD session and is left to its own render. It draws the page into the
+framebuffer, the frame on screen staying in the previous-frame buffer and
+plane, and writes it to the panel's new-frame plane.
+
+A page set in a typeface from an SD font pack is staged too. Its glyphs come
+from the card, so the display task, which owns the card's bus, opens an SD
+session for the draw and holds the light-sleep inhibitor until it ends. The
+session checks `BUTTON_PRESSES` across card acquisition, warm-to-cold retry,
+volume/root open, and font-file lookup before reaching the per-line and
+per-chunk checks inside the draw (`fw_c3::sd_session::with_root_while`,
+`storage::views::render_reader_from_root_while`). If the pack cannot draw
+the page, nothing is staged and the press's render falls back to the
+built-in face. On the X4 the glyph bitmaps one page read stay in a
+3 KiB cache (`fw_c3::views::GlyphStore`) for the next page. The X3 has no
+static RAM for that, so its cache lasts one draw on the stack and every page
+reads its glyphs again. When the press's render arrives for
 the same frame, the task skips the draw and the plane write and starts the
 refresh (`display_flush::flush_staged`). Full and FastClean refreshes write
 the previous-frame plane from the framebuffer as always, and it holds the
 staged page, so every mode works.
 
 The render has to match the staged frame. That means an equal
-`ReadingPageKey` (book, page, orientation, type settings, and background
-build `footer_percent`, the only request fields a reading page reads; the rest
-carry the press's own sample and differ every time) and an equal 64-bit
-fingerprint of the whole reader store (`ReaderStore::fingerprint`). The
-fingerprint is a Murmur-style hash of every store field, derived through
-`Hash` so that a new field is covered once it compiles. It is taken when the
-page is staged and again when the render arrives, after that render's own
-window loads. Any store change in between,
-from idle preparation, an image decode, a catalog or chapter load, a
-relayout, or another book, makes the staged page a miss, and the render draws
-as before. Nothing has to remember to invalidate it. A change confined to one
-word of the store always changes the digest; wider changes collide with odds
-near 2^-64. The framebuffer and the new-frame plane are otherwise written
-only by renders, the loading plate, and the sleep screen, and each of them
-drops the staged page.
+`ReadingPageKey` (book, page, orientation, type settings, image mode, and
+background build `footer_percent`, the only request fields a reading page
+reads; the rest carry the press's own sample and differ every time) and an
+equal 64-bit digest of what the page reads from the reader store
+(`ReaderStore::page_fingerprint`). The digest is taken when the page is
+staged and again when the render arrives, after that render's own window
+loads. It covers what decides that the page is drawn at all (the loaded
+book, its status, the layout, whether the text buffer holds the contents
+list), what sends the draw to the card (the image mode, whether the book has
+images, the font pack and its faces), the resident section's start and
+length, the page's position in its chapter for the counter, the page's
+own record with the records, styles, paragraph flags and text of its blocks,
+and whether the preceding block suppresses the page's opening indent.
+A relayout, another book, a section load, or a change to the page itself
+makes the staged page a miss, and the render draws the page itself. The
+framebuffer and the new-frame plane are otherwise written only by renders,
+the loading plate, and the sleep screen, and each of them drops the staged
+page.
+
+The digest lists its inputs by hand, so a page draw that starts reading
+another store field has to add it. Three checks guard that. A unit test in
+`reader-cache` changes each input and requires the digest to move. Scenarios
+in `storage/tests/stage_digest_scenarios.rs` draw pages ahead, run page
+turns, a contents visit, another book and a background build, and fail when
+a frame changes under an unchanged digest. They also check that the body
+draw does not ask for a block outside the page's own record. Bench-serial builds
+keep the runtime check described below. The whole-store digest
+(`ReaderStore::fingerprint`, derived through `Hash` over every field) stays
+as the contrast those tests measure against.
+
+The digest leaves out what a page does not read. A background build of later chapters changes the book index, the page total
+and the chapter map on every step, and a page staged in an earlier chapter
+stays good through all of them. The page counter draws a progress rule for
+the build, so the display task draws the staged page with the progress its
+render would show and keeps that value in the staged key.
 
 Staging doesn't hold up a press. It starts only when no command is queued,
 and gives way to any press counted since the prediction: the draw checks
 before each line and the plane write before each band, so a press is handled
-within a line's draw, one band's transfer, or one store fingerprint of when
-it would have been otherwise. The input task runs at interrupt priority, so
-the count moves even while the draw holds the thread executor. Idle
-preparation changes the store, so after each idle step the staged page is
-checked against it and dropped if the store moved. A press during
-preparation then finds nothing staged and pays nothing for the check. The
-page is drawn again once preparation has nothing left to do, not after every
-step. Sleep drops it, and a sync session stages nothing.
+within a line's draw, one band's transfer, or one page digest of when
+it would have been otherwise. A page in an SD typeface also checks before
+each glyph it reads from the card, and a press that stops it waits for that
+one read and for the SD session to close. The input task runs at interrupt priority, so
+the count moves even while the draw holds the thread executor. After
+each idle preparation step the staged page is checked. It is kept when its
+digest and the build progress are both unchanged. When only the progress
+moved, the page is drawn again at once with the new rule. When the step
+changed the page itself, the page waits until preparation has nothing left
+to do, since the next step could undo the draw. A page that cannot be drawn
+ahead yet waits in the same way. A press during preparation finds either a
+good page or nothing, and pays nothing for a check that would fail. Sleep
+drops the page, and a sync session stages nothing. The bookkeeping is
+`fw_common::stage::StageState`, which host tests cover.
 
 A turn to a staged page logs `staged=true stage=hit` in its `bench: render`
 line; `layout_ms` is then only the check and `flush_ms` holds no plane write.
 A miss says why (`none`, `other_page`, `store_changed`). Staging logs
-`bench: stage`, with what the draw, one fingerprint (`digest_us`), and the
+`bench: stage`, with what the draw, one page digest (`digest_us`), and the
 plane write took (`bw_ms`). Bench-serial builds draw every staged page again
 once it is shown and log `bench: stage_check match=...`. Both panels stage;
 the X3's path has run only against the emulator's model so far.

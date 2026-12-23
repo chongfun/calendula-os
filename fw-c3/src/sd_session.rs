@@ -294,7 +294,13 @@ impl storage::card::Card for FwCard<'_> {
         &mut self,
         f: impl for<'a> FnOnce(&SdRoot<'a>, &mut dyn ProgressSink) -> R,
     ) -> Result<R, SdSessionError> {
-        with_session(self.epd, self.sd_cs, reborrow(&mut self.painter), f)
+        with_session(
+            self.epd,
+            self.sd_cs,
+            reborrow(&mut self.painter),
+            &|| true,
+            f,
+        )
     }
 }
 
@@ -377,12 +383,31 @@ fn forget_card_warmth() {
     WARM_CARD_CODE.store(WARM_CARD_NONE, Ordering::Relaxed);
 }
 
+enum SessionAttempt<R> {
+    Done(R),
+    Cancelled,
+    Err(SdSessionError),
+}
+
 pub(crate) fn with_root<R>(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
     f: impl for<'a> FnOnce(&SdRoot<'a>) -> R,
 ) -> Result<R, SdSessionError> {
-    with_session(epd, sd_cs, None, |root, _| f(root))
+    with_session(epd, sd_cs, None, &|| true, |root, _| f(root))
+}
+
+/// [`with_root`] for speculative card work: checks `go_on` before taking the
+/// bus, across warm-to-cold retry, and before opening the volume, root, and
+/// callback. Cancellation preserves remembered card warmth and skips cold
+/// retry while still restoring the panel's SPI clock.
+pub(crate) fn with_root_while<R>(
+    epd: &mut Epd,
+    sd_cs: &mut Output<'static>,
+    go_on: &dyn Fn() -> bool,
+    f: impl for<'a> FnOnce(&SdRoot<'a>) -> R,
+) -> Result<R, SdSessionError> {
+    with_session(epd, sd_cs, None, go_on, |root, _| f(root))
 }
 
 /// Kept out of line: the VolumeManager/SdCard session state is multi-KB
@@ -392,8 +417,12 @@ fn with_session<R>(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
     mut painter: Option<&mut dyn SessionPainter>,
+    go_on: &dyn Fn() -> bool,
     f: impl for<'a> FnOnce(&SdRoot<'a>, &mut dyn ProgressSink) -> R,
 ) -> Result<R, SdSessionError> {
+    if !go_on() {
+        return Err(SdSessionError::CardInit);
+    }
     epd.deselect_display();
     sd_cs.set_high();
     esp_println::println!(
@@ -404,22 +433,34 @@ fn with_session<R>(
     // The callback is consumed only once the root dir is open, so a warm
     // acquire that bails before then leaves it intact for the cold retry.
     let mut pending = Some(f);
+    let mut cancelled = false;
     let mut result = Err(SdSessionError::CardInit);
     if let Some(card_type) = remembered_card_type() {
-        result = run_sd_session(
+        match run_sd_session(
             epd,
             sd_cs,
             Some(card_type),
             reborrow(&mut painter),
+            go_on,
             &mut pending,
-        );
-        if result.is_err() {
-            esp_println::println!("sd: warm reuse failed, cold retry");
-            forget_card_warmth();
+        ) {
+            SessionAttempt::Done(value) => result = Ok(value),
+            SessionAttempt::Cancelled => cancelled = true,
+            SessionAttempt::Err(err) => {
+                result = Err(err);
+                esp_println::println!("sd: warm reuse failed, cold retry");
+                forget_card_warmth();
+            }
         }
     }
-    if pending.is_some() {
-        result = run_sd_session(epd, sd_cs, None, painter, &mut pending);
+    if !cancelled && pending.is_some() && go_on() {
+        match run_sd_session(epd, sd_cs, None, painter, go_on, &mut pending) {
+            SessionAttempt::Done(value) => result = Ok(value),
+            SessionAttempt::Cancelled | SessionAttempt::Err(SdSessionError::CardInit) => {
+                result = Err(SdSessionError::CardInit);
+            }
+            SessionAttempt::Err(err) => result = Err(err),
+        }
     }
 
     esp_println::println!("sd: session exit");
@@ -453,11 +494,15 @@ fn run_sd_session<R, F>(
     sd_cs: &mut Output<'static>,
     assume_init: Option<CardType>,
     painter: Option<&mut dyn SessionPainter>,
+    go_on: &dyn Fn() -> bool,
     f: &mut Option<F>,
-) -> Result<R, SdSessionError>
+) -> SessionAttempt<R>
 where
     F: for<'a> FnOnce(&SdRoot<'a>, &mut dyn ProgressSink) -> R,
 {
+    if !go_on() {
+        return SessionAttempt::Cancelled;
+    }
     // Identification phase: 400 kHz with at least 74 wake clocks while no
     // chip select is asserted, per the SD spec and embedded-sdmmc's docs.
     // Harmless for an already-initialised card (it ignores the bus while
@@ -487,9 +532,12 @@ where
             unsafe { card.mark_card_as_init(card_type) };
         }
         None => {
+            if !go_on() {
+                return SessionAttempt::Cancelled;
+            }
             esp_println::println!("sd: card probe");
             if card.num_bytes().is_err() {
-                return Err(SdSessionError::CardInit);
+                return SessionAttempt::Err(SdSessionError::CardInit);
             }
             esp_println::println!("sd: card ready");
             if let Some(card_type) = card.get_card_type() {
@@ -498,6 +546,9 @@ where
         }
     }
 
+    if !go_on() {
+        return SessionAttempt::Cancelled;
+    }
     // Card acquired: switch to the in-spec data rate for the rest of the
     // session.
     card.spi(|device| {
@@ -514,9 +565,18 @@ where
         Ok(volume) => {
             esp_println::println!("sd: volume open");
             let raw_volume = volume.to_raw_volume();
+            if !go_on() {
+                let _ = volume_mgr.close_volume(raw_volume);
+                return SessionAttempt::Cancelled;
+            }
             if let Ok(raw_root) = volume_mgr.open_root_dir(raw_volume) {
                 esp_println::println!("sd: root open");
                 let root = Directory::new(raw_root, &volume_mgr);
+                if !go_on() {
+                    drop(root);
+                    let _ = volume_mgr.close_volume(raw_volume);
+                    return SessionAttempt::Cancelled;
+                }
                 let callback = f.take().expect("sd session callback present");
                 let value = match painter {
                     Some(painter) => callback(
@@ -531,13 +591,13 @@ where
                 esp_println::println!("sd: root callback done");
                 drop(root);
                 let _ = volume_mgr.close_volume(raw_volume);
-                Ok(value)
+                SessionAttempt::Done(value)
             } else {
                 let _ = volume_mgr.close_volume(raw_volume);
-                Err(SdSessionError::Root)
+                SessionAttempt::Err(SdSessionError::Root)
             }
         }
-        Err(_) => Err(SdSessionError::Volume),
+        Err(_) => SessionAttempt::Err(SdSessionError::Volume),
     };
     result
 }

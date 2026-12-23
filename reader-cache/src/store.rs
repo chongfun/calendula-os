@@ -537,9 +537,9 @@ impl core::hash::Hasher for StoreHasher {
     }
 }
 
-/// Hashing it whole is what lets the display task trust a page it drew
-/// ahead of a press (see [`ReaderStore::fingerprint`]); every field must be
-/// `Hash`, so a new one is covered as soon as it compiles.
+/// Every field is `Hash`, so [`ReaderStore::fingerprint`] covers a new one
+/// as soon as it compiles. The display task trusts a page it drew ahead of
+/// a press by [`ReaderStore::page_fingerprint`], which lists its inputs.
 #[derive(Hash)]
 pub struct ReaderStore {
     pub status: LibraryScanStatus,
@@ -678,6 +678,7 @@ pub struct ReaderStore {
     /// this layout's orientation (see [`ImageNote`]).
     image_note: ImageNote,
     pub(crate) layout_bound_unmet: bool,
+    pub(crate) kerning_degraded: bool,
     pub book_sections: SectionTable,
     pub(crate) toc_text: [u8; MAX_SD_TOC_TEXT_BYTES],
     pub(crate) toc_text_len: usize,
@@ -853,6 +854,7 @@ impl ReaderStore {
             book_has_images: false,
             image_note: ImageNote::NOTHING,
             layout_bound_unmet: false,
+            kerning_degraded: false,
             book_sections: SectionTable::new(),
             toc_text: [0; MAX_SD_TOC_TEXT_BYTES],
             toc_text_len: 0,
@@ -939,6 +941,85 @@ impl ReaderStore {
         core::hash::Hasher::finish(&hasher)
     }
 
+    /// A 64-bit digest of what a reading page with no overlay reads from the
+    /// store to draw `global_page`. For a page the store could draw ahead
+    /// when one digest was taken, an equal digest later means the same frame.
+    /// The inputs are listed by hand: a draw that reads a new field adds it.
+    pub fn page_fingerprint(&self, global_page: u32) -> u64 {
+        use core::hash::Hash;
+        let mut hasher = StoreHasher(STORE_HASH_SEED);
+        // What decides that the page is drawn, and not a plate or an error.
+        self.loaded_index.hash(&mut hasher);
+        self.loaded_handle.hash(&mut hasher);
+        self.reader_status.hash(&mut hasher);
+        self.type_settings.hash(&mut hasher);
+        self.portrait.hash(&mut hasher);
+        self.text_holds_toc.hash(&mut hasher);
+        self.section_partial.hash(&mut hasher);
+        // What sends the draw to the card: images that are shown, and the
+        // SD typeface with the faces it draws from.
+        self.image_mode.hash(&mut hasher);
+        self.book_has_images.hash(&mut hasher);
+        self.custom_font_available.hash(&mut hasher);
+        self.custom_font_identity.hash(&mut hasher);
+        self.custom_font_faces[..self.custom_font_face_count.min(MAX_CUSTOM_FONT_FACES)]
+            .hash(&mut hasher);
+        // The resident window and the page counter's chapter position.
+        self.current_section_start_page.hash(&mut hasher);
+        self.current_section_page_count.hash(&mut hasher);
+        self.page_count.hash(&mut hasher);
+        self.chapter_page_position(global_page).hash(&mut hasher);
+        // The page record as `ReaderPagePlan` picks it. The book's page
+        // total enters only where it clamps the page asked for.
+        let total = if self.book_total_pages > 0 {
+            self.book_total_pages
+        } else {
+            self.page_count as u32
+        };
+        let local = self.local_page_for_global(global_page.min(total.saturating_sub(1)));
+        local.hash(&mut hasher);
+        let Some(page) = self.pages[..self.page_count.min(MAX_READER_PAGES)].get(local) else {
+            // A page past the records is laid out from the blocks, any of
+            // which can then move it, under the book's page total.
+            self.book_total_pages.hash(&mut hasher);
+            self.block_count.hash(&mut hasher);
+            for index in 0..self.block_count.min(MAX_READER_BLOCKS) {
+                self.hash_block(index, &mut hasher);
+            }
+            return core::hash::Hasher::finish(&hasher);
+        };
+        page.hash(&mut hasher);
+        let suppress_opening_indent = page.first_block > 0
+            && ui::reading::suppresses_following_indent(self, usize::from(page.first_block) - 1);
+        suppress_opening_indent.hash(&mut hasher);
+        for offset in 0..usize::from(page.block_count) {
+            // The draw stops at the first block outside the live range.
+            if !self.hash_block(usize::from(page.first_block) + offset, &mut hasher) {
+                break;
+            }
+        }
+        core::hash::Hasher::finish(&hasher)
+    }
+
+    /// Everything the page draw reads of block `index`, through the
+    /// accessors it reads them by. False for a block outside the live range.
+    /// The draw reads nothing else about such a block.
+    fn hash_block(&self, index: usize, hasher: &mut StoreHasher) -> bool {
+        use core::hash::Hash;
+        use ui::reading::ReadingBlocks;
+        let record = self.block(index);
+        record.hash(hasher);
+        if record.is_none() {
+            return false;
+        }
+        self.block_style(index).hash(hasher);
+        self.page_break_before(index).hash(hasher);
+        self.paragraph_end(index).hash(hasher);
+        self.paragraph_start(index).hash(hasher);
+        ReaderStore::block_text(self, index).hash(hasher);
+        true
+    }
+
     pub fn set_custom_font(
         &mut self,
         name: Option<&str>,
@@ -972,9 +1053,12 @@ impl ReaderStore {
         self.custom_font_name.as_str()
     }
 
+    /// The key of stored pagination and the font caches for the pack in
+    /// use: `ui::custom_font::layout_identity` of the pack's identity, which
+    /// moves when an SD face is measured differently. Zero without a pack.
     pub fn custom_font_identity(&self) -> u64 {
         if self.custom_font_available {
-            self.custom_font_identity
+            ui::custom_font::layout_identity(self.custom_font_identity)
         } else {
             0
         }
@@ -2787,6 +2871,18 @@ impl ReaderStore {
 
     pub fn set_layout_bound_unmet(&mut self, unmet: bool) {
         self.layout_bound_unmet = unmet;
+    }
+
+    /// `true` when an SD-font kerning table could not be opened or read
+    /// during the current build. Publishers refuse to certify `BOOK.BIN` as
+    /// complete (`resume_spine == 0`) while it is set, keeping the current
+    /// open readable while forcing a clean rebuild on next open/restart.
+    pub fn kerning_degraded(&self) -> bool {
+        self.kerning_degraded
+    }
+
+    pub fn set_kerning_degraded(&mut self, degraded: bool) {
+        self.kerning_degraded = degraded;
     }
 
     pub fn advertised_page_count(&self) -> u32 {
@@ -4855,5 +4951,204 @@ mod tests {
         store.commit_book_index(10, false);
         assert!(store.chapter_start_ready);
         assert_eq!(store.book_total_pages, 10);
+    }
+
+    /// A book open on its first chapter: three pages of two lines each,
+    /// resident, in a book whose index names two chapters.
+    fn store_reading_three_pages() -> Box<ReaderStore> {
+        let mut store = Box::new(ReaderStore::new());
+        store.init_runtime_defaults();
+        for index in 0..6u32 {
+            push_line(&mut store, 0, "a line of body text", index * 20);
+        }
+        for page in 0..3u16 {
+            let record = PageRecord {
+                first_block: page * 2,
+                block_count: 2,
+            };
+            assert!(store.set_cached_page(usize::from(page), record, 0));
+        }
+        store.page_count = 3;
+        store.loaded_index = Some(0);
+        store.reader_status = BookLoadStatus::Ready;
+        store.current_section_start_page = 0;
+        store.current_section_page_count = 3;
+        store.book_total_pages = 8;
+        for (section, spine, start_page, page_count) in [(0, 0, 0, 3), (1, 1, 3, 5)] {
+            assert!(store.book_sections.push(BookV2SectionRecord {
+                logical_offset: 0,
+                section,
+                spine,
+                start_page,
+                page_count,
+                partial: false,
+            }));
+        }
+        assert!(store.covers_global_page(0, 1));
+        store
+    }
+
+    /// Every input the page draw reads moves the page's digest. Each change
+    /// here is to page 1, the page the digest is taken for, or to state the
+    /// whole page hangs on.
+    #[test]
+    fn each_input_a_page_draw_reads_moves_its_digest() {
+        type Change = (&'static str, fn(&mut ReaderStore));
+        let changes: &[Change] = &[
+            ("another book", |s| s.loaded_index = Some(1)),
+            ("another book handle", |s| s.loaded_handle = Some(1)),
+            ("no book", |s| s.loaded_index = None),
+            ("a load under way", |s| {
+                s.reader_status = BookLoadStatus::Loading
+            }),
+            ("a failed load", |s| s.reader_status = BookLoadStatus::Error),
+            ("the type size", |s| {
+                s.type_settings.size = display::font::FontSize::Large
+            }),
+            ("the typeface", |s| {
+                s.type_settings.family = display::font::FontFamily::Custom
+            }),
+            ("the margins", |s| {
+                s.type_settings.margins = display::font::Margins::Wide
+            }),
+            ("the orientation", |s| s.portrait = !s.portrait),
+            ("the contents list in the text buffer", |s| {
+                s.text_holds_toc = true
+            }),
+            ("a section still being built", |s| s.section_partial = true),
+            ("the image mode", |s| s.image_mode = 1),
+            ("a book with images", |s| s.book_has_images = true),
+            ("a font pack arriving", |s| s.custom_font_available = true),
+            ("another font pack", |s| s.custom_font_identity = 7),
+            ("a face of the pack", |s| {
+                s.custom_font_face_count = 1;
+                s.custom_font_faces[0].size_px = 22;
+            }),
+            ("where the section starts", |s| {
+                s.current_section_start_page = 1
+            }),
+            ("how many pages the section has", |s| {
+                s.current_section_page_count = 2
+            }),
+            ("how many page records are resident", |s| s.page_count = 2),
+            ("a longer chapter, for the page counter", |s| {
+                assert!(s.book_sections.push(BookV2SectionRecord {
+                    logical_offset: 0,
+                    section: 2,
+                    spine: 0,
+                    start_page: 8,
+                    page_count: 4,
+                    partial: false,
+                }));
+            }),
+            ("a book total that clamps the page", |s| {
+                s.book_total_pages = 1
+            }),
+            ("the page's first block", |s| s.pages[1].first_block = 1),
+            ("the page's block count", |s| s.pages[1].block_count = 1),
+            ("a heading before the page", |s| {
+                s.blocks[1].role = TextRole::Heading1
+            }),
+            ("a block's record", |s| s.blocks[2].line_count = 2),
+            ("a block's role", |s| s.blocks[3].role = TextRole::Heading1),
+            ("a block's alignment", |s| {
+                s.blocks[3].align = TextAlign::Center
+            }),
+            ("a block's style", |s| s.block_styles[2] = FontStyle::Italic),
+            ("a page break before a block", |s| {
+                s.block_page_break_before[3] = true
+            }),
+            ("a paragraph end", |s| {
+                s.block_paragraph_end[2] = !s.block_paragraph_end[2]
+            }),
+            ("a paragraph start", |s| {
+                s.block_paragraph_start[3] = !s.block_paragraph_start[3]
+            }),
+            ("a byte of a block's text", |s| {
+                let at = s.blocks[3].text_offset as usize;
+                s.text[at] = b'A';
+            }),
+            ("the live block range ending inside the page", |s| {
+                s.block_count = 3
+            }),
+        ];
+        let base = store_reading_three_pages();
+        let digest = base.page_fingerprint(1);
+        for (what, change) in changes {
+            let mut store = store_reading_three_pages();
+            assert_eq!(store.page_fingerprint(1), digest, "the fixture is fixed");
+            change(&mut store);
+            assert_ne!(store.page_fingerprint(1), digest, "{what}");
+        }
+    }
+
+    /// What a background build of later chapters changes leaves the digest
+    /// alone, as does everything a reading page never reads. The whole-store
+    /// digest moves for each of them.
+    #[test]
+    fn what_a_page_draw_does_not_read_leaves_its_digest_alone() {
+        type Change = (&'static str, fn(&mut ReaderStore));
+        let changes: &[Change] = &[
+            ("a later chapter built", |s| {
+                s.book_total_pages = 20;
+                assert!(s.book_sections.push(BookV2SectionRecord {
+                    logical_offset: 0,
+                    section: 2,
+                    spine: 2,
+                    start_page: 8,
+                    page_count: 12,
+                    partial: false,
+                }));
+            }),
+            ("the book index finished", |s| {
+                s.book_cache_ready = true;
+                s.book_cache_partial = false;
+            }),
+            ("a contents row's page", |s| {
+                s.toc_page[0] = 3;
+                s.toc_page_known[0] = true;
+            }),
+            ("the chapter map", |s| {
+                s.chapter_start[1] = 3;
+                s.chapter_start_ready = true;
+            }),
+            ("another page's record", |s| s.pages[2].block_count = 1),
+            ("another page's text", |s| {
+                let at = s.blocks[5].text_offset as usize;
+                s.text[at] = b'A';
+            }),
+            ("another page's block", |s| {
+                s.blocks[0].align = TextAlign::Center
+            }),
+            ("the title", |s| {
+                let _ = s.title.push_str("Title");
+            }),
+            ("the catalog", |s| s.catalog_epoch += 1),
+            ("the name of the font pack", |s| {
+                let _ = s.custom_font_name.push_str("Name");
+            }),
+            ("a degraded kerning build flag", |s| {
+                s.kerning_degraded = true
+            }),
+        ];
+        let base = store_reading_three_pages();
+        let (digest, whole) = (base.page_fingerprint(1), base.fingerprint());
+        for (what, change) in changes {
+            let mut store = store_reading_three_pages();
+            change(&mut store);
+            assert_eq!(store.page_fingerprint(1), digest, "{what}");
+            assert_ne!(store.fingerprint(), whole, "{what}");
+        }
+    }
+
+    /// Each page has its own digest, and a page outside the resident section
+    /// has one too.
+    #[test]
+    fn pages_of_one_section_digest_apart() {
+        let store = store_reading_three_pages();
+        let digests: std::vec::Vec<u64> = (0..5).map(|page| store.page_fingerprint(page)).collect();
+        for (at, digest) in digests.iter().enumerate() {
+            assert!(!digests[..at].contains(digest), "page {at}");
+        }
     }
 }

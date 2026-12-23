@@ -75,6 +75,9 @@ pub struct Disk {
     epub_archive_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
     read_failed: Rc<Cell<bool>>,
     refuse_read_in: Rc<Cell<Option<u32>>>,
+    last_refused_read: Rc<Cell<Option<(u32, u32)>>>,
+    watch_read_range: Rc<Cell<Option<(usize, usize)>>>,
+    watched_reads: Rc<Cell<u32>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic_skip: Rc<Cell<u32>>,
@@ -143,6 +146,41 @@ impl Disk {
     /// with a passing fault does. `None` disarms it.
     pub fn refuse_read_in(&self, reads: Option<u32>) {
         self.refuse_read_in.set(reads);
+        self.last_refused_read.set(None);
+    }
+
+    /// Block range `(start_block, block_count)` of the read refused by
+    /// [`Self::refuse_read_in`], if one fired since it was armed.
+    pub fn last_refused_read_blocks(&self) -> Option<(u32, u32)> {
+        self.last_refused_read.get()
+    }
+
+    /// Count block reads overlapping `range` (`[start, end)` byte offsets
+    /// into the card image). `None` disarms the watch.
+    pub fn watch_reads_in(&self, range: Option<(usize, usize)>) {
+        self.watch_read_range.set(range);
+        self.watched_reads.set(0);
+    }
+
+    /// Reads overlapping the range armed by [`Self::watch_reads_in`].
+    pub fn watched_reads(&self) -> u32 {
+        self.watched_reads.get()
+    }
+
+    /// Byte offset of the first sector-aligned contiguous occurrence of
+    /// `needle` in the card image.
+    pub fn find_aligned_bytes(&self, needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return None;
+        }
+        let bytes = self.bytes.borrow();
+        let head = &needle[..needle.len().min(BLOCK_BYTES)];
+        for start in (0..bytes.len()).step_by(BLOCK_BYTES) {
+            if bytes[start..].starts_with(head) && bytes[start..].starts_with(needle) {
+                return Some(start);
+            }
+        }
+        None
     }
 
     /// Whether the armed read refusal is still waiting for its read.
@@ -226,10 +264,19 @@ impl BlockDevice for Disk {
         match self.refuse_read_in.get() {
             Some(0) => {
                 self.refuse_read_in.set(None);
+                self.last_refused_read
+                    .set(Some((start.0, blocks.len() as u32)));
                 return Err(DiskError);
             }
             Some(n) => self.refuse_read_in.set(Some(n - 1)),
             None => {}
+        }
+        if let Some((watch_start, watch_end)) = self.watch_read_range.get() {
+            let read_start = start.0 as usize * BLOCK_BYTES;
+            let read_end = read_start + blocks.len() * BLOCK_BYTES;
+            if read_start < watch_end && read_end > watch_start {
+                self.watched_reads.set(self.watched_reads.get() + 1);
+            }
         }
         let bytes = self.bytes.borrow();
         for (i, block) in blocks.iter_mut().enumerate() {
@@ -384,6 +431,9 @@ impl Card {
                 epub_archive_ranges: Rc::default(),
                 read_failed: Rc::new(Cell::new(false)),
                 refuse_read_in: Rc::new(Cell::new(None)),
+                last_refused_read: Rc::new(Cell::new(None)),
+                watch_read_range: Rc::new(Cell::new(None)),
+                watched_reads: Rc::new(Cell::new(0)),
                 refuse_write_magic: Rc::new(Cell::new(None)),
                 refuse_read_magic: Rc::new(Cell::new(None)),
                 refuse_read_magic_skip: Rc::new(Cell::new(0)),

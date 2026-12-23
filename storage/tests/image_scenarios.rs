@@ -1606,3 +1606,33 @@ fn illustrated_pages_keep_their_pictures_after_catalog_reordering() {
         "illustrated page must still draw its decoded picture after catalog reordering"
     );
 }
+
+/// A page with a picture draws from the card through the image band, which
+/// staging does not hold, so it is left to its own render. The text pages
+/// around it are staged.
+#[test]
+fn a_page_with_images_is_not_drawn_ahead() {
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &picture_book());
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    let (mut with_images, mut text_only) = (0, 0);
+    for _ in 0..6 {
+        let request = device.frame().expect("a frame is up");
+        let has_images = storage::views::reader_page_has_images(request, &device.store);
+        assert_eq!(
+            storage::views::page_can_be_staged(request, &device.store),
+            !has_images,
+            "page {}",
+            request.page
+        );
+        if has_images {
+            with_images += 1;
+        } else {
+            text_only += 1;
+        }
+        device.turn(1);
+    }
+    assert!(with_images > 0 && text_only > 0);
+}

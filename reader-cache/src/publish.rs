@@ -97,6 +97,17 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    // A degraded SD-font kerning read during pagination must never certify
+    // `BOOK.BIN` as complete (`resume_spine == 0`) for fast-path or
+    // cross-spacing reuse. Keeping it marked unfinished leaves the current
+    // open readable (and preserves labels/TOC for fast CONT.BIN replay) while
+    // forcing a clean rebuild once the card recovers.
+    let publish_partial = book_partial || library.kerning_degraded();
+    let publish_resume_spine = if library.kerning_degraded() {
+        resume_spine.max(1)
+    } else {
+        resume_spine
+    };
     // Over the layout bound with no way down, so this layout does not get an
     // index. That is the retry: without one the next open cannot fast-hit, so
     // it runs the eviction again. The book opens from its sections either way.
@@ -111,8 +122,8 @@ where
             total_pages,
             &library.book_sections,
             library,
-            book_partial,
-            resume_spine,
+            publish_partial,
+            publish_resume_spine,
         ) {
             return BookPublishOutcome::IndexWriteFailed;
         }
@@ -128,7 +139,7 @@ where
     // frontier rather than the book's real length; pruning against it would
     // delete the sections that walk is about to need. Only a completed
     // build — which stamps zero — knows the final count.
-    if indexed && resume_spine == 0 {
+    if indexed && publish_resume_spine == 0 {
         let pruned = files::prune_orphan_sections(
             root,
             cache_key,
@@ -139,6 +150,9 @@ where
             cache_log!("cache: pruned {} orphaned section files", pruned);
         }
     }
+    // Keep the in-memory index partial only when the walk itself stopped
+    // short; `publish_partial` / `publish_resume_spine` stay unfinished on
+    // disk so the next open rebuilds after kerning degraded.
     library.commit_book_index(total_pages, book_partial);
     let hit = matches!(
         files::load_v2_section_by_global_page(

@@ -4185,6 +4185,7 @@ where
         || header.font_config != want_config
         || header.custom_font_identity != want_font
         || header.page_count == 0
+        || header.degraded
     {
         return None;
     }
@@ -5250,7 +5251,9 @@ where
         let layout_matches = header.font_config == expected_config;
         // A section that fills mid-item ends at a page break, which spacing
         // moves, so only one that ends its spine item holds the same text.
-        if !layout_matches && !header.ends_spine {
+        // A section built with a failed kerning read is never reused at
+        // another spacing either.
+        if !layout_matches && (!header.ends_spine || header.degraded) {
             return CacheLoadResult::Invalid;
         }
         if !load_v2_section_body(file, header, library) {
@@ -7210,6 +7213,7 @@ where
         bytes_consumed: 0,
         total_bytes: 0,
         partial: library.section_partial,
+        degraded: library.kerning_degraded,
         ends_spine: library.section_ends_spine,
     };
     let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];

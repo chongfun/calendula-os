@@ -11,7 +11,9 @@ use proto::font_pack::{
     FONT_PACK_HEADER_BYTES, FONT_PACK_MAGIC, FONT_PACK_MAX_NAME_BYTES, FONT_PACK_METRIC_BYTES,
     FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL, FONT_PACK_VERSION,
 };
-use storage::custom_font::{draw_settings_preview, CustomPreviewOutcome, MetricCache};
+use storage::custom_font::{
+    draw_settings_preview, CustomPreviewOutcome, DrawOutcome, GlyphCache, MetricCache,
+};
 use support::{epub, Card, Device};
 use ui::app_render::ui_orientation;
 use ui::render::{settings_preview_bounds, settings_preview_type, SettingsPreviewBounds};
@@ -241,12 +243,14 @@ fn render_settings_with_card(
     fb_card.set_frame(FbFrame::Portrait);
     storage::views::render(&mut fb_card, req, &device.store);
     if storage::views::settings_custom_preview_on_card(req, &device.store) {
+        let mut glyphs = GlyphCache::new();
         card.session(|root| {
             storage::views::overlay_settings_custom_preview_from_root(
                 &mut fb_card,
                 req,
                 &device.store,
                 metrics,
+                &mut glyphs,
                 root,
             );
         });
@@ -393,12 +397,14 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
             let mut partial = Framebuffer::new();
             storage::views::render(&mut partial, req, &device.store);
             let outcome = card.session(|root| {
+                let mut glyphs = GlyphCache::new();
                 card.disk.refuse_read_in(Some(reads));
                 draw_settings_preview(
                     root,
                     &mut partial,
                     &device.store,
                     &mut metrics,
+                    &mut glyphs,
                     settings_preview_type(req),
                     bounds,
                 )
@@ -415,12 +421,14 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
     let mut fb_io_fallback = Framebuffer::new();
     storage::views::render(&mut fb_io_fallback, req, &device.store);
     card.session(|root| {
+        let mut glyphs = GlyphCache::new();
         card.disk.refuse_read_in(Some(fault_at));
         storage::views::overlay_settings_custom_preview_from_root(
             &mut fb_io_fail,
             req,
             &device.store,
             &mut metrics,
+            &mut glyphs,
             root,
         );
         assert!(!card.disk.read_refusal_armed());
@@ -510,11 +518,13 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
     let mut partial = Framebuffer::new();
     storage::views::render(&mut partial, req, &device.store);
     let outcome = card.session(|root| {
+        let mut glyphs = GlyphCache::new();
         draw_settings_preview(
             root,
             &mut partial,
             &device.store,
             &mut metrics,
+            &mut glyphs,
             settings_preview_type(req),
             bounds,
         )
@@ -556,11 +566,13 @@ fn overlapping_or_blank_custom_preview_restores_fallback() {
         let mut partial = Framebuffer::new();
         storage::views::render(&mut partial, req, &device.store);
         let outcome = card.session(|root| {
+            let mut glyphs = GlyphCache::new();
             draw_settings_preview(
                 root,
                 &mut partial,
                 &device.store,
                 &mut metrics,
+                &mut glyphs,
                 settings_preview_type(req),
                 bounds,
             )
@@ -581,11 +593,13 @@ fn overlapping_or_blank_custom_preview_restores_fallback() {
             let req = device.app.render_request(RenderKind::Page);
             storage::views::render(&mut partial, req, &device.store);
             let outcome = card.session(|root| {
+                let mut glyphs = GlyphCache::new();
                 draw_settings_preview(
                     root,
                     &mut partial,
                     &device.store,
                     &mut metrics,
+                    &mut glyphs,
                     settings_preview_type(req),
                     bounds,
                 )
@@ -776,19 +790,23 @@ fn custom_font_justification_preserves_fractional_advances() {
         let mut fb = Framebuffer::new();
         fb.set_frame(FbFrame::Portrait);
         let mut metrics = MetricCache::new();
+        let mut glyphs = GlyphCache::new();
         let mut images_drawn = 0;
-        assert!(
+        assert_eq!(
             card.session(|root| storage::custom_font::draw_reading_page_body(
                 root,
                 &mut fb,
                 &device.store,
                 &mut metrics,
+                &mut glyphs,
                 PageRecord {
                     first_block: 0,
                     block_count: 1,
                 },
+                &mut || true,
                 |_, _| images_drawn += 1,
-            ))
+            )),
+            DrawOutcome::Complete
         );
         assert_eq!(images_drawn, usize::from(inline));
         let edge = (0..fb.frame_width())
@@ -848,18 +866,22 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
     let mut fb = Framebuffer::new();
     fb.set_frame(FbFrame::Portrait);
     let mut metrics = MetricCache::new();
-    assert!(
+    let mut glyphs = GlyphCache::new();
+    assert_eq!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
             &mut fb,
             &device.store,
             &mut metrics,
+            &mut glyphs,
             PageRecord {
                 first_block: 0,
                 block_count: 1,
             },
+            &mut || true,
             |_, _| {},
         )),
+        DrawOutcome::Complete,
         "fractional justified line must draw the raised-digit fallback"
     );
     let right = device.store.page_box().right;
@@ -940,18 +962,22 @@ fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
     let mut fb = Framebuffer::new();
     fb.set_frame(FbFrame::Portrait);
     let mut metrics = MetricCache::new();
-    assert!(
+    let mut glyphs = GlyphCache::new();
+    assert_eq!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
             &mut fb,
             &device.store,
             &mut metrics,
+            &mut glyphs,
             proto::cache::PageRecord {
                 first_block: 0,
                 block_count: 1,
             },
+            &mut || true,
             |_, _| {},
         )),
+        DrawOutcome::Complete,
         "right-aligned mixed-style custom font line must draw"
     );
     let page_box = ui::reading::ReadingBlocks::page_box(&*device.store);
@@ -991,18 +1017,21 @@ fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
         proto::anchor::ContentAnchor::at(0, 0),
     ));
     device.store.mark_last_block_unindented();
-    assert!(
+    assert_eq!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
             &mut fb_regular,
             &device.store,
             &mut metrics_regular,
+            &mut glyphs,
             proto::cache::PageRecord {
                 first_block: 0,
                 block_count: 1,
             },
+            &mut || true,
             |_, _| {},
-        ))
+        )),
+        DrawOutcome::Complete
     );
     let bold_bitmap_differs =
         (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));
@@ -1068,17 +1097,20 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
     let mut fb = Framebuffer::new();
     fb.set_frame(FbFrame::Portrait);
     let mut metrics = MetricCache::new();
+    let mut glyphs = GlyphCache::new();
     let mut image_x = None;
-    assert!(
+    assert_eq!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
             &mut fb,
             &device.store,
             &mut metrics,
+            &mut glyphs,
             proto::cache::PageRecord {
                 first_block: 0,
                 block_count: 1,
             },
+            &mut || true,
             |_, placed| {
                 image_x = Some(placed.x);
                 assert!(
@@ -1089,6 +1121,7 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
                 );
             },
         )),
+        DrawOutcome::Complete,
         "right-aligned mixed-style custom font inline-image line must draw"
     );
     assert!(image_x.is_some());
@@ -1124,18 +1157,21 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
     ));
     device.store.mark_last_block_inline_images(12);
     device.store.mark_last_block_unindented();
-    assert!(
+    assert_eq!(
         card.session(|root| storage::custom_font::draw_reading_page_body(
             root,
             &mut fb_regular,
             &device.store,
             &mut metrics_regular,
+            &mut glyphs,
             proto::cache::PageRecord {
                 first_block: 0,
                 block_count: 1,
             },
+            &mut || true,
             |_, _| {},
-        ))
+        )),
+        DrawOutcome::Complete
     );
     let bold_bitmap_differs =
         (0..fb.frame_width()).any(|x| (0..100).any(|y| fb.pixel(x, y) != fb_regular.pixel(x, y)));

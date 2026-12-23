@@ -22,11 +22,35 @@ use proto::font_pack::{
 use proto::image::token::{inline_pieces, InlinePiece};
 use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
-use ui::custom_font::{BitmapCache, MetricRecord, PackReader, PackSource};
+use ui::custom_font::{drawn_codepoint, MetricRecord, PackReader, PackSource, RunGlyph};
 
 /// The metric cache is pure RAM bookkeeping, so it lives with the
 /// measurement logic in `ui`; firmware keeps the name it has always used.
 pub use ui::custom_font::MetricCache;
+
+/// Glyph bitmaps read for a page draw. The firmware owns it and decides
+/// whether it outlives the draw.
+pub use ui::custom_font::BitmapCache as GlyphCache;
+
+/// The font caches a card page render draws with. Without `glyphs` the
+/// page is not drawn in the SD face, which spares a board that keeps the
+/// glyph cache on its stack from making one for a page that has no use
+/// for it.
+pub struct FontCaches<'a> {
+    pub metrics: &'a mut MetricCache,
+    pub glyphs: Option<&'a mut GlyphCache>,
+}
+
+/// How a page draw in the SD face ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawOutcome {
+    /// Every line is on the frame.
+    Complete,
+    /// `go_on` said no part way. The frame is incomplete.
+    Aborted,
+    /// The face could not draw the page. The frame may hold some lines.
+    Failed,
+}
 
 const MAX_ROW_BYTES: usize = 32;
 /// Whole-glyph read ceiling for the draw path: 32 row bytes x 256 rows is
@@ -103,14 +127,65 @@ where
         }
         Some(())
     }
+
+    fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+        self.file.seek_from_start(offset).ok()?;
+        read_full(self.file, bytes)
+    }
+}
+
+/// Cancellable pack reader used during page draws so cold metric fills and
+/// kerning-table chunk loads stop promptly when `go_on` declines.
+struct DrawPackReader<
+    'a,
+    'volume,
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+> where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    file: &'a File<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    go_on: &'a mut dyn FnMut() -> bool,
+    aborted: &'a mut bool,
+}
+
+impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize> PackReader
+    for DrawPackReader<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn read_records(&mut self, offset: u32, records: &mut [MetricRecord]) -> Option<()> {
+        if !(self.go_on)() {
+            *self.aborted = true;
+            return None;
+        }
+        self.file.seek_from_start(offset).ok()?;
+        for record in records.iter_mut() {
+            read_full_while(self.file, record, self.go_on, self.aborted)?;
+        }
+        Some(())
+    }
+
+    fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+        if !(self.go_on)() {
+            *self.aborted = true;
+            return None;
+        }
+        self.file.seek_from_start(offset).ok()?;
+        read_full_while(self.file, bytes, self.go_on, self.aborted)
+    }
 }
 
 /// Measure a whole styled text run. Face selection is the only part the
-/// firmware owns; the cache-first, open-once-on-miss policy is
-/// [`ui::custom_font::for_each_metric`].
-// One argument over the limit: the run parameters (size/weight/style) are
-// deliberately separate so the caller's cursor state stays the only owner
-// of layout context; bundling them would just invent a one-use struct.
+/// firmware owns. [`ui::custom_font::for_each_metric`] owns the rest: the
+/// cache-first, open-once-on-miss policy and the pair `previous` carries.
+// Over the limit: size, weight and style stay separate arguments so the
+// caller's cursor state is the only owner of layout context.
 #[allow(clippy::too_many_arguments)]
 pub fn for_each_metric<
     D,
@@ -126,8 +201,10 @@ pub fn for_each_metric<
     weight: FontWeight,
     default_style: FontStyle,
     text: &str,
-    visit: impl FnMut(FontStyle, Option<GlyphMetric>),
-) where
+    previous: &mut Option<u16>,
+    visit: impl FnMut(FontStyle, RunGlyph),
+) -> bool
+where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
@@ -138,12 +215,46 @@ pub fn for_each_metric<
         |style| custom_face(source, size, weight, style),
         text,
         default_style,
+        previous,
         visit,
-    );
+    )
 }
 
-// Keep the temporary bitmap working set out of the deeper EPUB build stack.
+/// The kerning between two drawn glyphs of the face a style is set in, for
+/// a join the line builder measures between words. It comes from RAM once
+/// the face's table is resident. Returns `None` when a nonresident table
+/// could not be opened or read.
+#[allow(clippy::too_many_arguments)]
+pub fn kerning<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    size: FontSize,
+    weight: FontWeight,
+    style: FontStyle,
+    left: u16,
+    right: u16,
+) -> Option<i32>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    ui::custom_font::kerning(
+        &SdFontPack { root },
+        cache,
+        source.custom_font_identity(),
+        custom_face(source, size, weight, style),
+        left,
+        right,
+    )
+}
+
+/// Draw `page` in the SD face. `go_on` is asked before each line and before
+/// each glyph read from the card, so a draw made ahead of a press gives way
+/// to the press within one read.
+// Keep the pack's file state out of the deeper EPUB build stack.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn draw_reading_page_body<
     D,
     T,
@@ -155,35 +266,52 @@ pub fn draw_reading_page_body<
     fb: &mut Framebuffer,
     source: &ReaderStore,
     cache: &mut MetricCache,
+    glyphs: &mut GlyphCache,
     page: PageRecord,
+    go_on: &mut dyn FnMut() -> bool,
     mut draw_image: impl FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
-) -> bool
+) -> DrawOutcome
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     if !source.custom_font_available() {
-        return false;
+        return DrawOutcome::Failed;
+    }
+    if !go_on() {
+        return DrawOutcome::Aborted;
     }
     let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
+    if !go_on() {
+        return DrawOutcome::Aborted;
+    }
     let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
+    if !go_on() {
+        return DrawOutcome::Aborted;
+    }
     let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
-        return false;
+        return DrawOutcome::Failed;
     };
     let mut font = CustomFontFile {
         file: &file,
         source,
         cache,
-        bitmaps: BitmapCache::new(),
+        bitmaps: glyphs,
+        go_on,
+        aborted: false,
     };
     let settings = source.type_settings();
     let page_box = ui::reading::ReadingBlocks::page_box(source);
     let mut ok = true;
     ui::reading::for_each_drawable_block(source, page, |block| {
+        if !(font.go_on)() {
+            font.aborted = true;
+            return false;
+        }
         // As `ui::reading::draw_reading_page_body` draws them: an image
         // block goes to `draw_image` with its placement, its text (an image
         // token) never drawn; so do the images inside a line, where they
@@ -206,14 +334,22 @@ where
         let align = ui::reading::effective_align(block.record.align, settings);
         let x = match align {
             TextAlign::Center => {
-                let width = font
-                    .styled_ink_width(block.text, settings.size, settings.weight, block.style)
-                    .min(page_box.right - page_box.left);
+                let Some(width) =
+                    font.styled_ink_width(block.text, settings.size, settings.weight, block.style)
+                else {
+                    ok = false;
+                    return false;
+                };
+                let width = width.min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
             TextAlign::Right => {
-                let width =
-                    font.styled_ink_width(block.text, settings.size, settings.weight, block.style);
+                let Some(width) =
+                    font.styled_ink_width(block.text, settings.size, settings.weight, block.style)
+                else {
+                    ok = false;
+                    return false;
+                };
                 (page_box.right - width).max(page_box.x_for(block.record.role))
             }
             TextAlign::Left | TextAlign::Justify => {
@@ -248,7 +384,13 @@ where
         }
         true
     });
-    ok
+    if font.aborted {
+        DrawOutcome::Aborted
+    } else if ok {
+        DrawOutcome::Complete
+    } else {
+        DrawOutcome::Failed
+    }
 }
 
 /// Result of attempting to draw the portrait Settings preview using `CUSTOM.FNT`.
@@ -268,8 +410,9 @@ pub enum CustomPreviewOutcome {
 /// the pack cannot be opened or returning `FailedAfterClear` if I/O fails
 /// or the preview would be illegible, so the caller can restore the built-in
 /// fallback.
-// Keep the temporary bitmap cache out of the caller's stack frame.
+// Keep the pack's file state out of the caller's stack frame.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn draw_settings_preview<
     D,
     T,
@@ -281,6 +424,7 @@ pub fn draw_settings_preview<
     fb: &mut Framebuffer,
     source: &ReaderStore,
     cache: &mut MetricCache,
+    glyphs: &mut GlyphCache,
     settings: TypeSettings,
     bounds: ui::render::SettingsPreviewBounds,
 ) -> CustomPreviewOutcome
@@ -308,7 +452,9 @@ where
         file: &file,
         source,
         cache,
-        bitmaps: BitmapCache::new(),
+        bitmaps: glyphs,
+        go_on: &mut || true,
+        aborted: false,
     };
     ui::render::clear_settings_preview_area(fb, bounds);
 
@@ -402,7 +548,10 @@ struct CustomFontFile<
     file: &'file File<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source: &'file ReaderStore,
     cache: &'file mut MetricCache,
-    bitmaps: BitmapCache,
+    bitmaps: &'file mut GlyphCache,
+    go_on: &'file mut dyn FnMut() -> bool,
+    /// Set when `go_on` refused a line or a glyph read.
+    aborted: bool,
 }
 
 impl<
@@ -431,18 +580,25 @@ where
     ) -> Option<i16> {
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
+        let mut previous = None;
         let mut chars = text.chars();
         while let Some(ch) = chars.next() {
             if ch == STYLE_MARKER {
                 if let Some(code) = chars.next() {
+                    previous = None;
                     style = display::font::style_from_marker_code(code).unwrap_or(style);
                 }
                 continue;
             }
             let face = custom_face(self.source, size, weight, style)?;
             let metric = self.metric_for_char(face, ch)?;
+            let drawn = drawn_codepoint(face, ch);
+            if let Some(left) = previous {
+                cursor_fp += self.kerning(face, left, drawn)?;
+            }
             self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
             cursor_fp += i32::from(metric.advance_fp);
+            previous = Some(drawn);
         }
         Some(fixed_round(cursor_fp))
     }
@@ -463,11 +619,11 @@ where
         right: i16,
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
-        let natural = self.styled_ink_width(text, size, weight, default_style);
+        let natural = self.styled_ink_width(text, size, weight, default_style)?;
         let space = self
-            .styled_ink_width(" x", size, weight, default_style)
-            .saturating_sub(self.styled_ink_width("x", size, weight, default_style));
-        let overhang = self.hanging_overhang(text, size, weight, default_style);
+            .styled_ink_width(" x", size, weight, default_style)?
+            .saturating_sub(self.styled_ink_width("x", size, weight, default_style)?);
+        let overhang = self.hanging_overhang(text, size, weight, default_style)?;
         let Some(extra) = ui::reading::hung_justify_extra(
             ui::reading::justify_extra(x, natural, right, gaps, space),
             x + natural,
@@ -510,12 +666,12 @@ where
         let x = match align {
             TextAlign::Center => {
                 let width = self
-                    .inline_ink_width(block.text, size, weight, block.style)
+                    .inline_ink_width(block.text, size, weight, block.style)?
                     .min(page_box.right - page_box.left);
                 ((page_box.left + page_box.right - width) / 2).max(page_box.left)
             }
             TextAlign::Right => {
-                let width = self.inline_ink_width(block.text, size, weight, block.style);
+                let width = self.inline_ink_width(block.text, size, weight, block.style)?;
                 (page_box.right - width).max(page_box.x_for(block.record.role))
             }
             TextAlign::Left | TextAlign::Justify => {
@@ -566,8 +722,8 @@ where
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
         let gaps = ui::reading::justify_gap_count(text);
-        let natural = self.inline_ink_width(text, size, weight, default_style);
-        let overhang = self.hanging_overhang(text, size, weight, default_style);
+        let natural = self.inline_ink_width(text, size, weight, default_style)?;
+        let overhang = self.hanging_overhang(text, size, weight, default_style)?;
         let Some(extra) = ui::reading::hung_justify_extra(
             ui::reading::justify_inline_extra(x, natural, right, gaps),
             x + natural,
@@ -621,6 +777,7 @@ where
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
         let mut pen = i32::from(x) << 4;
+        let mut previous = None;
         let per_gap = extra / gaps as i16;
         let mut remainder = extra % gaps as i16;
         let mut offset = 0;
@@ -630,6 +787,7 @@ where
                     let image = images?.place(token, fixed_round(pen), baseline_y);
                     draw_image(fb, &image);
                     pen += i32::from(image.width) << 4;
+                    previous = None;
                     offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
                     continue;
                 }
@@ -639,14 +797,20 @@ where
             while let Some((index, ch)) = chars.next() {
                 if ch == STYLE_MARKER {
                     if let Some((_, code)) = chars.next() {
+                        previous = None;
                         style = display::font::style_from_marker_code(code).unwrap_or(style);
                     }
                     continue;
                 }
                 let face = custom_face(self.source, size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
+                let drawn = drawn_codepoint(face, ch);
+                if let Some(left) = previous {
+                    pen += self.kerning(face, left, drawn)?;
+                }
                 self.draw_glyph(fb, face, ch, metric, fixed_round(pen), baseline_y)?;
                 pen += i32::from(metric.advance_fp);
+                previous = Some(drawn);
                 if ui::reading::closes_word_gap(text.as_bytes(), offset + index) {
                     let slack = per_gap + i16::from(remainder > 0);
                     remainder = (remainder - 1).max(0);
@@ -676,12 +840,14 @@ where
     ) -> Option<i16> {
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
+        let mut previous = None;
         for piece in inline_pieces(text) {
             let run = match piece {
                 InlinePiece::Image(token) => {
                     let image = images.place(token, fixed_round(cursor_fp), baseline_y);
                     draw_image(fb, &image);
                     cursor_fp = cursor_fp.saturating_add(i32::from(image.width) << 4);
+                    previous = None;
                     continue;
                 }
                 InlinePiece::Text(run) => run,
@@ -690,14 +856,20 @@ where
             while let Some(ch) = chars.next() {
                 if ch == STYLE_MARKER {
                     if let Some(code) = chars.next() {
+                        previous = None;
                         style = display::font::style_from_marker_code(code).unwrap_or(style);
                     }
                     continue;
                 }
                 let face = custom_face(self.source, size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
+                let drawn = drawn_codepoint(face, ch);
+                if let Some(left) = previous {
+                    cursor_fp += self.kerning(face, left, drawn)?;
+                }
                 self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
                 cursor_fp += i32::from(metric.advance_fp);
+                previous = Some(drawn);
             }
         }
         Some(fixed_round(cursor_fp))
@@ -711,7 +883,7 @@ where
         size: FontSize,
         weight: FontWeight,
         default_style: FontStyle,
-    ) -> i16 {
+    ) -> Option<i16> {
         let mut ink = CustomInkCursor::new();
         let mut style = default_style;
         for piece in inline_pieces(text) {
@@ -731,12 +903,11 @@ where
                     }
                     continue;
                 }
-                if let Some(face) = custom_face(self.source, size, weight, style) {
-                    ink.push_char(self, face, ch);
-                }
+                let face = custom_face(self.source, size, weight, style)?;
+                ink.push_char(self, face, ch)?;
             }
         }
-        ink.width()
+        Some(ink.width())
     }
 
     /// `ui::reading::hanging_overhang` in this face: the pixels the line's
@@ -747,14 +918,14 @@ where
         size: FontSize,
         weight: FontWeight,
         default_style: FontStyle,
-    ) -> i16 {
+    ) -> Option<i16> {
         let Some((ch, style)) = ui::reading::hanging_tail(text, default_style) else {
-            return 0;
+            return Some(0);
         };
-        let advance = custom_face(self.source, size, weight, style)
-            .and_then(|face| self.metric_for_char(face, ch))
-            .map_or(0, |metric| fixed_round(metric.advance_fp as i32));
-        ui::reading::hanging_overhang_for_advance(ch, advance)
+        let face = custom_face(self.source, size, weight, style)?;
+        let metric = self.metric_for_char(face, ch)?;
+        let advance = fixed_round(metric.advance_fp as i32);
+        Some(ui::reading::hanging_overhang_for_advance(ch, advance))
     }
 
     fn styled_ink_width(
@@ -763,7 +934,7 @@ where
         size: FontSize,
         weight: FontWeight,
         default_style: FontStyle,
-    ) -> i16 {
+    ) -> Option<i16> {
         let mut ink = CustomInkCursor::new();
         let mut style = default_style;
         let mut chars = text.chars();
@@ -775,11 +946,10 @@ where
                 }
                 continue;
             }
-            if let Some(face) = custom_face(self.source, size, weight, style) {
-                ink.push_char(self, face, ch);
-            }
+            let face = custom_face(self.source, size, weight, style)?;
+            ink.push_char(self, face, ch)?;
         }
-        ink.width()
+        Some(ink.width())
     }
 
     fn draw_glyph(
@@ -799,15 +969,54 @@ where
         }
     }
 
+    /// The kerning between two drawn glyphs of `face`, reading its table
+    /// from the open pack when it is not resident. Checks `go_on` before
+    /// each chunk read; returns `None` when cancelled or the table read
+    /// fails.
+    fn kerning(&mut self, face: FontPackFaceRecord, left: u16, right: u16) -> Option<i32> {
+        let identity = self.source.custom_font_identity();
+        if let Some(adjust) = self.cache.kerning(identity, face, left, right) {
+            return Some(adjust);
+        }
+        let Self {
+            file,
+            cache,
+            go_on,
+            aborted,
+            ..
+        } = self;
+        let mut reader = DrawPackReader {
+            file,
+            go_on: *go_on,
+            aborted,
+        };
+        cache.load_and_kern(&mut reader, identity, face, left, right)
+    }
+
     fn metric_for_char(&mut self, face: FontPackFaceRecord, ch: char) -> Option<GlyphMetric> {
         let identity = self.source.custom_font_identity();
         if let Some(metric) = self.cache.lookup(identity, face, ch) {
             return Some(metric);
         }
         // The pack is already open for drawing, so a miss here costs a read
-        // rather than the open `for_each_metric` schedules.
-        self.cache
-            .fill_and_lookup(&mut FilePackReader { file: self.file }, identity, face, ch)
+        // rather than the open `for_each_metric` schedules. Check cancellation
+        // before reading from the card.
+        let Self {
+            file,
+            cache,
+            go_on,
+            aborted,
+            ..
+        } = self;
+        let mut reader = DrawPackReader {
+            file,
+            go_on: *go_on,
+            aborted,
+        };
+        match cache.fill_and_lookup(&mut reader, identity, face, ch) {
+            ui::custom_font::MetricLookup::Found(metric) => Some(metric),
+            ui::custom_font::MetricLookup::Missing | ui::custom_font::MetricLookup::IoError => None,
+        }
     }
 
     fn draw_glyph_bitmap(
@@ -829,16 +1038,23 @@ where
             return None;
         }
         let offset = face.bitmap_offset.checked_add(metric.offset)?;
-        let file = self.file;
-        let bitmap = self.bitmaps.get_or_load(
-            self.source.custom_font_identity(),
-            offset,
-            glyph_len,
-            |bytes| {
-                file.seek_from_start(offset).ok()?;
-                read_full(file, bytes)
-            },
-        )?;
+        let identity = self.source.custom_font_identity();
+        let Self {
+            file,
+            bitmaps,
+            go_on,
+            aborted,
+            ..
+        } = self;
+        let bitmap = bitmaps.get_or_load(identity, offset, glyph_len, |bytes| {
+            // A glyph already in RAM costs no read, so only a miss asks.
+            if !go_on() {
+                *aborted = true;
+                return None;
+            }
+            file.seek_from_start(offset).ok()?;
+            read_full_while(file, bytes, *go_on, aborted)
+        })?;
         // Same whole-glyph blit the built-in faces take: it batches the
         // portrait column writes eight rows at a time instead of paying a
         // coordinate transform per lit pixel.
@@ -1062,10 +1278,39 @@ where
     Some(())
 }
 
+/// As [`read_full`], checking `go_on` before every `File::read` call,
+/// including partial-read retries.
+fn read_full_while<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    mut buf: &mut [u8],
+    go_on: &mut dyn FnMut() -> bool,
+    aborted: &mut bool,
+) -> Option<()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    while !buf.is_empty() {
+        if !go_on() {
+            *aborted = true;
+            return None;
+        }
+        let read = file.read(buf).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let tmp = buf;
+        buf = &mut tmp[read..];
+    }
+    Some(())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct CustomInkCursor {
     advance_fp: i32,
     right: i16,
+    /// The glyph the next one kerns against.
+    previous: Option<u16>,
 }
 
 impl CustomInkCursor {
@@ -1073,6 +1318,7 @@ impl CustomInkCursor {
         Self {
             advance_fp: 0,
             right: 0,
+            previous: None,
         }
     }
 
@@ -1081,19 +1327,22 @@ impl CustomInkCursor {
         font: &mut CustomFontFile<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
         face: FontPackFaceRecord,
         ch: char,
-    ) where
+    ) -> Option<()>
+    where
         D: embedded_sdmmc::BlockDevice,
         T: TimeSource,
     {
-        let Some(metric) = font.metric_for_char(face, ch) else {
-            self.advance_fp += 8 << 4;
-            self.right = self.right.max(fixed_ceil(self.advance_fp));
-            return;
-        };
+        let metric = font.metric_for_char(face, ch)?;
+        let drawn = drawn_codepoint(face, ch);
+        if let Some(left) = self.previous {
+            self.advance_fp += font.kerning(face, left, drawn)?;
+        }
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
         self.advance_fp += metric.advance_fp as i32;
+        self.previous = Some(drawn);
+        Some(())
     }
 
     /// An object `width` columns wide standing in the line, as an inline
@@ -1101,9 +1350,12 @@ impl CustomInkCursor {
     fn push_object(&mut self, width: u16) {
         self.advance_fp += i32::from(width) << 4;
         self.right = self.right.max(fixed_ceil(self.advance_fp));
+        self.previous = None;
     }
 
-    fn reset_pair(&mut self) {}
+    fn reset_pair(&mut self) {
+        self.previous = None;
+    }
 
     fn width(&self) -> i16 {
         self.right.max(fixed_ceil(self.advance_fp))

@@ -92,6 +92,9 @@ pub struct BookBuildResume {
     /// Sections already written into the on-disk index. The walk's own frontier
     /// runs ahead of this between publishes; see `publish::INDEX_PUBLISH_SECTIONS`.
     published_sections: u16,
+    /// Whether an SD-font kerning table failed to read during an earlier step
+    /// of this walk. Rides in existing tail padding (still 28 bytes).
+    kerning_degraded: bool,
     /// The layout this walk is paginating for.
     ///
     /// Part of what makes a resume ours, now that a book can hold a stored
@@ -728,6 +731,7 @@ where
     // Nothing is owed until this open's eviction says so, and what the book
     // before this one owed says nothing about this one.
     library.set_layout_bound_unmet(false);
+    library.set_kerning_degraded(false);
     // The cache is reachable only with a provable owner: the key and every
     // artifact identity are 32-bit hashes a twin can share, so a row whose
     // locator is not resident gets no cache access, only the build path.
@@ -3089,12 +3093,15 @@ where
     // A continuation adopts the counters of the steps before it; a fresh build
     // clears the table in the store so sections append in place.
     let (mut section_count, mut total_pages, mut saw_spine, resumed_partial) = match resume {
-        Some(state) => (
-            state.section_count as usize,
-            state.total_pages,
-            true,
-            state.book_partial,
-        ),
+        Some(state) => {
+            library.set_kerning_degraded(state.kerning_degraded);
+            (
+                state.section_count as usize,
+                state.total_pages,
+                true,
+                state.book_partial,
+            )
+        }
         None => {
             library.book_sections.clear();
             (0usize, 0u32, false, false)
@@ -3550,6 +3557,7 @@ where
             // Replaced below by whichever tail runs; a first open always
             // publishes, a continuation only past the batching threshold.
             published_sections: 0,
+            kerning_degraded: library.kerning_degraded(),
             layout: library.layout_key(),
         };
         return if resume.is_none() {
@@ -5233,6 +5241,9 @@ struct CustomLineInkCursor {
     right: i16,
     settings: TypeSettings,
     style: FontStyle,
+    /// The glyph the next one kerns against, as `InkCursor` keeps it for a
+    /// built-in face.
+    previous: Option<u16>,
 }
 
 impl CustomLineInkCursor {
@@ -5242,21 +5253,70 @@ impl CustomLineInkCursor {
             right: 0,
             settings,
             style: default_style,
+            previous: None,
         }
     }
 
-    fn reset_pair(&mut self) {}
+    /// Pushes `text` as `StyledInkCursor::push_str` pushes it in a built-in
+    /// face: kerned glyph against glyph, across calls, up to a style marker.
+    fn push_str<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+        &mut self,
+        root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+        library: &ReaderStore,
+        metrics: &mut crate::custom_font::MetricCache,
+        text: &str,
+    ) -> bool
+    where
+        D: embedded_sdmmc::BlockDevice,
+        T: TimeSource,
+    {
+        let mut previous = self.previous;
+        let start_style = self.style;
+        let ok = crate::custom_font::for_each_metric(
+            root,
+            library,
+            metrics,
+            self.settings.size,
+            self.settings.weight,
+            start_style,
+            text,
+            &mut previous,
+            |style, glyph| {
+                self.style = style;
+                self.push_glyph(glyph);
+            },
+        );
+        // `for_each_metric` invokes the callback only for visible glyphs, so
+        // a marker-only or marker-ending chunk leaves `self.style` behind.
+        // Mirror `StyledInkCursor::push_str` so subsequent calls use the
+        // marker's style (and `previous` was already cleared by `took_marker`).
+        if text.contains(display::font::STYLE_MARKER) {
+            let mut style = start_style;
+            let mut chars = text.chars();
+            while let Some(ch) = chars.next() {
+                if ch == display::font::STYLE_MARKER {
+                    if let Some(code) = chars.next() {
+                        style = display::font::style_from_marker_code(code).unwrap_or(style);
+                    }
+                }
+            }
+            self.style = style;
+        }
+        self.previous = previous;
+        ok
+    }
 
-    fn push_metric(&mut self, metric: display::font::GlyphMetric) {
+    fn push_glyph(&mut self, glyph: ui::custom_font::RunGlyph) {
+        let Some(metric) = glyph.metric else {
+            self.advance_fp += 8 << 4;
+            self.right = self.right.max(fixed_ceil(self.advance_fp));
+            return;
+        };
+        self.advance_fp += glyph.kern_fp;
         let advance = fixed_round(self.advance_fp);
         let glyph_right = advance + metric.x_offset as i16 + metric.width as i16;
         self.right = self.right.max(glyph_right);
         self.advance_fp += metric.advance_fp as i32;
-    }
-
-    fn push_fallback(&mut self) {
-        self.advance_fp += 8 << 4;
-        self.right = self.right.max(fixed_ceil(self.advance_fp));
     }
 
     fn push_piece(&mut self, join_fp: i32, piece: &InkPiece, style: FontStyle) {
@@ -5264,12 +5324,16 @@ impl CustomLineInkCursor {
         self.right = self.right.max(piece.right(end));
         self.advance_fp = end;
         self.style = style;
+        if piece.last.is_some() {
+            self.previous = piece.last;
+        }
     }
 
     fn push_object(&mut self, width: u16) {
         let left = fixed_round(self.advance_fp);
         self.right = self.right.max(left.saturating_add(width as i16));
         self.advance_fp += i32::from(width) << 4;
+        self.previous = None;
     }
 
     fn width(&self) -> i16 {
@@ -5317,26 +5381,9 @@ where
         match line_ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                crate::custom_font::for_each_metric(
-                    root,
-                    library,
-                    font_metrics,
-                    cursor.settings.size,
-                    cursor.settings.weight,
-                    cursor.style,
-                    text,
-                    |style, metric| {
-                        if cursor.style != style {
-                            cursor.reset_pair();
-                            cursor.style = style;
-                        }
-                        if let Some(metric) = metric {
-                            cursor.push_metric(metric);
-                        } else {
-                            cursor.push_fallback();
-                        }
-                    },
-                );
+                if !cursor.push_str(root, library, font_metrics, text) {
+                    library.set_kerning_degraded(true);
+                }
             }
         }
     }
@@ -5534,6 +5581,10 @@ where
             carry_first.map(|cut| self.library.trim_to_page_boundary(cut, full_pages - 1));
 
         self.library.set_cached_spine(self.spine_index);
+        // Keep `section_partial` true only when the section itself stopped
+        // short, so resident pages stay usable in this open; degraded kerning
+        // is persisted separately in `SectionV2Header.degraded` by
+        // `write_v2_section_body` so reindex/reuse checks still reject it.
         self.library.set_section_partial(partial);
         // True if this section finishes the current spine item.
         self.library.set_section_ends_spine(!carry_incomplete);
@@ -6380,11 +6431,12 @@ fn push_window_piece<
     let restyle = (style != sink.line_style).then_some(style);
     let (piece, join) = match &mut sink.line_ink {
         LineInkCursor::BuiltIn(cursor) => cursor.push_word(space, restyle, text),
-        LineInkCursor::Custom(_) => {
+        LineInkCursor::Custom(cursor) => {
+            let previous_glyph = cursor.previous;
             let mut measure =
                 SinkMeasure::new(sink.root, sink.library, sink.font_metrics, sink.hyphenation);
             let piece = measure.piece(text, style, false);
-            let previous = (sink.line_style, None);
+            let previous = (sink.line_style, previous_glyph);
             let join = match line_was_empty {
                 true => 0,
                 false => measure.join(previous, space, style, piece.first),
@@ -6439,25 +6491,25 @@ where
         let _ = append_style_marker(&mut lead, placement.style);
     }
     sink.push_line_ink_str(lead.as_str());
-    let hyphen_width = {
-        let before = sink.line_ink_width();
-        let head_ink = sink.line_ink;
-        sink.push_line_ink_str("-");
-        let width = sink.line_ink_width() - before;
-        sink.line_ink = head_ink;
-        width
-    };
-    // Head width (with its hyphen) at each character boundary that still
-    // fits; `fits_to` ends up at the longest head that does.
-    let mut head_widths = heapless::Vec::<(u16, i16), HEAD_WIDTH_SLOTS>::new();
+    // Fit check (without and with a trailing hyphen) at each character
+    // boundary that still fits; measuring `-` against each candidate cursor
+    // includes kerning between the head's last glyph and `-`.
+    let mut head_fits = heapless::Vec::<(u16, bool, bool), HEAD_WIDTH_SLOTS>::new();
     let mut fits_to = 0;
     let mut encoded = [0u8; 4];
     for (index, ch) in piece.char_indices() {
-        let with_hyphen = sink.line_ink_width() + hyphen_width;
-        if with_hyphen + x_eff > limit || head_widths.is_full() {
+        let fits_plain = sink.line_ink_width() + x_eff <= limit;
+        let fits_hyphen = {
+            let head_ink = sink.line_ink;
+            sink.push_line_ink_str("-");
+            let fits = sink.line_ink_width() + x_eff <= limit;
+            sink.line_ink = head_ink;
+            fits
+        };
+        if (!fits_plain && !fits_hyphen) || head_fits.is_full() {
             break;
         }
-        let _ = head_widths.push((index as u16, with_hyphen));
+        let _ = head_fits.push((index as u16, fits_plain, fits_hyphen));
         fits_to = index;
         if ch != SOFT_HYPHEN {
             sink.push_line_ink_str(ch.encode_utf8(&mut encoded));
@@ -6487,16 +6539,15 @@ where
     }
     // The longest break whose head fits; a dash break draws no hyphen.
     let item = breaks.iter().rev().copied().find(|item| {
-        head_widths
+        head_fits
             .iter()
-            .find(|(offset, _)| usize::from(*offset) == item.head_end)
-            .is_some_and(|(_, with_hyphen)| {
-                let width = if item.hyphen {
-                    *with_hyphen
+            .find(|(offset, _, _)| usize::from(*offset) == item.head_end)
+            .is_some_and(|(_, fits_plain, fits_hyphen)| {
+                if item.hyphen {
+                    *fits_hyphen
                 } else {
-                    with_hyphen - hyphen_width
-                };
-                width + x_eff <= limit
+                    *fits_plain
+                }
             })
     })?;
     if append_styled_word(
@@ -6999,13 +7050,15 @@ struct SinkMeasure<
     T: TimeSource,
 {
     root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-    library: &'m ReaderStore,
+    library: &'m mut ReaderStore,
     metrics: &'m mut crate::custom_font::MetricCache,
     settings: TypeSettings,
     hyphenation: Hyphenation,
     custom: bool,
-    /// An SD font's space advance by style, once measured: its whole join.
+    /// An SD font's space advance by style, once measured, and the glyph
+    /// drawn for it, which the word after kerns against.
     space_advances: [i32; 4],
+    space_glyphs: [u16; 4],
     /// Its pieces count as the window's own measuring (a repair's), not
     /// the builder's (which measures every word it places).
     repairing: bool,
@@ -7019,7 +7072,7 @@ where
 {
     fn new(
         root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-        library: &'m ReaderStore,
+        library: &'m mut ReaderStore,
         metrics: &'m mut crate::custom_font::MetricCache,
         hyphenation: Hyphenation,
     ) -> Self {
@@ -7034,7 +7087,30 @@ where
             custom: settings.family == FontFamily::Custom
                 && !display::font::builtin_custom_available(),
             space_advances: [0; 4],
+            space_glyphs: [b' ' as u16; 4],
             repairing: false,
+        }
+    }
+
+    /// The kerning between two drawn glyphs of the SD face `style` is set
+    /// in. Marks `kerning_degraded` on the store when a nonresident table
+    /// cannot be opened or read.
+    fn kerning(&mut self, style: FontStyle, left: u16, right: u16) -> i32 {
+        match crate::custom_font::kerning(
+            self.root,
+            self.library,
+            &mut *self.metrics,
+            self.settings.size,
+            self.settings.weight,
+            style,
+            left,
+            right,
+        ) {
+            Some(adjust) => adjust,
+            None => {
+                self.library.set_kerning_degraded(true);
+                0
+            }
         }
     }
 
@@ -7050,26 +7126,9 @@ where
         match ink {
             LineInkCursor::BuiltIn(cursor) => cursor.push_str(text),
             LineInkCursor::Custom(cursor) => {
-                crate::custom_font::for_each_metric(
-                    self.root,
-                    self.library,
-                    &mut *self.metrics,
-                    cursor.settings.size,
-                    cursor.settings.weight,
-                    cursor.style,
-                    text,
-                    |style, metric| {
-                        if cursor.style != style {
-                            cursor.reset_pair();
-                            cursor.style = style;
-                        }
-                        if let Some(metric) = metric {
-                            cursor.push_metric(metric);
-                        } else {
-                            cursor.push_fallback();
-                        }
-                    },
-                );
+                if !cursor.push_str(self.root, self.library, &mut *self.metrics, text) {
+                    self.library.set_kerning_degraded(true);
+                }
             }
         }
     }
@@ -7094,8 +7153,12 @@ where
     fn piece(&mut self, text: &str, style: FontStyle, hyphen: bool) -> InkPiece {
         let mut piece = InkPiece::default();
         if self.custom {
+            // The word's glyphs kern against each other across its soft
+            // hyphens and into its hyphen, as `InkPiece::push_char` kerns
+            // them in a built-in face.
+            let mut previous = None;
             for run in text.split(SOFT_HYPHEN).chain(hyphen.then_some("-")) {
-                crate::custom_font::for_each_metric(
+                if !crate::custom_font::for_each_metric(
                     self.root,
                     self.library,
                     &mut *self.metrics,
@@ -7103,11 +7166,21 @@ where
                     self.settings.weight,
                     style,
                     run,
-                    |_, metric| match metric {
-                        Some(metric) => piece.push_metric(&metric),
-                        None => piece.push_fallback(),
+                    &mut previous,
+                    |_, glyph| {
+                        match glyph.metric {
+                            Some(metric) => {
+                                piece.advance_fp += glyph.kern_fp;
+                                piece.push_metric(&metric);
+                            }
+                            None => piece.push_fallback(),
+                        }
+                        piece.first.get_or_insert(glyph.drawn);
+                        piece.last = Some(glyph.drawn);
                     },
-                );
+                ) {
+                    self.library.set_kerning_degraded(true);
+                }
             }
         } else {
             let font = body_font(self.settings, style);
@@ -7129,14 +7202,32 @@ where
         if !self.custom {
             return InkPiece::join_fp(self.settings, previous_style, previous, space, style, first);
         }
-        if !space {
-            return 0;
+        // Join the way `InkPiece::join_fp` does in a built-in face. Add the
+        // space in the style before it, kerned against the glyph before,
+        // then the kerning into the piece when no style marker intervenes.
+        let mut join = 0;
+        let mut left = previous;
+        if space {
+            let index =
+                usize::from(display::font::style_marker_code(previous_style) as u8 - b'0') & 3;
+            if self.space_advances[index] == 0 {
+                let gap = self.piece(" ", previous_style, false);
+                self.space_advances[index] = gap.advance_fp.max(1);
+                self.space_glyphs[index] = gap.last.unwrap_or(b' ' as u16);
+            }
+            let gap_glyph = self.space_glyphs[index];
+            if let Some(left) = left {
+                join += self.kerning(previous_style, left, gap_glyph);
+            }
+            join += self.space_advances[index];
+            left = Some(gap_glyph);
         }
-        let index = usize::from(display::font::style_marker_code(previous_style) as u8 - b'0') & 3;
-        if self.space_advances[index] == 0 {
-            self.space_advances[index] = self.piece(" ", previous_style, false).advance_fp.max(1);
+        if style == previous_style {
+            if let (Some(left), Some(right)) = (left, first) {
+                join += self.kerning(previous_style, left, right);
+            }
         }
-        self.space_advances[index]
+        join
     }
 
     fn space(&mut self, style: FontStyle) -> i16 {

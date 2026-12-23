@@ -1,7 +1,21 @@
 //! Bounded bitmap working set. FAT reads stay with the font-file adapter;
 //! incomplete reads never become cache hits.
+//!
+//! The firmware decides how long a cache lives. Where it is a static, the
+//! glyphs one page read are still held for the next.
 
+/// Sized to hold one page's glyphs between pages. A page of prose draws
+/// about 55 distinct glyphs of its main style, which the built-in tables
+/// put at 1.8 KiB at the Medium size and 2.5 KiB at Large.
+#[cfg(not(feature = "device-x3"))]
+const ARENA_BYTES: usize = 3072;
+#[cfg(not(feature = "device-x3"))]
+const SLOTS: usize = 80;
+/// The X3 has no static RAM for a resident cache, so its cache lasts one
+/// page draw on the stack and keeps the size that suits one.
+#[cfg(feature = "device-x3")]
 const ARENA_BYTES: usize = 2048;
+#[cfg(feature = "device-x3")]
 const SLOTS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -32,6 +46,11 @@ impl Default for BitmapCache {
 }
 
 impl BitmapCache {
+    /// Bitmap bytes held at once. A larger glyph is not cached or drawn.
+    pub const ARENA_BYTES: usize = ARENA_BYTES;
+    /// Glyphs held at once.
+    pub const SLOTS: usize = SLOTS;
+
     pub const fn new() -> Self {
         Self {
             identity: 0,

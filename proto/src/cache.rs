@@ -673,6 +673,17 @@ pub struct SectionV2Header {
     pub bytes_consumed: u32,
     pub total_bytes: u32,
     pub partial: bool,
+    /// True if a nonresident SD-font kerning table could not be read while
+    /// building this section.
+    ///
+    /// Stored separately from `partial` so the current open can still treat
+    /// the resident section as covering its pages, while `read_reindex_section`
+    /// and cross-spacing loads refuse to certify or reuse it. Prior writers
+    /// zero-filled byte 14, which decodes as `false` (accurate for every
+    /// pre-existing section), and `degraded` is only set for SD-font builds
+    /// gated by `CUSTOM_LAYOUT_REVISION`, so no `CACHE_V2_VERSION` bump is
+    /// required.
+    pub degraded: bool,
     /// Whether this section carries its spine item to the end.
     ///
     /// False for the intermediate flushes of a long item, and for every
@@ -1425,7 +1436,8 @@ pub fn encode_section_v2_header(
     write_u16(out, 10, header.block_count);
     out[12] = header.partial as u8;
     out[13] = header.ends_spine as u8;
-    write_u16(out, 14, 0);
+    out[14] = header.degraded as u8;
+    out[15] = 0;
     write_u32(out, 16, header.text_bytes);
     write_u16(out, 20, header.viewport_width);
     write_u16(out, 22, header.viewport_height);
@@ -1453,6 +1465,7 @@ pub fn decode_section_v2_header(input: &[u8]) -> Result<SectionV2Header, CacheEr
         block_count: read_u16(input, 10)?,
         partial: input[12] != 0,
         ends_spine: input[13] != 0,
+        degraded: input[14] != 0,
         text_bytes: read_u32(input, 16)?,
         viewport_width: read_u16(input, 20)?,
         viewport_height: read_u16(input, 22)?,
@@ -3016,6 +3029,7 @@ mod tests {
             bytes_consumed: 7,
             total_bytes: 8,
             partial: false,
+            degraded: false,
             ends_spine: true,
         };
         let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
@@ -3073,6 +3087,7 @@ mod tests {
             bytes_consumed: 8192,
             total_bytes: 12_000,
             partial: true,
+            degraded: false,
             ends_spine: false,
         };
         let mut bytes = [0u8; SECTION_V2_HEADER_BYTES];
@@ -3080,17 +3095,24 @@ mod tests {
 
         assert_eq!(decode_section_v2_header(&bytes).unwrap(), header);
 
-        // The two flags sit in adjacent bytes and mean opposite things, so
+        // The three flags sit in adjacent bytes and mean distinct things, so
         // they are worth proving apart rather than together.
         let swapped = SectionV2Header {
             partial: false,
+            degraded: true,
             ends_spine: true,
             ..header
         };
         let mut swapped_bytes = [0u8; SECTION_V2_HEADER_BYTES];
         encode_section_v2_header(swapped, &mut swapped_bytes).expect("section v2 header encodes");
         assert_eq!(decode_section_v2_header(&swapped_bytes).unwrap(), swapped);
-        assert_ne!(bytes[12..14], swapped_bytes[12..14]);
+        assert_ne!(bytes[12..15], swapped_bytes[12..15]);
+        assert_eq!(swapped_bytes[14], 1);
+        assert_eq!(swapped_bytes[15], 0);
+        // Legacy headers zero-filled byte 14, which decodes as not degraded.
+        let mut legacy_bytes = swapped_bytes;
+        legacy_bytes[14] = 0;
+        assert!(!decode_section_v2_header(&legacy_bytes).unwrap().degraded);
         assert_eq!(
             section_v2_cache_size(header),
             SECTION_V2_HEADER_BYTES

@@ -26,6 +26,7 @@ pub mod catalog;
 pub mod channels;
 pub mod log;
 pub mod pad;
+pub mod stage;
 #[cfg(feature = "touch-ui")]
 pub mod touch_frame;
 #[cfg(feature = "touch-ui")]

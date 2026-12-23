@@ -201,9 +201,9 @@ fn finish_sd_reading_overlay(
 
 /// Whether `request`'s page can be drawn ahead of the press that will ask
 /// for it: a reading page of the loaded card book whose page is resident
-/// in the store, laid out as the request says, that [`render`] draws from
-/// RAM alone. A page with images, or set in the custom face from the card,
-/// draws inside an SD session and is left to its own render.
+/// in the store, laid out as the request says. A page set in the SD face
+/// is drawn from the card ([`render_reader_from_root_while`]) and any
+/// other from RAM. A page with images is left to its own render.
 pub fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     let Some(index) = sd_library.loaded_reader_row(request.book_id) else {
         return false;
@@ -212,7 +212,7 @@ pub fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> b
         && request.reading_overlay.is_none()
         && sd_library.covers_global_page(index, request.page)
         && reading_buffer_ready(request, sd_library)
-        && !reader_reads_card(request, sd_library)
+        && !reader_page_has_images(request, sd_library)
 }
 
 /// Whether `request` renders in a custom font read from the SD card.
@@ -278,14 +278,14 @@ fn resident_image_page(
 /// from the book's pack through `band` (an empty band draws their
 /// placeholders), and with `custom` its text is drawn in the custom face,
 /// falling back to the built-in one when the face cannot draw a line.
-// One argument over the limit: caller-supplied framebuffer, store, font cache,
+// One argument over the limit: caller-supplied framebuffer, store, font caches,
 // open SD root, scratch band, and clock belong to distinct owners in display_task.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reader_from_root<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    fonts: crate::custom_font::FontCaches<'_>,
     root: &Directory<'_, D, T, ND, NF, NV>,
     band: &mut [u8],
     custom: bool,
@@ -298,13 +298,40 @@ pub fn render_reader_from_root<D, T, const ND: usize, const NF: usize, const NV:
         fb,
         request,
         sd_library,
-        font_metrics,
+        fonts,
         root,
         band,
         custom,
         clock_us,
+        &mut || true,
+        false,
         None,
     );
+}
+
+/// [`render_reader_from_root`] for a page drawn ahead of its press: `go_on`
+/// is asked before each line and each glyph read. False when it said no or
+/// the SD face could not draw the page, leaving the frame incomplete. A
+/// frame it finishes is the one the press's own render draws.
+#[allow(clippy::too_many_arguments)]
+pub fn render_reader_from_root_while<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    fonts: crate::custom_font::FontCaches<'_>,
+    root: &Directory<'_, D, T, ND, NF, NV>,
+    band: &mut [u8],
+    custom: bool,
+    clock_us: fn() -> u64,
+    mut go_on: impl FnMut() -> bool,
+) -> bool
+where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    render_reader_from_root_inner(
+        fb, request, sd_library, fonts, root, band, custom, clock_us, &mut go_on, true, None,
+    )
 }
 
 /// Variant of [`render_reader_from_root`] that populates `hit_map`.
@@ -320,7 +347,7 @@ pub fn render_reader_from_root_with_hit_map<
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    fonts: crate::custom_font::FontCaches<'_>,
     root: &Directory<'_, D, T, ND, NF, NV>,
     band: &mut [u8],
     custom: bool,
@@ -334,33 +361,43 @@ pub fn render_reader_from_root_with_hit_map<
         fb,
         request,
         sd_library,
-        font_metrics,
+        fonts,
         root,
         band,
         custom,
         clock_us,
+        &mut || true,
+        false,
         Some(hit_map),
     );
 }
 
+/// False when `go_on` stopped the page body part way, or when `ahead` is
+/// set and the SD face failed. A page drawn ahead is not worth keeping in
+/// the fallback face, which the press's render may have no need of.
 #[allow(clippy::too_many_arguments)]
 fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     request: RenderRequest,
     sd_library: &ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    fonts: crate::custom_font::FontCaches<'_>,
     root: &Directory<'_, D, T, ND, NF, NV>,
     band: &mut [u8],
     custom: bool,
     clock_us: fn() -> u64,
+    go_on: &mut dyn FnMut() -> bool,
+    ahead: bool,
     hit_map: HitMapOpt<'_>,
-) where
+) -> bool
+where
     D: BlockDevice,
     T: TimeSource,
 {
+    use crate::custom_font::DrawOutcome;
     fb.set_frame(app_render::fb_frame(request.orientation));
     fb.clear(true);
     let outcome = draw_sd_reader_page_with(fb, request, sd_library, |fb, page| {
+        let mut finished = true;
         crate::page_images::draw_page(
             root,
             sd_library,
@@ -369,33 +406,44 @@ fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const N
             band,
             clock_us,
             |draw_image| {
-                let drawn_custom = custom
-                    && crate::custom_font::draw_reading_page_body(
+                let drawn = match fonts.glyphs {
+                    Some(glyphs) if custom => crate::custom_font::draw_reading_page_body(
                         root,
                         fb,
                         sd_library,
-                        font_metrics,
+                        fonts.metrics,
+                        glyphs,
                         page,
+                        &mut *go_on,
                         |fb, image| draw_image(fb, image),
-                    );
-                if !drawn_custom {
-                    if custom {
-                        // The custom pass can fail after drawing some lines,
-                        // and the fallback draws every line, so it starts on
-                        // a clean frame. Nothing else is on it yet: the
-                        // caller cleared it for this page, and the footer
-                        // and sheet come after.
-                        fb.clear(true);
+                    ),
+                    _ => DrawOutcome::Failed,
+                };
+                match drawn {
+                    DrawOutcome::Complete => {}
+                    DrawOutcome::Aborted => finished = false,
+                    DrawOutcome::Failed if ahead && custom => finished = false,
+                    DrawOutcome::Failed => {
+                        if custom {
+                            // The custom pass can fail after drawing some
+                            // lines, and the fallback draws every line, so
+                            // it starts on a clean frame.
+                            fb.clear(true);
+                        }
+                        finished = ui::reading::draw_reading_page_body_while(
+                            fb,
+                            sd_library,
+                            page,
+                            |fb, image| draw_image(fb, image),
+                            &mut *go_on,
+                        );
                     }
-                    ui::reading::draw_reading_page_body(fb, sd_library, page, |fb, image| {
-                        draw_image(fb, image)
-                    });
                 }
             },
         );
-        true
+        finished
     });
-    let _ = finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map);
+    finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map)
 }
 
 /// Replace the portrait Settings preview area with the SD `CUSTOM.FNT` face
@@ -412,6 +460,7 @@ pub fn overlay_settings_custom_preview_from_root<
     request: RenderRequest,
     sd_library: &ReaderStore,
     font_metrics: &mut crate::custom_font::MetricCache,
+    font_glyphs: &mut crate::custom_font::GlyphCache,
     root: &Directory<'_, D, T, ND, NF, NV>,
 ) where
     D: BlockDevice,
@@ -433,6 +482,7 @@ pub fn overlay_settings_custom_preview_from_root<
         fb,
         sd_library,
         font_metrics,
+        font_glyphs,
         settings,
         bounds,
     ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
