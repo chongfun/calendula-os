@@ -442,6 +442,11 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         if socket.accept(80).await.is_err() {
             continue;
         }
+        // Left by a writer that closed before this connection opened. The
+        // wait for headers below would take it for this request's own.
+        if UPLOAD_INTERRUPTS.try_take().is_some() {
+            reclaim_upload_pipeline(&mut pool);
+        }
 
         let mut filled = 0;
         let mut admitted = false;
@@ -471,14 +476,9 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                 break None;
             }
             filled += read;
-            // Holds off idle sleep, so only for a request carrying the token.
-            // Set before the headers are in, since those can be slow.
-            if !admitted
-                && captive::request_line_path(&request_buf[..filled])
-                    .is_some_and(|path| token.strip_path_prefix(path).is_some())
-            {
-                admitted = true;
-                upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
+            // Before the headers are in, since those can be slow.
+            if !admitted {
+                admitted = admit_request(&request_buf[..filled], token, &mut browser_activity);
             }
             if let Some(head) = captive::parse_request_head(&request_buf[..filled]) {
                 break Some((
@@ -705,6 +705,19 @@ fn note_browser_activity(last: &mut Option<Instant>) {
     let seq = crate::note_browser_power_activity();
     let _ = POWER_EVENTS.try_send(PowerEvent::BrowserActivity(seq));
     *last = Some(now);
+}
+
+/// Hold off idle sleep once the request's first line is in and carries the
+/// token. The flag stops a sleep that has not started, and the activity
+/// cancels one that has.
+fn admit_request(raw: &[u8], token: app_core::ShelfToken, activity: &mut Option<Instant>) -> bool {
+    let admitted =
+        captive::request_line_path(raw).is_some_and(|path| token.strip_path_prefix(path).is_some());
+    if admitted {
+        upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
+        note_browser_activity(activity);
+    }
+    admitted
 }
 
 /// The writer exited on Sleep while this task may have been mid-pipeline:
@@ -1194,6 +1207,33 @@ mod tests {
         for b in psk.as_str().bytes() {
             assert!(PSK_ALPHABET.contains(&b));
         }
+    }
+
+    #[test]
+    fn only_a_first_line_with_the_token_cancels_a_sleep_in_progress() {
+        use app_core::SleepTrigger;
+
+        let token = app_core::ShelfToken::new(*b"k7mfqx").unwrap();
+        let before = crate::power_activity_snapshot();
+        let mut activity = None;
+        for refused in [
+            &b"GET /k7mfqx/list HTTP/1.1"[..],
+            b"GET /list HTTP/1.1\r\n",
+            b"GET /k7mfqz/list HTTP/1.1\r\nHost: reader\r\n\r\n",
+        ] {
+            assert!(!admit_request(refused, token, &mut activity));
+            assert!(activity.is_none());
+        }
+        assert!(!upload::UPLOAD_IN_FLIGHT.load(portable_atomic::Ordering::SeqCst));
+
+        // The headers are still on their way.
+        let first_line = b"GET /k7mfqx/list HTTP/1.1\r\nHost: rea";
+        assert!(admit_request(first_line, token, &mut activity));
+        assert!(upload::UPLOAD_IN_FLIGHT.load(portable_atomic::Ordering::SeqCst));
+        assert!(before
+            .cancellation_since(crate::power_activity_snapshot(), SleepTrigger::Idle)
+            .is_some());
+        upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
     }
 
     #[test]
