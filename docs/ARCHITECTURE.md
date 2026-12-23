@@ -121,7 +121,7 @@ fw-s3/     ESP32-S3 runtime crate in its own Cargo workspace; board-specific
            wiring lives in `fw-s3/src/board/{mod,x4_pro}.rs` and X4 Pro's
            1-bit SDMMC transport lives in `fw-s3/src/sdmmc.rs` behind
            `storage::card::StorageTransport` (panel probe, runtime
-           X4ControllerVariant ssd1677/uc8279-x4 flush + `.dram2_prev_fb`,
+           X4ControllerVariant ssd1677/uc8179/uc8279-x4 flush + `.dram2_prev_fb`,
            LEDC frontlight + LIGHTA/B, InterruptExecutor<2> input on FROM_CPU_INTR2
            with I2C Bm8563/Cw2017/Gt911 + HitMap-routed touch and idle-sleep veto,
            one-way Wi-Fi loan/sync, FWUPDX4P.BIN OTA updater, GPIO3 deep sleep;
@@ -2706,7 +2706,7 @@ fw_c3::tasks::display      task loop, refresh policy, and event publishing (usin
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT, active_driver_token)
-fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8279-x4)
+fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
 fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch
