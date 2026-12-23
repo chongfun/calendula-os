@@ -384,6 +384,7 @@
   }
   .boardswitch a.active {
     font-weight: 600;
+    color: var(--prose);
     border-color: var(--label);
     background: color-mix(in srgb, var(--label) 12%, transparent);
   }
@@ -417,6 +418,10 @@
   body:not(.touch-first) .hints .touchonly { display: none; }
   body.touch-first .hints .keysonly { display: none; }
   :root{ --card:#f4f0e7; --well:#ece6d7; --line:#a29a86; }
+  /* Text on the cards uses --strong, not --ink. --ink is the e-ink panel's
+     black and stays dark in both themes, so on a dark card it disappears. */
+  :root{ --strong:#161614; --btn:#e6dfcd; --warn:#96450f; --sheen:rgba(255,255,255,.5); }
+  @media (prefers-color-scheme: dark){ :root{ --strong:#eeece2; --btn:#3a3225; --warn:#ee9a62; --sheen:rgba(255,255,255,.05); } }
 
   /* ---------------------------------------------- warm landing (minimal) */
   /* deep-amber calendula accent, seeded from the LED (#c98a2b); button text is ink, not white */
@@ -437,6 +442,10 @@
   .intro .lead{ margin-top:12px; color:var(--label); font-size:clamp(16px,2.1vw,18px); }
 
   /* shared install shell + primary button (designs add their own layout) */
+  /* The cards are tinted, so small text and accents need more contrast here
+     than the same colors get on the plain page ground. */
+  .install{ --label:#57534a; --cal:#875200; }
+  @media (prefers-color-scheme: dark){ .install{ --label:#ada593; --cal:#f0b429; } }
   .install{ width:min(640px,100%); margin:clamp(52px,9vw,96px) auto 0; text-align:center; }
   .install h2{ font-weight:400; font-size:clamp(25px,3.8vw,34px); letter-spacing:-.01em; }
   .flashbtn{ display:inline-flex; align-items:center; gap:9px; font-family:var(--body); font-size:16px; color:#161614; text-decoration:none;
@@ -471,17 +480,17 @@
   .install .sub{ margin:10px auto 28px; color:var(--prose); font-size:16px; max-width:42ch; }
   .flow{ text-align:left; background:var(--card); border-radius:20px; padding:clamp(22px,3.4vw,30px);
     box-shadow:0 0 0 1px var(--line),
-      0 1px 0 rgba(255,255,255,.5) inset,
+      0 1px 0 var(--sheen) inset,
       0 -1px 0 color-mix(in srgb,var(--line) 55%, transparent) inset,
       0 22px 50px -30px rgba(70,50,20,.5), 0 3px 8px -4px rgba(70,50,20,.13); }
   .stage + .stage{ margin-top:26px; }
-  .stitle{ font-size:13px; color:var(--label); margin-bottom:12px; }
+  .stitle{ font-size:15px; font-weight:600; color:var(--strong); margin-bottom:12px; }
   .stitle .no{ color:var(--cal); font-weight:600; margin-right:8px; }
   .devs{ display:grid; grid-template-columns:repeat(3,1fr); gap:11px; }
   .dev{ font:inherit; text-align:left; color:inherit; cursor:pointer; transition:.14s;
     background:var(--well); border:0; border-radius:14px; padding:14px 16px; }
   .dev b{ display:block; font-weight:600; font-size:15px; margin-bottom:2px; }
-  .dev span{ font-size:12.5px; color:var(--label); }
+  .dev span{ font-size:13px; color:var(--label); }
   .dev:hover{ background:color-mix(in srgb,var(--cal) 9%,var(--well)); }
   .dev.on{ background:color-mix(in srgb,var(--cal) 15%,var(--card));
     box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--cal) 60%,transparent); }
@@ -492,48 +501,55 @@
   .dev.on .pick{ display:block; margin-top:7px; font-size:11px; font-weight:600;
     letter-spacing:.07em; text-transform:uppercase; color:var(--cal); }
   .detect{ margin-top:13px; }
-  .detectbtn{ font-family:var(--body); font-size:13.5px; color:var(--ink); cursor:pointer;
-    background:var(--well); border:0; border-radius:12px; padding:10px 18px; transition:.14s; }
+  .detectbtn{ font-family:var(--body); font-size:14px; color:var(--strong); cursor:pointer;
+    background:var(--btn); border:0; box-shadow:inset 0 0 0 1px var(--line); border-radius:12px; padding:10px 18px; transition:.14s; }
   .detectbtn:hover{ color:var(--cal); background:color-mix(in srgb,var(--cal) 12%,var(--card)); }
-  .detectbtn[disabled]{ opacity:.55; cursor:default; }
-  .detectnote{ font-size:12.5px; color:var(--label); margin-top:10px; line-height:1.6; max-width:56ch; }
-  .detectnote.bad{ color:#b4632a; }
-  .afterflash{ font-size:12.5px; color:var(--label); margin-top:10px; line-height:1.6; max-width:60ch; }
-  .afterflash b{ font-family:var(--mono); font-size:12px; color:var(--ink); }
+  .detectbtn[disabled]{ opacity:.7; cursor:default; }
+  .detectnote{ font-size:13.5px; color:var(--label); margin-top:10px; line-height:1.55; }
+  .detectnote.bad{ color:var(--warn); }
+  .afterflash{ margin-top:22px; font-size:14px; color:var(--prose); line-height:1.6; }
+  .afterflash h3{ font-size:14px; font-weight:600; color:var(--strong); margin-bottom:4px; }
+  .afterflash p + p{ margin-top:8px; }
+  .install p{ text-wrap:pretty; }
+  .install .sub{ text-wrap:balance; }
+  .install b{ color:var(--strong); }
+  .install code{ font-family:var(--mono); font-size:.88em; line-height:1; color:var(--strong); overflow-wrap:anywhere; }
+  .install code.cmd{ display:block; line-height:1.5; margin:8px 0; padding:9px 12px; background:var(--well); border-radius:8px; }
+  /* Cases most people do not hit. The summary names who should open it. */
+  .more{ margin-top:12px; font-size:14px; color:var(--prose); line-height:1.6; }
+  .more summary{ cursor:pointer; color:var(--strong); }
+  .more summary:hover{ color:var(--cal); }
+  .more p{ margin-top:8px; }
+  .more a{ color:var(--cal); }
   /* Inert until a device is chosen: the wrong file is the failure mode. */
-  .ghost.off, .dl2.off{ opacity:.5; pointer-events:none; }
+  .ghost.off, .dl2.off{ background:var(--well); color:var(--label); box-shadow:none; pointer-events:none; }
   .asset{ display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:15px 16px; background:var(--well); border-radius:12px; margin-bottom:16px; }
-  .asset .k{ display:block; font-size:10.5px; letter-spacing:.06em; text-transform:uppercase; color:var(--label); margin-bottom:4px; }
+  .asset .k{ display:block; font-size:11.5px; letter-spacing:.06em; text-transform:uppercase; color:var(--label); margin-bottom:4px; }
   .asset b{ font-weight:600; font-size:13.5px; font-family:var(--mono); }
   .status{ display:flex; align-items:center; gap:9px; font-size:13px; color:var(--prose); margin-bottom:18px; line-height:1.45; }
   .status .dot{ flex:none; width:8px; height:8px; border-radius:50%; background:var(--cal); box-shadow:0 0 0 3px color-mix(in srgb,var(--cal) 22%,transparent); }
-  .status.no .dot{ background:#b4632a; box-shadow:0 0 0 3px color-mix(in srgb,#b4632a 22%,transparent); }
+  .status.no .dot{ background:var(--warn); box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 22%,transparent); }
   .acts{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  .ghost{ font-family:var(--body); font-size:15px; color:var(--ink); text-decoration:none; background:var(--well); border-radius:12px; padding:12px 22px; transition:.14s; }
+  .ghost{ font-family:var(--body); font-size:15px; color:var(--strong); text-decoration:none; background:var(--btn); box-shadow:inset 0 0 0 1px var(--line); border-radius:12px; padding:12px 22px; transition:.14s; }
   .ghost:hover{ color:var(--cal); background:color-mix(in srgb,var(--cal) 12%,var(--card)); }
-  .ghost.lead{ color:#161614; background:color-mix(in srgb,var(--cal) 22%,var(--card)); }
+  .ghost.lead{ color:var(--strong); background:color-mix(in srgb,var(--cal) 22%,var(--card)); }
   .flashbtn.off{ background:var(--well); color:var(--label); box-shadow:none; cursor:not-allowed; pointer-events:none; }
-  .req{ font-size:12.5px; color:var(--label); margin-top:14px; line-height:1.55; }
-  .devnote{ font-size:12.5px; color:var(--label); margin-top:6px; line-height:1.55; }
-  .devnote a{ color:var(--cal); text-decoration:none; }
-  .devnote a:hover{ text-decoration:underline; }
+  .req{ font-size:13.5px; color:var(--label); margin-top:14px; line-height:1.55; }
+  .devnote{ font-size:13.5px; color:var(--label); margin-top:18px; line-height:1.55; }
+  .devnote a{ color:var(--cal); }
   .sdcard{ text-align:left; background:var(--card); border-radius:20px; padding:clamp(22px,3.4vw,30px); margin-top:14px;
     box-shadow:0 0 0 1px var(--line),
-      0 1px 0 rgba(255,255,255,.5) inset,
+      0 1px 0 var(--sheen) inset,
       0 -1px 0 color-mix(in srgb,var(--line) 55%, transparent) inset,
       0 22px 50px -30px rgba(70,50,20,.5), 0 3px 8px -4px rgba(70,50,20,.13); }
-  .sdcard .txt{ font-size:14px; color:var(--prose); line-height:1.6; margin-bottom:15px; max-width:58ch; }
+  .sdcard .txt{ font-size:14px; color:var(--prose); line-height:1.6; margin-bottom:15px; }
   .sdsteps{ display:grid; gap:9px; margin:0 0 17px; padding:0; }
-  .sdsteps li{ list-style:none; display:flex; gap:11px; align-items:center; font-size:14px; color:var(--prose); }
+  .sdsteps li{ list-style:none; display:flex; gap:11px; align-items:flex-start; font-size:14px; line-height:22px; color:var(--prose); }
   .sdsteps .n{ flex:none; width:22px; height:22px; border-radius:50%; background:var(--well); color:var(--cal); font-size:12px; font-weight:600; display:grid; place-items:center; }
-  .dl2{ display:inline-block; font-size:14.5px; color:var(--ink); background:var(--well); border-radius:12px; padding:11px 20px; text-decoration:none; transition:.14s; }
+  .dl2{ display:inline-block; font-size:14.5px; color:var(--strong); background:var(--btn); box-shadow:inset 0 0 0 1px var(--line); border-radius:12px; padding:11px 20px; text-decoration:none; transition:.14s; }
   .dl2:hover{ color:var(--cal); background:color-mix(in srgb,var(--cal) 12%,var(--card)); }
-  @media (prefers-color-scheme: dark) {
-    .ghost,
-    .dl2 {
-      color: var(--prose);
-    }
-  }
+  .sdcard .dl2 ~ div > .txt:first-child{ margin-top:18px; }
+  .sdcard > :last-child > :last-child{ margin-bottom:0; }
   .install .rel{ margin-top:20px; font-size:13px; } .install .rel a{ color:var(--cal); text-decoration:none; }
   @media(max-width:600px){ .devs{ grid-template-columns:1fr; } }
   @media(max-width:520px){ .asset{ grid-template-columns:1fr 1fr; } }
@@ -544,8 +560,7 @@
 
   /* The inline FWUPDATE.BIN link fell back to the browser's default blue,
      which clashed with the warm palette; match the other prose links. */
-  .sdcard .txt a{ color:var(--cal); text-decoration:none; }
-  .sdcard .txt a:hover{ text-decoration:underline; }
+  .sdcard .txt a{ color:var(--cal); }
 </style>
 </head>
 <body>
@@ -628,7 +643,7 @@
       <p class="stitle"><span class="no">2</span>Flash over USB</p>
       <div class="asset">
         <div><span class="k">Version</span><b>v0.12.0</b></div>
-        <div><span class="k">Image</span><b id="img">firmware-x3.bin</b></div>
+        <div><span class="k">Image</span><b id="img">Not chosen yet</b></div>
         <div><span class="k">Size</span><b id="size" data-size-x4-pro="~3.8 MB">~3.6 MB</b></div>
       </div>
       <!-- Announced: a disabled button leaves the tab order, so without this a
@@ -642,9 +657,29 @@
         <esp-web-install-button id="flasher"><button type="button" slot="activate" class="flashbtn off" id="flash" disabled>Flash</button><span slot="unsupported" class="ewt-note"></span><span slot="not-allowed" class="ewt-note">Web flashing needs a secure (https) connection.</span></esp-web-install-button>
         <a class="ghost off" href="#" id="dl" aria-disabled="true" tabindex="-1">Download .bin</a>
       </div>
-      <p class="req">Uses WebSerial, in Chrome or Edge on the desktop. Wake the reader to its home screen and connect it. If you checked your reader above, you will be asked to pick it again here — that is normal.</p>
-      <p class="afterflash" data-boards="x4 x3" hidden>The reader restarts on its own when flashing finishes. Start holding <b>Back</b> + <b>Up</b> before the progress reaches 100%, and keep holding until the reader has restarted: on firmware that supports this recovery shortcut (such as Calendula), that is what makes it start the new firmware rather than the one it had if it has ever updated itself from its card, and otherwise it does nothing. If migrating from other firmware (like CrossPoint) that updated into slot 1, <b>Back</b> + <b>Up</b> cannot switch slots; clear slot selection with esptool (<b>esptool.py erase_region 0xe000 0x2000</b>) on an unlocked reader, or install through that firmware's updater. If the screen then stays blank or looks scrambled, the image was probably for the other device. Nothing is damaged. Take out the SD card, open <b>BOARDID.TXT</b> on it, and flash the file it names.</p>
-      <p class="afterflash" data-boards="x4-pro" hidden>The reader restarts on its own when flashing finishes. Start holding <b>Right</b> + <b>Power</b> before the progress reaches 100%, and keep holding until the reader has restarted. If the reader has ever updated itself from its card under CalendulaOS, that makes it start the new firmware and not the one it had. Otherwise it does nothing. Do not hold <b>Left</b> while the reader restarts. That key puts it in download mode, where it will not start until you restart it again. If other firmware (like CrossPoint) last updated itself into the second slot, the keys cannot switch slots. Clear the slot selection with esptool (<b>esptool --chip esp32s3 erase-region 0xe000 0x2000</b>), or install through that firmware's updater.</p>
+      <p class="req">Uses WebSerial, in Chrome or Edge on the desktop. Wake the reader to its home screen and connect it. If you checked your reader above, you will be asked to pick it again here. That is normal.</p>
+      <div class="afterflash" data-boards="x4 x3" hidden>
+        <h3>When flashing finishes</h3>
+        <p>The reader restarts on its own. Start holding <b>Back</b> + <b>Up</b> before the progress reaches 100%, and keep holding until the reader has restarted. If the reader has ever updated itself from its card, that makes it start the new firmware and not the one it had. Otherwise it does nothing.</p>
+        <details class="more"><summary>Coming from other firmware, like CrossPoint?</summary>
+          <p><b>Back</b> + <b>Up</b> works only on firmware that supports this recovery shortcut, such as CalendulaOS. If other firmware last updated itself into slot 1, the keys cannot switch slots. On an unlocked reader, clear the slot selection with esptool:</p>
+          <code class="cmd">esptool.py erase_region 0xe000 0x2000</code>
+          <p>Or install through that firmware's updater.</p>
+        </details>
+        <details class="more"><summary>Screen blank or scrambled after the restart?</summary>
+          <p>The image was probably for the other device. Nothing is damaged. Take out the SD card, open <code>BOARDID.TXT</code> on it, and flash the file it names.</p>
+        </details>
+      </div>
+      <div class="afterflash" data-boards="x4-pro" hidden>
+        <h3>When flashing finishes</h3>
+        <p>The reader restarts on its own. Start holding <b>Right</b> + <b>Power</b> before the progress reaches 100%, and keep holding until the reader has restarted. If the reader has ever updated itself from its card under CalendulaOS, that makes it start the new firmware and not the one it had. Otherwise it does nothing.</p>
+        <p><b>Do not hold Left while the reader restarts.</b> That key puts it in download mode, where it will not start until you restart it again.</p>
+        <details class="more"><summary>Coming from other firmware, like CrossPoint?</summary>
+          <p>If other firmware last updated itself into the second slot, the keys cannot switch slots. Clear the slot selection with esptool:</p>
+          <code class="cmd">esptool --chip esp32s3 erase-region 0xe000 0x2000</code>
+          <p>Or install through that firmware's updater.</p>
+        </details>
+      </div>
       <p class="devnote">Prefer the command line? Download the .bin and flash it with esptool over USB. See the <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md">docs</a>.</p>
     </div>
   </div>
@@ -654,41 +689,44 @@
     <p class="txt" data-boards="none">Choose your device above to see its steps.</p>
     <div data-boards="x4-pro" hidden>
     <p class="txt">For an X4 Pro that already runs CalendulaOS with a valid CalendulaOS recovery anchor in slot 0. A first install goes over USB.</p>
-    <ul class="sdsteps">
-      <li><span class="n">1</span> Download the SD image.</li>
-      <li><span class="n">2</span> Copy it to the root of the SD card as <b>FWUPDX4P.BIN</b> (delete any old <b>READER/PROBE.TXT</b> on the card if you want to confirm the version after restarting).</li>
-      <li><span class="n">3</span> Restart the reader. If it is running from slot 1, it bounces through slot 0 first and restarts twice. When the update succeeds, it deletes <b>FWUPDX4P.BIN</b> and starts the new firmware.</li>
-    </ul>
+    <ol class="sdsteps">
+      <li><span class="n" aria-hidden="true">1</span><span>Download the SD image.</span></li>
+      <li><span class="n" aria-hidden="true">2</span><span>Copy it to the root of the SD card as <code>FWUPDX4P.BIN</code>. To confirm the version after restarting, also delete any old <code>READER/PROBE.TXT</code> on the card.</span></li>
+      <li><span class="n" aria-hidden="true">3</span><span>Restart the reader. If it is running from slot 1, it bounces through slot 0 first and restarts twice. When the update succeeds, it deletes <code>FWUPDX4P.BIN</code> and starts the new firmware.</span></li>
+    </ol>
     </div>
     <div data-boards="x4 x3" hidden>
     <p class="txt">For readers with USB flashing locked at the factory. It writes only the app slot and leaves the bootloader intact.</p>
-    <ul class="sdsteps">
-      <li><span class="n">1</span> Download the SD image for your device.</li>
-      <li><span class="n">2</span> Copy it to the root of the SD card as <b>update.bin</b>.</li>
-      <li><span class="n">3</span> Power on holding <b>Power + Up</b> to flash with the OEM updater.</li>
-      <li><span class="n">4</span> Before progress reaches 100%, switch to holding <b>Back</b> + <b>Up</b> and keep holding until the reader has restarted: if the reader has ever updated itself from its card under Calendula, this switches it to the new slot-0 firmware (otherwise it does nothing).</li>
-    </ul>
+    <ol class="sdsteps">
+      <li><span class="n" aria-hidden="true">1</span><span>Download the SD image for your device.</span></li>
+      <li><span class="n" aria-hidden="true">2</span><span>Copy it to the root of the SD card as <code>update.bin</code>.</span></li>
+      <li><span class="n" aria-hidden="true">3</span><span>Power on holding <b>Power + Up</b> to flash with the OEM updater.</span></li>
+      <li><span class="n" aria-hidden="true">4</span><span>Before progress reaches 100%, switch to holding <b>Back</b> + <b>Up</b> and keep holding until the reader has restarted. If the reader has ever updated itself from its card under CalendulaOS, this switches it to the new slot-0 firmware. Otherwise it does nothing.</span></li>
+    </ol>
     </div>
     <a class="dl2 off" href="#" id="sd" aria-disabled="true" tabindex="-1">Download SD image &#8595;</a>
     <div data-boards="x4-pro" hidden>
-    <p class="txt">If slot 0 holds foreign firmware or an incomplete image (for example after an interrupted USB flash), or if the handoff after writing fails, the reader still deletes <b>FWUPDX4P.BIN</b> and keeps running the previous firmware. On a normal boot, the reader writes a fresh <b>READER/PROBE.TXT</b> with its running version, though an SD write failure can skip refreshing an existing file; delete it before updating so only a newly written file is present. If <b>READER/PROBE.TXT</b> was not recreated or still shows the old version, flash the X4 Pro image over USB above (holding <b>Right</b> + <b>Power</b> while it restarts if needed) to restore slot 0 before trying another SD update.</p>
+    <details class="more"><summary>Still on the old version after the update?</summary>
+    <p>If slot 0 holds foreign firmware or an incomplete image (for example after an interrupted USB flash), or if the handoff after writing fails, the reader still deletes <code>FWUPDX4P.BIN</code> and keeps running the previous firmware. On a normal boot, the reader writes a fresh <code>READER/PROBE.TXT</code> with its running version, though an SD write failure can skip refreshing an existing file; delete it before updating so only a newly written file is present. If <code>READER/PROBE.TXT</code> was not recreated or still shows the old version, flash the X4 Pro image over USB above (holding <b>Right</b> + <b>Power</b> while it restarts if needed) to restore slot 0 before trying another SD update.</p>
+    </details>
     </div>
     <div data-boards="x4 x3" hidden>
-    <p class="txt">Already running Calendula? Use <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDX3.BIN">FWUPDX3.BIN</a> on X3 or <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDATE.BIN">FWUPDATE.BIN</a> on X4 and reboot normally.</p>
+    <p class="txt">Already running CalendulaOS? Use <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDX3.BIN">FWUPDX3.BIN</a> on X3 or <a href="https://github.com/chongfun/calendula-os/releases/latest/download/FWUPDATE.BIN">FWUPDATE.BIN</a> on X4 and reboot normally.</p>
     <!-- Reworded when the identity dropped its `(MarigoldOS)` suffix and moved
          to u2: a v0.5.0-or-older reader refuses the newer trigger file on
          purpose, and does so silently, so the line above is wrong for exactly
          the people most likely to read it. -->
-    <p class="txt">On <b>v0.5.0 or older</b>, that will not work — the reader
-    will ignore the file and carry on as before. Nothing is broken; those builds
-    check for a name this release no longer uses.</p>
-    <p class="txt">Fixing it takes two steps, once. Flash from a computer using
-    the button above, or with the SD image: that replaces one of the reader's
+    <details class="more"><summary>On <b>v0.5.0 or older</b>, that will not work. Open this for the fix.</summary>
+    <p>The reader will ignore the file and carry on as before. Nothing is
+    broken. Those builds check for a name this release no longer uses.</p>
+    <p>Fixing it takes two steps, once. Flash from a computer using
+    the button above, or with the SD image. That replaces one of the reader's
     two copies of the firmware. Then start holding <b>Back</b> + <b>Up</b> before
     progress reaches 100% and keep holding until it restarts, and run one more
     update from the card to replace the second copy. After that, card updates work
     normally again.
     <a href="https://github.com/chongfun/calendula-os/blob/main/docs/FLASHING.md#crossing-the-identity-rename-u1-to-u2">The full steps are here.</a></p>
+    </details>
     </div>
   </div>
 
@@ -703,7 +741,7 @@
 </div>
 
 <footer class="foot">
-  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="#">Docs</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
+  MIT · <a href="https://github.com/chongfun/calendula-os">GitHub</a> · <a href="https://github.com/chongfun/calendula-os/tree/main/docs">Docs</a> · a fork of <a href="https://github.com/Jon-Vii/marigold-os">MarigoldOS</a>
 </footer>
 
 <script>
@@ -1218,7 +1256,7 @@
     // reader, or one click on a key would leave the arrows dead.
     const target = event.target;
     const control = target instanceof Element && target.closest(
-      "a, button, input, select, textarea, [contenteditable], esp-web-install-button, ewt-install-dialog, ewt-no-port-picked-dialog",
+      "a, button, summary, input, select, textarea, [contenteditable], esp-web-install-button, ewt-install-dialog, ewt-no-port-picked-dialog",
     );
     if (control && (event.key === "Enter" || !device.contains(control))) return;
     const map = {
@@ -1318,7 +1356,8 @@
   // here with it), but an unset param no longer becomes an X3 -- which made
   // flashing the wrong image one missed click for every X4 owner.
   const qBoard=new URLSearchParams(window.location.search).get("board");
-  if(Object.hasOwn(NAME,qBoard||"")) set(qBoard); else gate();
+  if(Object.hasOwn(NAME,qBoard||"")) set(qBoard);
+  else{ if(size) size.textContent="Varies"; gate(); }
 
   // --- Ask the reader which board it is -----------------------------------
   //
@@ -1421,11 +1460,11 @@
         // The reader answered, and the answer was "I am not sure" -- which is
         // a real verdict from current firmware, not an old one. It boots
         // normally in this state, so nothing is wrong with the device.
-        say("This reader could not tell which board it is. That is not a fault — it starts up normally. Please choose your device above.",true);
+        say("This reader could not tell which board it is. That is not a fault. It starts up normally. Please choose your device above.",true);
       }else if(CALENDULA.test(found.text)){
         say("This reader runs an older CalendulaOS that cannot report its board. Please choose it above.",true);
       }else{
-        say("Nothing came back from the reader. Unplug it, plug it in again, then try once more — or choose your device above.",true);
+        say("Nothing came back from the reader. Unplug it, plug it in again, then try once more. Or choose your device above.",true);
       }
     }catch(e){
       say(e&&e.name==="NotFoundError"
