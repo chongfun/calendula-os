@@ -2380,14 +2380,36 @@ fn recover_relayout_rollback(
     }
 }
 
+/// The identity of the pack a typeface byte names in the list in hand.
+fn named_font_pack(sd_library: &ReaderStore, typeface: u8) -> Option<u64> {
+    match display::font::typeface_from_u8(typeface) {
+        Some((display::font::FontFamily::Custom, pack)) => {
+            Some(sd_library.font_pack_identity(pack))
+        }
+        _ => None,
+    }
+}
+
 /// List the card's font packs again and tell the app what moved.
 fn rescan_font_packs(
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
+    pending_settings: &mut Option<PersistedAppState>,
     #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
 ) {
+    let owed = pending_settings
+        .as_ref()
+        .and_then(|settings| named_font_pack(sd_library, settings.font_family));
     let kept = book_build::scan_font_packs(card, sd_library);
+    // Settings still owed to the card name their pack by place in the list
+    // just replaced. They follow the pack, or drop it when it is gone.
+    if let (Some(settings), Some(identity)) = (pending_settings.as_mut(), owed) {
+        settings.font_family = match sd_library.font_pack_index(identity) {
+            Some(pack) => display::font::typeface_to_u8(display::font::FontFamily::Custom, pack),
+            None => display::font::FontFamily::Literata as u8,
+        };
+    }
     // A relayout's way back names its pack by place in the list just replaced.
     #[cfg(feature = "touch-ui")]
     if let Some((_, settings, _, _)) = pending_place
@@ -3560,6 +3582,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                pending_settings,
                 #[cfg(feature = "touch-ui")]
                 pending_place,
             );
@@ -3618,6 +3641,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                pending_settings,
                 #[cfg(feature = "touch-ui")]
                 pending_place,
             );

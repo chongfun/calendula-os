@@ -2389,13 +2389,16 @@ pub struct BookOpenRollback {
     pub image_mode: ImageMode,
 }
 
-#[cfg(feature = "touch-ui")]
 impl BookOpenRollback {
     /// Fold a font pack rescan ([`LibraryEvent::CustomFont`]) that arrives
     /// while the open is in flight. The rollback names its pack by place, so
     /// one whose place now holds another pack is lost, and restoring falls
     /// back as it does for a pack the card no longer has.
     pub fn font_packs_rescanned(&mut self, kept: u8) {
+        self.page_layout = self
+            .page_layout
+            .map(|stamp| stamp_after_font_rescan(stamp, kept));
+        #[cfg(feature = "touch-ui")]
         if self.font_family == FontFamily::Custom && !font_pack_kept(kept, self.font_pack) {
             self.font_pack = display::font::LOST_FONT_PACK;
         }
@@ -2406,6 +2409,16 @@ impl BookOpenRollback {
 /// by the `kept` bits of [`LibraryEvent::CustomFont`].
 pub const fn font_pack_kept(kept: u8, pack: u8) -> bool {
     pack < display::font::MAX_FONT_PACKS && kept >> pack & 1 != 0
+}
+
+/// Whether a font pack rescan took the typeface away from the page being
+/// read. The storage task still holds the book in that typeface, so the app
+/// owes the open that sets it again, and the frame that goes with it.
+pub fn reading_typeface_lost(before: &ReaderState, after: &ReaderState) -> bool {
+    before.view == AppView::Reading
+        && after.view == AppView::Reading
+        && before.font_family == FontFamily::Custom
+        && after.font_family != FontFamily::Custom
 }
 
 /// How a book-open transaction ended.
@@ -3277,9 +3290,23 @@ pub const fn layout_stamp_for(type_settings: TypeSettings, portrait: bool) -> u1
 }
 
 /// The typeface byte ([`TypeSettings::typeface`]) in a [`layout_stamp_for`].
-#[cfg(any(test, feature = "touch-ui"))]
 const fn stamped_typeface(stamp: u16) -> u8 {
     (stamp & 0xF) as u8
+}
+
+/// A page's layout stamp after a font pack rescan. A stamp names its pack by
+/// place, so one whose place now holds another pack is marked lost. No layout
+/// has the lost place, so the page number is not taken for the new pack's,
+/// and the stamp still reads as another typeface's.
+fn stamp_after_font_rescan(stamp: u16, kept: u8) -> u16 {
+    match display::font::typeface_from_u8(stamped_typeface(stamp)) {
+        Some((FontFamily::Custom, pack)) if !font_pack_kept(kept, pack) => {
+            let lost =
+                display::font::typeface_to_u8(FontFamily::Custom, display::font::LOST_FONT_PACK);
+            (stamp & !0xF) | lost as u16
+        }
+        _ => stamp,
+    }
 }
 
 /// Compact non-zero encoding of a 16-bit reader layout stamp
@@ -3825,8 +3852,8 @@ impl LibraryEvent {
     ///
     /// The library-event channel is small and lossy on purpose: most of what
     /// crosses it is a refresh, and a dropped one is made good by the next
-    /// event or the next render. These three are not refreshes. Each one
-    /// releases a lock the app took when it handed the work over, and nothing
+    /// event or the next render. The ones named here are not. Most
+    /// release a lock the app took when it handed the work over, and nothing
     /// reissues them — the storage task has already done the work and moved
     /// on, so a dropped one leaves the app waiting for the rest of the visit:
     ///
@@ -3839,6 +3866,9 @@ impl LibraryEvent {
     ///   holds the whole Library list still while it waits.
     /// - `Restored` is what the boot render waits for before drawing.
     ///   `SettingsRestored` replaces it when the saved book is gone.
+    /// - `CustomFont` holds no lock, but it says which places in the font
+    ///   pack list changed since the one before it. The next one does not
+    ///   repeat that, so a dropped one leaves the app naming another pack.
     ///
     /// The senders route on this, so an event that settles something is
     /// protected by naming it here rather than by every call site
@@ -3862,6 +3892,7 @@ impl LibraryEvent {
                 | Self::RowIsBook { .. }
                 | Self::RowFailed { .. }
                 | Self::LibraryUnreadable { .. }
+                | Self::CustomFont { .. }
         )
     }
 }
@@ -5647,6 +5678,9 @@ impl ReaderState {
             LibraryEvent::CustomFont { count, kept } => {
                 self.custom_font_available = count > 0;
                 self.font_pack_count = count;
+                self.page_layout = self
+                    .page_layout
+                    .map(|stamp| stamp_after_font_rescan(stamp, kept));
                 // The place the reader chose may now name another pack.
                 let moved = !font_pack_kept(kept, self.font_pack);
                 if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
@@ -10211,7 +10245,7 @@ mod tests {
     }
 
     /// Events that release a lock the app took when it handed work over.
-    fn settling_events() -> [LibraryEvent; 9] {
+    fn settling_events() -> [LibraryEvent; 10] {
         [
             LibraryEvent::CacheCleared {
                 request_id: 1,
@@ -10284,17 +10318,17 @@ mod tests {
             LibraryEvent::LibraryUnreadable {
                 browse_epoch: EPOCH,
             },
+            LibraryEvent::CustomFont { count: 1, kept: 1 },
         ]
     }
 
     /// The rest: the next event or the next render makes a dropped one good.
-    fn refresh_events() -> [LibraryEvent; 4] {
+    fn refresh_events() -> [LibraryEvent; 3] {
         [
             LibraryEvent::Scanned {
                 count: 4,
                 catalog_epoch: EPOCH,
             },
-            LibraryEvent::CustomFont { count: 1, kept: 1 },
             LibraryEvent::ChapterPage {
                 book_id: 2,
                 chapter: 0,
@@ -10578,11 +10612,13 @@ mod tests {
         };
         // Channel starts full: folder A, a droppable scan refresh, root listing,
         // and 5 additional refresh events.
-        let mut queue = filled(
-            [folder_a, scan_refresh, root_listing]
-                .into_iter()
-                .chain((0..5).map(|_| LibraryEvent::CustomFont { count: 1, kept: 1 })),
-        );
+        let mut queue = filled([folder_a, scan_refresh, root_listing].into_iter().chain(
+            (0..5).map(|page| LibraryEvent::ChapterPage {
+                book_id: 2,
+                chapter: 0,
+                page,
+            }),
+        ));
 
         let newcomer = LibraryEvent::CacheCleared {
             request_id: 99,
@@ -13563,6 +13599,44 @@ mod tests {
             kept: 0b111,
         };
         assert_eq!(typeface(shorter), (FontFamily::Literata, 0));
+    }
+
+    /// A page counted in a pack is not taken for a page of the pack that
+    /// takes its place, in the state and in a rollback alike.
+    #[test]
+    fn a_page_counted_in_a_lost_pack_is_not_current_in_the_next_one() {
+        let mut state = ReaderState::boot()
+            .apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept: 0 });
+        state.view = AppView::Reading;
+        state.book_id = ReaderSource::sd(0).book_id();
+        state.page = 5;
+        state.font_family = FontFamily::Custom;
+        state.font_pack = 1;
+        state.stamp_page_layout();
+        let counted = state.page_layout;
+        let resolves = |state: &ReaderState| {
+            let command = open_book_command(state, 0, 1, None, None, None);
+            matches!(
+                command,
+                StorageCommand::OpenBook {
+                    resolve_place: true,
+                    ..
+                }
+            )
+        };
+        for (kept, current) in [(0b010, true), (0b101, false)] {
+            let mut rollback = state.open_rollback();
+            rollback.font_packs_rescanned(kept);
+            let mut next =
+                state.apply_library_event(CTX, LibraryEvent::CustomFont { count: 3, kept });
+            assert_eq!(reading_typeface_lost(&state, &next), !current);
+            assert_eq!(rollback.page_layout, next.page_layout);
+            assert_eq!(next.page_layout == counted, current);
+            // The reader chooses the pack that is at that place now.
+            next.font_family = FontFamily::Custom;
+            next.font_pack = 1;
+            assert_eq!(resolves(&next), !current, "{kept:#b}");
+        }
     }
 
     #[test]

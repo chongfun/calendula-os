@@ -2976,7 +2976,7 @@ where
 
 /// The newest STATEA/STATEB record and its length. A card last written
 /// before the record carried a font pack holds the shorter record, which is
-/// looked for only when no record of the current length is there.
+/// looked for only when no record of the current length could be read.
 fn read_state_generations<
     D,
     T,
@@ -2992,7 +2992,7 @@ where
     T: TimeSource,
 {
     let current = read_two_generation(cache_root, STATE_GENERATIONS, STATE_DURABLE_MAGIC, bytes);
-    if current != TwoGenerationRead::Absent {
+    if current.found() {
         return (current, bytes.len());
     }
     let old = proto::nvm::AppStateRecord::V5_ENCODED_LEN;
@@ -3002,6 +3002,18 @@ where
         STATE_DURABLE_MAGIC,
         &mut bytes[..old],
     );
+    // A side refused above may hold a record of the current length, whatever
+    // it answers here: the shorter one is used, but not as the whole story.
+    let read = match (current, read) {
+        (TwoGenerationRead::Fault, TwoGenerationRead::Found { newest, .. }) => {
+            TwoGenerationRead::Found {
+                saw_both: false,
+                newest,
+            }
+        }
+        (TwoGenerationRead::Fault, _) => TwoGenerationRead::Fault,
+        (_, read) => read,
+    };
     (read, old)
 }
 
@@ -3065,12 +3077,6 @@ where
         (TwoGenerationRead::Absent, _) => Ok(read_legacy_state_file(&cache_root, &mut bytes)),
     }
 }
-
-/// How many times [`scan_font_packs`] walks the fonts folder. Each walk
-/// takes the next [`MAX_FONT_PACKS`] pack files by name, so files that are
-/// not packs, such as the sidecars a Mac leaves, cannot hide the real ones
-/// unless there are more than three walks' worth before them.
-const FONT_PACK_SCAN_WALKS: usize = 4;
 
 /// The next pack files of one walk over the fonts folder: the
 /// [`MAX_FONT_PACKS`] lowest names above `after`, in order.
@@ -3136,6 +3142,8 @@ impl FontPackBatch {
 /// List the font packs on the card into `packs`, in file name order, and
 /// return how many there are. Only each file's header is read. A file that
 /// is not a whole pack is passed over, and so is a second copy of a pack.
+/// Each walk of the folder takes the next names in order, so files that are
+/// not packs, such as the sidecars a Mac leaves, cost walks but hide nothing.
 pub fn scan_font_packs<
     D,
     T,
@@ -3159,7 +3167,7 @@ where
     };
     let mut count = 0;
     let mut after = None;
-    for _ in 0..FONT_PACK_SCAN_WALKS {
+    loop {
         let mut batch = FontPackBatch::after(after);
         let walked = fonts.iterate_dir(|entry| {
             if !entry.attributes.is_directory() {
@@ -3174,9 +3182,6 @@ where
             break;
         }
         for file in batch.files() {
-            if count == packs.len() {
-                return count;
-            }
             let Some(header) = read_font_pack_header(&fonts, file.as_str()) else {
                 continue;
             };
@@ -3192,6 +3197,9 @@ where
                 file: *file,
             };
             count += 1;
+            if count == packs.len() {
+                return count;
+            }
         }
         if !batch.is_full() {
             break;

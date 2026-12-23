@@ -2311,9 +2311,10 @@ on from it, so the old state is there until the new one has landed.
 `/READER/FONTS/` holds up to eight packs, each a `.FNT` file with an 8.3 name
 (`proto::font_pack`). The scan (`reader_cache::files::scan_font_packs`) walks
 the folder for names, eight at a time in name order, and reads only each
-file's 64-byte header. `ReaderStore` keeps each pack's identity and file name,
-and the list order is file name order. A file that is not a whole pack and a
-second copy of a pack are passed over.
+file's 64-byte header, until it has eight packs or runs out of names.
+`ReaderStore` keeps each pack's identity and file name, and the list order is
+file name order. A file that is not a whole pack and a second copy of a pack
+are passed over.
 
 `TypeSettings::pack` names the layout's pack by its place in that list, so a
 pack change travels with the layout through a relayout and its rollback. The
@@ -2325,6 +2326,12 @@ rescan that moves or removes the chosen pack does the same
 rollback held by either side (`display::font::LOST_FONT_PACK`), so a relayout
 that fails after the rescan does not go back to the pack now at that place. The
 reader gets the unreadable-book page and Literata, as when the pack is gone.
+Everything else that names a pack by place is settled by the same rescan. A
+page's layout stamp is marked lost, so its number is not reused in the pack that
+took the place. Settings the card has refused follow their pack to its new
+place. The page being read is opened again in Literata at the saved place. The
+event says only what changed since the last scan, so it is one of the events the
+channel must deliver.
 
 One pack's face records are resident. `storage::book_build::adopt_layout`
 reads the layout pack's faces when the layout is set. Until they are resident

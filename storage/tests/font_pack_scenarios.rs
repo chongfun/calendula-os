@@ -158,8 +158,8 @@ fn the_card_lists_its_packs_by_file_name_from_their_headers() {
 #[test]
 fn stray_files_do_not_hide_packs_and_the_list_stops_at_eight() {
     let mut files = Vec::new();
-    // Twelve files that are not packs sort ahead of every pack.
-    for stray in 0..12 {
+    // Forty files that are not packs sort ahead of every pack.
+    for stray in 0..40 {
         files.push((format!("0JUNK{stray:02}.FNT"), b"junk".to_vec()));
     }
     for pack in 0..10u64 {
@@ -476,6 +476,119 @@ fn a_save_is_refused_while_an_old_state_cannot_be_read() {
             break;
         }
     }
+}
+
+#[test]
+fn an_old_state_is_read_past_a_side_the_card_refuses() {
+    let card = card_with(&[]);
+    let mut old = proto::nvm::AppStateRecord::new(7);
+    for (name, generation) in [("STATEA.BIN", 9), ("STATEB.BIN", 10)] {
+        old.screen = generation;
+        let mut framed = [0u8; proto::durable::DURABLE_MAX_BYTES];
+        let payload = v5_payload(old);
+        let len =
+            proto::durable::encode_durable_record(*b"MGST", generation, &payload, &mut framed)
+                .expect("the old record fits");
+        card.put_short(&format!("READER/{name}"), &framed[..len]);
+    }
+    // The reads it takes to reach the folder say nothing about the files.
+    let to_folder = (0..)
+        .find(|&reads| {
+            card.session(|root| {
+                card.disk.refuse_read_in(Some(reads));
+                let _ = root.open_dir("READER");
+            });
+            let armed = card.disk.read_refusal_armed();
+            card.disk.refuse_read_in(None);
+            armed
+        })
+        .expect("the folder opens");
+    for reads in to_folder.. {
+        let mut refused = false;
+        let mut read = |whole: bool| {
+            let read = card.session(|root| {
+                card.disk.refuse_read_in(Some(reads));
+                if whole {
+                    reader_cache::files::read_state_file_whole(root)
+                } else {
+                    Ok(reader_cache::files::read_state_file(root))
+                }
+            });
+            refused = !card.disk.read_refusal_armed();
+            card.disk.refuse_read_in(None);
+            read
+        };
+        // A caller about to write it back is told the pair is incomplete.
+        let whole = read(true);
+        let screen = read(false).unwrap().map(|record| record.screen);
+        if !refused {
+            assert_eq!(screen, Some(10));
+            assert_eq!(whole, Ok(Some(old)));
+            break;
+        }
+        assert!(matches!(screen, Some(9 | 10)), "read {reads}: {screen:?}");
+        assert_eq!(whole, Err(()), "read {reads}");
+    }
+}
+
+/// Settings the card refused are still owed when a rescan moves the packs.
+#[test]
+fn settings_owed_through_a_rescan_keep_the_pack_they_named() {
+    for (gone, family, identity) in [
+        (false, FontFamily::Custom, BARE),
+        (true, FontFamily::Literata, 0),
+    ] {
+        let card = two_packs();
+        let mut device = Device::wake(&card);
+        let mut chosen = device.app;
+        chosen.font_family = FontFamily::Custom;
+        chosen.font_pack = 0;
+        card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+        device.send(app_core::StorageCommand::StoreSettings {
+            state: chosen.persisted(),
+        });
+        device.run_queued();
+        assert!(device.task.pending_settings.is_some(), "the save is owed");
+        card.disk.refuse_writes_with_magic(None);
+
+        if gone {
+            card.delete("READER/FONTS/ALPHA.FNT");
+        } else {
+            card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        }
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.run_queued();
+        assert!(storage::task::flush_pending_settings(
+            &mut device.card,
+            &device.store,
+            &mut device.task.pending_settings,
+        ));
+        let saved = card
+            .session(reader_cache::files::read_state_file)
+            .expect("the settings are saved");
+        assert_eq!(
+            (saved.font_family, saved.font_pack),
+            (family as u8, identity),
+            "pack gone: {gone}"
+        );
+    }
+}
+
+/// The page being read is set again when a rescan takes its pack away, with
+/// no key pressed.
+#[test]
+fn a_rescan_that_drops_the_pack_being_read_sets_the_page_in_literata() {
+    let card = two_packs();
+    let mut device = reading_in(&card, 0);
+    device.turn(4);
+    card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading);
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+    assert_eq!(device.store.type_settings(), device.app.type_settings());
+    assert!(device.store.holds_global_page(device.app.page));
+    assert!(!device.app.book_unreadable());
 }
 
 #[test]

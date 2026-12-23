@@ -438,10 +438,12 @@ impl Emulator {
         self.state.custom_font_available = available;
     }
 
-    /// Give the card these SD font packs, named in card order.
-    pub fn set_font_packs(&mut self, names: Vec<String>) {
+    /// Give the card these SD font packs, named in card order. Names past
+    /// the most a card's list holds are left out, as the firmware does.
+    pub fn set_font_packs(&mut self, mut names: Vec<String>) {
+        names.truncate(usize::from(display::font::MAX_FONT_PACKS));
         self.state.custom_font_available = !names.is_empty();
-        self.state.font_pack_count = names.len().min(usize::from(u8::MAX)) as u8;
+        self.state.font_pack_count = names.len() as u8;
         self.font_packs = names;
     }
 
@@ -2918,6 +2920,15 @@ impl eframe::App for EmulatorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_packs_stop_at_the_firmwares_limit() {
+        let limit = usize::from(display::font::MAX_FONT_PACKS);
+        let mut emu = Emulator::boot(None);
+        emu.set_font_packs((0..=limit).map(|pack| format!("Pack {pack}")).collect());
+        assert_eq!(usize::from(emu.state.font_packs()), limit);
+        assert_eq!(emu.font_packs.len(), limit);
+    }
 
     #[cfg(feature = "device-x3")]
     #[test]

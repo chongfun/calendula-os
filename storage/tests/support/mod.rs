@@ -1879,7 +1879,6 @@ impl Device {
         let events = std::mem::take(&mut self.host.events);
         for event in events {
             self.log.push(event);
-            #[cfg(feature = "touch-ui")]
             if let (LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
                 (event, self.open_rollback.as_mut())
             {
@@ -2066,6 +2065,16 @@ impl Device {
                 ) {
                     continue;
                 }
+            }
+            // The app task owes nothing for a font rescan the page being read
+            // does not show.
+            if matches!(event, LibraryEvent::CustomFont { .. })
+                && self.app.view == AppView::Reading
+                && !self.app.reading_overlay.is_touch_type_sheet()
+                && (self.opening_book.is_some()
+                    || !app_core::reading_typeface_lost(&before, &self.app))
+            {
+                continue;
             }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;

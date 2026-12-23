@@ -1662,7 +1662,6 @@ fn fold_library_event_with_relayout(
 ) -> bool {
     #[cfg(feature = "touch-ui")]
     sync_dismissed_type_relayout(state, type_relayout);
-    #[cfg(feature = "touch-ui")]
     if let (crate::LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
         (event, open_rollback.as_mut())
     {
@@ -1882,7 +1881,12 @@ fn fold_library_event_with_relayout(
         #[cfg(not(feature = "touch-ui"))]
         let hold_repaint = false;
         let _ = answered_hold_kind;
-        hold_repaint || library_event_affects_view(state, &folded, event)
+        // An open in flight keeps its own way back, so only a settled page
+        // is set again here.
+        let typeface_lost = opening_book.is_none()
+            && matches!(event, crate::LibraryEvent::CustomFont { .. })
+            && app_core::reading_typeface_lost(state, &folded);
+        hold_repaint || typeface_lost || library_event_affects_view(state, &folded, event)
     };
     *state = folded;
     publish_library_browse(state);
@@ -4861,6 +4865,57 @@ mod frontlight_progress_tests {
         assert_eq!(state.view, AppView::Reading);
         assert_eq!((state.chapter, state.page), (1, 4));
         assert!(state.book_unreadable());
+    }
+
+    /// A rescan that takes the pack of the page being read owes the open
+    /// that sets the book again, and one that keeps it owes nothing.
+    #[test]
+    fn a_font_rescan_reopens_the_page_only_when_its_pack_is_lost() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let literata = ReaderState::boot().font_family;
+        for (kept, opening, repaints) in [
+            (0b01, false, false),
+            (0b10, false, true),
+            (0b10, true, false),
+        ] {
+            let mut state = ReaderState::boot()
+                .apply_library_event(ctx, crate::LibraryEvent::CustomFont { count: 2, kept: 0 });
+            while state.font_family == literata || state.type_settings().typeface() < 2 {
+                state.view = AppView::Settings;
+                state.selection = 0;
+                state = state.apply_input(ctx, InputEvent::button(Button::Confirm));
+            }
+            state.view = AppView::Reading;
+            state.book_id = book_id;
+            state.sd_page_count = 12;
+            state.page = 4;
+            state.stamp_page_layout();
+            let before = state;
+            let repaint = super::fold_library_event(
+                ctx,
+                &mut state,
+                &mut opening.then_some(book_id),
+                &mut opening.then_some(7),
+                &mut opening.then_some(app_core::OpenHoldKind::OpenBook),
+                &mut None,
+                false,
+                &crate::LibraryEvent::CustomFont { count: 2, kept },
+            );
+            assert_eq!(repaint, repaints, "{kept:#b} opening: {opening}");
+            if repaint {
+                assert_eq!(state.font_family, literata);
+                let owed = app_core::storage_command_for_transition(&before, &state, 9);
+                assert!(
+                    matches!(
+                        owed,
+                        Some(StorageCommand::OpenBook { type_settings, resolve_place: true, .. })
+                            if type_settings == state.type_settings()
+                    ),
+                    "{owed:?}"
+                );
+            }
+        }
     }
 
     /// A font rescan between a relayout's start and its refusal decides
