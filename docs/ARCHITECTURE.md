@@ -2329,9 +2329,12 @@ reader gets the unreadable-book page and Literata, as when the pack is gone.
 Everything else that names a pack by place is settled by the same rescan. A
 page's layout stamp is marked lost, so its number is not reused in the pack that
 took the place. Settings the card has refused follow their pack to its new
-place. The page being read is opened again in Literata at the saved place. The
-event says only what changed since the last scan, so it is one of the events the
-channel must deliver.
+place. The app reopens the current page in Literata at the saved place. It does
+the same for a book whose open was queued behind the scan and landed in the pack
+that took the place. A page the card refused to save before the scan is not
+retried as the book's place, because the next open replaces the pages it was
+counted in. The event says only what changed since the last scan, so it is one
+of the events the channel must deliver.
 
 One pack's face records are resident. `storage::book_build::adopt_layout`
 reads the layout pack's faces when the layout is set. Until they are resident

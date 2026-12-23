@@ -467,9 +467,17 @@ fn a_save_is_refused_while_an_old_state_cannot_be_read() {
         let refused = !card.disk.read_refusal_armed();
         card.disk.refuse_read_in(None);
         let read = card.session(reader_cache::files::read_state_file);
+        // When a save reports success, the read returns that save. A refused
+        // save may still have landed, but it does not overwrite the only old
+        // copy.
         assert!(
-            read == Some(old) || read == Some(new),
+            read == Some(new) || (saved.is_err() && read == Some(old)),
             "read {reads} refused, {saved:?}: {read:?}"
+        );
+        assert_eq!(
+            card.read("READER/STATEA.BIN").as_deref(),
+            Some(&framed[..len]),
+            "read {reads} refused, {saved:?}"
         );
         if !refused {
             assert_eq!(read, Some(new));
@@ -589,6 +597,97 @@ fn a_rescan_that_drops_the_pack_being_read_sets_the_page_in_literata() {
     assert_eq!(device.store.type_settings(), device.app.type_settings());
     assert!(device.store.holds_global_page(device.app.page));
     assert!(!device.app.book_unreadable());
+}
+
+/// A two-pack card whose book numbers every word.
+fn numbered_words() -> Card {
+    let card = two_packs();
+    let body: String = (0..120)
+        .map(|paragraph| {
+            let words: String = (0..40)
+                .map(|word| format!("AVATo{:05}Ty ", paragraph * 40 + word))
+                .collect();
+            format!("<p>{words}</p>")
+        })
+        .collect();
+    card.delete(&format!("BOOKS/{BOOK}"));
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Packs", &body, 17),
+    );
+    card
+}
+
+/// The numbers of the words on the page the app is showing.
+fn word_numbers(device: &Device) -> Vec<u32> {
+    use ui::reading::ReadingBlocks;
+    let store = &*device.store;
+    assert!(store.holds_global_page(device.app.page));
+    let page = store.local_page_for_global(device.app.page);
+    let end = if page + 1 < store.page_count() {
+        store.page_first_block(page + 1)
+    } else {
+        store.block_count()
+    };
+    let text: String = (store.page_first_block(page)..end)
+        .map(|block| store.block_text(block))
+        .collect();
+    text.split("AVATo")
+        .skip(1)
+        .map(|word| word[..5].parse().expect("a numbered word"))
+        .collect()
+}
+
+/// An open queued behind a rescan names its pack by the old list, so the
+/// book lands in the pack that took the place. The app opens it again in
+/// Literata at the reader's place, even when the card refused to save that
+/// place until after the first open.
+#[test]
+fn an_open_queued_behind_a_rescan_that_drops_its_pack_lands_in_literata() {
+    for (gone, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("pack gone: {gone}, saves refused: {refused}");
+        let card = numbered_words();
+        let mut device = reading_in(&card, 0);
+        device.turn(4);
+        let left_at = word_numbers(&device)[0];
+        while device.app.view != AppView::Home {
+            device.press(Button::Back);
+        }
+        if gone {
+            card.delete("READER/FONTS/ALPHA.FNT");
+        } else {
+            card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        }
+        if refused {
+            assert!(device.task.pending_progress.is_some(), "a turn is unsaved");
+            card.disk.refuse_writes_with_magic(Some(*b"MGST"));
+        }
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.press_only(Button::Confirm);
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+        device.run_queued();
+        card.disk.refuse_writes_with_magic(None);
+        device.settle();
+        if refused {
+            // The card refused the corrective open too. The reader's next
+            // way into the book sends it again.
+            while device.app.view != AppView::Home {
+                device.press(Button::Back);
+            }
+            device.press(Button::Confirm);
+        }
+
+        assert_eq!(device.app.view, AppView::Reading, "{case}");
+        assert_eq!(device.app.font_family, FontFamily::Literata, "{case}");
+        assert_eq!(
+            device.store.type_settings(),
+            device.app.type_settings(),
+            "{case}"
+        );
+        let page = word_numbers(&device);
+        assert!(page.contains(&left_at), "{case}: {left_at} not in {page:?}");
+    }
 }
 
 #[test]

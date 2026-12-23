@@ -949,7 +949,7 @@ impl ReaderStore {
             image_mode: 0,
             custom_font_identity: 0,
             custom_font_name: String::new(),
-            custom_font_name_pack: NO_FONT_PACK,
+            custom_font_name_pack: 0,
             custom_font_faces: [proto::font_pack::FontPackFaceRecord::EMPTY; MAX_CUSTOM_FONT_FACES],
             custom_font_face_count: 0,
             font_pack_ids: [0; MAX_FONT_PACKS],
@@ -970,6 +970,7 @@ impl ReaderStore {
     /// `clear_lines` also maintains.
     pub fn init_runtime_defaults(&mut self) {
         self.type_settings = TypeSettings::DEFAULT;
+        self.custom_font_name_pack = NO_FONT_PACK;
         for record in self.toc.iter_mut() {
             *record = EMPTY_TOC_RECORD;
         }

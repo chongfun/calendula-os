@@ -2421,6 +2421,43 @@ pub fn reading_typeface_lost(before: &ReaderState, after: &ReaderState) -> bool 
         && after.font_family != FontFamily::Custom
 }
 
+/// Returns the open to send after `event`, the answer to the awaited open,
+/// when a font pack rescan took the typeface away while it was in flight.
+/// It carries no departing record: the book landed in whatever pack took the
+/// place, and saving that page would replace the reader's own.
+pub fn reopen_after_lost_typeface(
+    event: &LibraryEvent,
+    state: &ReaderState,
+    request_id: u32,
+) -> Option<StorageCommand> {
+    let LibraryEvent::Loaded {
+        book_id,
+        layout_stamp: Some(stamp),
+        ..
+    } = *event
+    else {
+        return None;
+    };
+    let landed = display::font::typeface_from_u8(stamped_typeface(stamp.raw()));
+    if book_id != state.book_id
+        || state.view != AppView::Reading
+        || state.font_family == FontFamily::Custom
+        || !matches!(landed, Some((FontFamily::Custom, _)))
+    {
+        return None;
+    }
+    let index = ReaderSource::from_book_id(book_id).sd_index()?;
+    let fence = active_book_fence(state);
+    #[cfg(feature = "touch-ui")]
+    if state.input_model == UiInputModel::TouchFirst && fence.is_none() {
+        return None;
+    }
+    let pointer = Some(PointerSettings::from_persisted(state.persisted()));
+    Some(open_book_command(
+        state, index, request_id, None, pointer, fence,
+    ))
+}
+
 /// How a book-open transaction ended.
 ///
 /// The policy is deliberately strict, and the strictness is what removes the

@@ -1885,6 +1885,8 @@ impl Device {
                 rollback.font_packs_rescanned(kept);
             }
             let before = self.app;
+            let answered =
+                app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
             #[cfg(feature = "touch-ui")]
             let matched_jump = self.open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
                 && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
@@ -2082,7 +2084,13 @@ impl Device {
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
             ) || app_core::jump_recovery_reply(&event);
-            let command = if rolled_back || matched_jump || matched_relayout {
+            let reopen = (answered && self.opening_book.is_none())
+                .then(|| app_core::reopen_after_lost_typeface(&event, &self.app, request_id))
+                .flatten();
+            let before = if reopen.is_some() { self.app } else { before };
+            let command = if reopen.is_some() {
+                reopen
+            } else if rolled_back || matched_jump || matched_relayout {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -2097,6 +2105,7 @@ impl Device {
             }
             #[cfg(feature = "touch-ui")]
             let save_jump = matched_jump
+                && reopen.is_none()
                 && app_core::jump_landing_progress_owed(jump_origin, &self.app, &event);
             #[cfg(not(feature = "touch-ui"))]
             let save_jump = false;

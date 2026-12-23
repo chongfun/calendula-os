@@ -115,9 +115,9 @@ pub enum ReadingReload {
 pub struct StorageTask {
     pub epub_scratch: Option<&'static mut ReaderCacheScratch<'static>>,
     pub pending_progress: Option<AppStateRecord>,
-    /// True when `pending_progress` originated from `finish_relayout_pointer`
-    /// and owes only `store_global_state`, never per-book `POSA`/`POSB` replacement.
-    #[cfg(feature = "touch-ui")]
+    /// True when `pending_progress` owes only `store_global_state` and must
+    /// not replace the book's own place: it came from `finish_relayout_pointer`,
+    /// or its page was counted in a font pack a rescan took away.
     pub pending_progress_global_only: bool,
     pub pending_settings: Option<PersistedAppState>,
     pub last_progress_write: Option<Instant>,
@@ -434,7 +434,6 @@ impl StorageTask {
             &mut self.epub_scratch,
             sync_session,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
             &mut self.pending_settings,
             &mut self.last_progress_write,
@@ -505,7 +504,6 @@ impl StorageTask {
             card,
             sd_library,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
@@ -593,16 +591,11 @@ impl StorageTask {
         card: &mut impl Card,
         sd_library: &mut ReaderStore,
     ) -> bool {
-        #[cfg(not(feature = "touch-ui"))]
-        let mut global_only = false;
         let progress_ok = flush_pending_progress_with_mode(
             card,
             sd_library,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
-            #[cfg(not(feature = "touch-ui"))]
-            &mut global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
@@ -2390,14 +2383,15 @@ fn named_font_pack(sd_library: &ReaderStore, typeface: u8) -> Option<u64> {
     }
 }
 
-/// List the card's font packs again and tell the app what moved.
+/// Lists the card's font packs again and tells the app what moved. True when
+/// the pack the resident pages were counted in is not at its place any more.
 fn rescan_font_packs(
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
     pending_settings: &mut Option<PersistedAppState>,
     #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
-) {
+) -> bool {
     let owed = pending_settings
         .as_ref()
         .and_then(|settings| named_font_pack(sd_library, settings.font_family));
@@ -2422,10 +2416,13 @@ fn rescan_font_packs(
             settings.pack = display::font::LOST_FONT_PACK;
         }
     }
-    host.send(&LibraryEvent::CustomFont {
+    host.send_required(&LibraryEvent::CustomFont {
         count: sd_library.font_pack_count(),
         kept,
     });
+    let layout = sd_library.type_settings();
+    layout.family == display::font::FontFamily::Custom
+        && !app_core::font_pack_kept(kept, layout.pack)
 }
 
 #[cfg(feature = "touch-ui")]
@@ -3453,7 +3450,7 @@ pub fn handle_storage_command(
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     pending_progress: &mut Option<AppStateRecord>,
-    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
+    pending_progress_global_only: &mut bool,
     pending_settings: &mut Option<PersistedAppState>,
     last_progress_write: &mut Option<Instant>,
     state_restored: &mut StateRestore,
@@ -3536,10 +3533,7 @@ pub fn handle_storage_command(
                 card,
                 sd_library,
                 pending_progress,
-                #[cfg(feature = "touch-ui")]
                 pending_progress_global_only,
-                #[cfg(not(feature = "touch-ui"))]
-                &mut false,
                 last_progress_write,
                 pending_place,
             ) || !flush_pending_settings(card, sd_library, pending_settings)
@@ -3637,7 +3631,7 @@ pub fn handle_storage_command(
             let stale_landing = sd_library
                 .stale_catalog_refresh_requested()
                 .then(|| stale_landing(sd_library));
-            rescan_font_packs(
+            let layout_lost = rescan_font_packs(
                 card,
                 host,
                 sd_library,
@@ -3666,12 +3660,16 @@ pub fn handle_storage_command(
                 card,
                 sd_library,
                 pending_progress,
-                #[cfg(feature = "touch-ui")]
                 pending_progress_global_only,
                 last_progress_write,
                 pending_place,
                 catalog_refresh,
             ) else {
+                // The next open replaces the pages the owed number counts, so
+                // a later retry must not read it against the new ones.
+                if layout_lost && pending_progress.is_some() {
+                    *pending_progress_global_only = true;
+                }
                 catalog_refresh.owed = true;
                 catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
                 return;
@@ -3857,10 +3855,7 @@ pub fn handle_storage_command(
                             card,
                             sd_library,
                             pending_progress,
-                            #[cfg(feature = "touch-ui")]
                             pending_progress_global_only,
-                            #[cfg(not(feature = "touch-ui"))]
-                            &mut false,
                             last_progress_write,
                             pending_place,
                             previous,
@@ -3881,10 +3876,7 @@ pub fn handle_storage_command(
                                 card,
                                 sd_library,
                                 pending_progress,
-                                #[cfg(feature = "touch-ui")]
                                 pending_progress_global_only,
-                                #[cfg(not(feature = "touch-ui"))]
-                                &mut false,
                                 last_progress_write,
                                 pending_place,
                             ) && flush_pending_settings(card, sd_library, pending_settings);
@@ -4306,10 +4298,7 @@ pub fn handle_storage_command(
                         *pending_settings = None;
                         if stored {
                             *pending_progress = None;
-                            #[cfg(feature = "touch-ui")]
-                            {
-                                *pending_progress_global_only = false;
-                            }
+                            *pending_progress_global_only = false;
                             *last_progress_write = Some(Instant::now());
                         } else {
                             // Left owed rather than retried here: the book is
@@ -4594,10 +4583,7 @@ pub fn handle_storage_command(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -4989,10 +4975,7 @@ pub fn handle_storage_command(
                         card,
                         sd_library,
                         pending_progress,
-                        #[cfg(feature = "touch-ui")]
                         pending_progress_global_only,
-                        #[cfg(not(feature = "touch-ui"))]
-                        &mut false,
                         last_progress_write,
                         pending_place,
                     ) {
@@ -5058,10 +5041,7 @@ pub fn handle_storage_command(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 );
@@ -5131,10 +5111,7 @@ pub fn handle_storage_command(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -5153,10 +5130,7 @@ pub fn handle_storage_command(
                         book_build::apply_global_settings(&mut pending, sd_library, persisted);
                         *pending_progress = Some(pending);
                         *pending_settings = None;
-                        #[cfg(feature = "touch-ui")]
                         let global_only = *pending_progress_global_only;
-                        #[cfg(not(feature = "touch-ui"))]
-                        let global_only = false;
                         if context_changed || due {
                             // This is an older confirmed record, not a new
                             // navigation. Leave the current hold intact.
@@ -5167,10 +5141,7 @@ pub fn handle_storage_command(
                             };
                             if stored {
                                 *pending_progress = None;
-                                #[cfg(feature = "touch-ui")]
-                                {
-                                    *pending_progress_global_only = false;
-                                }
+                                *pending_progress_global_only = false;
                                 *last_progress_write = Some(Instant::now());
                             }
                         }
@@ -5187,17 +5158,11 @@ pub fn handle_storage_command(
                 let stored = book_build::store_app_state(card, sd_library, record, may_replace);
                 if stored {
                     *pending_progress = None;
-                    #[cfg(feature = "touch-ui")]
-                    {
-                        *pending_progress_global_only = false;
-                    }
+                    *pending_progress_global_only = false;
                     *last_progress_write = Some(Instant::now());
                 } else {
                     *pending_progress = Some(record);
-                    #[cfg(feature = "touch-ui")]
-                    {
-                        *pending_progress_global_only = false;
-                    }
+                    *pending_progress_global_only = false;
                 }
                 bench_log!(
                     "bench: storage_progress action=write ok={} book_id={} page={} elapsed_ms={} t_ms={}",
@@ -5209,10 +5174,7 @@ pub fn handle_storage_command(
                 );
             } else {
                 *pending_progress = Some(record);
-                #[cfg(feature = "touch-ui")]
-                {
-                    *pending_progress_global_only = false;
-                }
+                *pending_progress_global_only = false;
                 bench_log!(
                     "bench: storage_progress action=coalesce book_id={} page={} t_ms={}",
                     record.book_id,
@@ -5630,7 +5592,7 @@ fn scan_books_after_flush(
     card: &mut impl Card,
     sd_library: &mut ReaderStore,
     pending_progress: &mut Option<AppStateRecord>,
-    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
+    pending_progress_global_only: &mut bool,
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
@@ -5639,10 +5601,7 @@ fn scan_books_after_flush(
         card,
         sd_library,
         pending_progress,
-        #[cfg(feature = "touch-ui")]
         pending_progress_global_only,
-        #[cfg(not(feature = "touch-ui"))]
-        &mut false,
         last_progress_write,
         pending_place,
     ) {
@@ -6125,7 +6084,6 @@ mod tests {
         let mut scratch = None;
         let mut sync_session = SyncSession::Idle;
         let mut pending_progress = None;
-        #[cfg(feature = "touch-ui")]
         let mut pending_progress_global_only = false;
         let mut pending_settings = None;
         let mut last_progress_write = None;
@@ -6152,7 +6110,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
@@ -6195,7 +6152,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
@@ -6225,7 +6181,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
