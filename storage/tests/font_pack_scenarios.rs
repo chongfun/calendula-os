@@ -870,6 +870,154 @@ fn a_boot_that_misses_one_read_lists_every_pack() {
     );
 }
 
+/// A boot in the pack at place 1, on a card that will read no pack's header.
+/// Both tries fail, so the list is empty and the state file still reads.
+fn boot_that_lists_no_pack(card: &Card) -> Device {
+    let mut device = reading_in(card, 1);
+    device.turn(3);
+    device.sleep();
+    card.disk.refuse_reads_with_magic(Some(*FONT_PACK_MAGIC));
+    let device = Device::wake(card);
+    card.disk.refuse_reads_with_magic(None);
+    assert_eq!(device.app.font_packs(), 0);
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+    device
+}
+
+fn save_settings(device: &mut Device) {
+    let state = device.app.persisted();
+    device.send(app_core::StorageCommand::StoreSettings { state });
+    device.settle();
+}
+
+/// A list the card would not read says nothing about the saved pack, so what
+/// is saved in that session goes on naming it.
+#[test]
+fn a_boot_that_cannot_list_the_packs_keeps_the_saved_one() {
+    for rescanned in [false, true] {
+        let card = numbered_words();
+        let mut device = boot_that_lists_no_pack(&card);
+        save_settings(&mut device);
+        open_book(&mut device);
+        device.turn(2);
+        let reached = word_numbers(&device)[0];
+        if rescanned {
+            // The card answers now, and the pack is there.
+            device.send(app_core::StorageCommand::RefreshCatalog);
+            device.settle();
+            assert_eq!(device.app.font_packs(), 2);
+        }
+        device.sleep();
+
+        let mut woken = Device::wake(&card);
+        assert_eq!(woken.app.font_family, FontFamily::Custom, "{rescanned}");
+        assert_eq!(woken.app.font_pack, 1, "{rescanned}");
+        open_book(&mut woken);
+        let page = word_numbers(&woken);
+        assert!(page.contains(&reached), "{reached} not in {page:?}");
+    }
+}
+
+/// The same when the card answers nothing for a while at boot. However long
+/// that lasts, a saved pack is lost only where a built-in typeface is too.
+#[test]
+fn a_boot_on_a_card_slow_to_answer_keeps_the_saved_pack() {
+    let boots_that_lose = |family, pack| {
+        let card = two_packs();
+        let mut lost = Vec::new();
+        let mut unlisted = 0;
+        for reads in 0..24 {
+            let mut device = Device::wake(&card);
+            device.app.font_family = family;
+            device.app.font_pack = pack;
+            save_settings(&mut device);
+            card.disk.refuse_next_reads(reads);
+            let mut device = Device::wake(&card);
+            card.disk.refuse_next_reads(0);
+            unlisted += u32::from(device.app.font_packs() == 0);
+            save_settings(&mut device);
+            let woken = Device::wake(&card);
+            if (woken.app.font_family, woken.app.font_pack) != (family, pack) {
+                lost.push(reads);
+            }
+        }
+        (lost, unlisted)
+    };
+    let (lost, unlisted) = boots_that_lose(FontFamily::Custom, 1);
+    assert!(unlisted > 0, "some boots list no pack");
+    assert_eq!(lost, boots_that_lose(FontFamily::Merriweather, 0).0);
+}
+
+/// The saved pack is kept only until the reader picks another typeface, in
+/// Settings or by opening a book in it. Literata after that is a choice too.
+#[test]
+fn a_typeface_picked_after_an_unlisted_boot_replaces_the_saved_pack() {
+    for opened in [false, true] {
+        let card = numbered_words();
+        let mut device = boot_that_lists_no_pack(&card);
+        device.app.font_family = FontFamily::Merriweather;
+        if opened {
+            open_book(&mut device);
+        } else {
+            save_settings(&mut device);
+        }
+        device.app.font_family = FontFamily::Literata;
+        save_settings(&mut device);
+        let woken = Device::wake(&card);
+        assert_eq!(woken.app.font_packs(), 2);
+        assert_eq!(woken.app.font_family, FontFamily::Literata, "{opened}");
+    }
+}
+
+/// A scan that reads the whole folder settles whether the pack is there, at
+/// boot or later.
+#[test]
+fn a_whole_scan_without_the_saved_pack_drops_it() {
+    for at_boot in [false, true] {
+        let card = numbered_words();
+        let mut device = if at_boot {
+            reading_in(&card, 1)
+        } else {
+            boot_that_lists_no_pack(&card)
+        };
+        let bravo = card.read("READER/FONTS/BRAVO.FNT").expect("the saved pack");
+        if at_boot {
+            device.sleep();
+            card.delete("READER/FONTS/BRAVO.FNT");
+            device = Device::wake(&card);
+        } else {
+            card.delete("READER/FONTS/BRAVO.FNT");
+            device.send(app_core::StorageCommand::RefreshCatalog);
+            device.settle();
+        }
+        assert_eq!(device.app.font_packs(), 1);
+        save_settings(&mut device);
+        card.put_short("READER/FONTS/BRAVO.FNT", &bravo);
+        let woken = Device::wake(&card);
+        assert_eq!(woken.app.font_packs(), 2);
+        assert_eq!(woken.app.font_family, FontFamily::Literata, "{at_boot}");
+    }
+}
+
+/// An older record names no pack. Its first-pack rule needs the whole list,
+/// or it names whichever pack the card happened to read.
+#[test]
+fn an_older_record_does_not_take_the_first_pack_of_a_partial_list() {
+    let card = two_packs();
+    let mut device = Device::wake(&card);
+    let mut record = storage::task::record_for_persisted(&device.store, device.app.persisted());
+    record.font_family = FontFamily::Custom as u8;
+    record.font_pack = 0;
+    let first = display::font::typeface_to_u8(FontFamily::Custom, 0);
+    let typeface_of = storage::book_build::typeface_of_record;
+    assert_eq!(typeface_of(&device.store, &record), first);
+    device.store.set_font_list_whole(false);
+    assert_eq!(
+        typeface_of(&device.store, &record),
+        FontFamily::Literata as u8
+    );
+}
+
 /// The chapter list is up when the pack goes. Backing out of it returns to
 /// the reader's place, not to the old page number in the new typeface.
 /// Choosing the chapter being read still goes to where it starts.
@@ -1140,6 +1288,28 @@ mod type_sheet {
             (woken.app.font_family, woken.app.font_pack),
             (FontFamily::Custom, 1)
         );
+    }
+
+    /// Literata picked on the sheet after another typeface is a choice, even
+    /// when the boot could not list the saved pack.
+    #[test]
+    fn literata_picked_after_an_unlisted_boot_is_saved() {
+        let card = two_packs();
+        let mut device = on_the_type_sheet(&card);
+        device.touch(typeface(SettingValue::FontPack(1)));
+        device.sleep();
+        card.disk.refuse_reads_with_magic(Some(*FONT_PACK_MAGIC));
+        let mut device = on_the_type_sheet(&card);
+        card.disk.refuse_reads_with_magic(None);
+        assert_settled(&device, FontFamily::Literata, 0, None);
+        for family in [FontFamily::Merriweather, FontFamily::Literata] {
+            device.touch(typeface(SettingValue::FontFamily(family)));
+            assert_settled(&device, family, 0, None);
+        }
+        device.sleep();
+        let woken = Device::wake(&card);
+        assert_eq!(woken.app.font_packs(), 2);
+        assert_eq!(woken.app.font_family, FontFamily::Literata);
     }
 
     /// The pages of the book in the pack at `pack`, chosen with nothing

@@ -2316,7 +2316,12 @@ file's 64-byte header, until it has eight packs or runs out of names.
 file name order. A file that is not a whole pack and a second copy of a pack
 are passed over. When the card refuses a read, the scan runs once more. If the
 card still will not say what the folder holds, the list stays as it is, so a
-passing fault does not cost the reader their typeface.
+passing fault does not cost the reader their typeface. At boot there is no list
+to keep, so the reader sees Literata if the saved pack was not read.
+`ReaderStore::unlisted_font_pack` then holds the saved identity, and saves go on
+naming it, so the next boot that reads the pack restores it. The hold ends when
+a scan reads the whole folder without finding the pack, or when the reader picks
+another typeface.
 
 `TypeSettings::pack` names the layout's pack by its place in that list, so a
 pack change travels with the layout through a relayout and its rollback. The

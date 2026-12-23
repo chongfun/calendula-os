@@ -837,6 +837,12 @@ pub struct ReaderStore {
     /// The layout's pack left its place after the layout was adopted, so
     /// page numbers counted in it name nothing the store can look up.
     layout_pack_lost: bool,
+    /// The scan behind the list read every file in the folder. Until one
+    /// has, a pack missing from the list may still be on the card.
+    font_list_whole: bool,
+    /// The identity in the saved state of a pack a partial list does not
+    /// hold. Saves go on naming it while the app shows Literata.
+    unlisted_font_pack: Option<u64>,
 }
 
 /// A bit for each place in a list of `count` font packs.
@@ -974,6 +980,8 @@ impl ReaderStore {
             font_list: 0,
             font_list_kept: 0,
             layout_pack_lost: false,
+            font_list_whole: false,
+            unlisted_font_pack: None,
         }
     }
 
@@ -1183,6 +1191,24 @@ impl ReaderStore {
     /// its place. Adopting any layout ends it.
     pub fn layout_pack_lost(&self) -> bool {
         self.layout_pack_lost
+    }
+
+    /// Whether a pack missing from the list is known to be off the card.
+    pub fn font_list_whole(&self) -> bool {
+        self.font_list_whole
+    }
+
+    pub fn set_font_list_whole(&mut self, whole: bool) {
+        self.font_list_whole = whole;
+    }
+
+    /// The saved pack that saves go on naming, though the list lacks it.
+    pub fn unlisted_font_pack(&self) -> Option<u64> {
+        self.unlisted_font_pack
+    }
+
+    pub fn set_unlisted_font_pack(&mut self, identity: Option<u64>) {
+        self.unlisted_font_pack = identity;
     }
 
     /// The answer of [`Self::set_font_packs`] for a list left as it is.

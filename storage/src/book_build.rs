@@ -1419,19 +1419,26 @@ pub fn apply_global_settings(
 /// The family byte and the font pack identity a saved record keeps for a
 /// typeface byte (`TypeSettings::typeface`). The record names a pack by its
 /// identity, since the pack's place in the list changes with the card.
+/// Literata standing in for a saved pack the scan could not read is recorded
+/// as that pack.
 pub fn typeface_for_record(library: &ReaderStore, typeface: u8) -> (u8, u64) {
-    match display::font::typeface_from_u8(typeface) {
-        Some((FontFamily::Custom, pack)) => {
+    match (
+        display::font::typeface_from_u8(typeface),
+        library.unlisted_font_pack(),
+    ) {
+        (Some((FontFamily::Custom, pack)), _) => {
             (FontFamily::Custom as u8, library.font_pack_identity(pack))
         }
-        Some((family, _)) => (family as u8, 0),
-        None => (typeface, 0),
+        (Some((FontFamily::Literata, _)), Some(identity)) => (FontFamily::Custom as u8, identity),
+        (Some((family, _)), _) => (family as u8, 0),
+        (None, _) => (typeface, 0),
     }
 }
 
 /// The typeface byte a saved record names on this card. A record from
 /// before packs were told apart names the pack in `CUSTOM.FNT`, or the
-/// first one. A pack the card no longer holds reads as Literata.
+/// first one in a list known to be whole. A pack the list does not hold
+/// reads as Literata.
 pub fn typeface_of_record(library: &ReaderStore, record: &AppStateRecord) -> u8 {
     if record.font_family != FontFamily::Custom as u8 {
         return record.font_family;
@@ -1439,7 +1446,7 @@ pub fn typeface_of_record(library: &ReaderStore, record: &AppStateRecord) -> u8 
     let pack = if record.font_pack == 0 {
         library
             .font_pack_with_file(proto::font_pack::FONT_PACK_FILE)
-            .or((library.font_pack_count() > 0).then_some(0))
+            .or((library.font_list_whole() && library.font_pack_count() > 0).then_some(0))
     } else {
         library.font_pack_index(record.font_pack)
     };
@@ -1447,6 +1454,16 @@ pub fn typeface_of_record(library: &ReaderStore, record: &AppStateRecord) -> u8 
         Some(pack) => display::font::typeface_to_u8(FontFamily::Custom, pack),
         None => FontFamily::Literata as u8,
     }
+}
+
+/// Keep the pack a saved record names when the list lacks it and the scan
+/// could not read the whole folder, so the next save does not replace the
+/// reader's choice with the Literata shown meanwhile.
+pub fn hold_unlisted_font_pack(library: &mut ReaderStore, record: &AppStateRecord) {
+    let unlisted = !library.font_list_whole()
+        && record.font_family == FontFamily::Custom as u8
+        && typeface_of_record(library, record) == FontFamily::Literata as u8;
+    library.set_unlisted_font_pack(unlisted.then_some(record.font_pack));
 }
 
 /// Writes only global device and typography settings to `STATEA`/`STATEB`,
@@ -2490,6 +2507,7 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
             display::font::builtin_custom_name(),
             display::font::builtin_custom_identity()
         );
+        library.set_font_list_whole(true);
         return library.set_custom_font(
             Some(display::font::builtin_custom_name()),
             display::font::builtin_custom_identity(),
@@ -2506,7 +2524,10 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
         _ => ask(),
     };
     let count = match scan {
-        Ok(scan) if !scan.unread || library.font_pack_count() == 0 => scan.count,
+        Ok(scan) if !scan.unread || library.font_pack_count() == 0 => {
+            library.set_font_list_whole(!scan.unread);
+            scan.count
+        }
         _ => {
             slog!("font: the card would not list its packs");
             return library.every_font_place();
@@ -2522,7 +2543,15 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     if count == 0 {
         slog!("font: no custom font pack");
     }
-    library.set_font_packs(&packs[..count])
+    let kept = library.set_font_packs(&packs[..count]);
+    // The whole folder was read, so a held pack that is not listed is gone.
+    if let Some(identity) = library.unlisted_font_pack() {
+        let listed = count > 0 && (identity == 0 || library.font_pack_index(identity).is_some());
+        if library.font_list_whole() && !listed {
+            library.set_unlisted_font_pack(None);
+        }
+    }
+    kept
 }
 
 /// Make the faces of the layout's pack resident when the layout is set in

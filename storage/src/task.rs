@@ -2395,8 +2395,13 @@ fn named_font_pack(sd_library: &ReaderStore, typeface: u8) -> Option<u64> {
 /// app heard of a rescan names its pack by the list before it. A place that
 /// has changed hands since reads as Literata, as it will in the app once the
 /// app hears.
-fn settle_typeface(library: &ReaderStore, state: &mut PersistedAppState) {
+fn settle_typeface(library: &mut ReaderStore, state: &mut PersistedAppState) {
     use display::font::{typeface_from_u8, FontFamily};
+    // Any typeface but Literata is one the reader picked since the boot that
+    // could not list the saved pack, so that pack is no longer their choice.
+    if state.font_family != FontFamily::Literata as u8 {
+        library.set_unlisted_font_pack(None);
+    }
     if let Some((FontFamily::Custom, pack)) = typeface_from_u8(state.font_family) {
         if !library.font_place_kept(state.font_list, pack) {
             state.font_family = FontFamily::Literata as u8;
@@ -5517,6 +5522,7 @@ pub fn restore_saved_state(
         slog!("restore: no usable durable state");
         return;
     };
+    book_build::hold_unlisted_font_pack(library, &record);
     let (_, restored_image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
     // The settings are still owed after the scan. A scan that emptied the
     // catalog has no book to name, and a book the reader opened meanwhile is
