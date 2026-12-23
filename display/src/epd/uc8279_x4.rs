@@ -252,27 +252,34 @@ const TSSET_FAST_DATA: [u8; 1] = [TSSET_FAST];
 const PFS_DATA: [u8; 1] = [PFS];
 const GATE_SCAN_DATA: [u8; 1] = [GATE_SCAN];
 
-struct StepBuilder {
+/// Compile-time step list, shared with the UC8179's plans.
+pub(super) struct StepBuilder {
     steps: [FlushStep; MAX_FLUSH_STEPS],
     len: usize,
 }
 
 impl StepBuilder {
-    const fn new() -> Self {
+    pub(super) const CAPACITY: usize = MAX_FLUSH_STEPS;
+
+    pub(super) const fn new() -> Self {
         Self {
             steps: [FlushStep::WaitBusy; MAX_FLUSH_STEPS],
             len: 0,
         }
     }
 
-    const fn push(&mut self, step: FlushStep) {
+    pub(super) const fn push(&mut self, step: FlushStep) {
         assert!(self.len < MAX_FLUSH_STEPS);
         self.steps[self.len] = step;
         self.len += 1;
     }
 
-    const fn cmd(&mut self, cmd: u8, data: &'static [u8]) {
+    pub(super) const fn cmd(&mut self, cmd: u8, data: &'static [u8]) {
         self.push(FlushStep::Command { cmd, data });
+    }
+
+    pub(super) const fn finish(self) -> ([FlushStep; MAX_FLUSH_STEPS], usize) {
+        (self.steps, self.len)
     }
 }
 
@@ -337,7 +344,7 @@ const fn build_flush_steps(
         b.cmd(CMD_POWER_OFF, &[]);
         b.push(FlushStep::WaitBusy);
     }
-    (b.steps, b.len)
+    b.finish()
 }
 
 macro_rules! step_table {

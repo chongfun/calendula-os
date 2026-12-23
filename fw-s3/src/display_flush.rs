@@ -1,5 +1,5 @@
 use display::epd::probe::X4ControllerVariant;
-use display::epd::{ssd1677, uc8279_x4, RefreshMode, SpiOp};
+use display::epd::{ssd1677, uc8179, uc8279_x4, RefreshMode, SpiOp};
 use display::fb::Framebuffer;
 use display::Rect;
 use embassy_time::{Instant, Timer};
@@ -96,10 +96,74 @@ impl From<BusyError> for PanelError {
 const CHUNK_ROWS: usize = 20;
 const CHUNK_BYTES: usize = CHUNK_ROWS * uc8279_x4::ROW_BYTES;
 
+/// The UltraChip controllers, which share an opcode set, RAM planes and step
+/// types. Each has its own registers, step order and row layout.
+#[derive(Clone, Copy)]
+enum UltraChip {
+    Uc8279X4,
+    Uc8179,
+}
+
+impl UltraChip {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Uc8279X4 => X4ControllerVariant::Uc8279X4.as_str(),
+            Self::Uc8179 => X4ControllerVariant::Uc8179.as_str(),
+        }
+    }
+
+    fn init_sequence(self) -> &'static [SpiOp] {
+        match self {
+            Self::Uc8279X4 => uc8279_x4::INIT_SEQUENCE,
+            Self::Uc8179 => uc8179::INIT_SEQUENCE,
+        }
+    }
+
+    fn flush_plan(
+        self,
+        mode: RefreshMode,
+        screen_powered: bool,
+        old_plane_valid: bool,
+        dark_background: bool,
+        turn_off: bool,
+    ) -> uc8279_x4::FlushPlan {
+        match self {
+            Self::Uc8279X4 => uc8279_x4::flush_plan(
+                mode,
+                screen_powered,
+                old_plane_valid,
+                dark_background,
+                turn_off,
+            ),
+            Self::Uc8179 => uc8179::flush_plan(
+                mode,
+                screen_powered,
+                old_plane_valid,
+                dark_background,
+                turn_off,
+            ),
+        }
+    }
+
+    fn fill_gate_row(
+        self,
+        fb: &Framebuffer,
+        gate: u16,
+        invert: bool,
+        out: &mut [u8; uc8279_x4::ROW_BYTES],
+    ) {
+        match self {
+            Self::Uc8279X4 => uc8279_x4::fill_gate_row_from_framebuffer(fb, gate, invert, out),
+            Self::Uc8179 => uc8179::fill_gate_row_from_framebuffer(fb, gate, invert, out),
+        }
+    }
+}
+
 pub async fn init_panel(epd: &mut Epd) -> Result<(), PanelError> {
     match epd.variant() {
         X4ControllerVariant::Ssd1677 => init_ssd1677(epd).await,
-        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => init_uc8279(epd).await,
+        X4ControllerVariant::Uc8279X4 => init_ultrachip(epd, UltraChip::Uc8279X4).await,
+        X4ControllerVariant::Uc8179 => init_ultrachip(epd, UltraChip::Uc8179).await,
     }
 }
 
@@ -129,7 +193,7 @@ async fn init_ssd1677(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
-async fn init_uc8279(epd: &mut Epd) -> Result<(), PanelError> {
+async fn init_ultrachip(epd: &mut Epd, chip: UltraChip) -> Result<(), PanelError> {
     let start = Instant::now();
     esp_println::println!(
         "s3-display: busy pre-reset high={:?}",
@@ -138,7 +202,7 @@ async fn init_uc8279(epd: &mut Epd) -> Result<(), PanelError> {
     epd.bus.reset().await;
     Timer::after_millis(50).await;
 
-    for op in uc8279_x4::INIT_SEQUENCE {
+    for op in chip.init_sequence() {
         match op {
             SpiOp::Reset => {
                 epd.bus.reset().await;
@@ -156,7 +220,8 @@ async fn init_uc8279(epd: &mut Epd) -> Result<(), PanelError> {
     epd.old_plane_valid = false;
     epd.quick_fast_streak = 0;
     esp_println::println!(
-        "s3-display: uc8279-x4 init done busy_high={:?} t_ms={}",
+        "s3-display: {} init done busy_high={:?} t_ms={}",
+        chip.name(),
         epd.bus.busy_is_high(),
         start.elapsed().as_millis(),
     );
@@ -174,8 +239,19 @@ pub async fn flush(
 ) -> Result<RefreshMode, PanelError> {
     match epd.variant() {
         X4ControllerVariant::Ssd1677 => flush_ssd1677(epd, fb, prev_fb, mode, turn_off).await,
-        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => {
-            flush_uc8279(epd, fb, mode, dark_background, turn_off).await
+        X4ControllerVariant::Uc8279X4 => {
+            flush_ultrachip(
+                epd,
+                UltraChip::Uc8279X4,
+                fb,
+                mode,
+                dark_background,
+                turn_off,
+            )
+            .await
+        }
+        X4ControllerVariant::Uc8179 => {
+            flush_ultrachip(epd, UltraChip::Uc8179, fb, mode, dark_background, turn_off).await
         }
     }
 }
@@ -295,8 +371,9 @@ async fn flush_ssd1677(
     Ok(effective_mode)
 }
 
-async fn flush_uc8279(
+async fn flush_ultrachip(
     epd: &mut Epd,
+    chip: UltraChip,
     fb: &Framebuffer,
     mode: RefreshMode,
     dark_background: bool,
@@ -312,7 +389,7 @@ async fn flush_uc8279(
         }
         return Ok(RefreshMode::PowerDown);
     }
-    let plan = uc8279_x4::flush_plan(
+    let plan = chip.flush_plan(
         mode,
         epd.screen_powered,
         epd.old_plane_valid,
@@ -329,7 +406,7 @@ async fn flush_uc8279(
     for step in plan.steps {
         match step {
             uc8279_x4::FlushStep::WritePlane { plane, source } => {
-                stream_uc8279_plane(epd, plane.cmd(), fb, *source).await?;
+                stream_ultrachip_plane(epd, chip, plane.cmd(), fb, *source).await?;
                 last_cmd = None;
             }
             uc8279_x4::FlushStep::Command { cmd, data } => {
@@ -400,24 +477,33 @@ pub async fn prestage_frame(epd: &mut Epd, fb: &Framebuffer) -> Result<(), Panel
             epd.old_plane_valid = true;
             Ok(())
         }
-        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => {
-            stream_uc8279_plane(
-                epd,
-                uc8279_x4::RamPlane::Old.cmd(),
-                fb,
-                uc8279_x4::FrameSource::Current,
-            )
-            .await?;
-            epd.old_plane_valid = true;
-            Ok(())
-        }
+        X4ControllerVariant::Uc8279X4 => prestage_ultrachip(epd, UltraChip::Uc8279X4, fb).await,
+        X4ControllerVariant::Uc8179 => prestage_ultrachip(epd, UltraChip::Uc8179, fb).await,
     }
+}
+
+async fn prestage_ultrachip(
+    epd: &mut Epd,
+    chip: UltraChip,
+    fb: &Framebuffer,
+) -> Result<(), PanelError> {
+    stream_ultrachip_plane(
+        epd,
+        chip,
+        uc8279_x4::RamPlane::Old.cmd(),
+        fb,
+        uc8279_x4::FrameSource::Current,
+    )
+    .await?;
+    epd.old_plane_valid = true;
+    Ok(())
 }
 
 pub async fn sleep_panel(epd: &mut Epd) -> Result<(), PanelError> {
     match epd.variant() {
         X4ControllerVariant::Ssd1677 => sleep_ssd1677(epd).await,
-        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => sleep_uc8279(epd).await,
+        // Both UltraChip controllers use the same sleep sequence.
+        X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => sleep_ultrachip(epd).await,
     }
 }
 
@@ -447,7 +533,7 @@ async fn sleep_ssd1677(epd: &mut Epd) -> Result<(), PanelError> {
     Ok(())
 }
 
-async fn sleep_uc8279(epd: &mut Epd) -> Result<(), PanelError> {
+async fn sleep_ultrachip(epd: &mut Epd) -> Result<(), PanelError> {
     for step in uc8279_x4::sleep_plan(epd.screen_powered) {
         match step {
             uc8279_x4::SleepStep::PowerOff => {
@@ -509,8 +595,9 @@ async fn write_ssd1677_ram(
     result
 }
 
-async fn stream_uc8279_plane(
+async fn stream_ultrachip_plane(
     epd: &mut Epd,
+    chip: UltraChip,
     ram_cmd: u8,
     fb: &Framebuffer,
     source: uc8279_x4::FrameSource,
@@ -530,12 +617,7 @@ async fn stream_uc8279_plane(
                 let invert = matches!(source, uc8279_x4::FrameSource::InvertedCurrent);
                 let (row_chunks, _) = chunk.as_chunks_mut::<{ uc8279_x4::ROW_BYTES }>();
                 for (row_idx, row_buf) in row_chunks.iter_mut().take(rows).enumerate() {
-                    uc8279_x4::fill_gate_row_from_framebuffer(
-                        fb,
-                        gate + row_idx as u16,
-                        invert,
-                        row_buf,
-                    );
+                    chip.fill_gate_row(fb, gate + row_idx as u16, invert, row_buf);
                 }
             }
             uc8279_x4::FrameSource::White => {}

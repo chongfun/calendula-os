@@ -139,11 +139,12 @@ the same glass and case — a UC8279d in place of the X3's UC8253, a UC8179 in
 place of the X4's SSD1677 — and nothing on the outside tells you which one you
 have. The reader asks the panel directly once per power-on — waking from sleep
 reuses the answer — and writes it to `/READER/PROBE.TXT` on the card, so a unit
-that renders wrong can be diagnosed without a serial cable. Drivers for the two
-newer controllers are not written yet; a unit carrying one runs the existing
-driver, exactly as it did before the check existed. The X4 Pro has shipped
-with more than one controller as well. Its firmware picks the SSD1677 or the
-UC8179/UC8279 driver from the same probe at boot.
+that renders wrong can be diagnosed without a serial cable. The X3 and X4
+firmware does not drive the newer controllers yet; a unit carrying one runs the
+existing driver, exactly as it did before the check existed. The X4 Pro has shipped
+with more than one controller as well. Its firmware picks the SSD1677, UC8179
+or UC8279 driver from the same probe at boot. The UC8179 driver follows a
+recorded command sequence and has not been tried on a UC8179 unit.
 
 ## Development
 

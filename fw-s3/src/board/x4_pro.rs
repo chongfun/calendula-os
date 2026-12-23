@@ -5,7 +5,7 @@ use app_core::buttons::PowerEdge;
 use app_core::touch::TouchPoint;
 use app_core::{Button, DisplayCommand, DisplayOrientation, UiInputModel};
 use display::epd::probe::X4ControllerVariant;
-use display::epd::{ssd1677, uc8279_x4, RefreshMode};
+use display::epd::{ssd1677, uc8179, uc8279_x4, RefreshMode};
 use display::fb::Framebuffer;
 use embassy_time::{block_for, Delay, Duration, Instant, Timer};
 use esp_hal::dma::{aligned::InternalMemory, DmaDescriptor, DmaRxBuf, DmaTxBuf};
@@ -429,10 +429,13 @@ impl BoardBoot {
         .expect("static DMA TX buffer is valid");
         let (spi_hz, busy_cfg) = match diag.variant {
             X4ControllerVariant::Ssd1677 => (ssd1677::SPI_HZ, InputConfig::default()),
-            X4ControllerVariant::Uc8279X4 | X4ControllerVariant::Uc8179 => (
+            X4ControllerVariant::Uc8279X4 => (
                 uc8279_x4::SPI_HZ,
                 InputConfig::default().with_pull(Pull::Up),
             ),
+            X4ControllerVariant::Uc8179 => {
+                (uc8179::SPI_HZ, InputConfig::default().with_pull(Pull::Up))
+            }
         };
         let epd_spi = Spi::new(
             ds.spi2,

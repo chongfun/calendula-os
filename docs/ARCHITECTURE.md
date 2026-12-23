@@ -9,8 +9,8 @@ and switch-table memory policy. The package name does not define OTA identity:
 the descriptor still uses the unchanged `proto::ota` X3/X4 identities and package
 version. Shared `#![no_std]` runtime seams live in `fw-common`, MCU-neutral
 drivers live in `hal-ext`, and `fw-s3` is the ESP32-S3 X4 Pro runtime crate
-(runtime `X4ControllerVariant` SPI DMA display dispatch across `ssd1677` and
-`uc8279_x4` with `PREV_FB` placed in `.dram2_prev_fb`, native 1-bit
+(runtime `X4ControllerVariant` SPI DMA display dispatch across `ssd1677`,
+`uc8179` and `uc8279_x4` with `PREV_FB` placed in `.dram2_prev_fb`, native 1-bit
 `esp_hal::sdmmc` storage, LEDC frontlight with `LIGHTA.BIN`/`LIGHTB.BIN`
 persistence, interrupt-priority `InterruptExecutor<2>` (`FROM_CPU_INTR2`) input
 polling over `Bm8563` RTC, `Cw2017` fuel gauge, orientation-aware `Gt911` touch
@@ -99,7 +99,7 @@ flowchart TD
 - Power requests display sleep through `display_task`; it never touches SPI.
 - Hardware assumptions live in one of two places:
   - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) for S3 boards.
-  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8279_x4`, `probe`).
+  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `probe`).
 
 ## Workspace
 
@@ -121,7 +121,7 @@ fw-s3/     ESP32-S3 runtime crate in its own Cargo workspace; board-specific
            wiring lives in `fw-s3/src/board/{mod,x4_pro}.rs` and X4 Pro's
            1-bit SDMMC transport lives in `fw-s3/src/sdmmc.rs` behind
            `storage::card::StorageTransport` (panel probe, runtime
-           X4ControllerVariant ssd1677/uc8279-x4 flush + `.dram2_prev_fb`,
+           X4ControllerVariant ssd1677/uc8179/uc8279-x4 flush + `.dram2_prev_fb`,
            LEDC frontlight + LIGHTA/B, InterruptExecutor<2> input on FROM_CPU_INTR2
            with I2C Bm8563/Cw2017/Gt911 + HitMap-routed touch and idle-sleep veto,
            one-way Wi-Fi loan/sync, FWUPDX4P.BIN OTA updater, GPIO3 deep sleep;
@@ -556,11 +556,12 @@ So boot asks the silicon. Before SPI2 is configured, `fw_c3::main` bit-bangs a
 VER (`0x70`) / FLG (`0x71`) read on the panel's own pins through
 `fw_c3::epd_probe` (and `fw_s3::main` does the equivalent X4 Pro probe through
 `fw_s3::epd_probe` with `fw_common::pad::ReconciledOutput`); only a UC81xx returns
-a structured version block. `display::epd::probe` — sans-IO, and the only part
+a structured version block. `display::epd::probe` is sans-IO and the only part
 with host tests, since no sibling hardware exists to bench (plus
 `resolve_x4_controller` / `X4ControllerVariant` for X4-family builds and
-`display::epd::uc8279_x4` for the X4 Pro's UC8279 controller) — turns the bytes
-into a verdict under three rules that a datasheet reading would not produce:
+`display::epd::{uc8179, uc8279_x4}` for the X4 Pro's UltraChip controllers).
+It turns the bytes into a verdict under three rules that a datasheet reading
+would not produce:
 
 1. **Two passes that agree**, never one read. A floating bus can produce one
    plausible answer, not the same non-trivial answer twice. A single stray
@@ -596,8 +597,14 @@ backends exist in `fw-c3` today, so a confirmed sibling still runs them; the UC8
 and UC8279 backends plug into that dispatch when they land. On `fw-s3`,
 `fw_s3::display_flush::Epd` carries the probed `X4ControllerVariant` directly and
 dispatches `init_panel`, `flush`, `prestage_frame`, and `sleep_panel` at runtime
-between `display::epd::ssd1677` (`Ssd1677`, 20 MHz SPI, active-high BUSY) and
-`display::epd::uc8279_x4` (`Uc8279X4` / `Uc8179`, 16 MHz SPI, idle-high BUSY);
+between `display::epd::ssd1677` (`Ssd1677`, 20 MHz SPI, active-high BUSY),
+`display::epd::uc8279_x4` and `display::epd::uc8179` (`Uc8279X4` and `Uc8179`,
+both 16 MHz SPI, idle-high BUSY). The two UltraChip parts share opcodes and one
+step executor, but not registers, step order or row layout: the UC8279 pads 120
+gates and then scans forward, the UC8179 scans rows in reverse and pads after.
+On the UC8179, `FastClean` is a clearing refresh from the target's complement,
+where the UC8279 runs it as a fast update. The UC8179 sequence matches the
+reference driver's recorded trace and has not run on a UC8179 unit.
 `fw_s3::probe_report::active_driver_token` logs the matching driver token to
 `READER/PROBE.TXT`.
 
@@ -2699,7 +2706,7 @@ fw_c3::tasks::display      task loop, refresh policy, and event publishing (usin
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT, active_driver_token)
-fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8279-x4)
+fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
 fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch
