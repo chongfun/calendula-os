@@ -6889,6 +6889,9 @@ mod tests {
         emu.settle_step_repaint();
         assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
         assert_eq!(emu.refresh_count(), drawn, "the labels wait for the lift");
+        // The lift below is a step of its own and would owe a repaint
+        // anyway, so check here that the first one is still owed.
+        assert!(emu.step_repaint_at_ms.is_some(), "the repaint stays owed");
 
         clock += 40;
         emu.touch_up(Some((x, y)), clock);
