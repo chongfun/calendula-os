@@ -1116,8 +1116,12 @@ takes a waiting time (`take_wall_clock_set`), writes it with the seconds at
 zero and the chip's date kept (or 2026-01-01 when the chip has no valid
 date), then reads the chip about once a second and publishes the reading. A
 reading published while a set is waiting is dropped, so the old time cannot
-reappear after `SET CLOCK`. A failed read keeps the last reading. The sleep
-frame carries no time, since it stands for as long as the device is off.
+reappear after `SET CLOCK`. A failed read keeps the last reading. The input
+task tries a failed write again on the next two polls of the chip
+(`ClockWrite`) and does not publish a reading in between. A newer time
+replaces one still being tried. When every try fails the next reading shows
+the chip's own time. The sleep frame carries no time, since it stands for as
+long as the device is off.
 The desktop emulator takes a scenario-wide `clock = "9:41"` or `"unset"` and
 has no clock without it; its window starts a touch board unset. A scenario's
 `clock_format = "12-hour"` starts it with that format saved, and `[expect]`

@@ -765,6 +765,7 @@ impl InputHardware {
             gauge_ready,
             gauge_ticks: 0,
             clock_ticks: 0,
+            clock_write: None,
         };
         (runtime, initial_battery)
     }
@@ -787,6 +788,8 @@ pub struct InputRuntime {
     gauge_ready: bool,
     gauge_ticks: u16,
     clock_ticks: u16,
+    /// A time the reader set that the chip has not taken yet.
+    clock_write: Option<fw_common::ClockWrite>,
 }
 
 impl InputRuntime {
@@ -864,14 +867,8 @@ impl InputRuntime {
     /// reader has set a time. This task owns the bus the chip is on.
     pub async fn poll_clock(&mut self) {
         if let Some(minute_of_day) = fw_common::take_wall_clock_set() {
-            let written = self.write_clock(minute_of_day).await;
-            esp_println::println!(
-                "s3-rtc: set {}:{:02} written={}",
-                minute_of_day / 60,
-                minute_of_day % 60,
-                written,
-            );
-            // Read back at once, so the shared reading is the chip's own.
+            // A new time replaces one still being tried, and is written now.
+            self.clock_write = Some(fw_common::ClockWrite::new(minute_of_day));
             self.clock_ticks = Self::CLOCK_POLL_TICKS;
         }
         self.clock_ticks = self.clock_ticks.saturating_add(1);
@@ -879,6 +876,22 @@ impl InputRuntime {
             return;
         }
         self.clock_ticks = 0;
+        if let Some(write) = self.clock_write.take() {
+            let minute_of_day = write.minute_of_day();
+            let written = self.write_clock(minute_of_day).await;
+            esp_println::println!(
+                "s3-rtc: set {}:{:02} written={}",
+                minute_of_day / 60,
+                minute_of_day % 60,
+                written,
+            );
+            self.clock_write = write.after_try(written);
+            if self.clock_write.is_some() {
+                // The next poll interval tries again. This task does not publish
+                // a reading until then, since the chip still has the old time.
+                return;
+            }
+        }
         let reading = Bm8563::with_addr(&mut self.i2c, RTC_I2C_ADDR)
             .read_time()
             .await;

@@ -296,6 +296,9 @@ pub struct Emulator {
     /// The counts (count, books) of the latest depth-0 listing, used as a
     /// fallback on wake if no parent history exists.
     library_root_counts: (u16, u16),
+    /// The listing the open book was picked from: its depth and the folder
+    /// rows that lead to it. A book the scenario starts with is at the root.
+    open_book_listing: (u8, Vec<u16>),
     last_storage: Option<StorageCommand>,
     /// Scenario-driven: leave picked per-book actions unsettled so `Busy`
     /// reaches a frame. Off for interactive use, where a clear that never
@@ -400,6 +403,7 @@ impl Emulator {
             font_packs: Vec::new(),
             library_folder: String::new(),
             library_parent: Vec::new(),
+            open_book_listing: (0, Vec::new()),
             library_root_counts: (0, 0),
             last_storage: None,
             hold_storage: false,
@@ -1025,9 +1029,11 @@ impl Emulator {
         self.step_repaint_at_ms.is_some()
     }
 
-    /// Draw the light labels a step left out of date, if any are.
+    /// Draw the light labels a step left out of date, if any are. Skip a
+    /// sleeping panel, because the wake paints the screen with the labels.
     pub fn settle_step_repaint(&mut self) {
-        if self.step_repaint_at_ms.take().is_some() && self.state.view == AppView::Settings {
+        let owed = self.step_repaint_at_ms.take().is_some();
+        if owed && !self.sleeping && self.state.view == AppView::Settings {
             self.render(app_core::RenderKind::Page);
         }
     }
@@ -1210,11 +1216,19 @@ impl Emulator {
                 // Storage answers the row and stops; the open is the app's,
                 // and `library_event` dispatches it off the transition into
                 // Reading, the same way a keypress into Reading does.
-                Some((_, false)) => self.library_event(LibraryEvent::RowIsBook {
-                    request_id,
-                    index,
-                    catalog_epoch: self.state.catalog_epoch,
-                }),
+                Some((_, false)) => {
+                    let waited = self.state.library_browse.request_id() == Some(request_id);
+                    self.library_event(LibraryEvent::RowIsBook {
+                        request_id,
+                        index,
+                        catalog_epoch: self.state.catalog_epoch,
+                    });
+                    let opened = self.state.view == AppView::Reading
+                        && self.state.book_id == ReaderSource::sd(index).book_id();
+                    if waited && opened {
+                        self.open_book_listing = self.shown_listing();
+                    }
+                }
                 None => self.library_event(LibraryEvent::RowFailed { request_id }),
             },
             StorageCommand::LeaveLibraryFolder { request_id, .. } => {
@@ -1278,6 +1292,20 @@ impl Emulator {
             },
         );
         self.relist_entries();
+    }
+
+    /// Which listing is shown: its depth and the folder rows that lead to it.
+    fn shown_listing(&self) -> (u8, Vec<u16>) {
+        let picks = self.library_parent.iter().map(|&(_, _, row)| row);
+        (self.state.library_depth, picks.collect())
+    }
+
+    /// The row of the shown listing that holds the open book. The emulated
+    /// card numbers a book by its row in the listing it was picked from, so
+    /// the same number in another listing is a different book.
+    fn open_library_row(&self) -> Option<usize> {
+        let index = ReaderSource::from_book_id(self.state.book_id).sd_index()?;
+        (self.shown_listing() == self.open_book_listing).then_some(index as usize)
     }
 
     /// The emulated card's rows for the listing the reducer last took.
@@ -2191,11 +2219,13 @@ impl Emulator {
             display::render::draw_ascii(&mut self.fb, message, 20, 72, false);
             self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
         } else {
+            let open_row = self.open_library_row();
             crate::render::render_request_with_hit_map(
                 &mut self.fb,
                 &self.state,
                 request,
                 &self.library_entries,
+                open_row,
                 &self.library_folder,
                 &self.chapter_titles,
                 &self.font_packs,
@@ -2231,13 +2261,16 @@ impl Emulator {
 
     fn sleep_panel(&mut self) {
         self.cancel_active_touch_for_conflict();
+        self.step_repaint_at_ms = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         self.displayed_hit_map = HitMap::EMPTY;
+        let open_row = self.open_library_row();
         crate::render::render_sleep(
             &mut self.fb,
             &self.state,
             self.state.render_request(app_core::RenderKind::Page),
             &self.library_entries,
+            open_row,
             &self.library_folder,
         );
         #[cfg(feature = "device-x3")]
@@ -3267,6 +3300,49 @@ mod tests {
         assert_eq!(emu.state.view, app_core::AppView::Library);
         assert_eq!(emu.state.library_menu, app_core::LibraryMenu::None);
         assert_eq!(emu.state.selection, 0);
+    }
+
+    /// A book picked inside a folder carries its row there as its number.
+    /// The root row with the same number is another book and is not marked.
+    #[test]
+    fn the_open_book_is_marked_only_in_the_listing_it_was_picked_from() {
+        let mut emu = Emulator::boot(None);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // A root of three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        emu.input(Button::Previous);
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.library_depth, 1, "into the folder");
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        assert_eq!(
+            ReaderSource::from_book_id(emu.state.book_id).sd_index(),
+            Some(0)
+        );
+
+        // The first Back raises the reading sheet, the second goes Home.
+        emu.input(Button::Back);
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Home);
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        assert_eq!(emu.state.library_depth, 1, "back in the folder");
+        assert_eq!(emu.open_library_row(), Some(0));
+        emu.input(Button::Back);
+        assert_eq!(emu.state.library_depth, 0, "out to the root");
+        assert_eq!(emu.open_library_row(), None);
     }
 
     /// A rescan resets the simulated card to the root with the newly
@@ -6611,6 +6687,37 @@ mod tests {
             assert_eq!(emu.state().frontlight_brightness, 0);
             assert_eq!(emu.refresh_count(), r_settings + 2);
         }
+    }
+
+    /// Power can arrive inside a Settings step's quiet window. Sleep drops
+    /// the held repaint, so nothing draws on the sleep frame.
+    #[test]
+    fn a_held_settings_step_repaint_does_not_draw_on_a_sleeping_panel() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 1_000u32;
+        let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+        tap_center(&mut emu, open_settings, &mut clock);
+        let brighter = UiAction::StepFrontlight {
+            warmth: false,
+            up: true,
+        };
+        if !has_action(&emu, brighter) {
+            let next_page = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_page, &mut clock);
+        }
+        let step = find_target_rect(&emu, brighter);
+        let level = emu.state().frontlight_brightness;
+        tap_center(&mut emu, step, &mut clock);
+        assert_ne!(emu.state().frontlight_brightness, level, "the step landed");
+
+        emu.input(Button::Power);
+        assert!(emu.sleeping());
+        let asleep = emu.refresh_count();
+        clock += app_core::TOUCH_STEP_REPAINT_QUIET_MS;
+        emu.touch_tick(clock);
+        emu.settle_step_repaint();
+        assert!(emu.sleeping());
+        assert_eq!(emu.refresh_count(), asleep, "the sleep frame stays up");
     }
 
     #[test]
@@ -10757,6 +10864,7 @@ mod tests {
                 &scrolled,
                 request,
                 &emu.library_entries,
+                emu.open_library_row(),
                 &emu.library_folder,
                 &emu.chapter_titles,
                 &emu.font_packs,

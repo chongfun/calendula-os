@@ -62,12 +62,13 @@ pub fn render_request_with_hit_map(
     state: &app_core::ReaderState,
     request: app_core::RenderRequest,
     library_entries: &[(String, bool)],
+    open_row: Option<usize>,
     library_folder: &str,
     chapter_titles: &[String],
     font_packs: &[String],
     hit_map: &mut HitMap,
 ) {
-    let rows = library_rows(library_entries, state);
+    let rows = library_rows(library_entries, open_row);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
@@ -85,17 +86,9 @@ pub fn render_request_with_hit_map(
     }
 }
 
-/// The scenario's rows in the shape the shell draws them. The emulated
-/// card numbers its books by their row at the library root, so that is where
-/// the open book's mark goes.
-fn library_rows<'a>(
-    entries: &'a [(String, bool)],
-    state: &app_core::ReaderState,
-) -> Vec<ui::UiLibraryRow<'a>> {
-    let open_row = app_core::ReaderSource::from_book_id(state.book_id)
-        .sd_index()
-        .filter(|_| state.library_depth == 0)
-        .map(|index| index as usize);
+/// The scenario's rows in the shape the shell draws them. `open_row` is the
+/// row of this listing that holds the open book, when the book is in it.
+fn library_rows(entries: &[(String, bool)], open_row: Option<usize>) -> Vec<ui::UiLibraryRow<'_>> {
     entries
         .iter()
         .enumerate()
@@ -117,9 +110,10 @@ pub fn render_sleep(
     state: &app_core::ReaderState,
     request: app_core::RenderRequest,
     library_entries: &[(String, bool)],
+    open_row: Option<usize>,
     library_folder: &str,
 ) {
-    let rows = library_rows(library_entries, state);
+    let rows = library_rows(library_entries, open_row);
     let model = demo_model(state, request, &rows, library_folder, &None);
     render_shared_sleep(fb, request, &model);
 }
@@ -370,6 +364,7 @@ mod tests {
             &state,
             state.render_request(app_core::RenderKind::Page),
             &[(String::from("SD Book 1"), false)],
+            None,
             "",
             &[],
             &[],

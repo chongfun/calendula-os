@@ -72,9 +72,61 @@ pub fn take_wall_clock_set() -> Option<u16> {
     })
 }
 
+/// A time on its way to the clock chip, with the write tries it has left.
+/// The chip's owner holds it between tries and does not publish a reading
+/// meanwhile, so the reader keeps seeing the time they set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockWrite {
+    minute_of_day: u16,
+    tries_left: u8,
+}
+
+impl ClockWrite {
+    /// How many times a clock write is tried before it is dropped.
+    pub const TRIES: u8 = 3;
+
+    pub const fn new(minute_of_day: u16) -> Self {
+        Self {
+            minute_of_day,
+            tries_left: Self::TRIES,
+        }
+    }
+
+    pub const fn minute_of_day(self) -> u16 {
+        self.minute_of_day
+    }
+
+    /// Return the write to try next, or `None` once the chip took the time
+    /// or the tries ran out.
+    pub const fn after_try(self, written: bool) -> Option<Self> {
+        if written || self.tries_left <= 1 {
+            return None;
+        }
+        Some(Self {
+            tries_left: self.tries_left - 1,
+            ..self
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_clock_write_is_tried_again_until_its_tries_run_out() {
+        let write = ClockWrite::new(21 * 60);
+        assert_eq!(write.after_try(true), None, "a write that landed is done");
+
+        let mut owed = Some(write);
+        let mut tries = 0;
+        while let Some(next) = owed {
+            assert_eq!(next.minute_of_day(), 21 * 60);
+            tries += 1;
+            owed = next.after_try(false);
+        }
+        assert_eq!(tries, ClockWrite::TRIES);
+    }
 
     #[test]
     fn a_set_shows_at_once_and_outlasts_a_reading_taken_before_the_write() {
