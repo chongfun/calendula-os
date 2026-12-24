@@ -49,7 +49,7 @@ impl MdnsBuffers {
         })
     }
 
-    pub fn open<'a>(&'a mut self, stack: Stack<'a>, ip: [u8; 4]) -> Option<Mdns<'a>> {
+    pub fn open<'a>(&'a mut self, stack: Stack<'a>) -> Option<Mdns<'a>> {
         let group = Ipv4Address::from(MULTICAST_IP);
         if let Err(error) = stack.join_multicast_group(group) {
             crate::runtime_log!("mdns: cannot join the group ({:?})", error);
@@ -69,22 +69,29 @@ impl MdnsBuffers {
             return None;
         }
         Some(Mdns {
+            stack,
             socket,
             packet: self.packet,
             reply: self.reply,
-            ip,
         })
     }
 }
 
 pub struct Mdns<'a> {
+    stack: Stack<'a>,
     socket: UdpSocket<'a>,
     packet: &'a mut [u8],
     reply: &'a mut [u8],
-    ip: [u8; 4],
 }
 
 impl Mdns<'_> {
+    /// The address the reader has now. The router can change it or take it
+    /// away while the shelf is open. Without one the stack drops what is sent
+    /// and says it went.
+    fn ip(&self) -> Option<[u8; 4]> {
+        Some(self.stack.config_v4()?.address.address().octets())
+    }
+
     /// Settle on a name: the short one, or this reader's own when another
     /// device answers to that or is asking for it with a better claim. Takes
     /// three quarters of a second, which is how long the standard gives a
@@ -94,7 +101,8 @@ impl Mdns<'_> {
         let mut label = [0u8; ShelfName::LEN];
         let label = shared.write_into(&mut label);
         for _ in 0..3 {
-            let len = mdns::encode_probe(label, self.ip, self.reply)?;
+            let ip = self.ip()?;
+            let len = mdns::encode_probe(label, ip, self.reply)?;
             if !self.multicast(len).await {
                 crate::runtime_log!("mdns: could not ask for {}.local", label);
                 return None;
@@ -104,10 +112,14 @@ impl Mdns<'_> {
                 with_deadline(deadline, self.socket.recv_from(self.packet)).await
             {
                 let Ok((len, _)) = received else { continue };
-                if mdns::names_a_rival(&self.packet[..len], label, self.ip) {
+                if mdns::names_a_rival(&self.packet[..len], label, ip) {
                     crate::runtime_log!("mdns: {}.local is taken", label);
                     return Some(ShelfName::Device(device_tail));
                 }
+            }
+            if self.ip() != Some(ip) {
+                crate::runtime_log!("mdns: lost the network while asking");
+                return None;
             }
         }
         Some(shared)
@@ -122,7 +134,10 @@ impl Mdns<'_> {
         let mut next = Instant::now();
         loop {
             if announcements > 0 && Instant::now() >= next {
-                if let Some(len) = mdns::encode_announcement(label, self.ip, self.reply) {
+                let len = self
+                    .ip()
+                    .and_then(|ip| mdns::encode_announcement(label, ip, self.reply));
+                if let Some(len) = len {
                     self.multicast(len).await;
                 }
                 announcements -= 1;
@@ -137,11 +152,12 @@ impl Mdns<'_> {
             else {
                 continue;
             };
+            let Some(ip) = self.ip() else { continue };
             let Some(reply) = mdns::handle_query(
                 &self.packet[..len],
                 from.endpoint.port,
                 label,
-                self.ip,
+                ip,
                 self.reply,
             ) else {
                 continue;

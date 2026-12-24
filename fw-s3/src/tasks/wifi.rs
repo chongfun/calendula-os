@@ -233,7 +233,7 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     let mut mdns_buffers = MdnsBuffers::split(http_b);
     let mut mdns = mdns_buffers
         .as_mut()
-        .and_then(|buffers| buffers.open(stack, ip));
+        .and_then(|buffers| buffers.open(stack));
     let name = match &mut mdns {
         Some(mdns) => mdns.claim(device_tail()).await,
         None => None,

@@ -63,7 +63,7 @@ pub fn encode_probe(label: &str, ip: [u8; 4], out: &mut [u8]) -> Option<usize> {
 
 /// Tell the network the name is ours now (8.3).
 pub fn encode_announcement(label: &str, ip: [u8; 4], out: &mut [u8]) -> Option<usize> {
-    encode_records(label, Some(ip), out)
+    encode_records(label, Some(ip), true, out)
 }
 
 /// Whether `packet` means `label` is not ours to take: another device saying
@@ -97,9 +97,11 @@ fn rival(packet: &[u8], label: &str, ip: [u8; 4]) -> Option<bool> {
         let data = next + 10;
         let len = usize::from(be16(packet, next + 8)?);
         let value = packet.get(data..data + len)?;
-        // Any record is a claim to the name, apart from the two we send.
+        // Any record is a claim to the name, apart from the two we send and
+        // one with no life left, which is its holder letting go (10.1).
+        let withdrawn = packet.get(next + 4..next + 8)? == [0; 4];
         let not_ours = kind != TYPE_NSEC && (kind, value) != (TYPE_A, &ip[..]);
-        if ours && is_response && class == CLASS_IN && not_ours {
+        if ours && is_response && class == CLASS_IN && not_ours && !withdrawn {
             return Some(true);
         }
         if ours && !is_response && proposed.contains(&index) {
@@ -168,7 +170,7 @@ pub fn handle_query(
     }
     // Asked only for an IPv6 address, the useful answer is that there is
     // none: without it a phone waits out its timeout before trying IPv4.
-    let len = encode_records(label, give_address.then_some(ip), out)?;
+    let len = encode_records(label, give_address.then_some(ip), !known.only_v4, out)?;
     Some(Reply {
         len,
         target: if multicast {
@@ -227,16 +229,22 @@ fn known_answer(
     Some(end)
 }
 
-/// The address record when there is one to give, then an NSEC record saying
-/// that an IPv4 address is all this name has (6.1).
-fn encode_records(label: &str, ip: Option<[u8; 4]>, out: &mut [u8]) -> Option<usize> {
-    let mut packet = match ip {
-        Some(_) => Packet::start(out, 0, 0x84, 0, 1, 0, 1)?,
-        None => Packet::start(out, 0, 0x84, 0, 1, 0, 0)?,
-    };
+/// The address record when there is one to give, then for `only_v4` an NSEC
+/// record saying that an IPv4 address is all this name has (6.1).
+fn encode_records(
+    label: &str,
+    ip: Option<[u8; 4]>,
+    only_v4: bool,
+    out: &mut [u8],
+) -> Option<usize> {
+    let additional = u16::from(ip.is_some() && only_v4);
+    let mut packet = Packet::start(out, 0, 0x84, 0, 1, 0, additional)?;
     packet.name(label)?;
     if let Some(ip) = ip {
         packet.record(TYPE_A, CLASS_IN | CLASS_TOP_BIT, TTL_SECS, &ip)?;
+        if !only_v4 {
+            return Some(packet.at);
+        }
         packet.bytes(&NAME_POINTER)?;
     }
     // The next name is itself.
@@ -486,9 +494,18 @@ mod tests {
         ] {
             assert!(ask(&asked, PORT).is_some());
         }
-        // Holding the address leaves the other half to say.
+        // Holding either half leaves the other to say.
         let (wire, _) = ask(&question(&[TYPE_A, TYPE_AAAA], &[address]), PORT).unwrap();
         assert!(!wire.windows(4).any(|bytes| bytes == IP));
+        let (wire, _) = ask(
+            &question(&[TYPE_A, TYPE_AAAA], &[(TYPE_NSEC, 120, nsec)]),
+            PORT,
+        )
+        .unwrap();
+        let mut expected = std::vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        expected.extend(wire_name(&ours()));
+        expected.extend([0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 168, 1, 42]);
+        assert_eq!(wire, expected);
         // A list cut short is not taken as holding the answer.
         let whole = question(&[TYPE_A], &[address]);
         for cut in query(0, &[(&ours(), TYPE_A, CLASS_IN)]).len()..whole.len() {
@@ -627,6 +644,13 @@ mod tests {
         let class = HEADER + wire_name(&ours()).len() + 2;
         chaos[class..class + 2].copy_from_slice(&[0, 3]);
         assert!(!names_a_rival(&chaos, NAME, IP));
+        // A device letting the name go does not hold it.
+        for held in [&cname, &response(TYPE_A, &[192, 168, 1, 43])] {
+            assert!(names_a_rival(held, NAME, IP));
+            let mut withdrawn = held.clone();
+            withdrawn[class + 2..class + 6].fill(0);
+            assert!(!names_a_rival(&withdrawn, NAME, IP));
+        }
         // The two records this reader sends, heard back.
         let nsec = [0xC0, 12, 0, 1, 0x40];
         assert!(!names_a_rival(&response(TYPE_NSEC, &nsec), NAME, IP));
