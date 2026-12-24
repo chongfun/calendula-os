@@ -1220,3 +1220,148 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
         "bold runs next to inline image must draw bold bitmaps rather than regular"
     );
 }
+
+/// A pack as the shelf page sends one, with a digest that matches.
+fn uploadable_pack(name: &str) -> Vec<u8> {
+    use proto::font_pack::{FontPackHasher, FONT_PACK_CODEPOINT_COUNT};
+    let mut pack = build_synthetic_font_pack(name, 0, SyntheticGlyphs::Normal);
+    pack[22..24].copy_from_slice(&FONT_PACK_CODEPOINT_COUNT.to_le_bytes());
+    let mut hasher = FontPackHasher::default();
+    hasher.update(&pack);
+    pack[12..20].copy_from_slice(&hasher.finish().to_le_bytes());
+    pack
+}
+
+fn upload_font(card: &Card, pack: &[u8]) {
+    card.session(|root| {
+        let mut upload =
+            upload_store::font_slot::FontUpload::begin(root, pack.len() as u32).expect("begin");
+        for chunk in pack.chunks(4096) {
+            upload.write(chunk).expect("write");
+        }
+        upload.install(root).expect("install");
+    });
+}
+
+/// Upload a font, read in it, then remove it from the shelf page. The next
+/// start is in Literata, on the page that holds the reader's place.
+#[test]
+fn removing_the_font_in_use_falls_back_and_keeps_the_place() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 6, 1));
+    upload_font(&card, &uploadable_pack("Uploaded"));
+
+    let mut device = Device::wake(&card);
+    assert!(device.app.custom_font_available);
+    device.app.font_family = FontFamily::Custom;
+    device.open_library();
+    device.choose("Sample.epub");
+    device.settle();
+    device.turn(device.app.sd_page_count / 2);
+    assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+    let place = device
+        .store
+        .anchor_for_global_page(device.app.page)
+        .expect("the page is resident");
+    assert!(device.app.page > 0);
+    device.sleep();
+
+    card.session(|root| upload_store::font_slot::remove(root).expect("remove"));
+
+    let mut device = Device::wake(&card);
+    assert!(!device.app.custom_font_available);
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+    if device.app.view != AppView::Reading {
+        device.press(Button::Confirm);
+    }
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert_eq!(device.store.type_settings().family, FontFamily::Literata);
+    let page = device.app.page;
+    let starts_at = device.store.anchor_for_global_page(page).expect("resident");
+    assert!(starts_at <= place, "{starts_at:?} is past {place:?}");
+    device.turn(1);
+    let next = device.store.anchor_for_global_page(page + 1).expect("next");
+    assert!(place < next, "{place:?} is not on the page before {next:?}");
+}
+
+/// Power lost after the pack was checked and before it took its place.
+#[test]
+fn a_font_swap_that_lost_power_finishes_at_the_next_start() {
+    let card = Card::blank();
+    upload_font(&card, &uploadable_pack("Old"));
+    let pack = uploadable_pack("New");
+    card.put_short("READER/FONTS/CUSTOM.NEW", &pack);
+
+    let device = Device::wake(&card);
+    assert!(device.app.custom_font_available);
+    assert_eq!(card.read("READER/FONTS/CUSTOM.FNT"), Some(pack));
+    assert_eq!(card.list("READER/FONTS"), ["CUSTOM.FNT"]);
+}
+
+/// Sleep with the pack at `pack` chosen, and give back its identity.
+fn choose_pack(card: &Card, pack: u8) -> u64 {
+    let mut device = Device::wake(card);
+    device.app.font_family = FontFamily::Custom;
+    device.app.font_pack = pack;
+    device.open_library();
+    device.choose("Sample.epub");
+    device.settle();
+    assert_eq!(device.store.type_settings().pack, pack);
+    let identity = device.store.font_pack_identity(pack);
+    device.sleep();
+    identity
+}
+
+fn chosen_pack(device: &Device) -> Option<u64> {
+    (device.app.font_family == FontFamily::Custom)
+        .then(|| device.store.font_pack_identity(device.app.font_pack))
+}
+
+/// The page changes `CUSTOM.FNT` and no other pack, wherever it lists.
+#[test]
+fn the_shelf_page_leaves_other_packs_and_the_choice_of_one_alone() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 6, 1));
+    let other = uploadable_pack("Other");
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short("READER/FONTS/OTHER.FNT", &other);
+    let chosen = choose_pack(&card, 0);
+
+    upload_font(&card, &uploadable_pack("Uploaded"));
+    let device = Device::wake(&card);
+    assert_eq!(device.app.font_packs(), 2);
+    assert_eq!(device.app.font_pack, 1, "CUSTOM.FNT is listed first");
+    assert_eq!(chosen_pack(&device), Some(chosen));
+    drop(device);
+
+    card.session(|root| upload_store::font_slot::remove(root).expect("remove"));
+    let device = Device::wake(&card);
+    assert_eq!(chosen_pack(&device), Some(chosen));
+    assert_eq!(card.read("READER/FONTS/OTHER.FNT"), Some(other));
+}
+
+/// The chosen font was sent again and power went between the two names. A
+/// card that then refuses to finish the swap has not removed the font.
+#[test]
+fn a_swap_the_card_will_not_finish_keeps_the_chosen_font() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 6, 1));
+    let pack = uploadable_pack("Uploaded");
+    upload_font(&card, &pack);
+    let chosen = choose_pack(&card, 0);
+    card.delete("READER/FONTS/CUSTOM.FNT");
+    card.put_short("READER/FONTS/CUSTOM.NEW", &pack);
+
+    card.disk.refuse_next_writes(u32::MAX);
+    let device = Device::wake(&card);
+    card.disk.refuse_next_writes(0);
+    assert_eq!(chosen_pack(&device), None, "nothing to draw it with yet");
+    assert_eq!(device.store.unlisted_font_pack(), Some(chosen));
+    device.sleep();
+
+    let device = Device::wake(&card);
+    assert_eq!(chosen_pack(&device), Some(chosen));
+    assert_eq!(card.list("READER/FONTS"), ["CUSTOM.FNT"]);
+}

@@ -730,7 +730,7 @@ pub static UPLOAD_BEGINS: Channel<CriticalSectionRawMutex, upload::UploadCommand
 pub static SHELF_PIECES: Channel<CriticalSectionRawMutex, upload::ShelfPiece, 1> = Channel::new();
 pub static UPLOAD_CHUNKS: Channel<CriticalSectionRawMutex, upload::UploadChunk, 2> = Channel::new();
 pub static UPLOAD_RETURNS: Channel<CriticalSectionRawMutex, &'static mut [u8], 2> = Channel::new();
-pub static UPLOAD_RESULTS: Channel<CriticalSectionRawMutex, bool, 1> = Channel::new();
+pub static UPLOAD_RESULTS: Channel<CriticalSectionRawMutex, upload::Outcome, 1> = Channel::new();
 /// Wireless Exit asks the board I/O task to abort and close the upload
 /// session (any in-flight book is aborted and its clusters reclaimed).
 pub static UPLOAD_STOP_REQUESTS: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();

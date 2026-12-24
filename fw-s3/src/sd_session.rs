@@ -11,7 +11,9 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_sdmmc::{BlockDevice, Directory, VolumeIdx, VolumeManager};
 use esp_hal::rng::Rng;
 use fw_common::board::FrontlightControl;
-use fw_common::upload::{ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
+use fw_common::upload::{
+    FileChange, Listing, Outcome, ShelfPiece, UploadBegin, UploadChunk, UploadCommand, FAILED,
+};
 use fw_common::{
     DISPLAY_COMMANDS, POWER_EVENTS, SHELF_PIECES, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS,
     UPLOAD_RETURNS, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
@@ -188,10 +190,22 @@ async fn next_change<
                 continue;
             }
             Either::First(Either::First(UploadCommand::Change(begin))) => return Ok(begin),
-            Either::First(Either::First(UploadCommand::List { offset, buffer })) => {
-                let piece = fw_common::upload::shelf_list_usable()
-                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
-                    .flatten();
+            Either::First(Either::First(UploadCommand::File(change))) => {
+                let outcome = change_file(root, change, frontlight, frontlight_tracker).await?;
+                esp_println::println!("s3-upload: {:?} {:?}", change, outcome);
+                UPLOAD_RESULTS.send(outcome).await;
+            }
+            Either::First(Either::First(UploadCommand::List {
+                what,
+                offset,
+                buffer,
+            })) => {
+                let piece = match what {
+                    Listing::Books => fw_common::upload::shelf_list_usable()
+                        .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                        .flatten(),
+                    Listing::Font => upload_store::font_slot::read_listing(root, buffer),
+                };
                 SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
             }
             Either::First(Either::Second(Either::First(()))) => {
@@ -340,7 +354,7 @@ async fn serve_uploads<
                 UploadWrite::Interrupted(exit) => return exit,
             }
         };
-        UPLOAD_RESULTS.send(ok).await;
+        UPLOAD_RESULTS.send(if ok { Ok(()) } else { FAILED }).await;
     }
 }
 
@@ -563,6 +577,64 @@ async fn write_one_book<
     }
 }
 
+/// Make a change that is not to a book. `Err` is Sleep or wireless Exit ending
+/// the session part way, which leaves what was installed in place.
+async fn change_file<
+    D: BlockDevice,
+    T: embedded_sdmmc::TimeSource,
+    F: FrontlightControl,
+    const MD: usize,
+    const MF: usize,
+    const MV: usize,
+>(
+    root: &Directory<'_, D, T, MD, MF, MV>,
+    change: FileChange,
+    frontlight: &mut F,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
+) -> Result<Outcome, UploadSessionExit> {
+    use upload_store::font_slot::{self, FontUpload};
+    let len = match change {
+        FileChange::RemoveFont => return Ok(font_slot::remove(root).map_err(|e| e.reason())),
+        FileChange::InstallFont { len } => len,
+    };
+    let mut upload = match FontUpload::begin(root, len) {
+        Ok(upload) => upload,
+        Err(error) => {
+            drain_until_end(frontlight, frontlight_tracker).await?;
+            return Ok(Err(error.reason()));
+        }
+    };
+    loop {
+        let chunk = match next_upload_chunk(frontlight, frontlight_tracker).await {
+            Ok(chunk) => chunk,
+            Err(exit) => {
+                upload.abandon();
+                return Err(exit);
+            }
+        };
+        let wrote = match &chunk.buffer {
+            Some(buffer) if !chunk.abort => upload.write(&buffer[..chunk.len.min(buffer.len())]),
+            _ => Ok(()),
+        };
+        let (last, abort) = (chunk.last, chunk.abort);
+        recycle(chunk).await;
+        if abort {
+            upload.abandon();
+            return Ok(FAILED);
+        }
+        if let Err(error) = wrote {
+            upload.abandon();
+            if !last {
+                drain_until_end(frontlight, frontlight_tracker).await?;
+            }
+            return Ok(Err(error.reason()));
+        }
+        if last {
+            return Ok(upload.install(root).map_err(|e| e.reason()));
+        }
+    }
+}
+
 async fn drain_until_end<F: FrontlightControl>(
     frontlight: &mut F,
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
@@ -712,6 +784,14 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
                     return exit;
                 }
             }
+            Either::First(Either::First(UploadCommand::File(change))) => {
+                if change.has_body() {
+                    if let Err(exit) = drain_until_end(frontlight, frontlight_tracker).await {
+                        return exit;
+                    }
+                }
+                UPLOAD_RESULTS.send(FAILED).await;
+            }
             Either::First(Either::First(UploadCommand::List { buffer, .. })) => {
                 SHELF_PIECES
                     .send(ShelfPiece {
@@ -772,6 +852,6 @@ async fn refuse_change<F: FrontlightControl>(
     if !begin.delete {
         drain_until_end(frontlight, frontlight_tracker).await?;
     }
-    UPLOAD_RESULTS.send(false).await;
+    UPLOAD_RESULTS.send(FAILED).await;
     Ok(())
 }

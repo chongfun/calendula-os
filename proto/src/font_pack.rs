@@ -1,3 +1,4 @@
+use crate::blake2s::Blake2s64;
 use heapless::String;
 
 pub const FONT_PACK_MAGIC: &[u8; 4] = b"X4FT";
@@ -168,6 +169,110 @@ impl FontPackFaceRecord {
             kerning_count: read_u32(input, 28)?,
         })
     }
+}
+
+/// Where the pack's own digest sits. It counts as zeros in the digest.
+const IDENTITY_AT: core::ops::Range<u32> = 12..20;
+
+/// Checks a pack's digest as its bytes go by.
+#[derive(Default)]
+pub struct FontPackHasher {
+    hash: Blake2s64,
+    at: u32,
+}
+
+impl FontPackHasher {
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let identity = IDENTITY_AT.contains(&self.at);
+            let until = if identity {
+                IDENTITY_AT.end - self.at
+            } else if self.at < IDENTITY_AT.start {
+                IDENTITY_AT.start - self.at
+            } else {
+                u32::MAX
+            };
+            let (now, rest) = bytes.split_at(bytes.len().min(until as usize));
+            if identity {
+                self.hash.update(&[0; 8][..now.len()]);
+            } else {
+                self.hash.update(now);
+            }
+            self.at = self.at.saturating_add(now.len() as u32);
+            bytes = rest;
+        }
+    }
+
+    pub fn finish(self) -> u64 {
+        u64::from_le_bytes(self.hash.finish())
+    }
+}
+
+/// Somewhere a whole pack can be read from.
+pub trait FontPackSource {
+    #[allow(clippy::result_unit_err)]
+    fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()>;
+}
+
+/// Check everything a pack says about itself, given its real length and the
+/// digest of its bytes. A pack that passes can be drawn from without reading
+/// past its end.
+pub fn check_font_pack(
+    source: &mut impl FontPackSource,
+    len: u32,
+    digest: u64,
+) -> Result<FontPackHeader, FontPackError> {
+    let short = |()| FontPackError::BufferTooSmall;
+    let mut bytes = [0; FONT_PACK_HEADER_BYTES];
+    source.read_at(0, &mut bytes).map_err(short)?;
+    let header = FontPackHeader::decode(&bytes)?;
+    if header.total_len != len
+        || header.face_count == 0
+        || header.codepoint_count != FONT_PACK_CODEPOINT_COUNT
+    {
+        return Err(FontPackError::BadLength);
+    }
+    if header.identity != digest {
+        return Err(FontPackError::BadHash);
+    }
+    let ends_by = |at: u32, count: u32, size: usize, end: u32| {
+        u64::from(at) + u64::from(count) * size as u64 <= u64::from(end)
+    };
+    if !ends_by(
+        header.face_table_offset,
+        header.face_count.into(),
+        FONT_PACK_FACE_RECORD_BYTES,
+        header.codepoints_offset,
+    ) || !ends_by(header.name_offset, header.name_len.into(), 1, len)
+    {
+        return Err(FontPackError::BadLength);
+    }
+    for index in 0..u32::from(header.face_count) {
+        let mut bytes = [0; FONT_PACK_FACE_RECORD_BYTES];
+        let at = header.face_table_offset + index * FONT_PACK_FACE_RECORD_BYTES as u32;
+        source.read_at(at, &mut bytes).map_err(short)?;
+        let face = FontPackFaceRecord::decode(&bytes)?;
+        if !ends_by(
+            face.metrics_offset,
+            face.metric_count,
+            FONT_PACK_METRIC_BYTES,
+            len,
+        ) || !ends_by(face.bitmap_offset, face.bitmap_len, 1, len)
+            || !ends_by(
+                face.kerning_offset,
+                face.kerning_count,
+                FONT_PACK_KERNING_BYTES,
+                len,
+            )
+        {
+            return Err(FontPackError::BadLength);
+        }
+    }
+    let mut name = [0; FONT_PACK_MAX_NAME_BYTES];
+    let name = &mut name[..usize::from(header.name_len)];
+    source.read_at(header.name_offset, name).map_err(short)?;
+    core::str::from_utf8(name).map_err(|_| FontPackError::Utf8)?;
+    Ok(header)
 }
 
 pub fn font_pack_codepoint_index(codepoint: u16) -> Option<usize> {
@@ -359,5 +464,93 @@ mod tests {
         assert_eq!(font_pack_codepoint_index(0x00A0), Some(95));
         assert_eq!(font_pack_codepoint_index(0x25FF), Some(1630));
         assert_eq!(font_pack_codepoint_index(0x007F), None);
+    }
+
+    struct Whole<'a>(&'a [u8]);
+
+    impl FontPackSource for Whole<'_> {
+        fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()> {
+            let from = self.0.get(offset as usize..).ok_or(())?;
+            out.copy_from_slice(from.get(..out.len()).ok_or(())?);
+            Ok(())
+        }
+    }
+
+    const PACK_BYTES: usize = 512;
+
+    /// One face with two metrics, a bitmap and a kerning pair.
+    fn pack() -> [u8; PACK_BYTES] {
+        let mut out = [0x5A; PACK_BYTES];
+        let mut header = header_bytes();
+        header[8..12].copy_from_slice(&(PACK_BYTES as u32).to_le_bytes());
+        header[20..22].copy_from_slice(&1u16.to_le_bytes());
+        for (at, value) in [(28, 64u32), (32, 128), (36, 140), (40, 148)] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out[..64].copy_from_slice(&header);
+        out[64..128].fill(0);
+        for (at, value) in [
+            (72, 148u32),
+            (76, 2),
+            (80, 172),
+            (84, 334),
+            (88, 506),
+            (92, 1),
+        ] {
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out[140..148].copy_from_slice(b"FontName");
+        seal(&mut out);
+        out
+    }
+
+    fn digest(bytes: &[u8], step: usize) -> u64 {
+        let mut hasher = FontPackHasher::default();
+        for piece in bytes.chunks(step) {
+            hasher.update(piece);
+        }
+        hasher.finish()
+    }
+
+    fn seal(bytes: &mut [u8]) {
+        let digest = digest(bytes, 512);
+        bytes[12..20].copy_from_slice(&digest.to_le_bytes());
+    }
+
+    fn check(bytes: &[u8]) -> Result<FontPackHeader, FontPackError> {
+        check_font_pack(&mut Whole(bytes), bytes.len() as u32, digest(bytes, 100))
+    }
+
+    #[test]
+    fn a_whole_pack_passes_however_it_arrives() {
+        let bytes = pack();
+        assert_eq!(check(&bytes).unwrap().face_count, 1);
+        for step in [1, 7, 13, 512] {
+            assert_eq!(digest(&bytes, step), digest(&bytes, 512));
+        }
+    }
+
+    #[test]
+    fn every_cut_and_every_changed_byte_is_refused() {
+        let bytes = pack();
+        for len in 0..bytes.len() {
+            assert!(check(&bytes[..len]).is_err(), "cut to {len}");
+        }
+        for at in 0..bytes.len() {
+            let mut bytes = bytes;
+            bytes[at] ^= 1;
+            assert!(check(&bytes).is_err(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_face_that_reaches_past_the_end_is_refused() {
+        // Each count is one more than fits, and the digest is right.
+        for (at, value) in [(76, 31u32), (84, 341), (92, 2), (88, u32::MAX)] {
+            let mut bytes = pack();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            seal(&mut bytes);
+            assert_eq!(check(&bytes), Err(FontPackError::BadLength), "field {at}");
+        }
     }
 }

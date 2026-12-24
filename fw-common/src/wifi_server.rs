@@ -5,7 +5,9 @@
 //! machines, and loaned-heap buffer allocation, then hand the initialized
 //! network stack and static buffers into this module.
 
-use crate::upload::{self, ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
+use crate::upload::{
+    self, FileChange, Listing, ShelfPiece, UploadBegin, UploadChunk, UploadCommand,
+};
 use crate::{
     PowerEvent, StorageCommand, SyncCommand, SyncEvent, POWER_EVENTS, SHELF_PIECES,
     STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_INTERRUPTS,
@@ -295,14 +297,16 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"color:#777;font-size:.85em}"##,
     r##"</style></head><body>"##,
     r##"<h2>Books</h2><ul id=shelf><li><i>reading the card …</i></li></ul>"##,
-    r##"<h2>Add books</h2>"##,
-    r##"<button id=drop type=button>drop EPUB files here — or click to choose</button>"##,
-    r##"<input id=files type=file accept=.epub multiple hidden>"##,
+    r##"<h2>Font</h2><ul id=font></ul>"##,
+    r##"<h2>Add books or a font</h2>"##,
+    r##"<button id=drop type=button>drop EPUB or .fnt files here — or click to choose</button>"##,
+    r##"<input id=files type=file accept=.epub,.fnt multiple hidden>"##,
     r##"<ul id=queue></ul>"##,
     r##"<footer>changes appear on the reader after it restarts ·"##,
     r##" press <b>done</b> there to finish</footer>"##,
     r##"<script>"##,
     r##"const shelf=document.getElementById('shelf'),"##,
+    r##"font=document.getElementById('font'),"##,
     r##"queue=document.getElementById('queue'),"##,
     r##"drop=document.getElementById('drop'),"##,
     r##"input=document.getElementById('files'),"##,
@@ -323,10 +327,28 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"function note(li,text){let n=li.querySelector('.note');"##,
     r##"if(!n){n=document.createElement('span');n.className='note';li.appendChild(n)}"##,
     r##"n.textContent=text}"##,
-    r##"async function load(){let text=null;"##,
+    r##"async function read(path){let text=null;"##,
     r##"for(let i=0;i<10&&text===null;i++){try{"##,
-    r##"const r=await fetch(base+'/list');if(r.ok)text=await r.text();}"##,
-    r##"catch(e){}if(text===null)await pause()}"##,
+    r##"const r=await fetch(base+path);if(r.ok)text=await r.text();}"##,
+    r##"catch(e){}if(text===null)await pause()}return text}"##,
+    // The one custom font, as `size|name`. A file the reader cannot use has
+    // no name, and is shown so that it can be removed.
+    r##"let installed='';"##,
+    r##"async function loadFont(){const text=await read('/fonts');"##,
+    r##"font.textContent='';installed='';"##,
+    r##"if(text===null){font.appendChild(row('the card did not answer'));return}"##,
+    r##"if(!text){font.appendChild(row('none added'));return}"##,
+    r##"installed=text.slice(text.indexOf('|')+1)||'a file the reader cannot use';"##,
+    r##"const li=row(installed);const b=document.createElement('button');"##,
+    r##"b.type='button';b.className='del';b.textContent='remove';b.onclick=()=>{"##,
+    r##"if(!confirm('Remove '+installed+' from the card?'))return;"##,
+    r##"b.disabled=true;later(async()=>{let ok=false;"##,
+    r##"for(let i=0;i<10;i++){try{"##,
+    r##"ok=(await fetch(base+'/font-delete',{method:'POST'})).ok;break}"##,
+    r##"catch(e){await pause()}}"##,
+    r##"if(ok)later(loadFont);else{b.disabled=false;note(li,dash+'not removed')}})};"##,
+    r##"li.appendChild(b);font.appendChild(li)}"##,
+    r##"async function load(){const text=await read('/list');"##,
     r##"if(text===null){shelf.textContent='';"##,
     r##"shelf.appendChild(row('— the card did not answer —'));return}"##,
     r##"shelf.textContent='';"##,
@@ -362,8 +384,10 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"' more could not be listed'+dash))}"##,
     // The list is read again once the last of the waiting books is in.
     r##"let sending=0;"##,
-    r##"function send(files){for(const f of [...files]){sending++;"##,
-    r##"const li=row(f.name);const bar=document.createElement('progress');"##,
+    r##"function send(files){for(const f of [...files]){"##,
+    r##"const pack=/\.fnt$/i.test(f.name);"##,
+    r##"if(pack&&installed&&!confirm('Replace '+installed+' with '+f.name+'?'))continue;"##,
+    r##"sending++;const li=row(f.name);const bar=document.createElement('progress');"##,
     r##"bar.max=1;bar.value=0;li.appendChild(bar);queue.appendChild(li);"##,
     // The reader listens again only after it has closed the last connection,
     // so a turn that starts at once can be refused, as the shelf's can. No
@@ -372,12 +396,12 @@ pub const UPLOAD_PAGE: &str = concat!(
     // discarded, and one stored but unanswered is replaced by its own bytes.
     r##"later(()=>new Promise(done=>{let tries=0;function go(){"##,
     r##"const xhr=new XMLHttpRequest();let sent=false;"##,
-    r##"xhr.open('POST',base+'/upload?name='+encodeURIComponent(f.name));"##,
+    r##"xhr.open('POST',base+(pack?'/font':'/upload')+'?name='+encodeURIComponent(f.name));"##,
     r##"xhr.upload.onprogress=e=>{if(e.loaded>0)sent=true;"##,
     r##"if(e.lengthComputable)bar.value=e.loaded/e.total};"##,
     r##"xhr.onloadend=()=>{if(xhr.status===0&&!sent&&++tries<10){setTimeout(go,800);return}"##,
-    r##"bar.remove();note(li,xhr.status===200?' ✓':dash+'failed');"##,
-    r##"done();if(!--sending)later(load)};xhr.send(f)}go()}))}}"##,
+    r##"bar.remove();note(li,xhr.status===200?' ✓':dash+(xhr.responseText||'failed'));"##,
+    r##"done();if(!--sending){later(load);later(loadFont)}};xhr.send(f)}go()}))}}"##,
     r##"drop.onclick=()=>input.click();"##,
     // Cleared once read, so picking the same file again (a retry after a
     // failure) is a change the browser reports.
@@ -388,7 +412,7 @@ pub const UPLOAD_PAGE: &str = concat!(
     r##"send(e.dataTransfer.files)};"##,
     // The shelf's own fetch holds the one connection too, so it takes the
     // first turn: a book dropped while the card is still being read waits.
-    r##"later(load);"##,
+    r##"later(load);later(loadFont);"##,
     r##"</script></body></html>"##,
 );
 
@@ -645,14 +669,49 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             let path = request_buf.get(path_at..path_at + path_len).unwrap_or(b"/");
             let route = path.split(|&b| b == b'?').next().unwrap_or(b"/");
             let is_upload_post = is_post && route == b"/upload";
-            let is_list = route == b"/list";
+            let listing = match route {
+                b"/list" => Some(Listing::Books),
+                b"/fonts" => Some(Listing::Font),
+                _ => None,
+            };
+            let file_change = match route {
+                b"/font" if is_post => Some(FileChange::InstallFont {
+                    len: u32::try_from(content_length).unwrap_or(u32::MAX),
+                }),
+                b"/font-delete" if is_post => Some(FileChange::RemoveFont),
+                _ => None,
+            };
             let is_delete = is_post && route == b"/delete";
 
-            if is_list {
-                if !send_shelf_list(&mut socket, &mut pool, &mut browser_activity).await {
+            if let Some(what) = listing {
+                if !send_shelf_list(what, &mut socket, &mut pool, &mut browser_activity).await {
                     let _ = write_http_response(&mut socket, "503 Service Unavailable", "no list")
                         .await;
                 }
+            } else if let Some(change) = file_change {
+                ensure_upload_session(&mut browser_activity).await;
+                let command = UploadCommand::File(change);
+                let outcome = if change.has_body() {
+                    stream_body(
+                        &mut socket,
+                        request_buf,
+                        body_start..filled,
+                        content_length,
+                        command,
+                        &mut pool,
+                        &mut browser_activity,
+                        hooks,
+                    )
+                    .await
+                } else {
+                    UPLOAD_BEGINS.send(command).await;
+                    change_outcome(&mut pool).await
+                };
+                let (status, body) = match outcome {
+                    Ok(()) => ("200 OK", "done"),
+                    Err(reason) => ("422 Unprocessable Content", reason),
+                };
+                let _ = write_http_response(&mut socket, status, body).await;
             } else if is_delete {
                 let mut path_bytes = request_buf.get_mut(path_at..path_at + path_len);
                 let in_books = path_bytes
@@ -691,17 +750,7 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                                     legacy: None,
                                 }))
                                 .await;
-                            let success =
-                                match select(UPLOAD_RESULTS.receive(), UPLOAD_INTERRUPTS.wait())
-                                    .await
-                                {
-                                    Either::First(ok) => ok,
-                                    Either::Second(()) => {
-                                        reclaim_upload_pipeline(&mut pool);
-                                        false
-                                    }
-                                };
-                            if success {
+                            if change_outcome(&mut pool).await.is_ok() {
                                 if let Some(token) = token {
                                     let completed_ms = Instant::now().as_millis();
                                     let _ = delete_cache.record_success(
@@ -748,21 +797,19 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
 
                 ensure_upload_session(&mut browser_activity).await;
                 let leftover_range = body_start..filled;
-                let ok = match stream_book(
+                crate::runtime_log!("upload: '{}'", begin.long_name);
+                let ok = stream_body(
                     &mut socket,
                     request_buf,
                     leftover_range,
                     content_length,
-                    begin,
+                    UploadCommand::Change(begin),
                     &mut pool,
                     &mut browser_activity,
                     hooks,
                 )
                 .await
-                {
-                    StreamOutcome::Done(ok) => ok,
-                    StreamOutcome::Interrupted => false,
-                };
+                .is_ok();
                 let _ = write_http_response(
                     &mut socket,
                     if ok {
@@ -782,13 +829,26 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
     }
 }
 
-/// Send the book list, a buffer at a time, straight off the card.
+/// Wait for the card's owner to finish a change. A session that dies first is
+/// a failure.
+async fn change_outcome(pool: &mut heapless::Vec<&'static mut [u8], 2>) -> upload::Outcome {
+    match select(UPLOAD_RESULTS.receive(), UPLOAD_INTERRUPTS.wait()).await {
+        Either::First(outcome) => outcome,
+        Either::Second(()) => {
+            reclaim_upload_pipeline(pool);
+            upload::FAILED
+        }
+    }
+}
+
+/// Send a list, a buffer at a time, straight off the card.
 ///
 /// The length comes with the first piece and goes out in the header, so a
 /// list that stops part way is a failed request in the browser rather than a
 /// short list. Returns false while nothing has been sent, which leaves the
 /// caller to answer.
 async fn send_shelf_list(
+    what: Listing,
     socket: &mut TcpSocket<'_>,
     pool: &mut heapless::Vec<&'static mut [u8], 2>,
     browser_activity: &mut Option<Instant>,
@@ -802,7 +862,11 @@ async fn send_shelf_list(
             return offset > 0;
         };
         UPLOAD_BEGINS
-            .send(UploadCommand::List { offset, buffer })
+            .send(UploadCommand::List {
+                what,
+                offset,
+                buffer,
+            })
             .await;
         let ShelfPiece { buffer, piece } =
             match select(SHELF_PIECES.receive(), UPLOAD_INTERRUPTS.wait()).await {
@@ -846,14 +910,6 @@ async fn send_shelf_list(
             return answered;
         }
     }
-}
-
-/// How one book stream ended: a writer verdict, or the session dying
-/// underneath it (sleep won while the body was still streaming), which
-/// obliges the caller to start a fresh session for the next request.
-enum StreamOutcome {
-    Done(bool),
-    Interrupted,
 }
 
 /// How often browser traffic moves the idle-sleep deadline. Well inside the
@@ -937,22 +993,23 @@ fn reclaim_upload_pipeline(pool: &mut heapless::Vec<&'static mut [u8], 2>) {
     upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
 }
 
-/// Streams one book body to the display task; `Done(true)` when the card
-/// write succeeded end to end.
+/// Streams one request body to the display task behind `command`. `Ok` when
+/// the card write succeeded end to end. A session that dies underneath it is
+/// a failure, and the next request starts a fresh one.
 #[allow(clippy::too_many_arguments)]
-async fn stream_book(
+async fn stream_body(
     socket: &mut TcpSocket<'_>,
     request_buf: &[u8],
     leftover: core::ops::Range<usize>,
     content_length: usize,
-    begin: UploadBegin,
+    command: UploadCommand,
     pool: &mut heapless::Vec<&'static mut [u8], 2>,
     browser_activity: &mut Option<Instant>,
     hooks: WifiServerHooks,
-) -> StreamOutcome {
-    crate::runtime_log!("upload: '{}' {} bytes", begin.name, content_length);
+) -> upload::Outcome {
+    crate::runtime_log!("upload: {} bytes", content_length);
     upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
-    UPLOAD_BEGINS.send(UploadCommand::Change(begin)).await;
+    UPLOAD_BEGINS.send(command).await;
 
     let mut leftover = &request_buf[leftover];
     if leftover.len() > content_length {
@@ -967,7 +1024,7 @@ async fn stream_book(
                 Either::First(buffer) => buffer,
                 Either::Second(()) => {
                     reclaim_upload_pipeline(pool);
-                    return StreamOutcome::Interrupted;
+                    return upload::FAILED;
                 }
             },
         };
@@ -998,7 +1055,7 @@ async fn stream_book(
                 Either::Second(()) => {
                     let _ = pool.push(buffer);
                     reclaim_upload_pipeline(pool);
-                    return StreamOutcome::Interrupted;
+                    return upload::FAILED;
                 }
             }
         }
@@ -1025,13 +1082,7 @@ async fn stream_book(
             .await;
     }
     // Refill the pool for the next file.
-    let result = match select(UPLOAD_RESULTS.receive(), UPLOAD_INTERRUPTS.wait()).await {
-        Either::First(result) => result,
-        Either::Second(()) => {
-            reclaim_upload_pipeline(pool);
-            return StreamOutcome::Interrupted;
-        }
-    };
+    let result = change_outcome(pool).await;
     upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
     // Heap slack per upload: the join-time log plus this one bound the
     // radio buffering budget (AMPDU reorder buffers allocate under load).
@@ -1045,7 +1096,11 @@ async fn stream_book(
             Err(_) => break,
         }
     }
-    StreamOutcome::Done(result && !failed)
+    if failed {
+        upload::FAILED
+    } else {
+        result
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1389,6 +1444,7 @@ mod tests {
         // One read not yet picked up by the card's owner, one answered but
         // not yet sent to the browser.
         let asked = UploadCommand::List {
+            what: Listing::Books,
             offset: 0,
             buffer: buffer(),
         };
@@ -1511,12 +1567,18 @@ mod tests {
     #[test]
     fn every_request_the_page_makes_carries_the_token() {
         // A route the page asks for at the root would be refused.
-        for bare in ["fetch('/", "'POST','/"] {
+        for bare in ["fetch('/", "'POST','/", "fetch(path"] {
             assert!(!UPLOAD_PAGE.contains(bare), "{bare}");
         }
-        for route in ["/list'", "/delete?name='", "/upload?name='"] {
-            let route = std::format!("base+'{route}");
-            assert!(UPLOAD_PAGE.contains(&route), "{route}");
+        for made in [
+            "fetch(base+path)",
+            "read('/list')",
+            "read('/fonts')",
+            "base+'/delete?name='",
+            "base+'/font-delete'",
+            "'POST',base+(pack?'/font':'/upload')+'?name='",
+        ] {
+            assert!(UPLOAD_PAGE.contains(made), "{made}");
         }
     }
 }

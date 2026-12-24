@@ -2516,8 +2516,19 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     }
     let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
     let mut ask = || {
-        card.with_root(|root| files::scan_font_packs(root, &mut packs))
-            .unwrap_or(Err(()))
+        card.with_root(|root| {
+            // Finish a font swap that lost power part way. Until it is done
+            // its pack may have no name to list, which is not a removal.
+            let settled = upload_store::font_slot::settle(root);
+            if let Err(error) = settled {
+                slog!("font: swap not finished: {:?}", error);
+            }
+            files::scan_font_packs(root, &mut packs).map(|mut scan| {
+                scan.unread |= settled.is_err();
+                scan
+            })
+        })
+        .unwrap_or(Err(()))
     };
     let scan = match ask() {
         Ok(scan) if !scan.unread => Ok(scan),

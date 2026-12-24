@@ -244,6 +244,18 @@ ping-pong (re-exported as `fw_c3::upload`): 4 KB chunks carry loaned buffers one
 back on a return channel once written. The display task holds one
 interruptible SD session for the upload phase.
 
+The page also installs the custom font, with `GET /fonts`, `POST /font` and
+`POST /font-delete`. `upload_store::font_slot` streams a pack to
+`/READER/FONTS/CUSTOM.TMP`, checks its digest and every offset in it, and
+renames it to `CUSTOM.NEW`. It then deletes `CUSTOM.FNT` and moves the new
+pack to that name. Only a checked pack is ever called `CUSTOM.NEW`, so a power
+cut after that point is finished at the next start, and one before it leaves
+the old font in place. A font change does not touch the catalog. The reader
+picks it up when it restarts. Packs under other names are not listed on the
+page or changed by it. `storage::book_build::scan_font_packs` finishes a swap
+before it lists the packs. While the card refuses that, the list counts as not
+read whole, so a chosen typeface is held and not dropped.
+
 The list is a text file, `/READER/SHELF.TXT`
 (`upload_store::shelf_list`). The display task writes it from the catalog
 when it grants the loan, so it carries the Library's titles and has no size

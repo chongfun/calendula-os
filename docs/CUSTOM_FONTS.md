@@ -38,15 +38,26 @@ valid pack is installed, Settings stays unchanged.
    The converter needs Pillow. If your system Python does not have it, install
    it with `python3 -m pip install pillow`, or use the repo's font virtualenv if
    one is present.
-3. Copy the generated file to the SD card:
+3. Put the file on the reader. Either:
 
-   ```text
-   /READER/FONTS/CUSTOM.FNT
-   ```
-
-   Create the `READER/FONTS` directories if they do not exist.
-4. Eject the SD card, insert it into the reader, and reboot.
+   - open Wireless on the reader, open the shelf page on a phone or computer,
+     and choose the `.fnt` file there, or
+   - copy it to `/READER/FONTS/` on the SD card, under any name from step 2.
+     Create the `READER/FONTS` directories if they do not exist.
+4. Press done on the reader if you used the shelf page, or put the card back
+   and restart the reader.
 5. Open Settings and choose the custom typeface by name.
+
+## The shelf page
+
+The shelf page looks after one file, `CUSTOM.FNT`. A pack sent there replaces
+it, and the page can also remove it. Packs under other file names are not shown
+on the page and stay as they are.
+
+The page checks the whole pack before it installs it. A pack that is damaged or
+cut off is refused, and the font already on the reader stays. If a book was open
+in a font that is replaced or removed, the reader goes back to Literata and
+keeps your place.
 
 ## Several packs
 
@@ -100,8 +111,9 @@ has less free RAM and reads each page's glyphs again.
 - Raw `.ttf` and `.otf` files on the SD card are ignored.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Keep font licensing in mind. Only install fonts you have the right to use.
-- The website does not build or upload custom fonts yet; the local converter is
-  the current user path.
+- A pack sent from the shelf page can be 16 MB at most.
+- The website does not build custom fonts yet; the local converter is the
+  current user path.
 
 ## Developer compile-in path
 
