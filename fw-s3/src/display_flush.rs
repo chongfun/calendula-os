@@ -1,4 +1,5 @@
 use display::epd::probe::X4ControllerVariant;
+use display::epd::uc8279_text::{self, Glass, TextPass};
 use display::epd::{ssd1677, uc8179, uc8279_x4, RefreshMode, SpiOp};
 use display::fb::Framebuffer;
 use display::Rect;
@@ -25,6 +26,9 @@ pub struct Epd {
     screen_powered: bool,
     old_plane_valid: bool,
     quick_fast_streak: u8,
+    /// The glass shows a page with gray. Both RAM planes then hold drive codes
+    /// and not a frame, so `old_plane_valid` is false.
+    shows_gray: bool,
 }
 
 impl Epd {
@@ -42,7 +46,14 @@ impl Epd {
             screen_powered: false,
             old_plane_valid: false,
             quick_fast_streak: 0,
+            shows_gray: false,
         }
+    }
+
+    /// Whether [`Self::flush`] shows a frame's gray pixels. Elsewhere they
+    /// come out white, so frames for other panels must not hold any.
+    pub const fn can_show_gray(&self) -> bool {
+        matches!(self.variant, X4ControllerVariant::Uc8279X4)
     }
 
     pub const fn variant(&self) -> X4ControllerVariant {
@@ -218,6 +229,7 @@ async fn init_ultrachip(epd: &mut Epd, chip: UltraChip) -> Result<(), PanelError
 
     epd.screen_powered = false;
     epd.old_plane_valid = false;
+    epd.shows_gray = false;
     epd.quick_fast_streak = 0;
     esp_println::println!(
         "s3-display: {} init done busy_high={:?} t_ms={}",
@@ -240,15 +252,7 @@ pub async fn flush(
     match epd.variant() {
         X4ControllerVariant::Ssd1677 => flush_ssd1677(epd, fb, prev_fb, mode, turn_off).await,
         X4ControllerVariant::Uc8279X4 => {
-            flush_ultrachip(
-                epd,
-                UltraChip::Uc8279X4,
-                fb,
-                mode,
-                dark_background,
-                turn_off,
-            )
-            .await
+            flush_uc8279(epd, fb, prev_fb, mode, dark_background, turn_off).await
         }
         X4ControllerVariant::Uc8179 => {
             flush_ultrachip(epd, UltraChip::Uc8179, fb, mode, dark_background, turn_off).await
@@ -371,6 +375,150 @@ async fn flush_ssd1677(
     Ok(effective_mode)
 }
 
+/// [`flush_ultrachip`] for the panel that can show gray, choosing the refresh
+/// by whether the glass and the new frame hold any.
+async fn flush_uc8279(
+    epd: &mut Epd,
+    fb: &Framebuffer,
+    prev_fb: &Framebuffer,
+    mode: RefreshMode,
+    dark_background: bool,
+    turn_off: bool,
+) -> Result<RefreshMode, PanelError> {
+    let chip = UltraChip::Uc8279X4;
+    let from_gray = core::mem::take(&mut epd.shows_gray);
+    let diffs = matches!(mode, RefreshMode::Fast | RefreshMode::FastClean);
+    if mode == RefreshMode::PowerDown || fb.gray_plane().is_none() {
+        if from_gray && diffs {
+            stream_uc8279_gates(epd, uc8279_x4::RamPlane::Old, |gate, out| {
+                uc8279_text::fill_gate_leaving_gray(prev_fb, fb, gate, out);
+            })
+            .await?;
+            epd.old_plane_valid = true;
+        }
+        return flush_ultrachip(epd, chip, fb, mode, dark_background, turn_off).await;
+    }
+
+    let effective_mode = if diffs && (from_gray || epd.old_plane_valid) {
+        let pass = if mode == RefreshMode::Fast {
+            TextPass::Normal
+        } else {
+            TextPass::Clean
+        };
+        refresh_gray(epd, Glass::Frame(prev_fb), fb, pass).await?;
+        mode
+    } else {
+        // The deep refresh has no gray. It shows the rest of the page, picture
+        // included, and the second pass moves only the gray pixels.
+        let mode = flush_ultrachip(epd, chip, fb, mode, dark_background, false).await?;
+        refresh_gray(epd, Glass::BlackOf(fb), fb, TextPass::Normal).await?;
+        mode
+    };
+    epd.shows_gray = true;
+    if turn_off {
+        epd.bus.command(uc8279_x4::CMD_POWER_OFF, &[]).await?;
+        let _ = epd.bus.wait_uc_idle_high().await?;
+        epd.screen_powered = false;
+    }
+    Ok(effective_mode)
+}
+
+/// Turn the glass from `shown` to the three tones of `next` in one refresh.
+///
+/// The steps are FreeInk's `Uc8279X4Driver::displayTextPage`, but the panel
+/// keeps its own VCOM. An ordinary flush sets again every register it needs.
+async fn refresh_gray(
+    epd: &mut Epd,
+    shown: Glass<'_>,
+    next: &Framebuffer,
+    pass: TextPass,
+) -> Result<(), PanelError> {
+    epd.old_plane_valid = false;
+    epd.quick_fast_streak = 0;
+    let start = Instant::now();
+
+    epd.bus
+        .command(uc8279_x4::CMD_PANEL_SETTING, &uc8279_x4::PSR_INIT)
+        .await?;
+    epd.bus
+        .command(uc8279_x4::CMD_GATE_SCAN, &[uc8279_x4::GATE_SCAN])
+        .await?;
+    // Undo the high temperature an ordinary Fast refresh forces. The gray
+    // tables are untested at that temperature.
+    epd.bus
+        .command(uc8279_x4::CMD_TSSET, &[uc8279_x4::TSSET_FULL])
+        .await?;
+    epd.bus
+        .command(uc8279_text::CMD_LUT_OPTION, &uc8279_text::LUT_OPTION)
+        .await?;
+    let lut = pass.lut();
+    for (index, &register) in uc8279_x4::LUT_REGISTERS.iter().enumerate() {
+        epd.bus.command(register, lut.table(index)).await?;
+    }
+    let cdi = match pass {
+        TextPass::Normal => uc8279_x4::CDI_FAST,
+        TextPass::Clean => uc8279_x4::CDI_FULL,
+    };
+    epd.bus
+        .command(uc8279_x4::CMD_VCOM_DATA_INTERVAL, &[cdi])
+        .await?;
+
+    for plane in [uc8279_x4::RamPlane::Old, uc8279_x4::RamPlane::New] {
+        stream_uc8279_gates(epd, plane, |gate, out| {
+            uc8279_text::fill_gate(shown, next, pass, plane, gate, out);
+        })
+        .await?;
+    }
+
+    if !epd.screen_powered {
+        epd.bus.command(uc8279_x4::CMD_POWER_ON, &[]).await?;
+        epd.screen_powered = true;
+        let _ = epd.bus.wait_uc_idle_high().await?;
+    }
+    // `PON` reloads the panel's stored settings, so select register LUTs again.
+    epd.bus
+        .command(uc8279_x4::CMD_PANEL_SETTING, &uc8279_x4::PSR_INIT)
+        .await?;
+    let sent_ms = start.elapsed().as_millis();
+    epd.bus.command(uc8279_x4::CMD_DISPLAY_REFRESH, &[]).await?;
+    let busy_ms = epd.bus.wait_uc_idle_high_asserted().await?;
+    bench_log!(
+        "bench: refresh mode={:?} gray=true busy_ms={} send_ms={} screen_on=true t_ms={}",
+        match pass {
+            TextPass::Normal => RefreshMode::Fast,
+            TextPass::Clean => RefreshMode::FastClean,
+        },
+        busy_ms,
+        sent_ms,
+        Instant::now().as_millis(),
+    );
+    Ok(())
+}
+
+/// Send one RAM plane of the UC8279, each gate row filled by `fill`.
+async fn stream_uc8279_gates(
+    epd: &mut Epd,
+    plane: uc8279_x4::RamPlane,
+    fill: impl Fn(u16, &mut [u8; uc8279_x4::ROW_BYTES]),
+) -> Result<(), PanelError> {
+    const { assert!((uc8279_x4::TRES_HEIGHT as usize).is_multiple_of(CHUNK_ROWS)) };
+    let mut chunk = [0u8; CHUNK_BYTES];
+    epd.bus.begin_ram_write(plane.cmd()).await?;
+    let mut result = Ok(());
+    for first in (0..uc8279_x4::TRES_HEIGHT).step_by(CHUNK_ROWS) {
+        let (rows, _) = chunk.as_chunks_mut::<{ uc8279_x4::ROW_BYTES }>();
+        for (gate, out) in (first..).zip(rows) {
+            fill(gate, out);
+        }
+        if let Err(err) = epd.bus.ram_chunk(&chunk).await {
+            result = Err(err.into());
+            break;
+        }
+    }
+    epd.bus.end_ram_write();
+    result
+}
+
 async fn flush_ultrachip(
     epd: &mut Epd,
     chip: UltraChip,
@@ -468,7 +616,8 @@ async fn flush_ultrachip(
 /// the page-turn critical path so the next `Fast` refresh only streams the new
 /// plane.
 pub async fn prestage_frame(epd: &mut Epd, fb: &Framebuffer) -> Result<(), PanelError> {
-    if epd.old_plane_valid {
+    // From a gray page, the next refresh writes the plane that suits it.
+    if epd.old_plane_valid || epd.shows_gray {
         return Ok(());
     }
     match epd.variant() {
@@ -547,6 +696,7 @@ async fn sleep_ultrachip(epd: &mut Epd) -> Result<(), PanelError> {
                     .command(uc8279_x4::CMD_DEEP_SLEEP, &[uc8279_x4::DEEP_SLEEP_CHECK])
                     .await?;
                 epd.old_plane_valid = false;
+                epd.shows_gray = false;
                 epd.quick_fast_streak = 0;
                 esp_println::println!("s3-display: sleep DSLP sent");
             }

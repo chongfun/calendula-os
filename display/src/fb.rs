@@ -1,7 +1,9 @@
 use crate::{FB_BYTES, HEIGHT, ROW_BYTES, WIDTH};
 
 mod blit;
+mod gray_layer;
 pub use blit::ImageRows;
+use gray_layer::GrayLayer;
 
 /// The upright drawing frame for one render: which way the device is held.
 /// `set_pixel`/`pixel` take coordinates in this frame — x rightward, y
@@ -129,13 +131,14 @@ impl FbFrame {
     }
 }
 
-// repr(C) pins the layout to FB_BYTES + 1 (both fields align 1): the
-// firmware links one Framebuffer into an exactly-sized linker slot
-// (fw/build.rs prev_fb_bytes), which must track this size.
+// repr(C) pins the layout: the firmware links one Framebuffer into an
+// exactly-sized linker slot, and each firmware crate's build.rs must track
+// this size. It is FB_BYTES + 1 on the ESP32-C3, where the gray layer is empty.
 #[repr(C)]
 pub struct Framebuffer {
     data: [u8; FB_BYTES],
     frame: FbFrame,
+    gray: GrayLayer,
 }
 
 impl Framebuffer {
@@ -143,9 +146,11 @@ impl Framebuffer {
         Self {
             data: [0xFF; FB_BYTES],
             frame: FbFrame::Native,
+            gray: GrayLayer::NONE,
         }
     }
 
+    /// The black and white pixels. A gray pixel is white here.
     #[inline]
     pub fn bytes(&self) -> &[u8; FB_BYTES] {
         &self.data
@@ -172,10 +177,13 @@ impl Framebuffer {
 
     pub fn clear(&mut self, white: bool) {
         self.data.fill(if white { 0xFF } else { 0x00 });
+        self.gray.clear();
     }
 
+    /// Gray is copied only into a frame that has a layer for it.
     pub fn copy_from(&mut self, other: &Self) {
         self.data.copy_from_slice(other.bytes());
+        self.gray.copy_from(&other.gray);
     }
 
     pub fn band(&self, y: usize, rows: usize) -> &[u8] {
@@ -207,6 +215,7 @@ impl Framebuffer {
         let index = native_y * ROW_BYTES + Self::byte_x(native_x);
         let mask = 0x01 << (native_x & 7);
         if white {
+            self.erase_gray(|gray| gray.set_pixel(x, y, true));
             self.data[index] |= mask;
         } else {
             self.data[index] &= !mask;
@@ -220,6 +229,9 @@ impl Framebuffer {
     /// uses a dedicated strided column fast path whose output is tested
     /// against the per-pixel reference.
     pub fn fill_span(&mut self, x: usize, y: usize, len: usize, white: bool) {
+        if white {
+            self.erase_gray(|gray| gray.fill_span(x, y, len, true));
+        }
         if self.frame == FbFrame::Portrait {
             let len = len.min(HEIGHT.saturating_sub(x));
             if len == 0 || y >= WIDTH {
@@ -321,6 +333,9 @@ impl Framebuffer {
     /// column fast path whose output is tested against the per-pixel
     /// reference.
     pub fn blit_row(&mut self, x: i32, y: i32, bits: &[u8], width: usize, white: bool) {
+        if white {
+            self.erase_gray(|gray| gray.blit_row(x, y, bits, width, true));
+        }
         if y < 0 {
             return;
         }
@@ -441,6 +456,9 @@ impl Framebuffer {
         let row_bytes = width.div_ceil(8);
         if row_bytes == 0 || height == 0 {
             return;
+        }
+        if white {
+            self.erase_gray(|gray| gray.blit_bitmap(x, y, bits, width, height, true));
         }
         if self.frame != FbFrame::Portrait {
             self.blit_bitmap_landscape(x, y, bits, width, height, white);

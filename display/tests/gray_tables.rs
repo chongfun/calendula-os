@@ -1,5 +1,6 @@
 //! The gray faces against the 1-bit faces they are drawn in place of.
 
+use display::fb::{FbFrame, Framebuffer};
 use display::font::{family_weighted, BitmapFont, FontFamily, FontSize, FontStyle, FontWeight};
 use display::gray::{gray_weighted, EvenSpacing, GrayFont, GrayGlyph, Tone};
 
@@ -228,3 +229,117 @@ Merriweather Large Heavy Italic: gray 50643, black 261093, b6cb4ab2773af06d
 Merriweather Large Heavy Bold: gray 40261, black 283795, df8228557cab43db
 Merriweather Large Heavy BoldItalic: gray 50643, black 261093, b6cb4ab2773af06d
 ";
+
+fn gray_frame(frame: FbFrame) -> Framebuffer {
+    let mut fb = Framebuffer::new();
+    fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
+    fb.set_frame(frame);
+    fb
+}
+
+/// A pixel of a frame, read through its drawing frame.
+fn tone_at(fb: &Framebuffer, x: usize, y: usize) -> Tone {
+    let (nx, ny) = fb.frame().map_to_native(x, y).expect("inside the frame");
+    if !fb.native_pixel(nx, ny) {
+        Tone::Black
+    } else if fb
+        .gray_plane()
+        .is_some_and(|gray| !gray.native_pixel(nx, ny))
+    {
+        Tone::Gray
+    } else {
+        Tone::White
+    }
+}
+
+/// Drawing unpacks a glyph its own faster way. Every glyph must come out as
+/// `tones` describes it.
+#[test]
+fn every_glyph_draws_as_its_tones() {
+    for frame in [FbFrame::Portrait, FbFrame::Landscape] {
+        let mut fb = gray_frame(frame);
+        for face in faces() {
+            for &code in face.font.codepoints {
+                let glyph = face.gray.glyph(face.font, code).expect("a listed glyph");
+                fb.clear(true);
+                glyph.draw(&mut fb, 5, 9);
+                let mut tones = glyph.tones();
+                for y in 0..usize::from(glyph.height) {
+                    for x in 0..usize::from(glyph.width) {
+                        assert_eq!(
+                            tone_at(&fb, 5 + x, 9 + y),
+                            tones.next().expect("a tone"),
+                            "{} U+{code:04X} ({x}, {y}) {frame:?}",
+                            face.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Menus are drawn over a page, so white has to cover gray however it is drawn.
+#[test]
+fn white_covers_gray_and_a_clear_removes_it() {
+    let solid = [0xFFu8; 100];
+    let draws: [fn(&mut Framebuffer); 5] = [
+        |fb| fb.set_pixel(12, 20, true),
+        |fb| fb.fill_span(8, 20, 9, true),
+        |fb| fb.blit_row(8, 20, &[0xFF, 0xFF], 9, true),
+        |fb| fb.blit_bitmap(8, 18, &[0xFF; 8], 8, 8, true),
+        |fb| {
+            let rows = display::fb::ImageRows {
+                bits: &[0xFF; 4],
+                stride: 1,
+                width: 8,
+                first_row: 0,
+            };
+            fb.blit(8, 18, rows);
+        },
+    ];
+    for frame in [
+        FbFrame::Portrait,
+        FbFrame::Landscape,
+        FbFrame::LandscapeFlipped,
+    ] {
+        for (index, draw) in draws.iter().enumerate() {
+            let mut fb = gray_frame(frame);
+            fb.blit_gray(0, 0, &solid, 20, 33);
+            assert_eq!(tone_at(&fb, 12, 20), Tone::Gray);
+            draw(&mut fb);
+            assert_eq!(tone_at(&fb, 12, 20), Tone::White, "draw {index} {frame:?}");
+            assert_eq!(tone_at(&fb, 2, 20), Tone::Gray, "draw {index} {frame:?}");
+
+            let mut copy = gray_frame(FbFrame::Native);
+            copy.copy_from(&fb);
+            assert!(copy.same_as(&fb));
+            fb.blit_gray(12, 20, &[0x80], 1, 1);
+            assert!(!copy.same_as(&fb));
+            fb.clear(true);
+            assert!(fb.gray_plane().is_none());
+            assert!(fb.same_as(&Framebuffer::new()));
+            copy.copy_from(&fb);
+            assert!(copy.same_as(&fb));
+        }
+    }
+}
+
+/// A refresh is skipped when the next frame matches the glass, so gray that
+/// nobody can see must not make two frames differ.
+#[test]
+fn covered_gray_does_not_make_frames_differ() {
+    let mut black = gray_frame(FbFrame::Portrait);
+    black.set_pixel(30, 40, false);
+    let mut covered = gray_frame(FbFrame::Portrait);
+    covered.blit_gray(30, 40, &[0x80], 1, 1);
+    covered.set_pixel(30, 40, false);
+    assert!(covered.gray_plane().is_some());
+    assert!(covered.same_as(&black) && black.same_as(&covered));
+
+    let mut erased = gray_frame(FbFrame::Portrait);
+    erased.blit_gray(30, 40, &[0x80], 1, 1);
+    assert!(!erased.same_as(&Framebuffer::new()) && !Framebuffer::new().same_as(&erased));
+    erased.set_pixel(30, 40, true);
+    assert!(erased.same_as(&Framebuffer::new()) && Framebuffer::new().same_as(&erased));
+}

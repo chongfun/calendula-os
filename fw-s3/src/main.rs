@@ -118,7 +118,7 @@ async fn main(spawner: Spawner) {
         esp_hal::system::software_reset();
     }
 
-    let _psram = psram::start(early.psram, early.timg1);
+    let gray_planes = psram::start(early.psram, early.timg1).and_then(psram::gray_planes);
 
     let reset = reset_reason(Cpu::ProCpu);
     let wake = wakeup_cause();
@@ -168,8 +168,15 @@ async fn main(spawner: Spawner) {
     input_spawner.spawn(input::run(input_hw).expect("input task not yet spawned"));
     let wake_into_reading = deep_sleep_wake.is_some_and(|screen| screen.reading);
     spawner.spawn(
-        tasks::display::run(media, frontlight, deep_sleep_wake, probe_diag, epub_scratch)
-            .expect("display task not yet spawned"),
+        tasks::display::run(
+            media,
+            frontlight,
+            deep_sleep_wake,
+            probe_diag,
+            epub_scratch,
+            gray_planes,
+        )
+        .expect("display task not yet spawned"),
     );
     spawner.spawn(tasks::power::run(sys.lpwr).expect("power task not yet spawned"));
     spawner.spawn(tasks::wifi::run(spawner, sys.wifi).expect("wifi task not yet spawned"));

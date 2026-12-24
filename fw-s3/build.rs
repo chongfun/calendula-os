@@ -6,8 +6,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Must equal `size_of::<display::fb::Framebuffer>()`: 800x480 / 8 + 1 frame byte.
-const PREV_FB_BYTES: usize = (800 / 8 * 480) + 1;
+/// Must equal `size_of::<display::fb::Framebuffer>()`: 800x480 / 8, one frame
+/// byte padded to a word, and the gray layer's pointer and flag.
+const PREV_FB_BYTES: usize = (800 / 8 * 480) + 4 + 8;
 
 /// Minimum main-stack headroom (`_stack_start - _stack_end`) above the ~27 KiB
 /// EPUB-open peak.

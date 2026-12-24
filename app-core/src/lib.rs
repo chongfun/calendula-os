@@ -701,6 +701,17 @@ impl RefreshPlanner {
         }
     }
 
+    /// The mode for a frame with gray text, given [`Self::mode_for_frame`]'s
+    /// answer. Gray turns leave a residue that builds up, so every
+    /// `full_refresh_interval` turns one cleans, whatever the refresh policy.
+    pub fn mode_for_gray(&self, mode: RefreshMode) -> RefreshMode {
+        if mode == RefreshMode::Fast && self.fast_refreshes >= self.full_refresh_interval {
+            RefreshMode::FastClean
+        } else {
+            mode
+        }
+    }
+
     /// Whether the frame last recorded shows a picture.
     pub fn last_showed_picture(&self) -> bool {
         self.last_showed_picture
@@ -15587,6 +15598,36 @@ mod tests {
         assert_eq!(planner.mode_for(request), RefreshMode::FastClean);
         planner.record_render(request, RefreshMode::FastClean);
         assert_eq!(planner.mode_for(request), RefreshMode::Fast);
+    }
+
+    #[test]
+    fn gray_text_is_cleaned_under_every_refresh_policy() {
+        for policy in [
+            RefreshPolicy::FastOnly,
+            RefreshPolicy::FullOnWake,
+            RefreshPolicy::FullEveryTen,
+        ] {
+            let mut planner = RefreshPlanner::new();
+            let mut state = ReaderState::boot();
+            state.refresh_policy = policy;
+            let request = state.render_request(RenderKind::Page);
+            planner.record_render(request, RefreshMode::Full);
+            for _ in 0..2 {
+                for _ in 0..DEFAULT_FULL_REFRESH_INTERVAL {
+                    let mode = planner.mode_for_gray(planner.mode_for(request));
+                    assert_eq!(mode, RefreshMode::Fast, "{policy:?}");
+                    planner.record_render(request, mode);
+                }
+                let mode = planner.mode_for_gray(planner.mode_for(request));
+                assert_eq!(mode, RefreshMode::FastClean, "{policy:?}");
+                planner.record_render(request, mode);
+            }
+            assert_eq!(
+                planner.mode_for_gray(RefreshMode::Full),
+                RefreshMode::Full,
+                "a deeper refresh stands"
+            );
+        }
     }
 
     #[test]

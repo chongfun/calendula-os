@@ -100,7 +100,7 @@ flowchart TD
 - Power requests display sleep through `display_task`; it never touches SPI.
 - Hardware assumptions live in one of two places:
   - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) for S3 boards.
-  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `probe`).
+  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `probe`).
 
 ## Workspace
 
@@ -2662,15 +2662,33 @@ the goldens and `display/tests/glyph_tables.rs` in the same commit.
 ### Gray faces
 
 `display::gray` holds black, gray and white shapes of the same reading faces for
-the X4 Pro. Nothing draws them yet. They are auto-hinted, and they keep the
-1-bit faces' advances, kerning and line heights, so gray text paginates the
-same and shares its caches. Hinting moves the ink off the outline, so each glyph
-also stores how far, and `EvenSpacing` uses that to round letters to whole
-pixels without uneven gaps.
+the X4 Pro. They are auto-hinted, and they keep the 1-bit faces' advances,
+kerning and line heights, so gray text paginates the same and shares its caches.
+Hinting moves the ink off the outline, so each glyph also stores how far, and
+`EvenSpacing` uses that to round letters to whole pixels without uneven gaps.
 
 `tools/generate_gray.py` writes one file per face to `display/src/gray/`. It uses
 the FreeType inside `freetype-py`, pinned to `2.13.2`, because Pillow cannot
 ask for the auto-hinter. `display/tests/gray_tables.rs` pins the result.
+
+On an X4 Pro with PSRAM and a UC8279 panel, reading text is drawn in these
+shapes. Each frame there carries a second plane for its gray pixels
+(`display/src/fb/gray_layer.rs`), and drawing white erases gray, so a sheet over
+a page covers it. Menus, pictures, the page footer and card fonts stay 1-bit.
+Without PSRAM or with another panel, no plane is attached and text is 1-bit.
+
+`fw_s3::display_flush` picks the refresh from what the two frames hold:
+
+| From | To | Refresh |
+| --- | --- | --- |
+| Known glass | Gray, `Fast` | One gray pass. Unchanged black and white pixels rest |
+| Known glass | Gray, `FastClean` | One gray pass that drives every pixel through its opposite |
+| Unknown glass, or `Full` | Gray | The panel's own `Full`, then a gray pass for the gray pixels |
+| Gray | 1-bit, `Fast` or `FastClean` | The panel's own fast refresh, told each gray pixel is the opposite of its new color |
+
+Gray turns leave a light residue, so after eight fast turns one cleans under every
+refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
+`display/src/epd/uc8279_text.rs`.
 
 ## Development emulator
 

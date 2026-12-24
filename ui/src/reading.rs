@@ -9,10 +9,10 @@
 
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
-    draw_char_fp, draw_text, family_weighted, fixed_ceil, fixed_round, measure_text,
-    style_from_marker_code, BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings,
-    STYLE_MARKER,
+    draw_text, family_weighted, fixed_ceil, fixed_round, measure_text, style_from_marker_code,
+    BitmapFont, FontSize, FontStyle, LineSpacing, Margins, TypeSettings, STYLE_MARKER,
 };
+use display::gray::{gray_weighted, Face, TextPen};
 use proto::cache::{BlockRecord, PageRecord};
 use proto::image::fit_inside;
 use proto::image::token::{decode_image_token, inline_pieces, InlineImageToken, InlinePiece};
@@ -1055,16 +1055,15 @@ pub fn draw_inline_styled_line(
     default_style: FontStyle,
     draw_image: &mut dyn FnMut(&mut Framebuffer, &ReaderImage<'_>),
 ) -> i16 {
-    let mut cursor_fp = i32::from(x) << 4;
-    let mut previous = None;
+    let mut pen = TextPen::new(x);
     let mut style = default_style;
     for piece in inline_pieces(text) {
         let run = match piece {
             InlinePiece::Image(token) => {
-                let image = images.place(token, fixed_round(cursor_fp), baseline_y);
+                let image = images.place(token, pen.x(), baseline_y);
                 draw_image(fb, &image);
-                cursor_fp = cursor_fp.saturating_add(i32::from(image.width) << 4);
-                previous = None;
+                pen.x_fp = pen.x_fp.saturating_add(i32::from(image.width) << 4);
+                pen.break_pair();
                 continue;
             }
             InlinePiece::Text(run) => run,
@@ -1074,22 +1073,15 @@ pub fn draw_inline_styled_line(
             if ch == STYLE_MARKER {
                 if let Some(code) = chars.next() {
                     style = style_from_marker_code(code).unwrap_or(style);
-                    previous = None;
+                    pen.break_pair();
                 }
                 continue;
             }
-            draw_char_fp(
-                fb,
-                body_font(settings, style),
-                ch,
-                &mut cursor_fp,
-                &mut previous,
-                baseline_y,
-                false,
-            );
+            let face = body_face(fb, settings, style);
+            pen.draw(fb, face, ch, baseline_y);
         }
     }
-    fixed_round(cursor_fp)
+    pen.x()
 }
 
 /// [`draw_justified_styled_line`] for a line holding inline images: the
@@ -1135,7 +1127,7 @@ pub fn draw_justified_inline_line(
         return draw_fractional_justified_line(
             fb,
             text,
-            |style| body_font(settings, style),
+            |fb, style| body_face(fb, settings, style),
             default_style,
             x,
             baseline_y,
@@ -1524,6 +1516,17 @@ pub fn effective_align(align: TextAlign, settings: TypeSettings) -> TextAlign {
 /// The reading body face for the given settings and style run.
 pub fn body_font(settings: TypeSettings, style: FontStyle) -> &'static BitmapFont {
     family_weighted(settings.family, settings.size, settings.weight, style)
+}
+
+/// [`body_font`] to draw with, in gray when `fb` can hold it.
+fn body_face(fb: &Framebuffer, settings: TypeSettings, style: FontStyle) -> Face {
+    Face {
+        font: body_font(settings, style),
+        gray: fb
+            .can_hold_gray()
+            .then(|| gray_weighted(settings.family, settings.size, settings.weight, style))
+            .flatten(),
+    }
 }
 
 /// Baseline-to-baseline advance. Body values per (size, spacing); H1/H2
@@ -2156,29 +2159,21 @@ pub fn draw_styled_line(
     baseline_y: i16,
     default_style: FontStyle,
 ) -> i16 {
-    let mut cursor_fp = i32::from(x) << 4;
-    let mut previous = None;
+    let mut pen = TextPen::new(x);
     let mut style = default_style;
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch == STYLE_MARKER {
             if let Some(code) = chars.next() {
                 style = style_from_marker_code(code).unwrap_or(style);
-                previous = None;
+                pen.break_pair();
             }
             continue;
         }
-        draw_char_fp(
-            fb,
-            body_font(settings, style),
-            ch,
-            &mut cursor_fp,
-            &mut previous,
-            baseline_y,
-            false,
-        );
+        let face = body_face(fb, settings, style);
+        pen.draw(fb, face, ch, baseline_y);
     }
-    fixed_round(cursor_fp)
+    pen.x()
 }
 
 /// Inter-word gaps in a stored line: ASCII spaces before more text. A
@@ -2483,7 +2478,7 @@ fn rounded_styled_ink_right(
 fn draw_fractional_justified_line(
     fb: &mut Framebuffer,
     text: &str,
-    font_for: impl Fn(FontStyle) -> &'static BitmapFont,
+    face_for: impl Fn(&Framebuffer, FontStyle) -> Face,
     default_style: FontStyle,
     x: i16,
     baseline_y: i16,
@@ -2492,8 +2487,7 @@ fn draw_fractional_justified_line(
     images: Option<&InlineImages>,
     draw_image: &mut dyn FnMut(&mut Framebuffer, &ReaderImage<'_>),
 ) -> i16 {
-    let mut pen = i32::from(x) << 4;
-    let mut previous = None;
+    let mut pen = TextPen::new(x);
     let mut style = default_style;
     let mut slack = GapSlack::new(extra, gaps);
     let per_gap = extra / gaps as i16;
@@ -2502,11 +2496,11 @@ fn draw_fractional_justified_line(
         let run = match piece {
             InlinePiece::Image(token) => {
                 if let Some(images) = images {
-                    let image = images.place(token, fixed_round(pen), baseline_y);
+                    let image = images.place(token, pen.x(), baseline_y);
                     draw_image(fb, &image);
-                    pen += i32::from(image.width) << 4;
+                    pen.x_fp += i32::from(image.width) << 4;
                 }
-                previous = None;
+                pen.break_pair();
                 offset += proto::image::token::INLINE_IMAGE_TOKEN_BYTES;
                 continue;
             }
@@ -2517,26 +2511,19 @@ fn draw_fractional_justified_line(
             if ch == STYLE_MARKER {
                 if let Some((_, code)) = chars.next() {
                     style = style_from_marker_code(code).unwrap_or(style);
-                    previous = None;
+                    pen.break_pair();
                 }
                 continue;
             }
-            display::font::draw_char_fp(
-                fb,
-                font_for(style),
-                ch,
-                &mut pen,
-                &mut previous,
-                baseline_y,
-                false,
-            );
+            let face = face_for(fb, style);
+            pen.draw(fb, face, ch, baseline_y);
             if closes_word_gap(text.as_bytes(), offset + index) {
-                pen += i32::from(per_gap + slack.step()) << 4;
+                pen.x_fp += i32::from(per_gap + slack.step()) << 4;
             }
         }
         offset += run.len();
     }
-    fixed_round(pen)
+    pen.x()
 }
 
 /// Draw one stored line justified to `right`: the leftover width is spread
@@ -2571,7 +2558,7 @@ pub fn draw_justified_styled_line(
         return draw_fractional_justified_line(
             fb,
             text,
-            |style| body_font(settings, style),
+            |fb, style| body_face(fb, settings, style),
             default_style,
             x,
             baseline_y,
@@ -2938,7 +2925,7 @@ fn draw_justified_line(
             draw_fractional_justified_line(
                 fb,
                 line,
-                |_| font,
+                |_, _| Face { font, gray: None },
                 FontStyle::Regular,
                 x,
                 baseline_y,
@@ -5968,6 +5955,59 @@ mod tests {
                     text.previous(),
                     "{settings:?} at {word:?}"
                 );
+            }
+        }
+    }
+
+    /// Gray shapes go where the 1-bit ones do, so a line ends at the same pen
+    /// and fills the same columns to within hinting's pixel or two.
+    #[test]
+    fn a_gray_line_ends_where_the_same_line_in_black_does() {
+        let mut text = std::string::String::from("Wafting \u{201C}quietly\u{201D} on, ");
+        text.push(STYLE_MARKER);
+        text.push(style_marker_code(FontStyle::Italic));
+        text.push_str("the village lay still.");
+        let right = PageBox::for_portrait(true).right;
+        for family in [
+            display::font::FontFamily::Literata,
+            display::font::FontFamily::Merriweather,
+        ] {
+            let settings = TypeSettings {
+                family,
+                ..TypeSettings::DEFAULT
+            };
+            let draw = |gray: bool, justified: bool| {
+                let mut fb = Framebuffer::new();
+                if gray {
+                    fb.attach_gray(std::boxed::Box::leak(std::boxed::Box::new(
+                        Framebuffer::new(),
+                    )));
+                }
+                fb.set_frame(FbFrame::Portrait);
+                let style = FontStyle::Regular;
+                let end = if justified {
+                    draw_justified_styled_line(&mut fb, settings, &text, 12, 60, right, style)
+                } else {
+                    draw_styled_line(&mut fb, settings, &text, 12, 60, style)
+                };
+                let plane = fb.gray_plane();
+                assert_eq!(plane.is_some(), gray);
+                let inked = |x: usize| {
+                    (0..100).any(|y| {
+                        let (nx, ny) = FbFrame::Portrait.map_to_native(x, y).expect("in frame");
+                        !fb.native_pixel(nx, ny)
+                            || plane.is_some_and(|plane| !plane.native_pixel(nx, ny))
+                    })
+                };
+                let first = (0..480).find(|&x| inked(x)).expect("ink");
+                let last = (0..480).rev().find(|&x| inked(x)).expect("ink");
+                (end, first, last)
+            };
+            for justified in [false, true] {
+                let (black, gray) = (draw(false, justified), draw(true, justified));
+                assert_eq!(gray.0, black.0, "{family:?} justified={justified}");
+                assert!(gray.1.abs_diff(black.1) <= 1, "{gray:?} {black:?}");
+                assert!(gray.2.abs_diff(black.2) <= 2, "{gray:?} {black:?}");
             }
         }
     }

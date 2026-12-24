@@ -102,6 +102,13 @@ impl Framebuffer {
         if first_column >= end_column || first_line >= end_line {
             return;
         }
+        self.erase_gray(|gray| {
+            let left = (x + first_column as isize) as usize;
+            for index in first_line..end_line {
+                let frame_y = (top + index as isize) as usize;
+                gray.fill_span(left, frame_y, end_column - first_column, true);
+            }
+        });
         let columns = first_column..end_column;
         // Frame column of the first shown column.
         let left = (x + first_column as isize) as usize;

@@ -575,6 +575,10 @@ impl X4ProMedia {
         &mut self.epd
     }
 
+    pub fn can_show_gray(&self) -> bool {
+        self.epd.can_show_gray()
+    }
+
     pub async fn init_panel(&mut self) -> Result<(), PanelError> {
         display_flush::init_panel(&mut self.epd).await
     }

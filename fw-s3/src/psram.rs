@@ -15,8 +15,10 @@
 
 #![allow(unsafe_code)] // ROM flash calls and the mapped PSRAM region.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
+use display::fb::Framebuffer;
 use display::merriweather_generated::MERRIWEATHER_26_BOLD_BITMAP;
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::{FLASH, PSRAM, TIMG1};
@@ -124,6 +126,17 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
         chip_id
     );
     Some(memory)
+}
+
+/// Two planes at the start of `memory` for the gray pixels of the frame being
+/// drawn and of the frame on the glass.
+pub fn gray_planes(memory: &'static mut [u8]) -> Option<[&'static mut Framebuffer; 2]> {
+    // SAFETY: any bytes are a valid `MaybeUninit`.
+    let (_, slots, _) = unsafe { memory.align_to_mut::<MaybeUninit<Framebuffer>>() };
+    let [drawn, shown, ..] = slots else {
+        return None;
+    };
+    Some([drawn, shown].map(|slot| slot.write(Framebuffer::new())))
 }
 
 /// The flash chip's JEDEC ID, or 0 when the driver does not know it.
