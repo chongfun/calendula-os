@@ -643,7 +643,10 @@ impl WebEmulator {
                 ));
                 self.ops.push((
                     now + 2600.0,
-                    Op::Sync(SyncEvent::Serving([192, 168, 1, 27])),
+                    Op::Sync(SyncEvent::Serving(
+                        [192, 168, 1, 27],
+                        app_core::ShelfToken::DEMO,
+                    )),
                 ));
             } else {
                 // No saved network: the onboarding hotspot comes up (with
@@ -1719,6 +1722,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: 5,
             type_settings: next.type_settings(),
+            font_list: next.persisted().font_list,
             portrait: app_core::is_portrait(next.orientation),
             previous: (previous.book_id != next.book_id).then(|| previous.persisted()),
             pointer: None,

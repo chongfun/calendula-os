@@ -1596,13 +1596,15 @@ fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
             }
         }
     };
-    let encode_v4 = |hash: u32| -> [u8; proto::nvm::AppStateRecord::ENCODED_LEN] {
+    let encode_v4 = |hash: u32| -> [u8; proto::nvm::AppStateRecord::V5_ENCODED_LEN] {
         let mut record = proto::nvm::AppStateRecord::new(app_core::FIRST_SD_BOOK_ID);
         record.chapter = 2;
         record.screen = 7;
         record.source_hash = hash;
         record.source_size = size;
-        let mut raw = record.encode();
+        // The old layout stops at its checksum, before the font pack.
+        let mut raw = [0u8; proto::nvm::AppStateRecord::V5_ENCODED_LEN];
+        raw.copy_from_slice(&record.encode()[..proto::nvm::AppStateRecord::V5_ENCODED_LEN]);
         raw[4] = 4;
         let mut fnv = 0x811C_9DC5u32;
         for byte in &raw[..32] {
@@ -1620,7 +1622,7 @@ fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
     let mut bad_settings = device.app.persisted();
     bad_settings.refresh_policy = app_core::RefreshPolicy::FullEveryTen as u8;
     assert!(
-        !storage::book_build::store_global_settings(&mut device.card, bad_settings),
+        !storage::book_build::store_global_settings(&mut device.card, &device.store, bad_settings),
         "unresolvable legacy identity must refuse settings-only V5 rewrite"
     );
 
@@ -1632,6 +1634,7 @@ fn store_global_settings_migrates_legacy_v4_state_identity_for_resume() {
     next_settings.refresh_policy = app_core::RefreshPolicy::FullEveryTen as u8;
     assert!(storage::book_build::store_global_settings(
         &mut device.card,
+        &device.store,
         next_settings
     ));
     device.sleep();

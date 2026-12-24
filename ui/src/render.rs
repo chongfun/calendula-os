@@ -2543,6 +2543,7 @@ fn render_settings(
             alignment: shell.alignment,
             suppress_images: false,
             margins: shell.margins,
+            pack: 0,
         };
         let _ = draw_settings_preview_builtin(fb, bounds, settings);
     } else if total_rows > visible_rows {
@@ -2608,6 +2609,7 @@ pub const fn settings_preview_type(
         alignment: request.alignment,
         suppress_images: false,
         margins: request.margins,
+        pack: request.font_pack,
     }
 }
 
@@ -2663,7 +2665,7 @@ fn render_wireless(
         UiSyncStatus::NotConfigured => dash_key(fb, layout, 1, "set up", true, hit_map),
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 1, "forget", true, hit_map),
         UiSyncStatus::Error(_) => dash_key(fb, layout, 1, "again", true, hit_map),
-        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(_) => {
+        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => {
             dash_key(fb, layout, 1, "done", true, hit_map)
         }
         _ => dash_unused(fb, layout, 1),
@@ -2776,13 +2778,8 @@ fn render_wireless(
                 416,
             );
         }
-        UiSyncStatus::Serving(ip) => {
-            let mut buf = [0u8; 56];
-            let mut cursor = 0;
-            push_str(&mut buf, &mut cursor, "visit ");
-            push_ipv4(&mut buf, &mut cursor, ip);
-            push_str(&mut buf, &mut cursor, " to add and remove books");
-            centered_note(fb, layout, text_in(&buf, cursor));
+        UiSyncStatus::Serving(ip, token) => {
+            draw_shelf_address(fb, layout.heading_cx, 140, ip, token);
         }
         UiSyncStatus::CredentialsSaved => {
             centered_note(fb, layout, "wi-fi saved");
@@ -2804,6 +2801,47 @@ fn render_wireless(
     }
 
     finish_working_screen(fb, shell, layout);
+}
+
+/// Height of [`draw_shelf_address`] from `top` to its last baseline.
+#[cfg(feature = "touch-ui")]
+pub(crate) const SHELF_ADDRESS_HEIGHT: i16 = 244;
+
+/// The shelf's address as a QR code, with the same address in text for
+/// anyone who cannot scan. The printed line includes the scheme, because a
+/// browser given a bare `ip/word` may search for it instead.
+pub(crate) fn draw_shelf_address(
+    fb: &mut Framebuffer,
+    cx: i16,
+    top: i16,
+    ip: [u8; 4],
+    token: app_core::ShelfToken,
+) {
+    const SCHEME: &str = "http://";
+    let mut buf = [0u8; 32];
+    let mut cursor = 0;
+    push_str(&mut buf, &mut cursor, SCHEME);
+    push_ipv4(&mut buf, &mut cursor, ip);
+    push_str(&mut buf, &mut cursor, "/");
+    push_str(&mut buf, &mut cursor, token.as_str());
+    let url = text_in(&buf, cursor);
+
+    let mut temp = [0u8; join_qr::BUFFER_LEN];
+    let mut out = [0u8; join_qr::BUFFER_LEN];
+    let address = url.strip_prefix(SCHEME).unwrap_or(url);
+    if let Some(qr) = join_qr::encode_shelf_url(address, &mut temp, &mut out) {
+        // At most 29 modules, so with its quiet zone the symbol ends 198 px
+        // below `top`, clear of the address's ascenders.
+        draw_qr(fb, &qr, cx, top, 6);
+    }
+    draw_text_centered(fb, literata(FontStyle::Regular), url, cx, top + 216);
+    draw_text_centered(
+        fb,
+        literata_small(FontStyle::Italic),
+        "scan or type this address to add and remove books",
+        cx,
+        top + 244,
+    );
 }
 
 /// Blits a QR symbol centered on `cx`, `scale` pixels per module, with
@@ -4725,6 +4763,10 @@ mod tests {
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
             custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            font_pack: 0,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: 0,
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
@@ -8053,6 +8095,7 @@ mod tests {
                             alignment: shell.alignment,
                             suppress_images: false,
                             margins: shell.margins,
+                            pack: 0,
                         };
                         hline(
                             &mut fb_expected,
@@ -8304,6 +8347,7 @@ mod tests {
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
                     margins: display::font::Margins::Narrow,
+                    pack: 0,
                 };
                 let small_left = display::font::TypeSettings {
                     alignment: display::font::Alignment::Left,
@@ -8350,6 +8394,7 @@ mod tests {
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
                     margins: display::font::Margins::Narrow,
+                    pack: 0,
                 };
                 let mut fb_lr = Framebuffer::new();
                 fb_lr.set_frame(FbFrame::Portrait);

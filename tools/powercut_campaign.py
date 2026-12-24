@@ -697,9 +697,14 @@ def legal_landings(kind, target, mine, answered=None):
     return {"committed": committed, "rolled_back": set(mine)}
 
 
+# `ShelfToken::DEMO` in app-core. Every route sits behind the session's token,
+# and a `powercut-selftest` build uses this fixed one.
+SHELF_TOKEN = "k7mfqx"
+
+
 class Device:
     def __init__(self, ip):
-        self.base = f"http://{ip}"
+        self.base = f"http://{ip}/{SHELF_TOKEN}"
 
     def _request(self, method, path, data=None, timeout=30):
         req = urllib.request.Request(self.base + path, data=data, method=method)

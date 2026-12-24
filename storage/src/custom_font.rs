@@ -16,8 +16,8 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::cache::PageRecord;
 use proto::font_pack::{
     FontPackFaceRecord, FONT_PACK_DIR, FONT_PACK_FACE_BOLD, FONT_PACK_FACE_BOLD_ITALIC,
-    FONT_PACK_FACE_ITALIC, FONT_PACK_FACE_REGULAR, FONT_PACK_FILE, FONT_PACK_SIZE_LARGE,
-    FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
+    FONT_PACK_FACE_ITALIC, FONT_PACK_FACE_REGULAR, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM,
+    FONT_PACK_SIZE_SMALL,
 };
 use proto::image::token::{inline_pieces, InlinePiece};
 use proto::text::{TextAlign, TextRole};
@@ -74,6 +74,8 @@ struct SdFontPack<
     T: TimeSource,
 {
     root: &'a Directory<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    /// The pack file the layout is set in.
+    file: Option<&'a str>,
 }
 
 impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize> PackSource
@@ -89,7 +91,10 @@ where
         let Ok(fonts) = cache_root.open_dir(FONT_PACK_DIR) else {
             return false;
         };
-        let Ok(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly) else {
+        let Some(name) = self.file else {
+            return false;
+        };
+        let Ok(file) = fonts.open_file_in_dir(name, Mode::ReadOnly) else {
             return false;
         };
         read(&mut FilePackReader { file: &file });
@@ -209,7 +214,10 @@ where
     T: TimeSource,
 {
     ui::custom_font::for_each_metric(
-        &SdFontPack { root },
+        &SdFontPack {
+            root,
+            file: source.custom_font_file(),
+        },
         cache,
         source.custom_font_identity(),
         |style| custom_face(source, size, weight, style),
@@ -240,7 +248,10 @@ where
     T: TimeSource,
 {
     ui::custom_font::kerning(
-        &SdFontPack { root },
+        &SdFontPack {
+            root,
+            file: source.custom_font_file(),
+        },
         cache,
         source.custom_font_identity(),
         custom_face(source, size, weight, style),
@@ -293,12 +304,16 @@ where
     if !go_on() {
         return DrawOutcome::Aborted;
     }
-    let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
+    let Some(file) = source
+        .custom_font_file()
+        .and_then(|name| fonts.open_file_in_dir(name, Mode::ReadOnly).ok())
+    else {
         return DrawOutcome::Failed;
     };
     let mut font = CustomFontFile {
         file: &file,
         source,
+        identity: source.custom_font_identity(),
         cache,
         bitmaps: glyphs,
         go_on,
@@ -398,7 +413,7 @@ where
 pub enum CustomPreviewOutcome {
     /// Custom font unavailable or pack could not be opened; `fb` is unchanged.
     NotDrawn,
-    /// Preview was cleared and drawn using `CUSTOM.FNT`.
+    /// Preview was cleared and drawn using the selected pack.
     Drawn,
     /// Preview area was cleared, but the pack could not draw a legible,
     /// bounded passage; caller should restore the built-in fallback.
@@ -406,7 +421,7 @@ pub enum CustomPreviewOutcome {
 }
 
 /// Draw the portrait BezelKeys Settings preview paragraph using the SD
-/// `CUSTOM.FNT` pack inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
+/// pack `settings.pack` inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
 /// the pack cannot be opened or returning `FailedAfterClear` if I/O fails
 /// or the preview would be illegible, so the caller can restore the built-in
 /// fallback.
@@ -432,10 +447,7 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    if !source.custom_font_available() {
-        return CustomPreviewOutcome::NotDrawn;
-    }
-    let Some(face) = custom_face(source, settings.size, settings.weight, FontStyle::Regular) else {
+    let Some(pack) = source.font_pack_entry(settings.pack) else {
         return CustomPreviewOutcome::NotDrawn;
     };
     let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
@@ -444,13 +456,24 @@ where
     let Some(fonts) = cache_root.open_dir(FONT_PACK_DIR).ok() else {
         return CustomPreviewOutcome::NotDrawn;
     };
-    let Some(file) = fonts.open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly).ok() else {
+    let Some(file) = fonts
+        .open_file_in_dir(pack.file.as_str(), Mode::ReadOnly)
+        .ok()
+    else {
+        return CustomPreviewOutcome::NotDrawn;
+    };
+    // The resident faces belong to the open book's pack, which need not be
+    // the one Settings shows.
+    let (size_px, style) = face_key(settings.size, settings.weight, FontStyle::Regular);
+    let Some(face) = reader_cache::files::read_font_pack_face(&file, pack.identity, size_px, style)
+    else {
         return CustomPreviewOutcome::NotDrawn;
     };
 
     let mut font = CustomFontFile {
         file: &file,
         source,
+        identity: source.custom_font_identity_for(settings),
         cache,
         bitmaps: glyphs,
         go_on: &mut || true,
@@ -547,6 +570,8 @@ struct CustomFontFile<
 {
     file: &'file File<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source: &'file ReaderStore,
+    /// The key of `file`'s glyphs and metrics in the caches.
+    identity: u64,
     cache: &'file mut MetricCache,
     bitmaps: &'file mut GlyphCache,
     go_on: &'file mut dyn FnMut() -> bool,
@@ -974,7 +999,7 @@ where
     /// each chunk read; returns `None` when cancelled or the table read
     /// fails.
     fn kerning(&mut self, face: FontPackFaceRecord, left: u16, right: u16) -> Option<i32> {
-        let identity = self.source.custom_font_identity();
+        let identity = self.identity;
         if let Some(adjust) = self.cache.kerning(identity, face, left, right) {
             return Some(adjust);
         }
@@ -994,7 +1019,7 @@ where
     }
 
     fn metric_for_char(&mut self, face: FontPackFaceRecord, ch: char) -> Option<GlyphMetric> {
-        let identity = self.source.custom_font_identity();
+        let identity = self.identity;
         if let Some(metric) = self.cache.lookup(identity, face, ch) {
             return Some(metric);
         }
@@ -1038,7 +1063,7 @@ where
             return None;
         }
         let offset = face.bitmap_offset.checked_add(metric.offset)?;
-        let identity = self.source.custom_font_identity();
+        let identity = self.identity;
         let Self {
             file,
             bitmaps,
@@ -1241,6 +1266,12 @@ fn custom_face(
     weight: FontWeight,
     style: FontStyle,
 ) -> Option<FontPackFaceRecord> {
+    let (size_px, style) = face_key(size, weight, style);
+    source.custom_font_face(size_px, style)
+}
+
+/// The size and style a pack's face record carries for a typeface setting.
+fn face_key(size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
     let size_px = match size {
         FontSize::Small => FONT_PACK_SIZE_SMALL,
         FontSize::Medium => FONT_PACK_SIZE_MEDIUM,
@@ -1256,7 +1287,7 @@ fn custom_face(
             FONT_PACK_FACE_BOLD_ITALIC
         }
     };
-    source.custom_font_face(size_px, style)
+    (size_px, style)
 }
 
 fn read_full<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(

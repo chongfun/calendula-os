@@ -213,6 +213,20 @@ fn build_synthetic_font_pack(name: &str, identity: u64, glyphs: SyntheticGlyphs)
     out
 }
 
+/// Set the store in the card's first font pack, with its faces resident.
+fn adopt_custom_layout(device: &mut Device) {
+    storage::book_build::adopt_layout(
+        &mut device.card,
+        &mut device.store,
+        display::font::TypeSettings {
+            family: FontFamily::Custom,
+            ..display::font::TypeSettings::DEFAULT
+        },
+        true,
+    );
+    assert!(device.store.custom_font_available());
+}
+
 fn preview_pixels(fb: &Framebuffer, bounds: SettingsPreviewBounds) -> Vec<bool> {
     let w = fb.frame_width();
     let mut out = Vec::new();
@@ -271,7 +285,7 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
 
     let mut device = Device::wake(&card);
     assert!(device.app.custom_font_available);
-    assert!(device.store.custom_font_available());
+    assert_eq!(device.store.font_pack_count(), 1);
 
     // Home -> Next opens Settings.
     device.press(Button::Next);
@@ -481,6 +495,52 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
             "TouchFirst portrait Settings must not request BezelKeys custom preview"
         );
     }
+}
+
+/// Settings previews the pack it shows, whichever pack the open book is set
+/// in, and leaves the book's own faces resident.
+#[test]
+fn preview_draws_the_selected_pack_and_keeps_the_layouts_faces() {
+    let card = Card::blank();
+    card.put("BOOKS/Sample.epub", &epub("Sample", 2, 1));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    for (file, name, identity, glyphs) in [
+        ("ALPHA.FNT", "Alpha", 0x0A, SyntheticGlyphs::Normal),
+        ("BETA.FNT", "Beta", 0x0B, SyntheticGlyphs::Fractional),
+    ] {
+        card.put_short(
+            &format!("READER/FONTS/{file}"),
+            &build_synthetic_font_pack(name, identity, glyphs),
+        );
+    }
+    let mut device = Device::wake(&card);
+    adopt_custom_layout(&mut device);
+    let resident = device.store.custom_font_identity();
+
+    device.press(Button::Next);
+    assert_eq!(device.app.view, AppView::Settings);
+    let mut metrics = MetricCache::new();
+    let mut previews = Vec::new();
+    for pack in [0, 1, 0] {
+        device.app.font_family = FontFamily::Custom;
+        device.app.font_pack = pack;
+        let req = device.app.render_request(RenderKind::Page);
+        let bounds =
+            settings_preview_bounds(ui_orientation(req.orientation), req.frontlight_available)
+                .expect("portrait Settings bounds");
+        let (drawn, fallback) = render_settings_with_card(&device, &card, &mut metrics);
+        let drawn = preview_pixels(&drawn, bounds);
+        assert_ne!(
+            drawn,
+            preview_pixels(&fallback, bounds),
+            "pack {pack} draws its own preview"
+        );
+        previews.push(drawn);
+        assert_eq!(device.store.custom_font_identity(), resident);
+    }
+    assert_ne!(previews[0], previews[1], "two packs, two previews");
+    assert_eq!(previews[0], previews[2], "the caches keep the packs apart");
 }
 
 #[test]
@@ -730,7 +790,7 @@ fn entering_changing_and_leaving_settings_keeps_book_closed_and_preserves_positi
 /// reserve when each word and space starts at a rounded coordinate.
 #[test]
 fn custom_font_justification_preserves_fractional_advances() {
-    use display::font::{FontStyle, TypeSettings};
+    use display::font::FontStyle;
     use proto::anchor::ContentAnchor;
     use proto::cache::PageRecord;
     use proto::image::token::{
@@ -750,14 +810,7 @@ fn custom_font_justification_preserves_fractional_advances() {
         ),
     );
     let mut device = Device::wake(&card);
-    assert!(device.store.custom_font_available());
-    device.store.set_layout(
-        TypeSettings {
-            family: FontFamily::Custom,
-            ..TypeSettings::DEFAULT
-        },
-        true,
-    );
+    adopt_custom_layout(&mut device);
     let right = device.store.page_box().right;
     let mut token = [0; INLINE_IMAGE_TOKEN_BYTES];
     let image = encode_inline_image_token(
@@ -826,7 +879,7 @@ fn custom_font_justification_preserves_fractional_advances() {
 /// fallback rather than seeking into the pack at `RAISED_DIGIT_OFFSET`.
 #[test]
 fn justified_custom_font_line_draws_missing_superscript_digit() {
-    use display::font::{FontStyle, TypeSettings};
+    use display::font::FontStyle;
     use proto::anchor::ContentAnchor;
     use proto::cache::PageRecord;
     use proto::text::{TextAlign, TextRole};
@@ -843,14 +896,7 @@ fn justified_custom_font_line_draws_missing_superscript_digit() {
         ),
     );
     let mut device = Device::wake(&card);
-    assert!(device.store.custom_font_available());
-    device.store.set_layout(
-        TypeSettings {
-            family: FontFamily::Custom,
-            ..TypeSettings::DEFAULT
-        },
-        true,
-    );
+    adopt_custom_layout(&mut device);
     let line = format!("{} note\u{2074}.", ["aaaa"; 15].join(" "));
     device.store.clear_lines();
     assert!(device.store.push_line_block(
@@ -933,10 +979,7 @@ fn right_aligned_custom_font_mixed_styles_stay_within_page_right() {
         ),
     );
     let mut device = Device::wake(&card);
-    assert!(device.store.custom_font_available());
-    device
-        .store
-        .set_layout(display::font::TypeSettings::DEFAULT, true);
+    adopt_custom_layout(&mut device);
 
     let mut line = String::new();
     for i in 0..12 {
@@ -1056,10 +1099,7 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
         ),
     );
     let mut device = Device::wake(&card);
-    assert!(device.store.custom_font_available());
-    device
-        .store
-        .set_layout(display::font::TypeSettings::DEFAULT, true);
+    adopt_custom_layout(&mut device);
 
     let mut token_buf = [0u8; proto::image::token::INLINE_IMAGE_TOKEN_BYTES];
     let image = proto::image::token::encode_inline_image_token(

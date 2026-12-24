@@ -45,6 +45,9 @@ pub struct Scenario {
     /// `"24-hour"`. Without it the format is the default, 24-hour.
     #[serde(default)]
     clock_format: Option<String>,
+    /// Optional display names of SD font packs on the card, in card order.
+    #[serde(default)]
+    font_packs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +104,7 @@ struct Expect {
     line_spacing: Option<String>,
     font_weight: Option<String>,
     font_family: Option<String>,
+    font_pack: Option<u8>,
     alignment: Option<String>,
     image_mode: Option<String>,
     margins: Option<String>,
@@ -174,6 +178,9 @@ impl Scenario {
         }
         if let Some(format) = &self.clock_format {
             emu.set_clock_format(parse_clock_format(format)?);
+        }
+        if !self.font_packs.is_empty() {
+            emu.set_font_packs(self.font_packs.clone());
         }
         if let Some(enabled) = self.edge_slide {
             let mut cfg = emu.touch_config();
@@ -385,6 +392,14 @@ impl Scenario {
                 return Err(format!(
                     "expected font family {expected:?}, got {:?}",
                     state.font_family
+                ));
+            }
+        }
+        if let Some(expected) = self.expect.font_pack {
+            if state.font_pack != expected {
+                return Err(format!(
+                    "expected font pack {expected}, got {}",
+                    state.font_pack
                 ));
             }
         }
@@ -685,7 +700,10 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
             app_core::PortalPsk::EMULATOR_DEMO,
             app_core::PortalSsid::EMULATOR_DEMO,
         )),
-        "Serving" | "serving" => Ok(SyncEvent::Serving(step.ip.unwrap_or([192, 168, 0, 233]))),
+        "Serving" | "serving" => Ok(SyncEvent::Serving(
+            step.ip.unwrap_or([192, 168, 0, 233]),
+            app_core::ShelfToken::DEMO,
+        )),
         "NetworkSaved" | "network-saved" => Ok(SyncEvent::NetworkSaved(
             app_core::WifiSsid::new(step.ssid.as_deref().unwrap_or("HOME-WIFI"))
                 .ok_or_else(|| "bad ssid".to_string())?,
@@ -724,7 +742,7 @@ fn sync_status_name(status: SyncStatus) -> &'static str {
         SyncStatus::Connecting => "connecting",
         SyncStatus::Connected(_) => "connected",
         SyncStatus::PortalUp(..) => "portal-up",
-        SyncStatus::Serving(_) => "serving",
+        SyncStatus::Serving(..) => "serving",
         SyncStatus::CredentialsSaved => "credentials-saved",
         SyncStatus::Error(_) => "error",
     }

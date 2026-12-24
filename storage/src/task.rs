@@ -115,9 +115,9 @@ pub enum ReadingReload {
 pub struct StorageTask {
     pub epub_scratch: Option<&'static mut ReaderCacheScratch<'static>>,
     pub pending_progress: Option<AppStateRecord>,
-    /// True when `pending_progress` originated from `finish_relayout_pointer`
-    /// and owes only `store_global_state`, never per-book `POSA`/`POSB` replacement.
-    #[cfg(feature = "touch-ui")]
+    /// True when `pending_progress` owes only `store_global_state` and must
+    /// not replace the book's own place: it came from `finish_relayout_pointer`,
+    /// or its page was counted in a font pack that has left its place.
     pub pending_progress_global_only: bool,
     pub pending_settings: Option<PersistedAppState>,
     pub last_progress_write: Option<Instant>,
@@ -239,6 +239,14 @@ struct ReadyTitleIndex {
 pub struct CatalogRefresh {
     pub owed: bool,
     pub refusals: u8,
+}
+
+impl CatalogRefresh {
+    /// Owe the refresh again, after one more refused write.
+    fn refuse(&mut self) {
+        self.owed = true;
+        self.refusals = self.refusals.saturating_add(1);
+    }
 }
 
 impl StorageTask {
@@ -434,7 +442,6 @@ impl StorageTask {
             &mut self.epub_scratch,
             sync_session,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
             &mut self.pending_settings,
             &mut self.last_progress_write,
@@ -505,7 +512,6 @@ impl StorageTask {
             card,
             sd_library,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
@@ -593,16 +599,11 @@ impl StorageTask {
         card: &mut impl Card,
         sd_library: &mut ReaderStore,
     ) -> bool {
-        #[cfg(not(feature = "touch-ui"))]
-        let mut global_only = false;
         let progress_ok = flush_pending_progress_with_mode(
             card,
             sd_library,
             &mut self.pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut self.pending_progress_global_only,
-            #[cfg(not(feature = "touch-ui"))]
-            &mut global_only,
             &mut self.last_progress_write,
             &mut self.pending_place,
         );
@@ -611,7 +612,7 @@ impl StorageTask {
         // this sleep attempt on write failure and retain it for the next
         // flush. With no pending light write, flush succeeds even without a
         // card. C3 retains its existing best-effort light policy.
-        let _ = flush_pending_settings(card, &mut self.pending_settings);
+        let _ = flush_pending_settings(card, sd_library, &mut self.pending_settings);
         let light_ok = self.frontlight.flush(card);
         #[cfg(feature = "touch-ui")]
         {
@@ -2320,6 +2321,7 @@ fn recover_relayout_rollback(
         });
         return;
     };
+    book_build::adopt_layout(card, sd_library, old_ts, old_portrait);
     if old_ts.family == display::font::FontFamily::Custom && !sd_library.custom_font_available() {
         *background_build = None;
         if sd_library.reader_status() != BookLoadStatus::Error
@@ -2333,7 +2335,6 @@ fn recover_relayout_rollback(
         });
         return;
     }
-    sd_library.set_layout(old_ts, old_portrait);
     let mut bg = None;
     let loaded = sd_library.covers_global_page(usize::from(old_index), old_page)
         || if let Some(metrics) = font_metrics {
@@ -2380,6 +2381,103 @@ fn recover_relayout_rollback(
     }
 }
 
+/// The identity of the pack a typeface byte names in the list in hand.
+fn named_font_pack(sd_library: &ReaderStore, typeface: u8) -> Option<u64> {
+    match display::font::typeface_from_u8(typeface) {
+        Some((display::font::FontFamily::Custom, pack)) => {
+            Some(sd_library.font_pack_identity(pack))
+        }
+        _ => None,
+    }
+}
+
+/// Put a state the app sent into the pack list in hand. One sent before the
+/// app heard of a rescan names its pack by the list before it. A place that
+/// has changed hands since reads as Literata, as it will in the app once the
+/// app hears.
+fn settle_typeface(library: &mut ReaderStore, state: &mut PersistedAppState) {
+    use display::font::{typeface_from_u8, FontFamily};
+    // Any typeface but Literata is one the reader picked since the boot that
+    // could not list the saved pack, so that pack is no longer their choice.
+    if state.font_family != FontFamily::Literata as u8 {
+        library.set_unlisted_font_pack(None);
+    }
+    if let Some((FontFamily::Custom, pack)) = typeface_from_u8(state.font_family) {
+        if !library.font_place_kept(state.font_list, pack) {
+            state.font_family = FontFamily::Literata as u8;
+        }
+    }
+    state.font_list = library.font_list();
+}
+
+/// Put an open the app sent into the pack list in hand, as
+/// [`settle_typeface`] does a state. One that names a place that has changed
+/// hands since is set in Literata, at the place saved on the card: the page
+/// it carries was counted in the pack it names. The pointer it writes then
+/// names no pack, where it would have named the one that took the place.
+fn settle_open_typeface(library: &ReaderStore, command: &mut StorageCommand) {
+    use display::font::FontFamily;
+    if let StorageCommand::OpenBook {
+        type_settings,
+        font_list,
+        resolve_place,
+        ..
+    } = command
+    {
+        if type_settings.family == FontFamily::Custom
+            && !library.font_place_kept(*font_list, type_settings.pack)
+        {
+            slog!("storage: open set in Literata; its font pack left its place");
+            type_settings.family = FontFamily::Literata;
+            type_settings.pack = 0;
+            *font_list = 0;
+            *resolve_place = true;
+        }
+    }
+}
+
+/// Lists the card's font packs again and tells the app what moved. The page
+/// owed to the card has to land first, while the list it was counted in is
+/// still the one in hand.
+fn rescan_font_packs(
+    card: &mut impl Card,
+    host: &mut impl Host,
+    sd_library: &mut ReaderStore,
+    pending_settings: &mut Option<PersistedAppState>,
+    #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
+) {
+    let owed = pending_settings
+        .as_ref()
+        .and_then(|settings| named_font_pack(sd_library, settings.font_family));
+    let kept = book_build::scan_font_packs(card, sd_library);
+    // Settings still owed to the card name their pack by place in the list
+    // just replaced. They follow the pack, or drop it when it is gone.
+    if let (Some(settings), Some(identity)) = (pending_settings.as_mut(), owed) {
+        settings.font_family = match sd_library.font_pack_index(identity) {
+            Some(pack) => display::font::typeface_to_u8(display::font::FontFamily::Custom, pack),
+            None => display::font::FontFamily::Literata as u8,
+        };
+        settings.font_list = sd_library.font_list();
+    }
+    // A relayout's way back names its pack by place in the list just replaced.
+    #[cfg(feature = "touch-ui")]
+    if let Some((_, settings, _, _)) = pending_place
+        .as_mut()
+        .and_then(|waiting| waiting.rollback_layout.as_mut())
+    {
+        if settings.family == display::font::FontFamily::Custom
+            && !app_core::font_pack_kept(kept, settings.pack)
+        {
+            settings.pack = display::font::LOST_FONT_PACK;
+        }
+    }
+    host.send_required(&LibraryEvent::CustomFont {
+        count: sd_library.font_pack_count(),
+        kept,
+        list: sd_library.font_list(),
+    });
+}
+
 #[cfg(feature = "touch-ui")]
 fn retire_relayout_after_scan(
     card: &mut impl Card,
@@ -2402,11 +2500,17 @@ fn retire_relayout_after_scan(
             waiting.hold.book_id(),
             Some((waiting.index, waiting.source_identity)),
         );
-    let custom_lost = !sd_library.custom_font_available()
-        && (sd_library.type_settings().family == display::font::FontFamily::Custom
-            || waiting
-                .deferred_pointer
-                .is_some_and(|p| p.font_family == display::font::FontFamily::Custom as u8));
+    // A layout set in a pack the card no longer has at that place, or a
+    // pointer waiting to name one.
+    let custom = display::font::FontFamily::Custom;
+    let custom_lost = (sd_library.type_settings().family == custom
+        && !sd_library.custom_font_available())
+        || waiting.deferred_pointer.is_some_and(|pointer| {
+            matches!(
+                display::font::typeface_from_u8(pointer.font_family),
+                Some((family, pack)) if family == custom && pack >= sd_library.font_pack_count()
+            )
+        });
     if !catalog_changed && !custom_lost {
         return;
     }
@@ -3391,7 +3495,7 @@ fn emit_chapters_loaded(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn handle_storage_command(
-    command: StorageCommand,
+    mut command: StorageCommand,
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
@@ -3399,7 +3503,7 @@ pub fn handle_storage_command(
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
     sync_session: &mut SyncSession,
     pending_progress: &mut Option<AppStateRecord>,
-    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
+    pending_progress_global_only: &mut bool,
     pending_settings: &mut Option<PersistedAppState>,
     last_progress_write: &mut Option<Instant>,
     state_restored: &mut StateRestore,
@@ -3482,13 +3586,10 @@ pub fn handle_storage_command(
                 card,
                 sd_library,
                 pending_progress,
-                #[cfg(feature = "touch-ui")]
                 pending_progress_global_only,
-                #[cfg(not(feature = "touch-ui"))]
-                &mut false,
                 last_progress_write,
                 pending_place,
-            ) || !flush_pending_settings(card, pending_settings)
+            ) || !flush_pending_settings(card, sd_library, pending_settings)
                 || !frontlight.flush(card)
             {
                 // The wifi task is blocked on this answer; a silent return
@@ -3524,10 +3625,14 @@ pub fn handle_storage_command(
             } else {
                 slog!("wifi: no saved network");
             }
-            book_build::load_custom_font_manifest(card, sd_library);
-            host.send(&LibraryEvent::CustomFont {
-                available: sd_library.custom_font_available(),
-            });
+            rescan_font_packs(
+                card,
+                host,
+                sd_library,
+                pending_settings,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+            );
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
             // Retire an active Custom TypeRelayout as soon as Custom disappears,
@@ -3579,10 +3684,32 @@ pub fn handle_storage_command(
             let stale_landing = sd_library
                 .stale_catalog_refresh_requested()
                 .then(|| stale_landing(sd_library));
-            book_build::load_custom_font_manifest(card, sd_library);
-            host.send(&LibraryEvent::CustomFont {
-                available: sd_library.custom_font_available(),
-            });
+            restore_or_flush_frontlight(card, host, frontlight);
+            // Before the packs are listed again: the owed page number means
+            // something only in the pack it was counted in. A refused write
+            // leaves the old list standing until the retry. A record that
+            // owes no place does not wait for its write.
+            let saved = flush_pending_progress_with_mode(
+                card,
+                sd_library,
+                pending_progress,
+                pending_progress_global_only,
+                last_progress_write,
+                pending_place,
+            );
+            if !saved && !*pending_progress_global_only {
+                slog!("sd: the reading position would not save; not listing over it");
+                catalog_refresh.refuse();
+                return;
+            }
+            rescan_font_packs(
+                card,
+                host,
+                sd_library,
+                pending_settings,
+                #[cfg(feature = "touch-ui")]
+                pending_place,
+            );
             #[cfg(feature = "touch-ui")]
             let epoch_before = sd_library.catalog_epoch();
             // Retire an active Custom TypeRelayout as soon as Custom disappears,
@@ -3598,20 +3725,17 @@ pub fn handle_storage_command(
                 background_build,
                 Some(epub_scratch),
             );
-            restore_or_flush_frontlight(card, host, frontlight);
             let arena = book_build::CatalogArenaState::capture(sd_library);
             let Some(scan) = scan_books_after_flush(
                 card,
                 sd_library,
                 pending_progress,
-                #[cfg(feature = "touch-ui")]
                 pending_progress_global_only,
                 last_progress_write,
                 pending_place,
                 catalog_refresh,
             ) else {
-                catalog_refresh.owed = true;
-                catalog_refresh.refusals = catalog_refresh.refusals.saturating_add(1);
+                catalog_refresh.refuse();
                 return;
             };
             // Restore the TOC window or reading section before any app or
@@ -3675,6 +3799,7 @@ pub fn handle_storage_command(
         } => {
             let storage_start = Instant::now();
             let latest_request_id = host.latest_reader_request_id();
+            settle_open_typeface(sd_library, &mut command);
             // The transaction's order lives in `OpenSequence` so a host test can
             // drive it against a card model that fails whichever write it likes;
             // this arm supplies a real card and reports back what it did.
@@ -3690,6 +3815,16 @@ pub fn handle_storage_command(
                 );
                 return;
             };
+            if open.is_extend()
+                && sd_library.layout_pack_lost()
+                && open.type_settings() == sd_library.type_settings()
+            {
+                // The page asked for was counted in a pack that has left its
+                // place. The app has yet to hear, and then opens the book
+                // again at the saved place.
+                slog!("storage: extend skipped; its font pack left its place");
+                return;
+            }
             // A Library pick crosses the app queue before returning as this
             // open. The catalog epoch fences the row; check the exact live
             // place and size again before a cache hit can bypass the EPUB.
@@ -3736,7 +3871,7 @@ pub fn handle_storage_command(
                 if prev.book_id == book_id
                     && catalog_epoch.is_none_or(|named| named == sd_library.catalog_epoch())
                     && type_settings.family == display::font::FontFamily::Custom
-                    && !sd_library.custom_font_available()
+                    && type_settings.pack >= sd_library.font_pack_count()
                 {
                     host.send_required(&LibraryEvent::BookOpenFailed {
                         book_id,
@@ -3789,16 +3924,14 @@ pub fn handle_storage_command(
             );
             loop {
                 match open.next() {
-                    OpenAction::CloseOutDeparting(previous) => {
+                    OpenAction::CloseOutDeparting(mut previous) => {
+                        settle_typeface(sd_library, &mut previous);
                         sd_library.set_image_mode(previous.image_mode);
                         let stored = close_out_departing_book_with_mode(
                             card,
                             sd_library,
                             pending_progress,
-                            #[cfg(feature = "touch-ui")]
                             pending_progress_global_only,
-                            #[cfg(not(feature = "touch-ui"))]
-                            &mut false,
                             last_progress_write,
                             pending_place,
                             previous,
@@ -3814,17 +3947,15 @@ pub fn handle_storage_command(
                         open.departing_stored(stored);
                     }
                     OpenAction::FlushPending => {
-                        let flushed = flush_pending_progress_with_mode(
-                            card,
-                            sd_library,
-                            pending_progress,
-                            #[cfg(feature = "touch-ui")]
-                            pending_progress_global_only,
-                            #[cfg(not(feature = "touch-ui"))]
-                            &mut false,
-                            last_progress_write,
-                            pending_place,
-                        ) && flush_pending_settings(card, pending_settings);
+                        let flushed =
+                            flush_pending_progress_with_mode(
+                                card,
+                                sd_library,
+                                pending_progress,
+                                pending_progress_global_only,
+                                last_progress_write,
+                                pending_place,
+                            ) && flush_pending_settings(card, sd_library, pending_settings);
                         if !flushed {
                             slog!(
                                 "storage: book open {:?} book_id={} pending_flush_failed",
@@ -3920,7 +4051,7 @@ pub fn handle_storage_command(
                         // so the matching reader error replaces the loading plate.
                         // On success this also invalidates old page coverage
                         // before the RAM fast path.
-                        sd_library.set_layout(type_settings, portrait);
+                        book_build::adopt_layout(card, sd_library, type_settings, portrait);
                         let resolved = match resolved {
                             Ok(row) => row,
                             Err(fault) => {
@@ -4243,10 +4374,7 @@ pub fn handle_storage_command(
                         *pending_settings = None;
                         if stored {
                             *pending_progress = None;
-                            #[cfg(feature = "touch-ui")]
-                            {
-                                *pending_progress_global_only = false;
-                            }
+                            *pending_progress_global_only = false;
                             *last_progress_write = Some(Instant::now());
                         } else {
                             // Left owed rather than retried here: the book is
@@ -4482,7 +4610,9 @@ pub fn handle_storage_command(
                 });
                 return;
             }
-            sd_library.set_layout(type_settings, portrait);
+            let relaid = sd_library.layout_pack_lost()
+                || (sd_library.type_settings(), sd_library.portrait()) != (type_settings, portrait);
+            book_build::adopt_layout(card, sd_library, type_settings, portrait);
             let row = match crate::library_sd::load_reader_entry_checked(
                 card,
                 sd_library,
@@ -4500,6 +4630,22 @@ pub fn handle_storage_command(
                 }
             };
             let index = row as u16;
+            if relaid {
+                // A font pack rescan changed the typeface under the chapter
+                // list. The resident section table still counts pages in the
+                // old layout, so load the new layout's before the lookup.
+                let scratch = host.ensure_scratch(epub_scratch);
+                let outcome = book_build::build_or_load_book_cache(
+                    card,
+                    sd_library,
+                    index as usize,
+                    0,
+                    0,
+                    scratch,
+                    font_metrics,
+                );
+                apply_build_outcome(background_build, outcome, book_id);
+            }
             // Do not load the collapsed viewport here: it can be far from
             // the selected subsection. Keep the selected on-disk record in
             // the text arena before resolving its spine or page.
@@ -4531,10 +4677,7 @@ pub fn handle_storage_command(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -4926,10 +5069,7 @@ pub fn handle_storage_command(
                         card,
                         sd_library,
                         pending_progress,
-                        #[cfg(feature = "touch-ui")]
                         pending_progress_global_only,
-                        #[cfg(not(feature = "touch-ui"))]
-                        &mut false,
                         last_progress_write,
                         pending_place,
                     ) {
@@ -4985,33 +5125,34 @@ pub fn handle_storage_command(
             // records, including while boot restore or an open is in flight.
             frontlight.sync_values(card, brightness, warmth, true);
         }
-        StorageCommand::StoreSettings { state: settings } => {
+        StorageCommand::StoreSettings {
+            state: mut settings,
+        } => {
+            settle_typeface(sd_library, &mut settings);
             sd_library.set_image_mode(settings.image_mode);
             if let Some(mut pending) = *pending_progress {
-                book_build::apply_global_settings(&mut pending, settings);
+                book_build::apply_global_settings(&mut pending, sd_library, settings);
                 *pending_progress = Some(pending);
                 *pending_settings = None;
                 let _ = flush_pending_progress_with_mode(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 );
-            } else if book_build::store_global_settings(card, settings) {
+            } else if book_build::store_global_settings(card, sd_library, settings) {
                 *pending_settings = None;
             } else {
                 *pending_settings = Some(settings);
             }
         }
         StorageCommand::StoreProgress {
-            state: persisted,
+            state: mut persisted,
             catalog_epoch,
         } => {
+            settle_typeface(sd_library, &mut persisted);
             if let Some(named) = catalog_epoch {
                 if named != sd_library.catalog_epoch() {
                     slog!(
@@ -5068,10 +5209,7 @@ pub fn handle_storage_command(
                     card,
                     sd_library,
                     pending_progress,
-                    #[cfg(feature = "touch-ui")]
                     pending_progress_global_only,
-                    #[cfg(not(feature = "touch-ui"))]
-                    &mut false,
                     last_progress_write,
                     pending_place,
                 )
@@ -5087,13 +5225,10 @@ pub fn handle_storage_command(
                     if pending.book_id == record.book_id && !older_held {
                         // Preserve an earlier confirmed save, not a provisional
                         // page the hold protects. Carry global settings forward.
-                        book_build::apply_global_settings(&mut pending, persisted);
+                        book_build::apply_global_settings(&mut pending, sd_library, persisted);
                         *pending_progress = Some(pending);
                         *pending_settings = None;
-                        #[cfg(feature = "touch-ui")]
                         let global_only = *pending_progress_global_only;
-                        #[cfg(not(feature = "touch-ui"))]
-                        let global_only = false;
                         if context_changed || due {
                             // This is an older confirmed record, not a new
                             // navigation. Leave the current hold intact.
@@ -5104,10 +5239,7 @@ pub fn handle_storage_command(
                             };
                             if stored {
                                 *pending_progress = None;
-                                #[cfg(feature = "touch-ui")]
-                                {
-                                    *pending_progress_global_only = false;
-                                }
+                                *pending_progress_global_only = false;
                                 *last_progress_write = Some(Instant::now());
                             }
                         }
@@ -5124,17 +5256,11 @@ pub fn handle_storage_command(
                 let stored = book_build::store_app_state(card, sd_library, record, may_replace);
                 if stored {
                     *pending_progress = None;
-                    #[cfg(feature = "touch-ui")]
-                    {
-                        *pending_progress_global_only = false;
-                    }
+                    *pending_progress_global_only = false;
                     *last_progress_write = Some(Instant::now());
                 } else {
                     *pending_progress = Some(record);
-                    #[cfg(feature = "touch-ui")]
-                    {
-                        *pending_progress_global_only = false;
-                    }
+                    *pending_progress_global_only = sd_library.layout_pack_lost();
                 }
                 bench_log!(
                     "bench: storage_progress action=write ok={} book_id={} page={} elapsed_ms={} t_ms={}",
@@ -5146,10 +5272,7 @@ pub fn handle_storage_command(
                 );
             } else {
                 *pending_progress = Some(record);
-                #[cfg(feature = "touch-ui")]
-                {
-                    *pending_progress_global_only = false;
-                }
+                *pending_progress_global_only = sd_library.layout_pack_lost();
                 bench_log!(
                     "bench: storage_progress action=coalesce book_id={} page={} t_ms={}",
                     record.book_id,
@@ -5297,6 +5420,7 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
     } else {
         state.chapter
     };
+    let (font_family, font_pack) = book_build::typeface_for_record(library, state.font_family);
     AppStateRecord {
         book_id: state.book_id,
         chapter,
@@ -5307,7 +5431,7 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
         font_size: state.font_size,
         line_spacing: state.line_spacing,
         font_weight: state.font_weight,
-        font_family: state.font_family,
+        font_family,
         front_buttons: state.front_buttons,
         alignment: proto::nvm::pack_clock_format(
             proto::nvm::pack_margins(
@@ -5318,6 +5442,7 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
         ),
         source_hash,
         source_size,
+        font_pack,
         // Freshly derived from the active entry, so always the current
         // interpretation; the flag exists for records read back from the
         // card.
@@ -5359,7 +5484,7 @@ pub fn book_position(
 
 /// The saved settings alone, for a restore that has no book to name. Sent
 /// even then, or the next save writes the defaults over them.
-fn settings_restored(record: &AppStateRecord) -> LibraryEvent {
+fn settings_restored(library: &ReaderStore, record: &AppStateRecord) -> LibraryEvent {
     let (alignment, image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
     LibraryEvent::SettingsRestored {
         reading_orientation: record.reading_orientation,
@@ -5367,7 +5492,7 @@ fn settings_restored(record: &AppStateRecord) -> LibraryEvent {
         font_size: record.font_size,
         line_spacing: record.line_spacing,
         font_weight: record.font_weight,
-        font_family: record.font_family,
+        font_family: book_build::typeface_of_record(library, record),
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
@@ -5428,6 +5553,7 @@ pub fn restore_saved_state(
         slog!("restore: no usable durable state");
         return;
     };
+    book_build::hold_unlisted_font_pack(library, &record);
     let (_, restored_image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
     // The settings are still owed after the scan. A scan that emptied the
     // catalog has no book to name, and a book the reader opened meanwhile is
@@ -5435,7 +5561,7 @@ pub fn restore_saved_state(
     if after_scan && (library.catalog_is_empty() || library.loaded_book_snapshot().is_some()) {
         *state_restored = StateRestore::Missed;
         library.set_image_mode(restored_image_mode);
-        host.send_required(&settings_restored(&record));
+        host.send_required(&settings_restored(library, &record));
         return;
     }
     let Some(index) = crate::library_sd::find_index_by_identity(
@@ -5453,7 +5579,7 @@ pub fn restore_saved_state(
         // Send the settings even without the book, or the next save writes
         // the defaults over them.
         library.set_image_mode(restored_image_mode);
-        host.send_required(&settings_restored(&record));
+        host.send_required(&settings_restored(library, &record));
         return;
     };
     // Stage the restored book's catalog entry so the position, colophon, and
@@ -5487,7 +5613,7 @@ pub fn restore_saved_state(
             );
             *state_restored = StateRestore::Missed;
             library.set_image_mode(restored_image_mode);
-            host.send_required(&settings_restored(&record));
+            host.send_required(&settings_restored(library, &record));
             return;
         }
         slog!(
@@ -5521,7 +5647,8 @@ pub fn restore_saved_state(
     book_build::load_chapter_title(card, usize::from(index), chapter, library);
     // The book's total page count, so the Home progress bar has a denominator
     // on wake before the book is opened (read from the cache index header).
-    let page_count = book_build::restore_book_page_count(card, usize::from(index), library);
+    let page_count =
+        book_build::restore_book_page_count(card, usize::from(index), library, &record);
     let (alignment, image_mode) = proto::nvm::unpack_alignment_and_image_mode(record.alignment);
     library.set_image_mode(image_mode);
     host.send_required(&LibraryEvent::Restored {
@@ -5535,7 +5662,7 @@ pub fn restore_saved_state(
         font_size: record.font_size,
         line_spacing: record.line_spacing,
         font_weight: record.font_weight,
-        font_family: record.font_family,
+        font_family: book_build::typeface_of_record(library, &record),
         front_buttons: record.front_buttons,
         alignment,
         image_mode,
@@ -5569,7 +5696,7 @@ fn scan_books_after_flush(
     card: &mut impl Card,
     sd_library: &mut ReaderStore,
     pending_progress: &mut Option<AppStateRecord>,
-    #[cfg(feature = "touch-ui")] pending_progress_global_only: &mut bool,
+    pending_progress_global_only: &mut bool,
     last_progress_write: &mut Option<Instant>,
     pending_place: &mut Option<PendingPlace>,
     catalog_refresh: &mut CatalogRefresh,
@@ -5578,10 +5705,7 @@ fn scan_books_after_flush(
         card,
         sd_library,
         pending_progress,
-        #[cfg(feature = "touch-ui")]
         pending_progress_global_only,
-        #[cfg(not(feature = "touch-ui"))]
-        &mut false,
         last_progress_write,
         pending_place,
     ) {
@@ -5748,12 +5872,13 @@ fn flush_pending_progress_with_mode(
 
 pub fn flush_pending_settings(
     card: &mut impl Card,
+    sd_library: &ReaderStore,
     pending_settings: &mut Option<PersistedAppState>,
 ) -> bool {
     let Some(settings) = *pending_settings else {
         return true;
     };
-    if book_build::store_global_settings(card, settings) {
+    if book_build::store_global_settings(card, sd_library, settings) {
         *pending_settings = None;
         true
     } else {
@@ -6063,7 +6188,6 @@ mod tests {
         let mut scratch = None;
         let mut sync_session = SyncSession::Idle;
         let mut pending_progress = None;
-        #[cfg(feature = "touch-ui")]
         let mut pending_progress_global_only = false;
         let mut pending_settings = None;
         let mut last_progress_write = None;
@@ -6090,7 +6214,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
@@ -6133,7 +6256,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,
@@ -6163,7 +6285,6 @@ mod tests {
             &mut scratch,
             &mut sync_session,
             &mut pending_progress,
-            #[cfg(feature = "touch-ui")]
             &mut pending_progress_global_only,
             &mut pending_settings,
             &mut last_progress_write,

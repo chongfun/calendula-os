@@ -95,7 +95,10 @@ click away.
 - **Lists by key on the X4 and X3**: press Previous or Next to move one row in
   Library or Contents. Hold either key to page through the list. Repeats
   stop at the first or last page
-- **Local Wi-Fi shelf** — upload, list, and delete books from your browser
+- **Local Wi-Fi shelf** — upload, list, and delete books from your browser;
+  scan the code on the Wireless screen or type the address under it. The
+  address is new each session, and nobody on the network can reach the shelf
+  without it
 - **Zero-config onboarding** — no stored credentials? the reader raises a
   WPA2 hotspot with a per-session password, captive portal, and QR code;
   nearby network names are listed strongest first without duplicates

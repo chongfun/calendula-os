@@ -401,13 +401,17 @@ fn render_request_inner(
         #[cfg(feature = "touch-ui")]
         custom_font_available: request.custom_font_available,
         #[cfg(feature = "touch-ui")]
+        font_pack: request.font_pack,
+        #[cfg(feature = "touch-ui")]
+        font_pack_count: request.font_pack_count,
+        #[cfg(feature = "touch-ui")]
         touch_library_in_folder: request.touch_library_in_folder,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: request.touch_viewport_start,
         #[cfg(feature = "touch-ui")]
         clock: request.clock,
         #[cfg(feature = "touch-ui")]
-        clock_draft: request.clock_draft,
+        clock_draft: request.clock_draft.minute_of_day(),
         #[cfg(feature = "touch-ui")]
         clock_format: request.clock_format,
     };
@@ -493,7 +497,7 @@ fn ui_sync_status(status: SyncStatus) -> UiSyncStatus {
         SyncStatus::Connecting => UiSyncStatus::Connecting,
         SyncStatus::Connected(ip) => UiSyncStatus::Connected(ip),
         SyncStatus::PortalUp(psk, ssid) => UiSyncStatus::PortalUp(psk, ssid),
-        SyncStatus::Serving(ip) => UiSyncStatus::Serving(ip),
+        SyncStatus::Serving(ip, token) => UiSyncStatus::Serving(ip, token),
         SyncStatus::CredentialsSaved => UiSyncStatus::CredentialsSaved,
         SyncStatus::Error(error) => UiSyncStatus::Error(sync_error_label(error)),
     }

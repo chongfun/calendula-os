@@ -1,5 +1,8 @@
 use crate::layout;
-use crate::store::{ReaderStore, MAX_BOOK_SECTIONS, MAX_SD_TOC_ITEMS, MAX_SD_TOC_TEXT_BYTES};
+use crate::store::{
+    FontPackEntry, FontPackFile, ReaderStore, MAX_BOOK_SECTIONS, MAX_FONT_PACKS, MAX_SD_TOC_ITEMS,
+    MAX_SD_TOC_TEXT_BYTES,
+};
 use core::ops::ControlFlow;
 use display::font::FontStyle;
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
@@ -20,7 +23,7 @@ use proto::cache::{
 };
 use proto::font_pack::{
     decode_font_pack_name, FontPackFaceRecord, FontPackHeader, FONT_PACK_DIR,
-    FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_FILE, FONT_PACK_HEADER_BYTES,
+    FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_HEADER_BYTES,
 };
 
 use proto::durable::{
@@ -217,6 +220,11 @@ where
 /// Write `payload` as the next generation of an A/B file pair, overwriting
 /// the *older* side so the newest survivor is never the one mid-write, then
 /// prove the write by re-reading it through the validating read path.
+///
+/// `earlier_len` is the payload length of a record earlier firmware left in
+/// the same pair, when it had another one. Such a record is still read until
+/// one of this length lands, so it is a survivor too: the write goes to the
+/// other side and numbers on from it.
 fn write_two_generation<
     D,
     T,
@@ -228,14 +236,19 @@ fn write_two_generation<
     names: [&str; 2],
     magic: [u8; 4],
     payload: &[u8],
+    earlier_len: Option<usize>,
 ) -> Result<(), ()>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let mut scratch = [0u8; DURABLE_MAX_BYTES];
-    let a = read_generation_file(directory, names[0], magic, &mut scratch[..payload.len()]);
-    let b = read_generation_file(directory, names[1], magic, &mut scratch[..payload.len()]);
+    let mut a = read_generation_file(directory, names[0], magic, &mut scratch[..payload.len()]);
+    let mut b = read_generation_file(directory, names[1], magic, &mut scratch[..payload.len()]);
+    if let (GenerationRead::Absent, GenerationRead::Absent, Some(len)) = (a, b, earlier_len) {
+        a = read_generation_file(directory, names[0], magic, &mut scratch[..len]);
+        b = read_generation_file(directory, names[1], magic, &mut scratch[..len]);
+    }
     // Whatever this write lands has to beat what the other side holds, and
     // only a side that read cleanly says what that is. One readable side sets
     // the number and the write goes to the other, overwriting it. With
@@ -272,14 +285,6 @@ where
     } else {
         Err(())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CustomFontManifest {
-    pub name: heapless::String<{ crate::store::MAX_CUSTOM_FONT_NAME }>,
-    pub identity: u64,
-    pub faces: [FontPackFaceRecord; crate::store::MAX_CUSTOM_FONT_FACES],
-    pub face_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,6 +501,7 @@ where
             position,
         }
         .encode(),
+        None,
     )
     .map_err(|_| PlaceDenied::Fault)
 }
@@ -921,6 +927,7 @@ where
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &encode_position(chapter, screen),
+        None,
     )
     .map_err(|_| ClaimDenied::Fault)
 }
@@ -1029,6 +1036,7 @@ where
         POSITION_GENERATIONS,
         POSITION_DURABLE_MAGIC,
         &encode_position(chapter, screen),
+        None,
     )
     .map_err(|_| ClaimDenied::Fault)?;
     Ok(true)
@@ -2838,6 +2846,7 @@ where
         STATE_GENERATIONS,
         STATE_DURABLE_MAGIC,
         &record.encode(),
+        Some(proto::nvm::AppStateRecord::V5_ENCODED_LEN),
     )
 }
 
@@ -2936,6 +2945,7 @@ where
         LIGHT_GENERATIONS,
         LIGHT_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 
@@ -2957,22 +2967,77 @@ where
 {
     let cache_root = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let mut bytes = [0u8; proto::nvm::AppStateRecord::ENCODED_LEN];
-    if read_two_generation(
-        &cache_root,
+    let (read, len) = read_state_generations(&cache_root, &mut bytes);
+    if read.found() {
+        return proto::nvm::AppStateRecord::decode(&bytes[..len]);
+    }
+    read_legacy_state_file(&cache_root, &mut bytes)
+}
+
+/// The newest STATEA/STATEB record and its length. A card last written
+/// before the record carried a font pack holds the shorter record, which is
+/// looked for only when no record of the current length could be read.
+fn read_state_generations<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    cache_root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    bytes: &mut [u8; proto::nvm::AppStateRecord::ENCODED_LEN],
+) -> (TwoGenerationRead, usize)
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let current = read_two_generation(cache_root, STATE_GENERATIONS, STATE_DURABLE_MAGIC, bytes);
+    if current.found() {
+        return (current, bytes.len());
+    }
+    let old = proto::nvm::AppStateRecord::V5_ENCODED_LEN;
+    let read = read_two_generation(
+        cache_root,
         STATE_GENERATIONS,
         STATE_DURABLE_MAGIC,
-        &mut bytes,
-    )
-    .found()
-    {
-        return proto::nvm::AppStateRecord::decode(&bytes);
-    }
+        &mut bytes[..old],
+    );
+    // A side refused above may hold a record of the current length, whatever
+    // it answers here: the shorter one is used, but not as the whole story.
+    let read = match (current, read) {
+        (TwoGenerationRead::Fault, TwoGenerationRead::Found { newest, .. }) => {
+            TwoGenerationRead::Found {
+                saw_both: false,
+                newest,
+            }
+        }
+        (TwoGenerationRead::Fault, _) => TwoGenerationRead::Fault,
+        (_, read) => read,
+    };
+    (read, old)
+}
+
+/// The record in the legacy `/READER/STATE.BIN`.
+fn read_legacy_state_file<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    cache_root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    bytes: &mut [u8; proto::nvm::AppStateRecord::ENCODED_LEN],
+) -> Option<proto::nvm::AppStateRecord>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
     let file = cache_root
         .open_file_in_dir(CACHE_STATE_FILE, Mode::ReadOnly)
         .ok()?;
-    // One read suffices for a 32-byte record; shorter V1/V2 files decode
-    // from their actual length.
-    let len = file.read(&mut bytes).ok()?;
+    // One read takes the longest record. Shorter files decode from their
+    // actual length.
+    let len = file.read(bytes).ok()?;
     proto::nvm::AppStateRecord::decode(&bytes[..len])
 }
 
@@ -2998,24 +3063,98 @@ where
         Err(_) => return Err(()),
     };
     let mut bytes = [0u8; proto::nvm::AppStateRecord::ENCODED_LEN];
-    match read_two_generation(
-        &cache_root,
-        STATE_GENERATIONS,
-        STATE_DURABLE_MAGIC,
-        &mut bytes,
-    ) {
-        TwoGenerationRead::Found { saw_both: true, .. } => {
-            Ok(proto::nvm::AppStateRecord::decode(&bytes))
+    match read_state_generations(&cache_root, &mut bytes) {
+        (TwoGenerationRead::Found { saw_both: true, .. }, len) => {
+            Ok(proto::nvm::AppStateRecord::decode(&bytes[..len]))
         }
-        TwoGenerationRead::Found {
-            saw_both: false, ..
-        }
-        | TwoGenerationRead::Fault => Err(()),
-        TwoGenerationRead::Absent => Ok(read_state_file(root)),
+        (
+            TwoGenerationRead::Found {
+                saw_both: false, ..
+            }
+            | TwoGenerationRead::Fault,
+            _,
+        ) => Err(()),
+        (TwoGenerationRead::Absent, _) => Ok(read_legacy_state_file(&cache_root, &mut bytes)),
     }
 }
 
-pub fn read_custom_font_manifest<
+/// The next pack files of one walk over the fonts folder: the
+/// [`MAX_FONT_PACKS`] lowest names above `after`, in order.
+#[derive(Default)]
+pub struct FontPackBatch {
+    after: Option<FontPackFile>,
+    files: heapless::Vec<FontPackFile, MAX_FONT_PACKS>,
+}
+
+impl FontPackBatch {
+    /// A walk for the names above `after`, or from the start.
+    pub fn after(after: Option<FontPackFile>) -> Self {
+        Self {
+            after,
+            files: heapless::Vec::new(),
+        }
+    }
+
+    /// Offer a file of the folder by its 8.3 name.
+    pub fn offer(&mut self, name: &str) {
+        let Some((base, extension)) = name.rsplit_once('.') else {
+            return;
+        };
+        if base.is_empty() || extension != proto::font_pack::FONT_PACK_EXTENSION {
+            return;
+        }
+        let Some(file) = FontPackFile::new(name) else {
+            return;
+        };
+        if self
+            .after
+            .is_some_and(|after| file.as_str() <= after.as_str())
+        {
+            return;
+        }
+        let at = self
+            .files
+            .iter()
+            .position(|held| held.as_str() >= file.as_str())
+            .unwrap_or(self.files.len());
+        if self.files.get(at) == Some(&file) {
+            return;
+        }
+        if self.files.is_full() {
+            if at == self.files.len() {
+                return;
+            }
+            self.files.pop();
+        }
+        let _ = self.files.insert(at, file);
+    }
+
+    pub fn files(&self) -> &[FontPackFile] {
+        &self.files
+    }
+
+    /// Whether the folder may hold more names above this batch's last.
+    pub fn is_full(&self) -> bool {
+        self.files.is_full()
+    }
+}
+
+/// What [`scan_font_packs`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontPackScan {
+    pub count: usize,
+    /// The card would not read the header of a file, which was passed over.
+    pub unread: bool,
+}
+
+/// List the font packs on the card into `packs`, in file name order. Only
+/// each file's header is read. A file that is not a whole pack is passed
+/// over, and so is a second copy of a pack. `Err` when the card would not
+/// say what the folder holds, which is not the same as holding no packs.
+/// Each walk of the folder takes the next names in order, so files that are
+/// not packs, such as the sidecars a Mac leaves, cost walks but hide nothing.
+#[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.
+pub fn scan_font_packs<
     D,
     T,
     const MAX_DIRS: usize,
@@ -3023,26 +3162,242 @@ pub fn read_custom_font_manifest<
     const MAX_VOLUMES: usize,
 >(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
-) -> Option<CustomFontManifest>
+    packs: &mut [FontPackEntry; MAX_FONT_PACKS],
+) -> Result<FontPackScan, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    use core::fmt::Write;
+    use embedded_sdmmc::Error::{NotFound, OpenedFileAsDir};
+    let mut scan = FontPackScan {
+        count: 0,
+        unread: false,
+    };
+    let cache_root = match root.open_dir(CACHE_ROOT_DIR) {
+        Ok(dir) => dir,
+        Err(NotFound | OpenedFileAsDir) => return Ok(scan),
+        Err(_) => return Err(()),
+    };
+    let fonts = match cache_root.open_dir(FONT_PACK_DIR) {
+        Ok(dir) => dir,
+        Err(NotFound | OpenedFileAsDir) => return Ok(scan),
+        Err(_) => return Err(()),
+    };
+    let mut after = None;
+    loop {
+        let mut batch = FontPackBatch::after(after);
+        let walked = fonts.iterate_dir(|entry| {
+            if !entry.attributes.is_directory() {
+                let mut name = String::<SHORT_NAME_BYTES>::new();
+                if write!(name, "{}", entry.name).is_ok() {
+                    batch.offer(name.as_str());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if walked.is_err() {
+            return Err(());
+        }
+        for file in batch.files() {
+            let header = match read_font_pack_header(&fonts, file.as_str()) {
+                Ok(Some(header)) => header,
+                Ok(None) => continue,
+                Err(()) => {
+                    scan.unread = true;
+                    continue;
+                }
+            };
+            if header.identity == 0
+                || packs[..scan.count]
+                    .iter()
+                    .any(|known| known.identity == header.identity)
+            {
+                continue;
+            }
+            packs[scan.count] = FontPackEntry {
+                identity: header.identity,
+                file: *file,
+            };
+            scan.count += 1;
+            if scan.count == packs.len() {
+                return Ok(scan);
+            }
+        }
+        if !batch.is_full() {
+            break;
+        }
+        after = batch.files().last().copied();
+    }
+    Ok(scan)
+}
+
+/// The header of a pack file, when the file is as long as it says. `Err`
+/// when the card would not read it.
+fn read_font_pack_header<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    fonts: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    name: &str,
+) -> Result<Option<FontPackHeader>, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = fonts
+        .open_file_in_dir(name, Mode::ReadOnly)
+        .map_err(|_| ())?;
+    read_open_font_pack_header(&file)
+}
+
+fn read_open_font_pack_header<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> Result<Option<FontPackHeader>, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
+    if file.read(&mut header_bytes).map_err(|_| ())? != FONT_PACK_HEADER_BYTES {
+        return Ok(None);
+    }
+    Ok(FontPackHeader::decode(&header_bytes)
+        .ok()
+        .filter(|header| file.length() == header.total_len))
+}
+
+/// Make the faces of the layout's pack resident, when the layout is set in
+/// a pack whose faces the store does not hold. False when they are wanted
+/// and cannot be read.
+pub fn load_layout_font_pack<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    library: &mut ReaderStore,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Some(pack) = library.custom_font_faces_wanted() else {
+        return true;
+    };
+    let Some(entry) = library.font_pack_entry(pack) else {
+        return false;
+    };
+    let mut faces = [FontPackFaceRecord::EMPTY; crate::store::MAX_CUSTOM_FONT_FACES];
+    match read_font_pack_faces(root, entry.file.as_str(), entry.identity, &mut faces) {
+        Some(count) => {
+            library.set_font_pack_faces(entry.identity, &faces[..count]);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Make the display name of the pack at `pack` the resident name. A pack
+/// whose name cannot be read is given an empty one.
+pub fn load_font_pack_name<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    library: &mut ReaderStore,
+    pack: u8,
+) where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    if library.font_pack_name_is_for(pack) {
+        return;
+    }
+    let Some(entry) = library.font_pack_entry(pack) else {
+        return;
+    };
+    let name = read_font_pack_name(root, entry.file.as_str(), entry.identity);
+    library.set_font_pack_name(pack, name.as_ref().map_or("", |name| name.as_str()));
+}
+
+/// One face record of the open pack `file`, which must still be the pack
+/// `identity`. The faces resident for the layout are left alone.
+pub fn read_font_pack_face<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    file: &File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    identity: u64,
+    size_px: u8,
+    style: u8,
+) -> Option<FontPackFaceRecord>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let header = read_open_font_pack_header(file).ok()??;
+    if header.identity != identity {
+        return None;
+    }
+    file.seek_from_start(header.face_table_offset).ok()?;
+    let mut bytes = [0u8; FONT_PACK_FACE_RECORD_BYTES];
+    for _ in 0..usize::from(header.face_count).min(crate::store::MAX_CUSTOM_FONT_FACES) {
+        if file.read(&mut bytes).ok()? != FONT_PACK_FACE_RECORD_BYTES {
+            return None;
+        }
+        let face = FontPackFaceRecord::decode(&bytes).ok()?;
+        if face.size_px == size_px && face.style == style {
+            return Some(face);
+        }
+    }
+    None
+}
+
+/// The face records of the pack in `name`, into `faces`, and how many. The
+/// file must still be the pack `identity`: a card can be changed under a
+/// list that was read earlier.
+fn read_font_pack_faces<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    name: &str,
+    identity: u64,
+    faces: &mut [FontPackFaceRecord; crate::store::MAX_CUSTOM_FONT_FACES],
+) -> Option<usize>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
     let cache_root = root.open_dir(CACHE_ROOT_DIR).ok()?;
     let fonts = cache_root.open_dir(FONT_PACK_DIR).ok()?;
-    let file = fonts
-        .open_file_in_dir(FONT_PACK_FILE, Mode::ReadOnly)
-        .ok()?;
-    let mut header_bytes = [0u8; FONT_PACK_HEADER_BYTES];
-    if file.read(&mut header_bytes).ok()? != FONT_PACK_HEADER_BYTES {
+    let file = fonts.open_file_in_dir(name, Mode::ReadOnly).ok()?;
+    let header = read_open_font_pack_header(&file).ok()??;
+    if header.identity != identity {
         return None;
     }
-    let header = FontPackHeader::decode(&header_bytes).ok()?;
-    if file.length() != header.total_len {
-        return None;
-    }
-    let face_count = usize::from(header.face_count).min(crate::store::MAX_CUSTOM_FONT_FACES);
-    let mut faces = [FontPackFaceRecord::EMPTY; crate::store::MAX_CUSTOM_FONT_FACES];
+    let face_count = usize::from(header.face_count).min(faces.len());
     file.seek_from_start(header.face_table_offset).ok()?;
     let mut face_bytes = [0u8; FONT_PACK_FACE_RECORD_BYTES];
     for face in faces.iter_mut().take(face_count) {
@@ -3051,19 +3406,40 @@ where
         }
         *face = FontPackFaceRecord::decode(&face_bytes).ok()?;
     }
+    Some(face_count)
+}
+
+/// The display name stored in the pack in `name`, when the file is still
+/// the pack `identity`.
+fn read_font_pack_name<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    name: &str,
+    identity: u64,
+) -> Option<heapless::String<{ crate::store::MAX_CUSTOM_FONT_NAME }>>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let cache_root = root.open_dir(CACHE_ROOT_DIR).ok()?;
+    let fonts = cache_root.open_dir(FONT_PACK_DIR).ok()?;
+    let file = fonts.open_file_in_dir(name, Mode::ReadOnly).ok()?;
+    let header = read_open_font_pack_header(&file).ok()??;
+    if header.identity != identity {
+        return None;
+    }
     file.seek_from_start(header.name_offset).ok()?;
     let mut name_bytes = [0u8; proto::font_pack::FONT_PACK_MAX_NAME_BYTES];
     let name_len = header.name_len as usize;
-    if file.read(&mut name_bytes[..name_len]).ok()? != name_len {
+    if file.read(name_bytes.get_mut(..name_len)?).ok()? != name_len {
         return None;
     }
-    let name = decode_font_pack_name(header, &name_bytes[..name_len]).ok()?;
-    Some(CustomFontManifest {
-        name,
-        identity: header.identity,
-        faces,
-        face_count,
-    })
+    decode_font_pack_name(header, &name_bytes[..name_len]).ok()
 }
 
 const WIFI_FILE: &str = "WIFI.BIN";
@@ -3098,6 +3474,7 @@ where
         WIFI_GENERATIONS,
         WIFI_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 
@@ -3163,6 +3540,7 @@ where
         WIFI_HINT_GENERATIONS,
         WIFI_HINT_DURABLE_MAGIC,
         &record.encode(),
+        None,
     )
 }
 
@@ -3243,7 +3621,7 @@ pub fn read_v2_book_total_pages<
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     owner: &proto::cache::CacheOwner<'_>,
     source_identity: (u32, u32),
-    library: &ReaderStore,
+    custom_font_identity: u64,
 ) -> u32
 where
     D: embedded_sdmmc::BlockDevice,
@@ -3251,8 +3629,7 @@ where
 {
     match read_v2_book_pagination(root, owner, source_identity) {
         Some(index)
-            if index.complete
-                && index.layout.custom_font_identity == library.custom_font_identity() =>
+            if index.complete && index.layout.custom_font_identity == custom_font_identity =>
         {
             index.total_pages
         }
@@ -7495,6 +7872,61 @@ fn display_style_for_proto_style(style: proto::text::FontStyle) -> FontStyle {
 mod tests {
     extern crate std;
     use super::*;
+
+    fn batch_of(after: Option<&str>, names: &[&str]) -> std::vec::Vec<std::string::String> {
+        let mut batch = FontPackBatch::after(after.and_then(FontPackFile::new));
+        for name in names {
+            batch.offer(name);
+        }
+        batch
+            .files()
+            .iter()
+            .map(|file| std::string::String::from(file.as_str()))
+            .collect()
+    }
+
+    /// A walk keeps the pack files of the folder in name order, whatever
+    /// order the folder gives them in, and nothing that is not named as one.
+    #[test]
+    fn a_font_folder_walk_keeps_pack_files_in_name_order() {
+        assert_eq!(
+            batch_of(
+                None,
+                &[
+                    "ZEBRA.FNT",
+                    "NOTES.TXT",
+                    "ALPHA.FNT",
+                    "FNT",
+                    ".FNT",
+                    "CUSTOM.FNT",
+                    "ALPHA.FNT",
+                    "LOWER.fnt",
+                    "MUCHTOOLONG.FNT",
+                ]
+            ),
+            ["ALPHA.FNT", "CUSTOM.FNT", "ZEBRA.FNT"]
+        );
+    }
+
+    /// A full walk holds the lowest names, and the next walk takes up after
+    /// its last, so a folder of any size is covered eight names at a time.
+    #[test]
+    fn a_font_folder_walk_takes_eight_names_and_the_next_goes_on() {
+        let names: std::vec::Vec<std::string::String> = (0..20)
+            .rev()
+            .map(|at| std::format!("P{at:02}.FNT"))
+            .collect();
+        let names: std::vec::Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+        let first = batch_of(None, &names);
+        assert_eq!(first.len(), MAX_FONT_PACKS);
+        assert_eq!(first[0], "P00.FNT");
+        assert_eq!(first[7], "P07.FNT");
+        let second = batch_of(Some("P07.FNT"), &names);
+        assert_eq!(second[0], "P08.FNT");
+        assert_eq!(second[7], "P15.FNT");
+        let last = batch_of(Some("P15.FNT"), &names);
+        assert_eq!(last, ["P16.FNT", "P17.FNT", "P18.FNT", "P19.FNT"]);
+    }
 
     #[test]
     fn staged_writes_fill_sectors_across_records_and_bulk_text() {

@@ -4,7 +4,7 @@
 pub use app_core::LibraryMenu;
 #[cfg(feature = "touch-ui")]
 pub use app_core::{ClockFormat, UiInputModel, WallClock};
-use app_core::{PortalPsk, PortalSsid};
+use app_core::{PortalPsk, PortalSsid, ShelfToken};
 
 pub mod app_render;
 pub mod custom_font;
@@ -17,7 +17,6 @@ pub mod hit_map {
 pub mod icons;
 pub mod join_qr;
 pub mod layout;
-pub mod qr_generated;
 pub mod reading;
 pub mod render;
 #[cfg(feature = "touch-ui")]
@@ -70,7 +69,7 @@ pub enum UiSyncStatus {
     /// rather than raw bytes so its redacted `Debug` keeps the live
     /// password out of any formatted UI state.
     PortalUp(PortalPsk, PortalSsid),
-    Serving([u8; 4]),
+    Serving([u8; 4], ShelfToken),
     CredentialsSaved,
     Error(&'static str),
 }
@@ -230,6 +229,12 @@ pub struct UiShell<'a> {
     pub touch_home_continue: app_core::TouchHomeContinue,
     #[cfg(feature = "touch-ui")]
     pub custom_font_available: bool,
+    /// Which SD font pack `font_family` names under `Custom`, and how many
+    /// the Typeface control steps through.
+    #[cfg(feature = "touch-ui")]
+    pub font_pack: u8,
+    #[cfg(feature = "touch-ui")]
+    pub font_pack_count: u8,
     #[cfg(feature = "touch-ui")]
     pub touch_library_in_folder: bool,
     #[cfg(feature = "touch-ui")]
@@ -305,6 +310,10 @@ mod tests {
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
             custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            font_pack: 0,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: 0,
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]

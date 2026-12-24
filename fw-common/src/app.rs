@@ -1790,6 +1790,11 @@ fn fold_library_event_with_relayout(
 ) -> bool {
     #[cfg(feature = "touch-ui")]
     sync_dismissed_type_relayout(state, type_relayout);
+    if let (crate::LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
+        (event, open_rollback.as_mut())
+    {
+        rollback.font_packs_rescanned(*kept);
+    }
     if let crate::LibraryEvent::BookOpenFailed {
         book_id,
         catalog_mismatch,
@@ -2004,7 +2009,12 @@ fn fold_library_event_with_relayout(
         #[cfg(not(feature = "touch-ui"))]
         let hold_repaint = false;
         let _ = answered_hold_kind;
-        hold_repaint || library_event_affects_view(state, &folded, event)
+        // An open in flight keeps its own way back, so only a settled page
+        // is set again here.
+        let typeface_lost = opening_book.is_none()
+            && matches!(event, crate::LibraryEvent::CustomFont { .. })
+            && app_core::reading_typeface_lost(state, &folded);
+        hold_repaint || typeface_lost || library_event_affects_view(state, &folded, event)
     };
     *state = folded;
     publish_library_browse(state);
@@ -2051,6 +2061,7 @@ async fn handle_library_event(
     // lands, and the rollback it keeps is what puts the reader back if the
     // command is refused.
     let before = *state;
+    let answered = app_core::open_answered_by(event, *opening_book, *opening_request_tag);
     #[cfg(feature = "touch-ui")]
     let matched_jump = *open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
         && app_core::open_answered_by(event, *opening_book, *opening_request_tag);
@@ -2104,7 +2115,13 @@ async fn handle_library_event(
             publish_library_browse(state);
         }
     }
-    if !repaint {
+    let request_id = peek_reader_request_id();
+    // A relayout's provisional answer leaves `opening_book` set. The final
+    // answer decides whether to reopen.
+    let reopen = (answered && opening_book.is_none())
+        .then(|| app_core::reopen_after_lost_typeface(event, state, request_id))
+        .flatten();
+    if !repaint && reopen.is_none() {
         lift_settled_open_gate(
             *rendering,
             *opening_book,
@@ -2135,10 +2152,13 @@ async fn handle_library_event(
             selection: before.selection,
             ..*state
         }
+    } else if reopen.is_some() {
+        // The reader did not read the page that landed, so a refused reopen
+        // returns to the current state.
+        *state
     } else {
         before
     };
-    let request_id = peek_reader_request_id();
     // A rollback walks the state backwards, and the transition machinery reads
     // any book change as a switch whichever way it points. It would close out
     // the book that failed to open, writing the page the app was holding for
@@ -2150,7 +2170,9 @@ async fn handle_library_event(
         crate::LibraryEvent::BookOpenFailed { .. } | crate::LibraryEvent::BookOpenUnreadable { .. }
     ) || app_core::jump_recovery_reply(event)
         || scanned_invalidated_relayout;
-    let command = if rolled_back || matched_jump || matched_relayout {
+    let command = if reopen.is_some() {
+        reopen
+    } else if rolled_back || matched_jump || matched_relayout {
         None
     } else {
         storage_command_for_transition(&transition_before, state, request_id)
@@ -2194,7 +2216,9 @@ async fn handle_library_event(
     // the settled origin and let pending-place resolution own provisional
     // landings instead.
     #[cfg(feature = "touch-ui")]
-    let save_jump = matched_jump && app_core::jump_landing_progress_owed(jump_origin, state, event);
+    let save_jump = matched_jump
+        && reopen.is_none()
+        && app_core::jump_landing_progress_owed(jump_origin, state, event);
     #[cfg(not(feature = "touch-ui"))]
     let save_jump = false;
     if save_jump
@@ -3047,6 +3071,7 @@ fn dispatch_transition_storage(
             chapter,
             target_pages,
             type_settings,
+            font_list,
             portrait,
             previous,
             pointer,
@@ -3060,6 +3085,7 @@ fn dispatch_transition_storage(
             chapter,
             target_pages,
             type_settings,
+            font_list,
             portrait,
             previous,
             pointer,
@@ -5143,6 +5169,253 @@ mod frontlight_progress_tests {
         assert!(state.book_unreadable());
     }
 
+    /// When an open lands in a pack a rescan took away, the app opens the
+    /// book again in the typeface it went back to. The new open saves no page
+    /// on the way out, and the input gate stays shut.
+    #[test]
+    fn an_open_that_lands_in_a_lost_pack_is_opened_again() {
+        let _guard = crate::channels::test_global_lock();
+        while crate::STORAGE_COMMANDS.try_receive().is_ok() {}
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let literata = ReaderState::boot().type_settings();
+        let mut chosen = ReaderState::boot().apply_library_event(
+            ctx,
+            crate::LibraryEvent::CustomFont {
+                count: 1,
+                kept: 0,
+                list: 0,
+            },
+        );
+        chosen.view = AppView::Settings;
+        while chosen.type_settings().typeface() < 2 {
+            chosen = chosen.apply_input(ctx, InputEvent::button(Button::Confirm));
+        }
+        let custom = chosen.type_settings();
+        for (landed, reopens) in [(custom, true), (literata, false)] {
+            let mut state = ReaderState::boot();
+            state.view = AppView::Reading;
+            state.book_id = book_id;
+            state.sd_page_count = 12;
+            state.page = 4;
+            let portrait = app_core::is_portrait(state.orientation);
+            state.page_layout = Some(app_core::layout_stamp_for(custom, portrait));
+            let loaded = LibraryEvent::Loaded {
+                book_id,
+                pages: 15,
+                complete: true,
+                chapters: 1,
+                current_chapter: 0,
+                chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: None,
+                text_replaced: true,
+                request_tag: 7,
+                #[cfg(feature = "touch-ui")]
+                place_pending: false,
+                #[cfg(feature = "touch-ui")]
+                jump_landing: app_core::JumpLanding::Chosen,
+                layout_stamp: Some(app_core::LayoutStamp::for_settings(landed, portrait)),
+            };
+            let mut opening_book = Some(book_id);
+            let mut opening_request_tag = Some(7);
+            let mut open_hold_kind = Some(app_core::OpenHoldKind::OpenBook);
+            let mut open_rollback = None;
+            let mut suppress_input = true;
+            let mut rendering = true;
+            let mut parked = app_core::ParkedStorage::new();
+            #[cfg(feature = "touch-ui")]
+            let mut type_relayout = super::TypeRelayoutState::default();
+            let request_id = super::peek_reader_request_id();
+            {
+                let mut sleep_gate = super::AppSleepGate::new();
+                let mut next_page = super::NextPageOffer::new();
+                let (mut boot_pending, mut deadline) = (false, None);
+                let (mut render_pending, mut block_confirm) = (false, None);
+                let mut relayout_pending = false;
+                let mut fut = core::pin::pin!(super::handle_library_event(
+                    ctx,
+                    &mut state,
+                    &mut opening_book,
+                    &mut opening_request_tag,
+                    &mut open_hold_kind,
+                    &mut open_rollback,
+                    &mut boot_pending,
+                    false,
+                    false,
+                    &mut deadline,
+                    &mut rendering,
+                    &mut render_pending,
+                    &mut suppress_input,
+                    &mut block_confirm,
+                    &mut sleep_gate,
+                    &mut parked,
+                    &mut relayout_pending,
+                    &mut next_page,
+                    #[cfg(feature = "touch-ui")]
+                    false,
+                    #[cfg(feature = "touch-ui")]
+                    &mut type_relayout,
+                    &loaded,
+                ));
+                let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+                assert!(core::future::Future::poll(fut.as_mut(), &mut waker_cx).is_ready());
+            }
+            let sent = crate::STORAGE_COMMANDS.try_receive().ok();
+            if reopens {
+                assert!(
+                    matches!(
+                        sent,
+                        Some(StorageCommand::OpenBook {
+                            type_settings,
+                            resolve_place: true,
+                            previous: None,
+                            ..
+                        }) if type_settings == literata
+                    ),
+                    "{sent:?}"
+                );
+                assert_eq!(opening_book, Some(book_id));
+                assert_eq!(
+                    opening_request_tag,
+                    Some(app_core::loaded_request_tag(request_id))
+                );
+                assert!(suppress_input);
+            } else {
+                assert!(sent.is_none(), "{sent:?}");
+                assert_eq!(opening_book, None);
+            }
+        }
+    }
+
+    /// A rescan that takes the pack of the page being read owes the open
+    /// that sets the book again, and one that keeps it owes nothing.
+    #[test]
+    fn a_font_rescan_reopens_the_page_only_when_its_pack_is_lost() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let literata = ReaderState::boot().font_family;
+        for (kept, opening, repaints) in [
+            (0b01, false, false),
+            (0b10, false, true),
+            (0b10, true, false),
+        ] {
+            let mut state = ReaderState::boot().apply_library_event(
+                ctx,
+                crate::LibraryEvent::CustomFont {
+                    count: 2,
+                    kept: 0,
+                    list: 0,
+                },
+            );
+            while state.font_family == literata || state.type_settings().typeface() < 2 {
+                state.view = AppView::Settings;
+                state.selection = 0;
+                state = state.apply_input(ctx, InputEvent::button(Button::Confirm));
+            }
+            state.view = AppView::Reading;
+            state.book_id = book_id;
+            state.sd_page_count = 12;
+            state.page = 4;
+            state.stamp_page_layout();
+            let before = state;
+            let repaint = super::fold_library_event(
+                ctx,
+                &mut state,
+                &mut opening.then_some(book_id),
+                &mut opening.then_some(7),
+                &mut opening.then_some(app_core::OpenHoldKind::OpenBook),
+                &mut None,
+                false,
+                &crate::LibraryEvent::CustomFont {
+                    count: 2,
+                    kept,
+                    list: 0,
+                },
+            );
+            assert_eq!(repaint, repaints, "{kept:#b} opening: {opening}");
+            if repaint {
+                assert_eq!(state.font_family, literata);
+                let owed = app_core::storage_command_for_transition(&before, &state, 9);
+                assert!(
+                    matches!(
+                        owed,
+                        Some(StorageCommand::OpenBook { type_settings, resolve_place: true, .. })
+                            if type_settings == state.type_settings()
+                    ),
+                    "{owed:?}"
+                );
+            }
+        }
+    }
+
+    /// A font rescan between a relayout's start and its refusal decides
+    /// whether going back finds the pack the reader was in.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_refused_relayout_goes_back_only_to_a_pack_the_rescan_kept() {
+        let ctx = ReducerContext::new(1, 3);
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        let literata = ReaderState::boot().font_family;
+        for (kept, stays) in [(0b10, true), (0b01, false)] {
+            let mut state =
+                ReaderState::boot().with_input_model(app_core::UiInputModel::TouchFirst);
+            state.view = AppView::Reading;
+            state.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
+            state.book_id = book_id;
+            state.sd_page_count = 12;
+            state.catalog_epoch = 2;
+            state.active_book_epoch = Some(2);
+            state.custom_font_available = true;
+            state.font_pack_count = 2;
+            state.stamp_page_layout();
+            state = state.apply_input(
+                ctx,
+                app_core::InputEvent::Touch {
+                    action: app_core::touch::UiAction::SetSetting {
+                        key: app_core::SettingKey::FontFamily,
+                        value: app_core::SettingValue::FontPack(1),
+                    },
+                    frame_epoch: 0,
+                },
+            );
+            let chosen = state.font_family;
+            assert_ne!(chosen, literata);
+            assert_eq!(state.font_pack, 1);
+
+            let mut opening_book = Some(book_id);
+            let mut opening_request_tag = Some(7u16);
+            let mut open_hold_kind = Some(app_core::OpenHoldKind::TypeRelayout);
+            let mut open_rollback = Some(state.open_rollback());
+            for event in [
+                crate::LibraryEvent::CustomFont {
+                    count: 3,
+                    kept,
+                    list: 0,
+                },
+                crate::LibraryEvent::BookOpenFailed {
+                    book_id,
+                    catalog_mismatch: false,
+                    catalog_epoch: None,
+                    request_tag: 7,
+                },
+            ] {
+                super::fold_library_event(
+                    ctx,
+                    &mut state,
+                    &mut opening_book,
+                    &mut opening_request_tag,
+                    &mut open_hold_kind,
+                    &mut open_rollback,
+                    false,
+                    &event,
+                );
+            }
+            let landed = if stays { (chosen, 1) } else { (literata, 0) };
+            assert_eq!((state.font_family, state.font_pack), landed, "{kept:#b}");
+        }
+    }
+
     #[cfg(feature = "touch-ui")]
     #[test]
     fn type_relayout_parked_promotion_rejection_unchanged_loaded_fail_unreadable_and_scanned_contracts(
@@ -5325,7 +5598,11 @@ mod frontlight_progress_tests {
         assert!(library_event_affects_view(
             &finished,
             &with_custom,
-            &crate::LibraryEvent::CustomFont { available: true }
+            &crate::LibraryEvent::CustomFont {
+                count: 1,
+                kept: 1,
+                list: 0
+            }
         ));
 
         // A queued Home after Loaded must bypass the open gate too. The
@@ -5703,7 +5980,11 @@ mod frontlight_progress_tests {
         let mut reader_relayout_pending = false;
         let mut next_page = super::NextPageOffer::new();
         let mut type_relayout = TypeRelayoutState::default();
-        let event = crate::LibraryEvent::CustomFont { available: false };
+        let event = crate::LibraryEvent::CustomFont {
+            count: 0,
+            kept: 0,
+            list: 0,
+        };
         let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
         {
             let mut fut = core::pin::pin!(super::handle_library_event(
@@ -5772,7 +6053,11 @@ mod frontlight_progress_tests {
         let mut relayout2 = false;
         let mut next2 = super::NextPageOffer::new();
         let mut tracker2 = TypeRelayoutState::default();
-        let avail_event = crate::LibraryEvent::CustomFont { available: true };
+        let avail_event = crate::LibraryEvent::CustomFont {
+            count: 1,
+            kept: 1,
+            list: 0,
+        };
         {
             let mut fut2 = core::pin::pin!(super::handle_library_event(
                 ctx,

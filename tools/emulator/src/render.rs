@@ -56,6 +56,7 @@ const DEMO_CHAPTERS: [UiTocItem<'static>; 4] = [
     },
 ];
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_request_with_hit_map(
     fb: &mut Framebuffer,
     state: &app_core::ReaderState,
@@ -63,13 +64,18 @@ pub fn render_request_with_hit_map(
     library_entries: &[(String, bool)],
     library_folder: &str,
     chapter_titles: &[String],
+    font_packs: &[String],
     hit_map: &mut HitMap,
 ) {
     let rows = library_rows(library_entries, state);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
-    let model = demo_model(state, request, &rows, library_folder, &sd_toc);
+    let mut model = demo_model(state, request, &rows, library_folder, &sd_toc);
+    // A scenario that names its font packs shows the selected one's name.
+    if let Some(name) = font_packs.get(usize::from(request.font_pack)) {
+        model.custom_font_name = name;
+    }
     render_shared_request(fb, request, &model, hit_map);
     if request.view == app_core::AppView::Reading
         && request.reading_overlay.is_touch_type_sheet()
@@ -365,6 +371,7 @@ mod tests {
             state.render_request(app_core::RenderKind::Page),
             &[(String::from("SD Book 1"), false)],
             "",
+            &[],
             &[],
             &mut hit_map,
         );

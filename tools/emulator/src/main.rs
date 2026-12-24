@@ -285,6 +285,8 @@ pub struct Emulator {
     library_entries: Vec<(String, bool)>,
     /// Optional chapter titles for SD book Contents rendering.
     chapter_titles: Vec<String>,
+    /// The display names of the scenario's SD font packs, in card order.
+    font_packs: Vec<String>,
     /// The folder being shown, empty at the library root.
     library_folder: String,
     /// The listing a folder was entered from, and the row it was entered on,
@@ -395,6 +397,7 @@ impl Emulator {
             _sd_root: sd_root,
             library_entries: Vec::new(),
             chapter_titles: Vec::new(),
+            font_packs: Vec::new(),
             library_folder: String::new(),
             library_parent: Vec::new(),
             library_root_counts: (0, 0),
@@ -449,6 +452,15 @@ impl Emulator {
 
     pub fn set_custom_font_available(&mut self, available: bool) {
         self.state.custom_font_available = available;
+    }
+
+    /// Give the card these SD font packs, named in card order. Names past
+    /// the most a card's list holds are left out, as the firmware does.
+    pub fn set_font_packs(&mut self, mut names: Vec<String>) {
+        names.truncate(usize::from(display::font::MAX_FONT_PACKS));
+        self.state.custom_font_available = !names.is_empty();
+        self.state.font_pack_count = names.len() as u8;
+        self.font_packs = names;
     }
 
     pub fn set_chapter_titles(&mut self, titles: Vec<String>) {
@@ -1449,6 +1461,7 @@ impl Emulator {
                     alignment: pending.rollback.alignment,
                     suppress_images: pending.rollback.image_mode == app_core::ImageMode::Suppress,
                     margins: pending.rollback.margins,
+                    pack: pending.rollback.font_pack,
                 };
                 let source_scale = Self::relayout_scale_num(
                     source_ts,
@@ -2185,6 +2198,7 @@ impl Emulator {
                 &self.library_entries,
                 &self.library_folder,
                 &self.chapter_titles,
+                &self.font_packs,
                 &mut self.displayed_hit_map,
             );
         }
@@ -2273,6 +2287,7 @@ fn storage_command_for_transition(
             chapter: next.chapter,
             target_pages: 5,
             type_settings: next.type_settings(),
+            font_list: next.persisted().font_list,
             portrait: app_core::is_portrait(next.orientation),
             previous: (previous.book_id != next.book_id).then(|| previous.persisted()),
             pointer: None,
@@ -3019,6 +3034,15 @@ impl eframe::App for EmulatorApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn font_packs_stop_at_the_firmwares_limit() {
+        let limit = usize::from(display::font::MAX_FONT_PACKS);
+        let mut emu = Emulator::boot(None);
+        emu.set_font_packs((0..=limit).map(|pack| format!("Pack {pack}")).collect());
+        assert_eq!(usize::from(emu.state.font_packs()), limit);
+        assert_eq!(emu.font_packs.len(), limit);
+    }
+
     #[cfg(feature = "device-x3")]
     #[test]
     fn x3_wake_clean_does_not_count_toward_periodic_page_cleans() {
@@ -3180,12 +3204,18 @@ mod tests {
         emu.input(Button::Previous);
         assert_eq!(emu.state.view, app_core::AppView::Wireless);
         emu.input(Button::Confirm);
-        emu.sync_event(app_core::SyncEvent::Serving([192, 168, 0, 233]));
+        emu.sync_event(app_core::SyncEvent::Serving(
+            [192, 168, 0, 233],
+            app_core::ShelfToken::DEMO,
+        ));
 
         emu.input(Button::Power);
         assert_eq!(emu.state.sync_status, app_core::SyncStatus::Idle);
         // Late events while asleep are dropped without panic or mutating status.
-        emu.sync_event(app_core::SyncEvent::Serving([192, 168, 0, 233]));
+        emu.sync_event(app_core::SyncEvent::Serving(
+            [192, 168, 0, 233],
+            app_core::ShelfToken::DEMO,
+        ));
         assert_eq!(emu.state.sync_status, app_core::SyncStatus::Idle);
 
         emu.input(Button::Power);
@@ -10729,6 +10759,7 @@ mod tests {
                 &emu.library_entries,
                 &emu.library_folder,
                 &emu.chapter_titles,
+                &emu.font_packs,
                 &mut hit_map,
             );
             assert_eq!(

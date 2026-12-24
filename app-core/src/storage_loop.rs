@@ -721,6 +721,7 @@ impl OpenSequence {
                 previous,
                 pointer,
                 catalog_epoch: _,
+                font_list: _,
                 resolve_place,
                 resume_at_start,
             } => (
@@ -796,6 +797,11 @@ impl OpenSequence {
         })
     }
 
+    /// The layout this transaction opens or extends the book in.
+    pub const fn type_settings(&self) -> TypeSettings {
+        self.type_settings
+    }
+
     /// Whether this transaction extends the currently open book.
     pub const fn is_extend(&self) -> bool {
         self.extend
@@ -858,12 +864,14 @@ impl OpenSequence {
             font_size: self.type_settings.size as u8,
             line_spacing: self.type_settings.spacing as u8,
             font_weight: self.type_settings.weight as u8,
-            font_family: self.type_settings.family as u8,
+            font_family: self.type_settings.typeface(),
             front_buttons: pointer.front_buttons,
             alignment: self.type_settings.alignment as u8,
             image_mode: pointer.image_mode,
             margins: self.type_settings.margins as u8,
             clock_format: pointer.clock_format,
+            // Storage writes this against the list it opened the book with.
+            font_list: 0,
             frontlight_available: pointer.frontlight_available,
             frontlight_brightness: pointer.frontlight_brightness,
             frontlight_warmth: pointer.frontlight_warmth,
@@ -1380,6 +1388,7 @@ mod tests {
         alignment: display::font::Alignment::Justified,
         suppress_images: false,
         margins: display::font::Margins::Narrow,
+        pack: 0,
     };
 
     fn persisted(book_id: u32, chapter: u16, screen: u32) -> PersistedAppState {
@@ -1399,6 +1408,7 @@ mod tests {
             image_mode: 0,
             margins: 0,
             clock_format: 0,
+            font_list: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_warmth: 0,
@@ -1421,6 +1431,7 @@ mod tests {
             catalog_epoch: None,
             target_pages: page,
             type_settings: SETTINGS,
+            font_list: 0,
             portrait: false,
             previous,
             pointer: previous.map(crate::PointerSettings::from_persisted),
@@ -1583,6 +1594,7 @@ mod tests {
             target_pages: 0,
             catalog_epoch: Some(catalog),
             type_settings: TypeSettings::default(),
+            font_list: 0,
             portrait: false,
             previous: None,
             pointer: None,
@@ -1796,6 +1808,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: false,
             previous: Some(previous),
             pointer: None,
@@ -1845,6 +1858,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: false,
             previous: Some(previous),
             pointer: None,
@@ -1909,6 +1923,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: true,
             previous: None,
             pointer: Some(pointer_settings),
@@ -1987,6 +2002,7 @@ mod tests {
             chapter: 0,
             target_pages: 0,
             type_settings: SETTINGS,
+            font_list: 0,
             portrait: false,
             previous: None,
             pointer: Some(crate::PointerSettings {
