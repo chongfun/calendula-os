@@ -4,10 +4,18 @@
 //! name is a convenience, so every failure here ends in serving without one.
 
 use app_core::ShelfName;
-use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::udp::{PacketMetadata, UdpMetadata, UdpSocket};
 use embassy_net::{IpAddress, Ipv4Address, Stack};
 use embassy_time::{with_deadline, with_timeout, Duration, Instant};
 use proto::mdns::{self, Target, MAX_REPLY, MULTICAST_IP, PORT};
+
+/// How long a multicast may take. With the link down nothing leaves the queue, and
+/// `claim` would wait on it while nobody listens for the reader's Exit.
+const MULTICAST_LIMIT: Duration = Duration::from_millis(250);
+/// Longer, because the asker's hardware address may have to be found first.
+/// When it is not, the stack holds the socket back for a second in all, so
+/// this leaves the next multicast time to go out within its own limit.
+const UNICAST_LIMIT: Duration = Duration::from_millis(900);
 
 /// Memory for the socket and one packet each way, split from a loaned buffer.
 pub struct MdnsBuffers {
@@ -106,7 +114,7 @@ impl Mdns<'_> {
     }
 
     /// Announce `name` and answer for it until the session ends.
-    pub async fn answer(self, name: ShelfName) -> ! {
+    pub async fn answer(mut self, name: ShelfName) -> ! {
         let mut label = [0u8; ShelfName::LEN];
         let label = name.write_into(&mut label);
         crate::runtime_log!("mdns: answering for {}.local", label);
@@ -143,24 +151,34 @@ impl Mdns<'_> {
                     self.multicast(reply.len).await;
                 }
                 Target::Unicast => {
-                    let _ = self
-                        .socket
-                        .send_to(&self.reply[..reply.len], from.endpoint)
+                    self.send(reply.len, from.endpoint.into(), UNICAST_LIMIT)
                         .await;
                 }
             }
         }
     }
 
-    /// Whether it was sent. Given up on after a moment. With the link down nothing leaves the
-    /// socket's queue, and `claim` would wait for room in it while nobody
-    /// listens for the reader's Exit.
-    async fn multicast(&self, len: usize) -> bool {
-        let group = (IpAddress::Ipv4(MULTICAST_IP.into()), PORT);
-        let send = self.socket.send_to(&self.reply[..len], group);
-        matches!(
-            with_timeout(Duration::from_millis(250), send).await,
-            Ok(Ok(()))
-        )
+    async fn multicast(&mut self, len: usize) -> bool {
+        let group = UdpMetadata::from((IpAddress::Ipv4(MULTICAST_IP.into()), PORT));
+        self.send(len, group, MULTICAST_LIMIT).await
+    }
+
+    /// Whether the reply left the socket's queue within `limit`. The queue
+    /// does not drop a datagram whose recipient cannot be found, and holds
+    /// everything after it, so giving up on one empties the queue.
+    async fn send(&mut self, len: usize, to: UdpMetadata, limit: Duration) -> bool {
+        let sent = with_timeout(limit, async {
+            let queued = self.socket.send_to(&self.reply[..len], to).await;
+            self.socket.flush().await;
+            queued.is_ok()
+        })
+        .await;
+        sent.unwrap_or_else(|_| {
+            self.socket.close();
+            if self.socket.bind(PORT).is_err() {
+                crate::runtime_log!("mdns: cannot bind again");
+            }
+            false
+        })
     }
 }

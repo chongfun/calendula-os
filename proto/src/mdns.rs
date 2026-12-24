@@ -30,6 +30,8 @@ const TTL_SECS: u32 = 120;
 const LEGACY_TTL_SECS: u32 = 10;
 /// Every encoded packet starts its one copy of the name here.
 const NAME_POINTER: [u8; 2] = [0xC0, HEADER as u8];
+/// An NSEC type bitmap: window 0, one byte long, with only A set.
+const ONLY_A: [u8; 3] = [0, 1, 0x40];
 const MAX_POINTER_JUMPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,9 +157,15 @@ pub fn handle_query(
     if address.is_none() && !only_v6 {
         return None;
     }
+    // A question that already lists the answer wants no reply (7.1).
+    let known = known_answers(packet, at, label, ip);
+    let give_address = address.is_some() && !known.address;
+    if !give_address && !(only_v6 && !known.only_v4) {
+        return None;
+    }
     // Asked only for an IPv6 address, the useful answer is that there is
     // none: without it a phone waits out its timeout before trying IPv4.
-    let len = encode_records(label, address.map(|_| ip), out)?;
+    let len = encode_records(label, give_address.then_some(ip), out)?;
     Some(Reply {
         len,
         target: if multicast {
@@ -166,6 +174,54 @@ pub fn handle_query(
             Target::Unicast
         },
     })
+}
+
+/// Which of our records the asker holds, with at least half their life left.
+#[derive(Default)]
+struct Known {
+    address: bool,
+    only_v4: bool,
+}
+
+/// Read the answers a question lists, which start at `at`. One that cannot be
+/// read ends the list, since a spare reply does less harm than a missing one.
+fn known_answers(packet: &[u8], mut at: usize, label: &str, ip: [u8; 4]) -> Known {
+    let mut known = Known::default();
+    for _ in 0..be16(packet, 6).unwrap_or(0) {
+        let Some(next) = known_answer(packet, at, label, ip, &mut known) else {
+            break;
+        };
+        at = next;
+    }
+    known
+}
+
+fn known_answer(
+    packet: &[u8],
+    at: usize,
+    label: &str,
+    ip: [u8; 4],
+    known: &mut Known,
+) -> Option<usize> {
+    let (ours, next) = match_name(packet, at, label)?;
+    let kind = be16(packet, next)?;
+    let class = be16(packet, next + 2)? & !CLASS_TOP_BIT;
+    let ttl = u32::from(be16(packet, next + 4)?) << 16 | u32::from(be16(packet, next + 6)?);
+    let data = next + 10;
+    let end = data + usize::from(be16(packet, next + 8)?);
+    let value = packet.get(data..end)?;
+    if ours && class == CLASS_IN && ttl >= TTL_SECS / 2 {
+        match kind {
+            TYPE_A => known.address |= value == ip,
+            // The next name may be compressed or spelled out.
+            TYPE_NSEC => {
+                known.only_v4 |= match_name(packet, data, label)
+                    .is_some_and(|(ours, bitmap)| ours && packet.get(bitmap..end) == Some(&ONLY_A))
+            }
+            _ => {}
+        }
+    }
+    Some(end)
 }
 
 /// The address record when there is one to give, then an NSEC record saying
@@ -180,8 +236,10 @@ fn encode_records(label: &str, ip: Option<[u8; 4]>, out: &mut [u8]) -> Option<us
         packet.record(TYPE_A, CLASS_IN | CLASS_TOP_BIT, TTL_SECS, &ip)?;
         packet.bytes(&NAME_POINTER)?;
     }
-    // The next name is itself, then a one-byte type bitmap with A set.
-    let only_a = [NAME_POINTER[0], NAME_POINTER[1], 0, 1, 0x40];
+    // The next name is itself.
+    let [high, low] = NAME_POINTER;
+    let [window, len, bits] = ONLY_A;
+    let only_a = [high, low, window, len, bits];
     packet.record(TYPE_NSEC, CLASS_IN | CLASS_TOP_BIT, TTL_SECS, &only_a)?;
     Some(packet.at)
 }
@@ -375,6 +433,61 @@ mod tests {
         );
         let (wire, _) = ask(&both, PORT).unwrap();
         assert!(wire.windows(4).any(|bytes| bytes == IP));
+    }
+
+    /// Resolvers repeat a question while they hold the answer, and list it.
+    #[test]
+    fn stays_quiet_when_the_asker_already_has_the_answer() {
+        let question = |kinds: &[u16], answers: &[(u16, u32, &[u8])]| {
+            let labels = ours();
+            let asked: Vec<_> = kinds.iter().map(|&k| (&labels[..], k, CLASS_IN)).collect();
+            let mut packet = query(0, &asked);
+            packet[7] = answers.len() as u8;
+            for (kind, ttl, data) in answers {
+                packet.extend([0xC0, 12]);
+                packet.extend(kind.to_be_bytes());
+                packet.extend(CLASS_IN.to_be_bytes());
+                packet.extend(ttl.to_be_bytes());
+                packet.extend((data.len() as u16).to_be_bytes());
+                packet.extend(*data);
+            }
+            packet
+        };
+        let nsec: &[u8] = &[0xC0, 12, 0, 1, 0x40];
+        let mut spelled_out = wire_name(&ours());
+        spelled_out.extend([0, 1, 0x40]);
+        let address = (TYPE_A, 60, &IP[..]);
+        for quiet in [
+            question(&[TYPE_A], &[address]),
+            question(&[TYPE_ANY], &[address]),
+            question(&[TYPE_AAAA], &[(TYPE_NSEC, 60, nsec)]),
+            question(&[TYPE_AAAA], &[(TYPE_NSEC, 60, &spelled_out)]),
+            question(&[TYPE_A, TYPE_AAAA], &[address, (TYPE_NSEC, 120, nsec)]),
+        ] {
+            assert_eq!(ask(&quiet, PORT), None);
+        }
+        // Nearly expired, another address, a name with an IPv6 address too,
+        // and an answer to something else.
+        for asked in [
+            question(&[TYPE_A], &[(TYPE_A, 59, &IP)]),
+            question(&[TYPE_A], &[(TYPE_A, 120, &[192, 168, 1, 43])]),
+            question(&[TYPE_A], &[(TYPE_NSEC, 120, nsec)]),
+            question(
+                &[TYPE_AAAA],
+                &[(TYPE_NSEC, 120, &[0xC0, 12, 0, 4, 0x40, 0, 0, 8])],
+            ),
+            question(&[TYPE_AAAA], &[address]),
+        ] {
+            assert!(ask(&asked, PORT).is_some());
+        }
+        // Holding the address leaves the other half to say.
+        let (wire, _) = ask(&question(&[TYPE_A, TYPE_AAAA], &[address]), PORT).unwrap();
+        assert!(!wire.windows(4).any(|bytes| bytes == IP));
+        // A list cut short is not taken as holding the answer.
+        let whole = question(&[TYPE_A], &[address]);
+        for cut in query(0, &[(&ours(), TYPE_A, CLASS_IN)]).len()..whole.len() {
+            assert!(ask(&whole[..cut], PORT).is_some(), "cut at {cut}");
+        }
     }
 
     #[test]
