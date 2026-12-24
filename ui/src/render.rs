@@ -2778,8 +2778,8 @@ fn render_wireless(
                 416,
             );
         }
-        UiSyncStatus::Serving(ip, token) => {
-            draw_shelf_address(fb, layout.heading_cx, 140, ip, token);
+        UiSyncStatus::Serving(address) => {
+            draw_shelf_address(fb, layout.heading_cx, 140, address);
         }
         UiSyncStatus::CredentialsSaved => {
             centered_note(fb, layout, "wi-fi saved");
@@ -2805,42 +2805,55 @@ fn render_wireless(
 
 /// Height of [`draw_shelf_address`] from `top` to its last baseline.
 #[cfg(feature = "touch-ui")]
-pub(crate) const SHELF_ADDRESS_HEIGHT: i16 = 244;
+pub(crate) const SHELF_ADDRESS_HEIGHT: i16 = 272;
 
-/// The shelf's address as a QR code, with the same address in text for
-/// anyone who cannot scan. The printed line includes the scheme, because a
-/// browser given a bare `ip/word` may search for it instead.
+/// The shelf's address as a QR code and in text. The text includes the
+/// scheme, because a browser may search for a bare `ip/word`. The code holds
+/// the IP address, because some phones do not look `.local` names up.
 pub(crate) fn draw_shelf_address(
     fb: &mut Framebuffer,
     cx: i16,
     top: i16,
-    ip: [u8; 4],
-    token: app_core::ShelfToken,
+    address: app_core::ShelfAddress,
 ) {
     const SCHEME: &str = "http://";
     let mut buf = [0u8; 32];
     let mut cursor = 0;
     push_str(&mut buf, &mut cursor, SCHEME);
-    push_ipv4(&mut buf, &mut cursor, ip);
+    push_ipv4(&mut buf, &mut cursor, address.ip);
     push_str(&mut buf, &mut cursor, "/");
-    push_str(&mut buf, &mut cursor, token.as_str());
+    push_str(&mut buf, &mut cursor, address.token.as_str());
     let url = text_in(&buf, cursor);
 
     let mut temp = [0u8; join_qr::BUFFER_LEN];
     let mut out = [0u8; join_qr::BUFFER_LEN];
-    let address = url.strip_prefix(SCHEME).unwrap_or(url);
-    if let Some(qr) = join_qr::encode_shelf_url(address, &mut temp, &mut out) {
+    let schemeless = url.strip_prefix(SCHEME).unwrap_or(url);
+    if let Some(qr) = join_qr::encode_shelf_url(schemeless, &mut temp, &mut out) {
         // At most 29 modules, so with its quiet zone the symbol ends 198 px
         // below `top`, clear of the address's ascenders.
         draw_qr(fb, &qr, cx, top, 6);
     }
     draw_text_centered(fb, literata(FontStyle::Regular), url, cx, top + 216);
+    let mut below = top + 244;
+    if let Some(name) = address.name {
+        let mut label = [0u8; app_core::ShelfName::LEN];
+        let mut buf = [0u8; 48];
+        let mut cursor = 0;
+        push_str(&mut buf, &mut cursor, "or ");
+        push_str(&mut buf, &mut cursor, SCHEME);
+        push_str(&mut buf, &mut cursor, name.write_into(&mut label));
+        push_str(&mut buf, &mut cursor, ".local/");
+        push_str(&mut buf, &mut cursor, address.token.as_str());
+        let small = literata_small(FontStyle::Regular);
+        draw_text_centered(fb, small, text_in(&buf, cursor), cx, below);
+        below += 28;
+    }
     draw_text_centered(
         fb,
         literata_small(FontStyle::Italic),
         "scan or type this address to add and remove books",
         cx,
-        top + 244,
+        below,
     );
 }
 

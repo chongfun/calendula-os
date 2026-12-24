@@ -3023,15 +3023,17 @@ fn render_wireless(
                 );
             }
         }
-        UiSyncStatus::Serving(ip, token) => {
+        UiSyncStatus::Serving(address) => {
             let top = if layout.portrait { 156 } else { 104 };
-            crate::render::draw_shelf_address(fb, layout.heading_cx, top, ip, token);
-            // Landscape centers the button in the space the footer leaves.
-            let gap = if layout.portrait { 24 } else { 10 };
-            let below = top + crate::render::SHELF_ADDRESS_HEIGHT + gap;
-            let rect = centered_button_rect(layout, below, 200);
-            draw_box_button(fb, rect, btn_font, "Done", true, false);
-            push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
+            crate::render::draw_shelf_address(fb, layout.heading_cx, top, address);
+            // Landscape has no room for a button between the address and the
+            // footer, whose Done does the same thing.
+            if layout.portrait {
+                let below = top + crate::render::SHELF_ADDRESS_HEIGHT + 16;
+                let rect = centered_button_rect(layout, below, 200);
+                draw_box_button(fb, rect, btn_font, "Done", true, false);
+                push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
+            }
         }
         UiSyncStatus::CredentialsSaved => {
             draw_text_centered(fb, body, "wi-fi saved", layout.heading_cx, note_y);
@@ -5246,7 +5248,7 @@ mod tests {
                 UiSyncStatus::Connecting,
                 UiSyncStatus::Connected([192, 168, 1, 20]),
                 UiSyncStatus::PortalUp(psk, ssid),
-                UiSyncStatus::Serving([255, 255, 255, 255], app_core::ShelfToken::DEMO),
+                UiSyncStatus::Serving(app_core::ShelfAddress::demo([255; 4])),
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error("radio failed"),
             ] {

@@ -98,7 +98,9 @@ click away.
 - **Local Wi-Fi shelf** — upload, list, and delete books from your browser;
   scan the code on the Wireless screen or type the address under it. The
   address is new each session, and nobody on the network can reach the shelf
-  without it
+  without it. If the screen also shows an address ending in `.local`, that one
+  works in place of the numbers on most networks. Another device can claim a
+  name, so on a network you share with strangers use the code or the numbers
 - **Zero-config onboarding** — no stored credentials? the reader raises a
   WPA2 hotspot with a per-session password, captive portal, and QR code;
   nearby network names are listed strongest first without duplicates

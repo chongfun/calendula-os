@@ -16,7 +16,7 @@ use crate::{
 use app_core::{SyncError, WifiCredentials};
 use embassy_executor::Spawner;
 use embassy_futures::join::join3;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either};
 use embassy_net::{
     Config as NetConfig, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
 };
@@ -29,6 +29,7 @@ use esp_radio::wifi::{
     sta::{ScanMethod, StationConfig},
     AuthenticationMethod, Config as WifiConfig, ControllerConfig, Interface, WifiController,
 };
+use fw_common::mdns::MdnsBuffers;
 use fw_common::wifi_server::{
     self, exit_after_uploads, mint_portal_psk, park_until_exit, persist_frontlight_before_exit,
     push_network_option, record_ap_hint, send_event, serve_captive_dhcp, serve_captive_dns,
@@ -64,9 +65,14 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(15);
 /// points at, so one string beacons, renders, and encodes -- the AP and the QR
 /// cannot drift.
 fn portal_ssid() -> app_core::PortalSsid {
+    app_core::PortalSsid::from_mac_tail(device_tail())
+}
+
+/// The part of the MAC that tells this reader from another.
+fn device_tail() -> [u8; 3] {
     let mac = esp_hal::efuse::base_mac_address();
     let bytes = mac.as_bytes();
-    app_core::PortalSsid::from_mac_tail([bytes[3], bytes[4], bytes[5]])
+    [bytes[3], bytes[4], bytes[5]]
 }
 
 /// Compile-time station credentials for the dev phase:
@@ -226,8 +232,25 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     let token = app_core::ShelfToken::DEMO;
     #[cfg(not(feature = "powercut-selftest"))]
     let token = wifi_server::mint_shelf_token(|| rng.random());
+    // Claim the name before drawing the screen, so the reader prints the
+    // address once, with a name that works.
+    let mut mdns_buffers = MdnsBuffers::split(http_b);
+    let mut mdns = mdns_buffers
+        .as_mut()
+        .and_then(|buffers| buffers.open(stack));
+    let name = match &mut mdns {
+        Some(mdns) => mdns.claim(device_tail()).await,
+        None => None,
+    };
+    let answer_name = async {
+        match mdns.zip(name) {
+            Some((mdns, name)) => mdns.answer(name).await,
+            None => core::future::pending().await,
+        }
+    };
     // Waits for room: no later event carries the token.
-    SYNC_EVENTS.send(SyncEvent::Serving(ip, token)).await;
+    let address = app_core::ShelfAddress { ip, token, name };
+    SYNC_EVENTS.send(SyncEvent::Serving(address)).await;
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,
@@ -245,7 +268,7 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         wifi_server::serve_uploads_with_routes(stack, buffers, token, hooks, PowercutRoutes);
     #[cfg(not(feature = "powercut-selftest"))]
     let server = wifi_server::serve_uploads(stack, buffers, token, hooks);
-    select(exit_after_uploads(reset_now), server).await;
+    select3(exit_after_uploads(reset_now), server, answer_name).await;
     unreachable!()
 }
 

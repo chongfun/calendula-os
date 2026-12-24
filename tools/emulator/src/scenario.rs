@@ -700,10 +700,9 @@ fn parse_sync_event(kind: &str, step: &Step) -> Result<SyncEvent, String> {
             app_core::PortalPsk::EMULATOR_DEMO,
             app_core::PortalSsid::EMULATOR_DEMO,
         )),
-        "Serving" | "serving" => Ok(SyncEvent::Serving(
+        "Serving" | "serving" => Ok(SyncEvent::Serving(app_core::ShelfAddress::demo(
             step.ip.unwrap_or([192, 168, 0, 233]),
-            app_core::ShelfToken::DEMO,
-        )),
+        ))),
         "NetworkSaved" | "network-saved" => Ok(SyncEvent::NetworkSaved(
             app_core::WifiSsid::new(step.ssid.as_deref().unwrap_or("HOME-WIFI"))
                 .ok_or_else(|| "bad ssid".to_string())?,

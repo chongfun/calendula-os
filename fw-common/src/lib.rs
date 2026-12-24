@@ -29,6 +29,7 @@ pub mod channels;
 #[cfg(feature = "touch-ui")]
 pub mod clock;
 pub mod log;
+pub mod mdns;
 pub mod pad;
 pub mod stage;
 #[cfg(feature = "touch-ui")]
