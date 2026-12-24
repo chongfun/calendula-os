@@ -524,6 +524,8 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         // starts a fresh session instead of feeding a writer that is gone.
         if UPLOAD_INTERRUPTS.try_take().is_some() {
             reclaim_upload_pipeline(&mut pool);
+            // The reclaim dropped the flag this request still needs.
+            upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
         }
         // Reborrow the pieces by index so the buffer stays usable for the
         // body bytes that arrived with the headers.
