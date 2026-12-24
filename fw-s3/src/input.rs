@@ -521,7 +521,8 @@ pub async fn run(hw: InputHardware) {
         runtime.poll_clock().await;
 
         if fence_requested {
-            // A clock write still being tried would not survive the sleep.
+            // Use up the held clock write's tries first. Deep sleep restarts
+            // the firmware and drops them.
             runtime.finish_clock_write().await;
             // A freshly pressed page button may not yet have reached the
             // second 15ms debounce sample. Check the raw levels immediately
