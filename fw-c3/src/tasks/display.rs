@@ -276,16 +276,35 @@ pub async fn run(
                     Either::Second(()) => (None, true, false),
                 }
             } else {
-                let event = select5(
-                    DISPLAY_COMMANDS.receive(),
-                    storage_command_while_free(owed_rescan.is_some()),
-                    place_held_library_event(),
-                    place_held_display_event(),
-                    owed_work_due(
-                        due,
-                        storage_task
-                            .background_attempts(sd_library, refresh_planner.last_request()),
+                let event = fw_common::display_idle_wait!(
+                    select5(
+                        DISPLAY_COMMANDS.receive(),
+                        storage_command_while_free(owed_rescan.is_some()),
+                        place_held_library_event(),
+                        place_held_display_event(),
+                        owed_work_due(
+                            due,
+                            storage_task
+                                .background_attempts(sd_library, refresh_planner.last_request()),
+                        ),
                     ),
+                    // For a bench frame dump: the frame the panel was last given.
+                    // The orientation lives on `fb`; a flush copies pixels only.
+                    !sync_session.active(),
+                    fb.frame_width(),
+                    fb.frame_height(),
+                    |x, y| {
+                        use fw_common::bench_remote::Shade;
+                        fb.frame()
+                            .map_to_native(x, y)
+                            .map_or(Shade::White, |(nx, ny)| {
+                                let gray = prev_fb.gray_plane();
+                                Shade::of(
+                                    prev_fb.native_pixel(nx, ny),
+                                    gray.is_some_and(|gray| !gray.native_pixel(nx, ny)),
+                                )
+                            })
+                    },
                 )
                 .await;
                 (Some(event), false, false)

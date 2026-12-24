@@ -179,17 +179,18 @@ async fn run_inner(
         if rendering {
             step_repaint_deadline = None;
         }
+
+        let nothing_in_flight = !rendering
+            && !render_pending
+            && pending_storage.is_empty()
+            && opening_book.is_none()
+            && !suppress_input_until_open_settled;
+        #[cfg(feature = "bench-selftest")]
+        crate::bench_selftest::note_app_busy(!nothing_in_flight);
+
         // Every event has been handled: if the reader is on a settled page
         // with nothing in flight, let the display task draw the next one.
-        next_page.offer(
-            &state,
-            ctx,
-            !rendering
-                && !render_pending
-                && pending_storage.is_empty()
-                && opening_book.is_none()
-                && !suppress_input_until_open_settled,
-        );
+        next_page.offer(&state, ctx, nothing_in_flight);
 
         // The parked queue rides alongside the receivers rather than being
         // drained only where a display cycle ends: a refused offer used to

@@ -217,9 +217,10 @@ BENCH_SCENARIO=panel-refresh tools/cargo-s3.sh build --release \
 ```
 
 Compile time and not run time because there is nothing to ask. The radio is
-off by design, and the firmware reads no serial, so a flash is the control
-channel. Naming a scenario that does not exist prints the valid list and
-does nothing, rather than quietly running the default under the wrong name.
+off by design, and a measuring scenario reads no serial, so a flash is the
+control channel. Naming a scenario that does not exist prints the valid list
+and does nothing, rather than quietly running the default under the wrong
+name.
 
 | `BENCH_SCENARIO` | What it drives | What the card needs |
 |---|---|---|
@@ -231,6 +232,7 @@ does nothing, rather than quietly running the default under the wrong name.
 | `panel-refresh` | reTerminal Sticky only. After the first frame settles, and inside its flush, draws and removes a square in 11 fast and 5 full refreshes (see below). `bench.py` has no suite for it | Nothing |
 | `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
 | `touch-report` | reTerminal Sticky only. Cuts the touch rail ten times, then keeps the reader awake for ten minutes and logs every touch report until another image is flashed (see below). `bench.py` has no suite for it | Nothing, but somebody has to touch the screen |
+| `remote` | Nothing by itself. It waits for commands from the host, see [Host-driven checks](#host-driven-checks-the-remote-scenario) | Whatever the check needs |
 
 A `panel-refresh` build logs one `bench: sticky refresh` line, unless an SPI or
 `BUSY` error stops it first. Its `result=` judges how long `BUSY` was held. It says
@@ -770,6 +772,171 @@ tools/bench/bench.py sleep-sync --port /dev/cu.usbmodem101 --cycles 20
 - Deep sleep drops the USB-JTAG serial port mid-capture; bench.py
   announces the loss and waits for the port to re-enumerate — wake the
   device to resume. The capture window keeps counting while it is away.
+
+## Host-driven checks: the `remote` scenario
+
+The scenarios above each measure one thing, and each was written ahead of
+time. `BENCH_SCENARIO=remote` covers a check that has no scenario. The
+firmware waits for commands on its serial console, presses the key or
+touches the point each one names, and answers when the screen has settled.
+It can also send back the frame the panel was last given. An agent can then
+walk any screen and read what is on it.
+
+It measures nothing, writes no terminal record, and `bench.py` has no suite
+for it. Use the measuring scenarios for numbers.
+
+```sh
+BENCH_SCENARIO=remote tools/cargo-c3.sh build --release -p fw-c3 \
+  --features device-x3,bench-selftest
+# flash as above, then:
+tools/bench/remote.py start --port /dev/cu.usbmodemXXXX
+tools/bench/remote.py key confirm
+tools/bench/remote.py quiet
+tools/bench/remote.py fb -o target/bench/remote/page.png
+tools/bench/remote.py stop
+```
+
+The S3 boards build from `fw-s3`. The reTerminal Sticky's port is a UART
+bridge, so its session takes one more flag. For the X4 Pro, name `x4-pro` in
+place of `sticky` and leave the flag off:
+
+```sh
+BENCH_SCENARIO=remote tools/cargo-s3.sh build --release \
+  --no-default-features --features sticky,bench-selftest
+# write the image to the slot the unit runs from, see docs/FLASHING.md, then:
+tools/bench/remote.py start --port /dev/cu.usbmodemXXXX --uart-bridge
+```
+
+`start` opens the port and keeps it open in a background session, because
+each shell call is its own process and the port would otherwise be opened
+and closed around every command. Every other call hands one command to that
+session, prints the device's reply as one line of JSON, and exits 0 only
+when the device answered `ok=1`. The session writes everything the device
+prints to `target/bench/remote/serial.log`. Run `stop` before flashing or
+before `bench.py` needs the port.
+
+| Command | What the device does |
+|---|---|
+| `state` | Reports the view, page and cursor, and changes nothing |
+| `ping` | The same, and counts as activity, which pushes the idle sleep out |
+| `key <name>` | One raw key, as a finger would press it |
+| `act <name>` | A logical action, mapped through the saved orientation and front pair, and to a touch action on a touch-first board |
+| `hold <name> <ms>` | A raw key held, with the repeats that board's held key sends |
+| `tap <x> <y> [<ms>]` | A touch contact at frame coordinates, 60 ms unless given. 900 ms is a long press. Touch boards only |
+| `quiet [<ms>]` | Waits until nothing has painted for the window (1500 ms unless given) and the app has nothing in flight |
+| `fb -o <png>` | Saves the frame the panel was last given, upright, as a PNG |
+
+Names are `power back confirm previous next page-previous page-next`.
+
+A reply looks like this:
+
+```json
+{"seq": 5, "ok": 1, "verb": "tap", "acted": 1, "settled": 1, "view": "reading", "page": 1, "sel": 0, "depth": 0, "busy": 0, "touch": 1, "t_ms": 11459}
+```
+
+- **`settled`** is 1 when a render settled after the input. An input first
+  waits for work already in flight, so the settle is the input's own. 0
+  after 8 s means the input changed nothing on screen.
+- **`busy`** is 1 while the app still has a render, a book open or storage
+  work in flight. The reader ignores input while a book opens, so after
+  opening one send `quiet` before the next input.
+- **`acted`** (taps) is 0 when the contact resolved to no action. Nothing
+  will paint, and the reply does not wait.
+- **`restarted`** appears once when the device rebooted since the last
+  command.
+- A refusal is `ok=0` with `err=`. From the device: `bad-seq`,
+  `unknown-verb`, `bad-argument`, `too-long`, `busy`, `timeout`, and
+  `unsupported` for something this board or view cannot do (a tap with no
+  touch panel, an action the view has no target for, a frame while Wi-Fi
+  holds the frame memory). From the tool: `host`, with a `detail`, when it
+  could not get an answer.
+
+Things to know before relying on it.
+
+- **The frame holds the pixels the panel was given, not the state of the
+  glass.** It is pixel-exact and needs no camera, so it answers layout,
+  text and state questions. Ghosting, residue and waveform artifacts are on the
+  glass only. Those still need a camera or a person.
+- **The PNG is 1-bit unless the frame holds gray.** An X4 Pro with PSRAM
+  draws reading text in black, gray and white. `fb` then sends the gray
+  plane too, the reply carries `gcrc`, and the PNG is 2-bit with gray at
+  level 1 of 3.
+- **eink-qemu boots the X4 Pro with PSRAM off**, so it shows no gray. The
+  emulator has the PSRAM, but `fw-s3/src/psram.rs` refuses its flash chip
+  (`s3-psram: off, flash chip 9d6018 is not supported`). A gray page needs
+  a scratch build that skips that check. Do not flash such a build.
+- **Tap coordinates are the frame's**, the same ones as the saved PNG.
+  Read a target off the PNG and tap it. The contact goes through the real
+  recognizer and hit map, and skips only the panel's raw-to-frame mapping.
+- **`key power` puts the device to sleep.** The reply comes first, with
+  `settled=0`. On an X3 or an X4 Pro the port then goes away and the
+  session ends, so wake the device and run `start` again.
+- **A Sticky's bridge keeps the port open while the chip sleeps**, so the
+  session lives on and commands fail with `err=host`. `remote.py reset`
+  pulses the chip's EN line through the bridge, which wakes it, and answers
+  with the state once the scenario is back. That took 6.6 s on the bench
+  unit, asleep or awake. `start --reset` does the same before the first
+  command.
+- **`--uart-bridge` keeps DTR and RTS down.** On the Sticky, DTR without
+  RTS pulls GPIO0 low, which is also the sensor bus clock, and RTS without
+  DTR resets the chip. An X3 or an X4 Pro needs DTR up to send anything, so
+  leave the flag off there. Without it a Sticky's `start` times out.
+- **The Sticky has three keys.** They send `page-previous`, `page-next`
+  and `confirm`, and a held OK sends `power`. The other names still reach
+  the app, as on any board, but no finger can press them.
+- **The session pings once a minute** so the idle sleep does not arrive
+  while an agent is thinking. Pass `--no-keepalive` to `start` when the
+  idle sleep is the thing under test.
+- **Serial input is polled every 10 ms, in bench builds only.** The
+  receive task and the scripted touch exist under `bench-selftest` alone,
+  so a release image still reads no serial. A line that does not start
+  with `@` is ignored, so terminal noise cannot press a key.
+
+The wire format is documented at the top of `fw-common/src/bench_remote.rs`.
+
+### In eink-qemu, without a device
+
+The emulator can carry the same serial channel, so the whole loop runs with
+nothing plugged in. Give QEMU a socket for the USB console, and keep the
+emulator's own log on it:
+
+```sh
+eink-qemu start remote-x3.bin --machine x3 --sleep on --console uart0 \
+  --input-quiet 0 --out RUN_DIR -q \
+  --qemu-arg=-chardev \
+  --qemu-arg=socket,id=ctl,path=/tmp/x3.sock,server=on,wait=off,logfile=/dev/stdout,logappend=on \
+  --qemu-arg=-global \
+  --qemu-arg=driver=misc.esp32s3.usb_serial_jtag,property=chardev,value=ctl \
+  'wait-log:remote: ready'
+tools/bench/remote.py start --port /tmp/x3.sock
+```
+
+`remote-x3.bin` is a merged image from `espflash save-image --merge` with
+the flags `tools/build-release.sh` uses. The driver name is the same for
+`x3`, `x4` and `x4pro`. `--console uart0` is required, because in its
+default mode the emulator claims the USB console for itself and QEMU
+refuses the second owner.
+
+Measured this way on 2026-12-23, X3 and X4 Pro images in eink-qemu 0.12.2:
+`fb` matched the emulator's own panel screenshot with 0 pixels differing,
+at Home and in a book on both boards. Keys, holds, taps on Home, Library and
+Reading, a 900 ms long press opening the book sheet, `quiet` across a first
+open, and `key power` into deep sleep all behaved as described above.
+
+Gray was measured on 2026-12-24 with a scratch X4 Pro image that skips the
+flash check. A reading page, the reading hub over it and Home each matched
+the emulator's screenshot with every pixel at the same level of black, gray
+or white.
+
+Measured on a reTerminal Sticky (SSD1677 panel) on 2026-12-25, from `app1`
+over its UART bridge at 115200 baud. Page keys, a held page key, taps on
+Home, the reading page, the reading hub and Settings, `quiet` across a book
+opening, `key power` into deep sleep and `reset` out of it all behaved as
+described above. `fb` took 1.8 s for Home and about 5 s for a page of text,
+and each PNG was read by eye, since no emulator has this board to compare
+with. The frame is 480 x 800 and 1-bit.
+
+No X3 or X4 Pro has run this scenario yet.
 
 ## Logs
 

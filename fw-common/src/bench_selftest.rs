@@ -30,7 +30,9 @@
 //! dismantles the EPUB scratch and only a reset gets reading back), so the
 //! powercut campaign's HTTP control channel cannot be borrowed for anything
 //! that measures the reading path. The scenario is compiled in and runs
-//! itself; the host only resets and listens.
+//! itself; the host only resets and listens. The one exception is the
+//! `remote` scenario, which takes its presses from serial instead of a
+//! script (`bench_remote`), for checks nobody has written a scenario for.
 
 use core::cell::Cell;
 use critical_section::Mutex;
@@ -115,7 +117,7 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 8] = [
+const SCENARIOS: [&str; 9] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
@@ -124,6 +126,7 @@ const SCENARIOS: [&str; 8] = [
     "panel-refresh",
     "deep-sleep",
     "touch-report",
+    "remote",
 ];
 
 fn set_scenario(name: &str) {
@@ -395,6 +398,18 @@ pub fn sleep_run_is_over() -> bool {
 /// Called by the app task when a render settles.
 pub fn note_settled() {
     SETTLED.signal(());
+}
+
+static APP_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Called by the app task before each wait for its next event, with whether
+/// it has a render, a book open or parked storage work in flight.
+pub fn note_app_busy(busy: bool) {
+    APP_BUSY.store(busy, Ordering::Relaxed);
+}
+
+fn app_busy() -> bool {
+    APP_BUSY.load(Ordering::Relaxed)
 }
 
 fn view_code(view: AppView) -> u8 {
@@ -1781,13 +1796,338 @@ async fn scenario_sleep_sync() -> Result_ {
     "sleep-refused"
 }
 
+/// What a held key sends after its press. The two input tasks differ, and
+/// `remote` follows the board it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKey {
+    /// `InputEvent::ButtonRepeat`, as the C3 ladder debouncer sends, with
+    /// Back and Confirm repeats dropped outside the two list views.
+    RepeatEvents,
+    /// The press again, as the S3's `DigitalButton` sends.
+    Presses,
+}
+
+static HELD_KEY: AtomicU8 = AtomicU8::new(0);
+
+fn held_key() -> HeldKey {
+    if HELD_KEY.load(Ordering::Relaxed) == 0 {
+        HeldKey::RepeatEvents
+    } else {
+        HeldKey::Presses
+    }
+}
+
+/// How often a held key repeats: 32 polls of 15 ms on both input tasks
+/// (`app_core::buttons::REPEAT_COOLDOWN_TICKS`, `DigitalButton::REPEAT_TICKS`).
+const HELD_KEY_REPEAT_MS: u64 = 480;
+
+/// Ceiling on the render a remote key or tap waits for before it answers
+/// `settled=0`, and on the wait for an idle app ahead of it. A key that
+/// changes nothing pays all of it, so this is kept near the slowest first
+/// paint a press produces and the host follows a slow open with `quiet`.
+const REMOTE_SETTLE_MS: u64 = 8_000;
+
+/// Ceiling on `quiet`, on top of the window it was asked for.
+const REMOTE_QUIET_BUDGET_MS: u64 = 60_000;
+
+/// Ceiling on a frame dump. The display task serves it between its own
+/// jobs, and a cold library scan holds that task for most of a minute.
+const REMOTE_FRAME_MS: u64 = 90_000;
+
+/// How often an input waiting for the app to go idle looks again.
+const REMOTE_IDLE_POLL_MS: u64 = 20;
+
+/// How long past its own hold a scripted touch may take to lift before the
+/// input task is taken to be parked.
+#[cfg(feature = "touch-ui")]
+const REMOTE_LIFT_GRACE_MS: u64 = 2_000;
+
+/// Two input polls of 15 ms, with margin.
+#[cfg(feature = "touch-ui")]
+const REMOTE_TAP_RESOLVE_MS: u64 = 40;
+
+/// The published state, as the tail of every `remote:` reply. `-1` stands
+/// for a page or list cursor the current view does not have.
+struct RemoteState;
+
+impl core::fmt::Display for RemoteState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let page = match current_page() {
+            u32::MAX => -1,
+            page => i64::from(page),
+        };
+        let selection = match current_selection() {
+            u16::MAX => -1,
+            selection => i32::from(selection),
+        };
+        write!(
+            f,
+            "view={} page={} sel={} depth={} busy={} touch={} t_ms={}",
+            view_name(current_view()),
+            page,
+            selection,
+            current_depth(),
+            u8::from(app_busy()),
+            u8::from(is_touch_bench()),
+            Instant::now().as_millis()
+        )
+    }
+}
+
+enum RemoteOutcome {
+    Plain,
+    Settled(bool),
+    #[cfg_attr(not(feature = "touch-ui"), allow(dead_code))] // Built by the touch tap alone.
+    Tapped {
+        acted: bool,
+        settled: bool,
+    },
+    Quiet(bool),
+    Frame(crate::bench_remote::FrameSummary),
+}
+
+fn remote_refuse(seq: Option<u16>, reason: crate::bench_remote::Reject) {
+    match seq {
+        Some(seq) => runtime_log!("remote: seq={} ok=0 err={}", seq, reason.as_str()),
+        None => runtime_log!("remote: seq=? ok=0 err={}", reason.as_str()),
+    }
+}
+
+async fn remote_settled() -> bool {
+    SETTLED
+        .wait()
+        .with_timeout(Duration::from_millis(REMOTE_SETTLE_MS))
+        .await
+        .is_ok()
+}
+
+/// Wait out work already in flight, then arm the settle signal for the
+/// input about to be sent. The reply then reports the input's own settle,
+/// and a tap does not land mid-refresh, where it is dropped as stale. A
+/// reader still busy at the deadline gets the input, and replies `busy=1`.
+async fn remote_arm() {
+    let give_up = Instant::now() + Duration::from_millis(REMOTE_SETTLE_MS);
+    while app_busy() && Instant::now() < give_up {
+        Timer::after(Duration::from_millis(REMOTE_IDLE_POLL_MS)).await;
+    }
+    SETTLED.reset();
+}
+
+/// `await_quiet`, and the app with nothing in flight at the end of it. A
+/// book that builds for a while without painting is silent but not done.
+async fn remote_quiet(quiet_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(quiet_ms + REMOTE_QUIET_BUDGET_MS);
+    loop {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if !await_quiet(quiet_ms, left).await {
+            return false;
+        }
+        if !app_busy() {
+            return true;
+        }
+    }
+}
+
+/// One raw key, exactly as named. This skips the orientation and front-pair
+/// mapping, and the firmware decides what the key does.
+async fn remote_key(key: Button) -> RemoteOutcome {
+    remote_arm().await;
+    inject_input(key, key, InputEvent::button(key)).await;
+    if key == Button::Power {
+        // Power asks for sleep, which settles nothing and takes the serial
+        // port down with it. Answer while there is still a port.
+        return RemoteOutcome::Settled(false);
+    }
+    RemoteOutcome::Settled(remote_settled().await)
+}
+
+async fn remote_hold(key: Button, ms: u16) -> RemoteOutcome {
+    remote_arm().await;
+    inject_input(key, key, InputEvent::button(key)).await;
+    let release = Instant::now() + Duration::from_millis(u64::from(ms));
+    loop {
+        let repeat = Instant::now() + Duration::from_millis(HELD_KEY_REPEAT_MS);
+        if repeat > release {
+            Timer::at(release).await;
+            break;
+        }
+        Timer::at(repeat).await;
+        match held_key() {
+            HeldKey::Presses => inject_input(key, key, InputEvent::button(key)).await,
+            HeldKey::RepeatEvents => {
+                let in_list = matches!(current_view(), Some(AppView::Library | AppView::Chapters));
+                if matches!(key, Button::Back | Button::Confirm) && !in_list {
+                    continue;
+                }
+                let event = InputEvent::ButtonRepeat {
+                    button: key,
+                    battery_percent: 77,
+                };
+                inject_input(key, key, event).await;
+            }
+        }
+    }
+    // A settle during the hold already answers this.
+    RemoteOutcome::Settled(remote_settled().await)
+}
+
+#[cfg(feature = "touch-ui")]
+async fn remote_tap(x: u16, y: u16, ms: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    use crate::bench_remote::{self as remote, Reject};
+
+    remote_arm().await;
+    let actions_before = remote::touch_action_count();
+    if !remote::begin_touch(app_core::touch::TouchPoint::new(x, y), ms) {
+        return Err(Reject::Busy);
+    }
+    let lift_budget = Duration::from_millis(u64::from(ms) + REMOTE_LIFT_GRACE_MS);
+    if remote::touch_lifted()
+        .with_timeout(lift_budget)
+        .await
+        .is_err()
+    {
+        remote::cancel_touch();
+        return Err(Reject::Timeout);
+    }
+    // The lift is signaled at the top of the input poll that resolves it.
+    // Give that poll, and one more, time to send its action.
+    Timer::after(Duration::from_millis(REMOTE_TAP_RESOLVE_MS)).await;
+    let acted = remote::touch_action_count() != actions_before;
+    // A contact that resolved to nothing paints nothing, so there is no
+    // settle to wait for.
+    let settled = acted && remote_settled().await;
+    Ok(RemoteOutcome::Tapped { acted, settled })
+}
+
+#[cfg(not(feature = "touch-ui"))]
+async fn remote_tap(
+    _x: u16,
+    _y: u16,
+    _ms: u16,
+) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    Err(crate::bench_remote::Reject::Unsupported)
+}
+
+async fn remote_frame(seq: u16) -> Result<RemoteOutcome, crate::bench_remote::Reject> {
+    use crate::bench_remote::{self as remote, Reject};
+
+    remote::request_frame(seq);
+    match remote::frame_dumped()
+        .with_timeout(Duration::from_millis(REMOTE_FRAME_MS))
+        .await
+    {
+        Ok(Some(summary)) => Ok(RemoteOutcome::Frame(summary)),
+        Ok(None) => Err(Reject::Unsupported),
+        Err(_) => {
+            remote::cancel_frame_request();
+            Err(Reject::Timeout)
+        }
+    }
+}
+
+/// `remote`: do what the host's next line says, answer, and wait for another.
+/// See [`crate::bench_remote`] for the wire format. Each command is answered
+/// before the next is read. It has no end and so no terminal record: a
+/// `--strict` capture of it has nothing to certify.
+async fn scenario_remote() -> Result_ {
+    use crate::bench_remote::{self as remote, Verb};
+
+    runtime_log!(
+        "remote: ready proto={} {}",
+        remote::PROTOCOL_VERSION,
+        RemoteState
+    );
+    loop {
+        let command = match remote::next_command().await {
+            Ok(command) => command,
+            Err(rejection) => {
+                remote_refuse(rejection.seq, rejection.reason);
+                continue;
+            }
+        };
+        let seq = command.seq;
+        let outcome = match command.verb {
+            Verb::State => Ok(RemoteOutcome::Plain),
+            Verb::Ping => {
+                let view = current_view().unwrap_or(AppView::Home);
+                let activity = note_power_activity(view);
+                let _ = POWER_EVENTS.try_send(PowerEvent::Activity(view, activity));
+                Ok(RemoteOutcome::Plain)
+            }
+            Verb::Key(key) => Ok(remote_key(key).await),
+            Verb::Act(action) => {
+                remote_arm().await;
+                if press(action).await {
+                    Ok(RemoteOutcome::Settled(remote_settled().await))
+                } else {
+                    // A touch-first view with no target for this action.
+                    Err(remote::Reject::Unsupported)
+                }
+            }
+            Verb::Hold { key, ms } => Ok(remote_hold(key, ms).await),
+            Verb::Tap { x, y, ms } => remote_tap(x, y, ms).await,
+            Verb::Quiet { ms } => Ok(RemoteOutcome::Quiet(remote_quiet(u64::from(ms)).await)),
+            Verb::Fb => remote_frame(seq).await,
+        };
+        let verb = command.verb.name();
+        match outcome {
+            Ok(RemoteOutcome::Plain) => {
+                runtime_log!("remote: seq={} ok=1 verb={} {}", seq, verb, RemoteState);
+            }
+            Ok(RemoteOutcome::Settled(settled)) => runtime_log!(
+                "remote: seq={} ok=1 verb={} settled={} {}",
+                seq,
+                verb,
+                u8::from(settled),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Tapped { acted, settled }) => runtime_log!(
+                "remote: seq={} ok=1 verb={} acted={} settled={} {}",
+                seq,
+                verb,
+                u8::from(acted),
+                u8::from(settled),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Quiet(quiet)) => runtime_log!(
+                "remote: seq={} ok=1 verb={} quiet={} {}",
+                seq,
+                verb,
+                u8::from(quiet),
+                RemoteState
+            ),
+            Ok(RemoteOutcome::Frame(frame)) => match frame.gray_crc {
+                Some(gray_crc) => runtime_log!(
+                    "remote: seq={} ok=1 verb={} w={} h={} crc={:08x} gcrc={:08x} {}",
+                    seq,
+                    verb,
+                    frame.width,
+                    frame.height,
+                    frame.crc,
+                    gray_crc,
+                    RemoteState
+                ),
+                None => runtime_log!(
+                    "remote: seq={} ok=1 verb={} w={} h={} crc={:08x} {}",
+                    seq,
+                    verb,
+                    frame.width,
+                    frame.height,
+                    frame.crc,
+                    RemoteState
+                ),
+            },
+            Err(reason) => remote_refuse(Some(seq), reason),
+        }
+    }
+}
+
 /// Which scenario this build runs, from `BENCH_SCENARIO` at compile time.
-///
-/// Compile time and not run time because there is nothing to ask: the radio
-/// is off by design (see the module header) and the firmware reads no
-/// serial. Every scenario is compiled into every bench build, so the choice
-/// costs a rebuild and a flash rather than a code path that only some builds
-/// type-check.
+/// The scripted scenarios have nothing to ask at run time: the radio is off
+/// by design and only `remote` reads serial. Every scenario is compiled in,
+/// so the choice costs a rebuild and not a path only some builds type-check.
 fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
@@ -1858,6 +2198,12 @@ async fn scenario_touch_report() -> Result_ {
     DONE
 }
 
+/// Whether this build runs `remote`, so a board starts its serial reader
+/// for that scenario alone and the timing suites keep an untouched port.
+pub fn remote_selected() -> bool {
+    scenario_name() == "remote"
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1867,8 +2213,10 @@ async fn scenario_touch_report() -> Result_ {
 pub async fn run_with_config(
     default_orientation: DisplayOrientation,
     log_injected_input: fn(Button, Button),
+    held_key: HeldKey,
 ) {
     DEFAULT_ORIENTATION.store(orientation_code(default_orientation), Ordering::Relaxed);
+    HELD_KEY.store(u8::from(held_key == HeldKey::Presses), Ordering::Relaxed);
     critical_section::with(|cs| {
         LOG_INJECTED_INPUT.borrow(cs).set(Some(log_injected_input));
     });
@@ -1910,13 +2258,14 @@ pub async fn run_with_config(
             result
         }
         "touch-report" => scenario_touch_report().await,
+        "remote" => scenario_remote().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report remote",
                 other
             );
             "unknown-scenario"

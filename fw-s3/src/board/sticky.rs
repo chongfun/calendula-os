@@ -703,3 +703,14 @@ impl InputRuntime {
 }
 
 const _: () = assert!(BOARD_IDENTITY.len() <= 32);
+
+/// One byte the host sent to the UART0 console, for the bench's `remote`
+/// scenario. The boot ROM left the receiver running on its pad, and esp-println
+/// logs through the ROM, so no driver owns UART0. The 128 byte FIFO holds two
+/// commands, and the host sends one and waits.
+#[cfg(feature = "bench-selftest")]
+pub fn console_rx_byte() -> Option<u8> {
+    let regs = esp_hal::peripherals::UART0::regs();
+    (regs.status().read().rxfifo_cnt().bits() > 0)
+        .then(|| regs.fifo().read().rxfifo_rd_byte().bits())
+}

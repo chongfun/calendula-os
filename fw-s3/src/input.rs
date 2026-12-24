@@ -328,6 +328,33 @@ pub async fn run(hw: InputHardware) {
         let pre_meta = fw_common::published_touch_frame_meta();
         let poll_res = runtime.poll_touch().await;
         let now_ms = Instant::now().as_millis() as u32;
+        // A `remote` bench session's scripted finger stands in for the
+        // controller's report. Its point is already in frame coordinates,
+        // so it skips the digitizer's mounting transform below.
+        #[cfg(feature = "bench-selftest")]
+        let (poll_res, scripted) = {
+            use fw_common::bench_remote::SyntheticTouch;
+            use fw_common::board::TouchSample;
+            match fw_common::bench_remote::poll_touch(now_ms) {
+                SyntheticTouch::None => (poll_res, false),
+                SyntheticTouch::Down(point) => (
+                    TouchPollResult::Sample(TouchSample {
+                        count: 1,
+                        raw_point: Some(point),
+                        home_key: false,
+                    }),
+                    true,
+                ),
+                SyntheticTouch::Lift => (
+                    TouchPollResult::Sample(TouchSample {
+                        count: 0,
+                        raw_point: None,
+                        home_key: false,
+                    }),
+                    true,
+                ),
+            }
+        };
         let post_meta = fw_common::published_touch_frame_meta();
         let post_phys_ctx =
             unpack_physical_context(PHYSICAL_BUTTON_CONTEXT.load(Ordering::Relaxed));
@@ -379,7 +406,16 @@ pub async fn run(hw: InputHardware) {
                         pre_meta,
                         post_meta,
                         fw_common::snapshot_touch_frame,
+                        #[cfg(not(feature = "bench-selftest"))]
                         board::map_touch_point,
+                        #[cfg(feature = "bench-selftest")]
+                        |orientation, raw| {
+                            if scripted {
+                                raw
+                            } else {
+                                board::map_touch_point(orientation, raw)
+                            }
+                        },
                     )
                 };
                 // A contact started or continued while Home is held (or
@@ -427,6 +463,8 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
+                            #[cfg(feature = "bench-selftest")]
+                            fw_common::bench_remote::note_touch_action();
                             emit_touch_action(touch_view, action, frame_epoch);
                             if !board::LOGS_GESTURES {
                                 bench_log!("s3-touch: action={:?} epoch={}", action, frame_epoch);
@@ -468,6 +506,8 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
+                            #[cfg(feature = "bench-selftest")]
+                            fw_common::bench_remote::note_touch_action();
                             emit_touch_action(touch_ctrl.active_view(), action, frame_epoch);
                             if !board::LOGS_GESTURES {
                                 bench_log!(

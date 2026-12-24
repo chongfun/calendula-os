@@ -683,6 +683,10 @@ fn main() -> ! {
         spawner.spawn(powercut::autostart().unwrap());
         #[cfg(feature = "bench-selftest")]
         spawner.spawn(bench_selftest::run().unwrap());
+        #[cfg(feature = "bench-selftest")]
+        if bench_selftest::remote_selected() {
+            spawner.spawn(bench_selftest::remote_rx().unwrap());
+        }
     })
 }
 
