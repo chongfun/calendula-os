@@ -15,10 +15,10 @@ power through the reset — so the true bench-rig gate stays open.
 
 Three properties of the device shape the checks:
 
-- **`/list` is a session-start snapshot.** The catalog listing is rendered
-  into the loaned buffer when a wireless session opens, so an upload does not
-  change what `/list` returns until the device reboots. Every read here is
-  therefore taken *after* a reboot, which each cycle performs anyway.
+- **`/list` starts from the catalog.** The list is written from the catalog
+  when a wireless session opens, and then follows the session's own changes.
+  Only a list from after a reboot says what a scan of the card found, so
+  every read here is taken after one, which each cycle performs anyway.
 - **An interrupted operation has exactly two legal outcomes**, and the shelf
   must land on one of them *holding the right bytes*: for an upload, the book
   is wholly there or wholly absent; for a delete, gone or still present.
@@ -387,8 +387,7 @@ def make_epub(stem, pad_bytes):
 
 class Book:
     """One line of `/list`: `B|OPENNAME|Label|SIZE` (B = /BOOKS, R = card
-    root). The size field is present only in a `powercut-selftest` build and
-    is required here — see `parse_listing`."""
+    root). The size is required here — see `parse_listing`."""
 
     __slots__ = ("in_books", "label", "open_name", "size")
 
@@ -556,16 +555,20 @@ class ListingTruncated(Exception):
 
 
 def parse_listing(body):
-    """`/list`'s payload: one `B|OPENNAME|Label|SIZE` line per catalog record.
+    """`/list`'s payload, as `upload_store::shelf_list` describes it: one
+    `B|OPENNAME|Label|SIZE` line per book, and one `-B|OPENNAME` line for each
+    book a session has removed since. Lines apply in order.
 
     The size is peeled off the end rather than counted from the front,
     because a label may legitimately contain the separator.
 
-    A missing size is an error, not a default. It means the device is running
-    a shipping build, and without sizes the campaign's oracle degrades to
-    "a book with that name exists" — which cannot tell a complete book from a
-    truncated one, and would report a pass for exactly the corruption this
-    exists to catch.
+    A missing size is an error, not a default. Without sizes the campaign's
+    oracle degrades to "a book with that name exists" — which cannot tell a
+    complete book from a truncated one, and would report a pass for exactly
+    the corruption this exists to catch.
+
+    A book in a folder (`F`) has no name the campaign can address, so it is
+    left out, as it is from the baseline.
     """
     books = []
     for line in body.splitlines():
@@ -574,19 +577,28 @@ def parse_listing(body):
         if line.startswith("!TRUNCATED|"):
             _, written, total = line.split("|", 2)
             raise ListingTruncated(
-                f"the device listed {written} of {total} books; the shelf buffer "
-                f"could not hold the catalog, so nothing about this card can be "
+                f"the device listed {written} of {total} books; the catalog could "
+                f"not be read to its end, so nothing about this card can be "
                 f"proven untouched"
             )
+        if line.startswith("F|"):
+            continue
+        if line.startswith("-"):
+            flag, _, open_name = line[1:].partition("|")
+            books = [b for b in books if (b.in_books, b.open_name) != (flag == "B", open_name)]
+            continue
         head, sep, size = line.rpartition("|")
         if not sep or not size.isdigit():
             raise AssertionError(
-                f"listing line has no size field: {line!r} — is this a powercut-selftest build?"
+                f"listing line has no size field: {line!r} — is this firmware older?"
             )
         parts = head.split("|", 2)
         if len(parts) != 3 or parts[0] not in ("B", "R"):
             raise AssertionError(f"malformed listing line: {line!r}")
-        books.append(Book(parts[0] == "B", parts[1], parts[2], int(size)))
+        in_books = parts[0] == "B"
+        # A second line for a name nothing removed is kept, so that
+        # `read_shelf` can fail on it.
+        books.append(Book(in_books, parts[1], parts[2], int(size)))
     return books
 
 
@@ -1129,7 +1141,7 @@ class Campaign:
 
     def reboot(self, why, arm_ms=200):
         """Cut the device deliberately, with nothing in flight, to get a
-        fresh `/list` snapshot — it is only rendered when a session opens."""
+        `/list` written from the catalog, which only a session's start does."""
         mark = self.serial.mark()
         self.device.arm(arm_ms)
         if not self.serial.wait_for(mark, RESET_PATTERN, 60):
@@ -1774,17 +1786,31 @@ class TestPowercutCampaign(unittest.TestCase):
         self.assertEqual(books[0].size, 900)
 
     def test_refuses_a_listing_without_sizes(self):
-        """A shipping build answers /list without the size field. Running
-        against one would silently reduce the oracle to name-matching, which
-        cannot tell a complete book from a truncated one."""
+        """Firmware from before the size field would silently reduce the oracle
+        to name-matching, which cannot tell a complete book from a truncated
+        one."""
         with self.assertRaises(AssertionError):
             parse_listing("B|A.EPU|Label\n")
 
     def test_refuses_a_truncated_listing(self):
-        """A listing the buffer could not hold cannot support the promise
-        that nothing outside the campaign's own books moved."""
+        """A listing that stops short cannot support the promise that nothing
+        outside the campaign's own books moved."""
         with self.assertRaises(ListingTruncated):
             parse_listing("B|A.EPU|Label|10\n!TRUNCATED|1|900\n")
+
+    def test_applies_a_sessions_own_changes_in_order(self):
+        books = parse_listing(
+            "B|A.EPU|Old|10\nB|C.EPU|Kept|5\nF|Series|Foldered|7\n"
+            "-B|A.EPU\nB|A.EPU|New|20\n-R|C.EPU\n"
+        )
+        self.assertEqual(
+            [(b.open_name, b.label, b.size) for b in books],
+            [("C.EPU", "Kept", 5), ("A.EPU", "New", 20)],
+        )
+
+    def test_keeps_a_name_the_card_holds_twice(self):
+        books = parse_listing("B|A.EPU|One|10\nB|A.EPU|Two|20\n")
+        self.assertEqual([b.label for b in books], ["One", "Two"])
 
     def test_refuses_a_malformed_listing(self):
         for body in ("B|A.EPU|12\n", "X|A.EPU|Label|12\n", "nonsense|1\n"):

@@ -3160,3 +3160,260 @@ fn words() -> impl FnMut() -> u32 {
         state
     }
 }
+
+/// The browser's list after its lines are applied in order, as the shelf page
+/// applies them: `(flag, alias, label)`.
+fn listed(root: &Dir<'_>) -> Option<Vec<(String<8>, std::string::String, std::string::String)>> {
+    let mut buffer = [0u8; 4096];
+    let piece = upload_store::shelf_list::read_piece(root, 0, &mut buffer)?;
+    assert_eq!(piece.len as u32, piece.total);
+    let text = core::str::from_utf8(&buffer[..piece.len]).expect("text");
+    let mut books = Vec::new();
+    for line in text.lines() {
+        let (flag, rest) = line.split_once('|').expect("a flag");
+        let (flag, going) = match flag.strip_prefix('-') {
+            Some(flag) => (flag, true),
+            None => (flag, false),
+        };
+        // The size comes off the end, since a label may hold the separator.
+        let (name, label) = if going {
+            (rest, "")
+        } else {
+            let (book, _size) = rest.rsplit_once('|').expect("a size");
+            book.split_once('|').expect("a label")
+        };
+        let name = name.to_string();
+        let flag: String<8> = flag.parse().expect("a short flag");
+        books.retain(|(at, held, _)| (at, held) != (&flag, &name));
+        if !going {
+            books.push((flag, name, label.to_string()));
+        }
+    }
+    Some(books)
+}
+
+fn labels(root: &Dir<'_>) -> Vec<std::string::String> {
+    let books = listed(root).expect("a list");
+    books.into_iter().map(|(_, _, label)| label).collect()
+}
+
+fn start_list(root: &Dir<'_>) {
+    assert!(upload_store::shelf_list::write_list(
+        root,
+        &mut [0u8; 512],
+        |list| {
+            list.book(
+                upload_store::shelf_list::Listed::Root { alias: "LOOSE.EPU" },
+                "Loose | and\nlong",
+                9,
+            )
+        }
+    ));
+}
+
+#[test]
+fn the_browser_list_follows_an_upload_a_replacement_and_a_delete() {
+    let mgr = open_mgr(new_card());
+    let (root, books) = open_dirs(&mgr);
+    start_list(&root);
+
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    assert_eq!(landed.replaced, None);
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
+    assert_eq!(listed(&root).expect("a list").len(), 2);
+
+    let again = landing(&root, &books, BOOK_NAME, &new_body()).expect("replaces");
+    assert_eq!(again.replaced.as_ref(), Some(&landed.alias));
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &again, BOOK_NAME
+    ));
+    let now = listed(&root).expect("a list");
+    assert_eq!(now.len(), 2, "one book, listed once: {now:?}");
+    assert_eq!(now[1].1, again.alias.as_str());
+
+    assert!(upload_store::shelf_list::note_removed(
+        &root,
+        true,
+        again.alias.as_str()
+    ));
+    assert_eq!(
+        labels(&root),
+        ["Loose | and long"],
+        "only the untouched book is left"
+    );
+}
+
+/// The book stored before long names existed answers to an alias of its own,
+/// so its line has to be taken back by name.
+#[test]
+fn a_replaced_book_under_another_alias_leaves_the_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    start_list(&root);
+    let source = proto::source::SourceHasher::new().finish();
+    let landed = |alias: &str, replaced: Option<&str>| Landed {
+        alias: short(alias),
+        replaced: replaced.map(short),
+        source,
+    };
+    assert!(upload_store::shelf_list::note_landed(
+        &root,
+        &landed("OLD12345.EPU", None),
+        "Dune.epub"
+    ));
+    assert!(upload_store::shelf_list::note_landed(
+        &root,
+        &landed("DUNE~1.EPU", Some("OLD12345.EPU")),
+        "Dune.epub",
+    ));
+    let now = listed(&root).expect("a list");
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert_eq!(now[1].1, "DUNE~1.EPU");
+}
+
+/// A change the list cannot record leaves no list, and a card that had none
+/// is not given one holding only the change.
+#[test]
+fn a_change_does_not_start_a_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, books) = open_dirs(&mgr);
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    assert!(upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
+    assert_eq!(listed(&root), None);
+}
+
+/// What the list says is in `/BOOKS`, if there is still a list.
+fn listed_in_books(root: &Dir<'_>) -> Option<Vec<std::string::String>> {
+    let books = listed(root)?.into_iter();
+    Some(
+        books
+            .filter(|(flag, _, _)| flag == "B")
+            .map(|(_, alias, _)| alias)
+            .collect(),
+    )
+}
+
+fn alias_on_shelf(books: &Dir<'_>) -> Vec<std::string::String> {
+    let held = holder_of(books, BOOK_NAME).into_iter();
+    held.map(|held| held.alias.as_str().to_string()).collect()
+}
+
+/// A delete can fail after the book is gone, or be finished later from its
+/// journal. Wherever the card stops answering, the list either still matches
+/// the shelf afterwards or is not there.
+#[test]
+fn a_delete_that_fails_part_way_leaves_no_stale_browser_list() {
+    let mut gone_despite_the_error = 0;
+    for cut in 0.. {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, books) = open_dirs(&mgr);
+        start_list(&root);
+        let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+        assert!(upload_store::shelf_list::note_landed(
+            &root, &landed, BOOK_NAME
+        ));
+
+        disk.cut_writes_from(Some(cut));
+        let place = reclaim::Place::Books;
+        let result = reclaim::reclaim_entry(&root, Some(&books), place, landed.alias.as_str());
+        disk.cut_writes_from(None);
+        let Err(error) = result else {
+            break;
+        };
+        assert!(upload_store::shelf_list::note_delete_failed(&root, error));
+
+        reclaim::recover(&root, Some(&books)).expect("recovers");
+        let shelf = alias_on_shelf(&books);
+        gone_despite_the_error += u32::from(shelf.is_empty());
+        if let Some(list) = listed_in_books(&root) {
+            assert_eq!(list, shelf, "cut at {cut}: {error:?}");
+        }
+    }
+    assert!(gone_despite_the_error > 0, "no cut reached the case");
+}
+
+/// The same for an upload, which can be on the shelf by the time it fails.
+#[test]
+fn an_install_that_fails_part_way_leaves_no_stale_browser_list() {
+    let mut landed_despite_the_error = 0;
+    for cut in 0.. {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, books) = open_dirs(&mgr);
+        start_list(&root);
+        let mut staged = StagedUpload::begin(&root, &books, BOOK_NAME, None).expect("stage");
+        staged.write(&new_body()).expect("stream");
+
+        disk.cut_writes_from(Some(cut));
+        let result = staged.install(&root, &books, &mut words());
+        disk.cut_writes_from(None);
+        let error = match result {
+            Ok(landed) => {
+                assert!(landed.is_some(), "cut at {cut}: nothing to roll back to");
+                break;
+            }
+            Err(error) => error,
+        };
+        assert!(upload_store::shelf_list::note_install_failed(
+            &root,
+            Some(error)
+        ));
+
+        recover_installs(&root, &books);
+        let shelf = alias_on_shelf(&books);
+        landed_despite_the_error += u32::from(!shelf.is_empty());
+        if let Some(list) = listed_in_books(&root) {
+            assert_eq!(list, shelf, "cut at {cut}: {error:?}");
+        }
+    }
+    assert!(landed_despite_the_error > 0, "no cut reached the case");
+}
+
+/// A request refused before it touched the shelf costs the browser nothing.
+#[test]
+fn a_refused_change_keeps_the_browser_list() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    start_list(&root);
+    assert!(upload_store::shelf_list::note_delete_failed(
+        &root,
+        reclaim::ReclaimError::NotAFile
+    ));
+    assert!(upload_store::shelf_list::note_install_failed(
+        &root,
+        Some(install::InstallError::Empty)
+    ));
+    assert_eq!(listed(&root).expect("a list").len(), 1);
+    assert!(upload_store::shelf_list::note_install_failed(&root, None));
+    assert_eq!(listed(&root), None, "a rollback can move the old alias");
+}
+
+/// A card that refuses a change can refuse the list's removal as well. The
+/// old list can then still be read, so the session has to be told.
+#[test]
+fn a_list_that_will_not_go_is_reported() {
+    let disk = new_card();
+    let mgr = open_mgr(disk.clone());
+    let (root, books) = open_dirs(&mgr);
+    start_list(&root);
+    let landed = landing(&root, &books, BOOK_NAME, &old_body()).expect("lands");
+    disk.cut_writes_from(Some(0));
+    assert!(!upload_store::shelf_list::note_landed(
+        &root, &landed, BOOK_NAME
+    ));
+    assert!(!upload_store::shelf_list::note_removed(
+        &root,
+        false,
+        "LOOSE.EPU"
+    ));
+    assert!(!upload_store::shelf_list::note_install_failed(&root, None));
+    let error = reclaim::ReclaimError::Card;
+    assert!(!upload_store::shelf_list::note_delete_failed(&root, error));
+    disk.cut_writes_from(None);
+    assert_eq!(labels(&root), ["Loose | and long"], "still readable");
+}

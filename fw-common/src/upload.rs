@@ -26,6 +26,27 @@ pub enum SessionState {
 
 pub static UPLOAD_SESSION_STATE: AtomicU8 = AtomicU8::new(SessionState::Inactive as u8);
 
+/// Whether the browser's list on the card can be served. Kept here because a
+/// card that refuses a change can refuse to give up the old list as well.
+static SHELF_LIST_USABLE: AtomicBool = AtomicBool::new(false);
+
+/// A session's list was written, or was not.
+pub fn shelf_list_written(written: bool) {
+    SHELF_LIST_USABLE.store(written, Ordering::SeqCst);
+}
+
+/// The answer from one of the `upload_store::shelf_list` notes. A list that
+/// went wrong stays unusable until another session writes a new one.
+pub fn shelf_list_noted(usable: bool) {
+    if !usable {
+        SHELF_LIST_USABLE.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn shelf_list_usable() -> bool {
+    SHELF_LIST_USABLE.load(Ordering::SeqCst)
+}
+
 pub fn session_state() -> SessionState {
     match UPLOAD_SESSION_STATE.load(Ordering::SeqCst) {
         1 => SessionState::Active,
@@ -74,6 +95,27 @@ pub static UPLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Backward-compatible flag: true when the upload session is Active.
 pub static UPLOAD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// One request to the card's owner while a session is open.
+pub enum UploadCommand {
+    /// Write or delete a book. Answered on `UPLOAD_RESULTS`.
+    Change(UploadBegin),
+    /// Read the browser's book list from `offset` into `buffer`. Answered on
+    /// `SHELF_PIECES`, which hands the buffer back. Needs no catalog to be
+    /// invalidated and no journal to be settled, so looking at the shelf
+    /// costs the next boot nothing.
+    List {
+        offset: u32,
+        buffer: &'static mut [u8],
+    },
+}
+
+/// The answer to [`UploadCommand::List`]: `None` when there is no list to
+/// read, or the card did not answer.
+pub struct ShelfPiece {
+    pub buffer: &'static mut [u8],
+    pub piece: Option<upload_store::shelf_list::Piece>,
+}
 
 pub struct UploadBegin {
     /// The 8.3 name to delete. Empty for uploads: which alias a book lands

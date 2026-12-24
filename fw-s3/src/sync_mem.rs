@@ -29,7 +29,6 @@ pub struct SyncLoan {
     pub http_b: &'static mut [u8],
     pub wifi: Option<app_core::WifiCredentials>,
     pub wifi_hint: Option<app_core::WifiApHint>,
-    pub catalog_len: usize,
 }
 
 struct PrevFbSlot(UnsafeCell<MaybeUninit<display::fb::Framebuffer>>);
@@ -108,7 +107,6 @@ pub(crate) fn dismantle_scratch(
             http_b: core::slice::from_raw_parts_mut(regions.tail.ptr, regions.tail.len),
             wifi: None,
             wifi_hint: None,
-            catalog_len: 0,
         }
     }
 }
