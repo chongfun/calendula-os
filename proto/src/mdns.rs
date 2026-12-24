@@ -97,7 +97,9 @@ fn rival(packet: &[u8], label: &str, ip: [u8; 4]) -> Option<bool> {
         let data = next + 10;
         let len = usize::from(be16(packet, next + 8)?);
         let value = packet.get(data..data + len)?;
-        if ours && is_response && matches!(kind, TYPE_A | TYPE_AAAA) && value != ip {
+        // Any record is a claim to the name, apart from the two we send.
+        let not_ours = kind != TYPE_NSEC && (kind, value) != (TYPE_A, &ip[..]);
+        if ours && is_response && class == CLASS_IN && not_ours {
             return Some(true);
         }
         if ours && !is_response && proposed.contains(&index) {
@@ -128,7 +130,7 @@ pub fn handle_query(
     }
     let mut at = HEADER;
     let mut address = None;
-    let mut only_v6 = false;
+    let mut only_v6 = None;
     let mut multicast = false;
     for _ in 0..be16(packet, 4)? {
         let (ours, next) = match_name(packet, at, label)?;
@@ -140,27 +142,28 @@ pub fn handle_query(
         }
         match kind {
             TYPE_A | TYPE_ANY => address = Some((kind, class & !CLASS_TOP_BIT)),
-            TYPE_AAAA => only_v6 = true,
+            TYPE_AAAA => only_v6 = Some((kind, class & !CLASS_TOP_BIT)),
             _ => continue,
         }
         // Multicast the reply unless every question accepts unicast.
         multicast |= class & CLASS_TOP_BIT == 0;
     }
     if src_port != PORT {
-        let (kind, class) = address?;
-        let len = encode_legacy(be16(packet, 0)?, kind, class, label, ip, out)?;
+        let question = address.or(only_v6)?;
+        let ip = address.map(|_| ip);
+        let len = encode_legacy(be16(packet, 0)?, question, label, ip, out)?;
         return Some(Reply {
             len,
             target: Target::Unicast,
         });
     }
-    if address.is_none() && !only_v6 {
+    if address.is_none() && only_v6.is_none() {
         return None;
     }
     // A question that already lists the answer wants no reply (7.1).
     let known = known_answers(packet, at, label, ip);
     let give_address = address.is_some() && !known.address;
-    if !give_address && !(only_v6 && !known.only_v4) {
+    if !give_address && (only_v6.is_none() || known.only_v4) {
         return None;
     }
     // Asked only for an IPv6 address, the useful answer is that there is
@@ -244,20 +247,23 @@ fn encode_records(label: &str, ip: Option<[u8; 4]>, out: &mut [u8]) -> Option<us
     Some(packet.at)
 }
 
+/// Without an address, the reply plain DNS gives for a name that has no
+/// record of the kind asked for: the question, and no answers.
 fn encode_legacy(
     id: u16,
-    kind: u16,
-    class: u16,
+    (kind, class): (u16, u16),
     label: &str,
-    ip: [u8; 4],
+    ip: Option<[u8; 4]>,
     out: &mut [u8],
 ) -> Option<usize> {
-    let mut packet = Packet::start(out, id, 0x84, 1, 1, 0, 0)?;
+    let mut packet = Packet::start(out, id, 0x84, 1, u16::from(ip.is_some()), 0, 0)?;
     packet.name(label)?;
     packet.u16(kind)?;
     packet.u16(class)?;
-    packet.bytes(&NAME_POINTER)?;
-    packet.record(TYPE_A, CLASS_IN, LEGACY_TTL_SECS, &ip)?;
+    if let Some(ip) = ip {
+        packet.bytes(&NAME_POINTER)?;
+        packet.record(TYPE_A, CLASS_IN, LEGACY_TTL_SECS, &ip)?;
+    }
     Some(packet.at)
 }
 
@@ -507,10 +513,13 @@ mod tests {
         expected.extend([0, 1, 0, 1]);
         expected.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 168, 1, 42]);
         assert_eq!(wire, expected);
-        assert_eq!(
-            ask(&query(1, &[(&ours(), TYPE_AAAA, CLASS_IN)]), 54321),
-            None
-        );
+        // Asked for an IPv6 address, it says there is none.
+        let v6 = query(0xABCD, &[(&ours(), TYPE_AAAA, CLASS_IN)]);
+        let (wire, target) = ask(&v6, 54321).unwrap();
+        assert_eq!(target, Target::Unicast);
+        let mut expected = v6;
+        expected[2] = 0x84;
+        assert_eq!(wire, expected);
     }
 
     #[test]
@@ -597,6 +606,31 @@ mod tests {
         assert!(!names_a_rival(&probe[..len], NAME, IP));
         let question = query(0, &[(&ours(), TYPE_A, CLASS_IN)]);
         assert!(!names_a_rival(&question, NAME, IP));
+    }
+
+    #[test]
+    fn a_name_held_with_any_kind_of_record_is_taken() {
+        let response = |kind: u16, data: &[u8]| {
+            let mut packet = std::vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            packet.extend(wire_name(&ours()));
+            packet.extend(kind.to_be_bytes());
+            packet.extend([0x80, 1, 0, 0, 0, 120, 0, data.len() as u8]);
+            packet.extend(data);
+            packet
+        };
+        let cname = response(5, &wire_name(&["other", "local"]));
+        assert!(names_a_rival(&cname, NAME, IP));
+        assert!(names_a_rival(&response(TYPE_AAAA, &[0xFE; 16]), NAME, IP));
+        assert!(!names_a_rival(&cname, "calendula-de110a", IP));
+        // The same record in another class is about something else.
+        let mut chaos = cname.clone();
+        let class = HEADER + wire_name(&ours()).len() + 2;
+        chaos[class..class + 2].copy_from_slice(&[0, 3]);
+        assert!(!names_a_rival(&chaos, NAME, IP));
+        // The two records this reader sends, heard back.
+        let nsec = [0xC0, 12, 0, 1, 0x40];
+        assert!(!names_a_rival(&response(TYPE_NSEC, &nsec), NAME, IP));
+        assert!(!names_a_rival(&response(TYPE_A, &IP), NAME, IP));
     }
 
     /// Neither of two readers starting together has the name yet, so neither
