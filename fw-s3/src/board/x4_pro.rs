@@ -893,10 +893,14 @@ impl InputRuntime {
         }
     }
 
-    /// Use up the tries a failed clock write has left. Deep sleep restarts
-    /// the firmware, which would drop the held write, so the input task
-    /// calls this before it lets the device sleep.
+    /// Write a time the reader has just set, and use up the tries a failed
+    /// write has left. Deep sleep restarts the firmware, which would drop a
+    /// held write, so the input task calls this before it lets the device
+    /// sleep.
     pub async fn finish_clock_write(&mut self) {
+        if let Some(minute_of_day) = fw_common::take_wall_clock_set() {
+            self.clock_write = Some(fw_common::ClockWrite::new(minute_of_day));
+        }
         while let Some(write) = self.clock_write.take() {
             self.try_clock_write(write).await;
         }

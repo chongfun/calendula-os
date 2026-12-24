@@ -2961,9 +2961,12 @@ impl eframe::App for EmulatorApp {
                 }
             }
         }
+        // The window sleeps between events, so the emulated clock moves
+        // before a key or a sidebar control draws a frame with the time.
+        let now_ms = self.now_ms();
+        self.emulator.advance_clock(now_ms);
         self.handle_keys(ctx);
 
-        let now_ms = self.now_ms();
         egui::SidePanel::right("state").show(ctx, |ui| {
             let state = self.emulator.state();
             ui.heading("X4 Emulator");
