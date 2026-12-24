@@ -1,0 +1,106 @@
+//! The board clock as the rest of the firmware sees it.
+//!
+//! One task owns the clock chip, because it owns the bus the chip is on. It
+//! publishes each reading here and takes from here the time the reader asked
+//! for. The app task reads the latest reading and asks for a new time. Neither
+//! waits on the other.
+
+use core::cell::Cell;
+
+use app_core::WallClock;
+use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
+
+#[derive(Clone, Copy)]
+struct ClockBoard {
+    reading: WallClock,
+    /// A time the reader set that the clock's owner has not taken yet.
+    pending_set: Option<u16>,
+}
+
+impl ClockBoard {
+    const fn new() -> Self {
+        Self {
+            reading: WallClock::ABSENT,
+            pending_set: None,
+        }
+    }
+
+    const fn publish_reading(mut self, reading: WallClock) -> Self {
+        // Drop readings while a set is waiting, since they can predate the
+        // new time. The owner reads again after it writes.
+        if self.pending_set.is_none() {
+            self.reading = reading;
+        }
+        self
+    }
+
+    const fn request_set(mut self, minute_of_day: u16) -> Self {
+        self.reading = WallClock::at(minute_of_day);
+        self.pending_set = self.reading.minute_of_day();
+        self
+    }
+}
+
+static CLOCK: Mutex<CriticalSectionRawMutex, Cell<ClockBoard>> =
+    Mutex::new(Cell::new(ClockBoard::new()));
+
+/// The clock's latest reading, or [`WallClock::ABSENT`] on a board that has
+/// published none.
+pub fn wall_clock() -> WallClock {
+    CLOCK.lock(|cell| cell.get().reading)
+}
+
+/// Publish what the clock chip just read. Called by the task that owns it.
+pub fn publish_wall_clock_reading(reading: WallClock) {
+    CLOCK.lock(|cell| cell.set(cell.get().publish_reading(reading)));
+}
+
+/// Ask for the clock to be set to `minute_of_day`. Readers see the new time
+/// at once; the chip gets it when its owner next looks.
+pub fn request_wall_clock_set(minute_of_day: u16) {
+    CLOCK.lock(|cell| cell.set(cell.get().request_set(minute_of_day)));
+}
+
+/// The time the reader asked for, if one is waiting. Called by the task that
+/// owns the clock chip, which writes it and then publishes a fresh reading.
+pub fn take_wall_clock_set() -> Option<u16> {
+    CLOCK.lock(|cell| {
+        let mut board = cell.get();
+        let pending = board.pending_set.take();
+        cell.set(board);
+        pending
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_set_shows_at_once_and_outlasts_a_reading_taken_before_the_write() {
+        let board = ClockBoard::new();
+        assert_eq!(board.reading, WallClock::ABSENT);
+
+        let running = board.publish_reading(WallClock::at(9 * 60 + 41));
+        assert_eq!(running.reading.minute_of_day(), Some(9 * 60 + 41));
+
+        // The reader sets 10:40 while the owner is mid-read of 9:41.
+        let mut asked = running.request_set(10 * 60 + 40);
+        assert_eq!(asked.reading.minute_of_day(), Some(10 * 60 + 40));
+        let stale = asked.publish_reading(WallClock::at(9 * 60 + 41));
+        assert_eq!(stale.reading.minute_of_day(), Some(10 * 60 + 40));
+
+        // The owner takes the time once, writes it, and its readings count
+        // again from then on.
+        assert_eq!(asked.pending_set.take(), Some(10 * 60 + 40));
+        assert_eq!(asked.pending_set, None);
+        let ticked = asked.publish_reading(WallClock::at(10 * 60 + 41));
+        assert_eq!(ticked.reading.minute_of_day(), Some(10 * 60 + 41));
+
+        // A clock that lost power reads as unset.
+        assert_eq!(
+            ticked.publish_reading(WallClock::UNSET).reading,
+            WallClock::UNSET
+        );
+    }
+}

@@ -842,6 +842,7 @@ impl OpenSequence {
                 refresh_policy: 0,
                 front_buttons: 0,
                 image_mode: 0,
+                clock_format: 0,
                 frontlight_available: false,
                 frontlight_brightness: 0,
                 frontlight_warmth: 0,
@@ -862,6 +863,7 @@ impl OpenSequence {
             alignment: self.type_settings.alignment as u8,
             image_mode: pointer.image_mode,
             margins: self.type_settings.margins as u8,
+            clock_format: pointer.clock_format,
             frontlight_available: pointer.frontlight_available,
             frontlight_brightness: pointer.frontlight_brightness,
             frontlight_warmth: pointer.frontlight_warmth,
@@ -1396,6 +1398,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins: 0,
+            clock_format: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
             frontlight_warmth: 0,
@@ -1889,6 +1892,7 @@ mod tests {
             refresh_policy: 2,
             front_buttons: 1,
             image_mode: 1,
+            clock_format: 1,
             frontlight_available: true,
             frontlight_brightness: 45,
             frontlight_warmth: 30,
@@ -1948,6 +1952,7 @@ mod tests {
                 assert_eq!(record.refresh_policy, pointer_settings.refresh_policy);
                 assert_eq!(record.front_buttons, pointer_settings.front_buttons);
                 assert_eq!(record.image_mode, pointer_settings.image_mode);
+                assert_eq!(record.clock_format, pointer_settings.clock_format);
                 assert_eq!(
                     record.frontlight_available,
                     pointer_settings.frontlight_available
@@ -1990,6 +1995,7 @@ mod tests {
                 refresh_policy: 0,
                 front_buttons: 0,
                 image_mode: 0,
+                clock_format: 0,
                 frontlight_available: false,
                 frontlight_brightness: 0,
                 frontlight_warmth: 0,

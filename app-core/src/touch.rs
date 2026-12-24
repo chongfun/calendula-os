@@ -802,6 +802,15 @@ pub enum UiAction {
     /// value. Relative, so repeated taps on one drawn frame keep stepping
     /// while the repaint that shows the new value is still owed.
     StepFrontlight { warmth: bool, up: bool },
+    /// Open the Set clock screen from the Settings list.
+    OpenClock,
+    /// Step one digit group of the time being composed. Relative, like
+    /// [`UiAction::StepFrontlight`], so quick taps all count.
+    StepClock { field: crate::ClockField, up: bool },
+    /// Set the board's clock to the composed time and return to the list.
+    SetClock,
+    /// Choose how times are written, from the Set clock screen.
+    SetClockFormat(crate::ClockFormat),
     /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
     StartPortal,
     /// Begin or confirm forgetting the saved Wi-Fi network.

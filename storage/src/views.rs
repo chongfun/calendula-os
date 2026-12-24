@@ -1359,6 +1359,14 @@ pub fn sleep_request_from_saved_state(
         touch_reading_hub: app_core::TouchReadingHubCaps::EMPTY,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: 0,
+        // The sleep frame is drawn before the device stops, so a time on it
+        // would be wrong for as long as it shows.
+        #[cfg(feature = "touch-ui")]
+        clock: app_core::WallClock::ABSENT,
+        #[cfg(feature = "touch-ui")]
+        clock_draft: None,
+        #[cfg(feature = "touch-ui")]
+        clock_format: app_core::ClockFormat::TwentyFourHour,
         sync_status: SyncStatus::NotConfigured,
         wifi_ssid: [0; 32],
         wifi_ssid_len: 0,

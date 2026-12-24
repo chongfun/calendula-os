@@ -1,0 +1,24 @@
+# TouchFirst Settings in portrait with the 12-hour clock saved: the Clock row
+# writes the evening as PM.
+input_model = "touch-first"
+frontlight = true
+clock = "21:41"
+clock_format = "12-hour"
+
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+touch_viewport_start = 0
+clock_format = "12-hour"

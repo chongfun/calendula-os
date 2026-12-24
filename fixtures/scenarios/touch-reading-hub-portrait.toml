@@ -1,6 +1,7 @@
 # TouchFirst Imprint Reading Hub overlay in portrait.
 input_model = "touch-first"
 frontlight = true
+clock = "9:41"
 
 [[steps]]
 library = "Scanned"

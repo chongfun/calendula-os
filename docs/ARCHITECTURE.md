@@ -1050,11 +1050,69 @@ pushes no target. The light rows step with a minus and a plus through
 current value on `FRONTLIGHT_LEVELS` or `FRONTLIGHT_WARMTHS`, so a second tap
 counts even though the label is still the old one. The light and its saved
 value change on each step. The label repaints once:
-`app_core::touch_light_step_defers_repaint` holds it for
-`TOUCH_LIGHT_STEP_REPAINT_QUIET_MS` after the last step, and for
-`TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
+`app_core::touch_step_defers_repaint` holds it for
+`TOUCH_STEP_REPAINT_QUIET_MS` after the last step, and for
+`TOUCH_STEP_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
 refresh would drop the tap in progress. Any other render draws the current
 label and cancels the held one. Both emulators hold the repaint the same way.
+
+On a board with a clock, Settings ends with a `Clock` row showing the time,
+or `not set`, and a `Set` button (`UiAction::OpenClock`). It is not a
+`SettingKey`, and the time is not saved, because the clock chip keeps it. The
+eleventh row closes up the row spacing
+(`touch_settings_visible_rows`, `SettingsRowMetrics::for_list`), so portrait
+stays one page and landscape two. A board without a clock has no Clock row
+and keeps the roomier spacing. The reading hub's header shows the time left of
+the battery when the clock is set.
+
+`Set` opens the Set clock screen, which is the Settings view with
+`ReaderState::clock_draft` holding the time being composed. It starts from the
+clock's reading, or `CLOCK_DRAFT_START` (12:00) when the clock has none. Plus
+and minus over the hours, the minute tens and the minute ones send
+`UiAction::StepClock { field, up }`, each group wrapping alone
+(`step_clock_minutes`). The digit steps hold their repaint as the light steps
+do. `SET CLOCK` sends `UiAction::SetClock`; the footer `CANCEL`, Home and
+leaving Settings drop the draft. While the draft is open no other Settings
+action runs.
+
+The same screen chooses how times are written, with `12-hour` and `24-hour`
+buttons above the digits in portrait and beside them in landscape
+(`UiAction::SetClockFormat`). `ClockFormat` is a setting: it holds as soon as
+it is tapped, whether or not the time is then set, and `format_clock` writes
+the Clock row and the hub header as `21:41` or `9:41 PM`. On the 12-hour
+clock the screen adds AM or PM as a fourth group (`ClockField::Meridiem`),
+where either step is the other half of the day, and the hour turns through
+its own half. A draft is a minute of the day whichever format shows it.
+
+The format is saved with the other settings. It rides
+`PersistedAppState::clock_format` and `PointerSettings::clock_format` into bit
+5 of the `AppStateRecord` alignment byte (`proto::nvm::pack_clock_format`),
+beside the alignment, image mode and margins, and comes back on the
+`Restored` and `SettingsRestored` events. Zero is 24-hour, so a record written
+without the bit reads as 24-hour and the record version stays the same. The
+field is not behind `touch-ui`: a board with no clock shows no time but hands
+the bit back as it found it, so a card that visits one keeps the choice.
+
+The reducer keeps no time. `WallClock` is `ABSENT` on a board with no clock,
+`UNSET` for a clock with no time, or a minute of the day. The app task copies
+the latest reading in with `ReaderState::with_clock` before each input, and
+`send_render` stamps the request with the reading at that moment.
+`app_core::touch_clock_set` names the one input that sets the clock, and the
+app task passes its time to `fw_common::request_wall_clock_set`.
+
+`fw_common::clock` is the cell between the two tasks. The X4 Pro input task
+owns the BM8563 because it owns I2C0. Each poll `InputRuntime::poll_clock`
+takes a waiting time (`take_wall_clock_set`), writes it with the seconds at
+zero and the chip's date kept (or 2026-01-01 when the chip has no valid
+date), then reads the chip about once a second and publishes the reading. A
+reading published while a set is waiting is dropped, so the old time cannot
+reappear after `SET CLOCK`. A failed read keeps the last reading. The sleep
+frame carries no time, since it stands for as long as the device is off.
+The desktop emulator takes a scenario-wide `clock = "9:41"` or `"unset"` and
+has no clock without it; its window starts a touch board unset. A scenario's
+`clock_format = "12-hour"` starts it with that format saved, and `[expect]`
+can check `clock_format`. The web emulator starts a touch board at the
+visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.
 
 A touch Library row marks the book the reader has open with a bar in the left
 margin and a heavier title (`UiLibraryRow::open`). The store answers it by
@@ -2752,7 +2810,7 @@ fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT
 fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
-fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch
+fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch, clock reads and sets through `fw_common::clock`
 fw_s3::log                 `bench_log!` telemetry macro gated on `serial-log`
 fw_s3::bench_selftest      thin S3 wrapper over fw_common::bench_selftest (`bench-selftest` feature)
 fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + storage::card::Card + uploads

@@ -1,0 +1,54 @@
+# TouchFirst Set clock screen in landscape with the 12-hour clock already
+# saved: the evening reads as PM, and the format choice stands beside the
+# digits.
+input_model = "touch-first"
+frontlight = true
+clock = "21:41"
+clock_format = "12-hour"
+
+# Home dock: Settings.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# Orientation row: landscape, which keeps that row's page.
+[[steps]]
+touch = "down"
+x = 320
+y = 463
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 320
+y = 463
+advance_ms = 40
+
+# Clock row: Set.
+[[steps]]
+touch = "down"
+x = 712
+y = 330
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 712
+y = 330
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "landscape-bottom"
+clock = "21:41"
+clock_draft = "21:41"
+clock_format = "12-hour"
+clock_sets = 0

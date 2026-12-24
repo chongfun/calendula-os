@@ -881,6 +881,16 @@
     if (typeof wasm.x4_set_frontlight_available === "function") {
       wasm.x4_set_frontlight_available(1);
     }
+    // The X4 Pro has a clock. Start it at the visitor's local time, which
+    // they can change in Settings as they would on the device.
+    if (typeof wasm.x4_set_clock === "function") {
+      const clockNow = new Date();
+      wasm.x4_set_clock(
+        clockNow.getHours() * 60 + clockNow.getMinutes(),
+        clockNow.getSeconds(),
+        performance.now()
+      );
+    }
   }
 
   // Hand a fetched body to the wasm: stage a buffer, copy, commit. The

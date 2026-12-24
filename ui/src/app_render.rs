@@ -404,6 +404,12 @@ fn render_request_inner(
         touch_library_in_folder: request.touch_library_in_folder,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: request.touch_viewport_start,
+        #[cfg(feature = "touch-ui")]
+        clock: request.clock,
+        #[cfg(feature = "touch-ui")]
+        clock_draft: request.clock_draft,
+        #[cfg(feature = "touch-ui")]
+        clock_format: request.clock_format,
     };
     #[cfg(feature = "touch-ui")]
     if let Some(hit_map) = hit_map {

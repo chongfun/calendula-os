@@ -1,0 +1,80 @@
+# TouchFirst Set clock screen in portrait, changed to the 12-hour clock: the
+# format is chosen at the top, AM becomes PM, then one hour up. Every tap
+# lands on the same control on the X4 and the X3, whose panels differ in
+# width.
+input_model = "touch-first"
+frontlight = true
+clock = "9:41"
+
+# Home dock: Settings.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+# Clock row: Set.
+[[steps]]
+touch = "down"
+x = 444
+y = 711
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 444
+y = 711
+advance_ms = 40
+
+# Clock format: 12-hour.
+[[steps]]
+touch = "down"
+x = 170
+y = 100
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 170
+y = 100
+advance_ms = 40
+
+# AM or PM: plus.
+[[steps]]
+touch = "down"
+x = 396
+y = 208
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 396
+y = 208
+advance_ms = 40
+
+# Hour: plus.
+[[steps]]
+touch = "down"
+x = 116
+y = 208
+advance_ms = 200
+
+[[steps]]
+touch = "up"
+x = 116
+y = 208
+advance_ms = 40
+
+[expect]
+view = "Settings"
+orientation = "portrait-left"
+clock = "9:41"
+clock_draft = "22:41"
+clock_format = "12-hour"
+clock_sets = 0

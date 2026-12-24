@@ -1387,9 +1387,12 @@ pub fn apply_global_settings(record: &mut AppStateRecord, settings: app_core::Pe
     record.font_weight = settings.font_weight;
     record.font_family = settings.font_family;
     record.front_buttons = settings.front_buttons;
-    record.alignment = proto::nvm::pack_margins(
-        proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode),
-        settings.margins,
+    record.alignment = proto::nvm::pack_clock_format(
+        proto::nvm::pack_margins(
+            proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode),
+            settings.margins,
+        ),
+        settings.clock_format,
     );
 }
 

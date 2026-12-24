@@ -37,6 +37,14 @@ pub struct Scenario {
     /// Optional chapter titles for SD book Contents rendering.
     #[serde(default)]
     chapter_titles: Vec<String>,
+    /// Optional board clock: a 24-hour time such as `"9:41"`, or `"unset"`
+    /// for a clock that has no time yet. Without it the board has no clock.
+    #[serde(default)]
+    clock: Option<String>,
+    /// Optional saved clock format to start with: `"12-hour"` or
+    /// `"24-hour"`. Without it the format is the default, 24-hour.
+    #[serde(default)]
+    clock_format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +126,14 @@ struct Expect {
     touch_phase: Option<String>,
     touch_viewport_start: Option<u16>,
     refresh_count: Option<u64>,
+    /// The board clock's reading, written as the scenario's `clock` is.
+    clock: Option<String>,
+    /// The time on the Set clock screen, or `"closed"` for the Settings list.
+    clock_draft: Option<String>,
+    /// How many times the Set clock screen set the board clock.
+    clock_sets: Option<u64>,
+    /// How times are written: `"12-hour"` or `"24-hour"`.
+    clock_format: Option<String>,
 }
 
 impl Scenario {
@@ -153,6 +169,12 @@ impl Scenario {
     pub fn run(&self, emu: &mut Emulator) -> Result<(), String> {
         emu.set_hold_storage(self.hold_storage);
         emu.set_chapter_titles(self.chapter_titles.clone());
+        if let Some(clock) = &self.clock {
+            emu.set_wall_clock(parse_wall_clock(clock)?);
+        }
+        if let Some(format) = &self.clock_format {
+            emu.set_clock_format(parse_clock_format(format)?);
+        }
         if let Some(enabled) = self.edge_slide {
             let mut cfg = emu.touch_config();
             cfg.edge_slide_enabled = enabled;
@@ -241,7 +263,7 @@ impl Scenario {
             }
         }
         // A scenario ends on the frame the reader would be left looking at.
-        emu.settle_light_repaint();
+        emu.settle_step_repaint();
         Ok(())
     }
 
@@ -495,8 +517,61 @@ impl Scenario {
         if let Some(expected) = self.expect.refresh_count {
             expect_eq("refresh_count", expected, emu.refresh_count())?;
         }
+        if let Some(expected) = &self.expect.clock {
+            expect_eq("clock", parse_wall_clock(expected)?, emu.wall_clock_now())?;
+        }
+        if let Some(expected) = &self.expect.clock_draft {
+            let expected = if expected == "closed" {
+                None
+            } else {
+                parse_wall_clock(expected)?.minute_of_day()
+            };
+            expect_eq("clock_draft", expected, state.clock_draft)?;
+        }
+        if let Some(expected) = self.expect.clock_sets {
+            expect_eq("clock_sets", expected, emu.wall_clock_set_count())?;
+        }
+        if let Some(expected) = &self.expect.clock_format {
+            expect_eq(
+                "clock_format",
+                parse_clock_format(expected)?,
+                state.clock_format,
+            )?;
+        }
         Ok(())
     }
+}
+
+/// A scenario's clock format: `"12-hour"` or `"24-hour"`.
+fn parse_clock_format(text: &str) -> Result<app_core::ClockFormat, String> {
+    match text {
+        "12-hour" => Ok(app_core::ClockFormat::TwelveHour),
+        "24-hour" => Ok(app_core::ClockFormat::TwentyFourHour),
+        _ => Err(format!(
+            "clock_format {text:?} is not \"12-hour\" or \"24-hour\""
+        )),
+    }
+}
+
+/// A scenario's clock value: `"unset"`, or a 24-hour `H:MM`.
+fn parse_wall_clock(text: &str) -> Result<app_core::WallClock, String> {
+    if text == "unset" {
+        return Ok(app_core::WallClock::UNSET);
+    }
+    let parsed = text.split_once(':').and_then(|(hour, minute)| {
+        let hour: u16 = hour.parse().ok()?;
+        let minute: u16 = minute.parse().ok()?;
+        (hour < 24 && minute < 60 && minute_digits(text)).then_some(hour * 60 + minute)
+    });
+    parsed
+        .map(app_core::WallClock::at)
+        .ok_or_else(|| format!("clock {text:?} is not \"unset\" or a 24-hour H:MM"))
+}
+
+/// Minutes are written with both digits, so `9:5` is a mistake, not 9:05.
+fn minute_digits(text: &str) -> bool {
+    text.split_once(':')
+        .is_some_and(|(_, minute)| minute.len() == 2)
 }
 
 fn run_touch_step(

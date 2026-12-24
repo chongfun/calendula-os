@@ -324,11 +324,17 @@ pub struct Emulator {
     frontlight_save_count: u64,
     last_frontlight_save: Option<(u8, u8)>,
     frame_epoch: u32,
-    /// When the Settings light rows repaint their labels, as the firmware's
-    /// app task holds it: set by a light step, cleared by any render.
-    light_repaint_at_ms: Option<u32>,
+    /// When a Settings step control repaints its value, as the firmware's
+    /// app task holds it: set by a light or clock step, cleared by any render.
+    step_repaint_at_ms: Option<u32>,
     /// The latest time a touch call gave, which is the only clock there is.
     touch_now_ms: u32,
+    /// The board clock: what it read when it was last set, and when that
+    /// was on `touch_now_ms`. Absent until a scenario or the window gives
+    /// the emulated board one.
+    wall_clock: app_core::WallClock,
+    wall_clock_set_at_ms: u32,
+    wall_clock_set_count: u64,
     fb_revision: u64,
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
@@ -416,8 +422,11 @@ impl Emulator {
             frontlight_save_count: 0,
             last_frontlight_save: None,
             frame_epoch: 0,
-            light_repaint_at_ms: None,
+            step_repaint_at_ms: None,
             touch_now_ms: 0,
+            wall_clock: app_core::WallClock::ABSENT,
+            wall_clock_set_at_ms: 0,
+            wall_clock_set_count: 0,
             fb_revision: 0,
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
@@ -457,6 +466,39 @@ impl Emulator {
                 self.render(app_core::RenderKind::Page);
             }
         }
+    }
+
+    /// Give the emulated board a clock reading `clock` as of now, or take
+    /// its clock away.
+    pub fn set_wall_clock(&mut self, clock: app_core::WallClock) {
+        self.wall_clock = clock;
+        self.wall_clock_set_at_ms = self.touch_now_ms;
+        self.state = self.state.with_clock(self.wall_clock_now());
+    }
+
+    /// Start with `format` as the saved clock format, as a restore would.
+    pub fn set_clock_format(&mut self, format: app_core::ClockFormat) {
+        self.state.clock_format = format;
+    }
+
+    /// The emulated board clock's reading: the time it was set to, moved on
+    /// by the emulated time since.
+    pub fn wall_clock_now(&self) -> app_core::WallClock {
+        match self.wall_clock.minute_of_day() {
+            Some(minute_of_day) => {
+                let elapsed_min =
+                    self.touch_now_ms.wrapping_sub(self.wall_clock_set_at_ms) / 60_000;
+                let minutes =
+                    (u32::from(minute_of_day) + elapsed_min) % u32::from(app_core::MINUTES_PER_DAY);
+                app_core::WallClock::at(minutes as u16)
+            }
+            None => self.wall_clock,
+        }
+    }
+
+    /// How many times the Set clock screen has set the board clock.
+    pub fn wall_clock_set_count(&self) -> u64 {
+        self.wall_clock_set_count
     }
 
     pub fn set_input_model(&mut self, input_model: UiInputModel) {
@@ -634,10 +676,18 @@ impl Emulator {
         {
             return;
         }
+        // As the firmware's app task does, read the board clock before the
+        // reducer runs, so the Set clock screen starts from the time now.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         if matches!(event, InputEvent::ButtonRepeat { .. }) && self.state == previous {
             return;
+        }
+        if app_core::touch_clock_set(event, &previous, &self.state).is_some() {
+            self.wall_clock = self.state.clock;
+            self.wall_clock_set_at_ms = self.touch_now_ms;
+            self.wall_clock_set_count += 1;
         }
         self.retire_open_outside_reading();
         if ReaderSource::from_book_id(self.state.book_id).is_sd()
@@ -810,11 +860,11 @@ impl Emulator {
             }
             let frame_usable = !self.displayed_hit_map.overflowed();
             if !awaiting_jump_result
-                && app_core::touch_light_step_defers_repaint(event, &previous, &self.state)
+                && app_core::touch_step_defers_repaint(event, &previous, &self.state)
             {
-                self.light_repaint_at_ms = Some(
+                self.step_repaint_at_ms = Some(
                     self.touch_now_ms
-                        .wrapping_add(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS),
+                        .wrapping_add(app_core::TOUCH_STEP_REPAINT_QUIET_MS),
                 );
             } else if !awaiting_jump_result
                 && app_core::touch_first_input_owes_render(
@@ -938,34 +988,34 @@ impl Emulator {
                 && self.sd_reader_status == EmulatedReaderStatus::Loading)
     }
 
-    /// Move the emulated clock, repainting the Settings light labels once
-    /// their quiet window has ended. With a finger down the repaint waits,
+    /// Move the emulated clock, repainting a held Settings step value once
+    /// its quiet window has ended. With a finger down the repaint waits,
     /// as it does on the device, where it would drop the tap in progress.
     pub fn advance_clock(&mut self, now_ms: u32) {
         self.touch_now_ms = now_ms;
-        let Some(at_ms) = self.light_repaint_at_ms else {
+        let Some(at_ms) = self.step_repaint_at_ms else {
             return;
         };
         if now_ms.wrapping_sub(at_ms) > u32::MAX / 2 {
             return;
         }
         if self.touch.is_active() {
-            self.light_repaint_at_ms =
-                Some(now_ms.wrapping_add(app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS));
+            self.step_repaint_at_ms =
+                Some(now_ms.wrapping_add(app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS));
         } else {
-            self.settle_light_repaint();
+            self.settle_step_repaint();
         }
     }
 
-    /// Whether a light step's label repaint is still owed.
+    /// Whether a Settings step's value repaint is still owed.
     #[cfg(feature = "gui")]
-    pub fn light_repaint_pending(&self) -> bool {
-        self.light_repaint_at_ms.is_some()
+    pub fn step_repaint_pending(&self) -> bool {
+        self.step_repaint_at_ms.is_some()
     }
 
     /// Draw the light labels a step left out of date, if any are.
-    pub fn settle_light_repaint(&mut self) {
-        if self.light_repaint_at_ms.take().is_some() && self.state.view == AppView::Settings {
+    pub fn settle_step_repaint(&mut self) {
+        if self.step_repaint_at_ms.take().is_some() && self.state.view == AppView::Settings {
             self.render(app_core::RenderKind::Page);
         }
     }
@@ -2105,8 +2155,10 @@ impl Emulator {
 
     fn render(&mut self, kind: app_core::RenderKind) {
         self.cancel_active_touch_for_conflict();
-        self.light_repaint_at_ms = None;
+        self.step_repaint_at_ms = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
+        // The firmware stamps the clock's reading where it sends a render.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let request = self.state.render_request(kind);
         let loading_plate = request.view == AppView::Reading
             && ReaderSource::from_book_id(request.book_id).is_sd()
@@ -2767,12 +2819,18 @@ struct EmulatorApp {
 #[cfg(feature = "gui")]
 impl EmulatorApp {
     fn new(sd_root: Option<PathBuf>, input_model: UiInputModel) -> Self {
+        let mut emulator = Emulator::boot_with_options(
+            sd_root,
+            input_model,
+            input_model == UiInputModel::TouchFirst,
+        );
+        // The touch board has a clock. It starts with no time, as the
+        // device's does until its reader sets one in Settings.
+        if input_model == UiInputModel::TouchFirst {
+            emulator.set_wall_clock(app_core::WallClock::UNSET);
+        }
         Self {
-            emulator: Emulator::boot_with_options(
-                sd_root,
-                input_model,
-                input_model == UiInputModel::TouchFirst,
-            ),
+            emulator,
             texture: None,
             frame_upload: FrameUploadState::default(),
             started_at: std::time::Instant::now(),
@@ -2949,7 +3007,7 @@ impl eframe::App for EmulatorApp {
                     || self.emulator.touch_phase() != RecognizerPhase::Idle
                 {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
-                } else if self.emulator.light_repaint_pending() {
+                } else if self.emulator.step_repaint_pending() {
                     ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
@@ -6512,7 +6570,7 @@ mod tests {
             assert_eq!(emu.last_frontlight_pwm(), Some((100, 50)));
             assert_eq!(emu.last_frontlight_save(), Some((100, 50)));
             assert_eq!(emu.refresh_count(), r_settings, "steps hold the repaint");
-            clock += app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS;
+            clock += app_core::TOUCH_STEP_REPAINT_QUIET_MS;
             emu.touch_tick(clock);
             assert_eq!(emu.refresh_count(), r_settings + 1, "one repaint for both");
             assert!(
@@ -6876,7 +6934,7 @@ mod tests {
                 // Home -> Settings still opens at page 1.
                 let portrait = app_core::is_portrait(orientation);
                 let total = usize::from(settings_item_count_for_model(frontlight_available, true));
-                let visible_rows = touch_settings_visible_rows(portrait);
+                let visible_rows = touch_settings_visible_rows(portrait, total);
                 let home_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
                 tap_center(&mut emu, home_settings, &mut clock);
                 assert_eq!(emu.state().view, AppView::Settings);

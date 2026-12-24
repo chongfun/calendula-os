@@ -151,11 +151,12 @@ async fn run_inner(
     let mut boot_render_pending = true;
     let mut battery_seeded = false;
     let mut boot_render_deadline: Option<Instant> = None;
-    // When the Settings light rows repaint their labels. A step changes the
-    // light at once and pushes this back, so a run of taps costs one refresh
-    // and each tap lands on a settled frame.
+    // When a Settings step control repaints its value: a light row, or a
+    // digit on the Set clock screen. A step applies at once and pushes this
+    // back, so a run of taps costs one refresh and each tap lands on a
+    // settled frame.
     #[cfg(feature = "touch-ui")]
-    let mut light_repaint_deadline: Option<Instant> = None;
+    let mut step_repaint_deadline: Option<Instant> = None;
     // Deep-sleep wake starts from a temporary Home state. Drop navigation
     // until saved position is restored (or the card proves unreadable), so
     // quick presses cannot act on that placeholder behind the sleep image.
@@ -171,10 +172,10 @@ async fn run_inner(
 
     loop {
         // A step is taken only on a settled frame, so a render in flight was
-        // sent after it and already carries the light the labels owe.
+        // sent after it and already carries the value the frame owes.
         #[cfg(feature = "touch-ui")]
         if rendering {
-            light_repaint_deadline = None;
+            step_repaint_deadline = None;
         }
         // Every event has been handled: if the reader is on a settled page
         // with nothing in flight, let the display task draw the next one.
@@ -209,7 +210,7 @@ async fn run_inner(
                 offer_parked_storage(&pending_storage),
                 select(
                     wait_for_deadline(boot_render_deadline),
-                    wait_for_deadline(light_repaint_deadline),
+                    wait_for_deadline(step_repaint_deadline),
                 ),
                 crate::wait_edge_slide_mailbox(),
             )
@@ -254,17 +255,17 @@ async fn run_inner(
                     continue;
                 }
                 Either4::Third(Either::Second(())) => {
-                    light_repaint_deadline = None;
-                    if crate::touch_contact_veto_active() && light_repaint_due(&state, rendering) {
+                    step_repaint_deadline = None;
+                    if crate::touch_contact_veto_active() && step_repaint_due(&state, rendering) {
                         // A finger is down, likely the next step. A refresh
                         // now would retire the frame under it.
-                        light_repaint_deadline = Some(
+                        step_repaint_deadline = Some(
                             Instant::now()
                                 + Duration::from_millis(u64::from(
-                                    app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS,
+                                    app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS,
                                 )),
                         );
-                    } else if light_repaint_due(&state, rendering) {
+                    } else if step_repaint_due(&state, rendering) {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
                             &state,
@@ -643,10 +644,25 @@ async fn run_inner(
                     continue;
                 }
 
+                // The reducer keeps no time. It gets the clock's reading with
+                // the input, which is when the Set clock screen needs it.
+                #[cfg(feature = "touch-ui")]
+                {
+                    state = state.with_clock(crate::wall_clock());
+                }
                 let previous = state;
                 state = state.apply_input(ctx, event);
                 if matches!(event, InputEvent::ButtonRepeat { .. }) && state == previous {
                     continue;
+                }
+                #[cfg(feature = "touch-ui")]
+                if let Some(minute_of_day) = app_core::touch_clock_set(event, &previous, &state) {
+                    crate::request_wall_clock_set(minute_of_day);
+                    crate::runtime_log!(
+                        "app: clock set {}:{:02}",
+                        minute_of_day / 60,
+                        minute_of_day % 60
+                    );
                 }
                 publish_library_browse(&state);
                 // Activity carries the post-input view so entering a view
@@ -800,15 +816,15 @@ async fn run_inner(
                     // The frame that answers this wait carries the light too.
                     #[cfg(feature = "touch-ui")]
                     {
-                        light_repaint_deadline = None;
+                        step_repaint_deadline = None;
                     }
-                } else if light_step_defers_repaint(event, &previous, &state, rendering) {
+                } else if step_defers_repaint(event, &previous, &state, rendering) {
                     #[cfg(feature = "touch-ui")]
                     {
-                        light_repaint_deadline = Some(
+                        step_repaint_deadline = Some(
                             Instant::now()
                                 + Duration::from_millis(u64::from(
-                                    app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS,
+                                    app_core::TOUCH_STEP_REPAINT_QUIET_MS,
                                 )),
                         );
                     }
@@ -1613,20 +1629,20 @@ const fn touch_first_input_owes_render(
     true
 }
 
-/// Whether an accepted input was a Settings light step whose repaint can
-/// wait. A frame already in flight repaints the label itself.
+/// Whether an accepted input was a Settings step whose repaint can wait. A
+/// frame already in flight repaints the value itself.
 #[cfg(feature = "touch-ui")]
-fn light_step_defers_repaint(
+fn step_defers_repaint(
     event: InputEvent,
     previous: &ReaderState,
     state: &ReaderState,
     rendering: bool,
 ) -> bool {
-    !rendering && app_core::touch_light_step_defers_repaint(event, previous, state)
+    !rendering && app_core::touch_step_defers_repaint(event, previous, state)
 }
 
 #[cfg(not(feature = "touch-ui"))]
-const fn light_step_defers_repaint(
+const fn step_defers_repaint(
     _event: InputEvent,
     _previous: &ReaderState,
     _state: &ReaderState,
@@ -1635,10 +1651,10 @@ const fn light_step_defers_repaint(
     false
 }
 
-/// Whether the held-back light labels still need their repaint when the
-/// quiet window ends. A render in flight was sent after the last step.
+/// Whether a held-back step value still needs its repaint when the quiet
+/// window ends. A render in flight was sent after the last step.
 #[cfg(feature = "touch-ui")]
-fn light_repaint_due(state: &ReaderState, rendering: bool) -> bool {
+fn step_repaint_due(state: &ReaderState, rendering: bool) -> bool {
     !rendering && state.view == AppView::Settings
 }
 
@@ -2895,6 +2911,15 @@ async fn send_render(kind: RenderKind, state: &ReaderState, next_page: &mut Next
     crate::bench_selftest::publish_touch_navigation(state, reducer_context());
     let mut request = state.render_request(kind);
     request.requested_at_ms = Instant::now().as_millis();
+    // A frame shows the time it was drawn at, which can be minutes after the
+    // input that last brought the clock's reading into the state.
+    #[cfg(feature = "touch-ui")]
+    {
+        let clock = crate::wall_clock();
+        if request.clock.available() && clock.available() {
+            request.clock = clock;
+        }
+    }
     DISPLAY_COMMANDS
         .send(DisplayCommand::Render(next_page.rendered(request)))
         .await;
@@ -4221,7 +4246,7 @@ mod frontlight_progress_tests {
     #[cfg(feature = "touch-ui")]
     #[test]
     fn settings_light_step_holds_its_repaint_and_nothing_else() {
-        use super::{light_repaint_due, light_step_defers_repaint};
+        use super::{step_defers_repaint, step_repaint_due};
         use app_core::touch::UiAction;
         use app_core::{SettingKey, SettingValue, UiInputModel};
 
@@ -4243,7 +4268,7 @@ mod frontlight_progress_tests {
             stepped.frontlight_brightness,
             settings.frontlight_brightness
         );
-        assert!(light_step_defers_repaint(raise, &settings, &stepped, false));
+        assert!(step_defers_repaint(raise, &settings, &stepped, false));
         // The step went out with a storage write, so the general rule would
         // have refreshed for it.
         assert!(app_core::touch_first_input_owes_render(
@@ -4251,11 +4276,11 @@ mod frontlight_progress_tests {
         ));
 
         // A frame already in flight repaints the label itself.
-        assert!(!light_step_defers_repaint(raise, &settings, &stepped, true));
+        assert!(!step_defers_repaint(raise, &settings, &stepped, true));
         // A step at the end of the range changed nothing and owes nothing.
         let top = settings.set_frontlight(100, 0);
         assert_eq!(top.apply_input(ctx, raise), top);
-        assert!(!light_step_defers_repaint(raise, &top, &top, false));
+        assert!(!step_defers_repaint(raise, &top, &top, false));
 
         // Any other setting is drawn at once, light rows included.
         let images = touch(UiAction::SetSetting {
@@ -4264,31 +4289,24 @@ mod frontlight_progress_tests {
         });
         let suppressed = settings.apply_input(ctx, images);
         assert_ne!(suppressed, settings);
-        assert!(!light_step_defers_repaint(
-            images,
-            &settings,
-            &suppressed,
-            false
-        ));
+        assert!(!step_defers_repaint(images, &settings, &suppressed, false));
         // So is a step that arrives with any other visible change.
         let mut moved = stepped;
         moved.touch_viewport_start += 1;
-        assert!(!light_step_defers_repaint(raise, &settings, &moved, false));
+        assert!(!step_defers_repaint(raise, &settings, &moved, false));
         // The Home shortcut toggles the light outside Settings rows.
         let toggle = InputEvent::ToggleFrontlight {
             battery_percent: 100,
         };
         let toggled = settings.apply_input(ctx, toggle);
-        assert!(!light_step_defers_repaint(
-            toggle, &settings, &toggled, false
-        ));
+        assert!(!step_defers_repaint(toggle, &settings, &toggled, false));
 
         // The window ends: repaint on a settled Settings frame only.
-        assert!(light_repaint_due(&stepped, false));
-        assert!(!light_repaint_due(&stepped, true));
+        assert!(step_repaint_due(&stepped, false));
+        assert!(!step_repaint_due(&stepped, true));
         let mut left = stepped;
         left.view = AppView::Home;
-        assert!(!light_repaint_due(&left, false));
+        assert!(!step_repaint_due(&left, false));
     }
 
     #[test]
@@ -4471,6 +4489,7 @@ mod frontlight_progress_tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         let mut reading_state = restored;

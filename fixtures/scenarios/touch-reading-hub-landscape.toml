@@ -1,6 +1,7 @@
 # TouchFirst Imprint Reading Hub overlay in landscape.
 input_model = "touch-first"
 frontlight = true
+clock = "9:41"
 
 [[steps]]
 library = "Scanned"
@@ -21,13 +22,13 @@ advance_ms = 40
 [[steps]]
 touch = "down"
 x = 320
-y = 492
+y = 463
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 320
-y = 492
+y = 463
 advance_ms = 40
 
 [[steps]]

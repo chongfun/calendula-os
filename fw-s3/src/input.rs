@@ -518,6 +518,7 @@ pub async fn run(hw: InputHardware) {
             last_battery = Some((mv, soc));
             emit_sample(None, mv, soc, false);
         }
+        runtime.poll_clock().await;
 
         if fence_requested {
             // A freshly pressed page button may not yet have reached the

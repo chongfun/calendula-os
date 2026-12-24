@@ -3576,6 +3576,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(rule(restored), FALLBACK, "not measured yet");
@@ -3677,6 +3678,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(
@@ -4727,6 +4729,12 @@ mod tests {
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,
+            #[cfg(feature = "touch-ui")]
+            clock: app_core::WallClock::ABSENT,
+            #[cfg(feature = "touch-ui")]
+            clock_draft: None,
+            #[cfg(feature = "touch-ui")]
+            clock_format: app_core::ClockFormat::TwentyFourHour,
         }
     }
 

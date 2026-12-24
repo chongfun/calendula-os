@@ -59,7 +59,7 @@ enum Op {
     Sync(SyncEvent),
     /// Repaint the Settings light labels once the steps have stopped, as the
     /// firmware's app task holds it. Any render in between drops it.
-    LightRepaint,
+    StepRepaint,
 }
 
 struct WebTypeRelayout {
@@ -107,6 +107,12 @@ struct WebEmulator {
     last_frontlight_pwm: Option<(u8, u8)>,
     frontlight_save_count: u64,
     last_frontlight_save: Option<(u8, u8)>,
+    /// The board clock: what it read when it was last set, and the page
+    /// time that was. Absent until the page gives the board one.
+    wall_clock: app_core::WallClock,
+    wall_clock_set_at: f64,
+    /// The latest page time any call gave.
+    latest_now: f64,
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
     last_gesture: Option<GestureEvent>,
@@ -149,6 +155,9 @@ impl WebEmulator {
             last_frontlight_pwm: None,
             frontlight_save_count: 0,
             last_frontlight_save: None,
+            wall_clock: app_core::WallClock::ABSENT,
+            wall_clock_set_at: 0.0,
+            latest_now: 0.0,
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
             last_gesture: None,
@@ -196,6 +205,38 @@ impl WebEmulator {
             {
                 self.render(RenderKind::Page);
             }
+        }
+    }
+
+    /// Give the board a clock reading `clock` as of page time `set_at`.
+    fn set_wall_clock(&mut self, clock: app_core::WallClock, set_at: f64) {
+        self.cancel_active_touch_for_conflict(0.0);
+        let had_clock = self.state.clock.available();
+        self.wall_clock = clock;
+        self.wall_clock_set_at = set_at;
+        self.latest_now = self.latest_now.max(set_at);
+        self.state = self.state.with_clock(self.wall_clock_now());
+        if had_clock != clock.available()
+            && !self.sleeping
+            && self.touch_jump_pending.is_none()
+            && self.type_relayout_pending.is_none()
+        {
+            self.render(RenderKind::Page);
+        }
+    }
+
+    /// The board clock's reading: the time it was set to, moved on by the
+    /// page time since.
+    fn wall_clock_now(&self) -> app_core::WallClock {
+        match self.wall_clock.minute_of_day() {
+            Some(minute_of_day) => {
+                let elapsed_min =
+                    ((self.latest_now - self.wall_clock_set_at) / 60_000.0).max(0.0) as u64;
+                let minutes =
+                    (u64::from(minute_of_day) + elapsed_min) % u64::from(app_core::MINUTES_PER_DAY);
+                app_core::WallClock::at(minutes as u16)
+            }
+            None => self.wall_clock,
         }
     }
 
@@ -362,6 +403,7 @@ impl WebEmulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent, chapter_jump: bool, now: f64) {
+        self.latest_now = self.latest_now.max(now);
         if let Some(pending) = self.type_relayout_pending.as_mut() {
             let dismiss_requested = matches!(
                 event,
@@ -387,8 +429,15 @@ impl WebEmulator {
         {
             return;
         }
+        // As the firmware's app task does, read the board clock before the
+        // reducer runs, so the Set clock screen starts from the time now.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
+        if app_core::touch_clock_set(event, &previous, &self.state).is_some() {
+            self.wall_clock = self.state.clock;
+            self.wall_clock_set_at = now;
+        }
         if self.state.frontlight_available
             && (previous.frontlight_brightness != self.state.frontlight_brightness
                 || previous.frontlight_warmth != self.state.frontlight_warmth)
@@ -634,11 +683,11 @@ impl WebEmulator {
             let settled = !awaiting_jump_result
                 && !awaiting_relayout_result
                 && self.touch_jump_pending.is_none();
-            if settled && app_core::touch_light_step_defers_repaint(event, &previous, &self.state) {
-                self.ops.retain(|(_, op)| !matches!(op, Op::LightRepaint));
+            if settled && app_core::touch_step_defers_repaint(event, &previous, &self.state) {
+                self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
                 self.ops.push((
-                    now + f64::from(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS),
-                    Op::LightRepaint,
+                    now + f64::from(app_core::TOUCH_STEP_REPAINT_QUIET_MS),
+                    Op::StepRepaint,
                 ));
             } else if settled
                 && app_core::touch_first_input_owes_render(
@@ -711,6 +760,7 @@ impl WebEmulator {
     }
 
     fn tick(&mut self, now: f64) {
+        self.latest_now = self.latest_now.max(now);
         if !self.sleeping {
             if let Some(ev) = self.touch.tick(now_ms_u32(now)) {
                 let down_map = if self.touch.is_active() {
@@ -745,11 +795,11 @@ impl WebEmulator {
                         self.finish_open(book_index, resume, chapter)
                     }
                 }
-                Op::LightRepaint => {
+                Op::StepRepaint => {
                     if self.touch.is_active() {
                         // A refresh now would drop the tap in progress.
                         self.ops.push((
-                            now + f64::from(app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS),
+                            now + f64::from(app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS),
                             op,
                         ));
                     } else if self.state.view == AppView::Settings {
@@ -1019,6 +1069,7 @@ impl WebEmulator {
                 alignment: self.state.alignment as u8,
                 image_mode: self.state.image_mode as u8,
                 margins: self.state.margins as u8,
+                clock_format: self.state.clock_format as u8,
             },
         );
     }
@@ -1047,6 +1098,7 @@ impl WebEmulator {
                 alignment,
                 image_mode,
                 margins: proto::nvm::unpack_margins(snapshot[10] as u8),
+                clock_format: proto::nvm::unpack_clock_format(snapshot[10] as u8),
             },
         );
         let book_index = ReaderSource::from_book_id(snapshot[0])
@@ -1129,12 +1181,15 @@ impl WebEmulator {
             u32::from(persisted.font_weight),
             u32::from(persisted.font_family),
             u32::from(persisted.front_buttons),
-            u32::from(proto::nvm::pack_margins(
-                proto::nvm::pack_alignment_and_image_mode(
-                    persisted.alignment,
-                    persisted.image_mode,
+            u32::from(proto::nvm::pack_clock_format(
+                proto::nvm::pack_margins(
+                    proto::nvm::pack_alignment_and_image_mode(
+                        persisted.alignment,
+                        persisted.image_mode,
+                    ),
+                    persisted.margins,
                 ),
-                persisted.margins,
+                persisted.clock_format,
             )),
         ];
     }
@@ -1222,8 +1277,10 @@ impl WebEmulator {
         if self.sleeping {
             return;
         }
-        self.ops.retain(|(_, op)| !matches!(op, Op::LightRepaint));
+        self.ops.retain(|(_, op)| !matches!(op, Op::StepRepaint));
         self.sync_resident_toc();
+        // The firmware stamps the clock's reading where it sends a render.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let request = self.state.render_request(kind);
         let sd_reading =
             request.view == AppView::Reading && ReaderSource::from_book_id(request.book_id).is_sd();
@@ -1789,6 +1846,21 @@ pub extern "C" fn x4_set_frontlight_available(available: u32) {
     emulator().set_frontlight_available(available != 0);
 }
 
+/// Give the board a clock, as the X4 Pro has. `minute_of_day` past 1439
+/// means a clock with no time set; `second` places the page time `now_ms`
+/// within its minute, so the next minute turns over when the wall clock's
+/// does.
+#[no_mangle]
+pub extern "C" fn x4_set_clock(minute_of_day: u32, second: u32, now_ms: f64) {
+    let clock = if minute_of_day < u32::from(app_core::MINUTES_PER_DAY) {
+        app_core::WallClock::at(minute_of_day as u16)
+    } else {
+        app_core::WallClock::UNSET
+    };
+    let set_at = now_ms - f64::from(second.min(59)) * 1000.0;
+    emulator().set_wall_clock(clock, set_at);
+}
+
 #[no_mangle]
 pub extern "C" fn x4_toggle_frontlight() {
     emulator().toggle_frontlight();
@@ -2278,6 +2350,31 @@ mod tests {
         go_home(&mut emu, &mut now);
         press(&mut emu, &mut now, &[Button::Confirm]);
         assert_eq!(emu.state.page, page, "back on the page it started on");
+    }
+
+    /// The snapshot keeps the clock format in the same word, beside the
+    /// settings already there.
+    #[test]
+    fn snapshot_round_trips_the_clock_format() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        for format in [
+            app_core::ClockFormat::TwelveHour,
+            app_core::ClockFormat::TwentyFourHour,
+        ] {
+            let mut emu = booted();
+            emu.state.margins = display::font::Margins::Wide;
+            emu.state.clock_format = format;
+            emu.refresh_snapshot();
+            assert_eq!(
+                proto::nvm::unpack_clock_format(emu.snapshot[10] as u8),
+                format as u8
+            );
+
+            let mut reloaded = booted();
+            reloaded.restore(emu.snapshot);
+            assert_eq!(reloaded.state.clock_format, format);
+            assert_eq!(reloaded.state.margins, display::font::Margins::Wide);
+        }
     }
 
     /// The snapshot stores the margins in the word that holds alignment and
@@ -3816,7 +3913,7 @@ mod tests {
             tap_target(&mut emu, &mut now, brighter);
             assert_eq!(emu.state.frontlight_brightness, 100);
             assert_eq!(emu.refresh_count, r_settings);
-            now += f64::from(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS);
+            now += f64::from(app_core::TOUCH_STEP_REPAINT_QUIET_MS);
             emu.tick(now);
             assert_eq!(emu.refresh_count, r_settings + 1);
             emu.toggle_frontlight();

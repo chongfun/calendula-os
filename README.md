@@ -78,6 +78,11 @@ click away.
   edge for brightness and the right edge for warmth. Double-tap Home to
   switch the light on or off. Settings has both controls too, where each tap
   on - or + changes the light at once, and the reader remembers them
+- **A clock you set on the device**: Settings has a Clock row. Tap Set, step
+  the hours and minutes, and tap Set clock. The reading hub then shows the
+  time beside the battery. The same screen switches between the 24-hour and
+  12-hour clock, and the reader remembers the choice. The clock keeps running
+  while the reader sleeps
 - **Keys when you want them**: the two side keys turn pages, and the
   capacitive Home pad goes Home
 

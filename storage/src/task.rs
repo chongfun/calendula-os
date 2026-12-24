@@ -5309,9 +5309,12 @@ pub fn record_for_persisted(library: &ReaderStore, state: PersistedAppState) -> 
         font_weight: state.font_weight,
         font_family: state.font_family,
         front_buttons: state.front_buttons,
-        alignment: proto::nvm::pack_margins(
-            proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
-            state.margins,
+        alignment: proto::nvm::pack_clock_format(
+            proto::nvm::pack_margins(
+                proto::nvm::pack_alignment_and_image_mode(state.alignment, state.image_mode),
+                state.margins,
+            ),
+            state.clock_format,
         ),
         source_hash,
         source_size,
@@ -5369,6 +5372,7 @@ fn settings_restored(record: &AppStateRecord) -> LibraryEvent {
         alignment,
         image_mode,
         margins: proto::nvm::unpack_margins(record.alignment),
+        clock_format: proto::nvm::unpack_clock_format(record.alignment),
     }
 }
 
@@ -5536,6 +5540,7 @@ pub fn restore_saved_state(
         alignment,
         image_mode,
         margins: proto::nvm::unpack_margins(record.alignment),
+        clock_format: proto::nvm::unpack_clock_format(record.alignment),
     });
 }
 

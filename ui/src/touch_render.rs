@@ -20,8 +20,9 @@ use crate::{
 };
 use app_core::touch::{HitMap, HitTarget, SwipePolicy, TouchModal, UiAction};
 use app_core::{
-    AppView, DisplayOrientation, ReadingOverlay, RenderRequest, ReturnOrigin, SettingKey,
-    SettingValue, TouchHomeContinue, FRONTLIGHT_LEVELS, FRONTLIGHT_WARMTHS, LIBRARY_ACTIONS,
+    AppView, ClockField, ClockFormat, DisplayOrientation, ReadingOverlay, RenderRequest,
+    ReturnOrigin, SettingKey, SettingValue, TouchHomeContinue, FRONTLIGHT_LEVELS,
+    FRONTLIGHT_WARMTHS, LIBRARY_ACTIONS,
 };
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{
@@ -1743,61 +1744,130 @@ fn draw_touch_toc_row(
 // 4. Settings
 // ------------------------------------------------------------------
 
+/// Where the Settings rows sit. The roomy spacing holds the ten settings.
+/// With the Clock row the list closes up, so the row still fits the page.
+#[derive(Clone, Copy)]
+struct SettingsRowMetrics {
+    first_top: i16,
+    step: i16,
+    control_top: i16,
+    label_baseline: i16,
+    /// The portrait rule under a row, between its control and the next.
+    rule: i16,
+}
+
+impl SettingsRowMetrics {
+    const fn for_list(portrait: bool, total_rows: usize) -> Self {
+        let dense = total_rows > app_core::TOUCH_SETTINGS_ROOMY_ROWS;
+        match (portrait, dense) {
+            (true, false) => Self {
+                first_top: 64,
+                step: 66,
+                control_top: 4,
+                label_baseline: 38,
+                rule: 63,
+            },
+            (true, true) => Self {
+                first_top: 60,
+                step: 62,
+                control_top: 3,
+                label_baseline: 37,
+                rule: 61,
+            },
+            (false, false) => Self {
+                first_top: 64,
+                step: 68,
+                control_top: 6,
+                label_baseline: 40,
+                rule: 65,
+            },
+            (false, true) => Self {
+                first_top: 60,
+                step: 60,
+                control_top: 2,
+                label_baseline: 36,
+                rule: 59,
+            },
+        }
+    }
+}
+
 fn render_settings(
     fb: &mut Framebuffer,
     shell: &UiShell<'_>,
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    let total_rows = usize::from(app_core::settings_item_count_for_model(
-        shell.frontlight_available,
-        true,
-    ));
-    let visible_rows = app_core::touch_settings_visible_rows(layout.portrait);
+    if let Some(draft) = shell.clock_draft {
+        render_clock_set(fb, shell, layout, draft, hit_map);
+        return;
+    }
+    let total_rows = app_core::touch_settings_row_count(shell.frontlight_available, shell.clock);
+    let visible_rows = app_core::touch_settings_visible_rows(layout.portrait, total_rows);
     let start = app_core::clamp_page_start(
         usize::from(shell.touch_viewport_start),
         total_rows,
         visible_rows,
     );
     let end = (start + visible_rows).min(total_rows);
-
-    let row_y0 = 64i16;
-    let row_step = if layout.portrait { 66i16 } else { 68i16 };
+    let rows = SettingsRowMetrics::for_list(layout.portrait, total_rows);
+    let setting_rows = usize::from(app_core::settings_item_count_for_model(
+        shell.frontlight_available,
+        true,
+    ));
 
     for (visible_idx, index) in (start..end).enumerate() {
-        let row_index = app_core::settings_row_index(index, true);
-        let Some(key) = app_core::setting_key_for_row(row_index, shell.frontlight_available) else {
-            continue;
+        // The Clock row follows the settings. It opens a screen of its own
+        // and is not one of the keyed settings.
+        let key = if index < setting_rows {
+            let row_index = app_core::settings_row_index(index, true);
+            match app_core::setting_key_for_row(row_index, shell.frontlight_available) {
+                Some(key) => Some(key),
+                None => continue,
+            }
+        } else {
+            None
         };
-        let row_top = row_y0 + (visible_idx as i16) * row_step;
-        let label_y = row_top + if layout.portrait { 38 } else { 40 };
+        let row_top = rows.first_top + (visible_idx as i16) * rows.step;
         draw_text(
             fb,
             literata(FontStyle::Regular),
-            setting_row_label(key),
+            key.map_or("Clock", setting_row_label),
             layout.content_x,
-            label_y,
+            row_top + rows.label_baseline,
             false,
         );
         if layout.portrait && visible_idx + 1 < end - start {
             hline(
                 fb,
                 layout.content_x,
-                row_top + row_step - 3,
+                row_top + rows.rule,
                 layout.content_width(),
             );
         }
         let ctrl_w = match key {
-            SettingKey::RefreshPolicy => (layout.content_width() - 96).min(436),
+            Some(SettingKey::RefreshPolicy) => (layout.content_width() - 96).min(436),
             _ => (layout.content_width() - 144).min(344),
         };
         let ctrl_rect = Rect::new(
             (layout.content_right - ctrl_w) as u16,
-            (row_top + if layout.portrait { 4 } else { 6 }) as u16,
+            (row_top + rows.control_top) as u16,
             ctrl_w as u16,
             ROW_H as u16,
         );
-        draw_setting_control(fb, shell, key, ctrl_rect, hit_map);
+        match key {
+            Some(key) => draw_setting_control(fb, shell, key, ctrl_rect, hit_map),
+            None => {
+                let mut buf = [0u8; 8];
+                let value = match shell.clock.minute_of_day() {
+                    Some(minute_of_day) => {
+                        format_clock(minute_of_day, shell.clock_format, &mut buf)
+                    }
+                    None => "not set",
+                };
+                draw_stepper(fb, ctrl_rect, value, StepperEnds::opens_clock(), hit_map);
+            }
+        }
     }
 
     let pages = app_core::viewport_page_info(start, total_rows, visible_rows);
@@ -1811,6 +1881,264 @@ fn render_settings(
         hit_map,
     );
     draw_pager(fb, layout, pages, hit_map);
+}
+
+/// A time of day as the reader sees it, the hour unpadded: `21:41` on the
+/// 24-hour clock, `9:41 PM` on the 12-hour one.
+fn format_clock(minute_of_day: u16, format: ClockFormat, out: &mut [u8; 8]) -> &str {
+    let minute_of_day = minute_of_day % app_core::MINUTES_PER_DAY;
+    let (hour, minute) = (minute_of_day / 60, minute_of_day % 60);
+    let mut cursor = 0;
+    push_usize(out, &mut cursor, usize::from(clock_hour(hour, format)));
+    push_str(out, &mut cursor, ":");
+    push_usize(out, &mut cursor, usize::from(minute / 10));
+    push_usize(out, &mut cursor, usize::from(minute % 10));
+    if format == ClockFormat::TwelveHour {
+        push_str(out, &mut cursor, " ");
+        push_str(out, &mut cursor, meridiem_label(hour));
+    }
+    text_in(out, cursor)
+}
+
+/// The hour a clock face shows for an hour of the day. The 12-hour clock
+/// counts 12, 1, 2 and on to 11 in each half.
+const fn clock_hour(hour: u16, format: ClockFormat) -> u16 {
+    match format {
+        ClockFormat::TwentyFourHour => hour,
+        ClockFormat::TwelveHour => (hour + 11) % 12 + 1,
+    }
+}
+
+const fn meridiem_label(hour: u16) -> &'static str {
+    if hour < 12 {
+        "AM"
+    } else {
+        "PM"
+    }
+}
+
+/// The Set clock screen's geometry: the digit groups, each with a plus above
+/// and a minus below, the choice of clock, then the button that sets it.
+#[derive(Clone, Copy)]
+struct ClockSetLayout {
+    /// Left edge and width of the hour, minute tens, minute ones, and the
+    /// AM or PM group a 12-hour clock adds.
+    columns: [(i16, i16); 4],
+    colon_cx: i16,
+    plus_top: i16,
+    button_h: i16,
+    digits_baseline: i16,
+    minus_top: i16,
+    /// The 12-hour and 24-hour choices, in that order.
+    formats: [Rect; 2],
+    set: Rect,
+    note_baseline: i16,
+}
+
+impl ClockSetLayout {
+    const HOUR_W: i16 = 96;
+    const DIGIT_W: i16 = 64;
+    const COLON_GAP: i16 = 40;
+    const DIGIT_GAP: i16 = 8;
+    const MERIDIEM_GAP: i16 = 16;
+    const MERIDIEM_W: i16 = 80;
+    const SET_H: i16 = 56;
+    const FORMAT_H: i16 = 56;
+    const FORMAT_GAP: i16 = 8;
+
+    const fn for_layout(layout: TouchLayout, format: ClockFormat) -> Self {
+        let digits_w = Self::HOUR_W + Self::COLON_GAP + Self::DIGIT_W * 2 + Self::DIGIT_GAP;
+        let total_w = match format {
+            ClockFormat::TwentyFourHour => digits_w,
+            ClockFormat::TwelveHour => digits_w + Self::MERIDIEM_GAP + Self::MERIDIEM_W,
+        };
+        let x0 = layout.heading_cx - total_w / 2;
+        let tens_x = x0 + Self::HOUR_W + Self::COLON_GAP;
+        let ones_x = tens_x + Self::DIGIT_W + Self::DIGIT_GAP;
+        let meridiem_x = x0 + digits_w + Self::MERIDIEM_GAP;
+        // Portrait spaces the stack out. Landscape fits the same stack
+        // between the heading and the footer with little to spare.
+        let (plus_top, button_h, digits_h, set_gap, note_gap) = if layout.portrait {
+            (HEADER_H + 120, 64, 112, 64, 52)
+        } else {
+            (HEADER_H + 14, 56, 72, 22, 34)
+        };
+        let minus_top = plus_top + button_h + digits_h;
+        let set_top = minus_top + button_h + set_gap;
+        let set_w = if layout.content_width() < 400 {
+            layout.content_width()
+        } else {
+            400
+        };
+        // The choice of clock sits above the digits in portrait. Landscape
+        // has no row to give it, so it stands beside them at the right edge.
+        let formats = if layout.portrait {
+            let w = 148;
+            let x = layout.heading_cx - w - Self::FORMAT_GAP / 2;
+            let y = HEADER_H + 16;
+            [
+                Rect::new(x as u16, y as u16, w as u16, Self::FORMAT_H as u16),
+                Rect::new(
+                    (x + w + Self::FORMAT_GAP) as u16,
+                    y as u16,
+                    w as u16,
+                    Self::FORMAT_H as u16,
+                ),
+            ]
+        } else {
+            let w = 128;
+            let x = layout.content_right - w;
+            let stack_h = Self::FORMAT_H * 2 + Self::FORMAT_GAP;
+            let y = plus_top + (minus_top + button_h - plus_top - stack_h) / 2;
+            [
+                Rect::new(x as u16, y as u16, w as u16, Self::FORMAT_H as u16),
+                Rect::new(
+                    x as u16,
+                    (y + Self::FORMAT_H + Self::FORMAT_GAP) as u16,
+                    w as u16,
+                    Self::FORMAT_H as u16,
+                ),
+            ]
+        };
+        Self {
+            columns: [
+                (x0, Self::HOUR_W),
+                (tens_x, Self::DIGIT_W),
+                (ones_x, Self::DIGIT_W),
+                (meridiem_x, Self::MERIDIEM_W),
+            ],
+            colon_cx: x0 + Self::HOUR_W + Self::COLON_GAP / 2,
+            plus_top,
+            button_h,
+            digits_baseline: plus_top + button_h + digits_h / 2 + 17,
+            minus_top,
+            formats,
+            set: Rect::new(
+                (layout.heading_cx - set_w / 2) as u16,
+                set_top as u16,
+                set_w as u16,
+                Self::SET_H as u16,
+            ),
+            note_baseline: set_top + Self::SET_H + note_gap,
+        }
+    }
+
+    const fn step_rect(self, column: usize, up: bool) -> Rect {
+        let top = if up { self.plus_top } else { self.minus_top };
+        let (x, w) = self.columns[column];
+        Rect::new(x as u16, top as u16, w as u16, self.button_h as u16)
+    }
+}
+
+const CLOCK_FIELDS: [ClockField; 4] = [
+    ClockField::Hour,
+    ClockField::MinuteTens,
+    ClockField::MinuteOnes,
+    ClockField::Meridiem,
+];
+
+const CLOCK_FORMATS: [(&str, ClockFormat); 2] = [
+    ("12-hour", ClockFormat::TwelveHour),
+    ("24-hour", ClockFormat::TwentyFourHour),
+];
+
+/// The Set clock screen, drawn in place of the Settings list while a time is
+/// being composed. Nothing reaches the board's clock until Set. The footer's
+/// way back leaves the clock as it was. The choice of clock is a setting and
+/// holds as soon as it is tapped.
+fn render_clock_set(
+    fb: &mut Framebuffer,
+    shell: &UiShell<'_>,
+    layout: TouchLayout,
+    draft: u16,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let format = shell.clock_format;
+    let draft = draft % app_core::MINUTES_PER_DAY;
+    let (hour, minute) = (draft / 60, draft % 60);
+    let digits = [clock_hour(hour, format), minute / 10, minute % 10];
+    let geometry = ClockSetLayout::for_layout(layout, format);
+    let small = literata_small(FontStyle::Regular);
+    let display = literata_display();
+    let groups = match format {
+        ClockFormat::TwentyFourHour => 3,
+        ClockFormat::TwelveHour => 4,
+    };
+
+    for (column, field) in CLOCK_FIELDS.into_iter().take(groups).enumerate() {
+        for (up, glyph) in [(true, "+"), (false, "\u{2013}")] {
+            let rect = geometry.step_rect(column, up);
+            draw_box_button(fb, rect, small, glyph, false, false);
+            push_target(
+                hit_map,
+                HitTarget::tap_only(rect, UiAction::StepClock { field, up }),
+            );
+        }
+        let (x, w) = geometry.columns[column];
+        match digits.get(column) {
+            Some(&value) => {
+                let mut buf = [0u8; 8];
+                let mut cursor = 0;
+                push_usize(&mut buf, &mut cursor, usize::from(value));
+                draw_text_centered(
+                    fb,
+                    display,
+                    text_in(&buf, cursor),
+                    x + w / 2,
+                    geometry.digits_baseline,
+                );
+            }
+            // AM or PM, set smaller on the digits' baseline.
+            None => draw_text_centered(
+                fb,
+                literata_sized(FontSize::Large, FontStyle::Regular),
+                meridiem_label(hour),
+                x + w / 2,
+                geometry.digits_baseline,
+            ),
+        }
+    }
+    draw_text_centered(
+        fb,
+        display,
+        ":",
+        geometry.colon_cx,
+        geometry.digits_baseline,
+    );
+
+    for (rect, (label, choice)) in geometry.formats.into_iter().zip(CLOCK_FORMATS) {
+        let chosen = choice == format;
+        draw_box_button(fb, rect, small, label, chosen, false);
+        if !chosen {
+            push_target(
+                hit_map,
+                HitTarget::tap_only(rect, UiAction::SetClockFormat(choice)),
+            );
+        }
+    }
+
+    draw_box_button(fb, geometry.set, small, "SET CLOCK", true, false);
+    push_target(
+        hit_map,
+        HitTarget::tap_only(geometry.set, UiAction::SetClock),
+    );
+    draw_text_centered(
+        fb,
+        literata_small(FontStyle::Italic),
+        "The seconds start from zero when you set it.",
+        layout.heading_cx,
+        geometry.note_baseline,
+    );
+
+    draw_list_navigation(
+        fb,
+        layout,
+        "Set clock",
+        shell.battery_percent,
+        ("cancel", UiAction::Back),
+        None,
+        hit_map,
+    );
 }
 
 const fn setting_row_label(key: SettingKey) -> &'static str {
@@ -2414,6 +2742,16 @@ impl StepperEnds {
             next_glyph: "+",
         }
     }
+
+    /// The Clock row: its value, and one button to the screen that sets it.
+    const fn opens_clock() -> Self {
+        Self {
+            prev: None,
+            next: Some(UiAction::OpenClock),
+            prev_glyph: "",
+            next_glyph: "Set",
+        }
+    }
 }
 
 fn draw_stepper(
@@ -3000,13 +3338,26 @@ pub(crate) fn render_reading_hub(
     let bat_x = layout.close.x as i16 - 16 - bat_w;
     draw_text(fb, small, bat_label, bat_x, y0 + 35, false);
 
+    // The time sits beside the battery. A clock that has not been set
+    // shows nothing here. The Clock row in Settings shows that it is unset.
+    let mut clock_buf = [0u8; 8];
+    let info_x = match request.clock.minute_of_day() {
+        Some(minute_of_day) => {
+            let clock_label = format_clock(minute_of_day, request.clock_format, &mut clock_buf);
+            let clock_x = bat_x - 16 - measure_text(small, clock_label) as i16;
+            draw_text(fb, small, clock_label, clock_x, y0 + 35, false);
+            clock_x
+        }
+        None => bat_x,
+    };
+
     let title = if hub.book_title.is_empty() {
         "Untitled"
     } else {
         hub.book_title
     };
     let title_x = x0 + 20;
-    let title_max_w = (bat_x - 14 - title_x).max(24) as usize;
+    let title_max_w = (info_x - 14 - title_x).max(24) as usize;
     draw_end_truncated(fb, bold, title, title_x, y0 + 36, title_max_w);
 
     fill_rect(
@@ -3896,7 +4247,7 @@ mod tests {
     use super::*;
     use crate::{UiBook, UiInputModel, UiLibraryRow};
     use app_core::touch::{HitResult, TouchPoint, MAX_HIT_TARGETS};
-    use app_core::{LibraryAction, LibraryMenu, PortalPsk, PortalSsid};
+    use app_core::{LibraryAction, LibraryMenu, PortalPsk, PortalSsid, WallClock};
 
     const ALL_ORIENTATIONS: [UiOrientation; 4] = [
         UiOrientation::LandscapeButtonsBottom,
@@ -3955,6 +4306,9 @@ mod tests {
             custom_font_available: false,
             touch_library_in_folder: false,
             touch_viewport_start: 0,
+            clock: WallClock::ABSENT,
+            clock_draft: None,
+            clock_format: ClockFormat::TwentyFourHour,
         }
     }
 
@@ -4153,6 +4507,304 @@ mod tests {
                     ..
                 })
             )));
+        }
+    }
+
+    /// A board with a clock gets one more Settings row. The rows close up to
+    /// hold it, so portrait stays one page and every target keeps its size.
+    #[test]
+    fn clock_row_joins_settings_only_on_a_board_with_a_clock() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let opens_clock = |map: &HitMap| {
+            map.targets()
+                .iter()
+                .filter(|t| t.tap == Some(UiAction::OpenClock))
+                .count()
+        };
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Settings;
+            shell.frontlight_available = true;
+            shell.custom_font_available = true;
+
+            // A board without a clock has no Clock row on any page.
+            for start in [0, 5] {
+                shell.touch_viewport_start = start;
+                crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                assert_eq!(opens_clock(&map), 0, "{orientation:?} start {start}");
+            }
+
+            // The row shows the time, or says the clock has none, and opens
+            // the Set clock screen either way.
+            for clock in [WallClock::at(9 * 60 + 41), WallClock::UNSET] {
+                shell.clock = clock;
+                shell.touch_viewport_start = 0;
+                crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                assert_map_invariants(&map, "settings with clock, first page");
+                if layout.portrait {
+                    assert_eq!(opens_clock(&map), 1);
+                    assert!(
+                        !map.targets().iter().any(|t| matches!(
+                            t.tap,
+                            Some(UiAction::ListPagePrev | UiAction::ListPageNext)
+                        )),
+                        "eleven rows fit one portrait page"
+                    );
+                } else {
+                    assert_eq!(opens_clock(&map), 0);
+                    shell.touch_viewport_start = 6;
+                    crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+                    assert_map_invariants(&map, "settings with clock, second page");
+                    assert_eq!(opens_clock(&map), 1);
+                }
+            }
+        }
+    }
+
+    /// A time reads `21:41` on the 24-hour clock and `9:41 PM` on the
+    /// 12-hour one, where midnight and noon are both 12.
+    #[test]
+    fn times_are_written_in_the_chosen_clock_format() {
+        let at = |hour: u16, minute: u16| hour * 60 + minute;
+        let write = |minute_of_day, format| {
+            let mut buf = [0u8; 8];
+            String::from(format_clock(minute_of_day, format, &mut buf))
+        };
+        for (minute_of_day, twenty_four, twelve) in [
+            (at(0, 0), "0:00", "12:00 AM"),
+            (at(0, 5), "0:05", "12:05 AM"),
+            (at(9, 41), "9:41", "9:41 AM"),
+            (at(11, 59), "11:59", "11:59 AM"),
+            (at(12, 0), "12:00", "12:00 PM"),
+            (at(13, 7), "13:07", "1:07 PM"),
+            (at(21, 41), "21:41", "9:41 PM"),
+            (at(23, 59), "23:59", "11:59 PM"),
+        ] {
+            assert_eq!(
+                write(minute_of_day, ClockFormat::TwentyFourHour),
+                twenty_four
+            );
+            assert_eq!(write(minute_of_day, ClockFormat::TwelveHour), twelve);
+        }
+    }
+
+    /// The Set clock screen steps each digit group both ways, offers the
+    /// other clock format, sets on one button and leaves by the footer.
+    /// Nothing else on it answers a tap. The 12-hour clock adds AM or PM as
+    /// a group of its own.
+    #[test]
+    fn set_clock_screen_offers_digit_steps_set_and_cancel() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Settings;
+            shell.frontlight_available = true;
+            shell.clock = WallClock::UNSET;
+            shell.clock_draft = Some(app_core::CLOCK_DRAFT_START);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_map_invariants(&map, "set clock");
+
+            for field in [
+                ClockField::Hour,
+                ClockField::MinuteTens,
+                ClockField::MinuteOnes,
+            ] {
+                for up in [true, false] {
+                    assert_eq!(
+                        map.targets()
+                            .iter()
+                            .filter(|t| t.tap == Some(UiAction::StepClock { field, up }))
+                            .count(),
+                        1,
+                        "{orientation:?} {field:?} up={up}"
+                    );
+                }
+            }
+            let plus = |field| {
+                map.targets()
+                    .iter()
+                    .find(|t| t.tap == Some(UiAction::StepClock { field, up: true }))
+                    .unwrap()
+                    .bounds
+            };
+            let minus = |field| {
+                map.targets()
+                    .iter()
+                    .find(|t| t.tap == Some(UiAction::StepClock { field, up: false }))
+                    .unwrap()
+                    .bounds
+            };
+            // Plus sits over its digit and minus under it, hours leftmost.
+            assert!(plus(ClockField::Hour).y < minus(ClockField::Hour).y);
+            assert_eq!(plus(ClockField::Hour).x, minus(ClockField::Hour).x);
+            assert!(plus(ClockField::Hour).x < plus(ClockField::MinuteTens).x);
+            assert!(plus(ClockField::MinuteTens).x < plus(ClockField::MinuteOnes).x);
+
+            let taps: Vec<UiAction> = map.targets().iter().filter_map(|t| t.tap).collect();
+            assert_eq!(taps.len(), 9, "{orientation:?}: {taps:?}");
+            assert!(taps.contains(&UiAction::SetClock));
+            assert!(taps.contains(&UiAction::Back));
+            // The format in use is drawn as chosen. Only the other one is
+            // offered.
+            assert!(taps.contains(&UiAction::SetClockFormat(ClockFormat::TwelveHour)));
+            assert_eq!(map.swipe.left, None);
+            assert_eq!(map.swipe.right, None);
+
+            // A step redraws the digits and leaves the targets where they were.
+            let before = map;
+            let digits = Rect::new(
+                0,
+                plus(ClockField::Hour).y + plus(ClockField::Hour).h,
+                map.frame_width,
+                minus(ClockField::Hour).y - plus(ClockField::Hour).y - plus(ClockField::Hour).h,
+            );
+            let noon_ink = ink_in(&fb, digits);
+            shell.clock_draft = Some(11 * 60 + 11);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_eq!(map, before);
+            assert_ne!(ink_in(&fb, digits), noon_ink);
+
+            // The 12-hour clock: AM or PM steps like a digit group, to the
+            // right of the minutes, and the 24-hour clock is the one offered.
+            shell.clock_format = ClockFormat::TwelveHour;
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_map_invariants(&map, "set clock, 12-hour");
+            let step = |field, up| {
+                let found: Vec<Rect> = map
+                    .targets()
+                    .iter()
+                    .filter(|t| t.tap == Some(UiAction::StepClock { field, up }))
+                    .map(|t| t.bounds)
+                    .collect();
+                assert_eq!(found.len(), 1, "{orientation:?} {field:?} up={up}");
+                found[0]
+            };
+            for field in [
+                ClockField::Hour,
+                ClockField::MinuteTens,
+                ClockField::MinuteOnes,
+                ClockField::Meridiem,
+            ] {
+                assert!(step(field, true).y < step(field, false).y);
+                assert_eq!(step(field, true).x, step(field, false).x);
+            }
+            let ones = step(ClockField::MinuteOnes, true);
+            assert!(ones.x + ones.w <= step(ClockField::Meridiem, true).x);
+            let taps: Vec<UiAction> = map.targets().iter().filter_map(|t| t.tap).collect();
+            assert_eq!(taps.len(), 11, "{orientation:?}: {taps:?}");
+            assert!(taps.contains(&UiAction::SetClockFormat(ClockFormat::TwentyFourHour)));
+            assert!(!taps.contains(&UiAction::SetClockFormat(ClockFormat::TwelveHour)));
+
+            // 11:11 in the morning and at night differ only in AM and PM.
+            let before = map;
+            let morning_ink = ink_in(&fb, digits);
+            shell.clock_draft = Some(23 * 60 + 11);
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            assert_eq!(map, before);
+            assert_ne!(ink_in(&fb, digits), morning_ink);
+        }
+    }
+
+    /// The reading hub's header shows the time beside the battery on a board
+    /// whose clock is set, and is the frame it was without one.
+    #[test]
+    fn reading_hub_header_shows_the_time_only_when_the_clock_is_set() {
+        let hub = ReadingHubModel {
+            book_title: "Middlemarch",
+            chapter_title: "Chapter 2",
+            custom_font_name: "",
+            chapter_index: 1,
+            chapter_count: Some(4),
+            page_current: Some(4),
+            page_total: Some(12),
+            can_prev_chapter: true,
+            can_next_chapter: true,
+            place_pending: false,
+            build_percent: None,
+        };
+        for orientation in ALL_ORIENTATIONS {
+            let mut state =
+                app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+            state.book_id = app_core::FIRST_SD_BOOK_ID;
+            state.active_book_epoch = Some(state.catalog_epoch);
+            state.sd_page_count = 12;
+            state.sd_chapter_count = 4;
+            state.orientation = app_orientation(orientation);
+            state.view = AppView::Reading;
+            state.reading_overlay = ReadingOverlay::TouchHub;
+
+            let draw_as = |clock: WallClock, format: ClockFormat| {
+                let mut fb = Framebuffer::new();
+                let mut map = HitMap::EMPTY;
+                let mut state = state.with_clock(clock);
+                state.clock_format = format;
+                let request = state.render_request(app_core::RenderKind::Page);
+                fb.set_frame(crate::app_render::fb_frame(request.orientation));
+                fb.clear(true);
+                crate::app_render::render_reading_overlay_with_model_and_hit_map(
+                    &mut fb, request, &hub, &mut map,
+                );
+                (fb, map)
+            };
+            let draw = |clock: WallClock| draw_as(clock, ClockFormat::TwentyFourHour);
+            let (absent, absent_map) = draw(WallClock::ABSENT);
+            let (unset, unset_map) = draw(WallClock::UNSET);
+            let (set, set_map) = draw(WallClock::at(9 * 60 + 41));
+            assert_map_invariants(&set_map, "hub with clock");
+            assert_eq!(absent_map, set_map);
+            assert_eq!(absent_map, unset_map);
+
+            let close = set_map
+                .targets()
+                .iter()
+                .find(|t| t.tap == Some(UiAction::DismissReadingOverlay))
+                .unwrap()
+                .bounds;
+            let mut time_pixels = 0usize;
+            for y in 0..set_map.frame_height {
+                for x in 0..set_map.frame_width {
+                    let at = (usize::from(x), usize::from(y));
+                    assert_eq!(
+                        absent.pixel(at.0, at.1),
+                        unset.pixel(at.0, at.1),
+                        "{orientation:?}: an unset clock draws nothing"
+                    );
+                    if absent.pixel(at.0, at.1) != set.pixel(at.0, at.1) {
+                        time_pixels += 1;
+                        assert!(
+                            y >= close.y && y < close.y + close.h && x < close.x,
+                            "{orientation:?}: the time changed ({x},{y}) outside the header"
+                        );
+                    }
+                }
+            }
+            assert!(time_pixels > 0, "{orientation:?}: no time drawn");
+
+            // The 12-hour clock writes a longer time. It still stays inside
+            // the header, left of the close control, and moves no target.
+            let evening = WallClock::at(21 * 60 + 41);
+            let (twenty_four, _) = draw(evening);
+            let (twelve, twelve_map) = draw_as(evening, ClockFormat::TwelveHour);
+            assert_eq!(absent_map, twelve_map);
+            let mut differs = false;
+            for y in 0..twelve_map.frame_height {
+                for x in 0..twelve_map.frame_width {
+                    let at = (usize::from(x), usize::from(y));
+                    differs |= twenty_four.pixel(at.0, at.1) != twelve.pixel(at.0, at.1);
+                    if absent.pixel(at.0, at.1) != twelve.pixel(at.0, at.1) {
+                        assert!(
+                            y >= close.y && y < close.y + close.h && x < close.x,
+                            "{orientation:?}: the 12-hour time changed ({x},{y}) outside the header"
+                        );
+                    }
+                }
+            }
+            assert!(differs, "{orientation:?}: 21:41 and 9:41 PM drew alike");
         }
     }
 

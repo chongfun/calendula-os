@@ -28,7 +28,7 @@ use fw_common::board::{
     BoardCapabilities, DigitalButton, PhysicalPoll, TouchPollResult, TouchSample,
 };
 use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity, ReconciledOutput};
-use hal_ext::bm8563::Bm8563;
+use hal_ext::bm8563::{Bm8563, RtcDateTime};
 use hal_ext::cw2017::{Cw2017, X4_PRO_BATINFO};
 use hal_ext::gt911::{self, Gt911, TouchTransform};
 use static_cell::{ConstStaticCell, StaticCell};
@@ -702,6 +702,13 @@ impl InputHardware {
             (init, time)
         };
         esp_println::println!("s3-rtc: bm8563 init={:?} time={:?}", rtc_init.0, rtc_init.1);
+        // A chip that did not answer is still this board's clock. It shows
+        // as unset until a later reading says otherwise.
+        fw_common::publish_wall_clock_reading(
+            rtc_init
+                .1
+                .map_or(app_core::WallClock::UNSET, wall_clock_reading),
+        );
 
         let mut delay = Delay;
         let ready = {
@@ -757,6 +764,7 @@ impl InputHardware {
             touch_retry_ticks: 0,
             gauge_ready,
             gauge_ticks: 0,
+            clock_ticks: 0,
         };
         (runtime, initial_battery)
     }
@@ -778,9 +786,13 @@ pub struct InputRuntime {
     touch_retry_ticks: u16,
     gauge_ready: bool,
     gauge_ticks: u16,
+    clock_ticks: u16,
 }
 
 impl InputRuntime {
+    /// About a second of input polls. The reader sees minutes, so a reading
+    /// this fresh turns the minute over within a second of the chip.
+    const CLOCK_POLL_TICKS: u16 = 67;
     const GAUGE_POLL_TICKS: u16 = 200;
     const GAUGE_RETRY_TICKS: u16 = 667;
     const TOUCH_RETRY_TICKS: u16 = 500;
@@ -848,6 +860,51 @@ impl InputRuntime {
         }
     }
 
+    /// Keep the shared clock reading fresh, and write the chip when the
+    /// reader has set a time. This task owns the bus the chip is on.
+    pub async fn poll_clock(&mut self) {
+        if let Some(minute_of_day) = fw_common::take_wall_clock_set() {
+            let written = self.write_clock(minute_of_day).await;
+            esp_println::println!(
+                "s3-rtc: set {}:{:02} written={}",
+                minute_of_day / 60,
+                minute_of_day % 60,
+                written,
+            );
+            // Read back at once, so the shared reading is the chip's own.
+            self.clock_ticks = Self::CLOCK_POLL_TICKS;
+        }
+        self.clock_ticks = self.clock_ticks.saturating_add(1);
+        if self.clock_ticks < Self::CLOCK_POLL_TICKS {
+            return;
+        }
+        self.clock_ticks = 0;
+        let reading = Bm8563::with_addr(&mut self.i2c, RTC_I2C_ADDR)
+            .read_time()
+            .await;
+        // A failed read keeps the last reading. The bus may answer next time.
+        if let Ok(time) = reading {
+            fw_common::publish_wall_clock_reading(wall_clock_reading(time));
+        }
+    }
+
+    /// Set the chip's time of day, with the seconds at zero. The reader sets
+    /// no date, so the chip keeps the one it has, or gets one to count from.
+    async fn write_clock(&mut self, minute_of_day: u16) -> bool {
+        let mut rtc = Bm8563::with_addr(&mut self.i2c, RTC_I2C_ADDR);
+        let date = match rtc.read_time().await {
+            Ok(Some(time)) => time,
+            _ => RTC_DATE_WHEN_UNSET,
+        };
+        let time = RtcDateTime {
+            hour: (minute_of_day / 60) as u8,
+            minute: (minute_of_day % 60) as u8,
+            second: 0,
+            ..date
+        };
+        matches!(rtc.write_time(&time).await, Ok(true))
+    }
+
     pub async fn poll_telemetry(&mut self, last_battery: Option<(u16, u8)>) -> Option<(u16, u8)> {
         let charging = self.charger_stat.is_low();
         if self.last_charging != Some(charging) {
@@ -888,6 +945,27 @@ impl InputRuntime {
             }
         }
         None
+    }
+}
+
+/// The date a clock with no valid time starts counting from. Nothing shows
+/// it. The chip needs one to accept a time.
+const RTC_DATE_WHEN_UNSET: RtcDateTime = RtcDateTime {
+    year: 2026,
+    month: 1,
+    day: 1,
+    weekday: 4,
+    hour: 0,
+    minute: 0,
+    second: 0,
+};
+
+/// The reader's view of a chip reading: its time of day, or unset when the
+/// chip has lost power or holds no valid time.
+fn wall_clock_reading(time: Option<RtcDateTime>) -> app_core::WallClock {
+    match time {
+        Some(time) => app_core::WallClock::at(u16::from(time.hour) * 60 + u16::from(time.minute)),
+        None => app_core::WallClock::UNSET,
     }
 }
 
