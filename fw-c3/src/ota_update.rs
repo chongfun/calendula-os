@@ -70,6 +70,15 @@ const PARTITION_TABLE_LEN: usize = 0x1000;
 const OTADATA_SECTOR_STRIDE: u32 = 0x0000_1000; // one 4 KiB sector per entry
 const OTA_COUNT: u32 = 2;
 
+/// What the browser shelf may send this reader. An image waits under a name
+/// this module does not look for until the person holding the reader agrees.
+pub const UPLOAD_TARGET: upload_store::firmware_slot::Target =
+    upload_store::firmware_slot::Target {
+        chip_id: ota::EXPECTED_CHIP_ID,
+        identity: crate::PROJECT_NAME,
+        trigger: TRIGGER_FILE,
+    };
+
 const SECTOR: usize = 4096;
 
 // Variants (and their payloads) exist to be logged over serial on the failure
@@ -79,6 +88,9 @@ const SECTOR: usize = 4096;
 pub enum UpdateError {
     /// No trigger file present — the normal case, not really an error.
     NoTrigger,
+    /// The trigger may share its clusters with a staged upload, so nothing may
+    /// free them. The next start tries again.
+    Unsettled,
     ReadFile,
     Invalid(ImageError),
     /// Structurally sound, but not an image this firmware may install — the
@@ -162,7 +174,7 @@ fn read_file_exact<
 pub fn apply_pending_update(root: &SdRoot) -> UpdateOutcome {
     let staged = match try_apply(root) {
         Ok(staged) => staged,
-        Err(UpdateError::NoTrigger) => return UpdateOutcome::Idle,
+        Err(UpdateError::NoTrigger | UpdateError::Unsettled) => return UpdateOutcome::Idle,
         Err(e) => {
             esp_println::println!("ota: update failed: {:?}", e);
             // Still a one-shot: clear the trigger so a bad image or a refusal
@@ -269,6 +281,11 @@ struct Staged {
 }
 
 fn try_apply(root: &SdRoot) -> Result<Staged, UpdateError> {
+    if !upload_store::firmware_slot::settle(root, TRIGGER_FILE)
+        .map_err(|_| UpdateError::Unsettled)?
+    {
+        return Err(UpdateError::NoTrigger);
+    }
     let file = root
         .open_file_in_dir(TRIGGER_FILE, Mode::ReadOnly)
         .map_err(|e| match e {

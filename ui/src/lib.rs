@@ -72,6 +72,8 @@ pub enum UiSyncStatus {
     PortalUp(PortalPsk, PortalSsid),
     HotspotUp(PortalPsk, PortalSsid),
     Serving(ShelfAddress),
+    FirmwareReady(app_core::FirmwareVersion),
+    InstallingFirmware,
     CredentialsSaved,
     Error(&'static str),
 }

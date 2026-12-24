@@ -3181,7 +3181,7 @@ fn reducer_context() -> ReducerContext {
 /// the radio ran has to reset the device because the loaned memory can
 /// never come back.
 fn sync_command_for_transition(previous: &ReaderState, next: &ReaderState) -> Option<SyncCommand> {
-    if let Some(start) = next.sync_start_since(previous) {
+    if let Some(start) = next.sync_command_since(previous) {
         return Some(start);
     }
     if previous.view == AppView::Wireless && next.view != AppView::Wireless {

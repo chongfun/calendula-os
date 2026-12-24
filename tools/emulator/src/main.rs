@@ -794,7 +794,7 @@ impl Emulator {
                 }
                 self.last_storage = Some(command);
             }
-            if self.state.sync_start_since(&previous).is_some() {
+            if self.state.sync_command_since(&previous).is_some() {
                 dispatched_any_command = true;
             }
             if previous.sync_status == app_core::SyncStatus::ForgetPending

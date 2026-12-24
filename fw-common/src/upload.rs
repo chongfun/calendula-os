@@ -11,6 +11,12 @@
 //! The pure pieces — name derivation, label shaping, identity-sidecar
 //! parsing — live in `proto::upload` so host `cargo test` covers them.
 
+use crate::DISPLAY_COMMANDS;
+use app_core::{AppView, DisplayCommand, RenderRequest};
+use core::cell::Cell;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::channel::Channel;
 // riscv32imc has no CAS; portable-atomic provides it on single-core.
 use portable_atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -96,6 +102,51 @@ pub static UPLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Backward-compatible flag: true when the upload session is Active.
 pub static UPLOAD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// The Wireless screen a session took off the display queue and could not
+/// draw, since the open card holds what drawing needs. The display loop takes
+/// it once the session is over.
+static OWED_RENDER: Mutex<CriticalSectionRawMutex, Cell<Option<RenderRequest>>> =
+    Mutex::new(Cell::new(None));
+
+/// Keep `request` for after the session, and say whether it was kept. Only
+/// the Wireless screen is. Another view means the reader is leaving, which
+/// ends in a reset, so nothing is owed any more.
+pub fn owe_render(request: &RenderRequest) -> bool {
+    let owed = (request.view == AppView::Wireless).then_some(*request);
+    OWED_RENDER.lock(|cell| cell.set(owed));
+    owed.is_some()
+}
+
+/// Whether to end the session so `request` can be drawn now, between two
+/// uploads. It goes back on the display queue, so the loop draws it and
+/// answers the app. The app takes no taps until it has that answer, and an
+/// owed render is drawn without one.
+pub fn end_for_render(request: RenderRequest) -> bool {
+    requeue_render(&DISPLAY_COMMANDS, request)
+}
+
+fn requeue_render<const N: usize>(
+    queue: &Channel<CriticalSectionRawMutex, DisplayCommand, N>,
+    request: RenderRequest,
+) -> bool {
+    if !owe_render(&request) {
+        return false;
+    }
+    let requeued = queue.try_send(DisplayCommand::Render(request));
+    if requeued.is_ok() {
+        take_owed_render();
+    }
+    requeued.is_ok()
+}
+
+pub fn render_is_owed() -> bool {
+    OWED_RENDER.lock(|cell| cell.get().is_some())
+}
+
+pub fn take_owed_render() -> Option<RenderRequest> {
+    OWED_RENDER.lock(Cell::take)
+}
+
 /// One request to the card's owner while a session is open.
 pub enum UploadCommand {
     /// Write or delete a book. Answered on `UPLOAD_RESULTS`.
@@ -120,13 +171,21 @@ pub enum FileChange {
         len: u32,
     },
     RemoveFont,
+    /// `len` bytes of firmware image follow on `UPLOAD_CHUNKS`. Nothing is
+    /// installed before an [`Self::ArmFirmware`].
+    StageFirmware {
+        len: u32,
+    },
+    /// Hand the staged image to the boot-time updater.
+    ArmFirmware,
+    DiscardFirmware,
 }
 
 impl FileChange {
     /// Whether a body follows. Code that refuses the change must still take
     /// the body off the channel.
     pub fn has_body(self) -> bool {
-        matches!(self, Self::InstallFont { .. })
+        matches!(self, Self::InstallFont { .. } | Self::StageFirmware { .. })
     }
 }
 
@@ -179,7 +238,48 @@ pub struct UploadChunk {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_needs_stop, frontlight_exit_action, FrontlightExitAction, SessionState};
+    use super::{
+        exit_needs_stop, frontlight_exit_action, owe_render, render_is_owed, requeue_render,
+        take_owed_render, FrontlightExitAction, SessionState,
+    };
+    use app_core::{AppView, DisplayCommand, ReaderState, RenderKind};
+    use embassy_sync::channel::Channel;
+
+    /// The question about a new firmware image arrives while a session holds
+    /// the card. It has to reach the panel, and the latest one wins.
+    #[test]
+    fn the_wireless_screen_is_owed_until_it_is_drawn_or_left() {
+        let mut state = ReaderState::boot();
+        state.view = AppView::Wireless;
+        let first = state.render_request(RenderKind::Page);
+        let mut second = first;
+        second.selection += 1;
+        assert!(owe_render(&first));
+        assert!(owe_render(&second));
+        assert!(render_is_owed());
+        assert_eq!(take_owed_render(), Some(second));
+        assert_eq!(take_owed_render(), None);
+
+        // Between two uploads it goes back on the queue. Drawn as an owed
+        // render, it would not be answered and the app would take no taps.
+        let queue = Channel::<_, _, 1>::new();
+        assert!(owe_render(&first));
+        assert!(requeue_render(&queue, second));
+        assert!(!render_is_owed(), "drawn once, not twice");
+        assert_eq!(
+            queue.try_receive().ok(),
+            Some(DisplayCommand::Render(second))
+        );
+
+        assert!(owe_render(&first));
+        state.view = AppView::Home;
+        assert!(!requeue_render(
+            &queue,
+            state.render_request(RenderKind::Page)
+        ));
+        assert!(!render_is_owed(), "leaving drops what was owed");
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn portal_and_failed_join_must_start_writer_before_reset() {

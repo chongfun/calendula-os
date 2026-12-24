@@ -1,0 +1,67 @@
+# TouchFirst Wireless with a firmware image waiting for its answer.
+input_model = "touch-first"
+frontlight = true
+
+# Open Settings (400, 768) -> pick Landscape (row 6: 320, 492) -> footer Home.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 320
+y = 492
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 320
+y = 492
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 400
+y = 476
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 476
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 400
+y = 472
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 472
+advance_ms = 40
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+sync = "Serving"
+ip = [255, 255, 255, 255]
+
+[[steps]]
+sync = "FirmwareReady"
+
+[expect]
+view = "Wireless"
+orientation = "landscape-bottom"
+sync_status = "firmware-ready"

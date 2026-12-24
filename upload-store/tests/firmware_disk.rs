@@ -1,0 +1,215 @@
+//! The firmware slot against a real FAT filesystem, with the power cut before
+//! every write.
+
+mod slot_card;
+
+use embedded_sdmmc::Mode;
+use proto::ota::{self, CHIP_ID_ESP32C3, CHIP_ID_ESP32S3};
+use sha2::{Digest, Sha256};
+use slot_card::{new_card, open_dirs, open_mgr, Dir};
+use upload_store::firmware_slot::{
+    self, FirmwareError, FirmwareUpload, Target, MAX_FIRMWARE_BYTES,
+};
+
+const X3: Target = Target {
+    chip_id: CHIP_ID_ESP32C3,
+    identity: ota::IDENTITY_X3,
+    trigger: "FWUPDX3.BIN",
+};
+/// Every name the updaters look for, whichever board they run on.
+const TRIGGERS: [&str; 3] = ["FWUPDATE.BIN", "FWUPDX3.BIN", "FWUPDX4P.BIN"];
+
+/// An app image of one segment, sealed the way esptool seals one.
+fn image(chip: u16, name: &str, version: &str) -> Vec<u8> {
+    const DATA: usize = 90_000;
+    let mut out = vec![0u8; 24];
+    out[0] = 0xE9;
+    out[1] = 1;
+    out[12..14].copy_from_slice(&chip.to_le_bytes());
+    out[23] = 1;
+    out.extend_from_slice(&0x3C00_0020u32.to_le_bytes());
+    out.extend_from_slice(&(DATA as u32).to_le_bytes());
+    out.extend((0..DATA).map(|at| at as u8));
+    out[0x20..0x20 + 112].fill(0);
+    out[0x30..0x30 + version.len()].copy_from_slice(version.as_bytes());
+    out[0x50..0x50 + name.len()].copy_from_slice(name.as_bytes());
+    let checksum = out[32..].iter().fold(0xEF, |sum, byte| sum ^ byte);
+    out.resize((out.len() + 16) & !15, 0);
+    *out.last_mut().unwrap() = checksum;
+    out.extend_from_slice(&Sha256::digest(&out));
+    out
+}
+
+fn ours() -> Vec<u8> {
+    image(CHIP_ID_ESP32C3, ota::IDENTITY_X3, "0.12.3")
+}
+
+fn send(root: &Dir<'_>, bytes: &[u8], promised: u32) -> Result<(), FirmwareError> {
+    let mut upload = FirmwareUpload::begin(root, promised, X3)?;
+    for chunk in bytes.chunks(4096) {
+        if let Err(error) = upload.write(chunk) {
+            upload.abandon();
+            return Err(error);
+        }
+    }
+    upload.stage()
+}
+
+fn stage(root: &Dir<'_>, bytes: &[u8]) -> Result<(), FirmwareError> {
+    send(root, bytes, bytes.len() as u32)
+}
+
+fn read(dir: &Dir<'_>, name: &str) -> Option<Vec<u8>> {
+    let file = dir.open_file_in_dir(name, Mode::ReadOnly).ok()?;
+    let mut out = vec![0; file.length() as usize];
+    let mut done = 0;
+    while done < out.len() {
+        done += file.read(&mut out[done..]).expect("read");
+    }
+    Some(out)
+}
+
+fn staged(root: &Dir<'_>) -> Option<Vec<u8>> {
+    read(&root.open_dir("READER").ok()?, "FIRMWARE.TMP")
+}
+
+fn waiting_for_the_updater(root: &Dir<'_>) -> Vec<&'static str> {
+    TRIGGERS
+        .into_iter()
+        .filter(|name| root.find_directory_entry(*name).is_ok())
+        .collect()
+}
+
+#[test]
+fn an_image_waits_out_of_the_updaters_sight_until_it_is_armed() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    assert_eq!(firmware_slot::arm(&root, X3), Err(FirmwareError::Card));
+
+    stage(&root, &ours()).expect("stage");
+    assert_eq!(staged(&root), Some(ours()));
+    assert_eq!(waiting_for_the_updater(&root), [""; 0]);
+    assert_eq!(firmware_slot::staged_version(&root, X3), Some([0, 12, 3]));
+
+    firmware_slot::arm(&root, X3).expect("arm");
+    assert_eq!(staged(&root), None);
+    assert_eq!(waiting_for_the_updater(&root), [X3.trigger]);
+    assert_eq!(read(&root, X3.trigger), Some(ours()));
+}
+
+#[test]
+fn a_declined_image_is_dropped() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    firmware_slot::discard(&root, X3).expect("nothing to drop");
+    stage(&root, &ours()).expect("stage");
+    firmware_slot::discard(&root, X3).expect("discard");
+    assert_eq!(staged(&root), None);
+    assert_eq!(waiting_for_the_updater(&root), [""; 0]);
+}
+
+#[test]
+fn a_wrong_or_damaged_image_is_refused() {
+    let mgr = open_mgr(new_card());
+    let (root, _books) = open_dirs(&mgr);
+    let good = ours();
+    let mut flipped = good.clone();
+    flipped[60_000] ^= 1;
+    let mut longer = good.clone();
+    longer.push(0);
+    let mut no_hash = good[..good.len() - 32].to_vec();
+    no_hash[23] = 0;
+    let other = |chip, name| image(chip, name, "0.12.3");
+    use FirmwareError::*;
+    let refused = [
+        (
+            stage(&root, &other(CHIP_ID_ESP32S3, ota::IDENTITY_X3)),
+            WrongReader,
+        ),
+        (
+            stage(&root, &other(CHIP_ID_ESP32C3, ota::IDENTITY_X4)),
+            WrongReader,
+        ),
+        (
+            stage(&root, &other(CHIP_ID_ESP32S3, ota::IDENTITY_X4_PRO)),
+            WrongReader,
+        ),
+        (
+            stage(&root, &other(CHIP_ID_ESP32C3, "CalendulaOS X3 u1")),
+            WrongReader,
+        ),
+        (
+            stage(&root, &other(CHIP_ID_ESP32C3, "arduino-lib-builder")),
+            NotFirmware,
+        ),
+        (stage(&root, &no_hash), NotFirmware),
+        (stage(&root, b"PK\x03\x04 a book by mistake"), NotFirmware),
+        (stage(&root, b""), NotFirmware),
+        (stage(&root, &good[..good.len() / 2]), Damaged),
+        (
+            send(&root, &good[..good.len() / 2], good.len() as u32),
+            Damaged,
+        ),
+        (stage(&root, &longer), Damaged),
+        (stage(&root, &flipped), Damaged),
+        (send(&root, &good, MAX_FIRMWARE_BYTES + 1), TooLarge),
+    ];
+    for (at, (outcome, why)) in refused.into_iter().enumerate() {
+        assert_eq!(outcome, Err(why), "case {at}");
+    }
+    assert_eq!(staged(&root), None);
+    assert_eq!(waiting_for_the_updater(&root), [""; 0]);
+}
+
+/// Whichever write the power cut stops, the updater finds nothing or the whole
+/// image, and deleting the trigger afterwards takes no other file's clusters.
+#[test]
+fn arming_survives_a_cut_at_every_write() {
+    let start = {
+        let disk = new_card();
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        stage(&root, &ours()).expect("stage");
+        disk.image()
+    };
+    let (mut waiting, mut armed) = (0, 0);
+    for cut in 1.. {
+        let disk = new_card();
+        disk.restore(&start);
+        disk.cut_writes_from(Some(cut));
+        {
+            let mgr = open_mgr(disk.clone());
+            let (root, _books) = open_dirs(&mgr);
+            let _ = firmware_slot::arm(&root, X3);
+        }
+        let finished = disk.writes_seen() < cut;
+        disk.cut_writes_from(None);
+
+        let mgr = open_mgr(disk.clone());
+        let (root, _books) = open_dirs(&mgr);
+        // The updater's order: settle, install, delete.
+        if firmware_slot::settle(&root, X3.trigger).expect("settle") {
+            assert_eq!(read(&root, X3.trigger), Some(ours()), "cut at {cut}");
+            assert_eq!(staged(&root), None, "cut at {cut}");
+            upload_store::reclaim::settle(&root).expect("reclaim");
+            upload_store::reclaim::reclaim_entry(
+                &root,
+                None,
+                upload_store::reclaim::Place::Root,
+                X3.trigger,
+            )
+            .expect("remove trigger");
+            armed += 1;
+        } else {
+            assert_eq!(staged(&root), Some(ours()), "cut at {cut}");
+            waiting += 1;
+        }
+        let next = image(CHIP_ID_ESP32C3, ota::IDENTITY_X3, "0.13.0");
+        stage(&root, &next).unwrap_or_else(|why| panic!("{why:?} after a cut at {cut}"));
+        assert_eq!(staged(&root), Some(next), "after a cut at {cut}");
+        if finished {
+            break;
+        }
+    }
+    assert!(waiting > 0 && armed > 1, "{waiting} waiting, {armed} armed");
+}

@@ -2176,6 +2176,7 @@ dependencies = [
  "fatfs",
  "heapless 0.9.3",
  "proto",
+ "sha2",
 ]
 
 [[package]]

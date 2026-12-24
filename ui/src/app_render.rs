@@ -494,6 +494,8 @@ fn ui_sync_status(status: SyncStatus) -> UiSyncStatus {
         SyncStatus::PortalUp(psk, ssid) => UiSyncStatus::PortalUp(psk, ssid),
         SyncStatus::HotspotUp(psk, ssid) => UiSyncStatus::HotspotUp(psk, ssid),
         SyncStatus::Serving(address) => UiSyncStatus::Serving(address),
+        SyncStatus::FirmwareReady(_, version) => UiSyncStatus::FirmwareReady(version),
+        SyncStatus::InstallingFirmware => UiSyncStatus::InstallingFirmware,
         SyncStatus::CredentialsSaved => UiSyncStatus::CredentialsSaved,
         SyncStatus::Error(error) => UiSyncStatus::Error(sync_error_label(error)),
     }

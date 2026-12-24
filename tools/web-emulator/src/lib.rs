@@ -567,7 +567,7 @@ impl WebEmulator {
             );
         }
 
-        let sync_start = self.state.sync_start_since(&previous);
+        let sync_start = self.state.sync_command_since(&previous);
         if sync_start.is_some()
             || (previous.sync_status == SyncStatus::ForgetPending
                 && self.state.sync_status == SyncStatus::NotConfigured

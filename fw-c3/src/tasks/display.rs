@@ -1118,6 +1118,9 @@ pub async fn run(
                 // already been re-queued on DISPLAY_COMMANDS.
                 LoopArm::UploadSession => {
                     crate::sd_session::upload_session(&mut epd, &mut sd_cs).await;
+                    if let Some(request) = crate::upload::take_owed_render() {
+                        held_restore.hold(request);
+                    }
                 }
                 LoopArm::RefusedUpload => {
                     esp_println::println!("storage: upload refused outside sync");

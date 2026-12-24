@@ -2660,6 +2660,9 @@ fn render_wireless(
     let layout = shell_layout(shell);
     match shell.sync_status {
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 0, "cancel", false, hit_map),
+        UiSyncStatus::FirmwareReady(_) => dash_key(fb, layout, 0, "not now", false, hit_map),
+        // Leaving restarts the reader, which this is about to do anyway.
+        UiSyncStatus::InstallingFirmware => dash_unused(fb, layout, 0),
         _ => dash_key(fb, layout, 0, "home", false, hit_map),
     }
     #[cfg(feature = "touch-ui")]
@@ -2671,6 +2674,7 @@ fn render_wireless(
         UiSyncStatus::NotConfigured => dash_key(fb, layout, 1, "set up", true, hit_map),
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 1, "forget", true, hit_map),
         UiSyncStatus::Error(_) => dash_key(fb, layout, 1, "again", true, hit_map),
+        UiSyncStatus::FirmwareReady(_) => dash_key(fb, layout, 1, "install", true, hit_map),
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => {
             dash_key(fb, layout, 1, "done", true, hit_map)
         }
@@ -2805,6 +2809,22 @@ fn render_wireless(
         UiSyncStatus::Serving(address) => {
             draw_shelf_address(fb, layout.heading_cx, 140, address);
         }
+        UiSyncStatus::FirmwareReady(version) => {
+            let mut buf = [0u8; 48];
+            centered_note(fb, layout, firmware_question(&mut buf, version));
+            for (at, line) in FIRMWARE_HINT.into_iter().enumerate() {
+                draw_text_centered(
+                    fb,
+                    literata_small(FontStyle::Italic),
+                    line,
+                    layout.heading_cx,
+                    hint_y + 28 * at as i16,
+                );
+            }
+        }
+        UiSyncStatus::InstallingFirmware => {
+            centered_note(fb, layout, INSTALLING_FIRMWARE);
+        }
         UiSyncStatus::CredentialsSaved => {
             centered_note(fb, layout, "wi-fi saved");
             draw_text_centered(
@@ -2825,6 +2845,30 @@ fn render_wireless(
     }
 
     finish_working_screen(fb, shell, layout);
+}
+
+pub(crate) const FIRMWARE_HINT: [&str; 2] = [
+    "sent from the browser just now",
+    "installing takes a minute and restarts the reader",
+];
+pub(crate) const INSTALLING_FIRMWARE: &str = "restarting to install \u{2026}";
+
+pub(crate) fn firmware_question(buf: &mut [u8; 48], version: app_core::FirmwareVersion) -> &str {
+    let mut cursor = 0;
+    push_str(buf, &mut cursor, "install CalendulaOS ");
+    match version {
+        Some(parts) => {
+            for (at, part) in parts.into_iter().enumerate() {
+                if at > 0 {
+                    push_str(buf, &mut cursor, ".");
+                }
+                push_usize(buf, &mut cursor, usize::from(part));
+            }
+        }
+        None => push_str(buf, &mut cursor, "firmware"),
+    }
+    push_str(buf, &mut cursor, "?");
+    text_in(buf, cursor)
 }
 
 /// Height of [`draw_shelf_address`] from `top` to its last baseline.

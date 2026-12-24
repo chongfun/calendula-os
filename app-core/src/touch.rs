@@ -802,6 +802,8 @@ pub enum UiAction {
     StartPortal,
     /// Serve the shelf on the reader's own hotspot, from `NotConfigured` or `Idle`.
     StartHotspot,
+    /// Install the firmware image the browser sent.
+    InstallFirmware,
     /// Begin or confirm forgetting the saved Wi-Fi network.
     ForgetWifi,
 }

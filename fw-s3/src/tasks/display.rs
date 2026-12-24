@@ -847,6 +847,9 @@ pub async fn run(
                     let new_sleep = media
                         .upload_session(&mut frontlight, &mut frontlight_tracker)
                         .await;
+                    if let Some(request) = fw_common::upload::take_owed_render() {
+                        held_restore.hold(request);
+                    }
                     let live = fw_common::latest_frontlight_pwm();
                     if let Some((brightness, warmth)) = frontlight_tracker.sync_from_live(live) {
                         frontlight.set(brightness, warmth);
