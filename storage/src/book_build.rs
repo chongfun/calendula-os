@@ -2573,14 +2573,19 @@ pub fn load_layout_font_pack(card: &mut impl Card, library: &mut ReaderStore) {
 /// Adopt a reading layout, with the faces of its font pack. Every layout
 /// the storage task adopts goes through here, so a page is not measured or
 /// drawn with the faces of another pack.
+///
+/// The faces are asked for once, when the layout is set. Reading a pack
+/// the card first refused on a later command would count the pages again
+/// under the page number the reader holds.
 pub fn adopt_layout(
     card: &mut impl Card,
     library: &mut ReaderStore,
     settings: TypeSettings,
     portrait: bool,
 ) {
-    library.set_layout(settings, portrait);
-    load_layout_font_pack(card, library);
+    if library.set_layout(settings, portrait) {
+        load_layout_font_pack(card, library);
+    }
 }
 
 /// Make the name of the pack at `pack` resident, for a view that shows it.

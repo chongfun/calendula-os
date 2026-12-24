@@ -2360,8 +2360,11 @@ One pack's face records are resident. `storage::book_build::adopt_layout`
 reads the layout pack's faces when the layout is set. Until they are resident
 `ReaderStore::custom_font_identity` is zero, so pages measured without the
 pack are not cached under it. When the faces cannot be read, the page is both
-measured and drawn in Literata. One pack's display name is resident too, read by
-the display task before it draws Settings or the Type sheet.
+measured and drawn in Literata. They are not asked for again until the layout
+next changes or the device boots, because reading them under a layout in use
+would count its pages again under the page number the reader holds. One pack's
+display name is resident too, read by the display task before it draws Settings
+or the Type sheet.
 
 `COVER.BIN` is an optional cover sidecar for the same cache key. It stores
 a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host

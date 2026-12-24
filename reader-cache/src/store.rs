@@ -1405,15 +1405,17 @@ impl ReaderStore {
     /// drop the in-RAM section window's page coverage, so the next
     /// open/extend reloads the section under the new layout (a size or
     /// orientation change rebuilds it from the EPUB) instead of serving
-    /// pages paginated under the old one.
-    pub fn set_layout(&mut self, settings: TypeSettings, portrait: bool) {
+    /// pages paginated under the old one. False when the layout in hand is
+    /// already this one and stays as it is.
+    pub fn set_layout(&mut self, settings: TypeSettings, portrait: bool) -> bool {
         if self.type_settings == settings && self.portrait == portrait && !self.layout_pack_lost {
-            return;
+            return false;
         }
         self.layout_pack_lost = false;
         self.type_settings = settings;
         self.portrait = portrait;
         self.drop_page_coverage();
+        true
     }
 
     /// Forget which pages the section window holds, so the next open or

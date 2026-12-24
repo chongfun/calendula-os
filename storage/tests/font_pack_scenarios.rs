@@ -762,6 +762,42 @@ fn an_open_sent_behind_a_rescan_does_not_save_the_pack_that_took_the_place() {
     }
 }
 
+/// A pack whose faces would not read when the book opened is set in
+/// Literata. The card answering later does not swap the pagination under
+/// the page the reader is on. Each page still starts where the last ended.
+#[test]
+fn faces_the_card_gives_up_late_do_not_move_the_page_being_read() {
+    let card = numbered_words();
+    let mut device = Device::wake(&card);
+    device.app.font_family = FontFamily::Custom;
+    device.app.font_pack = 0;
+    card.disk.refuse_reads_with_magic(Some(*FONT_PACK_MAGIC));
+    open_book(&mut device);
+    assert!(
+        !device.store.custom_font_available(),
+        "the faces are unread"
+    );
+    device.turn(40);
+    card.disk.refuse_reads_with_magic(None);
+    for turn in 0..12 {
+        let last = *word_numbers(&device).last().expect("a page of words");
+        device.turn(1);
+        assert_eq!(word_numbers(&device)[0], last + 1, "turn {turn}");
+    }
+    assert!(
+        !device.store.custom_font_available(),
+        "still set in Literata"
+    );
+
+    // The next boot reads the pack and sets the book in it.
+    device.sleep();
+    let mut woken = Device::wake(&card);
+    assert_eq!(woken.app.font_family, FontFamily::Custom);
+    woken.press(Button::Confirm);
+    assert_eq!(woken.app.view, AppView::Reading);
+    assert!(woken.store.custom_font_available(), "the faces are read");
+}
+
 /// A page turned while the packs are being listed again is counted in a pack
 /// the store no longer has at that place. The book opens in Literata at the
 /// place saved before the listing, one page back at most.
