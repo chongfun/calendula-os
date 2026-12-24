@@ -464,12 +464,19 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
                 Either::First(Err(_)) => break None,
                 // Nothing is pipelined while headers trickle in, but a
                 // consumed signal obliges the cleanup here (the post-parse
-                // check below can no longer see it), and dropping the read
-                // frees this serial server from a stalled client for the
-                // retry that follows a cancelled sleep.
+                // check below can no longer see it).
                 Either::Second(()) => {
                     reclaim_upload_pipeline(&mut pool);
-                    break None;
+                    // Without the token yet, this may be a stalled client.
+                    // Dropping it frees this serial server for the retry
+                    // that follows a cancelled sleep.
+                    if !admitted {
+                        break None;
+                    }
+                    // The writer that closed was not this request's. The
+                    // reclaim dropped the flag, so raise it again.
+                    upload::UPLOAD_IN_FLIGHT.store(true, portable_atomic::Ordering::SeqCst);
+                    continue;
                 }
             };
             if read == 0 {
@@ -495,15 +502,16 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         };
         // Ahead of everything else, so a refused request can neither open a
         // card session nor keep the reader awake. The routes below then see
-        // the path that follows the token, with its query in place. An
-        // unread body goes with the connection: nothing has been handed to
-        // the card writer yet, so there is nothing to drain.
+        // the path that follows the token, with its query in place.
         let full_path_at = method_len + 1;
         let Some(prefix) = request_buf
             .get(full_path_at..full_path_at + path_len)
             .and_then(|path| token.strip_path_prefix(path))
         else {
             let _ = write_http_response(&mut socket, "404 Not Found", REFUSED_PAGE).await;
+            let unread = content_length.saturating_sub(filled - body_start);
+            let read = async |buf: &mut [u8]| socket.read(buf).await.unwrap_or(0);
+            let _ = with_timeout(REFUSED_BODY_LIMIT, discard_body(read, request_buf, unread)).await;
             socket.close();
             let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
             continue;
@@ -705,6 +713,27 @@ fn note_browser_activity(last: &mut Option<Instant>) {
     let seq = crate::note_browser_power_activity();
     let _ = POWER_EVENTS.try_send(PowerEvent::BrowserActivity(seq));
     *last = Some(now);
+}
+
+/// How long a refused request may go on sending. This server takes one
+/// connection at a time, so the next browser waits this long at most.
+const REFUSED_BODY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Read `unread` bytes of a refused request's body and drop them. A browser
+/// still sending when the socket goes away reports a reset connection, and
+/// the page that explains the refusal is lost. `read` answers 0 at the end.
+async fn discard_body(
+    mut read: impl AsyncFnMut(&mut [u8]) -> usize,
+    scratch: &mut [u8],
+    mut unread: usize,
+) {
+    while unread > 0 {
+        let window = unread.min(scratch.len());
+        match read(&mut scratch[..window]).await {
+            0 => break,
+            len => unread -= len,
+        }
+    }
 }
 
 /// Hold off idle sleep once the request's first line is in and carries the
@@ -1213,6 +1242,7 @@ mod tests {
     fn only_a_first_line_with_the_token_cancels_a_sleep_in_progress() {
         use app_core::SleepTrigger;
 
+        let _guard = crate::channels::test_global_lock();
         let token = app_core::ShelfToken::new(*b"k7mfqx").unwrap();
         let before = crate::power_activity_snapshot();
         let mut activity = None;
@@ -1234,6 +1264,25 @@ mod tests {
             .cancellation_since(crate::power_activity_snapshot(), SleepTrigger::Idle)
             .is_some());
         upload::UPLOAD_IN_FLIGHT.store(false, portable_atomic::Ordering::SeqCst);
+        while POWER_EVENTS.try_receive().is_ok() {}
+    }
+
+    #[test]
+    fn a_refused_body_is_read_to_its_end_and_no_further() {
+        // A client with `left` bytes to send, which then hangs up.
+        let discard = |mut left: usize, unread| {
+            let read = async |buf: &mut [u8]| {
+                let len = left.min(buf.len()).min(7);
+                left -= len;
+                len
+            };
+            embassy_futures::block_on(discard_body(read, &mut [0; 16], unread));
+            left
+        };
+        assert_eq!(discard(1000, 1000), 0);
+        assert_eq!(discard(1000, 900), 100);
+        assert_eq!(discard(1000, 0), 1000);
+        assert_eq!(discard(100, 1000), 0);
     }
 
     #[test]
