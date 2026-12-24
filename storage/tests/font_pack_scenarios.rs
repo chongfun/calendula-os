@@ -96,11 +96,24 @@ fn reading_in(card: &Card, pack: u8) -> Device {
     device
 }
 
+/// The blocks of the page the app is showing.
+fn page_blocks(device: &Device) -> std::ops::Range<usize> {
+    let store = &*device.store;
+    assert!(store.holds_global_page(device.app.page));
+    let page = store.local_page_for_global(device.app.page);
+    let end = if page + 1 < store.page_count() {
+        store.page_first_block(page + 1)
+    } else {
+        store.block_count()
+    };
+    store.page_first_block(page)..end
+}
+
+/// The lines of the page the app is showing.
 fn lines(device: &Device) -> Vec<String> {
     use ui::reading::ReadingBlocks;
-    let store = &*device.store;
-    (0..store.block_count())
-        .map(|i| store.block_text(i).to_string())
+    page_blocks(device)
+        .map(|block| device.store.block_text(block).to_string())
         .collect()
 }
 
@@ -626,16 +639,8 @@ fn numbered_words() -> Card {
 /// The numbers of the words on the page the app is showing.
 fn word_numbers(device: &Device) -> Vec<u32> {
     use ui::reading::ReadingBlocks;
-    let store = &*device.store;
-    assert!(store.holds_global_page(device.app.page));
-    let page = store.local_page_for_global(device.app.page);
-    let end = if page + 1 < store.page_count() {
-        store.page_first_block(page + 1)
-    } else {
-        store.block_count()
-    };
-    let text: String = (store.page_first_block(page)..end)
-        .map(|block| store.block_text(block))
+    let text: String = page_blocks(device)
+        .map(|block| device.store.block_text(block))
         .collect();
     text.split("AVATo")
         .skip(1)

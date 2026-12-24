@@ -4057,8 +4057,9 @@ fn flush_refusal_retires_lost_custom_font_relayout(global_only: bool) {
         assert_eq!(device.app.font_family, FontFamily::Custom);
         assert_eq!(device.store.type_settings().family, FontFamily::Custom);
         assert!(device.task.catalog_refresh.owed);
-        // The retry a background slice makes.
-        device.send(app_core::StorageCommand::RefreshCatalog);
+        // The next background slice sends the refresh again.
+        device.step_background();
+        assert!(!device.task.catalog_refresh.owed);
         device.run_queued();
     }
 
