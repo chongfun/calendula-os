@@ -28,6 +28,7 @@ pub mod ledger;
 pub mod library;
 pub mod reclaim;
 pub mod replace;
+pub mod shelf_list;
 
 use embedded_sdmmc::{Block, Directory, Mode, TimeSource};
 use heapless::String;

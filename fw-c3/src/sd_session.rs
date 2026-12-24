@@ -1,8 +1,8 @@
 use crate::display_flush::Epd;
-use crate::upload::{UploadBegin, UploadChunk};
+use crate::upload::{ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
 use crate::{
-    DISPLAY_COMMANDS, POWER_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS, UPLOAD_RETURNS,
-    UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
+    DISPLAY_COMMANDS, POWER_EVENTS, SHELF_PIECES, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS,
+    UPLOAD_RETURNS, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
 };
 use app_core::{DisplayCommand, PowerEvent, SleepTrigger};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -634,7 +634,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     let card = SdCard::new(spi, SdDelay);
     if card.num_bytes().is_err() {
         esp_println::println!("upload: card init failed");
-        let exit = refuse_uploads_until_exit().await;
+        let exit = refuse_uploads_until_exit(None).await;
         // `card` has no Drop; its borrow of the EPD bus ends at its last
         // use above, so the SPI clock restore below is free to re-borrow.
         finish_upload_session(epd, sd_cs, exit).await;
@@ -649,7 +649,7 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
         VolumeManager::new_with_limits(CountingDevice(card), StaticTime, 5000);
     let Ok(volume) = volume_mgr.open_volume(VolumeIdx(0)) else {
         esp_println::println!("upload: volume open failed");
-        let exit = refuse_uploads_until_exit().await;
+        let exit = refuse_uploads_until_exit(None).await;
         drop(volume_mgr);
         finish_upload_session(epd, sd_cs, exit).await;
         return;
@@ -657,13 +657,26 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     let raw_volume = volume.to_raw_volume();
     let Ok(raw_root) = volume_mgr.open_root_dir(raw_volume) else {
         esp_println::println!("upload: root open failed");
-        let exit = refuse_uploads_until_exit().await;
+        let exit = refuse_uploads_until_exit(None).await;
         let _ = volume_mgr.close_volume(raw_volume);
         drop(volume_mgr);
         finish_upload_session(epd, sd_cs, exit).await;
         return;
     };
     let root = Directory::new(raw_root, &volume_mgr);
+    // Everything from here on changes the card, so it waits for something to
+    // change. A session that is only looked at leaves the catalog in place,
+    // and the next boot has no scan to run.
+    let first = match next_change(&root).await {
+        Ok(first) => first,
+        Err(exit) => {
+            drop(root);
+            let _ = volume_mgr.close_volume(raw_volume);
+            drop(volume_mgr);
+            finish_upload_session(epd, sd_cs, exit).await;
+            return;
+        }
+    };
     // New books invalidate the catalog snapshot: the next boot's cache load
     // misses and runs a full scan, which is how uploads surface.
     //
@@ -714,14 +727,14 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
             }
         };
         match opened {
-            None => refuse_uploads_until_exit().await,
+            None => refuse_uploads_until_exit(Some(first)).await,
             Some(existing) => match upload_store::reclaim::recover(&root, existing.as_ref()) {
                 Err(error) => {
                     esp_println::println!(
                         "upload: a reclaim is unfinished; refusing the session ({:?})",
                         error
                     );
-                    refuse_uploads_until_exit().await
+                    refuse_uploads_until_exit(Some(first)).await
                 }
                 Ok(_) => {
                     // Settled, so the shelf may now be created if it is not
@@ -739,10 +752,10 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
                         },
                     };
                     match books {
-                        Some(books) => serve_uploads(&root, &books, catalog_cleared).await,
+                        Some(books) => serve_uploads(&root, &books, catalog_cleared, first).await,
                         None => {
                             esp_println::println!("upload: BOOKS setup failed");
-                            refuse_uploads_until_exit().await
+                            refuse_uploads_until_exit(Some(first)).await
                         }
                     }
                 }
@@ -753,6 +766,121 @@ pub(crate) async fn upload_session(epd: &mut Epd, sd_cs: &mut Output<'static>) {
     let _ = volume_mgr.close_volume(raw_volume);
     drop(volume_mgr);
     finish_upload_session(epd, sd_cs, exit).await;
+}
+
+/// What a session has to act on.
+enum SessionInput {
+    Change(UploadBegin),
+    #[cfg(feature = "powercut-selftest")]
+    Digest(crate::powercut::DigestRequest),
+}
+
+/// Wait for something to change on the card, answering reads of the book list
+/// on the way. `Err` is Sleep or wireless Exit ending the session.
+async fn next_change<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+) -> Result<SessionInput, UploadSessionExit>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    /// What woke the wait.
+    enum Woken {
+        Command(UploadCommand),
+        Stop,
+        Display(DisplayCommand),
+        #[cfg(feature = "powercut-selftest")]
+        Digest(crate::powercut::DigestRequest),
+    }
+
+    /// The session's wait. A `powercut-selftest` build listens for a
+    /// readback alongside the ordinary commands; a shipping build compiles
+    /// to exactly the two-way wait it always had.
+    async fn wake() -> Woken {
+        let ordinary = async {
+            match select(
+                UPLOAD_BEGINS.receive(),
+                select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
+            )
+            .await
+            {
+                Either::First(command) => Woken::Command(command),
+                Either::Second(Either::First(())) => Woken::Stop,
+                Either::Second(Either::Second(command)) => Woken::Display(command),
+            }
+        };
+        #[cfg(feature = "powercut-selftest")]
+        {
+            match select(ordinary, crate::powercut::DIGEST_REQUESTS.receive()).await {
+                Either::First(input) => input,
+                Either::Second(request) => Woken::Digest(request),
+            }
+        }
+        #[cfg(not(feature = "powercut-selftest"))]
+        {
+            ordinary.await
+        }
+    }
+
+    loop {
+        match wake().await {
+            Woken::Command(UploadCommand::Change(begin)) => return Ok(SessionInput::Change(begin)),
+            Woken::Command(UploadCommand::List { offset, buffer }) => {
+                let piece = fw_common::upload::shelf_list_usable()
+                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                    .flatten();
+                SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
+            }
+            #[cfg(feature = "powercut-selftest")]
+            Woken::Digest(request) => return Ok(SessionInput::Digest(request)),
+            Woken::Stop => return Err(UploadSessionExit::Wireless),
+            Woken::Display(DisplayCommand::Sleep {
+                generation,
+                trigger,
+            }) => {
+                if trigger == SleepTrigger::Idle {
+                    if let Some(reason) = crate::sleep_is_cancelled(generation) {
+                        esp_println::println!(
+                            "upload: idle sleep generation={} cancelled ({:?}) at session input",
+                            generation,
+                            reason
+                        );
+                        continue;
+                    }
+                    if crate::upload::UPLOAD_IN_FLIGHT.load(portable_atomic::Ordering::SeqCst) {
+                        let seq = fw_common::note_browser_power_activity();
+                        let _ = POWER_EVENTS.try_send(PowerEvent::BrowserActivity(seq));
+                        if wait_for_sleep_cancellation(generation).await {
+                            esp_println::println!(
+                                "upload: idle sleep generation={} cancelled at session input",
+                                generation
+                            );
+                            continue;
+                        }
+                    }
+                }
+                crate::upload::set_session_state(crate::upload::SessionState::Closing);
+                crate::UPLOAD_SESSION_READY.signal(());
+                return Err(UploadSessionExit::Sleep {
+                    generation,
+                    trigger,
+                });
+            }
+            // The wireless screen is already painted; renders queued during
+            // the upload phase describe views this session never shows.
+            Woken::Display(
+                DisplayCommand::Render(_)
+                | DisplayCommand::StageNext { .. }
+                | DisplayCommand::SetFrontlight { .. },
+            ) => {}
+        }
+    }
 }
 
 /// The serving loop of a fully set-up session: writes and deletes books as
@@ -767,49 +895,12 @@ async fn serve_uploads<
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     books: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     catalog_cleared: bool,
+    first: SessionInput,
 ) -> UploadSessionExit
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    /// What woke the session loop.
-    enum SessionInput {
-        Command(UploadBegin),
-        Stop,
-        Display(DisplayCommand),
-        #[cfg(feature = "powercut-selftest")]
-        Digest(crate::powercut::DigestRequest),
-    }
-
-    /// The session's wait. A `powercut-selftest` build listens for a
-    /// readback alongside the ordinary commands; a shipping build compiles
-    /// to exactly the two-way wait it always had.
-    async fn next_session_input() -> SessionInput {
-        let ordinary = async {
-            match select(
-                UPLOAD_BEGINS.receive(),
-                select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
-            )
-            .await
-            {
-                Either::First(begin) => SessionInput::Command(begin),
-                Either::Second(Either::First(())) => SessionInput::Stop,
-                Either::Second(Either::Second(command)) => SessionInput::Display(command),
-            }
-        };
-        #[cfg(feature = "powercut-selftest")]
-        {
-            match select(ordinary, crate::powercut::DIGEST_REQUESTS.receive()).await {
-                Either::First(input) => input,
-                Either::Second(request) => SessionInput::Digest(request),
-            }
-        }
-        #[cfg(not(feature = "powercut-selftest"))]
-        {
-            ordinary.await
-        }
-    }
-
     // Finish anything an earlier session left in flight before touching the
     // shelf. A record still on the card owns the names it describes and is
     // the only thing that knows where its files went, so this session must
@@ -869,15 +960,25 @@ where
         }
     }
 
+    let mut first = Some(first);
     loop {
-        let begin = match next_session_input().await {
+        let input = match first.take() {
+            Some(input) => input,
+            None => match next_change(root).await {
+                Ok(input) => input,
+                Err(exit) => return exit,
+            },
+        };
+        #[cfg(not(feature = "powercut-selftest"))]
+        let SessionInput::Change(begin) = input;
+        #[cfg(feature = "powercut-selftest")]
+        let begin = match input {
             // Test-only readback, served from here because this is where the
             // card's owner already holds `root` and `books` open — a digest
             // taken anywhere else would be a second task on the bus. It sits
             // in the wait rather than being polled around it, so a request
             // arriving at an idle session is answered instead of waiting for
             // some other command to wake the loop.
-            #[cfg(feature = "powercut-selftest")]
             SessionInput::Digest(request) => {
                 let result = if request.in_books {
                     digest_book(books, &request)
@@ -892,47 +993,7 @@ where
                     .await;
                 continue;
             }
-            SessionInput::Command(begin) => begin,
-            SessionInput::Stop => return UploadSessionExit::Wireless,
-            SessionInput::Display(DisplayCommand::Sleep {
-                generation,
-                trigger,
-            }) => {
-                if trigger == SleepTrigger::Idle {
-                    if let Some(reason) = crate::sleep_is_cancelled(generation) {
-                        esp_println::println!(
-                            "upload: idle sleep generation={} cancelled ({:?}) at session input",
-                            generation,
-                            reason
-                        );
-                        continue;
-                    }
-                    if crate::upload::UPLOAD_IN_FLIGHT.load(portable_atomic::Ordering::SeqCst) {
-                        let seq = fw_common::note_browser_power_activity();
-                        let _ = POWER_EVENTS.try_send(PowerEvent::BrowserActivity(seq));
-                        if wait_for_sleep_cancellation(generation).await {
-                            esp_println::println!(
-                                "upload: idle sleep generation={} cancelled at session input",
-                                generation
-                            );
-                            continue;
-                        }
-                    }
-                }
-                crate::upload::set_session_state(crate::upload::SessionState::Closing);
-                crate::UPLOAD_SESSION_READY.signal(());
-                return UploadSessionExit::Sleep {
-                    generation,
-                    trigger,
-                };
-            }
-            // The wireless screen is already painted; renders queued during
-            // the upload phase describe views this session never shows.
-            SessionInput::Display(
-                DisplayCommand::Render(_)
-                | DisplayCommand::StageNext { .. }
-                | DisplayCommand::SetFrontlight { .. },
-            ) => continue,
+            SessionInput::Change(begin) => begin,
         };
         // Asked once per command rather than once per session, because an
         // install that fails part way through leaves a record behind and
@@ -980,16 +1041,35 @@ where
                 Ok(()) => true,
                 Err(error) => {
                     esp_println::println!("upload: delete refused: {:?}", error);
+                    fw_common::upload::shelf_list_noted(
+                        upload_store::shelf_list::note_delete_failed(root, error),
+                    );
                     false
                 }
             };
-            if removed && begin.in_books {
-                upload_store::delete_upload_sidecars(root, begin.name.as_str());
+            if removed {
+                if begin.in_books {
+                    upload_store::delete_upload_sidecars(root, begin.name.as_str());
+                }
+                fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_removed(
+                    root,
+                    begin.in_books,
+                    begin.name.as_str(),
+                ));
             }
             removed
         } else {
             match write_one_book(root, books, &begin).await {
-                UploadWrite::Finished(landed) => landed.is_some(),
+                UploadWrite::Finished(landed) => {
+                    if let Some(landed) = &landed {
+                        fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_landed(
+                            root,
+                            landed,
+                            begin.long_name.as_str(),
+                        ));
+                    }
+                    landed.is_some()
+                }
                 UploadWrite::Interrupted(exit) => return exit,
             }
         };
@@ -1296,12 +1376,22 @@ where
     // swap completes here or at the next mount, never half way.
     let rng = esp_hal::rng::Rng::new();
     match staged.install(root, books, &mut || rng.random()) {
-        Ok(landed) => UploadWrite::Finished(landed),
+        Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
+        Ok(None) => {
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root, None,
+            ));
+            UploadWrite::Finished(None)
+        }
         Err(error) => {
             // Worth naming: from the outside every one of these is the same
             // silent `ok=false`, and they call for different things — Card is
             // the card, Busy is a record this session must wait out.
             esp_println::println!("upload: '{}' not installed: {:?}", begin.long_name, error);
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root,
+                Some(error),
+            ));
             UploadWrite::Finished(None)
         }
     }
@@ -1401,7 +1491,12 @@ async fn recycle(chunk: UploadChunk) {
 /// answer every upload attempt with failure until Sleep or wireless Exit
 /// ends the session, and report which one did. Touches no SD state — the
 /// caller closes whatever handles it still holds before acknowledging.
-async fn refuse_uploads_until_exit() -> UploadSessionExit {
+async fn refuse_uploads_until_exit(first: Option<SessionInput>) -> UploadSessionExit {
+    if let Some(SessionInput::Change(begin)) = first {
+        if let Err(exit) = refuse_change(&begin).await {
+            return exit;
+        }
+    }
     loop {
         match select(
             UPLOAD_BEGINS.receive(),
@@ -1409,16 +1504,18 @@ async fn refuse_uploads_until_exit() -> UploadSessionExit {
         )
         .await
         {
-            // A delete sends no body, so there is nothing to drain. Waiting
-            // for one left the writer waiting on this result, and the server,
-            // which takes one connection at a time, answering nothing else.
-            Either::First(begin) => {
-                if !begin.delete {
-                    if let Err(exit) = drain_until_end().await {
-                        return exit;
-                    }
+            Either::First(UploadCommand::Change(begin)) => {
+                if let Err(exit) = refuse_change(&begin).await {
+                    return exit;
                 }
-                UPLOAD_RESULTS.send(false).await
+            }
+            Either::First(UploadCommand::List { buffer, .. }) => {
+                SHELF_PIECES
+                    .send(ShelfPiece {
+                        buffer,
+                        piece: None,
+                    })
+                    .await
             }
             Either::Second(Either::First(())) => return UploadSessionExit::Wireless,
             Either::Second(Either::Second(DisplayCommand::Sleep {
@@ -1447,4 +1544,13 @@ async fn refuse_uploads_until_exit() -> UploadSessionExit {
             )) => {}
         }
     }
+}
+
+/// Turn one change down, taking the body of an upload off the channel first.
+async fn refuse_change(begin: &UploadBegin) -> Result<(), UploadSessionExit> {
+    if !begin.delete {
+        drain_until_end().await?;
+    }
+    UPLOAD_RESULTS.send(false).await;
+    Ok(())
 }

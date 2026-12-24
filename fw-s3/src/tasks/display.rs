@@ -1413,7 +1413,11 @@ impl storage::task::Host for FwHost {
             password: record.password,
             password_len: record.password_len,
         });
-        loan.catalog_len = storage::library_sd::write_catalog_listing(card, loan.http_b);
+        let listed = storage::library_sd::write_shelf_list(card, loan.http_b);
+        fw_common::upload::shelf_list_written(listed);
+        if !listed {
+            esp_println::println!("s3-storage: no book list for the browser");
+        }
         if crate::SYNC_LOANS.try_send(Ok(loan)).is_err() {
             esp_println::println!("s3-storage: sync loan channel full");
         }

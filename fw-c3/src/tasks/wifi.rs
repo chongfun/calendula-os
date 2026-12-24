@@ -123,7 +123,6 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         http_b,
         wifi: stored_credentials,
         wifi_hint,
-        catalog_len,
         ..
     } = loan;
 
@@ -233,8 +232,6 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         tcp_rx,
         tcp_tx,
         request_buf: http_a,
-        catalog: http_b,
-        catalog_len,
         staging: [
             alloc::vec![0u8; UPLOAD_STAGING_BUF_LEN].leak(),
             alloc::vec![0u8; UPLOAD_STAGING_BUF_LEN].leak(),

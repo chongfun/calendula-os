@@ -11,10 +11,10 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_sdmmc::{BlockDevice, Directory, VolumeIdx, VolumeManager};
 use esp_hal::rng::Rng;
 use fw_common::board::FrontlightControl;
-use fw_common::upload::{UploadBegin, UploadChunk};
+use fw_common::upload::{ShelfPiece, UploadBegin, UploadChunk, UploadCommand};
 use fw_common::{
-    DISPLAY_COMMANDS, POWER_EVENTS, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS, UPLOAD_RETURNS,
-    UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
+    DISPLAY_COMMANDS, POWER_EVENTS, SHELF_PIECES, UPLOAD_BEGINS, UPLOAD_CHUNKS, UPLOAD_RESULTS,
+    UPLOAD_RETURNS, UPLOAD_STOPPED, UPLOAD_STOP_REQUESTS,
 };
 use storage::card::{CountingDevice, NoProgress, StaticTime, StorageTransport};
 
@@ -47,7 +47,7 @@ pub(crate) async fn upload_session<T: StorageTransport, F: FrontlightControl>(
     let exit = match attempt {
         UploadSessionAttempt::Opened(exit) => exit,
         UploadSessionAttempt::OpenFailed => {
-            refuse_uploads_until_exit(frontlight, frontlight_tracker).await
+            refuse_uploads_until_exit(None, frontlight, frontlight_tracker).await
         }
     };
     finish_upload_session(exit, transport).await
@@ -81,6 +81,18 @@ async fn open_upload_session<T: StorageTransport, F: FrontlightControl>(
         return UploadSessionAttempt::OpenFailed;
     };
     let root = Directory::new(raw_root, &volume_mgr);
+    // Everything from here on changes the card, so it waits for something to
+    // change. A session that is only looked at leaves the catalog in place,
+    // and the next boot has no scan to run.
+    let first = match next_change(&root, frontlight, frontlight_tracker).await {
+        Ok(first) => first,
+        Err(exit) => {
+            drop(root);
+            let _ = volume_mgr.close_volume(raw_volume);
+            drop(volume_mgr);
+            return UploadSessionAttempt::Opened(exit);
+        }
+    };
     let catalog_cleared = upload_store::clear_cache_file(&root, proto::cache::CATALOG_FILE);
     if !catalog_cleared {
         esp_println::println!("s3-upload: catalog snapshot could not be cleared");
@@ -95,11 +107,11 @@ async fn open_upload_session<T: StorageTransport, F: FrontlightControl>(
             }
         };
         match opened {
-            None => refuse_uploads_until_exit(frontlight, frontlight_tracker).await,
+            None => refuse_uploads_until_exit(Some(first), frontlight, frontlight_tracker).await,
             Some(existing) => match upload_store::reclaim::recover(&root, existing.as_ref()) {
                 Err(err) => {
                     esp_println::println!("s3-upload: reclaim unfinished ({:?})", err);
-                    refuse_uploads_until_exit(frontlight, frontlight_tracker).await
+                    refuse_uploads_until_exit(Some(first), frontlight, frontlight_tracker).await
                 }
                 Ok(_) => {
                     let books = match existing {
@@ -117,12 +129,16 @@ async fn open_upload_session<T: StorageTransport, F: FrontlightControl>(
                                 &root,
                                 &books,
                                 catalog_cleared,
+                                first,
                                 frontlight,
                                 frontlight_tracker,
                             )
                             .await
                         }
-                        None => refuse_uploads_until_exit(frontlight, frontlight_tracker).await,
+                        None => {
+                            refuse_uploads_until_exit(Some(first), frontlight, frontlight_tracker)
+                                .await
+                        }
                     }
                 }
             },
@@ -134,7 +150,9 @@ async fn open_upload_session<T: StorageTransport, F: FrontlightControl>(
     UploadSessionAttempt::Opened(exit)
 }
 
-async fn serve_uploads<
+/// Wait for something to change on the card, answering reads of the book list
+/// on the way. `Err` is Sleep or wireless Exit ending the session.
+async fn next_change<
     D: BlockDevice,
     T: embedded_sdmmc::TimeSource,
     F: FrontlightControl,
@@ -143,29 +161,15 @@ async fn serve_uploads<
     const MV: usize,
 >(
     root: &Directory<'_, D, T, MD, MF, MV>,
-    books: &Directory<'_, D, T, MD, MF, MV>,
-    catalog_cleared: bool,
     frontlight: &mut F,
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
-) -> UploadSessionExit {
-    if !catalog_cleared {
-        esp_println::println!("s3-upload: catalog not cleared");
-    } else if upload_store::reclaim::recover(root, Some(books)).is_err() {
-        esp_println::println!("s3-upload: reclaim unfinished");
-    } else {
-        let outcome = upload_store::install::recover_installs(root, books);
-        if outcome.complete {
-            let _ =
-                crate::hw_sha::with_sha256(|engine| upload_store::replace::recover(root, engine));
-        }
-    }
-
+) -> Result<UploadBegin, UploadSessionExit> {
     loop {
         if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
         {
             frontlight.set(b, w);
         }
-        let begin = match select(
+        match select(
             select(
                 UPLOAD_BEGINS.receive(),
                 select(UPLOAD_STOP_REQUESTS.receive(), DISPLAY_COMMANDS.receive()),
@@ -183,11 +187,17 @@ async fn serve_uploads<
                 }
                 continue;
             }
-            Either::First(Either::First(begin)) => begin,
+            Either::First(Either::First(UploadCommand::Change(begin))) => return Ok(begin),
+            Either::First(Either::First(UploadCommand::List { offset, buffer })) => {
+                let piece = fw_common::upload::shelf_list_usable()
+                    .then(|| upload_store::shelf_list::read_piece(root, offset, buffer))
+                    .flatten();
+                SHELF_PIECES.send(ShelfPiece { buffer, piece }).await;
+            }
             Either::First(Either::Second(Either::First(()))) => {
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
                 fw_common::UPLOAD_SESSION_READY.signal(());
-                return UploadSessionExit::Wireless;
+                return Err(UploadSessionExit::Wireless);
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::Sleep {
                 generation,
@@ -207,10 +217,10 @@ async fn serve_uploads<
                 }
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
                 fw_common::UPLOAD_SESSION_READY.signal(());
-                return UploadSessionExit::Sleep {
+                return Err(UploadSessionExit::Sleep {
                     generation,
                     trigger,
-                };
+                });
             }
             Either::First(Either::Second(Either::Second(DisplayCommand::SetFrontlight {
                 brightness,
@@ -234,6 +244,45 @@ async fn serve_uploads<
             Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {
                 continue;
             }
+        }
+    }
+}
+
+async fn serve_uploads<
+    D: BlockDevice,
+    T: embedded_sdmmc::TimeSource,
+    F: FrontlightControl,
+    const MD: usize,
+    const MF: usize,
+    const MV: usize,
+>(
+    root: &Directory<'_, D, T, MD, MF, MV>,
+    books: &Directory<'_, D, T, MD, MF, MV>,
+    catalog_cleared: bool,
+    first: UploadBegin,
+    frontlight: &mut F,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
+) -> UploadSessionExit {
+    if !catalog_cleared {
+        esp_println::println!("s3-upload: catalog not cleared");
+    } else if upload_store::reclaim::recover(root, Some(books)).is_err() {
+        esp_println::println!("s3-upload: reclaim unfinished");
+    } else {
+        let outcome = upload_store::install::recover_installs(root, books);
+        if outcome.complete {
+            let _ =
+                crate::hw_sha::with_sha256(|engine| upload_store::replace::recover(root, engine));
+        }
+    }
+
+    let mut first = Some(first);
+    loop {
+        let begin = match first.take() {
+            Some(begin) => begin,
+            None => match next_change(root, frontlight, frontlight_tracker).await {
+                Ok(begin) => begin,
+                Err(exit) => return exit,
+            },
         };
 
         let settled = catalog_cleared && storage_settled(root, books);
@@ -250,16 +299,44 @@ async fn serve_uploads<
             } else {
                 upload_store::reclaim::Place::Root
             };
-            let removed =
-                upload_store::reclaim::reclaim_entry(root, Some(books), place, begin.name.as_str())
-                    .is_ok();
-            if removed && begin.in_books {
-                upload_store::delete_upload_sidecars(root, begin.name.as_str());
+            let removed = match upload_store::reclaim::reclaim_entry(
+                root,
+                Some(books),
+                place,
+                begin.name.as_str(),
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    esp_println::println!("s3-upload: delete refused: {:?}", error);
+                    fw_common::upload::shelf_list_noted(
+                        upload_store::shelf_list::note_delete_failed(root, error),
+                    );
+                    false
+                }
+            };
+            if removed {
+                if begin.in_books {
+                    upload_store::delete_upload_sidecars(root, begin.name.as_str());
+                }
+                fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_removed(
+                    root,
+                    begin.in_books,
+                    begin.name.as_str(),
+                ));
             }
             removed
         } else {
             match write_one_book(root, books, &begin, frontlight, frontlight_tracker).await {
-                UploadWrite::Finished(landed) => landed.is_some(),
+                UploadWrite::Finished(landed) => {
+                    if let Some(landed) = &landed {
+                        fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_landed(
+                            root,
+                            landed,
+                            begin.long_name.as_str(),
+                        ));
+                    }
+                    landed.is_some()
+                }
                 UploadWrite::Interrupted(exit) => return exit,
             }
         };
@@ -468,9 +545,19 @@ async fn write_one_book<
     }
     let rng = Rng::new();
     match staged.install(root, books, &mut || rng.random()) {
-        Ok(landed) => UploadWrite::Finished(landed),
+        Ok(Some(landed)) => UploadWrite::Finished(Some(landed)),
+        Ok(None) => {
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root, None,
+            ));
+            UploadWrite::Finished(None)
+        }
         Err(err) => {
             esp_println::println!("s3-upload: install '{}' err={:?}", begin.long_name, err);
+            fw_common::upload::shelf_list_noted(upload_store::shelf_list::note_install_failed(
+                root,
+                Some(err),
+            ));
             UploadWrite::Finished(None)
         }
     }
@@ -589,9 +676,15 @@ async fn recycle(chunk: UploadChunk) {
 }
 
 async fn refuse_uploads_until_exit<F: FrontlightControl>(
+    first: Option<UploadBegin>,
     frontlight: &mut F,
     frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
 ) -> UploadSessionExit {
+    if let Some(begin) = first {
+        if let Err(exit) = refuse_change(&begin, frontlight, frontlight_tracker).await {
+            return exit;
+        }
+    }
     loop {
         if let Some((b, w)) = frontlight_tracker.sync_from_live(fw_common::latest_frontlight_pwm())
         {
@@ -614,13 +707,18 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
                     frontlight.set(b, w);
                 }
             }
-            Either::First(Either::First(begin)) => {
-                if !begin.delete {
-                    if let Err(exit) = drain_until_end(frontlight, frontlight_tracker).await {
-                        return exit;
-                    }
+            Either::First(Either::First(UploadCommand::Change(begin))) => {
+                if let Err(exit) = refuse_change(&begin, frontlight, frontlight_tracker).await {
+                    return exit;
                 }
-                UPLOAD_RESULTS.send(false).await;
+            }
+            Either::First(Either::First(UploadCommand::List { buffer, .. })) => {
+                SHELF_PIECES
+                    .send(ShelfPiece {
+                        buffer,
+                        piece: None,
+                    })
+                    .await;
             }
             Either::First(Either::Second(Either::First(()))) => {
                 fw_common::upload::set_session_state(fw_common::upload::SessionState::Closing);
@@ -663,4 +761,17 @@ async fn refuse_uploads_until_exit<F: FrontlightControl>(
             Either::First(Either::Second(Either::Second(DisplayCommand::StageNext { .. }))) => {}
         }
     }
+}
+
+/// Turn one change down, taking the body of an upload off the channel first.
+async fn refuse_change<F: FrontlightControl>(
+    begin: &UploadBegin,
+    frontlight: &mut F,
+    frontlight_tracker: &mut fw_common::FrontlightHardwareTracker,
+) -> Result<(), UploadSessionExit> {
+    if !begin.delete {
+        drain_until_end(frontlight, frontlight_tracker).await?;
+    }
+    UPLOAD_RESULTS.send(false).await;
+    Ok(())
 }

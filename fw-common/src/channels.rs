@@ -725,7 +725,9 @@ pub fn sleep_is_cancelled(generation: u32) -> Option<SleepResume> {
 }
 pub static SYNC_COMMANDS: Channel<CriticalSectionRawMutex, SyncCommand, 2> = Channel::new();
 pub static SYNC_EVENTS: Channel<CriticalSectionRawMutex, SyncEvent, 4> = Channel::new();
-pub static UPLOAD_BEGINS: Channel<CriticalSectionRawMutex, upload::UploadBegin, 1> = Channel::new();
+pub static UPLOAD_BEGINS: Channel<CriticalSectionRawMutex, upload::UploadCommand, 1> =
+    Channel::new();
+pub static SHELF_PIECES: Channel<CriticalSectionRawMutex, upload::ShelfPiece, 1> = Channel::new();
 pub static UPLOAD_CHUNKS: Channel<CriticalSectionRawMutex, upload::UploadChunk, 2> = Channel::new();
 pub static UPLOAD_RETURNS: Channel<CriticalSectionRawMutex, &'static mut [u8], 2> = Channel::new();
 pub static UPLOAD_RESULTS: Channel<CriticalSectionRawMutex, bool, 1> = Channel::new();
