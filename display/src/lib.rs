@@ -6,6 +6,7 @@ pub mod custom_generated;
 pub mod epd;
 pub mod fb;
 pub mod font;
+pub mod gray;
 pub mod literata_extra_generated;
 pub mod literata_generated;
 pub mod literata_semibold_generated;

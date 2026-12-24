@@ -113,7 +113,7 @@ pub struct BitmapFont {
 }
 
 impl BitmapFont {
-    fn index_of(&self, codepoint: u16) -> Option<usize> {
+    pub(crate) fn index_of(&self, codepoint: u16) -> Option<usize> {
         if (32..=126).contains(&codepoint) {
             let direct = (codepoint - 32) as usize;
             if self.codepoints.get(direct) == Some(&codepoint) {
