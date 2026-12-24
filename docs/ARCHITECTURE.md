@@ -2313,8 +2313,9 @@ on from it, so the old state is there until the new one has landed.
 the folder for names, eight at a time in name order, and reads only each
 file's 64-byte header, until it has eight packs or runs out of names.
 `ReaderStore` keeps each pack's identity and file name, and the list order is
-file name order. A file that is not a whole pack and a second copy of a pack
-are passed over. When the card refuses a read, the scan runs once more. If the
+file name order. A file that is not a whole pack, a header that counts more
+faces or name bytes than the file holds, and a second copy of a pack are passed
+over. When the card refuses a read, the scan runs once more. If the
 card still will not say what the folder holds, the list stays as it is, so a
 passing fault does not cost the reader their typeface. At boot there is no list
 to keep, so the reader sees Literata if the saved pack was not read.
