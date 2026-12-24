@@ -299,6 +299,9 @@ pub struct Emulator {
     /// The listing the open book was picked from: its depth and the folder
     /// rows that lead to it. A book the scenario starts with is at the root.
     open_book_listing: (u8, Vec<u16>),
+    /// The listing of the book an open in flight replaces. A refused open
+    /// puts that book back, and this listing with it.
+    open_listing_rollback: Option<(u8, Vec<u16>)>,
     last_storage: Option<StorageCommand>,
     /// Scenario-driven: leave picked per-book actions unsettled so `Busy`
     /// reaches a frame. Off for interactive use, where a clear that never
@@ -404,6 +407,7 @@ impl Emulator {
             library_folder: String::new(),
             library_parent: Vec::new(),
             open_book_listing: (0, Vec::new()),
+            open_listing_rollback: None,
             library_root_counts: (0, 0),
             last_storage: None,
             hold_storage: false,
@@ -1216,19 +1220,11 @@ impl Emulator {
                 // Storage answers the row and stops; the open is the app's,
                 // and `library_event` dispatches it off the transition into
                 // Reading, the same way a keypress into Reading does.
-                Some((_, false)) => {
-                    let waited = self.state.library_browse.request_id() == Some(request_id);
-                    self.library_event(LibraryEvent::RowIsBook {
-                        request_id,
-                        index,
-                        catalog_epoch: self.state.catalog_epoch,
-                    });
-                    let opened = self.state.view == AppView::Reading
-                        && self.state.book_id == ReaderSource::sd(index).book_id();
-                    if waited && opened {
-                        self.open_book_listing = self.shown_listing();
-                    }
-                }
+                Some((_, false)) => self.library_event(LibraryEvent::RowIsBook {
+                    request_id,
+                    index,
+                    catalog_epoch: self.state.catalog_epoch,
+                }),
                 None => self.library_event(LibraryEvent::RowFailed { request_id }),
             },
             StorageCommand::LeaveLibraryFolder { request_id, .. } => {
@@ -1355,6 +1351,7 @@ impl Emulator {
         }
         self.sd_open_layout = None;
         self.sd_open_rollback = None;
+        self.open_listing_rollback = None;
     }
 
     fn cancel_touch_jump(&mut self) {
@@ -1740,6 +1737,20 @@ impl Emulator {
         if removed_relayout_row {
             self.state.invalidate_stale_reading_session(self.ctx);
         }
+        // A book row the reducer took opens the book from the listing shown.
+        let mut listing_before_pick = None;
+        if let LibraryEvent::RowIsBook {
+            request_id, index, ..
+        } = event
+        {
+            let waited = before.library_browse.request_id() == Some(request_id);
+            let opened = self.state.view == AppView::Reading
+                && self.state.book_id == ReaderSource::sd(index).book_id();
+            if waited && opened {
+                let shown = self.shown_listing();
+                listing_before_pick = Some(std::mem::replace(&mut self.open_book_listing, shown));
+            }
+        }
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
         // the emulated reader as ready for the one still loading.
@@ -1863,6 +1874,7 @@ impl Emulator {
         };
         if matched_open {
             let rollback = self.sd_open_rollback.take();
+            let listing_rollback = self.open_listing_rollback.take();
             self.cancel_pending_sd_open();
             if let LibraryEvent::BookOpenFailed {
                 catalog_mismatch,
@@ -1873,6 +1885,9 @@ impl Emulator {
                 if let Some((rollback, status)) = rollback {
                     self.state = self.state.restore_after_failed_open(rollback);
                     self.sd_reader_status = status;
+                    if let Some(listing) = listing_rollback {
+                        self.open_book_listing = listing;
+                    }
                 } else {
                     self.sd_reader_status = EmulatedReaderStatus::Error;
                 }
@@ -2040,6 +2055,7 @@ impl Emulator {
             if matches!(command, StorageCommand::OpenBook { .. }) {
                 if self.state.input_model == UiInputModel::TouchFirst {
                     self.track_touch_open(&before, &command);
+                    self.open_listing_rollback = listing_before_pick;
                 } else {
                     self.cancel_pending_sd_open();
                     self.active_book_layout = None;
@@ -6216,6 +6232,117 @@ mod tests {
         let lib_hub_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
         tap_center(&mut emu, lib_hub_btn, &mut clock);
         assert_eq!(emu.state().view, AppView::Library);
+    }
+
+    /// A refused open puts the previous book back. Its mark goes back to
+    /// the listing that book was picked from.
+    #[test]
+    fn a_refused_open_inside_a_folder_leaves_the_mark_with_the_previous_book() {
+        let mut clock = 1000u32;
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // The root holds three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        let library_row = |row| UiAction::ListRow {
+            view: AppView::Library,
+            row,
+            toggle_expand: false,
+        };
+        let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_btn, &mut clock);
+        let root_book = find_target_rect(&emu, library_row(0));
+        tap_center(&mut emu, root_book, &mut clock);
+        let (book_id, open_tag) = emu.sd_open_pending.expect("root book open");
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 10,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(0),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
+        });
+
+        emu.home_tap();
+        let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_btn, &mut clock);
+        assert_eq!(emu.open_library_row(), Some(0), "marked at the root");
+        let folder = find_target_rect(&emu, library_row(3));
+        tap_center(&mut emu, folder, &mut clock);
+        assert_eq!(emu.state().library_depth, 1, "into the folder");
+        assert_eq!(emu.open_library_row(), None);
+
+        let folder_book = find_target_rect(&emu, library_row(1));
+        tap_center(&mut emu, folder_book, &mut clock);
+        let (refused_book, refused_tag) = emu.sd_open_pending.expect("folder book open");
+        assert_ne!(refused_book, book_id);
+        emu.library_event(LibraryEvent::BookOpenFailed {
+            book_id: refused_book,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag: refused_tag,
+        });
+        assert_eq!(emu.state().book_id, book_id, "the root book is back");
+        assert_eq!(emu.state().library_depth, 1, "still in the folder");
+        assert_eq!(emu.open_library_row(), None, "its mark is not in here");
+        assert_eq!(emu.open_book_listing, (0, Vec::new()));
+    }
+
+    /// A scenario that holds storage answers a pick itself. The mark follows
+    /// that answer the same way it follows the emulator's own.
+    #[test]
+    fn a_held_pick_answered_by_hand_marks_the_book_in_its_folder() {
+        let mut emu = Emulator::boot(None);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // The root holds three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        emu.input(Button::Previous);
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.library_depth, 1, "into the folder");
+
+        emu.set_hold_storage(true);
+        emu.input(Button::Confirm);
+        let request_id = emu
+            .state
+            .library_browse
+            .request_id()
+            .expect("the pick waits for its answer");
+        emu.library_event(LibraryEvent::RowIsBook {
+            request_id,
+            index: 0,
+            catalog_epoch: emu.state.catalog_epoch,
+        });
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        assert_eq!(emu.open_book_listing.0, 1);
+        assert_eq!(emu.open_library_row(), Some(0));
     }
 
     #[test]
