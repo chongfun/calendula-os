@@ -26,10 +26,15 @@ use esp_hal::timer::timg::{MwdtStage, MwdtStageAction, TimerGroup};
 use hal_ext::flash_quad::{stable_quad_enable, QuadEnable};
 use portable_atomic::AtomicU32;
 
-/// Starts in a row that did not finish. Counted before PSRAM starts and cleared
-/// once it checks out, so it survives the reset a bad start ends in.
+/// [`COUNT_TAG`] plus the starts in a row that did not finish. Counted before
+/// PSRAM starts and cleared once it checks out, so it survives the reset a bad
+/// start ends in.
 #[ram(unstable(rtc_fast, persistent))]
 static UNFINISHED_STARTS: AtomicU32 = AtomicU32::new(0);
+
+/// Only power-on clears RTC memory, so after an update this holds whatever the
+/// last firmware left. A value outside the tagged range counts as zero.
+const COUNT_TAG: u32 = 0x5053_5200;
 
 /// One retry, so a single reset at the wrong moment does not count.
 const MAX_UNFINISHED_STARTS: u32 = 2;
@@ -45,7 +50,13 @@ const CHECK_WORDS: usize = CHECK_BYTES / 4;
 /// Start PSRAM and return all of it, holding leftover bytes. `None` when the
 /// device has to do without. Call once, early in boot.
 pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {
-    let unfinished = UNFINISHED_STARTS.load(Ordering::Relaxed);
+    let unfinished = match UNFINISHED_STARTS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(COUNT_TAG)
+    {
+        count @ 0..=MAX_UNFINISHED_STARTS => count,
+        _ => 0,
+    };
     if unfinished >= MAX_UNFINISHED_STARTS {
         esp_println::println!("s3-psram: off, {} starts did not finish", unfinished);
         return None;
@@ -71,7 +82,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
     watchdog.set_timeout(MwdtStage::Stage0, START_TIMEOUT);
     watchdog.set_stage_action(MwdtStage::Stage0, MwdtStageAction::ResetSystem);
     watchdog.enable();
-    UNFINISHED_STARTS.store(unfinished + 1, Ordering::Relaxed);
+    UNFINISHED_STARTS.store(COUNT_TAG + unfinished + 1, Ordering::Relaxed);
 
     let psram = Psram::new(
         psram,
@@ -85,7 +96,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
     if bytes < CHECK_BYTES {
         // Nothing is mapped, so nothing will use the shared pads.
         watchdog.disable();
-        UNFINISHED_STARTS.store(0, Ordering::Relaxed);
+        UNFINISHED_STARTS.store(COUNT_TAG, Ordering::Relaxed);
         esp_println::println!("s3-psram: off, no chip answered");
         return None;
     }
@@ -106,7 +117,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
         );
         esp_hal::system::software_reset();
     }
-    UNFINISHED_STARTS.store(0, Ordering::Relaxed);
+    UNFINISHED_STARTS.store(COUNT_TAG, Ordering::Relaxed);
     esp_println::println!(
         "s3-psram: {} KB ready in {} us, flash chip {:06x}",
         bytes / 1024,
