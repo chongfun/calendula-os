@@ -17,6 +17,7 @@
 
 use core::sync::atomic::Ordering;
 
+use display::merriweather_generated::MERRIWEATHER_26_BOLD_BITMAP;
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::{FLASH, PSRAM, TIMG1};
 use esp_hal::psram::{Psram, PsramConfig, PsramMode, SpiRamFreq};
@@ -42,7 +43,7 @@ const MAX_UNFINISHED_STARTS: u32 = 2;
 /// A start takes about 20 ms. A hang past this resets the chip.
 const START_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// How much flash the check hashes, and how much PSRAM it fills and reads back.
+/// How much PSRAM the check fills and reads back.
 const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
@@ -184,17 +185,16 @@ fn empty_data_cache() {
     });
 }
 
-/// Hash the start of the app's read-only data.
+/// Hash the largest built-in font, about 64 KB of flash.
 fn flash_hash() -> u32 {
-    let start = (&raw const crate::_ESP_APP_DESC).cast::<u32>();
-    let mut hash = 0x811C_9DC5_u32;
-    for index in 0..CHECK_WORDS {
-        // SAFETY: the descriptor opens a read-only segment that the built-in
-        // fonts alone make far larger than `CHECK_BYTES`.
-        let word = unsafe { start.add(index).read_volatile() };
-        hash = (hash ^ word).wrapping_mul(0x0100_0193);
-    }
-    hash
+    // SAFETY: every bit pattern is a valid `u32`.
+    let (_, words, _) = unsafe { MERRIWEATHER_26_BOLD_BITMAP.align_to::<u32>() };
+    words.iter().fold(0x811C_9DC5, |hash, word| {
+        // SAFETY: a shared reference is valid to read. Volatile, or the compiler
+        // may use the bytes it already knows.
+        let word = unsafe { core::ptr::from_ref(word).read_volatile() };
+        (hash ^ word).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// Whether PSRAM keeps a sample of what is written to it: one word at every
