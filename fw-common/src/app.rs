@@ -12,10 +12,10 @@ use app_core::{
     SyncStatus,
 };
 use core::sync::atomic::Ordering;
+#[cfg(feature = "touch-ui")]
+use embassy_futures::select::{select, select4, Either, Either4};
 #[cfg(not(feature = "touch-ui"))]
 use embassy_futures::select::{select3, select4, Either3, Either4};
-#[cfg(feature = "touch-ui")]
-use embassy_futures::select::{select4, Either4};
 #[cfg(not(test))]
 use embassy_time::Timer;
 use embassy_time::{Duration, Instant};
@@ -151,6 +151,11 @@ async fn run_inner(
     let mut boot_render_pending = true;
     let mut battery_seeded = false;
     let mut boot_render_deadline: Option<Instant> = None;
+    // When the Settings light rows repaint their labels. A step changes the
+    // light at once and pushes this back, so a run of taps costs one refresh
+    // and each tap lands on a settled frame.
+    #[cfg(feature = "touch-ui")]
+    let mut light_repaint_deadline: Option<Instant> = None;
     // Deep-sleep wake starts from a temporary Home state. Drop navigation
     // until saved position is restored (or the card proves unreadable), so
     // quick presses cannot act on that placeholder behind the sleep image.
@@ -165,6 +170,12 @@ async fn run_inner(
     }
 
     loop {
+        // A step is taken only on a settled frame, so a render in flight was
+        // sent after it and already carries the light the labels owe.
+        #[cfg(feature = "touch-ui")]
+        if rendering {
+            light_repaint_deadline = None;
+        }
         // Every event has been handled: if the reader is on a settled page
         // with nothing in flight, let the display task draw the next one.
         next_page.offer(
@@ -196,7 +207,10 @@ async fn run_inner(
                     SYNC_EVENTS.receive(),
                 ),
                 offer_parked_storage(&pending_storage),
-                wait_boot_render_deadline(boot_render_deadline),
+                select(
+                    wait_for_deadline(boot_render_deadline),
+                    wait_for_deadline(light_repaint_deadline),
+                ),
                 crate::wait_edge_slide_mailbox(),
             )
             .await;
@@ -222,12 +236,35 @@ async fn run_inner(
                     .await;
                     continue;
                 }
-                Either4::Third(()) => {
+                Either4::Third(Either::First(())) => {
                     boot_render_deadline = None;
                     if boot_render_pending
                         && !rendering
                         && !wake_restore_pending(wake_into_reading, &state)
                     {
+                        send_render(
+                            first_render_kind(&mut boot_render_pending),
+                            &state,
+                            &mut next_page,
+                        )
+                        .await;
+                        rendering = true;
+                        render_pending = false;
+                    }
+                    continue;
+                }
+                Either4::Third(Either::Second(())) => {
+                    light_repaint_deadline = None;
+                    if crate::touch_contact_veto_active() && light_repaint_due(&state, rendering) {
+                        // A finger is down, likely the next step. A refresh
+                        // now would retire the frame under it.
+                        light_repaint_deadline = Some(
+                            Instant::now()
+                                + Duration::from_millis(u64::from(
+                                    app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS,
+                                )),
+                        );
+                    } else if light_repaint_due(&state, rendering) {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
                             &state,
@@ -277,7 +314,7 @@ async fn run_inner(
                     SYNC_EVENTS.receive(),
                 ),
                 offer_parked_storage(&pending_storage),
-                wait_boot_render_deadline(boot_render_deadline),
+                wait_for_deadline(boot_render_deadline),
             )
             .await;
             match received {
@@ -462,6 +499,12 @@ async fn run_inner(
                         touch_event_matches_settled_frame(
                             rendering,
                             render_pending,
+                            chapter_touch_fence.is_active(),
+                            frame_epoch,
+                            meta,
+                        ) || page_turn_tap_rides_render(
+                            &state,
+                            action,
                             chapter_touch_fence.is_active(),
                             frame_epoch,
                             meta,
@@ -754,6 +797,21 @@ async fn run_inner(
                 }
                 if awaiting_chapter_list || awaiting_jump_result || awaiting_relayout_result {
                     render_pending = false;
+                    // The frame that answers this wait carries the light too.
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        light_repaint_deadline = None;
+                    }
+                } else if light_step_defers_repaint(event, &previous, &state, rendering) {
+                    #[cfg(feature = "touch-ui")]
+                    {
+                        light_repaint_deadline = Some(
+                            Instant::now()
+                                + Duration::from_millis(u64::from(
+                                    app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS,
+                                )),
+                        );
+                    }
                 } else if !touch_first_input_owes_render(
                     &previous,
                     &state,
@@ -1300,16 +1358,41 @@ fn suppress_input_during_wake_restore(
 // Unit tests manually poll this app without a firmware timer driver. The
 // timer-backed wait is exercised only in firmware; tests feed battery events.
 #[cfg(test)]
-async fn wait_boot_render_deadline(_deadline: Option<Instant>) {
+async fn wait_for_deadline(_deadline: Option<Instant>) {
     core::future::pending().await
 }
 
 #[cfg(not(test))]
-async fn wait_boot_render_deadline(deadline: Option<Instant>) {
+async fn wait_for_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => Timer::at(deadline).await,
         None => core::future::pending().await,
     }
+}
+
+/// Whether a page-turn tap may be taken while a render is in flight or owed,
+/// as a page-turn press is. Only from the reading page frame still published
+/// and only while the app is on a bare reading page. Every other touch
+/// action waits for a settled frame.
+#[cfg(feature = "touch-ui")]
+fn page_turn_tap_rides_render(
+    state: &ReaderState,
+    action: app_core::touch::UiAction,
+    awaiting_chapter_list: bool,
+    touch_epoch: u32,
+    meta: crate::PublishedFrameMeta,
+) -> bool {
+    matches!(
+        action,
+        app_core::touch::UiAction::PagePrev | app_core::touch::UiAction::PageNext
+    ) && meta.active
+        && !meta.overflowed
+        && meta.reading_page
+        && touch_epoch == meta.action_epoch
+        && !awaiting_chapter_list
+        && state.input_model == app_core::UiInputModel::TouchFirst
+        && state.view == AppView::Reading
+        && state.reading_overlay.is_none()
 }
 
 /// Tracks the active `LoadChapters` request whose chapter list has not yet
@@ -1528,6 +1611,35 @@ const fn touch_first_input_owes_render(
     _frame_usable: bool,
 ) -> bool {
     true
+}
+
+/// Whether an accepted input was a Settings light step whose repaint can
+/// wait. A frame already in flight repaints the label itself.
+#[cfg(feature = "touch-ui")]
+fn light_step_defers_repaint(
+    event: InputEvent,
+    previous: &ReaderState,
+    state: &ReaderState,
+    rendering: bool,
+) -> bool {
+    !rendering && app_core::touch_light_step_defers_repaint(event, previous, state)
+}
+
+#[cfg(not(feature = "touch-ui"))]
+const fn light_step_defers_repaint(
+    _event: InputEvent,
+    _previous: &ReaderState,
+    _state: &ReaderState,
+    _rendering: bool,
+) -> bool {
+    false
+}
+
+/// Whether the held-back light labels still need their repaint when the
+/// quiet window ends. A render in flight was sent after the last step.
+#[cfg(feature = "touch-ui")]
+fn light_repaint_due(state: &ReaderState, rendering: bool) -> bool {
+    !rendering && state.view == AppView::Settings
 }
 
 /// Whether an input changed the light, regardless of whether it came from
@@ -3315,6 +3427,86 @@ mod frontlight_progress_tests {
         ));
     }
 
+    /// A page-turn tap is taken during a render like a page-turn press. The
+    /// hub, and a tap from any frame but the reading page still published,
+    /// wait for a settled frame.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn page_turn_taps_ride_a_render_and_other_touches_wait() {
+        use super::{page_turn_tap_rides_render as rides, touch_event_matches_settled_frame};
+        use app_core::touch::UiAction;
+        use app_core::{ReadingOverlay, UiInputModel};
+
+        let mut reading = ReaderState::boot();
+        reading.input_model = UiInputModel::TouchFirst;
+        reading.view = AppView::Reading;
+        let page = crate::PublishedFrameMeta {
+            epoch: 7,
+            action_epoch: 7,
+            active: true,
+            reading_page: true,
+            ..crate::PublishedFrameMeta::INACTIVE
+        };
+        // Mid-render, the settled rule refuses everything.
+        assert!(!touch_event_matches_settled_frame(
+            true, false, false, 7, page
+        ));
+        for turn in [UiAction::PagePrev, UiAction::PageNext] {
+            assert!(rides(&reading, turn, false, 7, page));
+            // A tap from an earlier frame, or one retired since.
+            assert!(!rides(&reading, turn, false, 6, page));
+            assert!(!rides(
+                &reading,
+                turn,
+                false,
+                7,
+                crate::PublishedFrameMeta {
+                    active: false,
+                    reading_page: false,
+                    ..page
+                }
+            ));
+            // The published frame is not a bare reading page.
+            assert!(!rides(
+                &reading,
+                turn,
+                false,
+                7,
+                crate::PublishedFrameMeta {
+                    reading_page: false,
+                    ..page
+                }
+            ));
+            assert!(!rides(
+                &reading,
+                turn,
+                false,
+                7,
+                crate::PublishedFrameMeta {
+                    overflowed: true,
+                    ..page
+                }
+            ));
+            // The app has already left the bare page.
+            let mut hub = reading;
+            hub.reading_overlay = ReadingOverlay::TouchHub;
+            assert!(!rides(&hub, turn, false, 7, page));
+            let mut home = reading;
+            home.view = AppView::Home;
+            assert!(!rides(&home, turn, false, 7, page));
+            // Contents is waiting for its list.
+            assert!(!rides(&reading, turn, true, 7, page));
+        }
+        for other in [
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+            UiAction::ChapterNext,
+            UiAction::Home,
+            UiAction::Back,
+        ] {
+            assert!(!rides(&reading, other, false, 7, page));
+        }
+    }
+
     #[cfg(feature = "touch-ui")]
     #[test]
     fn completed_rescan_back_survives_queued_battery_repaint() {
@@ -4022,6 +4214,81 @@ mod frontlight_progress_tests {
         // A restored light value alone must not create a progress write.
         let restored = before.apply_library_event(ctx, stale);
         assert!(!progress_owed_without_frontlight(&before, &restored, None,));
+    }
+
+    /// A Settings light step holds its repaint so a run of taps costs one
+    /// refresh. Nothing else may be held back with it.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn settings_light_step_holds_its_repaint_and_nothing_else() {
+        use super::{light_repaint_due, light_step_defers_repaint};
+        use app_core::touch::UiAction;
+        use app_core::{SettingKey, SettingValue, UiInputModel};
+
+        let ctx = ReducerContext::new(1, 3);
+        let touch = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 1,
+        };
+        let raise = touch(UiAction::StepFrontlight {
+            warmth: false,
+            up: true,
+        });
+        let mut settings = ReaderState::boot().with_frontlight_available(true);
+        settings.input_model = UiInputModel::TouchFirst;
+        settings.view = AppView::Settings;
+
+        let stepped = settings.apply_input(ctx, raise);
+        assert_ne!(
+            stepped.frontlight_brightness,
+            settings.frontlight_brightness
+        );
+        assert!(light_step_defers_repaint(raise, &settings, &stepped, false));
+        // The step went out with a storage write, so the general rule would
+        // have refreshed for it.
+        assert!(app_core::touch_first_input_owes_render(
+            &settings, &stepped, true, true
+        ));
+
+        // A frame already in flight repaints the label itself.
+        assert!(!light_step_defers_repaint(raise, &settings, &stepped, true));
+        // A step at the end of the range changed nothing and owes nothing.
+        let top = settings.set_frontlight(100, 0);
+        assert_eq!(top.apply_input(ctx, raise), top);
+        assert!(!light_step_defers_repaint(raise, &top, &top, false));
+
+        // Any other setting is drawn at once, light rows included.
+        let images = touch(UiAction::SetSetting {
+            key: SettingKey::ImageMode,
+            value: SettingValue::ImageMode(app_core::ImageMode::Suppress),
+        });
+        let suppressed = settings.apply_input(ctx, images);
+        assert_ne!(suppressed, settings);
+        assert!(!light_step_defers_repaint(
+            images,
+            &settings,
+            &suppressed,
+            false
+        ));
+        // So is a step that arrives with any other visible change.
+        let mut moved = stepped;
+        moved.touch_viewport_start += 1;
+        assert!(!light_step_defers_repaint(raise, &settings, &moved, false));
+        // The Home shortcut toggles the light outside Settings rows.
+        let toggle = InputEvent::ToggleFrontlight {
+            battery_percent: 100,
+        };
+        let toggled = settings.apply_input(ctx, toggle);
+        assert!(!light_step_defers_repaint(
+            toggle, &settings, &toggled, false
+        ));
+
+        // The window ends: repaint on a settled Settings frame only.
+        assert!(light_repaint_due(&stepped, false));
+        assert!(!light_repaint_due(&stepped, true));
+        let mut left = stepped;
+        left.view = AppView::Home;
+        assert!(!light_repaint_due(&left, false));
     }
 
     #[test]

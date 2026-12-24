@@ -240,6 +240,8 @@ impl Scenario {
                 }
             }
         }
+        // A scenario ends on the frame the reader would be left looking at.
+        emu.settle_light_repaint();
         Ok(())
     }
 

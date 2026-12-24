@@ -324,6 +324,11 @@ pub struct Emulator {
     frontlight_save_count: u64,
     last_frontlight_save: Option<(u8, u8)>,
     frame_epoch: u32,
+    /// When the Settings light rows repaint their labels, as the firmware's
+    /// app task holds it: set by a light step, cleared by any render.
+    light_repaint_at_ms: Option<u32>,
+    /// The latest time a touch call gave, which is the only clock there is.
+    touch_now_ms: u32,
     fb_revision: u64,
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
@@ -411,6 +416,8 @@ impl Emulator {
             frontlight_save_count: 0,
             last_frontlight_save: None,
             frame_epoch: 0,
+            light_repaint_at_ms: None,
+            touch_now_ms: 0,
             fb_revision: 0,
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
@@ -803,6 +810,13 @@ impl Emulator {
             }
             let frame_usable = !self.displayed_hit_map.overflowed();
             if !awaiting_jump_result
+                && app_core::touch_light_step_defers_repaint(event, &previous, &self.state)
+            {
+                self.light_repaint_at_ms = Some(
+                    self.touch_now_ms
+                        .wrapping_add(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS),
+                );
+            } else if !awaiting_jump_result
                 && app_core::touch_first_input_owes_render(
                     &previous,
                     &self.state,
@@ -924,6 +938,38 @@ impl Emulator {
                 && self.sd_reader_status == EmulatedReaderStatus::Loading)
     }
 
+    /// Move the emulated clock, repainting the Settings light labels once
+    /// their quiet window has ended. With a finger down the repaint waits,
+    /// as it does on the device, where it would drop the tap in progress.
+    pub fn advance_clock(&mut self, now_ms: u32) {
+        self.touch_now_ms = now_ms;
+        let Some(at_ms) = self.light_repaint_at_ms else {
+            return;
+        };
+        if now_ms.wrapping_sub(at_ms) > u32::MAX / 2 {
+            return;
+        }
+        if self.touch.is_active() {
+            self.light_repaint_at_ms =
+                Some(now_ms.wrapping_add(app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS));
+        } else {
+            self.settle_light_repaint();
+        }
+    }
+
+    /// Whether a light step's label repaint is still owed.
+    #[cfg(feature = "gui")]
+    pub fn light_repaint_pending(&self) -> bool {
+        self.light_repaint_at_ms.is_some()
+    }
+
+    /// Draw the light labels a step left out of date, if any are.
+    pub fn settle_light_repaint(&mut self) {
+        if self.light_repaint_at_ms.take().is_some() && self.state.view == AppView::Settings {
+            self.render(app_core::RenderKind::Page);
+        }
+    }
+
     pub fn touch_down(
         &mut self,
         x: u16,
@@ -931,6 +977,7 @@ impl Emulator {
         now_ms: u32,
         target_bounds: Option<display::Rect>,
     ) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping || self.touch_open_pending() {
             return None;
         }
@@ -960,6 +1007,7 @@ impl Emulator {
     }
 
     pub fn touch_move(&mut self, x: u16, y: u16, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping {
             return None;
         }
@@ -977,6 +1025,7 @@ impl Emulator {
     }
 
     pub fn touch_up(&mut self, point: Option<(u16, u16)>, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         let pt = point.map(|(x, y)| self.clamp_logical_point(x, y));
         let event = self.touch.up(pt, now_ms);
         let down_map = self.down_hit_map.take();
@@ -1005,6 +1054,7 @@ impl Emulator {
     }
 
     pub fn touch_tick(&mut self, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping {
             return None;
         }
@@ -2055,6 +2105,7 @@ impl Emulator {
 
     fn render(&mut self, kind: app_core::RenderKind) {
         self.cancel_active_touch_for_conflict();
+        self.light_repaint_at_ms = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         let request = self.state.render_request(kind);
         let loading_plate = request.view == AppView::Reading
@@ -2891,12 +2942,15 @@ impl eframe::App for EmulatorApp {
                     displayed_epoch,
                     now_ms,
                 );
+                self.emulator.advance_clock(now_ms);
                 if self.frame_upload.is_stale(self.emulator.fb_revision()) {
                     ctx.request_repaint();
                 } else if self.touch_bridge.pointer_down
                     || self.emulator.touch_phase() != RecognizerPhase::Idle
                 {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else if self.emulator.light_repaint_pending() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         });
@@ -5055,6 +5109,13 @@ mod tests {
             .bounds
     }
 
+    fn has_action(emu: &Emulator, target: UiAction) -> bool {
+        emu.displayed_hit_map()
+            .targets()
+            .iter()
+            .any(|t| t.tap == Some(target))
+    }
+
     fn find_setting_rect(
         emu: &Emulator,
         key: app_core::SettingKey,
@@ -6430,26 +6491,34 @@ mod tests {
             emu.home_tap();
             let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
             tap_center(&mut emu, open_settings, &mut clock);
-            let want_b = UiAction::SetSetting {
-                key: app_core::SettingKey::FrontlightBrightness,
-                value: app_core::SettingValue::FrontlightBrightness(75),
+            let brighter = UiAction::StepFrontlight {
+                warmth: false,
+                up: true,
             };
-            if emu
-                .displayed_hit_map()
-                .targets()
-                .iter()
-                .all(|t| t.tap != Some(want_b))
-            {
+            if !has_action(&emu, brighter) {
                 let next_page = find_target_rect(&emu, UiAction::ListPageNext);
                 tap_center(&mut emu, next_page, &mut clock);
             }
+            // Each step changes the light and saves it at once. The label
+            // repaints once, after the taps have stopped.
             let r_settings = emu.refresh_count();
-            let b_rect = find_target_rect(&emu, want_b);
+            let b_rect = find_target_rect(&emu, brighter);
             tap_center(&mut emu, b_rect, &mut clock);
             assert_eq!(emu.state().frontlight_brightness, 75);
-            assert_eq!(emu.refresh_count(), r_settings + 1);
             assert_eq!(emu.last_frontlight_pwm(), Some((75, 50)));
             assert_eq!(emu.last_frontlight_save(), Some((75, 50)));
+            tap_center(&mut emu, b_rect, &mut clock);
+            assert_eq!(emu.state().frontlight_brightness, 100);
+            assert_eq!(emu.last_frontlight_pwm(), Some((100, 50)));
+            assert_eq!(emu.last_frontlight_save(), Some((100, 50)));
+            assert_eq!(emu.refresh_count(), r_settings, "steps hold the repaint");
+            clock += app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS;
+            emu.touch_tick(clock);
+            assert_eq!(emu.refresh_count(), r_settings + 1, "one repaint for both");
+            assert!(
+                !has_action(&emu, brighter),
+                "the repainted row has no step past the top level"
+            );
             emu.toggle_frontlight();
             assert_eq!(emu.state().frontlight_brightness, 0);
             assert_eq!(emu.refresh_count(), r_settings + 2);
@@ -6753,19 +6822,23 @@ mod tests {
             SettingValue,
         };
 
+        // The two light rows step by `StepFrontlight`, not by a value.
         let has_key = |emu: &Emulator, target: SettingKey| {
-            emu.displayed_hit_map().targets().iter().any(|t| {
-                matches!(
-                    t.tap,
-                    Some(UiAction::SetSetting { key, .. }) if key == target
-                )
-            })
-        };
-        let has_action = |emu: &Emulator, target: UiAction| {
             emu.displayed_hit_map()
                 .targets()
                 .iter()
-                .any(|t| t.tap == Some(target))
+                .any(|t| match t.tap {
+                    Some(UiAction::SetSetting { key, .. }) => key == target,
+                    Some(UiAction::StepFrontlight { warmth, .. }) => {
+                        target
+                            == if warmth {
+                                SettingKey::FrontlightWarmth
+                            } else {
+                                SettingKey::FrontlightBrightness
+                            }
+                    }
+                    _ => false,
+                })
         };
 
         for orientation in [

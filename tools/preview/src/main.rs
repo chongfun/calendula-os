@@ -1996,6 +1996,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "Flowers for Algernon.epub",
+            open: false,
         },
         UiLibraryRow {
             name: "The Time Machine.epub",
@@ -2005,6 +2006,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "The Time Machine.epub",
+            open: false,
         },
         UiLibraryRow {
             name: "Unsong.epub",
@@ -2014,6 +2016,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "Unsong.epub",
+            open: false,
         },
     ];
     let chapters = [

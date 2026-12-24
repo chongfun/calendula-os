@@ -3929,6 +3929,7 @@ mod tests {
             title_len: 64,
             volume: "",
             file_name: "",
+            open: false,
         };
         let mut buf = [0; JOINED_TITLE_BYTES];
         assert_eq!(joined_title(&book, &mut buf), (title.as_str(), false));
@@ -4050,6 +4051,7 @@ mod tests {
             title_len: full.len() as u8,
             volume: "",
             file_name: "",
+            open: false,
         };
         let whole = crate::UiLibraryRow {
             name: full,
@@ -4092,6 +4094,7 @@ mod tests {
             title_len: 0,
             volume,
             file_name: "",
+            open: false,
         };
         let strip = |title, row: &crate::UiLibraryRow<'_>, folder| {
             title_without_series_prefix(title, row, folder)
@@ -4311,6 +4314,7 @@ mod tests {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: false,
         };
         let rows_without_volume = [book; 11];
         let mut rows_with_hidden_volume = rows_without_volume;
@@ -4366,6 +4370,7 @@ mod tests {
             title_len: full.len() as u8,
             volume: "3",
             file_name: "",
+            open: false,
         };
         let whole = crate::UiLibraryRow {
             name: full,
@@ -4458,6 +4463,7 @@ mod tests {
                 title_len: 0,
                 volume: "12.5",
                 file_name: "",
+                open: false,
             }];
             let normal = UiShell {
                 selection: 0,
@@ -4520,6 +4526,7 @@ mod tests {
                     "file name",
                     crate::UiLibraryRow {
                         file_name: "Adventurer's Guide 12.5.epub",
+                        open: false,
                         ..rows[0]
                     },
                 ),
@@ -4641,6 +4648,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "A Very Long Book Title That Runs Past The Column",
@@ -4650,6 +4658,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Added",
@@ -4659,6 +4668,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
         ];
         UiShell {
@@ -5436,6 +5446,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "a.epub",
+                open: false,
             }; 3];
             entries[1].name = "Folder B";
             entries[1].is_folder = true;
@@ -5590,6 +5601,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "a.epub",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Folder",
@@ -5599,6 +5611,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "folder",
+                open: false,
             },
         ];
 
@@ -5763,6 +5776,7 @@ mod tests {
             title_len: 0,
             volume: "",
             file_name: "a.epub",
+            open: false,
         }];
         let rail_point = |layout: ShellLayout, fb: &Framebuffer, slot: usize| -> (u16, u16) {
             if layout.portrait {
@@ -5949,6 +5963,7 @@ mod tests {
                         title_len: 0,
                         volume: "",
                         file_name: "",
+                        open: false,
                     },
                 ];
                 let hint_pt = (
@@ -6589,6 +6604,7 @@ mod tests {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: false,
         }; 15];
 
         // Landscape Library shows 6 rows/page at viewport start 6 (6 rows total on page 2).
@@ -6830,6 +6846,12 @@ mod tests {
             .iter()
             .filter_map(|t| match t.tap {
                 Some(UiAction::SetSetting { key, .. }) => Some(key),
+                Some(UiAction::StepFrontlight { warmth: false, .. }) => {
+                    Some(app_core::SettingKey::FrontlightBrightness)
+                }
+                Some(UiAction::StepFrontlight { warmth: true, .. }) => {
+                    Some(app_core::SettingKey::FrontlightWarmth)
+                }
                 _ => None,
             })
             .collect();
@@ -6892,6 +6914,12 @@ mod tests {
             .iter()
             .filter_map(|t| match t.tap {
                 Some(UiAction::SetSetting { key, .. }) => Some(key),
+                Some(UiAction::StepFrontlight { warmth: false, .. }) => {
+                    Some(app_core::SettingKey::FrontlightBrightness)
+                }
+                Some(UiAction::StepFrontlight { warmth: true, .. }) => {
+                    Some(app_core::SettingKey::FrontlightWarmth)
+                }
                 _ => None,
             })
             .collect();
@@ -6919,6 +6947,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Selected Book",
@@ -6928,6 +6957,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Book Three",
@@ -6937,6 +6967,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Book Four",
@@ -6946,6 +6977,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Book Five",
@@ -6955,6 +6987,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
             crate::UiLibraryRow {
                 name: "Book Six",
@@ -6964,6 +6997,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             },
         ];
 
@@ -7076,6 +7110,7 @@ mod tests {
                     title_len: 64,
                     volume: "",
                     file_name: "",
+                    open: false,
                 },
                 long_title.as_str(),
                 true,
@@ -7089,6 +7124,7 @@ mod tests {
                     title_len: split_title.len() as u8,
                     volume: "",
                     file_name: "",
+                    open: false,
                 },
                 split_title,
                 false,
@@ -7169,6 +7205,7 @@ mod tests {
             title_len: 80,
             volume: "",
             file_name: "",
+            open: false,
         }];
 
         for orientation in [

@@ -9,10 +9,10 @@ use crate::render::{
     app_orientation, app_view, book_progress_permille, display_volume, draw_chapter_colophon,
     draw_end_truncated, draw_library_book_in_measure, draw_qr, draw_text_centered,
     draw_text_truncated, fit_text, fmt_numbered_chapter, font_family_label,
-    frontlight_brightness_label, frontlight_warmth_label, hline, image_mode_label, joined_title,
-    library_action_row, ls_caps, ls_width, progress_rule, push_ipv4, push_str, push_usize, text_in,
-    wrap_file_name, wrap_title_lines, DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH, JOINED_TITLE_BYTES,
-    OMISSION, RESCAN_NOTE, RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
+    frontlight_brightness_label, frontlight_warmth_label, hline, joined_title, library_action_row,
+    ls_caps, ls_width, progress_rule, push_ipv4, push_str, push_usize, text_in, wrap_file_name,
+    wrap_title_lines, DETAILS_LABEL_WIDTH, FOLDER_MARK_WIDTH, JOINED_TITLE_BYTES, OMISSION,
+    RESCAN_NOTE, RESCAN_NOTE_PAD, RESCAN_RULE_WIDTH, TITLE_LEADING,
 };
 use crate::{
     UiImageMode, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell, UiSyncStatus, UiTocItem,
@@ -31,12 +31,13 @@ use display::font::{
 use display::render::fill_rect;
 use display::Rect;
 
+/// The margin bar beside the Library row of the book that is open.
+const OPEN_BOOK_BAR_W: i16 = 4;
+const OPEN_BOOK_BAR_GAP: i16 = 10;
 const HEADER_H: i16 = 56;
 const FOOTER_H: i16 = 56;
 const ROW_H: i16 = 56;
 const DOCK_H: i16 = 64;
-const MIN_BACK_W: i16 = 80;
-const MAX_BACK_W: i16 = 160;
 const BATTERY_RESERVE_W: i16 = 72;
 
 #[derive(Clone, Copy)]
@@ -161,22 +162,6 @@ pub(crate) fn render_shell(
 // Shared Header & Folio Footer
 // ------------------------------------------------------------------
 
-fn header_back_width(layout: TouchLayout, label: &str) -> i16 {
-    let small = literata_small(FontStyle::Regular);
-    let arrow_w = measure_text(small, "\u{2190} ") as i16;
-    let label_w = ls_width(small, label, 2);
-    (layout.edge_inset() + arrow_w + label_w + 16).clamp(MIN_BACK_W, MAX_BACK_W)
-}
-
-pub(crate) fn header_back_rect(layout: TouchLayout, label: &str) -> Rect {
-    Rect::new(
-        0,
-        0,
-        header_back_width(layout, label) as u16,
-        HEADER_H as u16,
-    )
-}
-
 fn draw_battery(fb: &mut Framebuffer, layout: TouchLayout, percent: u8, baseline: i16) {
     let mut buf = [0u8; 8];
     let mut cursor = 0;
@@ -193,22 +178,6 @@ fn draw_battery(fb: &mut Framebuffer, layout: TouchLayout, percent: u8, baseline
         baseline,
         false,
     );
-}
-
-fn draw_header(
-    fb: &mut Framebuffer,
-    layout: TouchLayout,
-    title: &str,
-    battery_percent: u8,
-    (label, action): (&str, UiAction),
-    hit_map: &mut Option<&mut HitMap>,
-) {
-    let small = literata_small(FontStyle::Regular);
-    let back_rect = header_back_rect(layout, label);
-    let arrow_end = draw_text(fb, small, "\u{2190} ", layout.edge_inset(), 35, false);
-    ls_caps(fb, small, label, arrow_end, 35, 2);
-    push_target(hit_map, HitTarget::tap_only(back_rect, action));
-    draw_heading(fb, layout, title, battery_percent, back_rect.w as i16 + 8);
 }
 
 fn draw_heading(
@@ -297,12 +266,14 @@ fn fit_heading_caps<'a>(font: &BitmapFont, text: &'a str, max_w: i16) -> (&'a st
     ("", 2)
 }
 
+/// The heading band and the footer every shell screen shares. The way back
+/// is always the center of the footer, whatever the screen calls it.
 fn draw_list_navigation(
     fb: &mut Framebuffer,
     layout: TouchLayout,
     title: &str,
     battery_percent: u8,
-    return_label: &str,
+    (return_label, return_action): (&str, UiAction),
     pages: Option<(u16, u16)>,
     hit_map: &mut Option<&mut HitMap>,
 ) {
@@ -339,7 +310,7 @@ fn draw_list_navigation(
         }
     }
     draw_centered_small_caps_control(fb, rect, "", return_label, "", true);
-    push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
+    push_target(hit_map, HitTarget::tap_only(rect, return_action));
 }
 
 fn draw_pager(
@@ -1012,7 +983,7 @@ fn render_library(
         layout,
         title,
         shell.battery_percent,
-        library_back_label(shell, mode),
+        (library_back_label(shell, mode), UiAction::Back),
         pages,
         nav_sink,
     );
@@ -1101,9 +1072,26 @@ fn render_library(
             );
         } else {
             any_visible_book = true;
+            // The open book is set in bold with a bar in the margin, so the
+            // mark is a shape as well as a weight.
+            let font = if entry.open {
+                fill_rect(
+                    fb,
+                    Rect::new(
+                        (layout.content_x - OPEN_BOOK_BAR_GAP - OPEN_BOOK_BAR_W).max(0) as u16,
+                        (row_top + 14) as u16,
+                        OPEN_BOOK_BAR_W as u16,
+                        (ROW_H - 28) as u16,
+                    ),
+                    false,
+                );
+                literata(FontStyle::Bold)
+            } else {
+                body
+            };
             draw_library_book_in_measure(
                 fb,
-                body,
+                font,
                 layout.content_x,
                 layout.content_right,
                 entry,
@@ -1342,28 +1330,13 @@ fn render_library_sheet(
         );
     }
 
-    let close_w = 96i16;
-    let close_rect = Rect::new(
-        (x1 - close_w) as u16,
-        top as u16,
-        close_w as u16,
-        ROW_H as u16,
-    );
-    let small = literata_small(FontStyle::Regular);
-    let close_label_w = ls_width(small, "close", 2);
-    ls_caps(fb, small, "close", x1 - 16 - close_label_w, top + 35, 2);
     draw_text_truncated(
         fb,
         literata_small(FontStyle::Italic),
         title,
         x0 + 20,
         top + 35,
-        (card_w - close_w - 28).max(40) as usize,
-        false,
-    );
-    fill_rect(
-        fb,
-        Rect::new((x1 - close_w) as u16, (top + 10) as u16, 1, 36),
+        (card_w - 40).max(40) as usize,
         false,
     );
     hline(fb, x0 + 12, top + sheet_hdr_h - 1, card_w - 24);
@@ -1373,13 +1346,9 @@ fn render_library_sheet(
         HitTarget::swallow(Rect::new(
             x0 as u16,
             top as u16,
-            (card_w - close_w) as u16,
+            card_w as u16,
             ROW_H as u16,
         )),
-    );
-    push_target(
-        hit_map,
-        HitTarget::tap_only(close_rect, UiAction::DismissLibraryModal),
     );
 
     let body = literata(FontStyle::Regular);
@@ -1398,7 +1367,9 @@ fn render_library_sheet(
             ry + 36,
             false,
         );
-        draw_text(fb, body, "\u{2192}", x1 - 24 - arrow_w, ry + 36, false);
+        if matches!(action, app_core::LibraryAction::Details) {
+            draw_text(fb, body, "\u{2192}", x1 - 24 - arrow_w, ry + 36, false);
+        }
         push_target(
             hit_map,
             HitTarget::tap_only(
@@ -1426,12 +1397,13 @@ fn render_library_details(
     layout: TouchLayout,
     hit_map: &mut Option<&mut HitMap>,
 ) {
-    draw_header(
+    draw_list_navigation(
         fb,
         layout,
         "Book details",
         shell.battery_percent,
         ("close", UiAction::DismissLibraryModal),
+        None,
         hit_map,
     );
     set_modal(hit_map, TouchModal::LibraryDetails);
@@ -1506,7 +1478,7 @@ fn render_chapters(
         layout,
         "Contents",
         shell.battery_percent,
-        "to book",
+        ("to book", UiAction::Back),
         pages,
         hit_map,
     );
@@ -1834,7 +1806,7 @@ fn render_settings(
         layout,
         "Settings",
         shell.battery_percent,
-        return_label(shell.touch_return_origin),
+        (return_label(shell.touch_return_origin), UiAction::Back),
         Some(pages),
         hit_map,
     );
@@ -1934,10 +1906,8 @@ fn draw_setting_control(
             draw_stepper(
                 fb,
                 rect,
-                key,
                 label,
-                prev.map(SettingValue::FontFamily),
-                next.map(SettingValue::FontFamily),
+                StepperEnds::choices(key, prev, next, SettingValue::FontFamily),
                 hit_map,
             );
         }
@@ -1963,23 +1933,13 @@ fn draw_setting_control(
                 UiImageMode::Placeholder => app_core::ImageMode::Placeholder,
                 UiImageMode::Suppress => app_core::ImageMode::Suppress,
             };
-            let (prev, next) = slice_neighbors(
-                current,
-                &[
-                    app_core::ImageMode::Display,
-                    app_core::ImageMode::Placeholder,
-                    app_core::ImageMode::Suppress,
-                ],
-            );
-            draw_stepper(
-                fb,
-                rect,
-                key,
-                image_mode_label(shell.image_mode),
-                prev.map(SettingValue::ImageMode),
-                next.map(SettingValue::ImageMode),
-                hit_map,
-            );
+            let options = [
+                ("Display", app_core::ImageMode::Display),
+                ("Placeholder", app_core::ImageMode::Placeholder),
+                ("Suppress", app_core::ImageMode::Suppress),
+            ]
+            .map(|(label, mode)| (label, SettingValue::ImageMode(mode), current == mode));
+            draw_segments(fb, rect, key, &options, hit_map);
         }
         SettingKey::FrontlightBrightness => {
             let mut buf = [0u8; 8];
@@ -1987,10 +1947,8 @@ fn draw_setting_control(
             draw_stepper(
                 fb,
                 rect,
-                key,
                 frontlight_brightness_label(shell.frontlight_brightness, &mut buf),
-                prev.map(SettingValue::FrontlightBrightness),
-                next.map(SettingValue::FrontlightBrightness),
+                StepperEnds::light(false, prev.is_some(), next.is_some()),
                 hit_map,
             );
         }
@@ -2000,10 +1958,8 @@ fn draw_setting_control(
             draw_stepper(
                 fb,
                 rect,
-                key,
                 frontlight_warmth_label(shell.frontlight_warmth, &mut buf),
-                prev.map(SettingValue::FrontlightWarmth),
-                next.map(SettingValue::FrontlightWarmth),
+                StepperEnds::light(true, prev.is_some(), next.is_some()),
                 hit_map,
             );
         }
@@ -2407,22 +2363,71 @@ fn draw_orientation_picker_impl(
     );
 }
 
+/// What the two ends of a stepper do, and the glyphs that say so. An end with
+/// no action has nothing further in that direction: it is left blank and takes
+/// no taps.
+#[derive(Clone, Copy)]
+struct StepperEnds {
+    prev: Option<UiAction>,
+    next: Option<UiAction>,
+    prev_glyph: &'static str,
+    next_glyph: &'static str,
+}
+
+impl StepperEnds {
+    /// Arrows through a list of named choices, each end set to its neighbor.
+    fn choices<T>(
+        key: SettingKey,
+        prev: Option<T>,
+        next: Option<T>,
+        value: impl Fn(T) -> SettingValue,
+    ) -> Self {
+        let set = |choice: Option<T>| {
+            choice.map(|choice| UiAction::SetSetting {
+                key,
+                value: value(choice),
+            })
+        };
+        Self {
+            prev: set(prev),
+            next: set(next),
+            prev_glyph: "\u{2190}",
+            next_glyph: "\u{2192}",
+        }
+    }
+
+    /// Minus and plus for a light level. The steps are relative to the app's
+    /// value, so quick taps keep stepping before this frame is redrawn.
+    const fn light(warmth: bool, can_lower: bool, can_raise: bool) -> Self {
+        Self {
+            prev: if can_lower {
+                Some(UiAction::StepFrontlight { warmth, up: false })
+            } else {
+                None
+            },
+            next: if can_raise {
+                Some(UiAction::StepFrontlight { warmth, up: true })
+            } else {
+                None
+            },
+            prev_glyph: "\u{2013}",
+            next_glyph: "+",
+        }
+    }
+}
+
 fn draw_stepper(
     fb: &mut Framebuffer,
     rect: Rect,
-    key: SettingKey,
     value_label: &str,
-    prev: Option<SettingValue>,
-    next: Option<SettingValue>,
+    ends: StepperEnds,
     hit_map: &mut Option<&mut HitMap>,
 ) {
     draw_stepper_impl(
         Some(fb),
         rect,
-        key,
         value_label,
-        prev,
-        next,
+        ends,
         false,
         false,
         false,
@@ -2434,10 +2439,8 @@ fn draw_stepper(
 fn draw_stepper_impl(
     mut fb: Option<&mut Framebuffer>,
     rect: Rect,
-    key: SettingKey,
     value_label: &str,
-    prev: Option<SettingValue>,
-    next: Option<SettingValue>,
+    ends: StepperEnds,
     all_disabled: bool,
     compact_value: bool,
     swallow_inactive: bool,
@@ -2454,34 +2457,26 @@ fn draw_stepper_impl(
     );
     let val_x = rect.x + btn_w + gap;
     let val_w = next_rect.x.saturating_sub(val_x + gap);
-    let prev_enabled = !all_disabled && prev.is_some();
-    let next_enabled = !all_disabled && next.is_some();
 
-    let small = literata_small(FontStyle::Regular);
-    if let Some(fb) = fb.as_deref_mut() {
-        draw_box_button(
-            fb,
-            prev_rect,
-            small,
-            if prev.is_some() {
-                "\u{2190}"
-            } else {
-                "\u{2013}"
-            },
-            false,
-            !prev_enabled,
-        );
-    }
-    if prev_enabled {
-        if let Some(value) = prev {
-            push_target(
-                hit_map,
-                HitTarget::tap_only(prev_rect, UiAction::SetSetting { key, value }),
-            );
+    let draw_end = |fb: &mut Option<&mut Framebuffer>,
+                    hit_map: &mut Option<&mut HitMap>,
+                    end_rect: Rect,
+                    action: Option<UiAction>,
+                    glyph: &str| {
+        if let (Some(fb), Some(_)) = (fb.as_deref_mut(), action) {
+            let small = literata_small(FontStyle::Regular);
+            draw_box_button(fb, end_rect, small, glyph, false, all_disabled);
         }
-    } else if swallow_inactive {
-        push_target(hit_map, HitTarget::swallow(prev_rect));
-    }
+        match action {
+            Some(action) if !all_disabled => {
+                push_target(hit_map, HitTarget::tap_only(end_rect, action));
+            }
+            _ if swallow_inactive => push_target(hit_map, HitTarget::swallow(end_rect)),
+            _ => {}
+        }
+    };
+
+    draw_end(&mut fb, hit_map, prev_rect, ends.prev, ends.prev_glyph);
 
     if swallow_inactive {
         let center_x = prev_rect.x + prev_rect.w;
@@ -2492,7 +2487,7 @@ fn draw_stepper_impl(
         );
     }
 
-    if let Some(fb) = fb {
+    if let Some(fb) = fb.as_deref_mut() {
         let (val_font, ty) = if compact_value {
             let font = if val_w < 120 {
                 literata_small(FontStyle::Italic)
@@ -2510,30 +2505,9 @@ fn draw_stepper_impl(
         let tw = measure_text(val_font, shown) as i16;
         let tx = val_x as i16 + (val_w as i16 - tw) / 2;
         draw_text(fb, val_font, shown, tx, ty, false);
+    }
 
-        draw_box_button(
-            fb,
-            next_rect,
-            small,
-            if next.is_some() {
-                "\u{2192}"
-            } else {
-                "\u{2013}"
-            },
-            false,
-            !next_enabled,
-        );
-    }
-    if next_enabled {
-        if let Some(value) = next {
-            push_target(
-                hit_map,
-                HitTarget::tap_only(next_rect, UiAction::SetSetting { key, value }),
-            );
-        }
-    } else if swallow_inactive {
-        push_target(hit_map, HitTarget::swallow(next_rect));
-    }
+    draw_end(&mut fb, hit_map, next_rect, ends.next, ends.next_glyph);
 }
 
 // ------------------------------------------------------------------
@@ -2555,12 +2529,13 @@ fn render_wireless(
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(_) => "done",
         UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error(_) => "home",
     };
-    draw_header(
+    draw_list_navigation(
         fb,
         layout,
         "Wireless",
         shell.battery_percent,
         (back_label, UiAction::Back),
+        None,
         hit_map,
     );
     set_swipe(hit_map, SwipePolicy::NONE);
@@ -3391,10 +3366,8 @@ fn render_or_map_type_sheet_control(
             draw_stepper_impl(
                 fb,
                 rect,
-                key,
                 label,
-                prev.map(SettingValue::FontFamily),
-                next.map(SettingValue::FontFamily),
+                StepperEnds::choices(key, prev, next, SettingValue::FontFamily),
                 pending,
                 true,
                 swallow_inactive,
@@ -3850,24 +3823,38 @@ pub(crate) fn populate_reading_hit_map(
     }
 
     hit_map.reset(request.orientation, AppView::Reading, TouchModal::None);
-    let split1 = fw / 3;
-    let split2 = ((u32::from(fw) * 2) / 3) as u16;
-    hit_map.push(HitTarget::tap_only(
-        Rect::new(0, 0, split1, fh),
-        UiAction::PagePrev,
-    ));
-    hit_map.push(HitTarget::tap_only(
-        Rect::new(split1, 0, split2.saturating_sub(split1), fh),
-        UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
-    ));
-    hit_map.push(HitTarget::tap_only(
-        Rect::new(split2, 0, fw.saturating_sub(split2), fh),
-        UiAction::PageNext,
-    ));
+    for (bounds, action) in reading_tap_zones(fw, fh) {
+        hit_map.push(HitTarget::tap_only(bounds, action));
+    }
     hit_map.set_swipe(SwipePolicy::READING_TOUCH);
     hit_map.set_edge_slide_enabled(
         request.reading_overlay.is_none() && reading_page_supports_light_slides(request, hub),
     );
+}
+
+/// Tap zones of a bare reading page. The left quarter turns back. The hub
+/// opens from the middle of the page only, so a tap that strays toward the
+/// top or bottom turns the page and does not cost two refreshes to open and
+/// close a card. Everything else turns forward, which is the common tap.
+pub(crate) const fn reading_tap_zones(fw: u16, fh: u16) -> [(Rect, UiAction); 5] {
+    let prev_w = fw / 4;
+    let next_x = fw - fw / 4;
+    let mid_w = next_x - prev_w;
+    let hub_y = fh / 4;
+    let hub_bottom = fh - fh / 4;
+    [
+        (Rect::new(0, 0, prev_w, fh), UiAction::PagePrev),
+        (
+            Rect::new(prev_w, hub_y, mid_w, hub_bottom - hub_y),
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+        ),
+        (Rect::new(prev_w, 0, mid_w, hub_y), UiAction::PageNext),
+        (
+            Rect::new(prev_w, hub_bottom, mid_w, fh - hub_bottom),
+            UiAction::PageNext,
+        ),
+        (Rect::new(next_x, 0, fw - next_x, fh), UiAction::PageNext),
+    ]
 }
 
 fn format_reading_hub_progress<'a>(hub: &ReadingHubModel<'_>, out: &'a mut [u8; 96]) -> &'a str {
@@ -4043,6 +4030,277 @@ mod tests {
         }
     }
 
+    fn plain_book_rows<'a>() -> [UiLibraryRow<'a>; 4] {
+        [UiLibraryRow {
+            name: "Middlemarch",
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "middlemarch.epub",
+            open: false,
+        }; 4]
+    }
+
+    fn ink_in(fb: &Framebuffer, rect: Rect) -> usize {
+        (rect.y..rect.y + rect.h)
+            .flat_map(|y| (rect.x..rect.x + rect.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| !fb.pixel(usize::from(x), usize::from(y)))
+            .count()
+    }
+
+    /// The open book's row carries a bar in the margin and a heavier title,
+    /// and no other row does. The mark is drawn only: the targets are the same.
+    #[test]
+    fn library_marks_the_open_book_with_a_margin_bar_and_heavier_title() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        let mut plain_map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let plain = plain_book_rows();
+            let mut marked = plain;
+            marked[2].open = true;
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Library;
+            shell.library_status = UiLibraryStatus::Ready;
+            shell.library_total = 4;
+
+            let row_y0 = if layout.portrait { 64 } else { 58 };
+            let margin = |row: i16| {
+                Rect::new(
+                    0,
+                    (row_y0 + row * ROW_H) as u16,
+                    layout.content_x as u16,
+                    ROW_H as u16,
+                )
+            };
+            let title = |row: i16| {
+                Rect::new(
+                    layout.content_x as u16,
+                    (row_y0 + row * ROW_H) as u16,
+                    layout.content_width() as u16,
+                    ROW_H as u16 - 2,
+                )
+            };
+
+            shell.library_entries = &plain;
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut plain_map);
+            let plain_title_ink = ink_in(&fb, title(2));
+            for row in 0..4 {
+                assert_eq!(ink_in(&fb, margin(row)), 0, "unmarked row {row}");
+            }
+
+            shell.library_entries = &marked;
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            for row in 0..4 {
+                assert_eq!(ink_in(&fb, margin(row)) > 0, row == 2, "row {row}");
+            }
+            assert!(ink_in(&fb, title(2)) > plain_title_ink);
+            assert_eq!(ink_in(&fb, title(1)), ink_in(&fb, title(3)));
+            assert_eq!(map.targets(), plain_map.targets());
+        }
+    }
+
+    /// A stepper end is blank and ignores taps when the value cannot go
+    /// further that way.
+    #[test]
+    fn stepper_end_with_nothing_further_is_blank_and_inert() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Settings;
+            shell.frontlight_available = true;
+            shell.frontlight_brightness = 0;
+            shell.frontlight_warmth = 100;
+            shell.touch_viewport_start = if layout.portrait { 0 } else { 5 };
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+
+            let step = |warmth: bool, up: bool| {
+                map.targets()
+                    .iter()
+                    .find(|t| t.tap == Some(UiAction::StepFrontlight { warmth, up }))
+                    .map(|t| t.bounds)
+            };
+            // Off cannot go lower and full warmth cannot go higher.
+            let raise = step(false, true).expect("brightness can be raised from off");
+            let cool = step(true, false).expect("warmth can be lowered from warm");
+            assert_eq!(step(false, false), None);
+            assert_eq!(step(true, true), None);
+            assert!(ink_in(&fb, raise) > 0);
+            assert!(ink_in(&fb, cool) > 0);
+
+            // The missing ends mirror the drawn ones across each control.
+            let lower_end = Rect::new(cool.x, raise.y, raise.w, raise.h);
+            let warmer_end = Rect::new(raise.x, cool.y, cool.w, cool.h);
+            for (end, name) in [(lower_end, "lower"), (warmer_end, "warmer")] {
+                assert_eq!(ink_in(&fb, end), 0, "{name} end is blank");
+                let center = TouchPoint::new(end.x + end.w / 2, end.y + end.h / 2);
+                assert_eq!(map.hit_test(center), HitResult::Miss, "{name} end is inert");
+            }
+
+            // The light rows do not carry absolute values, because the drawn
+            // level can be out of date while a repaint is owed.
+            assert!(!map.targets().iter().any(|t| matches!(
+                t.tap,
+                Some(UiAction::SetSetting {
+                    key: SettingKey::FrontlightBrightness | SettingKey::FrontlightWarmth,
+                    ..
+                })
+            )));
+        }
+    }
+
+    /// Images has three values, so each is one tap like its neighbors.
+    #[test]
+    fn images_setting_offers_each_value_directly() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Settings;
+            shell.image_mode = UiImageMode::Placeholder;
+            shell.touch_viewport_start = if layout.portrait { 0 } else { 5 };
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+            let offered: Vec<app_core::ImageMode> = map
+                .targets()
+                .iter()
+                .filter_map(|t| match t.tap {
+                    Some(UiAction::SetSetting {
+                        key: SettingKey::ImageMode,
+                        value: SettingValue::ImageMode(mode),
+                    }) => Some(mode),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                offered,
+                [app_core::ImageMode::Display, app_core::ImageMode::Suppress]
+            );
+            for target in map.targets() {
+                assert!(target.bounds.w >= 56 && target.bounds.h >= 56);
+            }
+        }
+    }
+
+    /// The book actions sheet has one way out, the footer's Cancel, and only
+    /// the row that opens another screen carries an arrow.
+    #[test]
+    fn book_sheet_has_one_way_out_and_arrows_only_the_row_that_opens_a_screen() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let rows = plain_book_rows();
+            let mut shell = base_touch_shell(orientation);
+            shell.view = UiView::Library;
+            shell.library_status = UiLibraryStatus::Ready;
+            shell.library_entries = &rows;
+            shell.library_total = 4;
+            shell.library_menu = LibraryMenu::Sheet { row: 1 };
+            crate::render::render_shell_with_hit_map(&mut fb, &shell, &mut map);
+
+            assert!(!map
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(UiAction::DismissLibraryModal)));
+            let footer = TouchPoint::new(
+                layout.frame_width as u16 / 2,
+                layout.frame_height as u16 - 28,
+            );
+            assert_eq!(
+                map.hit_test(footer),
+                HitResult::Outside(UiAction::DismissLibraryModal)
+            );
+
+            let arrow_end = |action: app_core::LibraryAction| {
+                let row = app_core::LIBRARY_ACTIONS
+                    .iter()
+                    .position(|a| *a == action)
+                    .expect("action is on the sheet") as u8;
+                let bounds = map
+                    .targets()
+                    .iter()
+                    .find(|t| t.tap == Some(UiAction::LibrarySheetAction { row }))
+                    .expect("action row target")
+                    .bounds;
+                Rect::new(bounds.x + bounds.w - 64, bounds.y + 4, 56, bounds.h - 8)
+            };
+            assert_eq!(
+                ink_in(&fb, arrow_end(app_core::LibraryAction::ClearCache)),
+                0
+            );
+            assert!(ink_in(&fb, arrow_end(app_core::LibraryAction::Details)) > 0);
+        }
+    }
+
+    /// Wireless and Book details return from the footer's center like every
+    /// list, and leave the header corner to the heading.
+    #[test]
+    fn wireless_and_details_return_from_the_footer() {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        for orientation in ALL_ORIENTATIONS {
+            fb.set_frame(frame_for(orientation));
+            let layout = TouchLayout::for_orientation(orientation);
+            let footer = TouchPoint::new(
+                layout.frame_width as u16 / 2,
+                layout.frame_height as u16 - 28,
+            );
+            let header = TouchPoint::new(40, 28);
+            let header_corner = Rect::new(0, 0, 120, HEADER_H as u16 - 2);
+
+            let rows = plain_book_rows();
+            let mut details = base_touch_shell(orientation);
+            details.view = UiView::Library;
+            details.library_status = UiLibraryStatus::Ready;
+            details.library_entries = &rows;
+            details.library_total = 4;
+            details.library_menu = LibraryMenu::Details;
+            crate::render::render_shell_with_hit_map(&mut fb, &details, &mut map);
+            assert!(matches!(
+                map.hit_test(footer),
+                HitResult::Target(t) if t.tap == Some(UiAction::DismissLibraryModal)
+            ));
+            assert!(!matches!(map.hit_test(header), HitResult::Target(_)));
+            assert_eq!(ink_in(&fb, header_corner), 0);
+
+            for status in [
+                UiSyncStatus::NotConfigured,
+                UiSyncStatus::Idle,
+                UiSyncStatus::ForgetPending,
+                UiSyncStatus::Starting,
+                UiSyncStatus::CredentialsSaved,
+                UiSyncStatus::Error("timeout"),
+            ] {
+                let mut wifi = base_touch_shell(orientation);
+                wifi.view = UiView::Wireless;
+                wifi.sync_status = status;
+                crate::render::render_shell_with_hit_map(&mut fb, &wifi, &mut map);
+                assert!(matches!(
+                    map.hit_test(footer),
+                    HitResult::Target(t) if t.tap == Some(UiAction::Back)
+                ));
+                assert_eq!(map.hit_test(header), HitResult::Miss);
+                assert_eq!(ink_in(&fb, header_corner), 0);
+                let back = map
+                    .targets()
+                    .iter()
+                    .find(|t| t.bounds.y >= layout.frame_height as u16 - FOOTER_H as u16)
+                    .expect("footer return target");
+                assert!(back.bounds.w >= 64 && back.bounds.h >= 56);
+            }
+        }
+    }
+
     #[test]
     fn list_return_stays_between_the_page_controls() {
         let mut fb = Framebuffer::new();
@@ -4101,6 +4359,7 @@ mod tests {
             title_len: 40,
             volume: "01.0",
             file_name: "foundation_book_01.epub",
+            open: false,
         }; 12];
         lib_rows[9].is_folder = true;
         lib_rows[9].name = "Science Fiction";
@@ -4314,8 +4573,31 @@ mod tests {
             let req_none = req_state.render_request(app_core::RenderKind::Page);
             crate::app_render::populate_reading_hit_map(req_none, &mut map);
             assert_map_invariants(&map, "Reading None");
-            assert_eq!(map.len(), 3);
+            assert_eq!(map.len(), 5);
             assert_eq!(map.swipe, SwipePolicy::READING_TOUCH);
+            // The zones tile the page: a quarter back, the middle of the
+            // page for the hub, and the rest forward.
+            let (fw, fh) = (map.frame_width, map.frame_height);
+            let zone_area: u32 = map
+                .targets()
+                .iter()
+                .map(|t| u32::from(t.bounds.w) * u32::from(t.bounds.h))
+                .sum();
+            assert_eq!(zone_area, u32::from(fw) * u32::from(fh));
+            let tap_at = |x: u16, y: u16| match map.hit_test(app_core::touch::TouchPoint::new(x, y))
+            {
+                app_core::touch::HitResult::Target(target) => target.tap,
+                _ => None,
+            };
+            let hub = Some(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+            assert_eq!(tap_at(fw / 8, fh / 2), Some(UiAction::PagePrev));
+            assert_eq!(tap_at(fw / 4 - 1, fh - 1), Some(UiAction::PagePrev));
+            assert_eq!(tap_at(fw / 2, fh / 2), hub);
+            assert_eq!(tap_at(fw / 4, fh / 4), hub);
+            assert_eq!(tap_at(fw / 2, fh / 8), Some(UiAction::PageNext));
+            assert_eq!(tap_at(fw / 2, fh - fh / 8), Some(UiAction::PageNext));
+            assert_eq!(tap_at(fw - fw / 8, fh / 2), Some(UiAction::PageNext));
+            assert_eq!(tap_at(fw - fw / 4, 0), Some(UiAction::PageNext));
             assert!(map
                 .targets()
                 .iter()
@@ -4500,6 +4782,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             }; 3];
             let model = crate::app_render::UiRenderModel {
                 active_book: UiBook {
@@ -4607,6 +4890,7 @@ mod tests {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: false,
         }; 12];
 
         let mut live = base_touch_shell(UiOrientation::PortraitButtonsLeft);
@@ -4892,7 +5176,7 @@ mod tests {
             &guide_model,
         );
         assert_ne!(fb_touch.bytes(), fb_bezel.bytes());
-        assert_eq!(map.len(), 3);
+        assert_eq!(map.len(), 5);
         // BezelKeys debug region (y=176 and y=280) has ink on BezelKeys and none on TouchFirst.
         let bezel_hint_ink = (176..196).any(|y| (64..320).any(|x| !fb_bezel.pixel(x, y)));
         let touch_hint_ink = (176..190).any(|y| (64..320).any(|x| !fb_touch.pixel(x, y)));
@@ -5789,6 +6073,7 @@ mod tests {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: false,
         }; 12];
 
         for orientation in ALL_ORIENTATIONS {
@@ -6036,6 +6321,7 @@ mod tests {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             }; 12];
             let model = crate::app_render::UiRenderModel {
                 active_book: UiBook {

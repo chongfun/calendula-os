@@ -17,6 +17,9 @@ pub struct PublishedFrameMeta {
     pub modal: TouchModal,
     pub rescan_request_id: Option<u32>,
     pub type_relayout_request_id: Option<u32>,
+    /// The frame is a reading page with nothing over it. Its page-turn zones
+    /// stay live through a page-turn refresh, which keeps this frame's epoch.
+    pub reading_page: bool,
 }
 
 impl PublishedFrameMeta {
@@ -29,6 +32,7 @@ impl PublishedFrameMeta {
         modal: TouchModal::None,
         rescan_request_id: None,
         type_relayout_request_id: None,
+        reading_page: false,
     };
 }
 
@@ -80,6 +84,30 @@ impl TouchFrameStore {
         self.active = !map.overflowed();
     }
 
+    /// Fence the frame for a render about to start. Returns true when the
+    /// frame was carried instead: a page turn draws the same zones, so the
+    /// frame keeps its epoch, a finger already down keeps its contact, and
+    /// a tap during the panel update is a page turn the app can queue.
+    pub fn fence_for_render(&mut self, page_turn: bool) -> bool {
+        if page_turn && self.active && self.map.is_bare_reading_page() {
+            return true;
+        }
+        self.invalidate();
+        false
+    }
+
+    /// Publish the map of a render that [`Self::fence_for_render`] carried.
+    /// Kept in place when the new page routes touches the way the carried
+    /// one does, and published as a new frame otherwise, which is also what
+    /// happens if anything retired the frame while the page was drawn.
+    pub fn publish_carried(&mut self, map: &HitMap) {
+        if self.active && self.map.is_bare_reading_page() && self.map.routes_like(map) {
+            self.map = *map;
+        } else {
+            self.publish(map);
+        }
+    }
+
     /// Publishes a Library rescan plate. When `progress_only` is true inside an
     /// active rescan group, `action_epoch` stays pinned to the initial rescan
     /// plate so already-queued `Back` actions survive percentage redraws while
@@ -118,7 +146,7 @@ impl TouchFrameStore {
         self.type_relayout_request_id = Some(request_id);
     }
 
-    pub const fn meta(&self) -> PublishedFrameMeta {
+    pub fn meta(&self) -> PublishedFrameMeta {
         let overflowed = self.map.overflowed();
         PublishedFrameMeta {
             epoch: self.epoch,
@@ -129,6 +157,7 @@ impl TouchFrameStore {
             modal: self.map.modal,
             rescan_request_id: self.rescan_request_id,
             type_relayout_request_id: self.type_relayout_request_id,
+            reading_page: self.active && self.map.is_bare_reading_page(),
         }
     }
 
@@ -157,6 +186,16 @@ pub fn invalidate_touch_frame() {
     PUBLISHED_TOUCH_FRAME.lock(|cell| {
         cell.borrow_mut().invalidate();
     });
+}
+
+/// See [`TouchFrameStore::fence_for_render`].
+pub fn fence_touch_frame_for_render(page_turn: bool) -> bool {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow_mut().fence_for_render(page_turn))
+}
+
+/// See [`TouchFrameStore::publish_carried`].
+pub fn publish_carried_touch_frame(map: &HitMap) {
+    PUBLISHED_TOUCH_FRAME.lock(|cell| cell.borrow_mut().publish_carried(map));
 }
 
 pub fn fence_type_relayout_frame(request_id: u32) {
@@ -380,6 +419,105 @@ mod tests {
     use app_core::touch::{HitTarget, Rect, SwipePolicy, TouchModal, TouchPoint, UiAction};
     use app_core::{AppView, Button, DisplayOrientation};
 
+    fn reading_page_map(orientation: DisplayOrientation, edge_slides: bool) -> HitMap {
+        let mut map = HitMap::EMPTY;
+        map.reset(orientation, AppView::Reading, TouchModal::None);
+        map.push(HitTarget::tap_only(
+            Rect::new(0, 0, 120, 800),
+            UiAction::PagePrev,
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(120, 200, 240, 400),
+            UiAction::OpenReadingOverlay(app_core::ReadingOverlay::TouchHub),
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(360, 0, 120, 800),
+            UiAction::PageNext,
+        ));
+        map.set_swipe(SwipePolicy::READING_TOUCH);
+        map.set_edge_slide_enabled(edge_slides);
+        map
+    }
+
+    /// A page turn keeps the frame, epoch included, from the start of its
+    /// render through its publish. Every other render retires it.
+    #[test]
+    fn page_turn_render_carries_the_reading_frame_and_nothing_else_does() {
+        let portrait = DisplayOrientation::PortraitButtonsLeft;
+        let page = reading_page_map(portrait, true);
+        let mut store = TouchFrameStore::new();
+        let mut out = HitMap::EMPTY;
+
+        store.publish(&page);
+        let shown = store.meta();
+        assert!(shown.active && shown.reading_page && shown.edge_slide_enabled);
+
+        // Page after page: one frame, and the next page's own slide rule.
+        for edge_slides in [false, true, true] {
+            let before = store.meta();
+            assert!(store.fence_for_render(true));
+            assert_eq!(store.meta(), before, "live while the panel updates");
+            assert!(store.snapshot(&mut out).is_some());
+            store.publish_carried(&reading_page_map(portrait, edge_slides));
+            let meta = store.meta();
+            assert_eq!((meta.epoch, meta.action_epoch), (shown.epoch, shown.epoch));
+            assert!(meta.active && meta.reading_page);
+            assert_eq!(meta.edge_slide_enabled, edge_slides);
+        }
+
+        // A render that is not a page turn retires the frame.
+        assert!(!store.fence_for_render(false));
+        let fenced = store.meta();
+        assert!(!fenced.active && !fenced.reading_page);
+        assert_ne!(fenced.epoch, shown.epoch);
+        assert_eq!(store.snapshot(&mut out), None);
+
+        // Nothing to carry: a page turn over a retired frame publishes anew.
+        assert!(!store.fence_for_render(true));
+        store.publish_carried(&page);
+        let republished = store.meta();
+        assert!(republished.active && republished.reading_page);
+        assert_ne!(republished.epoch, shown.epoch);
+
+        // A frame retired while the page was drawn is not revived in place.
+        assert!(store.fence_for_render(true));
+        store.invalidate();
+        let retired = store.meta().epoch;
+        store.publish_carried(&page);
+        assert_ne!(store.meta().epoch, retired);
+        assert!(store.meta().active);
+
+        // A carried render that draws something else publishes a new frame.
+        let before = store.meta().epoch;
+        assert!(store.fence_for_render(true));
+        let mut plate = HitMap::EMPTY;
+        plate.reset(portrait, AppView::Reading, TouchModal::None);
+        store.publish_carried(&plate);
+        let plated = store.meta();
+        assert_ne!(plated.epoch, before);
+        assert!(plated.active && !plated.reading_page);
+        // A page turn carries only a bare reading page frame.
+        assert!(!store.fence_for_render(true));
+
+        // Only a bare reading page is carried: not the hub over it.
+        let mut hub = reading_page_map(portrait, false);
+        hub.set_swipe(SwipePolicy::READING_HUB);
+        store.publish(&hub);
+        assert!(!store.meta().reading_page);
+        assert!(!store.fence_for_render(true));
+        assert!(!store.meta().active);
+
+        // Turned the other way up, the zones are not the ones on the glass.
+        store.publish(&page);
+        let upright = store.meta().epoch;
+        assert!(store.fence_for_render(true));
+        store.publish_carried(&reading_page_map(
+            DisplayOrientation::LandscapeButtonsBottom,
+            true,
+        ));
+        assert_ne!(store.meta().epoch, upright);
+    }
+
     #[test]
     fn store_publish_invalidate_and_overflow_are_coherent() {
         let mut store = TouchFrameStore::new();
@@ -425,6 +563,7 @@ mod tests {
                 modal: TouchModal::None,
                 rescan_request_id: None,
                 type_relayout_request_id: None,
+                reading_page: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);
@@ -456,6 +595,7 @@ mod tests {
                 modal: TouchModal::None,
                 rescan_request_id: None,
                 type_relayout_request_id: None,
+                reading_page: false,
             }
         );
         assert_eq!(store.snapshot(&mut out), None);

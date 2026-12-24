@@ -1510,6 +1510,7 @@ fn touch_first_views_fill_chapters_uses_touch_viewport_start() {
         title_len: 0,
         volume: "",
         file_name: "",
+        open: false,
     }; reader_cache::store::LIBRARY_WINDOW];
     let mut chapters = [ui::UiTocItem {
         title: "",
@@ -1736,6 +1737,7 @@ fn bezel_expand_crossing_toc_window_keeps_selected_chapter_and_loads_children() 
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: false,
             }; reader_cache::store::LIBRARY_WINDOW];
             let mut chapters = [ui::UiTocItem {
                 title: "",

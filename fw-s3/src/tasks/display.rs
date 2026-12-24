@@ -305,7 +305,12 @@ pub async fn run(
                 }
                 // Touches while a panel update is in progress must not
                 // dispatch actions from either the stale or incoming frame.
-                fw_common::invalidate_touch_frame();
+                // A page turn is the exception: both pages have the same
+                // zones, so the frame is carried and a tap turns again.
+                let page_turn = refresh_planner
+                    .last_request()
+                    .is_some_and(|shown| app_core::render_is_touch_page_turn(&shown, &request));
+                let touch_frame_carried = fw_common::fence_touch_frame_for_render(page_turn);
                 crate::input::set_physical_button_context(&request);
                 let (b, w) = frontlight_tracker.reconcile_for_render(
                     request.frontlight_brightness,
@@ -477,7 +482,10 @@ pub async fn run(
                     if is_restore {
                         held_restore.completed();
                     }
-                    if !deferred {
+                    if deferred {
+                    } else if touch_frame_carried {
+                        fw_common::publish_carried_touch_frame(hit_map);
+                    } else {
                         fw_common::publish_touch_frame(hit_map);
                     }
                     let flush_ms = flush_start.elapsed().as_millis();

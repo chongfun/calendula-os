@@ -760,6 +760,103 @@ mod tests {
         raw
     }
 
+    fn reading_page_map(edge_slides: bool) -> HitMap {
+        use app_core::touch::SwipePolicy;
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Reading,
+            TouchModal::None,
+        );
+        map.push(HitTarget::tap_only(
+            Rect::new(0, 0, 120, 800),
+            UiAction::PagePrev,
+        ));
+        map.push(HitTarget::tap_only(
+            Rect::new(360, 0, 120, 800),
+            UiAction::PageNext,
+        ));
+        map.set_swipe(SwipePolicy::READING_TOUCH);
+        map.set_edge_slide_enabled(edge_slides);
+        map
+    }
+
+    /// Taps keep working through a page-turn refresh: one that starts while
+    /// the panel updates, and one whose finger is down across the moment the
+    /// new page is published. A render that is not a page turn still drops
+    /// the finger on the glass.
+    #[test]
+    fn taps_survive_a_carried_page_turn_and_not_any_other_render() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&reading_page_map(false));
+        let page = store.meta();
+        let mut ctrl = TouchPollController::new();
+        let next = TouchPoint::new(420, 400);
+        let tap = |ctrl: &mut TouchPollController,
+                   store: &mut TouchFrameStore,
+                   down_ms: u32,
+                   between: &mut dyn FnMut(&mut TouchFrameStore)| {
+            let meta = store.meta();
+            let down = ctrl.on_sample(
+                Some(next),
+                down_ms,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
+            assert_eq!(down.action, None);
+            between(store);
+            let meta = store.meta();
+            ctrl.on_sample(
+                None,
+                down_ms + 60,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+            .action
+        };
+
+        // The first tap turns the page, and its render carries the frame.
+        assert_eq!(
+            tap(&mut ctrl, &mut store, 100, &mut |_| {}),
+            Some((UiAction::PageNext, page.epoch))
+        );
+        assert!(store.fence_for_render(true));
+        // A tap wholly inside the panel update.
+        assert_eq!(
+            tap(&mut ctrl, &mut store, 300, &mut |_| {}),
+            Some((UiAction::PageNext, page.epoch))
+        );
+        // A finger down across the publish of the new page.
+        assert_eq!(
+            tap(&mut ctrl, &mut store, 500, &mut |store| {
+                store.publish_carried(&reading_page_map(true));
+            }),
+            Some((UiAction::PageNext, page.epoch))
+        );
+        // And down across the start of the next page turn.
+        assert_eq!(
+            tap(&mut ctrl, &mut store, 700, &mut |store| {
+                assert!(store.fence_for_render(true));
+            }),
+            Some((UiAction::PageNext, page.epoch))
+        );
+        store.publish_carried(&reading_page_map(true));
+
+        // Opening the hub is not a page turn: the finger on the glass when
+        // that render starts is dropped, and so is one that lands during it.
+        assert_eq!(
+            tap(&mut ctrl, &mut store, 900, &mut |store| {
+                assert!(!store.fence_for_render(false));
+            }),
+            None
+        );
+        assert_eq!(tap(&mut ctrl, &mut store, 1_100, &mut |_| {}), None);
+    }
+
     #[test]
     fn active_down_no_report_long_press_and_consumed_lift() {
         let mut store = TouchFrameStore::new();

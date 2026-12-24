@@ -921,8 +921,11 @@ pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
 emitting 9 card targets (or 10 when the underlying reading page supports
 frontlight edge slides) plus outside-tap dismiss, strict modal
 isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
-key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps left/right tap
-and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
+key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps tap
+and horizontal swipe page turns (five targets from `reading_tap_zones`: the
+left quarter of the page at full height goes back, the middle half of the
+width by the middle half of the height opens the hub, and the bands above and
+below the hub zone and the right quarter go forward) plus a bordered opaque white Imprint
 `ReadingOverlay::TouchHub` card (9 base hit targets: `HeaderInfo` swallow,
 `Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
 document-order navigation, `Library`, `Contents`, `Aa` enabled only when
@@ -1031,6 +1034,46 @@ label follows the destination (`HOME`, `UP`, or `TO BOOK`). Library uses the
 same rectangle for `CANCEL` during a pending browse, including partial rescan
 redraws. The book actions sheet handles taps there through its outside dismissal
 rule.
+
+Every touch screen returns from that one place. Wireless and Book details draw
+the same footer (`HOME` or `TO BOOK` sending `UiAction::Back`, and `CLOSE`
+sending `UiAction::DismissLibraryModal`), and no touch header carries a return
+control. The book actions sheet has one way out, the footer `CANCEL` and any
+tap outside the card, and only the row that opens a screen (`Book details`)
+draws an arrow. `Clear cache` runs at once and draws none.
+
+Touch `Settings` shows every choice it can as segments, `Images` included
+(`Display`, `Placeholder`, `Suppress`). A stepper is left for the typeface and
+the two light rows. A stepper end with nothing further draws nothing and
+pushes no target. The light rows step with a minus and a plus through
+`UiAction::StepFrontlight { warmth, up }`, which moves one level from the
+current value on `FRONTLIGHT_LEVELS` or `FRONTLIGHT_WARMTHS`, so a second tap
+counts even though the label is still the old one. The light and its saved
+value change on each step. The label repaints once:
+`app_core::touch_light_step_defers_repaint` holds it for
+`TOUCH_LIGHT_STEP_REPAINT_QUIET_MS` after the last step, and for
+`TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
+refresh would drop the tap in progress. Any other render draws the current
+label and cancels the held one. Both emulators hold the repaint the same way.
+
+A touch Library row marks the book the reader has open with a bar in the left
+margin and a heavier title (`UiLibraryRow::open`). The store answers it by
+place and size (`ReaderStore::folder_row_is_reading_book`), so a book of the
+same name in another folder is not marked. `BezelKeys` rows leave it false.
+
+A tap is refused while a refresh is in flight, with one exception. When the
+display task starts a render that `app_core::render_is_touch_page_turn` calls
+a page turn (bare Reading over bare Reading, same book and orientation) and
+the published frame is a bare reading page, it leaves the touch frame standing
+(`fence_touch_frame_for_render`) and publishes the new map in place
+(`publish_carried_touch_frame`) when it routes the same
+(`HitMap::routes_like`). The frame keeps its epoch, so a contact that began
+before the render still resolves. `PublishedFrameMeta::reading_page` tells the
+app task, which then takes `PagePrev` and `PageNext` during a render the way
+it takes a page key (`page_turn_tap_rides_render`) and turns again when the
+render ends. Hub taps and edge slides still wait for the settled frame. A
+render that draws anything else, or a frame retired in between, publishes
+normally under a new epoch.
 
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside

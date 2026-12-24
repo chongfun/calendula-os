@@ -65,7 +65,7 @@ pub fn render_request_with_hit_map(
     chapter_titles: &[String],
     hit_map: &mut HitMap,
 ) {
-    let rows = library_rows(library_entries);
+    let rows = library_rows(library_entries, state);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
@@ -79,11 +79,21 @@ pub fn render_request_with_hit_map(
     }
 }
 
-/// The scenario's rows in the shape the shell draws them.
-fn library_rows(entries: &[(String, bool)]) -> Vec<ui::UiLibraryRow<'_>> {
+/// The scenario's rows in the shape the shell draws them. The emulated
+/// card numbers its books by their row at the library root, so that is where
+/// the open book's mark goes.
+fn library_rows<'a>(
+    entries: &'a [(String, bool)],
+    state: &app_core::ReaderState,
+) -> Vec<ui::UiLibraryRow<'a>> {
+    let open_row = app_core::ReaderSource::from_book_id(state.book_id)
+        .sd_index()
+        .filter(|_| state.library_depth == 0)
+        .map(|index| index as usize);
     entries
         .iter()
-        .map(|(name, is_folder)| ui::UiLibraryRow {
+        .enumerate()
+        .map(|(row, (name, is_folder))| ui::UiLibraryRow {
             name: name.as_str(),
             is_folder: *is_folder,
             series: "",
@@ -91,6 +101,7 @@ fn library_rows(entries: &[(String, bool)]) -> Vec<ui::UiLibraryRow<'_>> {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: !*is_folder && open_row == Some(row),
         })
         .collect()
 }
@@ -102,7 +113,7 @@ pub fn render_sleep(
     library_entries: &[(String, bool)],
     library_folder: &str,
 ) {
-    let rows = library_rows(library_entries);
+    let rows = library_rows(library_entries, state);
     let model = demo_model(state, request, &rows, library_folder, &None);
     render_shared_sleep(fb, request, &model);
 }

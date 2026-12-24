@@ -7589,6 +7589,31 @@ impl ReaderState {
             touch::UiAction::SetFrontlight { brightness, warmth } => {
                 self.set_frontlight(brightness, warmth)
             }
+            touch::UiAction::StepFrontlight { warmth, up } => {
+                let key = if warmth {
+                    SettingKey::FrontlightWarmth
+                } else {
+                    SettingKey::FrontlightBrightness
+                };
+                if !self.frontlight_available || !self.can_adjust_touch_setting(key) {
+                    return self;
+                }
+                let (current, steps): (u8, &[u8]) = if warmth {
+                    (self.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+                } else {
+                    (self.frontlight_brightness, &FRONTLIGHT_LEVELS)
+                };
+                let target = if up {
+                    steps.iter().copied().find(|&step| step > current)
+                } else {
+                    steps.iter().copied().rfind(|&step| step < current)
+                };
+                match target {
+                    Some(value) if warmth => self.set_frontlight_warmth(value),
+                    Some(value) => self.set_frontlight_brightness(value),
+                    None => self,
+                }
+            }
             touch::UiAction::StartPortal => {
                 let mut next = self;
                 if next.view == AppView::Wireless
@@ -7790,6 +7815,62 @@ pub fn touch_first_input_owes_render(
     prev_req.battery_percent = 0;
     next_req.battery_percent = 0;
     prev_req != next_req
+}
+
+/// How long the Settings light rows stay quiet after a step before their
+/// labels repaint. Long enough that unhurried taps fall inside one window,
+/// since a tap that lands during the refresh is dropped.
+#[cfg(feature = "touch-ui")]
+pub const TOUCH_LIGHT_STEP_REPAINT_QUIET_MS: u32 = 750;
+
+/// How long that repaint waits again when its window ends with a finger on
+/// the glass. Starting a refresh then would drop the tap in progress.
+#[cfg(feature = "touch-ui")]
+pub const TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS: u32 = 200;
+
+/// Whether an input was a Settings light step whose repaint can wait for the
+/// taps to stop. The light has already changed, which is the feedback, and
+/// only the row's label is out of date. If the step changed anything else on
+/// screen, the repaint does not wait.
+#[cfg(feature = "touch-ui")]
+pub fn touch_light_step_defers_repaint(
+    event: InputEvent,
+    previous: &ReaderState,
+    next: &ReaderState,
+) -> bool {
+    if !matches!(
+        event,
+        InputEvent::Touch {
+            action: touch::UiAction::StepFrontlight { .. },
+            ..
+        }
+    ) || next.input_model != UiInputModel::TouchFirst
+        || next.view != AppView::Settings
+        || !next.frontlight_available
+        || (previous.frontlight_brightness == next.frontlight_brightness
+            && previous.frontlight_warmth == next.frontlight_warmth)
+    {
+        return false;
+    }
+    let lit = previous.set_frontlight(next.frontlight_brightness, next.frontlight_warmth);
+    lit.render_request(RenderKind::Page) == next.render_request(RenderKind::Page)
+}
+
+/// Whether drawing `next` over `shown` is a page turn: one reading page of a
+/// book replacing another with nothing over either, held the same way up.
+/// The tap zones are the same on both, so the display keeps them live
+/// through the refresh and a tap during it turns another page.
+#[cfg(feature = "touch-ui")]
+pub fn render_is_touch_page_turn(shown: &RenderRequest, next: &RenderRequest) -> bool {
+    let bare_page = |request: &RenderRequest| {
+        request.input_model == UiInputModel::TouchFirst
+            && request.view == AppView::Reading
+            && request.reading_overlay.is_none()
+    };
+    bare_page(shown)
+        && bare_page(next)
+        && shown.book_id == next.book_id
+        && shown.orientation == next.orientation
 }
 
 #[cfg(feature = "touch-ui")]
@@ -16923,6 +17004,61 @@ mod tests {
         assert_eq!(touch.reading_overlay, ReadingOverlay::None);
         assert_eq!(touch.page, page);
         assert_eq!(touch.view, AppView::Reading);
+    }
+
+    /// Light steps are relative to the app's value, so taps sent against one
+    /// drawn frame each move a level, stop at the ends, and act only where
+    /// the light rows are shown.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_light_steps_walk_the_levels_from_the_current_value() {
+        let step = |state: ReaderState, warmth: bool, up: bool| {
+            state.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::StepFrontlight { warmth, up },
+                    frame_epoch: 0,
+                },
+            )
+        };
+        let mut state = ReaderState::boot().with_frontlight_available(true);
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Settings;
+        state = state.set_frontlight(0, 0);
+
+        // The same frame's "raise" target, tapped past the last level.
+        for expected in [10, 25, 50, 75, 100, 100] {
+            state = step(state, false, true);
+            assert_eq!(state.frontlight_brightness, expected);
+        }
+        assert_eq!(state.frontlight_warmth, 0);
+
+        for expected in [75, 50, 25, 10, 0, 0] {
+            state = step(state, false, false);
+            assert_eq!(state.frontlight_brightness, expected);
+        }
+
+        state = step(step(state, true, true), true, true);
+        assert_eq!(state.frontlight_warmth, 50);
+        state = step(state, true, false);
+        assert_eq!(state.frontlight_warmth, 25);
+        assert_eq!(state.frontlight_brightness, 0);
+
+        // A value between levels, as an edge slide can leave, steps to the
+        // nearest level in the direction asked.
+        state = state.set_frontlight(40, 60);
+        assert_eq!(step(state, false, true).frontlight_brightness, 50);
+        assert_eq!(step(state, false, false).frontlight_brightness, 25);
+        assert_eq!(step(state, true, true).frontlight_warmth, 75);
+        assert_eq!(step(state, true, false).frontlight_warmth, 50);
+
+        // No light, or a screen that does not show the rows: nothing moves.
+        let mut dark = state;
+        dark.frontlight_available = false;
+        assert_eq!(step(dark, false, true), dark);
+        let mut home = state;
+        home.view = AppView::Home;
+        assert_eq!(step(home, false, true), home);
     }
 
     #[cfg(feature = "touch-ui")]

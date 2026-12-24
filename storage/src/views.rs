@@ -72,6 +72,7 @@ fn render_inner(
         title_len: 0,
         volume: "",
         file_name: "",
+        open: false,
     }; LIBRARY_WINDOW];
     let mut chapters = [UiTocItem {
         title: "",
@@ -501,6 +502,7 @@ pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &R
         title_len: 0,
         volume: "",
         file_name: "",
+        open: false,
     }; LIBRARY_WINDOW];
     let mut chapters = [UiTocItem {
         title: "",
@@ -557,6 +559,9 @@ pub fn ui_model<'a>(
             title_len: row.title_len,
             volume: row.volume.as_str(),
             file_name: if row.is_dir { "" } else { row.name.as_str() },
+            // Only the touch Library draws the mark.
+            open: cfg!(feature = "touch-ui")
+                && sd_library.folder_row_is_reading_book(row, request.book_id),
         };
     }
     let (chapter_count, chapters_window_start, chapters_total) =

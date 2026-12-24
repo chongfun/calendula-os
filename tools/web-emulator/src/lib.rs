@@ -57,6 +57,9 @@ enum Op {
         chapter: Option<u16>,
     },
     Sync(SyncEvent),
+    /// Repaint the Settings light labels once the steps have stopped, as the
+    /// firmware's app task holds it. Any render in between drops it.
+    LightRepaint,
 }
 
 struct WebTypeRelayout {
@@ -628,9 +631,16 @@ impl WebEmulator {
         }
         if self.state.input_model == app_core::UiInputModel::TouchFirst {
             let frame_usable = !self.displayed_hit_map.overflowed();
-            if !awaiting_jump_result
+            let settled = !awaiting_jump_result
                 && !awaiting_relayout_result
-                && self.touch_jump_pending.is_none()
+                && self.touch_jump_pending.is_none();
+            if settled && app_core::touch_light_step_defers_repaint(event, &previous, &self.state) {
+                self.ops.retain(|(_, op)| !matches!(op, Op::LightRepaint));
+                self.ops.push((
+                    now + f64::from(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS),
+                    Op::LightRepaint,
+                ));
+            } else if settled
                 && app_core::touch_first_input_owes_render(
                     &previous,
                     &self.state,
@@ -733,6 +743,17 @@ impl WebEmulator {
                         self.ops.push((now + 50.0, op));
                     } else {
                         self.finish_open(book_index, resume, chapter)
+                    }
+                }
+                Op::LightRepaint => {
+                    if self.touch.is_active() {
+                        // A refresh now would drop the tap in progress.
+                        self.ops.push((
+                            now + f64::from(app_core::TOUCH_LIGHT_REPAINT_CONTACT_RETRY_MS),
+                            op,
+                        ));
+                    } else if self.state.view == AppView::Settings {
+                        self.render(RenderKind::Page);
                     }
                 }
                 Op::Sync(event) => {
@@ -1201,6 +1222,7 @@ impl WebEmulator {
         if self.sleeping {
             return;
         }
+        self.ops.retain(|(_, op)| !matches!(op, Op::LightRepaint));
         self.sync_resident_toc();
         let request = self.state.render_request(kind);
         let sd_reading =
@@ -1405,6 +1427,7 @@ impl WebEmulator {
             % SHELF.len();
         let source = &SHELF[book_index];
         // The whole folder is resident, so the window is every row.
+        let open_book = ReaderSource::from_book_id(request.book_id).sd_index();
         let titles: Vec<ui::UiLibraryRow<'_>> = library::listing(&self.library_path)
             .into_iter()
             .map(|row| ui::UiLibraryRow {
@@ -1415,6 +1438,7 @@ impl WebEmulator {
                 title_len: 0,
                 volume: "",
                 file_name: "",
+                open: matches!(row, Row::Book(index) if open_book == Some(index)),
             })
             .collect();
 
@@ -3772,26 +3796,28 @@ mod tests {
             emu.set_frontlight_available(true);
             emu.home_tap(now);
             tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Settings));
-            let want_b = UiAction::SetSetting {
-                key: app_core::SettingKey::FrontlightBrightness,
-                value: app_core::SettingValue::FrontlightBrightness(75),
+            let brighter = UiAction::StepFrontlight {
+                warmth: false,
+                up: true,
             };
             if emu
                 .displayed_hit_map
                 .targets()
                 .iter()
-                .all(|t| t.tap != Some(want_b))
+                .all(|t| t.tap != Some(brighter))
             {
                 tap_target(&mut emu, &mut now, UiAction::ListPageNext);
             }
+            // Two steps change the light twice and repaint the label once,
+            // after the taps have stopped.
             let r_settings = emu.refresh_count;
-            tap_setting_target(
-                &mut emu,
-                &mut now,
-                app_core::SettingKey::FrontlightBrightness,
-                app_core::SettingValue::FrontlightBrightness(75),
-            );
+            tap_target(&mut emu, &mut now, brighter);
             assert_eq!(emu.state.frontlight_brightness, 75);
+            tap_target(&mut emu, &mut now, brighter);
+            assert_eq!(emu.state.frontlight_brightness, 100);
+            assert_eq!(emu.refresh_count, r_settings);
+            now += f64::from(app_core::TOUCH_LIGHT_STEP_REPAINT_QUIET_MS);
+            emu.tick(now);
             assert_eq!(emu.refresh_count, r_settings + 1);
             emu.toggle_frontlight();
             assert_eq!(emu.state.frontlight_brightness, 0);
