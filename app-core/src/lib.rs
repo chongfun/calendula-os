@@ -1540,6 +1540,11 @@ pub enum StorageCommand {
         chapter: u16,
         target_pages: u16,
         type_settings: TypeSettings,
+        /// The list of font packs `type_settings.pack` names a place in, by
+        /// the `list` of [`LibraryEvent::CustomFont`]. Zero under a built-in
+        /// family. Storage sets the book in Literata when the place has
+        /// changed hands since.
+        font_list: u8,
         /// Paginate into the portrait page box. Rides beside the type
         /// settings because it changes wrap points the same way.
         portrait: bool,
@@ -2918,6 +2923,7 @@ pub fn open_book_command(
         chapter: state.chapter,
         target_pages: state.page.min(u16::MAX as u32) as u16,
         type_settings: state.type_settings(),
+        font_list: state.persisted().font_list,
         portrait: is_portrait(state.orientation),
         previous,
         pointer,
@@ -13758,6 +13764,30 @@ mod tests {
         }
     }
 
+    /// An open says which pack list its place counts in, as a saved state
+    /// does, so storage can tell a place that changed hands on the way.
+    #[test]
+    fn an_open_names_the_pack_list_its_place_counts_in() {
+        let mut state = ReaderState::boot().apply_library_event(
+            CTX,
+            LibraryEvent::CustomFont {
+                count: 3,
+                kept: 0,
+                list: 5,
+            },
+        );
+        state.book_id = ReaderSource::sd(0).book_id();
+        let list_of = |state: &ReaderState| match open_book_command(state, 0, 1, None, None, None) {
+            StorageCommand::OpenBook { font_list, .. } => font_list,
+            other => panic!("expected an open, got {other:?}"),
+        };
+        assert_eq!(list_of(&state), 0, "a built-in family names no list");
+        state.font_family = FontFamily::Custom;
+        state.font_pack = 2;
+        assert_eq!(list_of(&state), 5);
+        assert_eq!(list_of(&state), state.persisted().font_list);
+    }
+
     #[test]
     fn the_saved_typeface_names_the_pack_as_well_as_the_family() {
         let with_packs = |count| {
@@ -15210,6 +15240,7 @@ mod tests {
                 chapter: 0,
                 target_pages: 0,
                 type_settings: TypeSettings::DEFAULT,
+                font_list: 0,
                 portrait: false,
                 previous: None,
                 pointer: None,

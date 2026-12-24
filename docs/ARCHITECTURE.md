@@ -2337,8 +2337,8 @@ Everything else that names a pack by place is settled by the same rescan. A
 page's layout stamp is marked lost, so its number is not reused in the pack that
 took the place. Settings the card has refused follow their pack to its new
 place. The app reopens the current page in Literata at the saved place. It does
-the same for a book whose open was queued behind the scan and landed in the pack
-that took the place.
+the same for a chapter jump that was queued behind the scan and landed in the
+pack that took the place.
 
 The page owed to the card is saved before the packs are listed again, while its
 number still means something. If the card refuses that save, the refresh stops
@@ -2348,9 +2348,12 @@ next layout is adopted. Page numbers sent in that time are not saved as the
 book's place.
 
 `list` numbers the pack list and moves when a place in it is lost. The states
-the app sends carry the number they were made under (`PersistedAppState::font_list`).
+the app sends carry the number they were made under (`PersistedAppState::font_list`),
+and so does an open (`StorageCommand::OpenBook::font_list`).
 Storage reads a place from the previous list only if that place kept its pack,
-and as Literata otherwise. The event says only what changed since the last scan,
+and as Literata otherwise. An open that names a place that changed hands is set
+in Literata at the saved place, so the state it saves does not name the pack
+that took the place. The event says only what changed since the last scan,
 so it is one of the events the channel must deliver.
 
 One pack's face records are resident. `storage::book_build::adopt_layout`

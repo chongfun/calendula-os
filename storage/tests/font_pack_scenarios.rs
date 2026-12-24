@@ -643,10 +643,9 @@ fn word_numbers(device: &Device) -> Vec<u32> {
         .collect()
 }
 
-/// An open queued behind a rescan names its pack by the old list, so the
-/// book lands in the pack that took the place. The app opens it again in
-/// Literata at the reader's place, even when the card refused to save that
-/// place until after the first open.
+/// An open queued behind a rescan names its pack by the old list. The book
+/// is set in Literata at the reader's place, even when the card refused to
+/// save that place until after the open.
 #[test]
 fn an_open_queued_behind_a_rescan_that_drops_its_pack_lands_in_literata() {
     for (gone, refused) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -685,6 +684,74 @@ fn an_open_queued_behind_a_rescan_that_drops_its_pack_lands_in_literata() {
 
         assert_eq!(device.app.view, AppView::Reading, "{case}");
         assert_eq!(device.app.font_family, FontFamily::Literata, "{case}");
+        assert_eq!(
+            device.store.type_settings(),
+            device.app.type_settings(),
+            "{case}"
+        );
+        let page = word_numbers(&device);
+        assert!(page.contains(&left_at), "{case}: {left_at} not in {page:?}");
+    }
+}
+
+/// An open sent before the app hears of a rescan names its pack by the old
+/// list. Storage sets the book in Literata at the reader's place, and the
+/// state it saves does not name the pack that took the place. No second open
+/// is needed to put that right.
+#[test]
+fn an_open_sent_behind_a_rescan_does_not_save_the_pack_that_took_the_place() {
+    // Reading in the pack at `chosen`. `kept` is where that pack is after
+    // the rescan, when the place still names it.
+    for (case, chosen, kept) in [
+        ("a pack added after it", 0, Some(BARE)),
+        ("the other pack gone", 0, Some(BARE)),
+        ("a pack added before it", 0, None),
+        ("its pack gone", 0, None),
+        ("its pack moved down a place", 1, None),
+    ] {
+        let card = numbered_words();
+        let mut device = reading_in(&card, chosen);
+        device.turn(4);
+        let left_at = word_numbers(&device)[0];
+        match case {
+            "a pack added after it" => {
+                card.put_short("READER/FONTS/ZEBRA.FNT", &tiny_pack("Zebra", 78));
+            }
+            "the other pack gone" => card.delete("READER/FONTS/BRAVO.FNT"),
+            "a pack added before it" => {
+                card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+            }
+            "its pack gone" | "its pack moved down a place" => {
+                card.delete("READER/FONTS/ALPHA.FNT");
+            }
+            _ => unreachable!(),
+        }
+        // The open a change of settings sends for the book being read, made
+        // from what the app knows before the rescan.
+        let request_id = 940;
+        let pointer = app_core::PointerSettings::from_persisted(device.app.persisted());
+        let open =
+            app_core::open_book_command(&device.app, 0, request_id, None, Some(pointer), None);
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.send(open);
+        assert!(device.handle_one(), "the rescan");
+        device.host.latest_request = request_id;
+        assert!(device.handle_one(), "the open");
+
+        let saved = card
+            .session(reader_cache::files::read_state_file)
+            .expect("the open saved the state");
+        let (family, identity) = match kept {
+            Some(identity) => (FontFamily::Custom, identity),
+            None => (FontFamily::Literata, 0),
+        };
+        assert_eq!(
+            (saved.font_family, saved.font_pack),
+            (family as u8, identity),
+            "{case}"
+        );
+        assert_eq!(device.store.type_settings().family, family, "{case}");
+        assert_eq!(device.app.font_family, family, "{case}");
         assert_eq!(
             device.store.type_settings(),
             device.app.type_settings(),

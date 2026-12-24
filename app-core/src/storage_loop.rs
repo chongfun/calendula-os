@@ -721,6 +721,7 @@ impl OpenSequence {
                 previous,
                 pointer,
                 catalog_epoch: _,
+                font_list: _,
                 resolve_place,
                 resume_at_start,
             } => (
@@ -1427,6 +1428,7 @@ mod tests {
             catalog_epoch: None,
             target_pages: page,
             type_settings: SETTINGS,
+            font_list: 0,
             portrait: false,
             previous,
             pointer: previous.map(crate::PointerSettings::from_persisted),
@@ -1589,6 +1591,7 @@ mod tests {
             target_pages: 0,
             catalog_epoch: Some(catalog),
             type_settings: TypeSettings::default(),
+            font_list: 0,
             portrait: false,
             previous: None,
             pointer: None,
@@ -1802,6 +1805,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: false,
             previous: Some(previous),
             pointer: None,
@@ -1851,6 +1855,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: false,
             previous: Some(previous),
             pointer: None,
@@ -1914,6 +1919,7 @@ mod tests {
                 size: FontSize::Large,
                 ..SETTINGS
             },
+            font_list: 0,
             portrait: true,
             previous: None,
             pointer: Some(pointer_settings),
@@ -1991,6 +1997,7 @@ mod tests {
             chapter: 0,
             target_pages: 0,
             type_settings: SETTINGS,
+            font_list: 0,
             portrait: false,
             previous: None,
             pointer: Some(crate::PointerSettings {

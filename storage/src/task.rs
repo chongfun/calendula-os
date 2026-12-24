@@ -2410,6 +2410,32 @@ fn settle_typeface(library: &mut ReaderStore, state: &mut PersistedAppState) {
     state.font_list = library.font_list();
 }
 
+/// Put an open the app sent into the pack list in hand, as
+/// [`settle_typeface`] does a state. One that names a place that has changed
+/// hands since is set in Literata, at the place saved on the card: the page
+/// it carries was counted in the pack it names. The pointer it writes then
+/// names no pack, where it would have named the one that took the place.
+fn settle_open_typeface(library: &ReaderStore, command: &mut StorageCommand) {
+    use display::font::FontFamily;
+    if let StorageCommand::OpenBook {
+        type_settings,
+        font_list,
+        resolve_place,
+        ..
+    } = command
+    {
+        if type_settings.family == FontFamily::Custom
+            && !library.font_place_kept(*font_list, type_settings.pack)
+        {
+            slog!("storage: open set in Literata; its font pack left its place");
+            type_settings.family = FontFamily::Literata;
+            type_settings.pack = 0;
+            *font_list = 0;
+            *resolve_place = true;
+        }
+    }
+}
+
 /// Lists the card's font packs again and tells the app what moved. The page
 /// owed to the card has to land first, while the list it was counted in is
 /// still the one in hand.
@@ -3469,7 +3495,7 @@ fn emit_chapters_loaded(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn handle_storage_command(
-    command: StorageCommand,
+    mut command: StorageCommand,
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
@@ -3773,6 +3799,7 @@ pub fn handle_storage_command(
         } => {
             let storage_start = Instant::now();
             let latest_request_id = host.latest_reader_request_id();
+            settle_open_typeface(sd_library, &mut command);
             // The transaction's order lives in `OpenSequence` so a host test can
             // drive it against a card model that fails whichever write it likes;
             // this arm supplies a real card and reports back what it did.
