@@ -521,6 +521,8 @@ pub async fn run(hw: InputHardware) {
         runtime.poll_clock().await;
 
         if fence_requested {
+            // A clock write still being tried would not survive the sleep.
+            runtime.finish_clock_write().await;
             // A freshly pressed page button may not yet have reached the
             // second 15ms debounce sample. Check the raw levels immediately
             // before acknowledging the poll instead of waiting for an event.

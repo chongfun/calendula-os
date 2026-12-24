@@ -1147,11 +1147,14 @@ reading published while a set is waiting is dropped, so the old time cannot
 reappear after `SET CLOCK`. A failed read keeps the last reading. The input
 task tries a failed write again on the next two polls of the chip
 (`ClockWrite`) and does not publish a reading in between. A newer time
-replaces one still being tried. When every try fails the next reading shows
-the chip's own time. The sleep frame carries no time, since it stands for as
+replaces one still being tried. Before the device sleeps the task uses up the
+tries that are left, because deep sleep restarts the firmware and would drop
+them. When every try fails the next reading shows the chip's own time. The
+sleep frame carries no time, since it stands for as
 long as the device is off.
 The desktop emulator takes a scenario-wide `clock = "9:41"` or `"unset"` and
-has no clock without it; its window starts a touch board unset. A scenario's
+has no clock without it; its window gives a touch board a clock with no time
+set, at start and on a switch to that board. A scenario's
 `clock_format = "12-hour"` starts it with that format saved, and `[expect]`
 can check `clock_format`. The web emulator starts a touch board at the
 visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.

@@ -521,6 +521,18 @@ impl Emulator {
         self.wall_clock_set_count
     }
 
+    /// Switch boards the way the window's Model control does. The touch
+    /// board has a clock, so a reader without one gets a clock with no time
+    /// set, as the window gives one started on that board.
+    #[cfg(any(feature = "gui", test))]
+    pub fn switch_board(&mut self, input_model: UiInputModel) {
+        // The clock goes in first, so the switch's own frame shows it.
+        if input_model == UiInputModel::TouchFirst && !self.state.clock.available() {
+            self.set_wall_clock(app_core::WallClock::UNSET);
+        }
+        self.set_input_model(input_model);
+    }
+
     pub fn set_input_model(&mut self, input_model: UiInputModel) {
         if self.state.input_model != input_model {
             self.cancel_active_touch_for_conflict();
@@ -1035,7 +1047,11 @@ impl Emulator {
 
     /// Draw the light labels a step left out of date, if any are. Skip a
     /// sleeping panel, because the wake paints the screen with the labels.
+    /// With a finger down the repaint stays owed, as it does on the device.
     pub fn settle_step_repaint(&mut self) {
+        if self.touch.is_active() {
+            return;
+        }
         let owed = self.step_repaint_at_ms.take().is_some();
         if owed && !self.sleeping && self.state.view == AppView::Settings {
             self.render(app_core::RenderKind::Page);
@@ -3011,7 +3027,7 @@ impl eframe::App for EmulatorApp {
                     .clicked();
                 if bezel_clicked || touch_clicked {
                     self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
-                    self.emulator.set_input_model(model);
+                    self.emulator.switch_board(model);
                 }
             });
             ui.separator();
@@ -6843,6 +6859,56 @@ mod tests {
         emu.settle_step_repaint();
         assert!(emu.sleeping());
         assert_eq!(emu.refresh_count(), asleep, "the sleep frame stays up");
+    }
+
+    #[test]
+    fn a_finger_held_at_the_settle_keeps_the_settings_step_repaint_owed() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 1_000u32;
+        let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+        tap_center(&mut emu, open_settings, &mut clock);
+        let brighter = UiAction::StepFrontlight {
+            warmth: false,
+            up: true,
+        };
+        if !has_action(&emu, brighter) {
+            let next_page = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_page, &mut clock);
+        }
+        let step = find_target_rect(&emu, brighter);
+        tap_center(&mut emu, step, &mut clock);
+
+        // The next tap is still down when the scenario settles.
+        let (x, y) = (step.x + step.w / 2, step.y + step.h / 2);
+        emu.touch_down(x, y, clock, None);
+        assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+        let drawn = emu.refresh_count();
+        emu.settle_step_repaint();
+        assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+        assert_eq!(emu.refresh_count(), drawn, "the labels wait for the lift");
+
+        clock += 40;
+        emu.touch_up(Some((x, y)), clock);
+        emu.settle_step_repaint();
+        assert_eq!(emu.refresh_count(), drawn + 1, "one repaint after the lift");
+    }
+
+    #[test]
+    fn the_window_model_switch_gives_the_touch_board_a_clock() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+        emu.switch_board(UiInputModel::TouchFirst);
+        assert_eq!(emu.state().clock, app_core::WallClock::UNSET);
+
+        // A clock the reader already set survives a switch away and back.
+        emu.set_wall_clock(app_core::WallClock::at(600));
+        emu.switch_board(UiInputModel::BezelKeys);
+        emu.switch_board(UiInputModel::TouchFirst);
+        assert_eq!(emu.state().clock.minute_of_day(), Some(600));
+
+        // A scenario's own switch leaves the board without a clock.
+        let mut headless = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+        headless.set_input_model(UiInputModel::TouchFirst);
+        assert!(!headless.state().clock.available());
     }
 
     #[test]

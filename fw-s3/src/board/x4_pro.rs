@@ -877,15 +877,7 @@ impl InputRuntime {
         }
         self.clock_ticks = 0;
         if let Some(write) = self.clock_write.take() {
-            let minute_of_day = write.minute_of_day();
-            let written = self.write_clock(minute_of_day).await;
-            esp_println::println!(
-                "s3-rtc: set {}:{:02} written={}",
-                minute_of_day / 60,
-                minute_of_day % 60,
-                written,
-            );
-            self.clock_write = write.after_try(written);
+            self.try_clock_write(write).await;
             if self.clock_write.is_some() {
                 // The next poll interval tries again. This task does not publish
                 // a reading until then, since the chip still has the old time.
@@ -899,6 +891,29 @@ impl InputRuntime {
         if let Ok(time) = reading {
             fw_common::publish_wall_clock_reading(wall_clock_reading(time));
         }
+    }
+
+    /// Use up the tries a failed clock write has left. Deep sleep restarts
+    /// the firmware, which would drop the held write, so the input task
+    /// calls this before it lets the device sleep.
+    pub async fn finish_clock_write(&mut self) {
+        while let Some(write) = self.clock_write.take() {
+            self.try_clock_write(write).await;
+        }
+    }
+
+    /// Write the chip once, and hold the write again when it failed and
+    /// has tries left.
+    async fn try_clock_write(&mut self, write: fw_common::ClockWrite) {
+        let minute_of_day = write.minute_of_day();
+        let written = self.write_clock(minute_of_day).await;
+        esp_println::println!(
+            "s3-rtc: set {}:{:02} written={}",
+            minute_of_day / 60,
+            minute_of_day % 60,
+            written,
+        );
+        self.clock_write = write.after_try(written);
     }
 
     /// Set the chip's time of day, with the seconds at zero. The reader sets
