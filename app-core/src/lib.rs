@@ -3262,6 +3262,77 @@ impl PortalPsk {
     }
 }
 
+/// The secret in one serving session's address, `http://<ip>/<token>`.
+///
+/// Every shelf route sits behind it, so a device that only shares the
+/// network cannot list, add or delete books. It is minted per session and
+/// leaves the reader only on its screen: no page may repeat it.
+/// Six characters of [`SHELF_TOKEN_ALPHABET`] are about 29 bits, short
+/// enough to type, and guesses can only be made against the live server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ShelfToken {
+    bytes: [u8; ShelfToken::LEN],
+}
+
+impl core::fmt::Debug for ShelfToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShelfToken")
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Alphabet for [`ShelfToken`]: digits and lowercase letters without the
+/// look-alikes 0/1/i/l/o. One case only, since a phone keyboard makes mixed
+/// case slow to type. Nothing here needs escaping in a URL.
+pub const SHELF_TOKEN_ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+
+impl ShelfToken {
+    pub const LEN: usize = 6;
+
+    /// Fixed value for the emulators and for `powercut-selftest` builds,
+    /// whose host script cannot read the screen. A shipping build mints its
+    /// own.
+    pub const DEMO: Self = Self { bytes: *b"k7mfqx" };
+
+    /// Constructs a token, refusing any byte outside
+    /// [`SHELF_TOKEN_ALPHABET`].
+    pub fn new(bytes: [u8; Self::LEN]) -> Option<Self> {
+        bytes
+            .iter()
+            .all(|byte| SHELF_TOKEN_ALPHABET.contains(byte))
+            .then_some(Self { bytes })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SHELF_TOKEN_ALPHABET is pure ASCII, so this is always UTF-8.
+        core::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+
+    /// The length of the leading `/<token>` of a request path, or `None`
+    /// for a request the session must refuse. The token is only accepted as
+    /// the whole first segment. Letter case is ignored, because a keyboard
+    /// may capitalize what a person types.
+    pub fn strip_path_prefix(&self, path: &[u8]) -> Option<usize> {
+        let rest = path.strip_prefix(b"/")?;
+        let end = rest
+            .iter()
+            .position(|byte| matches!(byte, b'/' | b'?'))
+            .unwrap_or(rest.len());
+        let segment = rest.get(..end)?;
+        if segment.len() != Self::LEN {
+            return None;
+        }
+        // Folded over the whole length, so how long a refusal takes does
+        // not say how much of a guess was right.
+        let mut diff = 0u8;
+        for (expected, given) in self.bytes.iter().zip(segment) {
+            diff |= expected ^ given.to_ascii_lowercase();
+        }
+        (diff == 0).then_some(1 + end)
+    }
+}
+
 /// The reader's true chapter for the page just shown.
 ///
 /// The reducer's page map is capped at [`MAX_SD_CHAPTERS`], so past that cap
@@ -4114,9 +4185,9 @@ pub enum SyncStatus {
     /// The onboarding hotspot is up; the screen renders the join QR and
     /// manual-join password from this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
-    /// Connected and the book server answers at this address until the
-    /// session ends.
-    Serving([u8; 4]),
+    /// Connected and the book server answers at `http://<ip>/<token>` until
+    /// the session ends.
+    Serving([u8; 4], ShelfToken),
     /// The portal captured and stored credentials; a fresh session will
     /// use them after the reset.
     CredentialsSaved,
@@ -4147,7 +4218,7 @@ pub enum SyncEvent {
     Connected([u8; 4]),
     /// The onboarding hotspot is up, secured with this session's PSK.
     PortalUp(PortalPsk, PortalSsid),
-    Serving([u8; 4]),
+    Serving([u8; 4], ShelfToken),
     CredentialsSaved(WifiSsid),
     Failed(SyncError),
 }
@@ -5353,7 +5424,7 @@ impl ReaderState {
                     next.wifi_ssid_len = 0;
                     next.sync_status = SyncStatus::NotConfigured;
                 }
-                SyncStatus::CredentialsSaved | SyncStatus::Serving(_) => {
+                SyncStatus::CredentialsSaved | SyncStatus::Serving(..) => {
                     next.view = AppView::Home;
                     next.selection = 0;
                     next.sync_status = next.wireless_entry_status();
@@ -6217,7 +6288,7 @@ impl ReaderState {
             SyncEvent::Connecting => SyncStatus::Connecting,
             SyncEvent::Connected(ip) => SyncStatus::Connected(ip),
             SyncEvent::PortalUp(psk, ssid) => SyncStatus::PortalUp(psk, ssid),
-            SyncEvent::Serving(ip) => SyncStatus::Serving(ip),
+            SyncEvent::Serving(ip, token) => SyncStatus::Serving(ip, token),
             SyncEvent::CredentialsSaved(ssid) => {
                 self.wifi_ssid = ssid.bytes;
                 self.wifi_ssid_len = ssid.len;
@@ -8437,6 +8508,64 @@ mod tests {
     const CTX: ReducerContext = ReducerContext::new(1, 3);
 
     #[test]
+    fn the_shelf_token_admits_only_its_own_first_segment() {
+        let token = ShelfToken::DEMO;
+        let prefix = 1 + ShelfToken::LEN;
+        for (path, rest) in [
+            (&b"/k7mfqx"[..], &b""[..]),
+            (b"/k7mfqx/", b"/"),
+            (b"/k7mfqx/list", b"/list"),
+            (b"/k7mfqx?x=1", b"?x=1"),
+            (
+                b"/k7mfqx/upload?name=a%2Fb.epub",
+                b"/upload?name=a%2Fb.epub",
+            ),
+            (b"/K7MFQX/list", b"/list"),
+        ] {
+            assert_eq!(token.strip_path_prefix(path), Some(prefix));
+            assert_eq!(&path[prefix..], rest);
+        }
+        for refused in [
+            &b""[..],
+            b"/",
+            b"//",
+            b"/list",
+            b"/upload?name=book.epub",
+            b"/delete?name=BOOK.EPU&token=k7mfqx",
+            b"/favicon.ico",
+            b"k7mfqx/list",
+            b"/k7mfqy/list",
+            b"/k7mfq/list",
+            b"/k7mfqxx/list",
+            b"/upload/k7mfqx",
+            b"//k7mfqx/list",
+            b"/k7mfqx%2Flist",
+        ] {
+            assert_eq!(token.strip_path_prefix(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_shelf_token_takes_only_bytes_a_url_and_a_reader_can_carry() {
+        assert_eq!(ShelfToken::new(*b"k7mfqx"), Some(ShelfToken::DEMO));
+        for byte in SHELF_TOKEN_ALPHABET {
+            assert!(ShelfToken::new([*byte; ShelfToken::LEN]).is_some());
+        }
+        for bad in [
+            *b"k7mf/x", *b"k7mf?x", *b"k7mf x", *b"k7mfq0", *b"k7mfql", *b"K7mfqx",
+        ] {
+            assert_eq!(ShelfToken::new(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_shelf_token_stays_out_of_debug_output() {
+        extern crate std;
+        let shown = std::format!("{:?}", SyncStatus::Serving([10, 0, 0, 2], ShelfToken::DEMO));
+        assert!(!shown.contains(ShelfToken::DEMO.as_str()), "{shown}");
+    }
+
+    #[test]
     fn emulator_demo_psk_stays_within_the_mintable_alphabet() {
         let bytes = PortalPsk::EMULATOR_DEMO.bytes();
         assert_eq!(bytes.len(), PortalPsk::LEN);
@@ -9625,8 +9754,11 @@ mod tests {
         let state = with_saved_network(ReaderState::boot());
         let state = press(press(state, Button::Previous), Button::Confirm)
             .apply_sync_event(SyncEvent::Connected([192, 168, 0, 233]))
-            .apply_sync_event(SyncEvent::Serving([192, 168, 0, 233]));
-        assert_eq!(state.sync_status, SyncStatus::Serving([192, 168, 0, 233]));
+            .apply_sync_event(SyncEvent::Serving([192, 168, 0, 233], ShelfToken::DEMO));
+        assert_eq!(
+            state.sync_status,
+            SyncStatus::Serving([192, 168, 0, 233], ShelfToken::DEMO)
+        );
         // The screen labels Confirm "done" while serving, so it must exit
         // exactly like Back does (the wifi task defers the reset past any
         // in-flight transfer either way).
@@ -11209,7 +11341,7 @@ mod tests {
         assert_eq!(held.sync_status, SyncStatus::Connecting);
         let state = state.apply_sync_event(SyncEvent::Connected([192, 168, 1, 23]));
         assert_eq!(state.sync_status, SyncStatus::Connected([192, 168, 1, 23]));
-        let state = state.apply_sync_event(SyncEvent::Serving([192, 168, 1, 23]));
+        let state = state.apply_sync_event(SyncEvent::Serving([192, 168, 1, 23], ShelfToken::DEMO));
 
         // The done press returns Home with the entry status restored.
         let state = press(state, Button::Confirm);

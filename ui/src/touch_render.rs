@@ -2560,7 +2560,7 @@ fn render_wireless(
         | UiSyncStatus::Connecting
         | UiSyncStatus::Connected(_)
         | UiSyncStatus::PortalUp(_, _) => "cancel",
-        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(_) => "done",
+        UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => "done",
         UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error(_) => "home",
     };
     draw_header(
@@ -2711,14 +2711,11 @@ fn render_wireless(
                 );
             }
         }
-        UiSyncStatus::Serving(ip) => {
-            let mut buf = [0u8; 56];
-            let mut cursor = 0;
-            push_str(&mut buf, &mut cursor, "visit ");
-            push_ipv4(&mut buf, &mut cursor, ip);
-            push_str(&mut buf, &mut cursor, " to add and remove books");
-            draw_text_centered(fb, body, text_in(&buf, cursor), layout.heading_cx, note_y);
-            let rect = centered_button_rect(layout, btn_y, 200);
+        UiSyncStatus::Serving(ip, token) => {
+            let top = if layout.portrait { 156 } else { 104 };
+            crate::render::draw_shelf_address(fb, layout.heading_cx, top, ip, token);
+            let below = top + crate::render::SHELF_ADDRESS_HEIGHT + 24;
+            let rect = centered_button_rect(layout, below, 200);
             draw_box_button(fb, rect, btn_font, "Done", true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
         }
@@ -4337,7 +4334,7 @@ mod tests {
                 UiSyncStatus::Connecting,
                 UiSyncStatus::Connected([192, 168, 1, 20]),
                 UiSyncStatus::PortalUp(psk, ssid),
-                UiSyncStatus::Serving([192, 168, 1, 20]),
+                UiSyncStatus::Serving([255, 255, 255, 255], app_core::ShelfToken::DEMO),
                 UiSyncStatus::CredentialsSaved,
                 UiSyncStatus::Error("radio failed"),
             ] {

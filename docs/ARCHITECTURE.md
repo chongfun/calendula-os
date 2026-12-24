@@ -221,11 +221,19 @@ position write is retried first). (An earlier
 iteration also exchanged the position with a kosync server here; that
 shipped unused and was removed — the session is purely a book server.)
 
-Once joined, the wifi task serves a shelf page at the device's LAN
-address (the Wireless screen's `Serving` status hands out the URL, with
-Confirm as the done key). The
-page lists the catalog, shows real upload progress, and offers per-book
-removal. Routes: `GET /` serves the page, `GET /list` returns the catalog
+Once joined, the wifi task serves a shelf page at `http://<ip>/<token>`.
+The token (`app_core::ShelfToken`) is minted from the hardware RNG for each
+session, kept in RAM only, and shown on the Wireless screen as a QR code
+with the address in text below it. Every route sits under it. A request
+without it gets a 404 before it can open a card session, reach the install
+journal, or count as browser activity that holds off sleep. The link is
+plain HTTP, so the token keeps out devices that merely share the network,
+not one that can read its traffic. `powercut-selftest` builds use a fixed
+token, because the campaign script cannot read the screen.
+
+The page lists the catalog, shows real upload progress, and offers per-book
+removal. It reads the token from its own address. Routes, all after
+`/<token>`: `GET /` serves the page, `GET /list` returns the catalog
 snapshot shipped with the loan, `POST /upload?name=` streams raw EPUB
 bytes, and `POST /delete?name=` removes a book (card-root entries carry
 `root=1`; uploads always land in /BOOKS). A delete names a book's 8.3 alias
