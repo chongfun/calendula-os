@@ -321,6 +321,15 @@ pub async fn run(
 
                 if !sync_session.active() {
                     let portrait = app_core::is_portrait(request.orientation);
+                    // The Type sheet names the typeface. One pack's name is
+                    // kept.
+                    if request.font_family == display::font::FontFamily::Custom {
+                        storage::book_build::load_font_pack_name(
+                            &mut media.card(),
+                            sd_library,
+                            request.font_pack,
+                        );
+                    }
                     if request.view == AppView::Library {
                         if request.input_model == app_core::UiInputModel::TouchFirst {
                             let rows = app_core::touch_library_visible_rows(portrait);

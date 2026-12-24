@@ -2543,6 +2543,7 @@ fn render_settings(
             alignment: shell.alignment,
             suppress_images: false,
             margins: shell.margins,
+            pack: 0,
         };
         let _ = draw_settings_preview_builtin(fb, bounds, settings);
     } else if total_rows > visible_rows {
@@ -2608,6 +2609,7 @@ pub const fn settings_preview_type(
         alignment: request.alignment,
         suppress_images: false,
         margins: request.margins,
+        pack: request.font_pack,
     }
 }
 
@@ -4713,6 +4715,10 @@ mod tests {
             touch_home_continue: app_core::TouchHomeContinue::OpenGuide,
             #[cfg(feature = "touch-ui")]
             custom_font_available: false,
+            #[cfg(feature = "touch-ui")]
+            font_pack: 0,
+            #[cfg(feature = "touch-ui")]
+            font_pack_count: 0,
             #[cfg(feature = "touch-ui")]
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
@@ -8008,6 +8014,7 @@ mod tests {
                             alignment: shell.alignment,
                             suppress_images: false,
                             margins: shell.margins,
+                            pack: 0,
                         };
                         hline(
                             &mut fb_expected,
@@ -8259,6 +8266,7 @@ mod tests {
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
                     margins: display::font::Margins::Narrow,
+                    pack: 0,
                 };
                 let small_left = display::font::TypeSettings {
                     alignment: display::font::Alignment::Left,
@@ -8305,6 +8313,7 @@ mod tests {
                     alignment: display::font::Alignment::Justified,
                     suppress_images: false,
                     margins: display::font::Margins::Narrow,
+                    pack: 0,
                 };
                 let mut fb_lr = Framebuffer::new();
                 fb_lr.set_frame(FbFrame::Portrait);

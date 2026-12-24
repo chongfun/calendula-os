@@ -3276,6 +3276,7 @@ mod tests {
                                     alignment: display::font::Alignment::Justified,
                                     suppress_images: false,
                                     margins: display::font::Margins::Narrow,
+                                    pack: 0,
                                 })
                             })
                     })
@@ -4235,6 +4236,7 @@ mod tests {
                             alignment: display::font::Alignment::Justified,
                             suppress_images: false,
                             margins: display::font::Margins::Narrow,
+                            pack: 0,
                         };
                         l += 1;
                     }

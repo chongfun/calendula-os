@@ -824,8 +824,8 @@ staged and again when the render arrives, after that render's own window
 loads. It covers what decides that the page is drawn at all (the loaded
 book, its status, the layout, whether the text buffer holds the contents
 list), what sends the draw to the card (the image mode, whether the book has
-images, the font pack and its faces), the resident section's start and
-length, the page's position in its chapter for the counter, the page's
+images, the layout's font pack, its file and its faces), the resident section's
+start and length, the page's position in its chapter for the counter, the page's
 own record with the records, styles, paragraph flags and text of its blocks,
 and whether the preceding block suppresses the page's opening indent.
 A relayout, another book, a section load, or a change to the page itself
@@ -897,7 +897,7 @@ from drifting between device and emulator.
 
 Under `touch-ui`, `app-core` also carries `UiInputModel::{BezelKeys, TouchFirst}`
 (keeping C3 builds on `BezelKeys` with `RenderRequest` at 120 bytes after
-adding `margins`; `touch-ui` builds pack `input_model`,
+adding `margins` and `font_pack`; `touch-ui` builds pack `input_model`,
 `touch_viewport_start`, and five single-byte shell metadata fields
 `touch_return_origin`, `touch_home_continue`, `custom_font_available`,
 `touch_library_in_folder`, and `touch_reading_hub` (`TouchReadingHubCaps`)
@@ -2299,6 +2299,73 @@ SD source size and path-derived hash so boot restore can map saved progress
 back onto the scanned SD catalog instead of trusting a volatile list index.
 The current version 3 also persists the type settings (font size and line
 spacing).
+Version 6 adds the identity of the chosen SD font pack, eight bytes before the
+checksum, so the record is 44 bytes where versions 4 and 5 are 36. An older
+record is still read and names no pack: its custom family means the pack in
+`CUSTOM.FNT`, or the first pack listed. The first save after an upgrade counts
+the older record as the live generation: it goes to the other file and numbers
+on from it, so the old state is there until the new one has landed.
+
+### SD font packs
+
+`/READER/FONTS/` holds up to eight packs, each a `.FNT` file with an 8.3 name
+(`proto::font_pack`). The scan (`reader_cache::files::scan_font_packs`) walks
+the folder for names, eight at a time in name order, and reads only each
+file's 64-byte header, until it has eight packs or runs out of names.
+`ReaderStore` keeps each pack's identity and file name, and the list order is
+file name order. A file that is not a whole pack, a header that counts more
+faces or name bytes than the file holds, and a second copy of a pack are passed
+over. When the card refuses a read, the scan runs once more. If the
+card still will not say what the folder holds, the list stays as it is, so a
+passing fault does not cost the reader their typeface. At boot there is no list
+to keep, so the reader sees Literata if the saved pack was not read.
+`ReaderStore::unlisted_font_pack` then holds the saved identity, and saves go on
+naming it, so the next boot that reads the pack restores it. The hold ends when
+a scan reads the whole folder without finding the pack, or when the reader picks
+another typeface.
+
+`TypeSettings::pack` names the layout's pack by its place in that list, so a
+pack change travels with the layout through a relayout and its rollback. The
+card and the app agree on a pack by identity: the state record stores it, and
+`storage::book_build::typeface_of_record` turns it back into a place at boot.
+A missing identity falls back to Literata and keeps the reader's place. A
+rescan that moves or removes the chosen pack does the same
+(`LibraryEvent::CustomFont { count, kept, list }`). It also marks the pack lost in a
+rollback held by either side (`display::font::LOST_FONT_PACK`), so a relayout
+that fails after the rescan does not go back to the pack now at that place. The
+reader gets the unreadable-book page and Literata, as when the pack is gone.
+Everything else that names a pack by place is settled by the same rescan. A
+page's layout stamp is marked lost, so its number is not reused in the pack that
+took the place. Settings the card has refused follow their pack to its new
+place. The app reopens the current page in Literata at the saved place. It does
+the same for a chapter jump that was queued behind the scan and landed in the
+pack that took the place.
+
+The page owed to the card is saved before the packs are listed again, while its
+number still means something. If the card refuses that save, the refresh stops
+there, the old list stands, and a background slice tries again. After a scan
+that takes the layout's pack, `ReaderStore::layout_pack_lost` holds until the
+next layout is adopted. Page numbers sent in that time are not saved as the
+book's place.
+
+`list` numbers the pack list and moves when a place in it is lost. The states
+the app sends carry the number they were made under (`PersistedAppState::font_list`),
+and so does an open (`StorageCommand::OpenBook::font_list`).
+Storage reads a place from the previous list only if that place kept its pack,
+and as Literata otherwise. An open that names a place that changed hands is set
+in Literata at the saved place, so the state it saves does not name the pack
+that took the place. The event says only what changed since the last scan,
+so it is one of the events the channel must deliver.
+
+One pack's face records are resident. `storage::book_build::adopt_layout`
+reads the layout pack's faces when the layout is set. Until they are resident
+`ReaderStore::custom_font_identity` is zero, so pages measured without the
+pack are not cached under it. When the faces cannot be read, the page is both
+measured and drawn in Literata. They are not asked for again until the layout
+next changes or the device boots, because reading them under a layout in use
+would count its pages again under the page number the reader holds. One pack's
+display name is resident too, read by the display task before it draws Settings
+or the Type sheet.
 
 `COVER.BIN` is an optional cover sidecar for the same cache key. It stores
 a tiny header followed by a 202x303, 1-bit, row-packed bitmap. Only the host

@@ -202,7 +202,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
     });
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { available: false },
+        LibraryEvent::CustomFont {
+            count: 0,
+            kept: 0,
+            list: 0,
+        },
     );
     let no_custom_map = render_and_assert_invariants(&device, "Settings without custom");
     assert!(!no_custom_map.targets().iter().any(|t| matches!(
@@ -215,7 +219,11 @@ fn touch_shell_renders_all_views_through_real_storage_and_propagates_custom_font
 
     device.app = device.app.apply_library_event(
         app_core::ReducerContext::new(1, 4),
-        LibraryEvent::CustomFont { available: true },
+        LibraryEvent::CustomFont {
+            count: 1,
+            kept: 1,
+            list: 0,
+        },
     );
     let custom_map = render_and_assert_invariants(&device, "Settings with custom");
     assert!(custom_map.targets().iter().any(|t| matches!(
@@ -2707,6 +2715,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
         chapter: keep_rebooted.app.chapter,
         target_pages: keep_rebooted.app.page as u16,
         type_settings: med_ts,
+        font_list: 0,
         portrait: app_core::is_portrait(keep_rebooted.app.orientation),
         previous: Some(keep_rebooted.app.persisted()),
         pointer: Some(app_core::PointerSettings::from_persisted(med_ptr)),
@@ -2815,6 +2824,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
         chapter: dev_cf.app.chapter,
         target_pages: dev_cf.app.page as u16,
         type_settings: custom_ts,
+        font_list: 0,
         portrait: app_core::is_portrait(dev_cf.app.orientation),
         previous: Some(dev_cf.app.persisted()),
         pointer: Some(app_core::PointerSettings::from_persisted(custom_pointer)),
@@ -2840,6 +2850,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
         chapter: dev_cf.app.chapter,
         target_pages: dev_cf.app.page as u16,
         type_settings: custom_ts,
+        font_list: 0,
         portrait: app_core::is_portrait(dev_cf.app.orientation),
         previous: Some(dev_cf.app.persisted()),
         pointer: Some(app_core::PointerSettings::from_persisted(custom_pointer)),
@@ -2887,6 +2898,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
         chapter: 0,
         target_pages: 0,
         type_settings: pick_custom_ts,
+        font_list: 0,
         portrait: app_core::is_portrait(dev_pick_cf.app.orientation),
         previous: Some(book_a_ptr),
         pointer: Some(app_core::PointerSettings::from_persisted(pick_custom_ptr)),
@@ -3539,6 +3551,7 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
         chapter: device.app.chapter,
         target_pages: large_page as u16,
         type_settings: medium_settings,
+        font_list: 0,
         portrait,
         previous: Some(device.app.persisted()),
         pointer: Some(app_core::PointerSettings::from_persisted(
@@ -3972,6 +3985,14 @@ fn relayout_unreadable_place_outcome_tries_outgoing_layout_before_error() {
 
 #[test]
 fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() {
+    // A record that owes no place does not hold up the listing. One that owes
+    // a page does, until the card takes it.
+    for global_only in [true, false] {
+        flush_refusal_retires_lost_custom_font_relayout(global_only);
+    }
+}
+
+fn flush_refusal_retires_lost_custom_font_relayout(global_only: bool) {
     use app_core::{touch::UiAction, ReadingOverlay, SettingKey, SettingValue};
     use display::font::{FontFamily, FontSize};
 
@@ -4023,11 +4044,24 @@ fn refresh_catalog_with_flush_refusal_still_retires_lost_custom_font_relayout() 
         &device.store,
         device.app.persisted(),
     ));
+    device.task.pending_progress_global_only = global_only;
     let log_before = device.log.len();
     card.disk.refuse_next_writes(u32::MAX);
     device.send(app_core::StorageCommand::RefreshCatalog);
     device.run_queued();
     card.disk.refuse_next_writes(0);
+    if !global_only {
+        assert!(device
+            .task
+            .type_relayout_place_pending(device.host.type_relayout_request_id));
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+        assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+        assert!(device.task.catalog_refresh.owed);
+        // The next background slice sends the refresh again.
+        device.step_background();
+        assert!(!device.task.catalog_refresh.owed);
+        device.run_queued();
+    }
 
     assert!(!device
         .task

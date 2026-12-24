@@ -9,6 +9,10 @@ pub const FONT_PACK_KERNING_BYTES: usize = 6;
 pub const FONT_PACK_MAX_NAME_BYTES: usize = 63;
 pub const FONT_PACK_DIR: &str = "FONTS";
 pub const FONT_PACK_FILE: &str = "CUSTOM.FNT";
+/// The extension of a pack file in [`FONT_PACK_DIR`], as its 8.3 name has it.
+pub const FONT_PACK_EXTENSION: &str = "FNT";
+/// The most packs the reader lists from one card.
+pub const FONT_PACK_MAX_PACKS: usize = 8;
 pub const FONT_PACK_FACE_REGULAR: u8 = 0;
 pub const FONT_PACK_FACE_ITALIC: u8 = 1;
 pub const FONT_PACK_FACE_BOLD: u8 = 2;
@@ -110,12 +114,20 @@ impl FontPackHeader {
             name_offset: read_u32(input, 36)?,
             data_offset: read_u32(input, 40)?,
         };
+        // The face records and the name are what the reader reads by these
+        // offsets. A header that counts more of either than the file holds
+        // is not a pack.
+        let face_table_end = u64::from(header.face_table_offset)
+            + u64::from(header.face_count) * FONT_PACK_FACE_RECORD_BYTES as u64;
+        let name_end = u64::from(header.name_offset) + u64::from(header.name_len);
         if header.name_len as usize > FONT_PACK_MAX_NAME_BYTES
             || header.face_table_offset < FONT_PACK_HEADER_BYTES as u32
             || header.codepoints_offset < header.face_table_offset
             || header.name_offset < header.codepoints_offset
             || header.data_offset < header.name_offset
             || header.total_len < header.data_offset
+            || u64::from(header.total_len) < face_table_end
+            || u64::from(header.total_len) < name_end
         {
             return Err(FontPackError::BadLength);
         }
@@ -300,6 +312,37 @@ mod tests {
         let mut bytes = header_bytes();
         bytes[0] = b'Y';
         assert_eq!(FontPackHeader::decode(&bytes), Err(FontPackError::BadMagic));
+    }
+
+    /// A header that counts more face records or name bytes than the file
+    /// holds is refused, so the list does not take a file whose faces
+    /// cannot be read.
+    #[test]
+    fn rejects_faces_and_a_name_past_the_end_of_the_file() {
+        // A file that is only a header, with every table at its end.
+        let bare = |faces: u16, name_len: u16| {
+            let mut bytes = header_bytes();
+            bytes[8..12].copy_from_slice(&64u32.to_le_bytes());
+            bytes[20..22].copy_from_slice(&faces.to_le_bytes());
+            bytes[24..26].copy_from_slice(&name_len.to_le_bytes());
+            for at in [28, 32, 36, 40] {
+                bytes[at..at + 4].copy_from_slice(&64u32.to_le_bytes());
+            }
+            FontPackHeader::decode(&bytes)
+        };
+        assert!(bare(0, 0).is_ok(), "nothing counted, nothing missing");
+        assert_eq!(bare(12, 0), Err(FontPackError::BadLength), "faces");
+        assert_eq!(bare(0, 8), Err(FontPackError::BadLength), "name");
+
+        // The face table of a whole pack may run up to the end of the file.
+        let mut bytes = header_bytes();
+        bytes[8..12].copy_from_slice(&4102u32.to_le_bytes());
+        assert!(FontPackHeader::decode(&bytes).is_ok());
+        bytes[20..22].copy_from_slice(&64u16.to_le_bytes());
+        assert_eq!(
+            FontPackHeader::decode(&bytes),
+            Err(FontPackError::BadLength)
+        );
     }
 
     #[test]

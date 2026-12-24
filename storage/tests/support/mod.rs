@@ -1031,6 +1031,202 @@ fn epub_shaped_nav(
     zip(&entries)
 }
 
+/// Prose thick with pairs Literata kerns, in every style. Each paragraph
+/// orders the words differently so the lines break in many places. The
+/// spans split kerned pairs between two pieces of one word, and one word
+/// is too long for a line, so it is measured glyph by glyph.
+pub fn kerned_prose() -> String {
+    const PARAGRAPHS: usize = 90;
+    const WORDS: [&str; 24] = [
+        "AVATAR",
+        "Wave",
+        "Tomato,",
+        "Type",
+        "\u{201C}Yes\u{201D}",
+        "To",
+        "Yvonne.",
+        "Away",
+        "<em>Toward Valley Way,</em>",
+        "<em>Tokyo.</em>",
+        "<em>Wavy Taxes.</em>",
+        "Avery",
+        "<strong>WAVERLY</strong>",
+        "<strong>Typed AWAY.</strong>",
+        "Very",
+        "<em><strong>Tawny Voyages</strong></em>",
+        "Far.",
+        "P. T. Yates,",
+        "LTd.",
+        "\u{2018}Twas Vy\u{2019}s.",
+        "A<span>V</span>A<span>T</span>o",
+        "W<span>a</span>ve",
+        "T<span>y</span>pe",
+        "AWAY",
+    ];
+    const LONG: &str =
+        "AVAVAVAVATOTOTOTOWAWAWAWATYTYTYTYAVAVAVAVATOTOTOTOWAWAWAWATYTYTYTYAVAVAVAVATOTO";
+    let mut out = String::new();
+    for paragraph in 0..PARAGRAPHS {
+        out.push_str("<p>");
+        // A stride coprime to the word count visits every word once.
+        let stride = [5, 7, 11, 13, 17, 19][paragraph % 6];
+        for step in 0..WORDS.len() + paragraph % 9 {
+            out.push_str(WORDS[(paragraph + step * stride) % WORDS.len()]);
+            out.push(' ');
+        }
+        if paragraph % 8 == 3 {
+            out.push_str(LONG);
+        }
+        out.push_str("</p>");
+    }
+    out
+}
+
+/// The built-in Literata faces as a font pack, with their kerning pairs
+/// when `kerned`.
+pub fn literata_pack(name: &str, identity: u64, kerned: bool) -> Vec<u8> {
+    literata_pack_with_pairs(name, identity, kerned, &[])
+}
+
+/// [`literata_pack`], overriding or adding `extra_pairs` `(left, right, adjust_fp)`
+/// in each face's kerning table.
+pub fn literata_pack_with_pairs(
+    name: &str,
+    identity: u64,
+    kerned: bool,
+    extra_pairs: &[(u16, u16, i16)],
+) -> Vec<u8> {
+    use display::font::{FontFamily, FontSize, FontStyle, FontWeight, TypeSettings};
+    use proto::font_pack::{
+        font_pack_codepoint_index, FONT_PACK_FACE_RECORD_BYTES, FONT_PACK_HEADER_BYTES,
+        FONT_PACK_MAGIC, FONT_PACK_VERSION,
+    };
+    let codepoints: Vec<u16> = (0..=u16::MAX)
+        .filter(|codepoint| font_pack_codepoint_index(*codepoint).is_some())
+        .collect();
+    let sizes = [
+        (FontSize::Small, 19u8),
+        (FontSize::Medium, 22),
+        (FontSize::Large, 26),
+    ];
+    let styles = [
+        (FontStyle::Regular, 0u8),
+        (FontStyle::Italic, 1),
+        (FontStyle::Bold, 2),
+        (FontStyle::BoldItalic, 3),
+    ];
+    let face_count = sizes.len() * styles.len();
+    let face_table_offset = FONT_PACK_HEADER_BYTES;
+    let codepoints_offset = face_table_offset + face_count * FONT_PACK_FACE_RECORD_BYTES;
+    let name_offset = codepoints_offset + codepoints.len() * 2;
+    let data_offset = name_offset + name.len();
+
+    let mut faces = Vec::new();
+    let mut data = Vec::new();
+    for (size, size_px) in sizes {
+        for (style, style_code) in styles {
+            let settings = TypeSettings {
+                family: FontFamily::Literata,
+                size,
+                weight: FontWeight::Normal,
+                ..TypeSettings::DEFAULT
+            };
+            let font = ui::reading::body_font(settings, style);
+            let mut metrics = Vec::new();
+            let mut bitmap = Vec::new();
+            for codepoint in &codepoints {
+                let (metric, rows) = font
+                    .glyph(*codepoint)
+                    .or_else(|| font.glyph(b'?' as u16))
+                    .expect("the face draws a question mark");
+                metrics.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+                metrics.extend_from_slice(&metric.len.to_le_bytes());
+                metrics.extend_from_slice(&[
+                    metric.width,
+                    metric.height,
+                    metric.x_offset as u8,
+                    metric.y_offset as u8,
+                ]);
+                metrics.extend_from_slice(&metric.advance_fp.to_le_bytes());
+                bitmap.extend_from_slice(rows);
+            }
+            let mut kerning = Vec::new();
+            let mut pairs = Vec::new();
+            if kerned {
+                for pair in font.kerning {
+                    pairs.push((pair.left, pair.right, pair.adjust_fp));
+                }
+            }
+            for &(left, right, adjust_fp) in extra_pairs {
+                if let Some(existing) = pairs.iter_mut().find(|(l, r, _)| *l == left && *r == right)
+                {
+                    existing.2 = adjust_fp;
+                } else {
+                    pairs.push((left, right, adjust_fp));
+                }
+            }
+            pairs.sort_by_key(|&(left, right, _)| {
+                (
+                    proto::font_pack::font_pack_kerning_index(left).unwrap_or(u8::MAX),
+                    proto::font_pack::font_pack_kerning_index(right).unwrap_or(u8::MAX),
+                )
+            });
+            for (left, right, adjust_fp) in pairs {
+                kerning.extend_from_slice(&left.to_le_bytes());
+                kerning.extend_from_slice(&right.to_le_bytes());
+                kerning.extend_from_slice(&adjust_fp.to_le_bytes());
+            }
+            let metrics_offset = data_offset + data.len();
+            data.extend_from_slice(&metrics);
+            let bitmap_offset = data_offset + data.len();
+            data.extend_from_slice(&bitmap);
+            let kerning_offset = data_offset + data.len();
+            data.extend_from_slice(&kerning);
+
+            let mut record = [0u8; FONT_PACK_FACE_RECORD_BYTES];
+            record[0] = size_px;
+            record[1] = style_code;
+            record[2] = font.line_height;
+            record[3] = font.baseline;
+            for (at, value) in [
+                (8, metrics_offset),
+                (12, codepoints.len()),
+                (16, bitmap_offset),
+                (20, bitmap.len()),
+                (24, kerning_offset),
+                (28, kerning.len() / 6),
+            ] {
+                record[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+            }
+            faces.extend_from_slice(&record);
+        }
+    }
+
+    let total_len = data_offset + data.len();
+    let mut out = vec![0u8; FONT_PACK_HEADER_BYTES];
+    out[0..4].copy_from_slice(FONT_PACK_MAGIC);
+    out[4..6].copy_from_slice(&FONT_PACK_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(&(FONT_PACK_HEADER_BYTES as u16).to_le_bytes());
+    out[8..12].copy_from_slice(&(total_len as u32).to_le_bytes());
+    out[12..20].copy_from_slice(&identity.to_le_bytes());
+    out[20..22].copy_from_slice(&(face_count as u16).to_le_bytes());
+    out[22..24].copy_from_slice(&(codepoints.len() as u16).to_le_bytes());
+    out[24..26].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    out[26..28].copy_from_slice(&0b1111u16.to_le_bytes());
+    out[28..32].copy_from_slice(&(face_table_offset as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&(codepoints_offset as u32).to_le_bytes());
+    out[36..40].copy_from_slice(&(name_offset as u32).to_le_bytes());
+    out[40..44].copy_from_slice(&(data_offset as u32).to_le_bytes());
+    out.extend_from_slice(&faces);
+    for codepoint in &codepoints {
+        out.extend_from_slice(&codepoint.to_le_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), total_len);
+    out
+}
+
 /// A one-chapter EPUB whose chapter body is `body`, for scenarios about how
 /// particular markup is built.
 pub fn epub_with_body(title: &str, body: &str, seed: u32) -> Vec<u8> {
@@ -1467,6 +1663,7 @@ impl Device {
                 chapter,
                 target_pages,
                 type_settings,
+                font_list,
                 portrait,
                 previous,
                 pointer,
@@ -1480,6 +1677,7 @@ impl Device {
                 chapter,
                 target_pages,
                 type_settings,
+                font_list,
                 portrait,
                 previous,
                 pointer,
@@ -1613,7 +1811,7 @@ impl Device {
 
     /// Apply the next queued command. False with nothing queued, or while a
     /// rescan is owed: storage stands down for the pick's second half.
-    fn handle_one(&mut self) -> bool {
+    pub fn handle_one(&mut self) -> bool {
         self.handle_one_with(|_| {})
     }
 
@@ -1683,7 +1881,14 @@ impl Device {
         let events = std::mem::take(&mut self.host.events);
         for event in events {
             self.log.push(event);
+            if let (LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
+                (event, self.open_rollback.as_mut())
+            {
+                rollback.font_packs_rescanned(kept);
+            }
             let before = self.app;
+            let answered =
+                app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
             #[cfg(feature = "touch-ui")]
             let matched_jump = self.open_hold_kind == Some(app_core::OpenHoldKind::JumpChapter)
                 && app_core::open_answered_by(&event, self.opening_book, self.opening_request_tag);
@@ -1865,13 +2070,29 @@ impl Device {
                     continue;
                 }
             }
+            // The app task owes nothing for a font rescan the screen does not
+            // show, not even a save of the typeface it fell back to.
+            if matches!(event, LibraryEvent::CustomFont { .. })
+                && self.app.view != AppView::Settings
+                && !self.app.reading_overlay.is_touch_type_sheet()
+                && (self.opening_book.is_some()
+                    || !app_core::reading_typeface_lost(&before, &self.app))
+            {
+                continue;
+            }
             self.host.library_browse_request = self.app.library_browse.request_id();
             let request_id = self.next_request_id;
             let rolled_back = matches!(
                 event,
                 LibraryEvent::BookOpenFailed { .. } | LibraryEvent::BookOpenUnreadable { .. }
             ) || app_core::jump_recovery_reply(&event);
-            let command = if rolled_back || matched_jump || matched_relayout {
+            let reopen = (answered && self.opening_book.is_none())
+                .then(|| app_core::reopen_after_lost_typeface(&event, &self.app, request_id))
+                .flatten();
+            let before = if reopen.is_some() { self.app } else { before };
+            let command = if reopen.is_some() {
+                reopen
+            } else if rolled_back || matched_jump || matched_relayout {
                 None
             } else {
                 storage_command_for_transition(&before, &self.app, request_id)
@@ -1886,6 +2107,7 @@ impl Device {
             }
             #[cfg(feature = "touch-ui")]
             let save_jump = matched_jump
+                && reopen.is_none()
                 && app_core::jump_landing_progress_owed(jump_origin, &self.app, &event);
             #[cfg(not(feature = "touch-ui"))]
             let save_jump = false;
