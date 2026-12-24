@@ -190,7 +190,8 @@ The X4 Pro (ESP32-S3) firmware lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/build-release.sh x4-pro`), with board-specific wiring isolated in
 `fw-s3/src/board/` (`x4_pro`) and its 1-bit SDMMC transport in
 `fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images and
-runs the touch-first shell described under Features.
+runs the touch-first shell described under Features. It starts the chip's 8 MB
+of PSRAM at boot and checks it, and runs without it when a check fails.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 

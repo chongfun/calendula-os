@@ -9,9 +9,9 @@
 //!
 //! PSRAM shares two pads with the flash the firmware runs from, so a bad start
 //! can take the whole device down. [`start`] refuses a flash chip that would
-//! listen to those pads, and two starts in a row that hang, crash or fail their
-//! check keep PSRAM off until the battery runs down. Callers must work without
-//! it.
+//! listen to those pads, and two failed starts in a row, whether they hang,
+//! crash, find no chip or fail their check, keep PSRAM off until the battery
+//! runs down. Callers must work without it.
 
 #![allow(unsafe_code)] // ROM flash calls and the mapped PSRAM region.
 
@@ -42,8 +42,7 @@ const MAX_UNFINISHED_STARTS: u32 = 2;
 /// A start takes about 20 ms. A hang past this resets the chip.
 const START_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// Checked on each side. Twice the data cache, so the second read of either
-/// region comes from the chip.
+/// How much flash the check hashes, and how much PSRAM it fills and reads back.
 const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
@@ -94,11 +93,10 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
     );
     let (base, bytes) = psram.raw_parts();
     if bytes < CHECK_BYTES {
-        // Nothing is mapped, so nothing will use the shared pads.
-        watchdog.disable();
-        UNFINISHED_STARTS.store(COUNT_TAG, Ordering::Relaxed);
-        esp_println::println!("s3-psram: off, no chip answered");
-        return None;
+        // esp-hal slowed the flash to 20 MHz to ask, and only restores it for a
+        // chip that answers. A restart also restores the flash speed.
+        esp_println::println!("s3-psram: no chip answered, restarting");
+        esp_hal::system::software_reset();
     }
     // SAFETY: esp-hal maps `bytes` at `base` once, for the life of the program,
     // and this function is the only one that hands it out. Any bytes are valid
@@ -106,7 +104,6 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
     let memory = unsafe { core::slice::from_raw_parts_mut(base, bytes) };
     let holds = holds_data(memory);
     let flash_same = flash_hash() == flash_before;
-    watchdog.disable();
     if !holds || !flash_same {
         // Restart rather than go on: flash cannot be trusted while PSRAM has
         // the shared pads.
@@ -117,6 +114,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
         );
         esp_hal::system::software_reset();
     }
+    watchdog.disable();
     UNFINISHED_STARTS.store(COUNT_TAG, Ordering::Relaxed);
     esp_println::println!(
         "s3-psram: {} KB ready in {} us, flash chip {:06x}",
@@ -170,7 +168,23 @@ unsafe fn read_flash_register(status: &mut u32, command: u8) -> i32 {
     }
 }
 
-/// Hash the start of the app's read-only data, read from the flash chip.
+/// Write the data cache back and empty it, so the next reads come from the
+/// chips.
+#[ram]
+fn empty_data_cache() {
+    unsafe extern "C" {
+        fn Cache_WriteBack_All();
+        fn Cache_Invalidate_DCache_All();
+    }
+    // SAFETY: these are ROM functions and this one is in RAM. With interrupts
+    // off, nothing can dirty a line between the two calls.
+    critical_section::with(|_| unsafe {
+        Cache_WriteBack_All();
+        Cache_Invalidate_DCache_All();
+    });
+}
+
+/// Hash the start of the app's read-only data.
 fn flash_hash() -> u32 {
     let start = (&raw const crate::_ESP_APP_DESC).cast::<u32>();
     let mut hash = 0x811C_9DC5_u32;
@@ -185,7 +199,8 @@ fn flash_hash() -> u32 {
 
 /// Whether PSRAM keeps a sample of what is written to it: one word at every
 /// power of two, which a stuck address line would fold together, and
-/// [`CHECK_BYTES`] of mixed bits.
+/// [`CHECK_BYTES`] of mixed bits. Leaves the data cache without the flash that
+/// was in it before.
 fn holds_data(memory: &mut [u8]) -> bool {
     let words = memory.len() / 4;
     let base = memory.as_mut_ptr().cast::<u32>();
@@ -205,6 +220,7 @@ fn holds_data(memory: &mut [u8]) -> bool {
         for at in 0..CHECK_WORDS {
             base.add(at).write_volatile(mixed(at));
         }
+        empty_data_cache();
         far().all(|at| base.add(at).read_volatile() == !mixed(at))
             && (0..CHECK_WORDS).all(|at| base.add(at).read_volatile() == mixed(at))
     }
