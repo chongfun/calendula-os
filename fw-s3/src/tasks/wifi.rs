@@ -31,9 +31,9 @@ use fw_common::mdns::MdnsBuffers;
 use fw_common::wifi_server::{
     exit_after_uploads, mint_portal_psk, mint_shelf_token, park_until_exit,
     persist_frontlight_before_exit, push_network_option, record_ap_hint, send_event,
-    serve_captive_dhcp, serve_captive_dns, serve_onboarding_http, serve_uploads, PortalHttpBuffers,
-    SyncUdpBuffers, UploadServerBuffers, WifiServerHooks, DHCP_UDP_BUF_LEN, DNS_UDP_BUF_LEN,
-    PORTAL_IP, PORTAL_SUBNET_PREFIX, UPLOAD_STAGING_BUF_LEN,
+    serve_captive_dhcp, serve_captive_dns, serve_hotspot, serve_onboarding_http, serve_uploads,
+    PortalHttpBuffers, SyncUdpBuffers, UploadServerBuffers, WifiServerHooks, DHCP_UDP_BUF_LEN,
+    DNS_UDP_BUF_LEN, PORTAL_IP, PORTAL_SUBNET_PREFIX, UPLOAD_STAGING_BUF_LEN,
 };
 use fw_common::{
     StorageCommand, SyncCommand, SyncEvent, STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS,
@@ -104,11 +104,18 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     // the Wireless screen in Error, where Confirm arms another Start, so
     // this loops rather than stranding the screen on a loan that will
     // never arrive.
+    let mut hotspot = false;
     let loan = loop {
         loop {
             match SYNC_COMMANDS.receive().await {
+                // Start also retries a refused loan, so it keeps the kind of
+                // session that was refused.
                 SyncCommand::Start => break,
-                SyncCommand::Exit => {}
+                SyncCommand::StartHotspot => {
+                    hotspot = true;
+                    break;
+                }
+                SyncCommand::Exit => hotspot = false,
             }
         }
 
@@ -161,6 +168,18 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
             park_until_exit(reset_now).await;
         }
     };
+    if hotspot {
+        run_hotspot(
+            spawner,
+            &mut controller,
+            seed,
+            tcp_rx,
+            tcp_tx,
+            http_a,
+            http_b,
+        )
+        .await;
+    }
     let Some(creds) = resolved else {
         run_portal(
             spawner,
@@ -213,7 +232,7 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
         }
         // Start retries the session, Exit resets the device.
         match SYNC_COMMANDS.receive().await {
-            SyncCommand::Start => {}
+            SyncCommand::Start | SyncCommand::StartHotspot => {}
             SyncCommand::Exit => {
                 if persist_frontlight_before_exit().await {
                     reset_now();
@@ -268,24 +287,14 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     unreachable!()
 }
 
-/// The onboarding hotspot: WPA2 AP under a PSK minted for this session
-/// (joined via the QR the Wireless screen renders from it), captive
-/// DHCP + DNS, and the credential form on port 80. Never returns; the
-/// session ends with the reset that `SyncCommand::Exit` triggers.
-#[allow(clippy::too_many_arguments)]
-async fn run_portal(
+/// Bring up the reader's access point: WPA2 under a PSK minted for this
+/// session, and a network of its own at `PORTAL_IP`. Parks until Exit when
+/// the radio refuses.
+async fn raise_hotspot(
     spawner: Spawner,
     controller: &mut WifiController<'static>,
     seed: u64,
-    tcp_rx: &'static mut [u8],
-    tcp_tx: &'static mut [u8],
-    http_a: &'static mut [u8],
-    http_b: &'static mut [u8],
-) -> ! {
-    // Scan while the controller is still unconfigured (scanning is not
-    // supported once it runs AP-only); a failed scan just leaves the
-    // dropdown with the manual-entry option.
-    let options_len = scan_network_options(controller, http_b).await;
+) -> (Stack<'static>, app_core::PortalPsk, app_core::PortalSsid) {
     let rng = Rng::new();
     let psk = mint_portal_psk(|| rng.random());
     let ssid = portal_ssid();
@@ -333,6 +342,89 @@ async fn run_portal(
     // The PSK itself stays off the serial log; the screen is its only
     // channel.
     esp_println::println!("portal: up at 192.168.4.1 as {}", ssid_text);
+    (stack, psk, ssid)
+}
+
+// `http_b` is this scratch, and has to hold what each session puts in it.
+const _: () = assert!(
+    reader_cache::READER_TAIL_SCRATCH >= 2 * DHCP_UDP_BUF_LEN + 1024
+        && reader_cache::READER_TAIL_SCRATCH >= fw_common::mdns::MDNS_BUFFER_BYTES
+);
+
+/// The book shelf on the reader's own hotspot, for places with no usable
+/// network. The saved network is left alone. Ends as `run_portal` does.
+#[allow(clippy::too_many_arguments)]
+async fn run_hotspot(
+    spawner: Spawner,
+    controller: &mut WifiController<'static>,
+    seed: u64,
+    tcp_rx: &'static mut [u8],
+    tcp_tx: &'static mut [u8],
+    http_a: &'static mut [u8],
+    http_b: &'static mut [u8],
+) -> ! {
+    let (stack, psk, ssid) = raise_hotspot(spawner, controller, seed).await;
+    let rng = Rng::new();
+    let token = mint_shelf_token(|| rng.random());
+    SYNC_EVENTS.send(SyncEvent::HotspotUp(psk, ssid)).await;
+
+    // The address servers fit in the buffer the setup page keeps its
+    // network list in, so the heap holds only what a station session does.
+    let (dhcp_rx, rest) = http_b.split_at_mut(DHCP_UDP_BUF_LEN);
+    let (dhcp_tx, rest) = rest.split_at_mut(DHCP_UDP_BUF_LEN);
+    let (dns_rx, dns_tx) = rest.split_at_mut(rest.len() / 2);
+    let buffers = UploadServerBuffers {
+        tcp_rx,
+        tcp_tx,
+        request_buf: http_a,
+        staging: [
+            alloc::vec![0u8; UPLOAD_STAGING_BUF_LEN].leak(),
+            alloc::vec![0u8; UPLOAD_STAGING_BUF_LEN].leak(),
+        ],
+    };
+    let hooks = WifiServerHooks {
+        heap_stats: || (esp_alloc::HEAP.used(), esp_alloc::HEAP.free()),
+    };
+    select(
+        exit_after_uploads(reset_now),
+        serve_hotspot(
+            stack,
+            SyncUdpBuffers {
+                rx: dhcp_rx,
+                tx: dhcp_tx,
+            },
+            SyncUdpBuffers {
+                rx: dns_rx,
+                tx: dns_tx,
+            },
+            buffers,
+            token,
+            hooks,
+        ),
+    )
+    .await;
+    unreachable!()
+}
+
+/// The onboarding hotspot: WPA2 AP under a PSK minted for this session
+/// (joined via the QR the Wireless screen renders from it), captive
+/// DHCP + DNS, and the credential form on port 80. Never returns; the
+/// session ends with the reset that `SyncCommand::Exit` triggers.
+#[allow(clippy::too_many_arguments)]
+async fn run_portal(
+    spawner: Spawner,
+    controller: &mut WifiController<'static>,
+    seed: u64,
+    tcp_rx: &'static mut [u8],
+    tcp_tx: &'static mut [u8],
+    http_a: &'static mut [u8],
+    http_b: &'static mut [u8],
+) -> ! {
+    // Scan while the controller is still unconfigured (scanning is not
+    // supported once it runs AP-only); a failed scan just leaves the
+    // dropdown with the manual-entry option.
+    let options_len = scan_network_options(controller, http_b).await;
+    let (stack, psk, ssid) = raise_hotspot(spawner, controller, seed).await;
     SYNC_EVENTS.send(SyncEvent::PortalUp(psk, ssid)).await;
 
     let dhcp_buffers = SyncUdpBuffers {
@@ -355,7 +447,7 @@ async fn run_portal(
     select(
         park_until_exit(reset_now),
         join3(
-            serve_captive_dhcp(stack, dhcp_buffers),
+            serve_captive_dhcp(stack, dhcp_buffers, || {}),
             serve_captive_dns(stack, dns_buffers),
             serve_onboarding_http(stack, http_buffers),
         ),

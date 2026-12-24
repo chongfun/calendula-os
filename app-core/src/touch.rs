@@ -800,6 +800,8 @@ pub enum UiAction {
     SetFrontlight { brightness: u8, warmth: u8 },
     /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
     StartPortal,
+    /// Serve the shelf on the reader's own hotspot, from `NotConfigured` or `Idle`.
+    StartHotspot,
     /// Begin or confirm forgetting the saved Wi-Fi network.
     ForgetWifi,
 }

@@ -375,6 +375,19 @@ task as a `StoreWifiCredentials` Copy message, land in WIFI.BIN, and the
 next session joins as a station. `proto::captive` holds the sans-IO
 DHCP/DNS/HTTP codecs under host tests; the wifi task only owns sockets.
 
+The same hotspot can carry books. `SyncCommand::StartHotspot`, from the
+Wireless screen's hotspot key, raises it whether or not a network is saved,
+keeps WPA2 and the per-session PSK, and runs the shelf server on it instead
+of the credential form. The network list is not scanned, so its 4 KB buffer
+holds the DHCP and DNS sockets instead. The screen shows the join code until
+the DHCP server confirms a device's address, then the shelf's own code.
+A sign-in sheet cannot choose files, so requests without the token get a note
+that points at the reader's screen. The note does not hold the address: the
+catch-all DNS makes the reader answer for every site, and a page already open
+on the phone could read it. An iPhone drops the network if the
+sheet closes before the phone's check succeeds, so the reader passes the check
+once the sheet has loaded the note.
+
 Embassy is used for cooperative waits: ADC retry delays, button polling, SPI DMA
 transfers, BUSY waits, and sleep windows all yield instead of spinning. The real
 battery win comes after display settle: the power task asks the display task to
