@@ -259,6 +259,19 @@ Reading the list changes nothing. The session clears the catalog and settles
 the journals when the first upload or delete arrives, so a session that was
 only looked at costs the next boot no scan.
 
+The shelf also answers by name, as `calendula.local`. `proto::mdns` holds the
+packets and `fw_common::mdns` the socket, which runs in the 4 KB HTTP buffer
+only the setup portal needs, so it takes nothing from the radio heap. Before
+the address is drawn the reader asks three times, over three quarters of a
+second, whether another device uses the name. If one does, it takes
+`calendula-` and the end of its MAC, as in the hotspot's name. It answers
+questions about an IPv6 address by saying there is none, so a phone does not
+wait for one, and stays quiet when the question lists the answer already. A
+send that cannot finish is dropped, because the network stack would otherwise
+hold every later reply behind it. The QR code keeps the IP address, because some phones and networks do
+not look `.local` names up, and a network that refuses the multicast group
+costs the session only its name.
+
 Bytes stream into `/READER/UPLOAD` under an opaque name with no long name,
 so nothing enters the library namespace until the file is complete and an
 interrupted upload leaves only a scratch file. Installing it is a

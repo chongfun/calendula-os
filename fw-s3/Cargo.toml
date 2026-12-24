@@ -47,7 +47,7 @@ esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal.git", rev = 
 esp-rtos = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc"] }
 esp-radio = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "wifi", "unstable"] }
 esp-alloc = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3"] }
-embassy-net = { version = "0.9.1", features = ["proto-ipv4", "tcp", "udp", "dns", "dhcpv4", "medium-ethernet"] }
+embassy-net = { version = "0.9.1", features = ["proto-ipv4", "tcp", "udp", "dns", "dhcpv4", "medium-ethernet", "multicast"] }
 esp-println = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section"] }
 esp-backtrace = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "println"] }
 embassy-executor = "0.10.0"
