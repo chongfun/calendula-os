@@ -100,7 +100,7 @@ flowchart TD
 - Power requests display sleep through `display_task`; it never touches SPI.
 - Hardware assumptions live in one of two places:
   - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) and `fw-s3/src/board/sticky.rs` for S3 boards.
-  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `probe`).
+  - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `ssd2677`, `sticky`, `probe`).
 
 ## Workspace
 
@@ -644,6 +644,15 @@ where the UC8279 runs it as a fast update. The UC8179 sequence matches the
 reference driver's recorded trace and has not run on a UC8179 unit.
 `fw_s3::epd_probe::active_driver_token` logs the matching driver token to
 `READER/PROBE.TXT`.
+
+The reTerminal Sticky has a question of its own, SSD1677 or SSD2677, and
+`display::epd::sticky` answers it apart from the probe above. An SSD2677 has to
+answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
+`BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
+agree. Anything else names no controller, and the panel must stay untouched.
+`display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
+decides when a refresh needs a new init or has to be a full one. No firmware uses
+either module yet, and neither has run on a Sticky.
 
 A live probe costs ~70 ms on the X4 and ~200 ms on the X3, whose UC8279d is not
 bench-proven to answer the short reset pulse and so retries a missed screening
