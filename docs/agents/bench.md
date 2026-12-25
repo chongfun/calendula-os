@@ -212,15 +212,33 @@ does nothing, rather than quietly running the default under the wrong name.
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
 | `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
 | `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
+| `touch-report` | reTerminal Sticky only. Cuts the touch rail ten times, then logs every touch report for ten minutes (see below). `bench.py` has no suite for it | Nothing, but somebody has to touch the screen |
 
 A `deep-sleep` build logs one `bench: sticky sleep` line per boot, once the first
 frame is drawn. It has the cycle, the reset and wake reasons, the first refresh,
 whether PSRAM started and how many starts it left unfinished. `holds_ok` means
 the boot found the holds that sleep sets and nothing else, and that every pad
-reads its level afterward. The first bad boot ends the run with
+reads its level afterward. `touch_addr` is the address of the touch controller,
+which has to be running by then, and is 0x00 if it is not. The first bad boot ends the run with
 `result=cycle-failed`. The count restarts at any boot that is not a wake. The
 console is a UART bridge, so the port stays open while the chip sleeps, and
 `esptool` can reach it at any time.
+
+A `touch-report` build first cuts the touch rail and starts the controller again,
+ten times. Each cycle logs one `bench: sticky touch rail` line with the address,
+the time it took, and how many reads of the gauge and the SHT40 failed meanwhile.
+After that the reader stays awake and draws nothing by itself. Every report gets a
+line with its raw, panel and logical points, the orientation, the gesture and the
+action:
+
+```
+bench: touch report=contact n=1 raw=240,400 panel=400,239 logical=240,399 orient=PortraitButtonsLeft gesture=none action=None
+bench: touch report=lift gesture=tap action=Some(OpenView(Library))
+```
+
+Every Sticky bench build also logs a `bench: sticky touch polls=` line about once
+a minute with its counts of contacts, lifts and errors. `contacts=0` after a long
+run that nobody touched means that the panel's refreshes did not cause any.
 
 On the reTerminal Sticky, a `storage-cache` build also times the card itself
 while the first frame is drawn. It logs one `bench: sticky card` line for each
