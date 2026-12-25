@@ -193,9 +193,12 @@ impl IdBus<'_> {
         Some(self.read_register(ssd1677::CMD_READ_TEMPERATURE))
     }
 
-    /// Wait for an SSD1677 to finish, which it shows by dropping `BUSY`.
+    /// Wait for an SSD1677 to finish, which it shows by dropping `BUSY`. The
+    /// driver gives `BUSY` the same time to rise before it trusts a low level.
     fn wait_busy_low(&self) -> Option<()> {
-        self.delay.delay_micros(10);
+        block_for(Duration::from_millis(
+            StickyController::Ssd1677.busy_grace_ms(),
+        ));
         let start = Instant::now();
         while self.lines.busy.is_high() {
             if start.elapsed() > BUSY_LIMIT {
