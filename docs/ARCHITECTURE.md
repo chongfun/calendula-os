@@ -829,9 +829,9 @@ next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
 faces, and logs over UART0 because its USB port is a UART bridge. The panel and
-the card are stand-ins for now (`sticky::media`). Boot reads the panel
-controller's ID and logs it, and nothing draws. There is no touch, and the board
-refuses deep sleep.
+the card are stand-ins for now (`sticky::media`). Boot logs what tells the two
+panel controllers apart (`sticky::panel_id`), and nothing draws. There is no
+touch, and the board refuses deep sleep.
 
 ### Staging the next page
 

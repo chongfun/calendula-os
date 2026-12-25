@@ -1,16 +1,23 @@
-//! The panel controller's answer to command `0x70`, read before SPI claims the
-//! bus. A Sticky carries an SSD1677 or an SSD2677, and an SSD2677 is known to
-//! answer `07 01 01`. This only reports the bytes. It sends no other command,
-//! since a wrong one can mark the glass.
+//! What tells the panel's controller apart, read before SPI claims the bus. A
+//! Sticky carries an SSD2677, known to answer `0x70` with `07 01 01`, or an
+//! SSD1677. This reports what it reads and names neither. It sends the two read
+//! commands and no other, since a wrong one can mark the glass.
 
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Flex, InputConfig, OutputConfig, Pull};
 
 const CMD_READ_ID: u8 = 0x70;
 const ID_BYTES: usize = 3;
+/// First byte an SSD2677 answers.
+const SSD2677_ID: u8 = 0x07;
+/// "Status Bit Read" in the SSD1677 datasheet. Not sent to an SSD2677, where its
+/// meaning is not known.
+const CMD_READ_STATUS: u8 = 0x2F;
 /// Reset times from Seeed's panel driver.
 const RESET_LOW_MS: u32 = 20;
 const RESET_SETTLE_MS: u32 = 10;
+/// Wait after the ID read, before sampling BUSY.
+const BUSY_SETTLE_MS: u32 = 30;
 /// Half a bit period at about 500 kHz.
 const CLOCK_HALF_PERIOD_US: u32 = 1;
 
@@ -26,48 +33,49 @@ pub struct PanelLines<'d> {
     pub busy: Flex<'d>,
 }
 
-/// Two reads of the same length, one with the panel selected and one without.
-/// The second is what the data line reads when nobody drives it.
+/// What one pass read, after its own reset.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbePass {
+    /// The reply to `0x70`, read with the data line pulled up.
+    pub id: [u8; ID_BYTES],
+    /// `BUSY` at rest, read with the line pulled up.
+    pub busy_high: bool,
+    /// The reply to `0x2F`, unless `id` already names an SSD2677.
+    pub status: Option<u8>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PanelId {
-    pub selected: [u8; ID_BYTES],
-    pub deselected: [u8; ID_BYTES],
-    /// BUSY after reset. The two controllers idle at opposite levels.
-    pub busy_high: bool,
+    pub passes: [ProbePass; 2],
 }
 
 impl PanelId {
-    /// The bytes, when they differ from an idle line. A controller that answers
-    /// with the idle level looks the same as one that does not answer.
-    pub fn answer(&self) -> Option<[u8; ID_BYTES]> {
-        (self.selected != self.deselected).then_some(self.selected)
-    }
-
     /// The controller part of `READER/PROBE.TXT`.
     pub fn write_report(&self, out: &mut impl core::fmt::Write) {
-        let _ = writeln!(out, "id 0x70:    {:02X?}", self.answer());
-        let _ = writeln!(out, "selected:   {:02X?}", self.selected);
-        let _ = writeln!(out, "deselected: {:02X?}", self.deselected);
-        let _ = writeln!(out, "busy high:  {}", self.busy_high);
+        for (index, pass) in self.passes.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "pass {}: id={:02X?} busy_high={} status={:02X?}",
+                index + 1,
+                pass.id,
+                pass.busy_high,
+                pass.status,
+            );
+        }
     }
 }
 
-/// Reset the controller and read its ID. The lines come back as they must be
-/// for SPI to take over: inputs, with CS pulled up and reset still driven high.
+/// Read what tells the two controllers apart, twice. The lines come back as they
+/// must be for SPI to take over: inputs, with CS pulled up and reset still driven
+/// high.
 pub fn read(lines: PanelLines<'_>) -> PanelId {
     let mut bus = IdBus {
         lines,
         delay: Delay::new(),
     };
     bus.configure();
-    bus.reset();
-    let busy_high = bus.lines.busy.is_high();
-    let selected = bus.read_id(true);
-    let deselected = bus.read_id(false);
     PanelId {
-        selected,
-        deselected,
-        busy_high,
+        passes: core::array::from_fn(|_| bus.pass()),
     }
 }
 
@@ -94,13 +102,10 @@ impl IdBus<'_> {
             pin.apply_output_config(&OutputConfig::default());
             pin.set_output_enable(true);
         }
-        // Weaker than any pull-up on the board, and it settles a floating line.
-        lines
-            .sda
-            .apply_input_config(&InputConfig::default().with_pull(Pull::Down));
-        lines.sda.set_input_enable(true);
-        lines.busy.apply_input_config(&InputConfig::default());
-        lines.busy.set_input_enable(true);
+        for pin in [&mut lines.sda, &mut lines.busy] {
+            pin.apply_input_config(&InputConfig::default().with_pull(Pull::Up));
+            pin.set_input_enable(true);
+        }
     }
 
     fn reset(&mut self) {
@@ -110,19 +115,35 @@ impl IdBus<'_> {
         self.delay.delay_millis(RESET_SETTLE_MS);
     }
 
-    fn read_id(&mut self, select: bool) -> [u8; ID_BYTES] {
+    fn pass(&mut self) -> ProbePass {
+        self.reset();
+        let id = self.read_register(CMD_READ_ID);
+        self.delay.delay_millis(BUSY_SETTLE_MS);
+        let busy_high = self.lines.busy.is_high();
+        let status = (id[0] != SSD2677_ID).then(|| {
+            let [status] = self.read_register(CMD_READ_STATUS);
+            status
+        });
+        ProbePass {
+            id,
+            busy_high,
+            status,
+        }
+    }
+
+    fn read_register<const N: usize>(&mut self, command: u8) -> [u8; N] {
         self.lines.sda.set_output_enable(true);
         self.lines.dc.set_low();
-        self.lines.cs.set_level((!select).into());
+        self.lines.cs.set_low();
         self.clock_delay();
-        self.write_byte(CMD_READ_ID);
+        self.write_byte(command);
 
         self.lines.dc.set_high();
         self.lines.sda.set_output_enable(false);
         self.clock_delay();
-        let id = core::array::from_fn(|_| self.read_byte());
+        let reply = core::array::from_fn(|_| self.read_byte());
         self.lines.cs.set_high();
-        id
+        reply
     }
 
     fn write_byte(&mut self, byte: u8) {

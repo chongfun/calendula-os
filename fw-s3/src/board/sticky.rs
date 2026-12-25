@@ -248,13 +248,15 @@ impl BoardBoot {
             rst: Flex::new(pins.rst),
             busy: Flex::new(pins.busy),
         });
-        esp_println::println!(
-            "s3-boot: panel id 0x70 selected={:02X?} deselected={:02X?} answered={} busy_high={}",
-            id.selected,
-            id.deselected,
-            id.answer().is_some(),
-            id.busy_high,
-        );
+        for (index, pass) in id.passes.iter().enumerate() {
+            esp_println::println!(
+                "s3-boot: panel probe pass={} id_0x70={:02X?} busy_high={} status_0x2f={:02X?}",
+                index + 1,
+                pass.id,
+                pass.busy_high,
+                pass.status,
+            );
+        }
         (media::StickyMedia::new(), id)
     }
 
