@@ -19,8 +19,8 @@ pub enum PadSleep {
     Off,
     /// The HAL holds the pad with a pull-up and wakes the chip when it goes low.
     WakeKey,
-    /// The pad stays an input without a hold, because the board pulls it to a
-    /// level or drives it.
+    /// The pad stays an input without a hold. Use this only for a line that the
+    /// board itself pulls to a level or drives.
     Input,
 }
 
@@ -31,7 +31,10 @@ use PadSleep::{Held, Input, Off, WakeKey};
 /// within microseconds. A line left high would feed the part behind it through
 /// its protection diodes.
 pub const SLEEP_PADS: [(u8, PadSleep); 33] = [
-    // The power latch. On battery the board goes dark if either pad drops.
+    // The power latch. It is a flip-flop that copies GPIO45 when GPIO46 rises
+    // and keeps its output otherwise, so a pad that drops does not cut the power.
+    // Only a rise of GPIO46 while GPIO45 is low does. Both stay high through the
+    // sleep, and GPIO45 comes first.
     (45, Held(High)),
     (46, Held(High)),
     // The panel rail. The glass keeps its image without power, and the panel is
@@ -61,23 +64,27 @@ pub const SLEEP_PADS: [(u8, PadSleep); 33] = [
     (12, Off),
     (18, Off),
     (20, Off),
+    // The card detect switch, which a card holds at ground. The board has no
+    // pull-up on it, and the chip's own would leak through the switch for the
+    // whole sleep. A boot turns that pull-up on again before it reads the pad.
+    (11, Off),
     // The touch bus and interrupt, which are pulled up to the touch rail.
     (2, Off),
     (3, Off),
     (21, Off),
     // The charger's status is open drain, and nothing reads it during sleep.
     (40, Off),
-    // UART0 goes to a USB bridge that has no power on battery. An idle transmit
-    // line is high and would feed it.
+    // UART0 goes to a USB bridge. On battery its I/O supply stays on and its
+    // core has no power. Nothing can use the console during sleep, so neither
+    // side has to drive the lines.
     (43, Off),
     (44, Off),
     // The OK key has a pull-up on the board and wakes the chip.
     (4, WakeKey),
-    // The other keys, the card detect switch and the interrupt line of the gauge
-    // and the motion sensor. None of them wakes the chip.
+    // The other keys, and the interrupt line of the gauge and the motion sensor.
+    // None of them wakes the chip.
     (5, Input),
     (6, Input),
-    (11, Input),
     (7, Input),
     // High while USB is connected.
     (9, Input),
@@ -175,9 +182,24 @@ mod tests {
     }
 
     #[test]
+    fn a_card_in_the_slot_draws_nothing_through_the_detect_pad() {
+        assert_eq!(pad_sleep(11), Some(Off));
+        assert_ne!(held_pads().rtc & (1 << 11), 0);
+    }
+
+    #[test]
+    fn a_lookup_returns_the_row_of_its_own_pad() {
+        for &(gpio, sleep) in &SLEEP_PADS {
+            assert_eq!(pad_sleep(gpio), Some(sleep), "GPIO{gpio}");
+        }
+        // A flash pad has no row.
+        assert_eq!(pad_sleep(26), None);
+    }
+
+    #[test]
     fn the_boot_strap_and_the_keys_are_not_held() {
         let held = held_pads();
-        for gpio in [0, 1, 4, 5, 6, 9, 11] {
+        for gpio in [0, 1, 4, 5, 6, 7, 9] {
             assert_eq!(held.rtc & (1 << gpio), 0, "GPIO{gpio}");
         }
     }
@@ -192,8 +214,8 @@ mod tests {
     #[test]
     fn held_pads_match_the_register_layout() {
         let held = held_pads();
-        // GPIO 2, 3, 8, 10, and 12 to 21.
-        assert_eq!(held.rtc, 0x003F_F50C);
+        // GPIO 2, 3, 8, and 10 to 21.
+        assert_eq!(held.rtc, 0x003F_FD0C);
         // GPIO 38, 39, 41, 42, and 45 to 48.
         assert_eq!(held.digital, 0x0F36_0000);
     }

@@ -91,7 +91,8 @@ const EPD_RST_PIN: u8 = 17;
 const EPD_BUSY_PIN: u8 = 18;
 const EPD_POWER_PIN: u8 = 47;
 const SD_CS_PIN: u8 = 8;
-/// Low while a card is in the slot.
+/// Low while a card is in the slot. The only pull-up is the chip's own, which
+/// [`early_boot`] turns on.
 const SD_DETECT_PIN: u8 = 11;
 const SD_POWER_PIN: u8 = 10;
 /// How long Seeed's firmware gives the panel and card rails to settle.
@@ -123,14 +124,22 @@ fn spi_config(hz: u32) -> SpiConfig {
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
 const I2C_SDA_PIN: u8 = 1;
+/// Interrupt line of the gauge and the motion sensor. Nothing here reads it.
+const SENSOR_INT_PIN: u8 = 7;
 
 // --- Touch, microphone and buzzer, all unused ---
 
 const TOUCH_RST_PIN: u8 = 41;
 const TOUCH_POWER_PIN: u8 = 42;
 const MIC_CLOCK_PIN: u8 = 19;
+const MIC_DATA_PIN: u8 = 20;
 const MIC_POWER_PIN: u8 = 38;
 const BUZZER_PIN: u8 = 48;
+
+// --- UART0, the console, through a CH343P USB bridge ---
+
+const UART0_TX_PIN: u8 = 43;
+const UART0_RX_PIN: u8 = 44;
 
 // --- Active-low keys with 10K pull-ups on the board ---
 
@@ -390,9 +399,12 @@ impl WakePins {
 #[derive(Debug)]
 pub struct SleepPrepareError;
 
-/// Arms the OK key as the wake source, then cuts the rails and holds the pads.
-/// Only the first step can fail, so a refused sleep leaves every rail on. The
-/// display task has put the panel to sleep and is parked, so the bus is idle.
+/// Asks for a wake on the OK key, then cuts the rails and holds the pads. The
+/// request is the only step that can fail and return, so it runs first, and a
+/// refused sleep leaves every rail on. esp-hal arms the key itself inside
+/// `sleep_deep`, after the rails are off. From there it sleeps or panics, and the
+/// panic handler resets into [`pads::reconcile`], which turns the rails on again.
+/// The display task has put the panel to sleep and is parked, so the bus is idle.
 pub fn prepare_deep_sleep(wake: &mut WakePins) -> Result<(), SleepPrepareError> {
     if let Err(err) = wake
         .ok
