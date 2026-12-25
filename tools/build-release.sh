@@ -162,11 +162,14 @@ fi
 ls -la "${artifacts[@]}"
 echo
 echo "Flash paths (see docs/FLASHING.md):"
-echo "  Calendula SD update: copy $IN_APP_SD_IMAGE to the SD card root, then reboot."
 if [[ "$DEVICE" == "sticky" ]]; then
   echo "  Over USB          : write only the app slots and otadata; see docs/FLASHING.md."
+  echo "  Card update       : copy $IN_APP_SD_IMAGE to the SD card root, then reboot. This needs CalendulaOS"
+  echo "                      in app0. A unit that keeps the stock firmware there updates over USB."
   exit 0
-elif [[ "$DEVICE" == "x4-pro" ]]; then
+fi
+echo "  Calendula SD update: copy $IN_APP_SD_IMAGE to the SD card root, then reboot."
+if [[ "$DEVICE" == "x4-pro" ]]; then
   echo "  Stock/OEM artifact : $STOCK_SD_ARTIFACT (same app image; unlocked S3 install uses esptool below)"
 else
   echo "  Stock/OEM updater : copy $STOCK_SD_ARTIFACT as $STOCK_SD_CARD_NAME to the SD card root, then power"

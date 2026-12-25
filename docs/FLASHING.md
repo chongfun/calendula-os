@@ -229,8 +229,8 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-Support is in progress. The panel has been tested on a device. Reading the card,
-and updating from `FWUPDSTK.BIN` on it, have not.
+Support is in progress. The panel and the card have been tested on a device.
+Updating from `FWUPDSTK.BIN` on the card has not.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
@@ -248,6 +248,11 @@ With `otadata` erased the bootloader starts `app0`. That replaces the stock
 firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in
 `otadata` instead. The stock bootloader rolls back to the other slot when an image
 resets before it marks itself valid.
+
+An update from `FWUPDSTK.BIN` on the card needs CalendulaOS in `app0`. The
+updater writes `app1` and keeps `app0` as the copy to fall back to, so it refuses
+when `app0` holds other firmware. A unit that keeps the stock firmware in `app0`
+updates over USB.
 
 The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
 and `EN`. A serial monitor that sets one of them without the other resets the
