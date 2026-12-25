@@ -4,23 +4,30 @@ use super::Framebuffer;
 
 /// A second frame whose black pixels are the first one's gray pixels.
 ///
-/// The ESP32-C3 boards have no room for one and place their frames by exact
-/// size, so there this is empty and [`crate::gray`] is never linked.
+/// Empty on the ESP32-C3 boards, which have no room for one, and in a `one-bit`
+/// build. [`crate::gray`] is then never linked.
 pub(super) struct GrayLayer {
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
     plane: Option<&'static mut Framebuffer>,
     /// Something gray was drawn since the last clear. While false the plane
     /// may hold anything.
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
     used: bool,
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(not(any(target_arch = "riscv32", feature = "one-bit")))]
 impl GrayLayer {
     pub(super) const NONE: Self = Self {
         plane: None,
         used: false,
     };
+
+    fn attach(&mut self, plane: &'static mut Framebuffer) {
+        *self = Self {
+            plane: Some(plane),
+            used: false,
+        };
+    }
 
     fn attached(&self) -> bool {
         self.plane.is_some()
@@ -56,9 +63,11 @@ impl GrayLayer {
     }
 }
 
-#[cfg(target_arch = "riscv32")]
+#[cfg(any(target_arch = "riscv32", feature = "one-bit"))]
 impl GrayLayer {
     pub(super) const NONE: Self = Self {};
+
+    fn attach(&mut self, _plane: &'static mut Framebuffer) {}
 
     fn attached(&self) -> bool {
         false
@@ -83,13 +92,10 @@ impl GrayLayer {
 
 impl Framebuffer {
     /// Let this frame hold gray, in `plane`. Frames copied into each other
-    /// should both have a layer or both have none.
-    #[cfg(not(target_arch = "riscv32"))]
+    /// should both have a layer or both have none. Does nothing on a build
+    /// whose layer is empty.
     pub fn attach_gray(&mut self, plane: &'static mut Framebuffer) {
-        self.gray = GrayLayer {
-            plane: Some(plane),
-            used: false,
-        };
+        self.gray.attach(plane);
     }
 
     /// Whether [`Self::blit_gray`] draws anything here.
