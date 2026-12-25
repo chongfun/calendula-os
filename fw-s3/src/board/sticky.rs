@@ -25,6 +25,7 @@ use fw_common::board::{
 };
 use hal_ext::bq27220::Bq27220;
 use static_cell::{ConstStaticCell, StaticCell};
+use storage::shared_spi::SlotWatch;
 
 use super::clock::BoardClock;
 
@@ -110,6 +111,8 @@ static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; 4092]>> =
 
 /// The card session and the input task both read the slot's switch.
 static CARD_DETECT: StaticCell<Input<'static>> = StaticCell::new();
+/// What the input task has seen of the slot, for the card sessions.
+static CARD_SLOT: SlotWatch = SlotWatch::new();
 
 /// SPI2 at `hz`. The panel and the card use the same mode and differ in clock.
 fn spi_config(hz: u32) -> SpiConfig {
@@ -580,6 +583,7 @@ impl InputRuntime {
 
     pub async fn poll_telemetry(&mut self, last_battery: Option<(u16, u8)>) -> Option<(u16, u8)> {
         let levels = self.power.sample();
+        CARD_SLOT.note(levels.card_present);
         if self.last_power != Some(levels) {
             self.last_power = Some(levels);
             esp_println::println!(

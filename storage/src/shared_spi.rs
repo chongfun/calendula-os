@@ -5,9 +5,12 @@
 //! panel can only be reached through [`SpiCard::lend_panel`]. A board supplies
 //! its pins and its SPI peripheral through [`SharedSpi`].
 
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
 use embedded_hal::delay::DelayNs;
 use embedded_hal::spi::{ErrorKind, ErrorType, Operation, SpiBus, SpiDevice};
 use embedded_sdmmc::embedded_sdmmc_types::sdcard::CardType;
+use embedded_sdmmc::sdcard::spi::AcquireOpts;
 use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx, SdCard, SdCardError};
 
 use crate::card::{SessionError, StorageTransport};
@@ -19,6 +22,82 @@ pub const IDENTIFY_HZ: u32 = 400_000;
 const WAKE_BYTES: usize = 10;
 /// A card lets go of its data line within 8 clocks of being deselected.
 const IDLE_BYTES: usize = 2;
+/// The most bytes one identification may clock, which take 1.5 s at
+/// [`IDENTIFY_HZ`]. The specification gives a card one second to get ready after
+/// CMD0, and a card that misses the first two CMD0 has used 0.4 s before that.
+const IDENTIFY_BYTES: usize = 75_000;
+/// Ends a multi-block write.
+const STOP_WRITING: u8 = 0xFD;
+const COMMAND_BYTES: usize = 6;
+
+/// The slot is empty once this many samples in a row say so. The switch has no
+/// filter, so a bounce with the card seated can read as an empty slot.
+const EMPTY_SAMPLES: u32 = 5;
+const EMPTY_SAMPLE_GAP_US: u32 = 250;
+
+/// What a task that polls the slot's switch has seen. A session only looks at
+/// the switch while it talks to the card, so without this it would miss a card
+/// that was swapped in between.
+///
+/// One task calls [`note`](Self::note), and the bus reads the result.
+pub struct SlotWatch {
+    empty_polls: AtomicU8,
+    seated_polls: AtomicU8,
+    times_emptied: AtomicU32,
+}
+
+impl SlotWatch {
+    /// Polls in a row that make the slot empty.
+    const EMPTY_POLLS: u8 = 2;
+    /// Polls in a row after which a new card is all the way in. At the input
+    /// task's 15 ms they take 300 ms.
+    const SEATED_POLLS: u8 = 20;
+
+    /// A card that is in the slot at boot counts as seated.
+    pub const fn new() -> Self {
+        Self {
+            empty_polls: AtomicU8::new(0),
+            seated_polls: AtomicU8::new(Self::SEATED_POLLS),
+            times_emptied: AtomicU32::new(0),
+        }
+    }
+
+    pub fn note(&self, present: bool) {
+        // Only the polling task writes these, so a load and a store are enough.
+        if present {
+            self.empty_polls.store(0, Ordering::Relaxed);
+            let seated = self.seated_polls.load(Ordering::Relaxed);
+            self.seated_polls
+                .store((seated + 1).min(Self::SEATED_POLLS), Ordering::Relaxed);
+            return;
+        }
+        let empty = self.empty_polls.load(Ordering::Relaxed);
+        if empty == Self::EMPTY_POLLS {
+            return;
+        }
+        self.empty_polls.store(empty + 1, Ordering::Relaxed);
+        if empty + 1 == Self::EMPTY_POLLS {
+            self.seated_polls.store(0, Ordering::Relaxed);
+            let times = self.times_emptied.load(Ordering::Relaxed);
+            self.times_emptied
+                .store(times.wrapping_add(1), Ordering::Release);
+        }
+    }
+
+    fn times_emptied(&self) -> u32 {
+        self.times_emptied.load(Ordering::Acquire)
+    }
+
+    fn card_is_seated(&self) -> bool {
+        self.seated_polls.load(Ordering::Relaxed) == Self::SEATED_POLLS
+    }
+}
+
+impl Default for SlotWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// What a board supplies: the SPI peripheral, both chip selects, and the slot's
 /// card-detect switch.
@@ -36,8 +115,10 @@ pub trait SharedSpi: Sized {
     fn deselect_panel(&mut self);
     fn select_card(&mut self);
     fn deselect_card(&mut self);
-    /// Whether the slot holds a card right now.
+    /// What the slot's switch reads right now, bounces included.
     fn card_present(&self) -> bool;
+    /// What the task that polls the same switch has seen.
+    fn slot_watch(&self) -> &SlotWatch;
     fn delay(&self) -> Self::Delay;
 
     /// Call the unsafe [`SdCard::mark_card_as_init`], since this crate allows no
@@ -52,10 +133,20 @@ pub struct SharedBus<B> {
     /// The card an earlier session identified, which needs no identification
     /// while it stays powered and in the slot.
     identified: Option<CardType>,
-    /// Set when the slot is seen empty during a session. The rest of that
-    /// session is refused even if a card comes back, because that card has not
-    /// been identified.
+    /// Set when the card in the slot could not be identified. It gets no more
+    /// traffic until the slot has been empty, so a bad card costs one wait and
+    /// not one for each session.
+    refused: bool,
+    /// Set when the slot is found to have been empty during a session. The rest
+    /// of that session is refused even if a card comes back, because that card
+    /// has not been identified.
     removed: bool,
+    /// The [`SlotWatch`] count this bus has acted on.
+    times_emptied: u32,
+    /// The bytes left for the identification under way.
+    identify_bytes: Option<usize>,
+    /// Whether the SPI peripheral failed during the identification under way.
+    bus_failed: bool,
     /// Whether a session has moved the bus off the panel's clock.
     taken: bool,
     /// Whether the empty slot has been logged since the last card.
@@ -66,9 +157,13 @@ impl<B: SharedSpi> SharedBus<B> {
     /// Take over a bus that runs at the panel's clock with nothing selected.
     pub fn new(board: B) -> Self {
         Self {
+            times_emptied: board.slot_watch().times_emptied(),
             board,
             identified: None,
+            refused: false,
             removed: false,
+            identify_bytes: None,
+            bus_failed: false,
             taken: false,
             logged_empty: false,
         }
@@ -82,14 +177,112 @@ impl<B: SharedSpi> SharedBus<B> {
         &mut self.board
     }
 
+    /// Identify a card that no session has met yet. The panel shares the bus, and
+    /// a card leaves it alone only once it is in SPI mode, so call this before a
+    /// refresh. A card that is known or refused gets no traffic.
+    pub fn identify_new_card(&mut self) {
+        if self.was_emptied() {
+            self.forget_card();
+        }
+        let is_new = self.identified.is_none() && !self.refused;
+        if is_new && self.board.card_present() && self.board.slot_watch().card_is_seated() {
+            // A failure is logged and remembered, and the refresh goes on.
+            let _ = self.acquire_device();
+            self.release_device();
+        }
+    }
+
+    /// Whether the slot has been empty since the last call.
+    fn was_emptied(&mut self) -> bool {
+        let times = self.board.slot_watch().times_emptied();
+        core::mem::replace(&mut self.times_emptied, times) != times
+    }
+
+    /// Whether the slot is empty now. Only a switch that reads empty is waited
+    /// for, so this takes no time while a card is in.
+    fn slot_is_empty(&self) -> bool {
+        (0..EMPTY_SAMPLES).all(|sample| {
+            if sample > 0 {
+                self.board.delay().delay_us(EMPTY_SAMPLE_GAP_US);
+            }
+            !self.board.card_present()
+        })
+    }
+
+    /// The next card has to be identified, and may be a different one.
+    fn forget_card(&mut self) {
+        self.identified = None;
+        self.refused = false;
+    }
+
     /// Whether the card may be sent anything in this session.
     fn card_answers(&mut self) -> bool {
-        if !self.removed && !self.board.card_present() {
+        if !self.removed && (self.was_emptied() || self.slot_is_empty()) {
             self.removed = true;
-            self.identified = None;
+            self.forget_card();
             slog!("sd: card removed during a session");
         }
         !self.removed
+    }
+
+    /// Take `bytes` off what the identification under way may still clock.
+    fn may_clock(&mut self, bytes: usize) -> bool {
+        let Some(left) = &mut self.identify_bytes else {
+            return true;
+        };
+        let rest = left.checked_sub(bytes);
+        *left = rest.unwrap_or(0);
+        rest.is_some()
+    }
+
+    fn driver(&mut self, cmd0_retries: u32) -> SdCard<CardSpi<'_, B>, B::Delay> {
+        let delay = self.board.delay();
+        let options = AcquireOpts {
+            use_crc: true,
+            acquire_retries: cmd0_retries,
+        };
+        SdCard::new_with_options(CardSpi { bus: self }, delay, options)
+    }
+
+    /// Identify the card in the slot, or refuse it from now on.
+    fn identify(&mut self) -> Result<CardType, SessionError> {
+        // A card that is still going in may answer once it is seated.
+        let seated = self.board.slot_watch().card_is_seated();
+        self.identify_bytes = Some(IDENTIFY_BYTES);
+        self.bus_failed = false;
+        let mut result = self.send_identification(0);
+        if result.is_err() {
+            // One bad answer should not refuse a good card. An error here comes
+            // back from the next attempt as well.
+            let _ = CardSpi { bus: self }.end_abandoned_write();
+            result = self.send_identification(1);
+        }
+        self.identify_bytes = None;
+        result.map_err(|error| {
+            self.refused = seated && !self.removed && !self.bus_failed;
+            slog!(
+                "sd: card init failed: {:?} refused_until_pulled={}",
+                error,
+                self.refused
+            );
+            SessionError::CardInit
+        })
+    }
+
+    /// The driver polls about 10,000 bytes for an answer to each CMD0, which is
+    /// 0.2 s on the wire and 0.1 s of delays, so `cmd0_retries` has to be small.
+    fn send_identification(&mut self, cmd0_retries: u32) -> Result<CardType, SdCardError> {
+        let card = self.driver(cmd0_retries);
+        // Reading the capacity identifies the card first.
+        let blocks = card.num_blocks()?;
+        let card_type = card.get_card_type().ok_or(SdCardError::CardNotFound)?;
+        slog!(
+            "sd: card init ok type={:?} blocks={} hz={}",
+            card_type,
+            blocks.0,
+            B::CARD_HZ
+        );
+        Ok(card_type)
     }
 
     /// Clock bytes past the card. Nothing is selected while they go out.
@@ -116,8 +309,11 @@ impl<B: SharedSpi> StorageTransport for SharedBus<B> {
     }
 
     fn acquire_device(&mut self) -> Result<SpiCard<'_, B>, SessionError> {
-        if !self.board.card_present() {
-            self.identified = None;
+        if self.was_emptied() {
+            self.forget_card();
+        }
+        if self.slot_is_empty() {
+            self.forget_card();
             if !self.logged_empty {
                 self.logged_empty = true;
                 slog!("sd: no card in the slot");
@@ -125,6 +321,9 @@ impl<B: SharedSpi> StorageTransport for SharedBus<B> {
             return Err(SessionError::CardInit);
         }
         self.logged_empty = false;
+        if self.refused {
+            return Err(SessionError::CardInit);
+        }
         self.removed = false;
         self.taken = true;
         self.board.deselect_panel();
@@ -134,26 +333,14 @@ impl<B: SharedSpi> StorageTransport for SharedBus<B> {
         self.clock_idle::<WAKE_BYTES>()
             .map_err(|_| SessionError::CardInit)?;
 
-        let identified = self.identified;
-        let delay = self.board.delay();
-        let card = SdCard::new(CardSpi { bus: self }, delay);
-        if let Some(card_type) = identified {
-            B::mark_identified(&card, card_type);
-        } else {
-            // Reading the capacity identifies the card first.
-            let blocks = card.num_blocks().map_err(|error| {
-                slog!("sd: card init failed: {:?}", error);
-                SessionError::CardInit
-            })?;
-            let card_type = card.get_card_type();
-            slog!(
-                "sd: card init ok type={:?} blocks={} hz={}",
-                card_type,
-                blocks.0,
-                B::CARD_HZ
-            );
-            card.spi(|spi| spi.bus.identified = card_type);
-        }
+        let card_type = match self.identified {
+            Some(card_type) => card_type,
+            None => self.identify()?,
+        };
+        self.identified = Some(card_type);
+        // This driver is told the type, so it never sends CMD0.
+        let card = self.driver(0);
+        B::mark_identified(&card, card_type);
         card.spi(|spi| spi.bus.board.set_clock(B::CARD_HZ));
         Ok(SpiCard { card })
     }
@@ -230,13 +417,15 @@ impl<B: SharedSpi> BlockDevice for SpiCard<'_, B> {
 pub enum CardSpiError {
     /// The slot is empty, or was during this session.
     Removed,
+    /// The identification used up [`IDENTIFY_BYTES`].
+    TimedOut,
     Spi(ErrorKind),
 }
 
 impl embedded_hal::spi::Error for CardSpiError {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::Removed => ErrorKind::Other,
+            Self::Removed | Self::TimedOut => ErrorKind::Other,
             Self::Spi(kind) => *kind,
         }
     }
@@ -251,13 +440,40 @@ impl<B> ErrorType for CardSpi<'_, B> {
     type Error = CardSpiError;
 }
 
+impl<B: SharedSpi> CardSpi<'_, B> {
+    /// End a multi-block write that an earlier session never finished. A card
+    /// left in one takes CMD0 for data. The CMD0 that went unanswered came with
+    /// enough bytes to fill the block under way, and the CRC refuses that block.
+    /// To a card in SPI mode the token otherwise means nothing. One that is still
+    /// in SD mode takes it for the start of a command, and the clocks after it
+    /// complete that command, so the next CMD0 is read as one.
+    fn end_abandoned_write(&mut self) -> Result<(), CardSpiError> {
+        let mut token = [0xFF; 1 + COMMAND_BYTES];
+        token[0] = STOP_WRITING;
+        self.write(&token)?;
+        // The card holds its data line low until its last block is written.
+        let mut line = [0x00];
+        while line != [0xFF] {
+            line = [0xFF];
+            self.transfer_in_place(&mut line)?;
+        }
+        Ok(())
+    }
+}
+
 impl<B: SharedSpi> SpiDevice for CardSpi<'_, B> {
     /// The slot is checked before every transaction. The driver polls a silent
-    /// card for seconds, and a poll is a transaction, so a card that is pulled
-    /// ends the wait at once.
+    /// card thousands of times, and a poll is a transaction, so a card that is
+    /// pulled ends the wait at once.
     fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), CardSpiError> {
         if !self.bus.card_answers() {
             return Err(CardSpiError::Removed);
+        }
+        if !self
+            .bus
+            .may_clock(operations.iter().map(clocked_bytes).sum())
+        {
+            return Err(CardSpiError::TimedOut);
         }
         let board = &mut self.bus.board;
         board.select_card();
@@ -267,9 +483,20 @@ impl<B: SharedSpi> SpiDevice for CardSpi<'_, B> {
         // The bus has to be idle before the card is deselected, error or not.
         let flushed = board.spi_mut().flush();
         board.deselect_card();
-        result
-            .and(flushed)
-            .map_err(|error| CardSpiError::Spi(embedded_hal::spi::Error::kind(&error)))
+        result.and(flushed).map_err(|error| {
+            self.bus.bus_failed = true;
+            CardSpiError::Spi(embedded_hal::spi::Error::kind(&error))
+        })
+    }
+}
+
+fn clocked_bytes(operation: &Operation<'_, u8>) -> usize {
+    match operation {
+        Operation::Read(buffer) => buffer.len(),
+        Operation::Write(buffer) => buffer.len(),
+        Operation::Transfer(read, write) => read.len().max(write.len()),
+        Operation::TransferInPlace(buffer) => buffer.len(),
+        Operation::DelayNs(_) => 0,
     }
 }
 
@@ -301,5 +528,160 @@ fn run_operation<B: SharedSpi>(
             board.delay().delay_ns(*ns);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::convert::Infallible;
+    use std::vec::Vec;
+
+    use super::*;
+
+    #[test]
+    fn a_slot_is_empty_after_two_polls_in_a_row() {
+        let watch = SlotWatch::new();
+        for present in [true, false, true, false, true] {
+            watch.note(present);
+        }
+        assert_eq!(watch.times_emptied(), 0);
+        assert!(watch.card_is_seated());
+
+        for _ in 0..600 {
+            watch.note(false);
+        }
+        assert_eq!(watch.times_emptied(), 1, "one card left, once");
+        assert!(!watch.card_is_seated());
+        watch.note(true);
+        watch.note(false);
+        watch.note(false);
+        assert_eq!(watch.times_emptied(), 2);
+    }
+
+    #[test]
+    fn a_card_is_seated_once_the_switch_has_settled() {
+        let watch = SlotWatch::new();
+        watch.note(false);
+        watch.note(false);
+        for _ in 1..SlotWatch::SEATED_POLLS {
+            watch.note(true);
+        }
+        assert!(!watch.card_is_seated());
+        for _ in 0..600 {
+            watch.note(true);
+            assert!(watch.card_is_seated());
+        }
+    }
+
+    /// Answers each byte with its bitwise complement.
+    #[derive(Default)]
+    struct Recorder {
+        sent: Vec<u8>,
+        delayed_ns: std::rc::Rc<core::cell::Cell<u32>>,
+    }
+
+    impl ErrorType for Recorder {
+        type Error = Infallible;
+    }
+
+    impl SpiBus for Recorder {
+        fn read(&mut self, _words: &mut [u8]) -> Result<(), Infallible> {
+            panic!("a plain read leaves what goes out to the peripheral");
+        }
+
+        fn write(&mut self, words: &[u8]) -> Result<(), Infallible> {
+            self.sent.extend(words);
+            Ok(())
+        }
+
+        fn transfer(&mut self, _read: &mut [u8], _write: &[u8]) -> Result<(), Infallible> {
+            panic!("transfers go out in place");
+        }
+
+        fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Infallible> {
+            for word in words {
+                self.sent.push(*word);
+                *word = !*word;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    struct RecordedDelay(std::rc::Rc<core::cell::Cell<u32>>);
+
+    impl DelayNs for RecordedDelay {
+        fn delay_ns(&mut self, ns: u32) {
+            self.0.set(self.0.get() + ns);
+        }
+    }
+
+    impl SharedSpi for Recorder {
+        type Spi = Self;
+        type Delay = RecordedDelay;
+        const PANEL_HZ: u32 = 1;
+        const CARD_HZ: u32 = 2;
+
+        fn spi_mut(&mut self) -> &mut Self {
+            self
+        }
+
+        fn set_clock(&mut self, _hz: u32) {}
+        fn deselect_panel(&mut self) {}
+        fn select_card(&mut self) {}
+        fn deselect_card(&mut self) {}
+
+        fn card_present(&self) -> bool {
+            true
+        }
+
+        fn slot_watch(&self) -> &SlotWatch {
+            static WATCH: SlotWatch = SlotWatch::new();
+            &WATCH
+        }
+
+        fn delay(&self) -> RecordedDelay {
+            RecordedDelay(self.delayed_ns.clone())
+        }
+
+        fn mark_identified(_: &SdCard<CardSpi<'_, Self>, RecordedDelay>, _: CardType) {
+            unreachable!("no driver runs here");
+        }
+    }
+
+    /// The driver uses only some of these. The rest have to be right for the
+    /// day it changes.
+    #[test]
+    fn every_operation_sends_idle_bytes_where_it_only_reads() {
+        let mut bus = SharedBus::new(Recorder::default());
+        let (mut read, mut short, mut long) = ([0; 2], [0; 1], [0; 3]);
+        let mut in_place = [0x21];
+        let mut operations = [
+            Operation::Read(&mut read),
+            Operation::DelayNs(70),
+            Operation::Transfer(&mut short, &[0x01, 0x02, 0x03]),
+            Operation::Transfer(&mut long, &[0x11]),
+            Operation::Write(&[0x31]),
+            Operation::TransferInPlace(&mut in_place),
+        ];
+        let clocked: usize = operations.iter().map(clocked_bytes).sum();
+        CardSpi { bus: &mut bus }
+            .transaction(&mut operations)
+            .expect("nothing fails");
+
+        let board = bus.board();
+        assert_eq!(
+            board.sent,
+            [0xFF, 0xFF, 0x01, 0x02, 0x03, 0x11, 0xFF, 0xFF, 0x31, 0x21]
+        );
+        assert_eq!(clocked, board.sent.len());
+        assert_eq!(board.delayed_ns.get(), 70);
+        assert_eq!((read, short), ([0x00; 2], [0xFE]));
+        assert_eq!((long, in_place), ([0xEE, 0x00, 0x00], [0xDE]));
     }
 }
