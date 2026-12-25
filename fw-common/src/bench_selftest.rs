@@ -1677,7 +1677,7 @@ fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
 
-/// Wait for a board that times its own panel while it draws the first frame.
+/// Wait for a board that times its own panel after the first frame settles.
 /// This times out on a board that does not.
 async fn scenario_panel_refresh() -> &'static str {
     match PANEL_TIMING

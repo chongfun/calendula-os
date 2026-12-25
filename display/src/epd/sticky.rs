@@ -22,6 +22,8 @@
 
 use super::{ssd1677, ssd2677, RefreshMode, SpiOp};
 
+pub mod timing;
+
 pub const CMD_READ_ID: u8 = 0x70;
 pub const ID_BYTES: usize = 3;
 /// First ID byte of an SSD2677. FreeInk's tests use `07 01 01` for all three.
