@@ -229,8 +229,7 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-Support is in progress. This build boots and logs, but does not draw or read the
-card yet.
+Support is in progress. This build draws, but does not read the card yet.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.

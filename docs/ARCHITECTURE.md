@@ -651,10 +651,10 @@ answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
 agree. Anything else names no controller, and the panel must stay untouched.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
-decides when a refresh needs a new init or has to be a full one. The Sticky build
-takes and logs the probe's two readings, but nothing acts on them yet. One unit
-read `FF FF FF`, `BUSY` low and `01`, as an SSD1677 should. The `ssd2677` module
-has not run on a Sticky.
+decides when a refresh needs a new init or has to be a full one. `Ssd1677State`
+in `display::epd::sticky` does the same for that controller. One unit read
+`FF FF FF`, `BUSY` low and `01`, and has drawn as an SSD1677. The `ssd2677`
+module has not run on a Sticky.
 
 A live probe costs ~70 ms on the X4 and ~200 ms on the X3, whose UC8279d is not
 bench-proven to answer the short reset pulse and so retries a missed screening
@@ -839,10 +839,34 @@ checks this on every power-on. It holds the pads, resets once, and logs what the
 next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
-faces, and logs over UART0 because its USB port is a UART bridge. The panel and
-the card are stand-ins for now (`sticky::media`). Boot logs what tells the two
-panel controllers apart (`sticky::panel_id`), and nothing draws. There is no
+faces, and logs over UART0 because its USB port is a UART bridge. There is no
 touch, and the board refuses deep sleep.
+
+### The Sticky's panel and the bus it shares
+
+The panel and the microSD card are both on SPI2. An unpowered card pulls the
+lines down, so the boot pads turn both rails on and deselect the card before
+anything uses the bus. `sticky::panel_id` then identifies the controller by hand,
+and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
+names no controller, the panel gets no commands at all. Frames are dropped and
+the rest of the firmware runs.
+
+`SharedBus` in `sticky::media` owns the panel and implements `StorageTransport`,
+so a card session borrows the bus and the panel together. A progress repaint
+goes through the session's block device, as on the C3 boards. The card itself is
+not driven yet, and every session reports that it found none.
+
+A refresh that did not settle leaves the state unknown, and the next one starts
+with an init and a full waveform. `FastClean` runs as a full refresh on both
+controllers. On this board the planner counts the refresh that ran, not the one
+it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
+one for 469 ms at a panel reading of 26 C. Changing between them needs no new
+init, only the border setting that goes with each.
+
+The SSD1677 picks its waveform from its own temperature sensor, as in Seeed's
+firmware. The SHT40 on the sensor bus (`sticky::temperature`) picks the SSD2677's.
+It read 23.6 C when the SSD1677 read 26 C. If it fails, the refresh takes the
+code for 21 to 30 C.
 
 ### Staging the next page
 
@@ -2980,7 +3004,7 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, stand-in panel and card
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, SSD1677 and SSD2677 panel, stand-in card
 fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)
