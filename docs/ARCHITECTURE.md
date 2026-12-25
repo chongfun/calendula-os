@@ -1,7 +1,8 @@
 # CalendulaOS architecture
 
 This firmware is a bare-metal Rust reader OS for the Xteink X4 and X3 e-ink
-readers: ESP32-C3, monochrome e-paper panels, no PSRAM.
+readers: ESP32-C3, monochrome e-paper panels, no PSRAM. The X4 Pro runs on an
+ESP32-S3 with 8 MB of PSRAM.
 
 The C3 executable is `fw-c3`. Root Cargo defaults select only the shared host
 crates; `tools/cargo-c3.sh` loads `fw-c3/cargo-config.toml` for the RISC-V target
@@ -2862,7 +2863,7 @@ flash/NVM fallback remains separate from the record format.
 | Wake from sleep | one flicker, ~1.5 s (deep-sleep Power-button wake only: the boot reads the RTC wake cause plus an RTC-RAM marker the sleep handshake writes after the sleep frame settles, and seeds the refresh planner with the sleep screen it knows the panel holds; a battery pull, crash, or a sleep whose final flush failed boots with unknown panel contents and pays the full 3.5 s) |
 | Cold-boot full refresh | 3.5 s |
 | Reopen a cached book | tens of milliseconds |
-| RAM | 400 KB SRAM, no PSRAM |
+| RAM | X3 and X4: 400 KB SRAM, no PSRAM. X4 Pro: 512 KB SRAM and 8 MB of octal PSRAM at 40 MHz, off in deep sleep (`fw-s3/src/psram.rs`) |
 | Usable stack | linked region about 44.5 KB on X4 (35.9 KB on X3); the link fails below 27 KB (`fw-c3/build.rs`) |
 | Framebuffers | two (active + previous-frame), 1 bpp each: 48,000 B (X4) or 52,272 B (X3) |
 

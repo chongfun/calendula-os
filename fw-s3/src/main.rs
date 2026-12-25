@@ -35,6 +35,7 @@ mod input;
 mod mmu;
 mod ota_update;
 mod probe_report;
+mod psram;
 mod sd_session;
 #[cfg(feature = "x4-pro")]
 mod sdmmc;
@@ -116,6 +117,8 @@ async fn main(spawner: Spawner) {
     if boot.recovery_combo_confirmed() && ota_update::recover_to_slot0() {
         esp_hal::system::software_reset();
     }
+
+    let _psram = psram::start(early.psram, early.timg1);
 
     let reset = reset_reason(Cpu::ProCpu);
     let wake = wakeup_cause();

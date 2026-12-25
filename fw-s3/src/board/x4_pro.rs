@@ -15,7 +15,7 @@ use esp_hal::gpio::{
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
     Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO10, GPIO21, GPIO38, GPIO39, GPIO4, GPIO8,
-    GPIO9, I2C0, LEDC, LPWR, SDHOST, SHA, SPI2, TIMG0, WIFI,
+    GPIO9, I2C0, LEDC, LPWR, PSRAM, SDHOST, SHA, SPI2, TIMG0, TIMG1, WIFI,
 };
 use esp_hal::sdmmc::{Config as SdConfig, SdHostController, SlotConfig};
 use esp_hal::spi::{
@@ -250,6 +250,8 @@ storage::impl_transport_card!(pub X4ProCard, SdmmcBus, SdmmcCard);
 pub struct EarlyPeripherals {
     pub timg0: TIMG0<'static>,
     pub sha: SHA<'static>,
+    pub psram: PSRAM<'static>,
+    pub timg1: TIMG1<'static>,
 }
 
 pub struct SystemPeripherals {
@@ -353,6 +355,8 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
     let early = EarlyPeripherals {
         timg0: p.TIMG0,
         sha: p.SHA,
+        psram: p.PSRAM,
+        timg1: p.TIMG1,
     };
     (boot, early)
 }
