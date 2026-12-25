@@ -4,6 +4,7 @@
 #[cfg(not(feature = "x4-pro"))]
 compile_error!("select an S3 board feature (e.g. `x4-pro`)");
 
+mod clock;
 #[cfg(feature = "x4-pro")]
 mod x4_pro;
 
