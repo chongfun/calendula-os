@@ -212,11 +212,12 @@ the Wireless screen after the radio ran maps to `SyncCommand::Exit`, which is
 a software reset; boot restore then reloads the saved position.
 
 A board can cap the radio's transmit power through
-`BoardCapabilities::wifi_max_tx_power_qdbm`. The reTerminal Sticky asks for 17 dBm,
+`BoardCapabilities::wifi_max_tx_power`. The reTerminal Sticky asks for 17 dBm,
 as Seeed's firmware does, to limit heat near its card slot. The X4 Pro keeps the
 radio's default. The cap needs a running radio, so `cap_tx_power` in the S3
 `tasks/wifi.rs` applies it after `WifiController::new` and again after every
-`set_config`, and logs what the driver reports back.
+`set_config`, and logs what the driver reports back. A driver that reports more than
+the cap gets its own log line.
 
 Before the loan the display task flushes any coalesced reading position
 to durable state, because the session's only exit is the reset; a failed

@@ -23,7 +23,7 @@ use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
     BoardCapabilities, ConfirmPowerButton, ConfirmPowerEvent, DigitalButton, NoFrontlight,
-    PhysicalPoll, TouchPollResult,
+    PhysicalPoll, QuarterDbm, TouchPollResult,
 };
 use hal_ext::bq27220::Bq27220;
 use static_cell::{ConstStaticCell, StaticCell};
@@ -55,27 +55,21 @@ pub const OTA_TRIGGER_FILE: &str = "FWUPDSTK.BIN";
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 
-pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
-    has_frontlight: false,
-    has_home_key: false,
-    input_model: UiInputModel::TouchFirst,
-    // 17 dBm, as in Seeed's firmware, against heat near the card slot.
-    wifi_max_tx_power_qdbm: Some(68),
-};
+pub const CAPABILITIES: BoardCapabilities = BoardCapabilities::STICKY;
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 /// Count the refresh that ran, because a `FastClean` runs as a full one here.
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
-pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
+pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
 // 7b47ebec7148d90cd5e2374e9a30e41ecc1e879d).
 
 // --- Power ---
 
-/// The two halves of the power latch, active high. On battery they are what
-/// keeps the board on once the key is let go.
+/// The data and the clock of the flip-flop that keeps the board on once the key
+/// is let go. See [`pads`] for the order they may change in.
 const POWER_HOLD_PIN: u8 = 45;
 const POWER_LOCK_PIN: u8 = 46;
 /// BQ25616 charge enable, active low. GPIO39 is a JTAG pad with a pull-up at

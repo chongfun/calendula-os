@@ -27,7 +27,7 @@ use esp_radio::wifi::{
     AuthenticationMethodConfig, Config as WifiConfig, ControllerConfig, Interface, Password, Ssid,
     WifiController,
 };
-use fw_common::board::{apply_tx_power_cap, TxPowerCap};
+use fw_common::board::{apply_tx_power_cap, QuarterDbm, TxPowerCap};
 use fw_common::mdns::MdnsBuffers;
 use fw_common::wifi_server::{
     exit_after_uploads, mint_portal_psk, mint_shelf_token, park_until_exit,
@@ -89,21 +89,25 @@ pub fn credentials() -> Option<(&'static str, &'static str)> {
 
 /// Apply the board's transmit cap. Call this after every
 /// [`WifiController::set_config`], since a change of mode restarts the radio.
-/// It logs a cap that the radio refuses, and the session goes on.
+/// It logs a cap that the radio refuses or exceeds, and the session goes on.
 fn cap_tx_power(controller: &mut WifiController<'_>) {
     let result = apply_tx_power_cap(
-        crate::board::WIFI_MAX_TX_POWER_QDBM,
-        |power| controller.set_max_tx_power(power),
+        crate::board::WIFI_MAX_TX_POWER,
+        |power| controller.set_max_tx_power(power.quarters()),
         radio_max_tx_power,
     );
-    if result != TxPowerCap::RadioDefault {
-        esp_println::println!("wifi: tx power cap {:?} (quarter dBm)", result);
+    match result {
+        TxPowerCap::RadioDefault => {}
+        TxPowerCap::Capped { .. } => esp_println::println!("wifi: tx power cap {:?}", result),
+        TxPowerCap::Unconfirmed { .. } | TxPowerCap::Exceeded { .. } | TxPowerCap::Refused(_) => {
+            esp_println::println!("wifi: tx power cap did not hold: {:?}", result)
+        }
     }
 }
 
 /// The transmit cap the radio driver holds. esp-radio can set it but not read it.
 #[allow(unsafe_code)] // The driver is C.
-fn radio_max_tx_power() -> Option<i8> {
+fn radio_max_tx_power() -> Option<QuarterDbm> {
     unsafe extern "C" {
         fn esp_wifi_get_max_tx_power(power: *mut i8) -> i32;
     }
@@ -111,7 +115,7 @@ fn radio_max_tx_power() -> Option<i8> {
     // SAFETY: the driver is running, because it just took a cap, and it writes
     // one `i8` through a pointer that is valid for this call.
     let result = unsafe { esp_wifi_get_max_tx_power(&mut power) };
-    (result == 0).then_some(power)
+    (result == 0).then_some(QuarterDbm::from_quarters(power))
 }
 
 #[embassy_executor::task]

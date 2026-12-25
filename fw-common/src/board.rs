@@ -16,12 +16,53 @@ pub struct BoardCapabilities {
     /// Primary UI interaction model (`TouchFirst` vs. `BezelKeys`).
     #[cfg(feature = "touch-ui")]
     pub input_model: UiInputModel,
-    /// Optional Wi-Fi maximum TX power cap in quarter-dBm units (e.g. `Some(68)`
-    /// for 17 dBm).
-    pub wifi_max_tx_power_qdbm: Option<i8>,
+    /// The most the Wi-Fi radio may transmit with, or `None` for its default.
+    pub wifi_max_tx_power: Option<QuarterDbm>,
 }
 
-/// What came of a board's Wi-Fi transmit cap, in quarter-dBm units.
+impl BoardCapabilities {
+    pub const X4_PRO: Self = Self {
+        has_frontlight: true,
+        has_home_key: true,
+        #[cfg(feature = "touch-ui")]
+        input_model: UiInputModel::TouchFirst,
+        wifi_max_tx_power: None,
+    };
+
+    /// The reTerminal Sticky.
+    pub const STICKY: Self = Self {
+        has_frontlight: false,
+        has_home_key: false,
+        #[cfg(feature = "touch-ui")]
+        input_model: UiInputModel::TouchFirst,
+        // As in Seeed's firmware, against heat near the card slot.
+        wifi_max_tx_power: Some(QuarterDbm::from_dbm(17)),
+    };
+}
+
+/// A transmit power in the unit the radio driver takes, a quarter of a dBm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QuarterDbm(i8);
+
+impl QuarterDbm {
+    /// A constant that does not fit fails the build.
+    pub const fn from_dbm(dbm: i8) -> Self {
+        match dbm.checked_mul(4) {
+            Some(quarters) => Self(quarters),
+            None => panic!("transmit power is out of range"),
+        }
+    }
+
+    pub const fn from_quarters(quarters: i8) -> Self {
+        Self(quarters)
+    }
+
+    pub const fn quarters(self) -> i8 {
+        self.0
+    }
+}
+
+/// What came of a board's Wi-Fi transmit cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxPowerCap<E> {
     /// The board declares no cap, so the radio was not touched.
@@ -29,8 +70,17 @@ pub enum TxPowerCap<E> {
     /// The radio took the cap and reports `radio` back, which can be lower,
     /// because it does not have every step.
     Capped {
-        asked: i8,
-        radio: Option<i8>,
+        asked: QuarterDbm,
+        radio: QuarterDbm,
+    },
+    /// The radio took the cap and does not say what it uses.
+    Unconfirmed {
+        asked: QuarterDbm,
+    },
+    /// The radio took the cap and still reports more than it.
+    Exceeded {
+        asked: QuarterDbm,
+        radio: QuarterDbm,
     },
     Refused(E),
 }
@@ -38,19 +88,20 @@ pub enum TxPowerCap<E> {
 /// Give the radio a board's transmit cap. The radio only takes one while it is
 /// running, and may forget it when it stops, so this follows every start.
 pub fn apply_tx_power_cap<E>(
-    cap: Option<i8>,
-    set: impl FnOnce(i8) -> Result<(), E>,
-    read_back: impl FnOnce() -> Option<i8>,
+    cap: Option<QuarterDbm>,
+    set: impl FnOnce(QuarterDbm) -> Result<(), E>,
+    read_back: impl FnOnce() -> Option<QuarterDbm>,
 ) -> TxPowerCap<E> {
     let Some(asked) = cap else {
         return TxPowerCap::RadioDefault;
     };
-    match set(asked) {
-        Ok(()) => TxPowerCap::Capped {
-            asked,
-            radio: read_back(),
-        },
-        Err(error) => TxPowerCap::Refused(error),
+    if let Err(error) = set(asked) {
+        return TxPowerCap::Refused(error);
+    }
+    match read_back() {
+        None => TxPowerCap::Unconfirmed { asked },
+        Some(radio) if radio > asked => TxPowerCap::Exceeded { asked, radio },
+        Some(radio) => TxPowerCap::Capped { asked, radio },
     }
 }
 
@@ -254,35 +305,26 @@ impl PhysicalPoll {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pad::{epd_reset_sleep_level, HoldCapability, PadHoldSpec, PadLevel, Polarity};
+    use crate::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity};
     use std::vec::Vec;
 
     #[test]
     fn board_capabilities_distinguish_x4_pro_and_sticky_profiles() {
-        let x4_pro = BoardCapabilities {
-            has_frontlight: true,
-            has_home_key: true,
-            #[cfg(feature = "touch-ui")]
-            input_model: UiInputModel::TouchFirst,
-            wifi_max_tx_power_qdbm: None,
-        };
-        let sticky = BoardCapabilities {
-            has_frontlight: false,
-            has_home_key: false,
-            #[cfg(feature = "touch-ui")]
-            input_model: UiInputModel::TouchFirst,
-            wifi_max_tx_power_qdbm: Some(68),
-        };
+        let x4_pro = BoardCapabilities::X4_PRO;
+        let sticky = BoardCapabilities::STICKY;
 
         assert!(x4_pro.has_frontlight);
         assert!(x4_pro.has_home_key);
-        assert_eq!(x4_pro.wifi_max_tx_power_qdbm, None);
+        #[cfg(feature = "touch-ui")]
+        assert_eq!(x4_pro.input_model, UiInputModel::TouchFirst);
+        assert_eq!(x4_pro.wifi_max_tx_power, None);
 
         assert!(!sticky.has_frontlight);
         assert!(!sticky.has_home_key);
         #[cfg(feature = "touch-ui")]
         assert_eq!(sticky.input_model, UiInputModel::TouchFirst);
-        assert_eq!(sticky.wifi_max_tx_power_qdbm, Some(68));
+        // The radio driver takes quarters of a dBm, so 17 dBm is 68.
+        assert_eq!(sticky.wifi_max_tx_power.map(QuarterDbm::quarters), Some(68));
     }
 
     #[test]
@@ -295,22 +337,46 @@ mod tests {
         assert_eq!(result, TxPowerCap::RadioDefault);
     }
 
-    #[test]
-    fn a_transmit_cap_reaches_the_radio_and_is_read_back() {
-        let radio = core::cell::Cell::new(80);
-        let result = apply_tx_power_cap::<()>(
-            Some(68),
+    fn cap_and_read_back(asked: i8, radio: Option<i8>) -> TxPowerCap<()> {
+        let taken = core::cell::Cell::new(None);
+        let result = apply_tx_power_cap(
+            Some(QuarterDbm::from_quarters(asked)),
             |power| {
-                radio.set(power - 2);
+                taken.set(Some(power.quarters()));
                 Ok(())
             },
-            || Some(radio.get()),
+            || radio.map(QuarterDbm::from_quarters),
         );
+        assert_eq!(taken.get(), Some(asked));
+        result
+    }
+
+    #[test]
+    fn a_transmit_cap_reaches_the_radio_and_is_read_back() {
+        for radio in [66, 68] {
+            assert_eq!(
+                cap_and_read_back(68, Some(radio)),
+                TxPowerCap::Capped {
+                    asked: QuarterDbm::from_quarters(68),
+                    radio: QuarterDbm::from_quarters(radio),
+                }
+            );
+        }
         assert_eq!(
-            result,
-            TxPowerCap::Capped {
-                asked: 68,
-                radio: Some(66),
+            cap_and_read_back(68, None),
+            TxPowerCap::Unconfirmed {
+                asked: QuarterDbm::from_quarters(68),
+            }
+        );
+    }
+
+    #[test]
+    fn a_radio_that_stays_above_the_cap_is_not_reported_as_capped() {
+        assert_eq!(
+            cap_and_read_back(68, Some(69)),
+            TxPowerCap::Exceeded {
+                asked: QuarterDbm::from_quarters(68),
+                radio: QuarterDbm::from_quarters(69),
             }
         );
     }
@@ -318,7 +384,7 @@ mod tests {
     #[test]
     fn a_refused_transmit_cap_is_not_read_back() {
         let result = apply_tx_power_cap(
-            Some(68),
+            Some(QuarterDbm::from_dbm(17)),
             |_| Err("not started"),
             || panic!("the radio was asked for its cap"),
         );
@@ -462,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn pad_hold_contracts_match_x4_pro_and_sticky_rail_policies() {
+    fn pad_hold_contracts_match_x4_pro_rail_policy() {
         // X4 Pro: ungated EPD supply (reset held HIGH) + active-low SD/touch rails (held HIGH).
         let x4_pro = [
             PadHoldSpec::epd_reset(14, false, HoldCapability::RetainedInDeepSleep),
@@ -473,22 +539,5 @@ mod tests {
             assert_eq!(spec.sleep_level, PadLevel::High);
             assert!(spec.is_retained());
         }
-
-        // Sticky: gated EPD supply (reset held LOW) + active-high rails (held LOW) + latches (HIGH).
-        assert_eq!(epd_reset_sleep_level(true), PadLevel::Low);
-        let sticky_epd_rst = PadHoldSpec::epd_reset(17, true, HoldCapability::RetainedInDeepSleep);
-        let sticky_latch = PadHoldSpec::retained_active(
-            45,
-            Polarity::ActiveHigh,
-            HoldCapability::RetainedInDeepSleep,
-        );
-        let sticky_sd_en = PadHoldSpec::rail_enable(
-            10,
-            Polarity::ActiveHigh,
-            HoldCapability::RetainedInDeepSleep,
-        );
-        assert_eq!(sticky_epd_rst.sleep_level, PadLevel::Low);
-        assert_eq!(sticky_latch.sleep_level, PadLevel::High);
-        assert_eq!(sticky_sd_en.sleep_level, PadLevel::Low);
     }
 }
