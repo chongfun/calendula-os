@@ -194,28 +194,7 @@ fn emit_button(button: Button, last_battery: Option<(u16, u8)>) {
     emit_sample(Some(button), mv, soc, true);
 }
 
-fn emit_home_single_tap(
-    ctx: PhysicalButtonContext,
-    last_battery: Option<(u16, u8)>,
-    relayout_request: Option<u32>,
-) -> bool {
-    if let Some(request_id) = relayout_request {
-        // Bind delayed classification to the request active at press-down.
-        // If it already ended on an error or bare Reading, do not navigate
-        // and report false so concurrent touch input is preserved.
-        let latched = fw_common::latch_type_relayout_dismissal(request_id);
-        let meta = fw_common::published_touch_frame_meta();
-        let sent = if meta.active && meta.type_relayout_request_id == Some(request_id) {
-            send_input_event(InputEvent::Touch {
-                action: app_core::touch::UiAction::DismissReadingOverlay,
-                frame_epoch: meta.action_epoch,
-            });
-            true
-        } else {
-            false
-        };
-        return latched || sent;
-    }
+fn emit_home_single_tap(ctx: PhysicalButtonContext, last_battery: Option<(u16, u8)>) -> bool {
     let (mv, soc) = last_battery.unwrap_or((FALLBACK_BATTERY_MV, FALLBACK_BATTERY_SOC));
     if ctx.input_model == app_core::UiInputModel::TouchFirst {
         esp_println::println!(
@@ -275,7 +254,6 @@ pub async fn run(hw: InputHardware) {
         hw.init(|mv, soc| emit_sample(None, mv, soc, false)).await;
 
     let mut home_key = HomeKeyTracker::new();
-    let mut home_relayout_request = None;
     static TOUCH_CONTROLLER: ConstStaticCell<TouchPollController> =
         ConstStaticCell::new(TouchPollController::new());
     let touch_ctrl = TOUCH_CONTROLLER.take();
@@ -325,7 +303,7 @@ pub async fn run(hw: InputHardware) {
             publish_edge_slide(touch_ctrl.cancel_for_physical_input(true, poll_now_ms));
             fw_common::set_touch_contact_veto(false);
             if home_key.flush_pending() {
-                emit_home_single_tap(phys_ctx, last_battery, home_relayout_request.take());
+                emit_home_single_tap(phys_ctx, last_battery);
             }
             emit_button(Button::Power, last_battery);
         }
@@ -333,7 +311,7 @@ pub async fn run(hw: InputHardware) {
             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, poll_now_ms));
             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
             if home_key.flush_pending() {
-                emit_home_single_tap(phys_ctx, last_battery, home_relayout_request.take());
+                emit_home_single_tap(phys_ctx, last_battery);
             }
             emit_button(button, last_battery);
         }
@@ -349,11 +327,6 @@ pub async fn run(hw: InputHardware) {
             TouchPollResult::Sample(sample) => {
                 let sample_home = board::HAS_HOME_KEY && sample.home_key;
                 let begins_press = home_key.begins_press(sample_home);
-                let press_relayout_request = if begins_press {
-                    fw_common::active_type_relayout_request_id()
-                } else {
-                    None
-                };
                 if begins_press {
                     // Record physical interaction at press down, not when
                     // SingleTap/DoubleTap resolves 350ms later, and cancel
@@ -365,13 +338,8 @@ pub async fn run(hw: InputHardware) {
                 }
                 let home_event = home_key.update(sample_home, now_ms);
                 let home_resolved = match home_event {
-                    HomeKeyEvent::SingleTap => emit_home_single_tap(
-                        post_phys_ctx,
-                        last_battery,
-                        home_relayout_request.take(),
-                    ),
+                    HomeKeyEvent::SingleTap => emit_home_single_tap(post_phys_ctx, last_battery),
                     HomeKeyEvent::DoubleTap => {
-                        home_relayout_request = None;
                         if board::HAS_FRONTLIGHT {
                             emit_toggle_frontlight(last_battery);
                             true
@@ -385,11 +353,6 @@ pub async fn run(hw: InputHardware) {
                 if home_active {
                     publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
-                }
-                // Expiry of the previous tap can coincide with a new
-                // first press. Classify it before replacing its identity.
-                if begins_press && home_key.is_first_press() {
-                    home_relayout_request = press_relayout_request;
                 }
 
                 let outcome = if sample.count > 1 {
@@ -431,11 +394,7 @@ pub async fn run(hw: InputHardware) {
                             ev.kind,
                             EdgeSlideKind::End(app_core::touch::EdgeSlideEndReason::Canceled(_))
                         ) && home_key.flush_pending()
-                            && emit_home_single_tap(
-                                post_phys_ctx,
-                                last_battery,
-                                home_relayout_request.take(),
-                            )
+                            && emit_home_single_tap(post_phys_ctx, last_battery)
                         {
                             let _ = touch_ctrl.cancel_for_physical_input(false, now_ms);
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
@@ -448,11 +407,7 @@ pub async fn run(hw: InputHardware) {
                 if let Some((action, frame_epoch)) = outcome.action {
                     if !home_active {
                         if home_key.flush_pending()
-                            && emit_home_single_tap(
-                                post_phys_ctx,
-                                last_battery,
-                                home_relayout_request.take(),
-                            )
+                            && emit_home_single_tap(post_phys_ctx, last_battery)
                         {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
@@ -466,11 +421,7 @@ pub async fn run(hw: InputHardware) {
             TouchPollResult::NoReport => {
                 let home_resolved = board::HAS_HOME_KEY
                     && home_key.tick(now_ms) == HomeKeyEvent::SingleTap
-                    && emit_home_single_tap(
-                        post_phys_ctx,
-                        last_battery,
-                        home_relayout_request.take(),
-                    );
+                    && emit_home_single_tap(post_phys_ctx, last_battery);
                 let home_active = home_resolved || home_key.is_pressed();
                 if home_active {
                     publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
@@ -488,11 +439,7 @@ pub async fn run(hw: InputHardware) {
                 if let Some((action, frame_epoch)) = outcome.action {
                     if !home_active {
                         if home_key.flush_pending()
-                            && emit_home_single_tap(
-                                post_phys_ctx,
-                                last_battery,
-                                home_relayout_request.take(),
-                            )
+                            && emit_home_single_tap(post_phys_ctx, last_battery)
                         {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
@@ -514,7 +461,7 @@ pub async fn run(hw: InputHardware) {
                 }
                 fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                 if home_resolved {
-                    emit_home_single_tap(post_phys_ctx, last_battery, home_relayout_request.take());
+                    emit_home_single_tap(post_phys_ctx, last_battery);
                 }
             }
             TouchPollResult::Unavailable => {}

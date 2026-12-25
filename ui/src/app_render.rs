@@ -33,7 +33,9 @@ pub struct UiRenderModel<'a> {
 }
 
 #[cfg(feature = "touch-ui")]
-pub use crate::touch_render::{draw_type_relayout_notice, reading_type_sheet_card_top};
+pub use crate::touch_render::draw_type_relayout_notice;
+#[cfg(feature = "touch-ui")]
+pub use crate::type_sample::{draw_type_sample, type_sample_bounds, TYPE_SAMPLE_TEXT};
 
 #[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug)]

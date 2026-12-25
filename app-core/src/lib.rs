@@ -835,7 +835,11 @@ impl RefreshPlanner {
             margins: type_settings.margins,
             footer_percent,
             #[cfg(feature = "touch-ui")]
-            touch_reading_hub: last.touch_reading_hub.with_book_unreadable(false),
+            touch_reading_hub: last
+                .touch_reading_hub
+                .with_type_sample(false)
+                .with_relayout_pending(false)
+                .with_book_unreadable(false),
             ..last
         })
     }
@@ -1233,6 +1237,9 @@ impl TouchReadingHubCaps {
     pub const RELAYOUT_PENDING: u8 = 1 << 5;
     /// Terminal unreadable failure latched on the current reading book.
     pub const BOOK_UNREADABLE: u8 = 1 << 6;
+    /// The request's type settings are choices the book is not laid out in
+    /// yet, so the frame shows a sample passage in place of the page.
+    pub const TYPE_SAMPLE: u8 = 1 << 7;
 
     pub const EMPTY: Self = Self(0);
 
@@ -1274,6 +1281,19 @@ impl TouchReadingHubCaps {
             self.0 &= !Self::RELAYOUT_PENDING;
         }
         self
+    }
+
+    pub const fn with_type_sample(mut self, sample: bool) -> Self {
+        if sample {
+            self.0 |= Self::TYPE_SAMPLE;
+        } else {
+            self.0 &= !Self::TYPE_SAMPLE;
+        }
+        self
+    }
+
+    pub const fn type_sample(self) -> bool {
+        (self.0 & Self::TYPE_SAMPLE) != 0
     }
 
     pub const fn relayout_pending(self) -> bool {
@@ -4813,6 +4833,10 @@ pub struct ReaderState {
     pub touch_place_pending: bool,
     #[cfg(feature = "touch-ui")]
     pub touch_relayout_pending: bool,
+    /// The type choices made in `TouchTypeSheet` for a card book, held until
+    /// the sheet closes. `None` while they match the page's own settings.
+    #[cfg(feature = "touch-ui")]
+    pub type_draft: Option<TypeSettings>,
     #[cfg(feature = "touch-ui")]
     pub touch_chapter_jump_seq: u16,
     #[cfg(feature = "touch-ui")]
@@ -4957,6 +4981,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_relayout_pending: false,
             #[cfg(feature = "touch-ui")]
+            type_draft: None,
+            #[cfg(feature = "touch-ui")]
             touch_chapter_jump_seq: 0,
             #[cfg(feature = "touch-ui")]
             builtin_chapter_count: 0,
@@ -5078,6 +5104,7 @@ impl ReaderState {
             if self.view != AppView::Settings || next.view != AppView::Settings {
                 next.clock_draft = None;
             }
+            next.settle_type_draft();
             if !ReaderSource::from_book_id(next.book_id).is_sd() {
                 next.touch_place_pending = false;
             }
@@ -6066,6 +6093,7 @@ impl ReaderState {
                     self.reading_overlay = ReadingOverlay::None;
                     #[cfg(feature = "touch-ui")]
                     {
+                        self.type_draft = None;
                         self.touch_place_pending = false;
                         self.touch_relayout_pending = false;
                     }
@@ -6093,6 +6121,20 @@ impl ReaderState {
                 let moved = !font_pack_kept(kept, self.font_pack);
                 if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
                     self.set_typeface(FontFamily::Literata, 0);
+                    // The page has to be laid out again in Literata, and
+                    // no sheet is open during a relayout.
+                    #[cfg(feature = "touch-ui")]
+                    if self.drafts_type_settings() {
+                        self.reading_overlay = ReadingOverlay::None;
+                        self.type_draft = None;
+                    }
+                }
+                #[cfg(feature = "touch-ui")]
+                if self.type_draft.is_some_and(|draft| {
+                    draft.family == FontFamily::Custom
+                        && (draft.pack >= count || !font_pack_kept(kept, draft.pack))
+                }) {
+                    self.type_draft = None;
                 }
             }
             LibraryEvent::CacheCleared { request_id, ok } => {
@@ -6583,6 +6625,7 @@ impl ReaderState {
     /// Snapshot the current view, reading settings, and Library waits for a
     /// render. `requested_at_ms` is zero until the sender stamps the request.
     pub fn render_request(self, kind: RenderKind) -> RenderRequest {
+        let type_settings = self.shown_type_settings();
         RenderRequest {
             kind,
             view: self.view,
@@ -6599,13 +6642,13 @@ impl ReaderState {
             library_rescanning: self.library_browse.rescanning(),
             footer_percent: None,
             refresh_policy: self.refresh_policy,
-            font_size: self.font_size,
-            line_spacing: self.line_spacing,
-            font_weight: self.font_weight,
-            font_family: self.font_family,
-            font_pack: self.font_pack,
-            alignment: self.alignment,
-            margins: self.margins,
+            font_size: type_settings.size,
+            line_spacing: type_settings.spacing,
+            font_weight: type_settings.weight,
+            font_family: type_settings.family,
+            font_pack: type_settings.pack,
+            alignment: type_settings.alignment,
+            margins: type_settings.margins,
             image_mode: self.image_mode,
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
@@ -6638,6 +6681,7 @@ impl ReaderState {
                     TouchReadingHubCaps::EMPTY
                 };
                 caps.with_book_unreadable(self.book_unreadable())
+                    .with_type_sample(self.type_draft.is_some())
             },
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
@@ -6680,6 +6724,62 @@ impl ReaderState {
             frontlight_warmth: self.frontlight_warmth,
             source_hash: 0,
             source_size: 0,
+        }
+    }
+
+    /// The type settings to show: the choices waiting in the Type sheet, or
+    /// else the ones the page is set in.
+    fn shown_type_settings(self) -> TypeSettings {
+        #[cfg(feature = "touch-ui")]
+        if let Some(draft) = self.type_draft {
+            return draft;
+        }
+        self.type_settings()
+    }
+
+    /// Take `settings` as the reader's own. Images are not a type choice, so
+    /// `suppress_images` is left alone.
+    #[cfg(feature = "touch-ui")]
+    fn set_type_settings(&mut self, settings: TypeSettings) {
+        self.font_size = settings.size;
+        self.line_spacing = settings.spacing;
+        self.font_weight = settings.weight;
+        self.set_typeface(settings.family, settings.pack);
+        self.alignment = settings.alignment;
+        self.margins = settings.margins;
+    }
+
+    /// Apply a change made in the Type sheet over a card book to the draft.
+    /// The book keeps its layout until the sheet closes.
+    #[cfg(feature = "touch-ui")]
+    fn draft_type_setting(mut self, change: impl FnOnce(Self) -> Self) -> Self {
+        let mut shown = self;
+        shown.set_type_settings(self.shown_type_settings());
+        let chosen = change(shown).type_settings();
+        self.type_draft = (chosen != self.type_settings()).then_some(chosen);
+        self
+    }
+
+    /// Whether a type change now belongs in the draft. The built-in guide is
+    /// laid out in memory, so it follows each tap itself.
+    #[cfg(feature = "touch-ui")]
+    fn drafts_type_settings(&self) -> bool {
+        self.view == AppView::Reading
+            && self.reading_overlay.is_touch_type_sheet()
+            && ReaderSource::from_book_id(self.book_id).is_sd()
+    }
+
+    /// Once the sheet is gone, take its draft as the reader's settings. A
+    /// reading session that ended under the sheet drops the draft instead.
+    #[cfg(feature = "touch-ui")]
+    fn settle_type_draft(&mut self) {
+        if self.type_draft.is_none() || self.drafts_type_settings() {
+            return;
+        }
+        if let Some(draft) = self.type_draft.take() {
+            if self.active_book_epoch.is_some() && !self.book_unreadable() {
+                self.set_type_settings(draft);
+            }
         }
     }
 
@@ -6762,8 +6862,14 @@ impl ReaderState {
             library_return_origin: self.library_return_origin,
             #[cfg(feature = "touch-ui")]
             settings_return_origin: self.settings_return_origin,
+            // Closing the Type sheet starts a relayout, so a refused one goes
+            // back to the page.
             #[cfg(feature = "touch-ui")]
-            reading_overlay: self.reading_overlay,
+            reading_overlay: if self.reading_overlay.is_touch_type_sheet() {
+                ReadingOverlay::None
+            } else {
+                self.reading_overlay
+            },
             #[cfg(feature = "touch-ui")]
             touch_place_pending: self.touch_place_pending,
             #[cfg(feature = "touch-ui")]
@@ -7125,6 +7231,7 @@ impl ReaderState {
         self.library_return_origin = ReturnOrigin::Home;
         self.settings_return_origin = ReturnOrigin::Home;
         self.reading_overlay = ReadingOverlay::None;
+        self.type_draft = None;
         self.touch_place_pending = false;
         self.touch_relayout_pending = false;
         self.read_request_pending = false;
@@ -8098,7 +8205,11 @@ impl ReaderState {
                 }
                 if next.can_adjust_touch_setting(key) {
                     let prev_orientation = next.orientation;
-                    next = apply_setting_key(next, key);
+                    next = if next.drafts_type_settings() {
+                        next.draft_type_setting(|state| apply_setting_key(state, key))
+                    } else {
+                        apply_setting_key(next, key)
+                    };
                     next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
@@ -8111,7 +8222,11 @@ impl ReaderState {
                 }
                 if next.can_adjust_touch_setting(key) {
                     let prev_orientation = next.orientation;
-                    next = apply_setting_value(next, key, value);
+                    next = if next.drafts_type_settings() {
+                        next.draft_type_setting(|state| apply_setting_value(state, key, value))
+                    } else {
+                        apply_setting_value(next, key, value)
+                    };
                     next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
@@ -17082,16 +17197,7 @@ mod tests {
         assert!(state.can_adjust_touch_setting(SettingKey::Margins));
 
         let set = |state: ReaderState, margins| {
-            state.apply_input(
-                CTX,
-                InputEvent::Touch {
-                    action: touch::UiAction::SetSetting {
-                        key: SettingKey::Margins,
-                        value: SettingValue::Margins(margins),
-                    },
-                    frame_epoch: 0,
-                },
-            )
+            choose_type(state, SettingKey::Margins, SettingValue::Margins(margins))
         };
         let wide = set(state, Margins::Wide);
         assert_eq!(wide.view, AppView::Reading);
@@ -18035,6 +18141,13 @@ mod tests {
         )
     }
 
+    /// Make one choice in the Type sheet, then close it.
+    #[cfg(feature = "touch-ui")]
+    fn choose_type(sheet: ReaderState, key: SettingKey, value: SettingValue) -> ReaderState {
+        let chosen = touch_action(sheet, touch::UiAction::SetSetting { key, value });
+        touch_action(chosen, touch::UiAction::DismissReadingOverlay)
+    }
+
     #[cfg(feature = "touch-ui")]
     fn touch_settings_with_clock(clock: WallClock) -> ReaderState {
         let mut state = ReaderState::boot()
@@ -18490,15 +18603,10 @@ mod tests {
             },
         );
         let set_pack = |pack| {
-            let next = two_packs.apply_input(
-                CTX,
-                InputEvent::Touch {
-                    action: touch::UiAction::SetSetting {
-                        key: SettingKey::FontFamily,
-                        value: SettingValue::FontPack(pack),
-                    },
-                    frame_epoch: 0,
-                },
+            let next = choose_type(
+                two_packs,
+                SettingKey::FontFamily,
+                SettingValue::FontPack(pack),
             );
             (next.font_family, next.font_pack)
         };
@@ -18710,6 +18818,173 @@ mod tests {
         assert_eq!(restored_settings.font_size, FontSize::Large);
     }
 
+    /// A card book open in the Type sheet, with two font packs on the card.
+    #[cfg(feature = "touch-ui")]
+    fn type_sheet_over_card_book() -> ReaderState {
+        let mut state = reading(0, 3, 120);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.custom_font_available = true;
+        state.font_pack_count = 2;
+        state.stamp_page_layout();
+        state
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn step_typeface(state: ReaderState, value: SettingValue) -> ReaderState {
+        touch_action(
+            state,
+            touch::UiAction::SetSetting {
+                key: SettingKey::FontFamily,
+                value,
+            },
+        )
+    }
+
+    /// Passing a typeface on the way to another one costs nothing. The book
+    /// is laid out once, for the choice the sheet closes with.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn type_choices_wait_for_the_sheet_to_close() {
+        let sheet = type_sheet_over_card_book();
+        let mut state = sheet;
+        for value in [
+            SettingValue::FontFamily(FontFamily::Merriweather),
+            SettingValue::FontPack(0),
+            SettingValue::FontPack(1),
+        ] {
+            let next = step_typeface(state, value);
+            assert_eq!(storage_command_for_transition(&state, &next, 17), None);
+            assert!(!progress_owed(&state, &next, None));
+            assert_eq!(next.type_settings(), sheet.type_settings());
+            assert_eq!(next.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert!(touch_first_input_owes_render(&state, &next, false, true));
+            assert!(next
+                .render_request(RenderKind::Page)
+                .touch_reading_hub
+                .type_sample());
+            state = next;
+        }
+        let shown = state.render_request(RenderKind::Page);
+        assert_eq!(
+            (shown.font_family, shown.font_pack),
+            (FontFamily::Custom, 1)
+        );
+
+        let closed = touch_action(state, touch::UiAction::DismissReadingOverlay);
+        assert_eq!(
+            (closed.font_family, closed.font_pack),
+            (FontFamily::Custom, 1)
+        );
+        assert!(!closed
+            .render_request(RenderKind::Page)
+            .touch_reading_hub
+            .type_sample());
+        let command = storage_command_for_transition(&state, &closed, 18);
+        match command {
+            Some(StorageCommand::OpenBook {
+                previous: Some(departing),
+                type_settings,
+                resolve_place: true,
+                ..
+            }) => {
+                assert_eq!(departing, sheet.persisted());
+                assert_eq!(type_settings, closed.type_settings());
+            }
+            other => panic!("expected one resolve_place OpenBook, got {other:?}"),
+        }
+        let hold = open_hold(&command.unwrap(), &state);
+        assert_eq!(hold.kind, Some(OpenHoldKind::TypeRelayout));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn type_choices_that_end_where_they_began_cost_nothing() {
+        let sheet = type_sheet_over_card_book();
+        let away = step_typeface(sheet, SettingValue::FontPack(1));
+        let back = step_typeface(away, SettingValue::FontFamily(FontFamily::Literata));
+        assert_eq!(back.type_draft, None);
+        assert!(!back
+            .render_request(RenderKind::Page)
+            .touch_reading_hub
+            .type_sample());
+        let closed = touch_action(back, touch::UiAction::DismissReadingOverlay);
+        assert_eq!(closed.type_settings(), sheet.type_settings());
+        assert_eq!(storage_command_for_transition(&back, &closed, 17), None);
+        assert!(!progress_owed(&back, &closed, None));
+    }
+
+    /// Every way out of the sheet keeps the choice.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn leaving_the_type_sheet_any_way_applies_the_choice() {
+        let chosen = step_typeface(type_sheet_over_card_book(), SettingValue::FontPack(1));
+        let touch = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        for event in [
+            touch(touch::UiAction::DismissReadingOverlay),
+            touch(touch::UiAction::Back),
+            touch(touch::UiAction::Home),
+            InputEvent::HomeTap {
+                battery_percent: 80,
+            },
+            InputEvent::button(Button::Back),
+        ] {
+            let left = chosen.apply_input(CTX, event);
+            assert_eq!(left.view, AppView::Reading, "{event:?}");
+            assert_eq!(left.reading_overlay, ReadingOverlay::None, "{event:?}");
+            assert_eq!(left.type_draft, None, "{event:?}");
+            assert!(
+                matches!(
+                    storage_command_for_transition(&chosen, &left, 17),
+                    Some(StorageCommand::OpenBook { type_settings, .. })
+                        if (type_settings.family, type_settings.pack) == (FontFamily::Custom, 1)
+                ),
+                "{event:?}"
+            );
+        }
+
+        // Settings shows the choice, and the book is laid out on the way back.
+        let settings = touch_action(chosen, touch::UiAction::OpenView(AppView::Settings));
+        assert_eq!(settings.view, AppView::Settings);
+        assert_eq!(
+            (settings.font_family, settings.font_pack),
+            (FontFamily::Custom, 1)
+        );
+        assert_eq!(storage_command_for_transition(&chosen, &settings, 17), None);
+        let back = touch_action(settings, touch::UiAction::Back);
+        assert_eq!(back.view, AppView::Reading);
+        assert!(matches!(
+            storage_command_for_transition(&settings, &back, 18),
+            Some(StorageCommand::OpenBook { type_settings, .. })
+                if type_settings == settings.type_settings()
+        ));
+    }
+
+    /// A rescan that takes the chosen pack away leaves the page's own type.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_rescan_drops_a_choice_whose_pack_is_gone() {
+        let sheet = type_sheet_over_card_book();
+        let chosen = step_typeface(sheet, SettingValue::FontPack(1));
+        let rescan = |count, kept| {
+            chosen.apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count,
+                    kept,
+                    list: 0,
+                },
+            )
+        };
+        assert!(rescan(2, 0b11).type_draft.is_some());
+        assert_eq!(rescan(2, 0b01).type_draft, None);
+        assert_eq!(rescan(1, 0b11).type_draft, None);
+        assert_eq!(rescan(0, 0).type_settings(), sheet.type_settings());
+    }
+
     #[cfg(feature = "touch-ui")]
     #[test]
     fn touch_first_in_place_type_sheet_relayout_emits_resolve_place_open() {
@@ -18718,15 +18993,10 @@ mod tests {
         state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         state.stamp_page_layout();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         assert_eq!(resized.view, AppView::Reading);
         assert_eq!(resized.font_size, FontSize::Large);
@@ -18753,10 +19023,10 @@ mod tests {
             "must not write stale page 120 under new layout"
         );
 
-        // Failed reopen restores previous font_size and TouchTypeSheet overlay.
+        // A failed reopen restores the font size and leaves the sheet closed.
         let rolled_back = resized.restore_after_failed_open(state.open_rollback());
         assert_eq!(rolled_back.font_size, FontSize::Medium);
-        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::None);
 
         // A load failure is not a clean refusal: the prior buffer may be gone.
         let mut failed = resized;
@@ -19230,15 +19500,10 @@ mod tests {
         state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         state.stamp_page_layout();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         let cmd = storage_command_for_transition(&state, &resized, 42).expect("OpenBook command");
         let hold = open_hold(&cmd, &state);
@@ -19339,15 +19604,10 @@ mod tests {
         // JumpChapter, and Chapters -> Back ExtendSection.
         let mut sheet_state = state;
         sheet_state.reading_overlay = ReadingOverlay::TouchTypeSheet;
-        let resized = sheet_state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            sheet_state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         assert!(matches!(
             storage_command_for_transition(&sheet_state, &resized, 77),
@@ -19678,15 +19938,10 @@ mod tests {
         state.stamp_page_layout();
         let rollback = state.open_rollback();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         // Custom font becomes unavailable while the failed open is in flight.
         let unavailable = resized.apply_library_event(
@@ -20793,15 +21048,10 @@ mod tests {
         let closed = sheet.apply_input(CTX, InputEvent::button(Button::Back));
         assert_eq!(closed.view, AppView::Reading);
         assert_eq!(closed.reading_overlay, ReadingOverlay::None);
-        let resized = sheet.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 1,
-            },
+        let resized = choose_type(
+            sheet,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         let relayout_cmd = storage_command_for_transition(&sheet, &resized, 33).unwrap();
         let relayout_hold = open_hold(&relayout_cmd, &sheet);
@@ -20819,8 +21069,7 @@ mod tests {
 
         // touch_relayout_pending sets RELAYOUT_PENDING bit 5 without changing RenderRequest size,
         // blocks edits/Settings/turns/edge slides/staging even when each action's hosting surface
-        // would normally accept it, allows dismissal to None, and blocks a second HomeTap/Back
-        // from navigating to Home while still pending.
+        // would normally accept it, and keeps HomeTap/Back from leaving the page while pending.
         let mut bare_light = resized.apply_input(
             CTX,
             InputEvent::Touch {
@@ -20922,7 +21171,7 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(no_hub.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(no_hub.reading_overlay, ReadingOverlay::None);
 
         for action in [
             InputEvent::Touch {
@@ -20939,28 +21188,11 @@ mod tests {
                 frame_epoch: 1,
             },
         ] {
-            let dismissed = pending.apply_input(CTX, action);
-            assert_eq!(dismissed.view, AppView::Reading);
-            assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
-            assert!(dismissed.touch_relayout_pending);
-            // Second Back/HomeTap/Home does NOT leave Reading while pending.
-            assert_eq!(
-                dismissed.apply_input(CTX, InputEvent::home_tap(50)).view,
-                AppView::Reading
-            );
-            assert_eq!(
-                dismissed
-                    .apply_input(
-                        CTX,
-                        InputEvent::Touch {
-                            action: touch::UiAction::Back,
-                            frame_epoch: 1,
-                        },
-                    )
-                    .view,
-                AppView::Reading
-            );
-            assert_eq!(dismissed.next_page_request(CTX), None);
+            let after = pending.apply_input(CTX, action);
+            assert_eq!(after.view, AppView::Reading);
+            assert_eq!(after.reading_overlay, ReadingOverlay::None);
+            assert!(after.touch_relayout_pending);
+            assert_eq!(after.next_page_request(CTX), None);
         }
 
         // Settings opened from TouchTypeSheet sets settings_return_origin = Reading and returns to bare Reading.

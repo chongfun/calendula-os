@@ -103,6 +103,11 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     deadline = Instant::now() + Duration::from_millis(250);
                     continue;
                 }
+                if fw_common::sleep_through_type_sheet() {
+                    esp_println::println!("s3-power: idle timeout closes the type sheet");
+                    deadline = Instant::now() + Duration::from_secs(1);
+                    continue;
+                }
                 esp_println::println!("s3-power: idle timeout");
                 sleep_generation = sleep_generation.wrapping_add(1);
                 match enter_sleep(sleep_generation, SleepTrigger::Idle, idle, seen_activity).await {

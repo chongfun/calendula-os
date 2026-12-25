@@ -364,7 +364,6 @@ struct EmulatedTypeRelayout {
     book_id: u32,
     request_tag: u16,
     rollback: app_core::BookOpenRollback,
-    dismissed_while_pending: bool,
     cached: bool,
     page_ratio_num: u32,
     page_ratio_den: u32,
@@ -656,6 +655,15 @@ impl Emulator {
                 self.forget_what_a_boot_loses();
                 self.render(app_core::RenderKind::Page);
             } else {
+                // A waiting type choice closes the sheet, and the sleep
+                // waits for the book's new pages.
+                if self.state.type_draft.is_some() {
+                    self.apply_input_event(InputEvent::Touch {
+                        action: UiAction::DismissReadingOverlay,
+                        frame_epoch: self.frame_epoch,
+                    });
+                    self.complete_emulated_type_relayout();
+                }
                 self.sleeping = true;
                 self.cancel_pending_sd_open();
                 self.cancel_touch_jump();
@@ -682,25 +690,9 @@ impl Emulator {
     }
 
     fn apply_input_event(&mut self, event: InputEvent) {
-        if let Some(mut pending) = self.type_relayout_pending {
-            let dismiss_requested = match event {
-                InputEvent::HomeTap { .. } => true,
-                InputEvent::Sample { button, .. }
-                    if app_core::orient_button(self.state.orientation, button)
-                        == Some(Button::Back) =>
-                {
-                    true
-                }
-                InputEvent::Touch {
-                    action: UiAction::DismissReadingOverlay,
-                    frame_epoch,
-                } if frame_epoch == self.frame_epoch => true,
-                _ => false,
-            };
-            if dismiss_requested && !pending.dismissed_while_pending {
-                pending.dismissed_while_pending = true;
-                self.type_relayout_pending = Some(pending);
-            }
+        // The Type sheet closed before the relayout began, so nothing on the
+        // page answers until the new pages land.
+        if self.type_relayout_pending.is_some() {
             return;
         }
         if self.touch_jump_pending.is_some()
@@ -853,7 +845,6 @@ impl Emulator {
                             .opening_request_tag
                             .unwrap_or_else(|| app_core::loaded_request_tag(req_id)),
                         rollback: hold.rollback.expect("TypeRelayout hold includes rollback"),
-                        dismissed_while_pending: false,
                         cached,
                         page_ratio_num,
                         page_ratio_den,
@@ -865,7 +856,7 @@ impl Emulator {
                         awaiting_jump_result = true;
                         self.cancel_active_touch_for_conflict();
                         self.frame_epoch = self.frame_epoch.wrapping_add(1);
-                        self.displayed_hit_map.retain_type_close();
+                        self.displayed_hit_map = HitMap::EMPTY;
                     }
                     relayout_started = Some(pending);
                 }
@@ -1742,9 +1733,6 @@ impl Emulator {
                         self.canceled_jump_tags.insert(relayout.request_tag);
                         self.state.set_touch_relayout_pending(false);
                         self.state = self.state.restore_after_failed_open(relayout.rollback);
-                        if relayout.dismissed_while_pending {
-                            self.state.reading_overlay = app_core::ReadingOverlay::None;
-                        }
                     }
                 }
             }
@@ -1846,9 +1834,6 @@ impl Emulator {
                             relayout.layout_key.2,
                         );
                         self.sd_reader_status = EmulatedReaderStatus::Ready;
-                        if relayout.dismissed_while_pending {
-                            self.state.reading_overlay = app_core::ReadingOverlay::None;
-                        }
                     }
                     LibraryEvent::BookOpenFailed {
                         catalog_mismatch,
@@ -1867,9 +1852,6 @@ impl Emulator {
                             }
                         }
                         self.state = self.state.restore_after_failed_open(relayout.rollback);
-                        if relayout.dismissed_while_pending {
-                            self.state.reading_overlay = app_core::ReadingOverlay::None;
-                        }
                         if catalog_mismatch || self.state.has_stale_touch_sd_book() {
                             self.state.invalidate_stale_reading_session(self.ctx);
                         }
@@ -5306,6 +5288,25 @@ mod tests {
             .bounds
     }
 
+    fn open_type_sheet(emu: &mut Emulator, clock_ms: &mut u32) {
+        for overlay in [
+            app_core::ReadingOverlay::TouchHub,
+            app_core::ReadingOverlay::TouchTypeSheet,
+        ] {
+            let rect = find_target_rect(emu, UiAction::OpenReadingOverlay(overlay));
+            tap_center(emu, rect, clock_ms);
+        }
+    }
+
+    /// Close the Type sheet when it is open, which lays the book out in the
+    /// type picked on it.
+    fn close_type_sheet(emu: &mut Emulator, clock_ms: &mut u32) {
+        if emu.state().reading_overlay.is_touch_type_sheet() {
+            let rect = find_target_rect(emu, UiAction::DismissReadingOverlay);
+            tap_center(emu, rect, clock_ms);
+        }
+    }
+
     fn has_action(emu: &Emulator, target: UiAction) -> bool {
         emu.displayed_hit_map()
             .targets()
@@ -7088,7 +7089,8 @@ mod tests {
             tap_center(&mut emu, aa_rect, &mut clock);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
 
-            // Uncached FontSize::Large takes 2 refreshes (pending plate + settled result) and keeps sheet open.
+            // Picking uncached FontSize::Large costs a sample. Closing the sheet costs the
+            // note over the departed page and the page in its new type.
             let r_large = emu.refresh_count();
             let large_rect = find_setting_rect(
                 &emu,
@@ -7096,22 +7098,44 @@ mod tests {
                 SettingValue::FontSize(FontSize::Large),
             );
             tap_center(&mut emu, large_rect, &mut clock);
-            assert_eq!(emu.refresh_count(), r_large + 2);
+            close_type_sheet(&mut emu, &mut clock);
+            assert_eq!(emu.refresh_count(), r_large + 3);
             assert_eq!(emu.state().font_size, FontSize::Large);
-            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
             assert!(!emu.state().touch_relayout_pending);
 
+            // Passing over sizes costs one sample each, and coming back to the size the
+            // sheet opened with lays nothing out.
+            open_type_sheet(&mut emu, &mut clock);
+            let r_pass = emu.refresh_count();
+            let layouts = emu.layout_pages.len();
+            for size in [FontSize::Small, FontSize::Medium, FontSize::Large] {
+                let rect =
+                    find_setting_rect(&emu, SettingKey::FontSize, SettingValue::FontSize(size));
+                tap_center(&mut emu, rect, &mut clock);
+                assert_eq!(emu.state().font_size, FontSize::Large);
+            }
+            assert_eq!(emu.refresh_count(), r_pass + 3);
+            let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close_rect, &mut clock);
+            assert_eq!(emu.refresh_count(), r_pass + 4);
+            assert_eq!(emu.layout_pages.len(), layouts);
+
             // Direct non-adjacent jump Large -> Small skips intermediate Medium relayout.
+            open_type_sheet(&mut emu, &mut clock);
             let small_rect = find_setting_rect(
                 &emu,
                 SettingKey::FontSize,
                 SettingValue::FontSize(FontSize::Small),
             );
             tap_center(&mut emu, small_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(emu.state().font_size, FontSize::Small);
-            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
 
-            // Flipping back to cached Medium takes 1 refresh and restores exact cached pagination & page.
+            // Flipping back to cached Medium takes the sample and 1 more refresh, and
+            // restores exact cached pagination & page.
+            open_type_sheet(&mut emu, &mut clock);
             let r_med = emu.refresh_count();
             let med_rect = find_setting_rect(
                 &emu,
@@ -7119,7 +7143,8 @@ mod tests {
                 SettingValue::FontSize(FontSize::Medium),
             );
             tap_center(&mut emu, med_rect, &mut clock);
-            assert_eq!(emu.refresh_count(), r_med + 1);
+            close_type_sheet(&mut emu, &mut clock);
+            assert_eq!(emu.refresh_count(), r_med + 2);
             assert_eq!(emu.state().font_size, FontSize::Medium);
             assert_eq!(emu.state().sd_total_pages, 18);
             assert_eq!(emu.state().page, 9);
@@ -7128,48 +7153,46 @@ mod tests {
 
             // Exercise the remaining 4 controls: Custom Font, FontWeight, LineSpacing, Alignment.
             emu.set_custom_font_available(true);
-            // Re-render current sheet so Custom hit target appears cleanly.
-            let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-            tap_center(&mut emu, close_rect, &mut clock);
-            let hub_btn =
-                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
-            tap_center(&mut emu, hub_btn, &mut clock);
-            let aa_rect = find_target_rect(
-                &emu,
-                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-            );
-            tap_center(&mut emu, aa_rect, &mut clock);
-
             for fam in [FontFamily::Merriweather, FontFamily::Custom] {
+                open_type_sheet(&mut emu, &mut clock);
                 let fam_rect =
                     find_setting_rect(&emu, SettingKey::FontFamily, SettingValue::FontFamily(fam));
                 tap_center(&mut emu, fam_rect, &mut clock);
+                close_type_sheet(&mut emu, &mut clock);
                 assert_eq!(emu.state().font_family, fam);
             }
 
+            open_type_sheet(&mut emu, &mut clock);
             let heavy_rect = find_setting_rect(
                 &emu,
                 SettingKey::FontWeight,
                 SettingValue::FontWeight(FontWeight::Heavy),
             );
             tap_center(&mut emu, heavy_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(emu.state().font_weight, FontWeight::Heavy);
 
+            open_type_sheet(&mut emu, &mut clock);
             let relaxed_rect = find_setting_rect(
                 &emu,
                 SettingKey::LineSpacing,
                 SettingValue::LineSpacing(LineSpacing::Relaxed),
             );
             tap_center(&mut emu, relaxed_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(emu.state().line_spacing, LineSpacing::Relaxed);
 
+            open_type_sheet(&mut emu, &mut clock);
             let left_rect = find_setting_rect(
                 &emu,
                 SettingKey::Alignment,
                 SettingValue::Alignment(Alignment::Left),
             );
             tap_center(&mut emu, left_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(emu.state().alignment, Alignment::Left);
+
+            open_type_sheet(&mut emu, &mut clock);
 
             // SETTINGS -> opens Settings with Reading return origin, Back returns to bare Reading (no sheet).
             let settings_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
@@ -7495,6 +7518,7 @@ mod tests {
                 SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
             );
             tap_center(&mut emu, top_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(
                 emu.state().orientation,
                 DisplayOrientation::LandscapeButtonsTop
@@ -7533,6 +7557,7 @@ mod tests {
                 SettingValue::Orientation(DisplayOrientation::LandscapeButtonsBottom),
             );
             tap_center(&mut emu, btm_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(
                 emu.state().orientation,
                 DisplayOrientation::LandscapeButtonsBottom
@@ -7555,6 +7580,7 @@ mod tests {
                 SettingValue::Orientation(DisplayOrientation::PortraitButtonsLeft),
             );
             tap_center(&mut emu, port_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(
                 emu.state().orientation,
                 DisplayOrientation::PortraitButtonsLeft
@@ -7604,6 +7630,7 @@ mod tests {
                 SettingValue::Orientation(DisplayOrientation::LandscapeButtonsTop),
             );
             tap_center(&mut emu, fourth_top, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert_eq!(
                 emu.state().orientation,
                 DisplayOrientation::LandscapeButtonsTop
@@ -7719,13 +7746,12 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert_eq!(emu.state().font_size, FontSize::Large);
         let large_page = emu.state().page;
         let large_total = emu.state().sd_total_pages;
 
         // Home -> Continue landing at the same relaid-out page keeps canonical 9/18.
-        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-        tap_center(&mut emu, close_rect, &mut clock);
         emu.home_tap();
         let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
         tap_center(&mut emu, cont, &mut clock);
@@ -7790,13 +7816,12 @@ mod tests {
         emu.set_hold_storage(true);
         let r_cached = emu.refresh_count();
         tap_center(&mut emu, med_rect, &mut clock);
-        assert_eq!(emu.refresh_count(), r_cached);
-        assert_eq!(emu.displayed_hit_map().len(), 1);
-        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-        tap_center(&mut emu, close_rect, &mut clock);
-        assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
-        emu.complete_emulated_type_relayout();
+        close_type_sheet(&mut emu, &mut clock);
+        // The sample alone. A layout already on the card draws no note.
         assert_eq!(emu.refresh_count(), r_cached + 1);
+        assert_eq!(emu.displayed_hit_map().len(), 0);
+        emu.complete_emulated_type_relayout();
+        assert_eq!(emu.refresh_count(), r_cached + 2);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert_eq!(emu.state().sd_total_pages, 18);
         assert_eq!(emu.state().page, 9);
@@ -7951,19 +7976,14 @@ mod tests {
             emu.canonical_place.get(&book_id),
             Some(EmulatedPlace::Partial { page: 9, .. })
         ));
-        let hub = find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
-        tap_center(&mut emu, hub, &mut clock);
-        let aa = find_target_rect(
-            &emu,
-            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-        );
-        tap_center(&mut emu, aa, &mut clock);
         for (size, expected_page, expected_total) in [
             (FontSize::Medium, 9 * 18 / large_total, 18),
             (FontSize::Large, 9, large_total),
         ] {
+            open_type_sheet(&mut emu, &mut clock);
             let rect = find_setting_rect(&emu, SettingKey::FontSize, SettingValue::FontSize(size));
             tap_center(&mut emu, rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             let pending = emu.type_relayout_pending.expect("pending cached relayout");
             assert!(pending.cached);
             assert_eq!(
@@ -8129,6 +8149,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_partial_grow, size_large_g, &mut clock_g);
+        close_type_sheet(&mut emu_partial_grow, &mut clock_g);
         let large_g = emu_partial_grow.state().type_settings();
         emu_partial_grow.library_event(LibraryEvent::Loaded {
             book_id: book_g,
@@ -8216,6 +8237,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_partial_clamp, large_c, &mut clock_c);
+        close_type_sheet(&mut emu_partial_clamp, &mut clock_c);
         assert!(
             emu_partial_clamp.state().page > 0,
             "unknown next-chapter offset 0 must not clamp partial relayout page to 0"
@@ -8280,12 +8302,14 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_partial_uncached, large_rect2, &mut clock2);
+        close_type_sheet(&mut emu_partial_uncached, &mut clock2);
         assert_eq!(emu_partial_uncached.state().sd_total_pages, 0);
         assert!(!emu_partial_uncached.layout_pages.contains_key(&(
             emu_partial_uncached.state().book_id,
             emu_partial_uncached.state().type_settings(),
             true
         )));
+        open_type_sheet(&mut emu_partial_uncached, &mut clock2);
         let med_rect2 = find_setting_rect(
             &emu_partial_uncached,
             SettingKey::FontSize,
@@ -8294,9 +8318,10 @@ mod tests {
         emu_partial_uncached.set_hold_storage(true);
         let r_before = emu_partial_uncached.refresh_count();
         tap_center(&mut emu_partial_uncached, med_rect2, &mut clock2);
+        close_type_sheet(&mut emu_partial_uncached, &mut clock2);
         // Returning to the earlier partial-only Medium layout still renders a pending plate.
         assert!(emu_partial_uncached.state().touch_relayout_pending);
-        assert_eq!(emu_partial_uncached.refresh_count(), r_before + 1);
+        assert_eq!(emu_partial_uncached.refresh_count(), r_before + 2);
         assert!(
             !emu_partial_uncached
                 .type_relayout_pending
@@ -8306,11 +8331,8 @@ mod tests {
     }
 
     #[test]
-    fn touch_type_sheet_pending_plate_dismissal_staleness_frontlight_and_recovery() {
-        use app_core::{
-            touch::{SwipePolicy, TouchModal},
-            ReadingOverlay, SettingKey, SettingValue,
-        };
+    fn touch_type_sheet_pending_plate_frontlight_and_recovery() {
+        use app_core::{ReadingOverlay, SettingKey, SettingValue};
         use display::font::{FontSize, LineSpacing};
 
         let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
@@ -8366,15 +8388,10 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large_rect, &mut clock);
-        assert_eq!(emu.refresh_count(), r_before + 1);
+        close_type_sheet(&mut emu, &mut clock);
+        assert_eq!(emu.refresh_count(), r_before + 2);
         assert!(emu.state().touch_relayout_pending);
-        assert_eq!(emu.displayed_hit_map().modal, TouchModal::TypeSheet);
-        assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
-        assert_eq!(emu.displayed_hit_map().targets().len(), 1);
-        assert_eq!(
-            emu.displayed_hit_map().targets()[0].tap,
-            Some(UiAction::DismissReadingOverlay)
-        );
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         let pending_tag = emu.pending_reader_reply().expect("pending relayout tag").1;
         let book_id = emu.state().book_id;
         let frame_epoch = emu.frame_epoch;
@@ -8397,7 +8414,7 @@ mod tests {
         assert!(emu.state().touch_relayout_pending);
         assert!(emu.state().touch_place_pending);
         assert!(!emu.canceled_jump_tags.contains(&pending_tag));
-        assert_eq!(emu.refresh_count(), r_before + 1);
+        assert_eq!(emu.refresh_count(), r_before + 2);
         assert_eq!(emu.frame_epoch, frame_epoch);
         assert!(matches!(
             emu.canonical_place.get(&book_id),
@@ -8405,30 +8422,19 @@ mod tests {
         ));
         emu.input(Button::PageNext);
         assert_eq!(emu.state().page, 0);
-        assert_eq!(emu.refresh_count(), r_before + 1);
+        assert_eq!(emu.refresh_count(), r_before + 2);
 
         // Frontlight toggle still updates PWM/save without repainting Reading or breaking relayout.
         let pwm_before = emu.frontlight_pwm_count();
         emu.toggle_frontlight();
         assert_eq!(emu.frontlight_pwm_count(), pwm_before + 1);
-        assert_eq!(emu.refresh_count(), r_before + 1);
+        assert_eq!(emu.refresh_count(), r_before + 2);
 
-        // Stale frame_epoch Close is rejected; live Close latches dismissal cleanly with 0 refreshes.
-        let stale_epoch = emu.frame_epoch.wrapping_sub(1);
-        emu.apply_input_event(InputEvent::Touch {
-            action: UiAction::DismissReadingOverlay,
-            frame_epoch: stale_epoch,
-        });
-        assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
-        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-        tap_center(&mut emu, close_rect, &mut clock);
-        assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
-        assert_eq!(emu.refresh_count(), r_before + 1);
-        // Duplicate HomeTap while already dismissed is swallowed without navigating Home.
+        // HomeTap while the pages are owed is swallowed without navigating Home.
         emu.home_tap();
         assert_eq!(emu.state().view, AppView::Reading);
 
-        // Completion lands in 1 more refresh and applies latched dismissal (bare Reading).
+        // Completion lands in 1 more refresh, on the page with no sheet over it.
         emu.library_event(LibraryEvent::Loaded {
             book_id: emu.state().book_id,
             pages: 22,
@@ -8444,14 +8450,14 @@ mod tests {
             jump_landing: app_core::JumpLanding::Chosen,
             layout_stamp: None,
         });
-        assert_eq!(emu.refresh_count(), r_before + 2);
+        assert_eq!(emu.refresh_count(), r_before + 3);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert!(!emu.state().touch_relayout_pending);
         assert!(!emu.state().touch_place_pending);
         assert_eq!(emu.state().page, 5);
         assert!(emu.canceled_jump_tags.contains(&pending_tag));
 
-        // Next relayout -> dismiss via HomeTap while pending -> BookOpenFailed rolls back & dismisses!
+        // Next relayout -> BookOpenFailed goes back to the old type.
         let hub_btn =
             find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
         tap_center(&mut emu, hub_btn, &mut clock);
@@ -8466,6 +8472,7 @@ mod tests {
             SettingValue::LineSpacing(LineSpacing::Compact),
         );
         tap_center(&mut emu, compact_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         let fail_tag = emu.pending_reader_reply().unwrap().1;
         emu.home_tap();
         assert_eq!(emu.state().view, AppView::Reading);
@@ -8494,6 +8501,7 @@ mod tests {
             SettingValue::LineSpacing(LineSpacing::Compact),
         );
         tap_center(&mut emu, compact_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         let unread_tag = emu.pending_reader_reply().unwrap().1;
         emu.library_event(LibraryEvent::BookOpenUnreadable {
             book_id: emu.state().book_id,
@@ -8538,6 +8546,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu, med_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert!(emu.state().touch_relayout_pending);
         emu.input(Button::Power);
         assert!(emu.sleeping());
@@ -8547,6 +8556,38 @@ mod tests {
         assert!(!emu.state().touch_relayout_pending);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert_eq!(emu.state().font_size, FontSize::Large);
+
+        // Power over a choice still waiting takes it to sleep.
+        let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
+        tap_center(&mut emu, cont, &mut clock);
+        let reopen_tag = emu.sd_open_pending.unwrap().1;
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 22,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(5),
+            text_replaced: true,
+            request_tag: reopen_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
+        });
+        open_type_sheet(&mut emu, &mut clock);
+        let small_rect = find_setting_rect(
+            &emu,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Small),
+        );
+        tap_center(&mut emu, small_rect, &mut clock);
+        assert_eq!(emu.state().font_size, FontSize::Large);
+        emu.input(Button::Power);
+        assert!(emu.sleeping());
+        assert_eq!(emu.state().font_size, FontSize::Small);
+        assert_eq!(emu.state().type_draft, None);
     }
 
     #[test]
@@ -8605,6 +8646,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
 
         assert_eq!(emu.state().view, AppView::Reading);
         assert_eq!(emu.state().font_size, FontSize::Large);
@@ -8614,7 +8656,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_type_sheet_same_epoch_scan_honors_pending_dismissal() {
+    fn touch_type_sheet_scan_keeps_or_ends_a_pending_relayout() {
         use app_core::{ReadingOverlay, SettingKey, SettingValue};
         use display::font::FontSize;
 
@@ -8669,13 +8711,10 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large_rect, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert!(emu.state().touch_relayout_pending);
 
-        // Close while held, then same-epoch Scanned keeps the valid relayout
-        // active and completion settles directly to bare Reading.
-        let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-        tap_center(&mut emu, close_rect, &mut clock);
-        assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
+        // A same-epoch Scanned keeps the valid relayout active.
         emu.library_event(LibraryEvent::Scanned {
             count: 1,
             catalog_epoch: 1,
@@ -8689,51 +8728,22 @@ mod tests {
         assert!(emu.sd_open_pending.is_none());
         assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
 
-        // Without pending dismissal, same-epoch Scanned keeps relayout active and
-        // lands on TouchTypeSheet; a catalog-epoch change cancels and rolls back.
-        let hub_btn =
-            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
-        tap_center(&mut emu, hub_btn, &mut clock);
-        let aa_rect = find_target_rect(
-            &emu,
-            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-        );
-        tap_center(&mut emu, aa_rect, &mut clock);
+        // Different-epoch Scanned invalidates the active relayout and rolls back.
+        open_type_sheet(&mut emu, &mut clock);
         let med_rect = find_setting_rect(
             &emu,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu, med_rect, &mut clock);
-        assert!(emu.state().touch_relayout_pending);
-        assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
-        emu.library_event(LibraryEvent::Scanned {
-            count: 1,
-            catalog_epoch: 1,
-        });
-        assert!(emu.type_relayout_pending.is_some());
-        emu.complete_emulated_type_relayout();
-        assert_eq!(emu.state().view, AppView::Reading);
-        assert_eq!(emu.state().font_size, FontSize::Medium);
-        assert!(!emu.state().touch_relayout_pending);
-        assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchTypeSheet);
-        assert!(emu.sd_open_pending.is_none());
-        assert_eq!(emu.sd_reader_status, EmulatedReaderStatus::Ready);
-
-        // Different-epoch Scanned invalidates the active relayout and rolls back.
-        let large_rect2 = find_setting_rect(
-            &emu,
-            SettingKey::FontSize,
-            SettingValue::FontSize(FontSize::Large),
-        );
-        tap_center(&mut emu, large_rect2, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         emu.library_event(LibraryEvent::Scanned {
             count: 2,
             catalog_epoch: 2,
         });
         assert!(emu.type_relayout_pending.is_none());
         assert!(!emu.state().touch_relayout_pending);
-        assert_eq!(emu.state().font_size, FontSize::Medium);
+        assert_eq!(emu.state().font_size, FontSize::Large);
 
         // Returning to cached Medium from a partial Large open with unknown total
         // does not treat the partial frontier (20 vs 40) as the whole-book total.
@@ -8818,6 +8828,7 @@ mod tests {
                 SettingValue::FontSize(FontSize::Medium),
             );
             tap_center(&mut emu_p, med_p, &mut clk);
+            close_type_sheet(&mut emu_p, &mut clk);
             emu_p.state().page
         };
         assert_eq!(project_partial_large(20), project_partial_large(40));
@@ -8877,15 +8888,18 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_scan, large_s, &mut clock_s);
+        close_type_sheet(&mut emu_scan, &mut clock_s);
         assert_eq!(emu_scan.state().page, 11);
         // Same-epoch Scanned cancels a held edit without discarding canonical 9/18.
         emu_scan.set_hold_storage(true);
+        open_type_sheet(&mut emu_scan, &mut clock_s);
         let med_s = find_setting_rect(
             &emu_scan,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu_scan, med_s, &mut clock_s);
+        close_type_sheet(&mut emu_scan, &mut clock_s);
         emu_scan.library_event(LibraryEvent::Scanned {
             count: 1,
             catalog_epoch: 1,
@@ -8902,12 +8916,14 @@ mod tests {
         // Removing the active book row under a same-epoch Scanned cancels a held edit
         // so navigation is unblocked and late replies for that removed row are ignored.
         emu_scan.set_hold_storage(true);
+        open_type_sheet(&mut emu_scan, &mut clock_s);
         let small_s = find_setting_rect(
             &emu_scan,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Small),
         );
         tap_center(&mut emu_scan, small_s, &mut clock_s);
+        close_type_sheet(&mut emu_scan, &mut clock_s);
         let stale_tag = emu_scan.type_relayout_pending.unwrap().request_tag;
         let stale_book = emu_scan.state().book_id;
         emu_scan.library_event(LibraryEvent::Scanned {
@@ -9005,13 +9021,16 @@ mod tests {
             SettingValue::FontSize(FontSize::Small),
         );
         tap_center(&mut emu, small, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert_eq!(emu.state().page, 16);
+        open_type_sheet(&mut emu, &mut clock);
         let medium = find_setting_rect(
             &emu,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu, medium, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert_eq!(
             emu.state().page,
             21,
@@ -9069,6 +9088,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_grow, large_g, &mut clk_g);
+        close_type_sheet(&mut emu_grow, &mut clk_g);
         emu_grow.library_event(LibraryEvent::Loaded {
             book_id: book_g,
             pages: 80,
@@ -9085,12 +9105,14 @@ mod tests {
             layout_stamp: None,
         });
         assert_eq!(emu_grow.state().page, 52);
+        open_type_sheet(&mut emu_grow, &mut clk_g);
         let med_g = find_setting_rect(
             &emu_grow,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu_grow, med_g, &mut clk_g);
+        close_type_sheet(&mut emu_grow, &mut clk_g);
         assert_eq!(
             emu_grow.state().page,
             40,
@@ -9144,6 +9166,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_clamp, large_c, &mut clk_c);
+        close_type_sheet(&mut emu_clamp, &mut clk_c);
         emu_clamp.home_tap();
         let cont_c = find_target_rect(&emu_clamp, UiAction::OpenView(AppView::Reading));
         tap_center(&mut emu_clamp, cont_c, &mut clk_c);
@@ -9186,12 +9209,15 @@ mod tests {
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu_clamp, med_c, &mut clk_c);
+        close_type_sheet(&mut emu_clamp, &mut clk_c);
+        open_type_sheet(&mut emu_clamp, &mut clk_c);
         let small_c = find_setting_rect(
             &emu_clamp,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Small),
         );
         tap_center(&mut emu_clamp, small_c, &mut clk_c);
+        close_type_sheet(&mut emu_clamp, &mut clk_c);
         assert_eq!(emu_clamp.state().chapter, 1);
         assert_eq!(
             emu_clamp.state().page,
@@ -9313,6 +9339,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_unk, large_u, &mut clk_u);
+        close_type_sheet(&mut emu_unk, &mut clk_u);
         assert!(
             emu_unk.state().page > 0,
             "all-zero offsets must not clamp chapter 0 to page 0"
@@ -9394,6 +9421,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu_many, large_m, &mut clk_m);
+        close_type_sheet(&mut emu_many, &mut clk_m);
         assert!(emu_many.state().page > 0);
 
         // 8. Canonical Partial anchor stays authoritative even if an intermediate layout sends
@@ -9448,6 +9476,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Small),
         );
         tap_center(&mut emu_rt, small_r, &mut clk_r);
+        close_type_sheet(&mut emu_rt, &mut clk_r);
         assert_eq!(emu_rt.state().page, 16);
         emu_rt.library_event(LibraryEvent::Loaded {
             book_id: book_r,
@@ -9464,12 +9493,14 @@ mod tests {
             jump_landing: app_core::JumpLanding::Chosen,
             layout_stamp: None,
         });
+        open_type_sheet(&mut emu_rt, &mut clk_r);
         let med_r = find_setting_rect(
             &emu_rt,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu_rt, med_r, &mut clk_r);
+        close_type_sheet(&mut emu_rt, &mut clk_r);
         assert_eq!(
             emu_rt.state().page,
             21,
@@ -9530,6 +9561,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         // Simulate progressive Large frontier reaching 21 pages with user on page 20.
         emu.library_event(LibraryEvent::Loaded {
             book_id,
@@ -9549,19 +9581,23 @@ mod tests {
         assert_eq!(emu.state().page, 20);
         // Switch back to Medium (16 pages), then return to Large:
         // observed 21-page Large frontier must prevent truncation down to 20 pages / page 19.
+        open_type_sheet(&mut emu, &mut clock);
         let med = find_setting_rect(
             &emu,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
         tap_center(&mut emu, med, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert_eq!(emu.state().sd_page_count, 16);
+        open_type_sheet(&mut emu, &mut clock);
         let large_again = find_setting_rect(
             &emu,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large_again, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert!(emu.state().sd_page_count >= 21);
         assert_eq!(emu.state().page, 20);
     }
@@ -9622,6 +9658,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         tap_center(&mut emu, large, &mut clock);
+        close_type_sheet(&mut emu, &mut clock);
         assert!(
             emu.state().page >= 20,
             "unresolved ch[1]==0 must not clamp ch 0 down to page 0 even when ch[2]==10"
@@ -9904,7 +9941,7 @@ mod tests {
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
             assert_eq!(emu.state().page, 9);
 
-            // 7. Pending repagination keeps Close active and ignores both downward swipe and outside tap.
+            // 7. Pending repagination ignores both downward swipe and outside tap.
             open_type(&mut emu, &mut clock);
             emu.set_hold_storage(true);
             let large_rect = find_setting_rect(
@@ -9913,6 +9950,7 @@ mod tests {
                 SettingValue::FontSize(FontSize::Large),
             );
             tap_center(&mut emu, large_rect, &mut clock);
+            close_type_sheet(&mut emu, &mut clock);
             assert!(emu.state().touch_relayout_pending);
             assert_eq!(emu.displayed_hit_map().swipe, SwipePolicy::NONE);
             assert_eq!(emu.displayed_hit_map().outside_tap, None);
@@ -9920,21 +9958,15 @@ mod tests {
 
             // Downward swipe ignored while pending.
             swipe(&mut emu, &mut clock, fw / 2, 160, fw / 2, 260);
-            assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+            assert!(emu.type_relayout_pending.is_some());
             assert_eq!(emu.refresh_count(), r_pending);
 
             // Outside tap ignored while pending.
             emu.touch_down(fw / 2, 40, clock, None);
             clock += 40;
             emu.touch_up(Some((fw / 2, 40)), clock);
-            clock += 60;
-            assert!(!emu.type_relayout_pending.unwrap().dismissed_while_pending);
+            assert!(emu.type_relayout_pending.is_some());
             assert_eq!(emu.refresh_count(), r_pending);
-
-            // Close still works while pending.
-            let close_rect = find_target_rect(&emu, UiAction::DismissReadingOverlay);
-            tap_center(&mut emu, close_rect, &mut clock);
-            assert!(emu.type_relayout_pending.unwrap().dismissed_while_pending);
         }
     }
 

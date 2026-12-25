@@ -171,6 +171,8 @@ async fn run_inner(
     }
 
     loop {
+        #[cfg(feature = "touch-ui")]
+        crate::set_type_draft_open(state.type_draft.is_some());
         // A step is taken only on a settled frame, so a render in flight was
         // sent after it and already carries the value the frame owes.
         #[cfg(feature = "touch-ui")]
@@ -473,15 +475,6 @@ async fn run_inner(
                     wake_input_hold_until.is_some(),
                 );
                 #[cfg(feature = "touch-ui")]
-                if handle_pending_type_dismissal(
-                    event,
-                    &mut state,
-                    open_hold_kind,
-                    &mut type_relayout,
-                ) {
-                    continue;
-                }
-                #[cfg(feature = "touch-ui")]
                 if let InputEvent::Touch {
                     action,
                     frame_epoch,
@@ -593,13 +586,33 @@ async fn run_inner(
                     }
                     continue;
                 }
-                if matches!(
+                let power_press = matches!(
                     event,
                     InputEvent::Sample {
                         button: Some(Button::Power),
                         ..
                     }
-                ) {
+                );
+                // Power with a type choice waiting closes the Type sheet
+                // first. The sleep then waits for the book's new pages like
+                // a press made while a book opens.
+                #[cfg(feature = "touch-ui")]
+                let closes_type_sheet = power_press
+                    && state.type_draft.is_some()
+                    && opening_book.is_none()
+                    && !suppress_input_until_open_settled;
+                #[cfg(not(feature = "touch-ui"))]
+                let closes_type_sheet = false;
+                #[cfg(feature = "touch-ui")]
+                let event = if closes_type_sheet {
+                    InputEvent::Touch {
+                        action: app_core::touch::UiAction::DismissReadingOverlay,
+                        frame_epoch: 0,
+                    }
+                } else {
+                    event
+                };
+                if power_press && !closes_type_sheet {
                     // Hand off to the power task, which drives the display to its
                     // sleep image and then deep-sleeps the SoC with the Power
                     // button armed as the wake source. Waking is a fresh boot
@@ -801,15 +814,7 @@ async fn run_inner(
                     // The panel keeps the previous view (or an interim
                     // loading/settling frame for a parked request) until
                     // the matching ChaptersLoaded or Loaded lands.
-                    if awaiting_relayout_result {
-                        if let Some(request_id) = type_relayout.request_id {
-                            crate::fence_type_relayout_frame(request_id);
-                        } else {
-                            crate::invalidate_touch_frame();
-                        }
-                    } else {
-                        crate::invalidate_touch_frame();
-                    }
+                    crate::invalidate_touch_frame();
                 }
                 if awaiting_chapter_list || awaiting_jump_result || awaiting_relayout_result {
                     render_pending = false;
@@ -849,6 +854,18 @@ async fn run_inner(
                     rendering = true;
                     render_pending = false;
                 }
+                #[cfg(feature = "touch-ui")]
+                if closes_type_sheet {
+                    let blockers = sleep_blockers(
+                        opening_book,
+                        &pending_storage,
+                        suppress_input_until_open_settled,
+                        edge_slide_session.is_active(),
+                    );
+                    if let Some(request) = sleep_gate.request(blockers, input_activity) {
+                        let _ = POWER_EVENTS.send(request).await;
+                    }
+                }
             }
             Either4::Second(event) => match event {
                 DisplayEvent::Settled { chapter_cursor } => {
@@ -885,14 +902,6 @@ async fn run_inner(
                         state.input_model,
                     )
                     .await;
-                    #[cfg(feature = "touch-ui")]
-                    if reconcile_type_relayout_after_render(
-                        &mut state,
-                        &mut type_relayout,
-                        render_pending,
-                    ) {
-                        render_pending = true;
-                    }
                     if render_pending {
                         send_render(
                             first_render_kind(&mut boot_render_pending),
@@ -994,12 +1003,7 @@ async fn run_inner(
                     // acknowledgement to lift, and only a cycle that ends here
                     // for good lifts it here.
                     #[cfg(feature = "touch-ui")]
-                    let retry = failed_display_should_retry(
-                        &mut state,
-                        open_hold_kind,
-                        &mut repaint_retry,
-                        &mut type_relayout,
-                    );
+                    let retry = failed_display_should_retry(open_hold_kind, &mut repaint_retry);
                     #[cfg(not(feature = "touch-ui"))]
                     let retry = repaint_retry.failed();
                     if retry {
@@ -1069,8 +1073,6 @@ async fn run_inner(
                         continue;
                     }
                 }
-                #[cfg(feature = "touch-ui")]
-                sync_dismissed_type_relayout(&mut state, &mut type_relayout);
                 let rendered = handle_library_event(
                     ctx,
                     &mut state,
@@ -1178,171 +1180,24 @@ fn battery_sample_owes_render(
 #[cfg(feature = "touch-ui")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TypeRelayoutState {
-    request_id: Option<u32>,
-    dismissed: bool,
+    /// The rebuilt page's frame is on its way to the panel.
     awaiting_settle: bool,
 }
 
-#[cfg(feature = "touch-ui")]
-fn sync_dismissed_type_relayout(state: &mut ReaderState, type_relayout: &mut TypeRelayoutState) {
-    // After the result render is selected, only its acknowledgement may
-    // consume a late dismissal: changing state earlier would lose the fact
-    // that the already dispatched frame still shows the sheet.
-    if type_relayout.awaiting_settle {
-        return;
-    }
-    if let Some(req_id) = type_relayout.request_id {
-        if crate::is_type_relayout_dismissed(req_id) {
-            type_relayout.dismissed = true;
-            if state.reading_overlay.is_touch_type_sheet() {
-                state.reading_overlay = app_core::ReadingOverlay::None;
-            }
-        }
-    }
-}
-
-/// Consume a late dismissal before releasing the render/open gate. If the
-/// dispatched frame still showed Type, retain the request until bare Reading
-/// is acknowledged. The finish check and producer latch share one mutex.
+/// Whether a failed refresh is drawn again. Not while a relayout is open,
+/// whose answer draws the page.
 #[cfg(feature = "touch-ui")]
 fn failed_display_should_retry(
-    state: &mut ReaderState,
     open_hold_kind: Option<app_core::OpenHoldKind>,
     repaint_retry: &mut RepaintRetry,
-    type_relayout: &mut TypeRelayoutState,
 ) -> bool {
-    if open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout) {
-        return false;
-    }
-    let failed_retry = repaint_retry.failed();
-    reconcile_type_relayout_after_render(state, type_relayout, failed_retry) || failed_retry
-}
-
-#[cfg(feature = "touch-ui")]
-fn reconcile_type_relayout_after_render(
-    state: &mut ReaderState,
-    type_relayout: &mut TypeRelayoutState,
-    will_render_again: bool,
-) -> bool {
-    if !type_relayout.awaiting_settle {
-        return false;
-    }
-    let Some(request_id) = type_relayout.request_id else {
-        return false;
-    };
-    let sheet_visible = state.reading_overlay.is_touch_type_sheet();
-    let repaint = if will_render_again {
-        sheet_visible && crate::is_type_relayout_dismissed(request_id)
-    } else {
-        crate::finish_type_relayout_request(request_id, sheet_visible)
-    };
-    if repaint {
-        type_relayout.dismissed = true;
-        state.reading_overlay = app_core::ReadingOverlay::None;
-    }
-    repaint
+    open_hold_kind != Some(app_core::OpenHoldKind::TypeRelayout) && repaint_retry.failed()
 }
 
 #[cfg(feature = "touch-ui")]
 fn clear_settled_type_relayout(type_relayout: &mut TypeRelayoutState) {
-    if type_relayout.request_id.is_some()
-        || type_relayout.dismissed
-        || type_relayout.awaiting_settle
-    {
-        *type_relayout = TypeRelayoutState::default();
-    }
+    type_relayout.awaiting_settle = false;
     crate::clear_type_relayout_request(None);
-}
-
-#[cfg(feature = "touch-ui")]
-fn pending_type_dismissal_matches_frame(
-    state: &ReaderState,
-    type_relayout: TypeRelayoutState,
-    open_hold_kind: Option<app_core::OpenHoldKind>,
-    action: app_core::touch::UiAction,
-    frame_epoch: u32,
-    meta: crate::PublishedFrameMeta,
-) -> bool {
-    let Some(req_id) = type_relayout.request_id else {
-        return false;
-    };
-    state.input_model == app_core::UiInputModel::TouchFirst
-        && state.view == AppView::Reading
-        && (open_hold_kind == Some(app_core::OpenHoldKind::TypeRelayout)
-            || type_relayout.awaiting_settle)
-        && meta.active
-        && !meta.overflowed
-        && meta.modal == app_core::touch::TouchModal::TypeSheet
-        && meta.type_relayout_request_id == Some(req_id)
-        && frame_epoch == meta.action_epoch
-        && matches!(
-            action,
-            app_core::touch::UiAction::DismissReadingOverlay
-                | app_core::touch::UiAction::Back
-                | app_core::touch::UiAction::Home
-                | app_core::touch::UiAction::LegacyButton(Button::Back)
-        )
-}
-
-#[cfg(feature = "touch-ui")]
-fn handle_pending_type_dismissal(
-    event: InputEvent,
-    state: &mut ReaderState,
-    open_hold_kind: Option<app_core::OpenHoldKind>,
-    type_relayout: &mut TypeRelayoutState,
-) -> bool {
-    if state.input_model != app_core::UiInputModel::TouchFirst
-        || state.view != AppView::Reading
-        || (open_hold_kind != Some(app_core::OpenHoldKind::TypeRelayout)
-            && !type_relayout.awaiting_settle)
-    {
-        return false;
-    }
-    sync_dismissed_type_relayout(state, type_relayout);
-    let Some(req_id) = type_relayout.request_id else {
-        return false;
-    };
-    let matches_dismissal = match event {
-        InputEvent::HomeTap { .. } => true,
-        InputEvent::Sample { button, .. }
-            if app_core::orient_button(state.orientation, button) == Some(Button::Back) =>
-        {
-            true
-        }
-        InputEvent::Touch {
-            action,
-            frame_epoch,
-        } => {
-            let meta = crate::published_touch_frame_meta();
-            pending_type_dismissal_matches_frame(
-                state,
-                *type_relayout,
-                open_hold_kind,
-                action,
-                frame_epoch,
-                meta,
-            )
-        }
-        _ => false,
-    };
-    if !matches_dismissal {
-        return false;
-    }
-    if !type_relayout.dismissed {
-        type_relayout.dismissed = true;
-        let already_latched = crate::is_type_relayout_dismissed(req_id);
-        crate::latch_type_relayout_dismissal(req_id);
-        if !type_relayout.awaiting_settle {
-            state.reading_overlay = app_core::ReadingOverlay::None;
-        }
-        // Interrupt-side dismissals already recorded activity in input order.
-        // Do not supersede a newer Power press when consuming their event.
-        if !already_latched {
-            let seq = crate::note_power_activity(state.view);
-            let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
-        }
-    }
-    true
 }
 
 /// Keep the original sleep image on the panel until the saved reading
@@ -1788,8 +1643,6 @@ fn fold_library_event_with_relayout(
     #[cfg(feature = "touch-ui")] type_relayout: &mut TypeRelayoutState,
     event: &crate::LibraryEvent,
 ) -> bool {
-    #[cfg(feature = "touch-ui")]
-    sync_dismissed_type_relayout(state, type_relayout);
     if let (crate::LibraryEvent::CustomFont { kept, .. }, Some(rollback)) =
         (event, open_rollback.as_mut())
     {
@@ -1841,9 +1694,6 @@ fn fold_library_event_with_relayout(
             #[cfg(feature = "touch-ui")]
             if failed_relayout {
                 state.set_touch_relayout_pending(false);
-                if type_relayout.dismissed {
-                    state.reading_overlay = app_core::ReadingOverlay::None;
-                }
                 if catalog_mismatch || state.has_stale_touch_sd_book() {
                     clear_settled_type_relayout(type_relayout);
                 } else {
@@ -1980,9 +1830,6 @@ fn fold_library_event_with_relayout(
         && matches!(event, crate::LibraryEvent::Loaded { .. })
     {
         folded.set_touch_relayout_pending(false);
-        if type_relayout.dismissed {
-            folded.reading_overlay = app_core::ReadingOverlay::None;
-        }
         type_relayout.awaiting_settle = true;
     }
     #[cfg(feature = "touch-ui")]
@@ -2236,11 +2083,7 @@ async fn handle_library_event(
     // allowing the existing Home fallback.
     #[cfg(feature = "touch-ui")]
     if dispatched.awaiting_relayout_result.is_some() {
-        if let Some(request_id) = type_relayout.request_id {
-            crate::fence_type_relayout_frame(request_id);
-        } else {
-            crate::invalidate_touch_frame();
-        }
+        crate::invalidate_touch_frame();
         *boot_render_deadline = None;
         *render_pending = false;
         return false;
@@ -3198,11 +3041,7 @@ fn apply_storage_dispatch_outcome(
             #[cfg(feature = "touch-ui")]
             if hold.kind == Some(app_core::OpenHoldKind::TypeRelayout) {
                 state.set_touch_relayout_pending(true);
-                *type_relayout = TypeRelayoutState {
-                    request_id: Some(request_id),
-                    dismissed: false,
-                    awaiting_settle: false,
-                };
+                type_relayout.awaiting_settle = false;
                 crate::arm_type_relayout_request(request_id);
                 dispatch.awaiting_relayout_result = Some(request_id);
             }
@@ -5349,6 +5188,18 @@ mod frontlight_progress_tests {
         }
     }
 
+    /// Close the Type sheet, which puts its choice in force.
+    #[cfg(feature = "touch-ui")]
+    fn close_type_sheet(ctx: ReducerContext, state: ReaderState) -> ReaderState {
+        state.apply_input(
+            ctx,
+            InputEvent::Touch {
+                action: app_core::touch::UiAction::DismissReadingOverlay,
+                frame_epoch: 1,
+            },
+        )
+    }
+
     /// A font rescan between a relayout's start and its refusal decides
     /// whether going back finds the pack the reader was in.
     #[cfg(feature = "touch-ui")]
@@ -5379,6 +5230,7 @@ mod frontlight_progress_tests {
                     frame_epoch: 0,
                 },
             );
+            state = close_type_sheet(ctx, state);
             let chosen = state.font_family;
             assert_ne!(chosen, literata);
             assert_eq!(state.font_pack, 1);
@@ -5421,11 +5273,10 @@ mod frontlight_progress_tests {
     fn type_relayout_parked_promotion_rejection_unchanged_loaded_fail_unreadable_and_scanned_contracts(
     ) {
         use super::{
-            accept_parked_storage, apply_storage_dispatch_outcome,
-            fold_library_event_with_relayout, handle_pending_type_dismissal,
-            library_event_affects_view, TypeRelayoutState,
+            accept_parked_storage, apply_storage_dispatch_outcome, clear_settled_type_relayout,
+            fold_library_event_with_relayout, library_event_affects_view, TypeRelayoutState,
         };
-        use app_core::touch::{HitMap, HitTarget, Rect, TouchModal, UiAction};
+        use app_core::touch::UiAction;
         use app_core::{
             extend_section_command, loaded_request_tag, open_hold, progress_owed,
             storage_command_for_transition, JumpLanding, OpenHoldKind, ParkedStorage,
@@ -5458,6 +5309,7 @@ mod frontlight_progress_tests {
                 frame_epoch: 1,
             },
         );
+        let resized = close_type_sheet(ctx, resized);
         assert_ne!(resized.font_size, sheet.font_size);
         let cmd = storage_command_for_transition(&sheet, &resized, 41).unwrap();
         assert_eq!(
@@ -5591,8 +5443,13 @@ mod frontlight_progress_tests {
         assert_eq!(open_hold_kind, None);
         assert!(!finished.touch_relayout_pending);
         assert!(type_relayout.awaiting_settle);
-        assert_eq!(finished.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(finished.reading_overlay, ReadingOverlay::None);
+        assert!(crate::type_relayout_work_pending());
+        clear_settled_type_relayout(&mut type_relayout);
+        assert!(!type_relayout.awaiting_settle);
+        assert!(!crate::type_relayout_work_pending());
         // CustomFont updates while idle in TouchTypeSheet owe a repaint.
+        finished.reading_overlay = ReadingOverlay::TouchTypeSheet;
         let mut with_custom = finished;
         with_custom.custom_font_available = true;
         assert!(library_event_affects_view(
@@ -5605,30 +5462,7 @@ mod frontlight_progress_tests {
             }
         ));
 
-        // A queued Home after Loaded must bypass the open gate too. The
-        // already dispatched preview is unchanged until its acknowledgement.
-        assert!(handle_pending_type_dismissal(
-            InputEvent::home_tap(82),
-            &mut finished,
-            open_hold_kind,
-            &mut type_relayout,
-        ));
-        assert_eq!(finished.reading_overlay, ReadingOverlay::TouchTypeSheet);
-        assert!(super::reconcile_type_relayout_after_render(
-            &mut finished,
-            &mut type_relayout,
-            false,
-        ));
-        assert_eq!(finished.reading_overlay, ReadingOverlay::None);
-        assert!(crate::type_relayout_work_pending());
-        assert!(!super::reconcile_type_relayout_after_render(
-            &mut finished,
-            &mut type_relayout,
-            false,
-        ));
-        assert!(!crate::type_relayout_work_pending());
-
-        // 4. Dismissal + BookOpenFailed respects was_dismissed; stale Close rejected;
+        // 4. BookOpenFailed lands on the page with the old size;
         // BookOpenUnreadable recovers cleanly; Scanned invalidation rolls back type edits.
         let cmd2 = storage_command_for_transition(&sheet, &resized, 42).unwrap();
         let mut state2 = resized;
@@ -5646,92 +5480,6 @@ mod frontlight_progress_tests {
             &mut reader_relayout_pending,
             &mut type_relayout,
         );
-        let mut plate = HitMap::EMPTY;
-        plate.reset(state2.orientation, AppView::Reading, TouchModal::TypeSheet);
-        plate.push(HitTarget::tap_only(
-            Rect::new(368, 352, 96, 56),
-            UiAction::DismissReadingOverlay,
-        ));
-        crate::publish_touch_frame_for_type_relayout(&plate, 42);
-        let plate_epoch = crate::published_touch_frame_meta().action_epoch;
-        // Stale epoch is rejected.
-        assert!(!handle_pending_type_dismissal(
-            InputEvent::Touch {
-                action: UiAction::DismissReadingOverlay,
-                frame_epoch: plate_epoch.wrapping_sub(1),
-            },
-            &mut state2,
-            open_hold_kind,
-            &mut type_relayout,
-        ));
-        assert!(handle_pending_type_dismissal(
-            InputEvent::Touch {
-                action: UiAction::DismissReadingOverlay,
-                frame_epoch: plate_epoch,
-            },
-            &mut state2,
-            open_hold_kind,
-            &mut type_relayout,
-        ));
-        assert!(type_relayout.dismissed);
-        assert_eq!(state2.reading_overlay, ReadingOverlay::None);
-
-        // Orientation mapping for physical Back dismissal in both landscape orientations:
-        // idle TypeSheet (via apply_input) AND pending TypeRelayout (via handle_pending_type_dismissal).
-        for (orientation, raw_dismiss, raw_ignore) in [
-            (
-                app_core::DisplayOrientation::LandscapeButtonsBottom,
-                Button::Back,
-                Button::Next,
-            ),
-            (
-                app_core::DisplayOrientation::LandscapeButtonsTop,
-                Button::Next,
-                Button::Back,
-            ),
-        ] {
-            let mut orient_idle = sheet;
-            orient_idle.orientation = orientation;
-            assert_eq!(
-                orient_idle
-                    .apply_input(ctx, InputEvent::button(raw_ignore))
-                    .reading_overlay,
-                ReadingOverlay::TouchTypeSheet
-            );
-            assert_eq!(
-                orient_idle
-                    .apply_input(ctx, InputEvent::button(raw_dismiss))
-                    .reading_overlay,
-                ReadingOverlay::None
-            );
-
-            let mut orient_pending = orient_idle;
-            let mut orient_tr = TypeRelayoutState {
-                request_id: Some(46),
-                dismissed: false,
-                awaiting_settle: false,
-            };
-            crate::arm_type_relayout_request(46);
-            assert!(!handle_pending_type_dismissal(
-                InputEvent::button(raw_ignore),
-                &mut orient_pending,
-                Some(app_core::OpenHoldKind::TypeRelayout),
-                &mut orient_tr,
-            ));
-            assert!(!orient_tr.dismissed);
-            assert!(handle_pending_type_dismissal(
-                InputEvent::button(raw_dismiss),
-                &mut orient_pending,
-                Some(app_core::OpenHoldKind::TypeRelayout),
-                &mut orient_tr,
-            ));
-            assert!(orient_tr.dismissed);
-            assert_eq!(orient_pending.reading_overlay, ReadingOverlay::None);
-            crate::clear_type_relayout_request(Some(46));
-            crate::arm_type_relayout_request(42);
-            crate::latch_type_relayout_dismissal(42);
-        }
-        // BookOpenFailed with dismissed == true lands in bare Reading with rolled-back size.
         assert!(fold_library_event_with_relayout(
             ctx,
             &mut state2,
@@ -5799,6 +5547,9 @@ mod frontlight_progress_tests {
                 frame_epoch: 1,
             },
         );
+        sheet_custom = close_type_sheet(ctx, sheet_custom);
+        assert_ne!(sheet_custom.font_family, sheet.font_family);
+        sheet_custom.reading_overlay = ReadingOverlay::TouchTypeSheet;
         sheet_custom.stamp_page_layout();
         let edited = sheet_custom.apply_input(
             ctx,
@@ -5807,6 +5558,7 @@ mod frontlight_progress_tests {
                 frame_epoch: 1,
             },
         );
+        let edited = close_type_sheet(ctx, edited);
         let cmd4 = storage_command_for_transition(&sheet_custom, &edited, 44).unwrap();
         let mut state4 = edited;
         let _ = apply_storage_dispatch_outcome(
@@ -5962,7 +5714,9 @@ mod frontlight_progress_tests {
                 },
             );
         }
+        sheet = close_type_sheet(ctx, sheet);
         assert_ne!(sheet.font_family, literata_family);
+        sheet.reading_overlay = ReadingOverlay::TouchTypeSheet;
         sheet.stamp_page_layout();
 
         let mut opening_book = None;
@@ -6017,14 +5771,10 @@ mod frontlight_progress_tests {
         }
         assert_eq!(sheet.font_family, literata_family);
         assert!(sheet.touch_relayout_pending);
-        assert!(type_relayout.request_id.is_some());
         assert!(!rendering);
         assert!(!render_pending);
         assert!(crate::type_relayout_work_pending());
-        assert_eq!(
-            crate::active_type_relayout_request_id(),
-            type_relayout.request_id
-        );
+        assert!(crate::active_type_relayout_request_id().is_some());
 
         // Changing font availability when not on Custom must still repaint cleanly.
         crate::invalidate_touch_frame();
@@ -6088,7 +5838,7 @@ mod frontlight_progress_tests {
             );
         }
         assert!(render_pending2);
-        assert_eq!(tracker2.request_id, None);
+        assert!(!no_change.touch_relayout_pending);
         while crate::STORAGE_COMMANDS.try_receive().is_ok() {}
         crate::clear_type_relayout_request(None);
         crate::invalidate_touch_frame();
@@ -6126,6 +5876,7 @@ mod frontlight_progress_tests {
                     frame_epoch: 1,
                 },
             );
+            state = close_type_sheet(ctx, state);
             assert_ne!(state.font_size, original_size);
             let req_id = 77u32;
             let cmd = storage_command_for_transition(&before, &state, req_id).unwrap();
@@ -6217,7 +5968,6 @@ mod frontlight_progress_tests {
                     core::task::Poll::Ready(false)
                 );
             }
-            assert!(type_relayout.request_id.is_some());
             assert!(suppress_input);
             {
                 let mut fut2 = core::pin::pin!(super::handle_library_event(
@@ -6255,11 +6005,7 @@ mod frontlight_progress_tests {
             assert!(render_pending);
             assert!(type_relayout.awaiting_settle);
             // Once display finishes rendering recovery, clear tracker + confirm sleep blocker drops.
-            assert!(!super::reconcile_type_relayout_after_render(
-                &mut state,
-                &mut type_relayout,
-                false,
-            ));
+            super::clear_settled_type_relayout(&mut type_relayout);
             assert!(!crate::type_relayout_work_pending());
             let blockers = sleep_blockers(opening_book, &parked, false, false);
             assert!(!blockers.any());
@@ -6270,40 +6016,17 @@ mod frontlight_progress_tests {
     #[cfg(feature = "touch-ui")]
     #[test]
     fn failed_display_skips_retry_while_type_relayout_hold_is_unresolved() {
-        use super::{failed_display_should_retry, TypeRelayoutState};
-        use app_core::{OpenHoldKind, ReadingOverlay, RepaintRetry, UiInputModel};
+        use super::failed_display_should_retry;
+        use app_core::{OpenHoldKind, RepaintRetry};
 
-        let _guard = crate::channels::test_global_lock();
-        crate::clear_type_relayout_request(None);
-        let mut state = ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
-        state.view = AppView::Reading;
-        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         let mut retry = RepaintRetry::new();
-        let mut tracker = TypeRelayoutState {
-            request_id: Some(88),
-            dismissed: false,
-            awaiting_settle: false,
-        };
         assert!(!failed_display_should_retry(
-            &mut state,
             Some(OpenHoldKind::TypeRelayout),
-            &mut retry,
-            &mut tracker,
+            &mut retry
         ));
         // Retry budget was not spent during the unresolved TypeRelayout hold.
-        assert!(failed_display_should_retry(
-            &mut state,
-            None,
-            &mut retry,
-            &mut tracker,
-        ));
-        assert!(!failed_display_should_retry(
-            &mut state,
-            None,
-            &mut retry,
-            &mut tracker,
-        ));
-        crate::clear_type_relayout_request(None);
+        assert!(failed_display_should_retry(None, &mut retry));
+        assert!(!failed_display_should_retry(None, &mut retry));
     }
 
     #[cfg(feature = "touch-ui")]

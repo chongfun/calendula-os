@@ -21,6 +21,8 @@ pub mod reading;
 pub mod render;
 #[cfg(feature = "touch-ui")]
 pub mod touch_render;
+#[cfg(feature = "touch-ui")]
+pub mod type_sample;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiView {

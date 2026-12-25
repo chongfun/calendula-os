@@ -1098,33 +1098,6 @@ impl HitMap {
         &self.targets[..self.len as usize]
     }
 
-    /// Fence the still-visible Type sheet without inventing a target or
-    /// repainting it. An overflowed or non-Type map stays fail-closed.
-    pub fn retain_type_close(&mut self) -> bool {
-        if self.overflowed
-            || self.view != crate::AppView::Reading
-            || self.modal != TouchModal::TypeSheet
-        {
-            self.fail_closed();
-            return false;
-        }
-        let Some(close) = self
-            .targets()
-            .iter()
-            .find(|target| target.tap == Some(UiAction::DismissReadingOverlay))
-            .copied()
-        else {
-            self.fail_closed();
-            return false;
-        };
-        self.reset(self.orientation, self.view, self.modal);
-        self.push(HitTarget::tap_only(
-            close.bounds,
-            UiAction::DismissReadingOverlay,
-        ));
-        true
-    }
-
     /// Registers a non-empty target rectangle. Overflowing [`MAX_HIT_TARGETS`]
     /// marks the map overflowed and clears all targets, swipes, and outside taps.
     pub fn push(&mut self, target: HitTarget) {
@@ -3115,15 +3088,6 @@ mod tests {
                 })
             ));
             assert_eq!(rec.up(Some(TouchPoint::new(200, 380)), 540), None);
-
-            // 7. Pending TypeSheet fencing clears both outside_tap and swipe down to Close-only.
-            if modal == TouchModal::TypeSheet {
-                assert!(map.retain_type_close());
-                assert_eq!(map.swipe, SwipePolicy::NONE);
-                assert_eq!(map.outside_tap, None);
-                assert_eq!(map.len(), 1);
-                assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
-            }
         }
     }
 
@@ -3242,11 +3206,8 @@ mod tests {
         ));
         map.push_inert(inert);
         assert!(map.swallows_swipe_at(inert_pt));
-        assert!(map.retain_type_close());
-        assert!(!map.swallows_swipe_at(inert_pt));
-
         // Overflowing via push_inert fails closed.
-        for i in 1..MAX_HIT_TARGETS {
+        for i in map.len()..MAX_HIT_TARGETS {
             map.push(HitTarget::swallow(Rect::new(0, i as u16, 10, 1)));
         }
         assert!(!map.overflowed());
