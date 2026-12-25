@@ -24,6 +24,9 @@ pub const CMD_DEEP_SLEEP: u8 = 0x07;
 pub const CMD_DTM1: u8 = 0x10;
 pub const CMD_DISPLAY_REFRESH: u8 = 0x12;
 pub const CMD_DTM2: u8 = 0x13;
+/// LUT registers in upload order: VCOM, W to W, K to W, W to K, K to K (UC8179
+/// R20h-R24h).
+pub const LUT_REGISTERS: [u8; 5] = [0x20, 0x21, 0x22, 0x23, 0x24];
 pub const CMD_PLL: u8 = 0x30;
 pub const CMD_VCOM_DATA_INTERVAL: u8 = 0x50;
 pub const CMD_RESOLUTION: u8 = 0x61;

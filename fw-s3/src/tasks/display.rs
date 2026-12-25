@@ -78,12 +78,19 @@ pub async fn run(
     mut woke_on_sleep_screen: Option<crate::sleep_marker::SleepScreen>,
     probe_diag: crate::epd_probe::ProbeDiag,
     scratch: &'static mut ReaderCacheScratch<'static>,
+    gray_planes: Option<[&'static mut Framebuffer; 2]>,
 ) {
     esp_println::println!("s3-display: started t_ms={}", Instant::now().as_millis());
 
     static FB: static_cell::StaticCell<Framebuffer> = static_cell::StaticCell::new();
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
+    // Reading pages come out in gray only when the frames can hold it.
+    if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
+        fb.attach_gray(drawn);
+        prev_fb.attach_gray(shown);
+    }
+    esp_println::println!("s3-display: gray text {}", fb.can_hold_gray());
 
     let mut sync_session = SyncSession::default();
     let mut storage_task = storage::task::StorageTask::default();
@@ -471,6 +478,11 @@ pub async fn run(
                 // Wake now takes FastClean or Full, neither of which needs
                 // the old frame prestaged in controller RAM.
                 let mode = refresh_planner.mode_for_frame(request, shows_pictures);
+                let mode = if fb.gray_plane().is_some() {
+                    refresh_planner.mode_for_gray(mode)
+                } else {
+                    mode
+                };
                 if deferred {
                     fb.copy_from(prev_fb);
                 }
@@ -478,7 +490,7 @@ pub async fn run(
                     || (refresh_planner.screen_on()
                         && refresh_planner.last_request().is_some()
                         && mode == RefreshMode::Fast
-                        && fb.bytes() == prev_fb.bytes());
+                        && fb.same_as(prev_fb));
 
                 let flush_start = Instant::now();
                 let flushed = if skipped {
@@ -1118,7 +1130,7 @@ async fn flush_plate(
     if refresh_planner.screen_on()
         && refresh_planner.last_request().is_some()
         && mode == RefreshMode::Fast
-        && fb.bytes() == prev_fb.bytes()
+        && fb.same_as(prev_fb)
     {
         publish_plate(hit_map);
         return;

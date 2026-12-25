@@ -6,7 +6,10 @@
 //!
 //! `tools/generate_gray.py` writes the tables and describes their format.
 
-use crate::font::{BitmapFont, FontFamily, FontSize, FontStyle, FontWeight};
+use crate::fb::Framebuffer;
+use crate::font::{
+    draw_char_fp, fixed_round, BitmapFont, FontFamily, FontSize, FontStyle, FontWeight,
+};
 
 const RECORD_BYTES: usize = 8;
 
@@ -39,7 +42,11 @@ impl GrayFont {
     /// The gray shape of `codepoint`. `None` when `font` lacks it, as it does
     /// the superscript digits it borrows from the small face.
     pub fn glyph(&self, font: &BitmapFont, codepoint: u16) -> Option<GrayGlyph> {
-        let start = font.index_of(codepoint)? * RECORD_BYTES;
+        self.glyph_at(font, font.index_of(codepoint)?)
+    }
+
+    fn glyph_at(&self, font: &BitmapFont, index: usize) -> Option<GrayGlyph> {
+        let start = index * RECORD_BYTES;
         let record = self.data.get(start..start + RECORD_BYTES)?;
         let offset = u32::from_le_bytes([record[0], record[1], record[2], 0]) as usize;
         let pixels = font.codepoints.len() * RECORD_BYTES;
@@ -54,7 +61,119 @@ impl GrayFont {
     }
 }
 
+/// The largest glyph box, in pixels a side.
+const MAX_SIDE: usize = 40;
+
+/// One tone of a glyph as [`Framebuffer::blit_bitmap`] takes it.
+type Mask = [u8; MASK_BYTES];
+const MASK_BYTES: usize = MAX_SIDE * MAX_SIDE / 8;
+
+/// The whole pixels in the next eight bits of a glyph.
+#[derive(Clone, Copy)]
+struct Step {
+    pixels: u8,
+    bits: u8,
+    /// Leftmost pixel in the high bit.
+    black: u8,
+    gray: u8,
+}
+
+/// One [`Step`] for each value of those bits.
+static STEPS: [Step; 256] = {
+    let mut steps = [Step {
+        pixels: 0,
+        bits: 0,
+        black: 0,
+        gray: 0,
+    }; 256];
+    let mut value = 0;
+    while value < 256 {
+        let step = &mut steps[value];
+        while step.bits < 8 {
+            let left = (value << step.bits) as u8;
+            if left & 0x80 == 0 {
+                step.bits += 1;
+            } else if step.bits == 7 {
+                // The pixel's second bit is in the next byte.
+                break;
+            } else {
+                if left & 0x40 == 0 {
+                    step.black |= 0x80 >> step.pixels;
+                } else {
+                    step.gray |= 0x80 >> step.pixels;
+                }
+                step.bits += 2;
+            }
+            step.pixels += 1;
+        }
+        value += 1;
+    }
+    steps
+};
+
 impl GrayGlyph {
+    /// The black and the gray pixels. `None` for a box with no pixels or over
+    /// [`MAX_SIDE`].
+    fn masks(&self) -> Option<(Mask, Mask)> {
+        let (width, height) = (usize::from(self.width), usize::from(self.height));
+        if width == 0 || width > MAX_SIDE || height > MAX_SIDE {
+            return None;
+        }
+        let stride = width.div_ceil(8);
+        let (mut black, mut gray) = ([0; MASK_BYTES], [0; MASK_BYTES]);
+        let mut bytes = self.bits.iter();
+        // Unread bits, first one at the top.
+        let (mut window, mut held) = (0u32, 0);
+        let end = height * stride;
+        let (mut row, mut x) = (0, 0);
+        while row < end {
+            if held < 8 {
+                // Zeros past the end read as white.
+                window |= u32::from(bytes.next().copied().unwrap_or(0)) << (24 - held);
+                held += 8;
+            }
+            let step = &STEPS[(window >> 24) as usize];
+            window <<= step.bits;
+            held -= u32::from(step.bits);
+            let mut left = usize::from(step.pixels);
+            // The step's pixels, first one at the top of the high byte.
+            let mut step_black = u16::from(step.black) << 8;
+            let mut step_gray = u16::from(step.gray) << 8;
+            // A step can end one row and start the next.
+            while left > 0 && row < end {
+                let count = left.min(width - x);
+                let kept = !(u16::MAX >> count);
+                let at = row + x / 8;
+                for (mask, pixels) in [(&mut black, step_black), (&mut gray, step_gray)] {
+                    let [high, low] = ((pixels & kept) >> (x % 8)).to_be_bytes();
+                    mask[at] |= high;
+                    if low != 0 {
+                        mask[at + 1] |= low;
+                    }
+                }
+                step_black <<= count;
+                step_gray <<= count;
+                left -= count;
+                x += count;
+                if x == width {
+                    x = 0;
+                    row += stride;
+                }
+            }
+        }
+        Some((black, gray))
+    }
+
+    /// Draw with the top left of the box at frame (`x`, `y`).
+    pub fn draw(&self, fb: &mut Framebuffer, x: i32, y: i32) {
+        let Some((black, gray)) = self.masks() else {
+            return;
+        };
+        let (width, height) = (usize::from(self.width), usize::from(self.height));
+        fb.blit_bitmap(x, y, &black, width, height, false);
+        fb.blit_gray(x, y, &gray, width, height);
+    }
+
     pub fn has_ink(&self) -> bool {
         self.width != 0
     }
@@ -122,6 +241,85 @@ impl EvenSpacing {
         let at = (2 * want_fp + self.error_fp + 16) >> 5;
         self.error_fp = at * 16 - want_fp;
         at
+    }
+}
+
+/// A 1-bit face, and its gray shapes when the frame can show them.
+#[derive(Clone, Copy)]
+pub struct Face {
+    pub font: &'static BitmapFont,
+    pub gray: Option<&'static GrayFont>,
+}
+
+/// Draws the characters of one line, black on white.
+///
+/// The pen moves by the 1-bit face's advances whichever shapes are drawn, so
+/// measured widths hold for both.
+pub struct TextPen {
+    /// Where the next character starts, in 12.4 fixed-point pixels.
+    pub x_fp: i32,
+    previous: Option<u16>,
+    spacing: EvenSpacing,
+}
+
+impl TextPen {
+    pub fn new(x: i16) -> Self {
+        Self {
+            x_fp: i32::from(x) << 4,
+            previous: None,
+            spacing: EvenSpacing::default(),
+        }
+    }
+
+    pub fn x(&self) -> i16 {
+        fixed_round(self.x_fp)
+    }
+
+    /// Do not kern the next character against the last one.
+    pub fn break_pair(&mut self) {
+        self.previous = None;
+    }
+
+    pub fn draw(&mut self, fb: &mut Framebuffer, face: Face, ch: char, baseline_y: i16) {
+        if self.draw_gray(fb, face, ch, baseline_y).is_none() {
+            self.spacing = EvenSpacing::default();
+            draw_char_fp(
+                fb,
+                face.font,
+                ch,
+                &mut self.x_fp,
+                &mut self.previous,
+                baseline_y,
+                false,
+            );
+        }
+    }
+
+    /// `None`, with nothing moved or drawn, when `ch` has no gray shape.
+    fn draw_gray(
+        &mut self,
+        fb: &mut Framebuffer,
+        face: Face,
+        ch: char,
+        baseline_y: i16,
+    ) -> Option<()> {
+        let gray = face.gray?;
+        let codepoint = u16::try_from(u32::from(ch)).ok()?;
+        let index = face.font.index_of(codepoint)?;
+        let glyph = gray.glyph_at(face.font, index)?;
+        let advance_fp = face.font.metrics.get(index)?.advance_fp;
+        if let Some(left) = self.previous {
+            self.x_fp += i32::from(face.font.kerning_adjust_fp(left, codepoint));
+        }
+        let x = self.spacing.place(self.x_fp, &glyph);
+        glyph.draw(
+            fb,
+            x + i32::from(glyph.x_offset),
+            i32::from(baseline_y) + i32::from(glyph.y_offset),
+        );
+        self.x_fp += i32::from(advance_fp);
+        self.previous = Some(codepoint);
+        Some(())
     }
 }
 

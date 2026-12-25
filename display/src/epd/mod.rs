@@ -30,6 +30,7 @@ pub mod uc8253;
 pub mod uc8179;
 
 /// Xteink X4 Pro: 800x480 panel, UC8279 controller.
+pub mod uc8279_text;
 pub mod uc8279_x4;
 
 #[cfg(not(feature = "device-x3"))]
