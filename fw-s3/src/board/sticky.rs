@@ -1,16 +1,22 @@
 //! Seeed reTerminal Sticky (ESP32-S3) board identity, pin map, power latch and
-//! rails, buttons, and the sensor bus. The panel and the card share SPI2, which
-//! this build does not start yet (see [`media`]).
+//! rails, buttons, and the sensor bus. The panel and the card share SPI2 (see
+//! [`media`]).
 
 use app_core::touch::TouchPoint;
 use app_core::{Button, DisplayOrientation, UiInputModel};
+use display::epd::sticky::{StickyController, SPI_HZ};
 use embassy_time::block_for;
-use esp_hal::gpio::{Flex, Input, InputConfig, Pin as _, Pull};
+use esp_hal::dma::aligned::InternalMemory;
+use esp_hal::dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf};
+use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, Pin as _, Pull};
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
-    Peripherals, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16,
-    GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO9, I2C1, LPWR, PSRAM, SHA, TIMG0, TIMG1, WIFI,
+    Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15,
+    GPIO16, GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO9, I2C1, LPWR, PSRAM, SHA, SPI2,
+    TIMG0, TIMG1, WIFI,
 };
+use esp_hal::spi;
+use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
@@ -18,12 +24,17 @@ use fw_common::board::{
     PhysicalPoll, TouchPollResult,
 };
 use hal_ext::bq27220::Bq27220;
+use static_cell::ConstStaticCell;
 
 use super::clock::BoardClock;
 
 mod media;
 mod pads;
+mod panel;
+#[cfg(feature = "bench-selftest")]
+mod panel_bench;
 mod panel_id;
+mod temperature;
 
 /// OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes). One
 /// identity covers both panel controllers.
@@ -45,6 +56,8 @@ pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
     wifi_max_tx_power_qdbm: Some(68),
 };
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
+/// Count the refresh that ran, because a `FastClean` runs as a full one here.
+pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
 
@@ -82,7 +95,22 @@ const SD_POWER_PIN: u8 = 10;
 /// How long Seeed's firmware gives the panel and card rails to settle.
 const RAIL_SETTLE: Duration = Duration::from_millis(100);
 
-// --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51) ---
+/// One card block, the largest read on this bus. The panel is only written to.
+const SPI_RX_BYTES: usize = 512;
+static DMA_RX_DESC: ConstStaticCell<InternalMemory<[DmaDescriptor; 1]>> =
+    ConstStaticCell::new(InternalMemory::new([DmaDescriptor::EMPTY; 1]));
+static DMA_RX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_RX_BYTES]>> =
+    ConstStaticCell::new(InternalMemory::new([0; SPI_RX_BYTES]));
+static DMA_TX_DESC: ConstStaticCell<InternalMemory<[DmaDescriptor; 1]>> =
+    ConstStaticCell::new(InternalMemory::new([DmaDescriptor::EMPTY; 1]));
+/// Holds only what the DMA cannot read in place, which is data in flash. That is
+/// the init tables, at most 8 bytes a command. Longer data from flash would go
+/// out in pieces.
+const SPI_TX_BYTES: usize = 64;
+static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_TX_BYTES]>> =
+    ConstStaticCell::new(InternalMemory::new([0; SPI_TX_BYTES]));
+
+// --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51, SHT40 0x44) ---
 
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
@@ -104,7 +132,7 @@ const KEY_DOWN_PIN: u8 = 6;
 /// Confirm on a click, Power on a hold. Also the deep-sleep wake key.
 const KEY_OK_PIN: u8 = 4;
 
-pub type BoardPanel = media::NoPanel;
+pub type BoardPanel = panel::StickyPanel;
 pub type BoardFrontlight = NoFrontlight;
 pub type BoardMedia = media::StickyMedia;
 pub type BoardInput = InputHardware;
@@ -124,6 +152,8 @@ pub struct SystemPeripherals {
 }
 
 struct PanelPins {
+    spi2: SPI2<'static>,
+    dma: DMA_CH0<'static>,
     mosi: GPIO14<'static>,
     miso: GPIO12<'static>,
     sclk: GPIO13<'static>,
@@ -170,6 +200,8 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
         key_down: key(GPIO6::degrade(p.GPIO6), KEY_DOWN_PIN),
         key_ok: key(GPIO4::degrade(p.GPIO4), KEY_OK_PIN),
         panel: Some(PanelPins {
+            spi2: p.SPI2,
+            dma: p.DMA_CH0,
             mosi: p.GPIO14,
             miso: p.GPIO12,
             sclk: p.GPIO13,
@@ -228,9 +260,12 @@ impl BoardBoot {
         true
     }
 
-    /// Reads the panel controller's ID. It draws nothing.
+    /// Identifies the panel controller and gives it SPI2. It draws nothing.
+    ///
+    /// The boot pads keep the card powered and deselected throughout. Without
+    /// power it would clamp the lines the panel shares with it.
     pub fn init_display_storage(&mut self) -> (BoardMedia, BoardProbe) {
-        let pins = self.panel.take().expect("panel initialized once");
+        let mut pins = self.panel.take().expect("panel initialized once");
         assert_eq!(pins.mosi.number(), EPD_MOSI_PIN);
         assert_eq!(pins.miso.number(), EPD_MISO_PIN);
         assert_eq!(pins.sclk.number(), EPD_SCLK_PIN);
@@ -241,23 +276,53 @@ impl BoardBoot {
 
         while self.rails_on.elapsed() < RAIL_SETTLE {}
         let id = panel_id::read(panel_id::PanelLines {
-            sclk: Flex::new(pins.sclk),
-            sda: Flex::new(pins.mosi),
-            cs: Flex::new(pins.cs),
-            dc: Flex::new(pins.dc),
-            rst: Flex::new(pins.rst),
-            busy: Flex::new(pins.busy),
+            sclk: Flex::new(pins.sclk.reborrow()),
+            sda: Flex::new(pins.mosi.reborrow()),
+            cs: Flex::new(pins.cs.reborrow()),
+            dc: Flex::new(pins.dc.reborrow()),
+            rst: Flex::new(pins.rst.reborrow()),
+            busy: Flex::new(pins.busy.reborrow()),
         });
-        for (index, pass) in id.passes.iter().enumerate() {
-            esp_println::println!(
-                "s3-boot: panel probe pass={} id_0x70={:02X?} busy_high={} status_0x2f={:02X?}",
-                index + 1,
-                pass.id,
-                pass.busy_high,
-                pass.status,
-            );
-        }
-        (media::StickyMedia::new(), id)
+        id.log();
+        temperature::record_panel(id.temperature_c());
+
+        let dma_rx = DmaRxBuf::new(
+            DMA_RX_DESC.take().get_mut().unsize(),
+            DMA_RX_BUF.take().get_mut().unsize(),
+        )
+        .expect("static DMA RX buffer is valid");
+        let dma_tx = DmaTxBuf::new(
+            DMA_TX_DESC.take().get_mut().unsize(),
+            DMA_TX_BUF.take().get_mut().unsize(),
+        )
+        .expect("static DMA TX buffer is valid");
+        let spi = Spi::new(
+            pins.spi2,
+            SpiConfig::default()
+                .with_frequency(Rate::from_hz(SPI_HZ))
+                .with_mode(spi::Mode::_0),
+        )
+        .expect("SPI2 configuration is static and valid")
+        .with_sck(pins.sclk)
+        .with_mosi(pins.mosi)
+        .with_miso(pins.miso)
+        .with_dma(pins.dma)
+        .with_buffers(dma_rx, dma_tx)
+        .into_async();
+        // An SSD2677 idles high.
+        let busy_pull = match id.controller {
+            Ok(StickyController::Ssd2677) => Pull::Up,
+            Ok(StickyController::Ssd1677) | Err(_) => Pull::None,
+        };
+        let panel = panel::StickyPanel::new(
+            spi,
+            Output::new(pins.cs, Level::High, OutputConfig::default()),
+            Output::new(pins.dc, Level::Low, OutputConfig::default()),
+            Input::new(pins.busy, InputConfig::default().with_pull(busy_pull)),
+            Output::new(pins.rst, Level::High, OutputConfig::default()),
+            id.controller,
+        );
+        (media::StickyMedia::new(panel), id)
     }
 
     pub fn init_frontlight(&mut self) -> BoardFrontlight {
@@ -364,6 +429,13 @@ impl InputHardware {
         // Here rather than at boot, so the I2C1 interrupt binds on this task's
         // executor.
         let mut i2c = self.i2c.into_async();
+        // This comes first, so an SSD2677 has it for its first refresh.
+        let temperature = temperature::read_sht40(&mut i2c).await;
+        esp_println::println!(
+            "s3-temp: sht40 centi_c={:?} panel_c={:?}",
+            temperature,
+            temperature::panel_at_boot_c(),
+        );
         let clock = BoardClock::init(&mut i2c).await;
 
         let gauge = Bq27220::new(&mut i2c).read().await;
@@ -393,6 +465,7 @@ impl InputHardware {
             power: self.power,
             last_power: None,
             gauge_ticks: 0,
+            temperature_ticks: 0,
             clock,
         };
         (runtime, initial_battery)
@@ -440,11 +513,14 @@ pub struct InputRuntime {
     power: PowerPins,
     last_power: Option<PowerLevels>,
     gauge_ticks: u16,
+    temperature_ticks: u16,
     clock: BoardClock,
 }
 
 impl InputRuntime {
     const GAUGE_POLL_TICKS: u16 = 200;
+    /// About a minute.
+    const TEMPERATURE_POLL_TICKS: u16 = 4_000;
 
     pub fn has_wake_pins(&self) -> bool {
         self.wake_pins.is_some()
@@ -505,6 +581,16 @@ impl InputRuntime {
                 levels.charging,
                 levels.card_present,
             );
+        }
+
+        self.temperature_ticks += 1;
+        if self.temperature_ticks >= Self::TEMPERATURE_POLL_TICKS {
+            self.temperature_ticks = 0;
+            let had_reading = temperature::sht40_centi_c().is_some();
+            let reading = temperature::read_sht40(&mut self.i2c).await;
+            if reading.is_ok() != had_reading {
+                esp_println::println!("s3-temp: sht40 centi_c={:?}", reading);
+            }
         }
 
         self.gauge_ticks += 1;

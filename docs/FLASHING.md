@@ -229,8 +229,7 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-Support is in progress. This build boots and logs, but does not draw or read the
-card yet.
+Support is in progress. This build draws, but does not read the card yet.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
@@ -248,6 +247,13 @@ With `otadata` erased the bootloader starts `app0`. That replaces the stock
 firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in
 `otadata` instead. The stock bootloader rolls back to the other slot when an image
 resets before it marks itself valid.
+
+If boot cannot tell which panel controller the unit has, the screen keeps its old
+picture and the log says `s3-ota: slot not marked valid`. The firmware runs on, but
+nobody can see it. If a CalendulaOS card update installed the image, the next reset
+or power cycle starts the firmware in the other slot again. An image written over
+USB as above has no such way back, because an erased `otadata` holds no state to
+roll back from. Write another image over USB in that case.
 
 An update from `FWUPDSTK.BIN` on the card needs CalendulaOS in `app0`. The
 updater writes `app1` and keeps `app0` as the copy to fall back to, so it refuses

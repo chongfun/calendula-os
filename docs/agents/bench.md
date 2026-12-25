@@ -198,6 +198,14 @@ BENCH_SCENARIO=folder-nav tools/cargo-c3.sh build --release -p fw-c3 \
   --features device-x3,bench-selftest
 ```
 
+The ESP32-S3 boards build from `fw-s3`. For the X4 Pro, name `x4-pro` in place of
+`sticky`:
+
+```sh
+BENCH_SCENARIO=panel-refresh tools/cargo-s3.sh build --release \
+  --no-default-features --features sticky,bench-selftest
+```
+
 Compile time and not run time because there is nothing to ask. The radio is
 off by design, and the firmware reads no serial, so a flash is the control
 channel. Naming a scenario that does not exist prints the valid list and
@@ -210,6 +218,22 @@ does nothing, rather than quietly running the default under the wrong name.
 | `folder-nav` | 20 enter-and-leave round trips, 3 cursor steps apart | **Folders.** On a flat card every row is a book, so the run reports 0 folder entries and `--strict` fails, correctly. First measured 2026-09-09 on a foldered card: 20 of 20 round trips, every leave `ok`, depth held at 1 throughout, `--strict` clean |
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
+| `panel-refresh` | reTerminal Sticky only. After the first frame settles, and inside its flush, draws and removes a square in 11 fast and 5 full refreshes (see below). `bench.py` has no suite for it | Nothing |
+
+A `panel-refresh` build logs one `bench: sticky refresh` line, unless an SPI or
+`BUSY` error stops it first. Its `result=` judges how long `BUSY` was held. It says
+nothing about the pixels, so somebody still has to look at the glass.
+
+- `ok`: every refresh ran as the kind asked for, and the times fit a full and a
+  fast waveform.
+- `failed`: a refresh ran as another kind, or a fast one took more than half as long
+  as a full one.
+- `implausible`: `BUSY` was held for a time that fits no waveform. If that was the
+  first refresh, the line has only `first=` and nothing more is sent.
+
+The scenario then ends with `result=done` for `ok`, or `result=panel-failed` for the
+other two and for an error. `result=panel-timeout` means that no timing finished
+within 60 seconds, as on another board or without PSRAM.
 
 ### The terminal protocol
 

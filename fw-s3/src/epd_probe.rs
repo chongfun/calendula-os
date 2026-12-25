@@ -55,6 +55,12 @@ pub struct ProbeDiag {
 }
 
 impl ProbeDiag {
+    /// Whether the running image may mark its slot valid. It always may here,
+    /// because every verdict of this probe picks a driver.
+    pub const fn may_mark_slot_valid(&self) -> bool {
+        true
+    }
+
     /// `VER` byte 2, the `LUT_VER` field separating UC8179 (`0x01`) from
     /// UC8279 (`0x02`/`0x68`/`0x69`).
     pub const fn lut_ver(&self) -> u8 {

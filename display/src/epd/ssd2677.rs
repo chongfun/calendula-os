@@ -68,6 +68,9 @@ pub const RESET_LOW_MS: u64 = 20;
 pub const RESET_SETTLE_MS: u64 = 10;
 /// Wait after a command before `BUSY` can be trusted to show it.
 pub const BUSY_GRACE_MS: u64 = 1;
+/// Longest wait for a refresh to pull `BUSY` low, as in FreeInk. After that the
+/// refresh counts as not started.
+pub const REFRESH_ASSERT_MS: u64 = 100;
 /// Longest any operation may hold `BUSY`.
 pub const BUSY_TIMEOUT_MS: u64 = 30_000;
 /// Wait after the waveform load finishes.

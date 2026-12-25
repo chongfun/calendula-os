@@ -1,19 +1,20 @@
-//! What tells the panel's controller apart, read before SPI claims the bus. A
-//! Sticky carries an SSD2677, known to answer `0x70` with `07 01 01`, or an
-//! SSD1677. This reports what it reads and names neither. It sends the two read
-//! commands and no other, since a wrong one can mark the glass.
+//! Which controller the panel has, read before SPI claims the bus.
+//!
+//! Until [`sticky::identify`] names one, this sends the two read commands and
+//! nothing else, since a wrong command can mark the glass. A named SSD1677 is
+//! then asked for its temperature, which draws nothing.
 
-use display::epd::sticky::{
-    needs_status, ProbeReading, CMD_READ_ID, CMD_READ_STATUS, PROBE_BUSY_SETTLE_MS,
-    PROBE_READ_MAX_HZ, PROBE_RESET_LOW_MS, PROBE_RESET_SETTLE_MS,
-};
-use embassy_time::{block_for, Duration};
+use display::epd::ssd1677;
+use display::epd::sticky::{self, Probe, ProbeReading, ProbeRefusal, StickyController};
+use embassy_time::{block_for, Duration, Instant};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Flex, InputConfig, OutputConfig, Pull};
 
 /// Half a bit period at about 500 kHz.
 const CLOCK_HALF_PERIOD_US: u32 = 1;
-const _: () = assert!(500_000 / CLOCK_HALF_PERIOD_US <= PROBE_READ_MAX_HZ);
+const _: () = assert!(500_000 / CLOCK_HALF_PERIOD_US <= sticky::PROBE_READ_MAX_HZ);
+/// Longest wait for a command that draws nothing.
+const BUSY_LIMIT: Duration = Duration::from_millis(100);
 
 /// The panel's side of the bus it shares with the card. The caller keeps the
 /// card powered and deselected.
@@ -29,12 +30,62 @@ pub struct PanelLines<'d> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PanelId {
-    pub passes: [ProbeReading; 2],
+    passes: [ProbeReading; 2],
+    pub controller: Result<StickyController, ProbeRefusal>,
+    /// Why an earlier pair of passes named no controller.
+    first_refusal: Option<ProbeRefusal>,
+    /// The temperature register of an SSD1677, unless it did not settle.
+    temperature: Option<[u8; 2]>,
 }
 
 impl PanelId {
+    /// The panel's own temperature, in whole degrees C.
+    pub fn temperature_c(&self) -> Option<i8> {
+        self.temperature.and_then(sticky::ssd1677_temperature_c)
+    }
+
+    /// Whether the running image may mark its slot valid. It may not while
+    /// nobody can see what the image does.
+    pub const fn may_mark_slot_valid(&self) -> bool {
+        sticky::may_mark_slot_valid(self.controller)
+    }
+
+    /// The controller, or why the probe named none.
+    const fn verdict(&self) -> &'static str {
+        match self.controller {
+            Ok(controller) => controller.as_str(),
+            Err(refusal) => refusal.as_str(),
+        }
+    }
+
+    pub fn log(&self) {
+        if let Some(refusal) = self.first_refusal {
+            esp_println::println!("s3-boot: panel probe ran again after {}", refusal.as_str());
+        }
+        for (index, pass) in self.passes.iter().enumerate() {
+            esp_println::println!(
+                "s3-boot: panel probe pass={} id_0x70={:02X?} busy_high={} status_0x2f={:02X?}",
+                index + 1,
+                pass.id,
+                pass.busy_high,
+                pass.status,
+            );
+        }
+        esp_println::println!(
+            "s3-boot: panel identified={} verdict={} temperature_raw={:02X?} celsius={:?}",
+            self.controller.is_ok(),
+            self.verdict(),
+            self.temperature,
+            self.temperature_c(),
+        );
+    }
+
     /// The controller part of `READER/PROBE.TXT`.
     pub fn write_report(&self, out: &mut impl core::fmt::Write) {
+        let _ = writeln!(out, "controller: {}", self.verdict());
+        if let Some(refusal) = self.first_refusal {
+            let _ = writeln!(out, "first try: {}", refusal.as_str());
+        }
         for (index, pass) in self.passes.iter().enumerate() {
             let _ = writeln!(
                 out,
@@ -45,20 +96,32 @@ impl PanelId {
                 pass.status,
             );
         }
+        let _ = writeln!(out, "panel temperature: {:?} C", self.temperature_c());
     }
 }
 
-/// Read what tells the two controllers apart, twice. The lines come back as they
-/// must be for SPI to take over: inputs, with CS pulled up and reset still driven
-/// high.
+/// Identify the controller. The lines come back as they must be for SPI to take
+/// over: inputs, with CS pulled up and reset still driven high.
 pub fn read(lines: PanelLines<'_>) -> PanelId {
     let mut bus = IdBus {
         lines,
         delay: Delay::new(),
     };
     bus.configure();
+    let Probe {
+        passes,
+        controller,
+        first_refusal,
+    } = sticky::probe(|| bus.pass());
+    let temperature = match controller {
+        Ok(StickyController::Ssd1677) => bus.ssd1677_temperature(),
+        Ok(StickyController::Ssd2677) | Err(_) => None,
+    };
     PanelId {
-        passes: core::array::from_fn(|_| bus.pass()),
+        passes,
+        controller,
+        first_refusal,
+        temperature,
     }
 }
 
@@ -93,18 +156,18 @@ impl IdBus<'_> {
 
     fn reset(&mut self) {
         self.lines.rst.set_low();
-        block_for(Duration::from_millis(PROBE_RESET_LOW_MS));
+        block_for(Duration::from_millis(sticky::PROBE_RESET_LOW_MS));
         self.lines.rst.set_high();
-        block_for(Duration::from_millis(PROBE_RESET_SETTLE_MS));
+        block_for(Duration::from_millis(sticky::PROBE_RESET_SETTLE_MS));
     }
 
     fn pass(&mut self) -> ProbeReading {
         self.reset();
-        let id = self.read_register(CMD_READ_ID);
-        block_for(Duration::from_millis(PROBE_BUSY_SETTLE_MS));
+        let id = self.read_register(sticky::CMD_READ_ID);
+        block_for(Duration::from_millis(sticky::PROBE_BUSY_SETTLE_MS));
         let busy_high = self.lines.busy.is_high();
-        let status = needs_status(id).then(|| {
-            let [status] = self.read_register(CMD_READ_STATUS);
+        let status = sticky::needs_status(id).then(|| {
+            let [status] = self.read_register(sticky::CMD_READ_STATUS);
             status
         });
         ProbeReading {
@@ -112,6 +175,52 @@ impl IdBus<'_> {
             busy_high,
             status,
         }
+    }
+
+    /// Have an SSD1677 load its own sensor's reading, and read it back.
+    fn ssd1677_temperature(&mut self) -> Option<[u8; 2]> {
+        self.reset();
+        self.write_register(ssd1677::CMD_SW_RESET, None);
+        self.wait_busy_low()?;
+        // This selects the internal sensor.
+        self.write_register(ssd1677::CMD_TEMP_SENSOR, Some(0x80));
+        self.write_register(
+            ssd1677::CMD_DISPLAY_UPDATE_CTRL2,
+            Some(ssd1677::UPDATE_SEQUENCE_LOAD_TEMP),
+        );
+        self.write_register(ssd1677::CMD_MASTER_ACTIVATION, None);
+        self.wait_busy_low()?;
+        Some(self.read_register(ssd1677::CMD_READ_TEMPERATURE))
+    }
+
+    /// Wait for an SSD1677 to finish, which it shows by dropping `BUSY`. The
+    /// driver gives `BUSY` the same time to rise before it trusts a low level.
+    fn wait_busy_low(&self) -> Option<()> {
+        block_for(Duration::from_millis(
+            StickyController::Ssd1677.busy_grace_ms(),
+        ));
+        let start = Instant::now();
+        while self.lines.busy.is_high() {
+            if start.elapsed() > BUSY_LIMIT {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn write_register(&mut self, command: u8, data: Option<u8>) {
+        self.lines.sda.set_output_enable(true);
+        self.lines.dc.set_low();
+        self.lines.cs.set_low();
+        self.clock_delay();
+        self.write_byte(command);
+        self.lines.dc.set_high();
+        if let Some(data) = data {
+            self.write_byte(data);
+        }
+        self.clock_delay();
+        self.lines.cs.set_high();
+        self.clock_delay();
     }
 
     fn read_register<const N: usize>(&mut self, command: u8) -> [u8; N] {

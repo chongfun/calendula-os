@@ -62,6 +62,9 @@ pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
 /// Interaction model for X4 Pro (`TouchFirst`).
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 
+/// The refresh planner counts the refresh it asked for.
+pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = false;
+
 /// Whether X4 Pro provides a controllable frontlight.
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 
