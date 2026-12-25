@@ -650,7 +650,8 @@ The reTerminal Sticky has a question of its own, SSD1677 or SSD2677, and
 `display::epd::sticky` answers it apart from the probe above. An SSD2677 has to
 answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
-agree. Anything else names no controller, and the panel must stay untouched.
+agree. If they name no controller, boot tries two more. After that the panel gets
+no commands beyond the probe's reads.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
 decides when a refresh needs a new init or has to be a full one. `Ssd1677State`
 in `display::epd::sticky` does the same for that controller. One unit read
@@ -849,8 +850,13 @@ The panel and the microSD card are both on SPI2. An unpowered card pulls the
 lines down, so the boot pads turn both rails on and deselect the card before
 anything uses the bus. `sticky::panel_id` then identifies the controller by hand,
 and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
-names no controller, the panel gets no commands at all. Frames are dropped and
-the rest of the firmware runs.
+names no controller, the panel gets no commands beyond the probe's reads. Frames
+are dropped and the rest of the firmware runs.
+
+Such a boot also leaves its slot unmarked (`PanelId::may_mark_slot_valid`), since
+nobody can see what the image does. If the image came from a card update, the stock
+bootloader returns to the other slot at the next reset. An image that was marked
+valid on an earlier boot stays valid.
 
 `storage::shared_spi::SharedBus` owns the panel and implements
 `StorageTransport`, so a card session borrows the bus and the panel together. It
@@ -899,17 +905,22 @@ have not been tested either.
 
 The card's rail stays on for the whole run.
 
-A refresh that did not settle leaves the state unknown, and the next one starts
-with an init and a full waveform. `FastClean` runs as a full refresh on both
-controllers. On this board the planner counts the refresh that ran, not the one
-it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
+`Ssd1677Refresh::steps` and `ssd2677::FlushPlan::steps` list what each refresh
+sends, and host tests check that order. A refresh that did not settle leaves the
+state unknown, and the next one starts with an init and a full waveform. A sleep
+from that state resets an SSD1677 to stop its booster, and then sends deep sleep.
+
+`FastClean` runs as a full refresh on both controllers. On this board the planner
+counts the refresh that ran, not the one it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
 one for 469 ms at a panel reading of 26 C. Changing between them needs no new
-init, only the border setting that goes with each.
+init. Every refresh sends the border setting (`0x3C`) and Display Update Control 1
+(`0x21`) that go with its kind.
 
 The SSD1677 picks its waveform from its own temperature sensor, as in Seeed's
 firmware. The SHT40 on the sensor bus (`sticky::temperature`) picks the SSD2677's.
-It read 23.6 C when the SSD1677 read 26 C. If it fails, the refresh takes the
-code for 21 to 30 C.
+It read 23.5 C when the SSD1677 read 26 C. It is polled about once a minute, and
+its last good reading outlives three failed polls in a row. Without a reading, the
+refresh takes the code for 21 to 30 C.
 
 ### Staging the next page
 

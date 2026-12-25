@@ -106,8 +106,12 @@ static DMA_RX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_RX_BYTES]>> =
     ConstStaticCell::new(InternalMemory::new([0; SPI_RX_BYTES]));
 static DMA_TX_DESC: ConstStaticCell<InternalMemory<[DmaDescriptor; 1]>> =
     ConstStaticCell::new(InternalMemory::new([DmaDescriptor::EMPTY; 1]));
-static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; 4092]>> =
-    ConstStaticCell::new(InternalMemory::new([0; 4092]));
+/// Holds only what the DMA cannot read in place, which is data in flash. That is
+/// the init tables, at most 8 bytes a command. Longer data from flash would go
+/// out in pieces.
+const SPI_TX_BYTES: usize = 64;
+static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_TX_BYTES]>> =
+    ConstStaticCell::new(InternalMemory::new([0; SPI_TX_BYTES]));
 
 /// The card session and the input task both read the slot's switch.
 static CARD_DETECT: StaticCell<Input<'static>> = StaticCell::new();
