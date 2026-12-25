@@ -3,23 +3,17 @@
 //! SSD1677. This reports what it reads and names neither. It sends the two read
 //! commands and no other, since a wrong one can mark the glass.
 
+use display::epd::sticky::{
+    needs_status, ProbeReading, CMD_READ_ID, CMD_READ_STATUS, PROBE_BUSY_SETTLE_MS,
+    PROBE_READ_MAX_HZ, PROBE_RESET_LOW_MS, PROBE_RESET_SETTLE_MS,
+};
+use embassy_time::{block_for, Duration};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Flex, InputConfig, OutputConfig, Pull};
 
-const CMD_READ_ID: u8 = 0x70;
-const ID_BYTES: usize = 3;
-/// First byte an SSD2677 answers.
-const SSD2677_ID: u8 = 0x07;
-/// "Status Bit Read" in the SSD1677 datasheet. Not sent to an SSD2677, where its
-/// meaning is not known.
-const CMD_READ_STATUS: u8 = 0x2F;
-/// Reset times from Seeed's panel driver.
-const RESET_LOW_MS: u32 = 20;
-const RESET_SETTLE_MS: u32 = 10;
-/// Wait after the ID read, before sampling BUSY.
-const BUSY_SETTLE_MS: u32 = 30;
 /// Half a bit period at about 500 kHz.
 const CLOCK_HALF_PERIOD_US: u32 = 1;
+const _: () = assert!(500_000 / CLOCK_HALF_PERIOD_US <= PROBE_READ_MAX_HZ);
 
 /// The panel's side of the bus it shares with the card. The caller keeps the
 /// card powered and deselected.
@@ -33,20 +27,9 @@ pub struct PanelLines<'d> {
     pub busy: Flex<'d>,
 }
 
-/// What one pass read, after its own reset.
-#[derive(Clone, Copy, Debug)]
-pub struct ProbePass {
-    /// The reply to `0x70`, read with the data line pulled up.
-    pub id: [u8; ID_BYTES],
-    /// `BUSY` at rest, read with the line pulled up.
-    pub busy_high: bool,
-    /// The reply to `0x2F`, unless `id` already names an SSD2677.
-    pub status: Option<u8>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PanelId {
-    pub passes: [ProbePass; 2],
+    pub passes: [ProbeReading; 2],
 }
 
 impl PanelId {
@@ -110,21 +93,21 @@ impl IdBus<'_> {
 
     fn reset(&mut self) {
         self.lines.rst.set_low();
-        self.delay.delay_millis(RESET_LOW_MS);
+        block_for(Duration::from_millis(PROBE_RESET_LOW_MS));
         self.lines.rst.set_high();
-        self.delay.delay_millis(RESET_SETTLE_MS);
+        block_for(Duration::from_millis(PROBE_RESET_SETTLE_MS));
     }
 
-    fn pass(&mut self) -> ProbePass {
+    fn pass(&mut self) -> ProbeReading {
         self.reset();
         let id = self.read_register(CMD_READ_ID);
-        self.delay.delay_millis(BUSY_SETTLE_MS);
+        block_for(Duration::from_millis(PROBE_BUSY_SETTLE_MS));
         let busy_high = self.lines.busy.is_high();
-        let status = (id[0] != SSD2677_ID).then(|| {
+        let status = needs_status(id).then(|| {
             let [status] = self.read_register(CMD_READ_STATUS);
             status
         });
-        ProbePass {
+        ProbeReading {
             id,
             busy_high,
             status,
