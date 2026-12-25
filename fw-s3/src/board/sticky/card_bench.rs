@@ -104,6 +104,10 @@ fn report_file(bus: &mut StickyCardBus, chunk: &mut [u8; CHUNK_BYTES]) -> bool {
                 return result;
             }
             let deleted = root.delete_entry_in_dir(name);
+            if let Err(error) = &deleted {
+                // An earlier failure goes in the `file=` line, so this has its own.
+                esp_println::println!("bench: sticky card left={} error={:?}", name, error);
+            }
             result.and_then(|timings| match deleted {
                 Ok(()) => Ok(timings),
                 Err(_) => Err(Failure::Delete),

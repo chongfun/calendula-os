@@ -223,8 +223,10 @@ of four parts, in this order, and stops at the first part that fails:
 
 Only `file=` needs a FAT volume, and only it writes to the card. It picks the
 first of `CARDTST0.TMP` to `CARDTST3.TMP` that does not exist in the card's root
-and deletes it afterward. A run that loses power can leave one behind. If any
-part fails, the run carries on with an `invalid=card-failed` record.
+and deletes it afterward. A run that loses power can leave one behind. If the
+delete fails, a `left=` line names the file and the error, and the `file=` line
+has the first thing that went wrong. If any part fails, the run carries on with
+an `invalid=card-failed` record.
 
 ### The terminal protocol
 
