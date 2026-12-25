@@ -1053,6 +1053,96 @@ fn a_card_swapped_during_a_loan_gets_no_traffic() {
     );
 }
 
+/// Paints, and notes whether a card was in the slot in SPI mode by then.
+#[derive(Default)]
+struct ModeAtPaint(Vec<bool>);
+
+impl SessionProgress<FakeBus> for ModeAtPaint {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn report(&mut self, device: &mut FakeDevice<'_>, percent: u8) {
+        device.lend_panel(|board| {
+            let in_spi_mode = {
+                let wire = board.wire.borrow();
+                wire.present && wire.card.spi_mode
+            };
+            self.0.push(in_spi_mode);
+            board.paint(percent);
+        });
+    }
+}
+
+#[test]
+fn a_card_swapped_before_a_loan_is_identified_before_the_repaint() {
+    let first = card_with("BOOK.BIN", b"first");
+    let second = card_with("BOOK.BIN", b"second");
+    let third = card_with("BOOK.BIN", b"third");
+    let (mut bus, wire) = bus_with(&first);
+
+    let mut painter = ModeAtPaint::default();
+    FakeCard::reporting(&mut bus, &mut painter)
+        .with_root_reporting(|root, sink| {
+            wire.borrow_mut().pull();
+            wire.borrow_mut().insert(second.disk.clone());
+            sink.report(50);
+            // The session was the first card's, so it is over all the same.
+            let sent = wire.borrow().card_bytes;
+            assert!(root.open_file_in_dir("BOOK.BIN", Mode::ReadOnly).is_err());
+            sink.report(60);
+            assert_eq!(wire.borrow().card_bytes, sent);
+            assert_eq!(wire.borrow().count(0), 1, "the new card is identified once");
+
+            // A third card takes the second one's place in the same session.
+            wire.borrow_mut().pull();
+            wire.borrow_mut().insert(third.disk.clone());
+            sink.report(70);
+            assert!(root.open_file_in_dir("BOOK.BIN", Mode::ReadOnly).is_err());
+        })
+        .expect("the session had started");
+    assert_eq!(painter.0, [true, true, true]);
+    assert_eq!(wire.borrow().count(0), 1, "and so is the one after it");
+    assert_panel_has_the_bus(&mut bus, &wire);
+    assert!(bus.is_warm());
+    assert_eq!(
+        read_file(&mut bus, "BOOK.BIN").as_deref(),
+        Ok(&b"third"[..])
+    );
+    assert_eq!(wire.borrow().count(0), 1);
+}
+
+#[test]
+fn a_loan_leaves_alone_a_card_it_cannot_identify_yet() {
+    let card = card_with("BOOK.BIN", b"text");
+    let (mut bus, wire) = bus_with(&card);
+
+    let mut painter = ModeAtPaint::default();
+    FakeCard::reporting(&mut bus, &mut painter)
+        .with_root_reporting(|_root, sink| {
+            // The slot is empty, and then a card is still going in.
+            wire.borrow_mut().pull();
+            let sent = wire.borrow().card_bytes;
+            sink.report(40);
+            wire.borrow_mut().push_in(card.disk.clone());
+            sink.report(50);
+            assert_eq!(wire.borrow().card_bytes, sent);
+
+            // Seated, but it never answers. It costs one wait, not one a loan.
+            wire.borrow_mut().card.silent = true;
+            wire.borrow_mut().seat();
+            sink.report(60);
+            let sent = wire.borrow().card_bytes;
+            sink.report(70);
+            assert_eq!(wire.borrow().card_bytes, sent);
+        })
+        .expect("the session had started");
+    assert_eq!(painter.0, [false; 4]);
+    assert_eq!(wire.borrow().panel_bytes, [40, 50, 60, 70]);
+    assert_panel_has_the_bus(&mut bus, &wire);
+    assert_eq!(read_file(&mut bus, "BOOK.BIN"), Err(SessionError::CardInit));
+}
+
 #[test]
 fn a_card_swapped_while_a_session_waits_gets_no_traffic() {
     let card = card_with("BOOK.BIN", b"text");

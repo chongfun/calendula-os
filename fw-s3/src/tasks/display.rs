@@ -918,7 +918,7 @@ pub async fn run(
                                 let _ = shown_has_images;
                                 shown_has_images = false;
                                 flush_plate(
-                                    media.panel_mut(),
+                                    media.plate_panel(),
                                     fb,
                                     prev_fb,
                                     &mut refresh_planner,
@@ -959,7 +959,7 @@ pub async fn run(
                                 if !fw_common::is_type_relayout_dismissed(request_id) {
                                     shown_has_images = shows_images;
                                     flush_plate(
-                                        media.panel_mut(),
+                                        media.plate_panel(),
                                         fb,
                                         prev_fb,
                                         &mut refresh_planner,
@@ -1075,7 +1075,7 @@ pub async fn run(
                             }
                             crate::views::render_with_hit_map(fb, note, sd_library, hit_map);
                             flush_plate(
-                                media.panel_mut(),
+                                media.plate_panel(),
                                 fb,
                                 prev_fb,
                                 &mut refresh_planner,

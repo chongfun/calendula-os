@@ -570,7 +570,8 @@ pub struct X4ProMedia {
 }
 
 impl X4ProMedia {
-    pub fn panel_mut(&mut self) -> &mut BoardPanel {
+    /// The panel for a plate, which the display task paints without `flush`.
+    pub fn plate_panel(&mut self) -> &mut BoardPanel {
         &mut self.epd
     }
 

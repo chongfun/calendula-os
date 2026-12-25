@@ -256,10 +256,16 @@ or power cycle starts the firmware in the other slot again. An image written ove
 USB as above has no such way back, because an erased `otadata` holds no state to
 roll back from. Write another image over USB in that case.
 
-An update from `FWUPDSTK.BIN` on the card needs CalendulaOS in `app0`. The
-updater writes `app1` and keeps `app0` as the copy to fall back to, so it refuses
-when `app0` holds other firmware. A unit that keeps the stock firmware in `app0`
-updates over USB.
+An update from `FWUPDSTK.BIN` on the card needs a CalendulaOS build that reads
+the card in `app0`. The updater writes `app1` and keeps `app0` as the copy to fall
+back to, so it refuses when `app0` holds other firmware. A unit that keeps the
+stock firmware in `app0` updates over USB.
+
+A CalendulaOS build from before the card worked calls itself
+`CalendulaOS Sticky u1`, and this one is `u2`. The updater refuses a `u1` image
+on the card. With a `u1` build in `app0` it refuses the update as well, and the
+log says `s3-ota: slot 0 holds another firmware identity`. Write this build to
+`app0` over USB first.
 
 The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
 and `EN`. A serial monitor that sets one of them without the other resets the
