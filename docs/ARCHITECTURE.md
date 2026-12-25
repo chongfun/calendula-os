@@ -99,7 +99,7 @@ flowchart TD
 - Messages are small `Copy` values. Bulk bytes stay in caller-owned buffers.
 - Power requests display sleep through `display_task`; it never touches SPI.
 - Hardware assumptions live in one of two places:
-  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) for S3 boards.
+  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) and `fw-s3/src/board/sticky.rs` for S3 boards.
   - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `probe`).
 
 ## Workspace
@@ -642,7 +642,7 @@ gates and then scans forward, the UC8179 scans rows in reverse and pads after.
 On the UC8179, `FastClean` is a clearing refresh from the target's complement,
 where the UC8279 runs it as a fast update. The UC8179 sequence matches the
 reference driver's recorded trace and has not run on a UC8179 unit.
-`fw_s3::probe_report::active_driver_token` logs the matching driver token to
+`fw_s3::epd_probe::active_driver_token` logs the matching driver token to
 `READER/PROBE.TXT`.
 
 A live probe costs ~70 ms on the X4 and ~200 ms on the X3, whose UC8279d is not
@@ -812,6 +812,26 @@ Addressing handles the hardware specifics of each controller:
   - BUSY is active low.
   - Streams 792×528 visible pixels in direct row order; the controller is
     configured for 792×600 gates (extra gates fall outside the panel).
+
+### The Sticky's power latch and pads
+
+The reTerminal Sticky (`--no-default-features --features sticky`) keeps its
+own power on through GPIO45 and GPIO46. `board::early_boot` drives them first, then
+sets every rail, the charger enable, and the unused microphone, buzzer and touch
+pads to a fixed level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`).
+
+An earlier run can leave those pads held, and a held pad ignores its driver.
+`Output::new` in esp-hal lifts a hold while the driver is still off, so
+`sticky::pads` works on the registers. It puts the level behind the hold and
+turns the driver on, and only then lifts the hold. A `bench-selftest` build
+checks this on every power-on. It holds the pads, resets once, and logs what the
+next boot inherited.
+
+This board builds with `display/one-bit`, which drops the gray layer and the gray
+faces, and logs over UART0 because its USB port is a UART bridge. The panel and
+the card are stand-ins for now (`sticky::media`). Boot reads the panel
+controller's ID and logs it, and nothing draws. There is no touch, and the board
+refuses deep sleep.
 
 ### Staging the next page
 
@@ -2939,7 +2959,7 @@ storage::image_decode   decoding images into the orientation packs, nearest the 
 storage::image_session  the request and idle image passes, one SD session each
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats
-proto::ota              chip-aware image validation (CHIP_ID_ESP32C3/S3, IDENTITY_X4_PRO)
+proto::ota              chip-aware image validation (CHIP_ID_ESP32C3/S3, IDENTITY_X4_PRO, IDENTITY_STICKY)
 fw_c3::sd_session          SD session open/close, the storage::card::Card impl, uploads
 fw_c3::reader_cache        EPUB-to-cache loading into bounded proto::cache records
 fw_c3::reader_cache_files  cache/state/credential/label file records on the card
@@ -2949,8 +2969,10 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput
-fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT, active_driver_token)
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, stand-in panel and card
+fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
+fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
+fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)
 fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
@@ -2961,7 +2983,7 @@ fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + 
 fw_s3::views               thin S3 wrapper over storage::views (`HitMap`-populated renders and SD reader frames)
 fw_s3::sync_mem            one-way Wi-Fi heap loan and .dram2_prev_fb slot
 fw_s3::mmu                 ESP32-S3 MMU lookup for validating mapped OTA slots
-fw_s3::ota_update          FWUPDX4P.BIN SD updater using slot-0 anchor / slot-1 update policy
+fw_s3::ota_update          FWUPDX4P.BIN / FWUPDSTK.BIN SD updater using slot-0 anchor / slot-1 update policy
 fw_s3::sleep_marker        RTC sleep-wake confirmation stamp
 fw_s3::tasks::*            display/storage loop (`bench: render`/`sleep`), Wi-Fi portal/STA session, GPIO3 deep sleep
 ```
