@@ -433,8 +433,8 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         shell.active_book.progress_permille,
     );
     progress_rule(fb, layout.content_x, title_y + 100, 240, permille);
-    // The rule's number, once the book has a position to report. An
-    // unmeasured book draws the bare rule.
+    // Write the percentage beside the rule once the book has a position
+    // to report. An unmeasured book draws the bare rule.
     if shell.page_count > 0 || permille > 0 {
         let mut buf = [0u8; 8];
         draw_text(
