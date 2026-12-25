@@ -2719,7 +2719,7 @@ firmware uses the crate yet, and the reading path still has no heap.
   task, before the page is drawn.
 - An open size keeps under 8 KB of heap. A damaged file can ask for about 2 MB
   for a moment, and running out of memory resets the reader, so the heap needs
-  that much spare.
+  that much spare. The `Workspace` keeps up to 850 KB of it until it is dropped.
 
 `outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
 `outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a

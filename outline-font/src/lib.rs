@@ -112,7 +112,8 @@ pub struct Letter {
     pub bits: Vec<u8>,
 }
 
-/// Working memory. Keep one between letters, so each does not allocate anew.
+/// Working memory. Keep one between the letters of a page, so each does not
+/// allocate anew, and drop it after. A damaged letter can leave 850 KB in it.
 #[derive(Default)]
 pub struct Workspace {
     raster: Raster,

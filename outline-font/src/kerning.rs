@@ -23,7 +23,7 @@ const ELLIPSIS: u16 = 0x2026;
 /// Half a pixel, in sixteenths. Less than that cannot be seen.
 const MIN_ADJUST: i32 = 8;
 const MAX_PAIRS: usize = 1024;
-/// The most table entries to look at. Merriweather takes about 18,000, and a
+/// The most table entries to look at. Merriweather takes about 20,000, and a
 /// damaged file can name billions.
 const MAX_READS: u32 = 1_000_000;
 
@@ -224,8 +224,10 @@ impl Found<'_> {
         let Some(advance) = advance else {
             return Some(());
         };
+        let glyphs = self.glyphs;
         let mut firsts = Vec::new();
-        for &glyph in self.glyphs.keys() {
+        for &glyph in glyphs.keys() {
+            self.spend()?;
             if let Some(index) = coverage_index(coverage, glyph) {
                 firsts.push((glyph, index));
             }
@@ -249,13 +251,15 @@ impl Found<'_> {
                 let (count1, count2) = (table.size(12)?, table.size(14)?);
                 // The tool leaves a second glyph with no class alone.
                 let mut seconds = Vec::new();
-                for &glyph in self.glyphs.keys() {
+                for &glyph in glyphs.keys() {
+                    self.spend()?;
                     match class_of(classes2, glyph) {
                         Some(class) if class < count2 => seconds.push((glyph, class)),
                         _ => {}
                     }
                 }
                 for (first, _) in firsts {
+                    self.spend()?;
                     let class = class_of(classes1, first).unwrap_or(0);
                     if class >= count1 {
                         continue;
@@ -346,29 +350,54 @@ mod tests {
         table
     }
 
-    fn read(table: &[u8]) -> (Option<()>, BTreeMap<(u16, u16), i16>, u32) {
-        let glyphs = Glyphs::from([(1, Vec::from([65])), (2, Vec::from([66]))]);
+    fn read(
+        table: &[u8],
+        read: fn(&mut Found<'_>, Table) -> Option<()>,
+    ) -> (Option<()>, BTreeMap<(u16, u16), i16>, u32) {
+        let glyphs = (1..=100).map(|glyph| (glyph, Vec::from([glyph])));
+        let glyphs = glyphs.collect::<Glyphs>();
         let mut found = Found {
             glyphs: &glyphs,
             adjustments: BTreeMap::new(),
             reads_left: MAX_READS,
         };
-        let end = found.read_kern(Table(table));
+        let end = read(&mut found, Table(table));
         (end, found.adjustments, found.reads_left)
     }
 
     #[test]
     fn a_kern_table_gives_the_pairs_that_matter() {
-        let pairs = [(1, 2, -90), (1, 3, -50), (2, 1, 0)];
-        let (_, found, _) = read(&kern(32, &pairs));
+        let pairs = [(1, 2, -90), (1, 300, -50), (2, 1, 0)];
+        let (_, found, _) = read(&kern(32, &pairs), |found, table| found.read_kern(table));
         assert_eq!(found, BTreeMap::from([((1, 2), -90)]));
     }
 
     /// A length of zero makes each subtable the next one.
     #[test]
     fn a_kern_table_that_repeats_itself_runs_out() {
-        let (end, found, left) = read(&kern(0, &[(1, 2, -90); 100]));
+        let (end, found, left) = read(&kern(0, &[(1, 2, -90); 100]), |found, table| {
+            found.read_kern(table)
+        });
         assert_eq!((end, left), (None, 0));
         assert_eq!(found, BTreeMap::from([((1, 2), -90)]));
+    }
+
+    /// One lookup that names the same pair table 20,000 times. No letter is in
+    /// that table, so looking the letters up is all the work there is.
+    #[test]
+    fn a_lookup_that_repeats_a_table_runs_out() {
+        const TIMES: u16 = 20_000;
+        let lookup = [2, 0, TIMES];
+        let offsets = alloc::vec![6 + 2 * TIMES; usize::from(TIMES)];
+        // Format 1, its letter list 10 bytes on, an advance change, no pairs.
+        let pairs = [1, 10, 4, 0, 0, 1, 1, 500];
+        // The features at 10, with one that uses lookup 0, and the lookups.
+        let start = [1, 0, 0, 10, 24];
+        let features = [1, 0x6B65, 0x726E, 8, 0, 1, 0];
+        let fields = start.into_iter().chain(features).chain([1, 4]);
+        let fields = fields.chain(lookup).chain(offsets).chain(pairs);
+        let table = fields.flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+        let (end, found, left) = read(&table, |found, table| found.read_gpos(table));
+        assert_eq!((end, left, found.len()), (None, 0, 0));
     }
 }
