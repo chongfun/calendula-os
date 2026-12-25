@@ -2879,8 +2879,8 @@ key icons the sheet carries one status line: the whole-book progress rule with
 its percentage, the chapter title (cut with an ellipsis before it reaches the
 battery), and the battery percentage in the corner. The progress is the one
 Home draws, and a book whose page count is not known yet shows no rule. Home
-shows a small battery percentage because it is a status surface, and writes
-the progress as a percentage beside its rule once the book is measured.
+shows a small battery percentage and, once the book is measured, writes the
+progress as a percentage beside its rule.
 
 Portrait `BezelKeys` screens name each key with an icon over its button. A
 short rule above an icon marks the primary key, the one Confirm presses,

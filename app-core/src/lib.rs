@@ -5403,8 +5403,8 @@ impl ReaderState {
             swap_front_pairs(self.front_buttons, Some(raw)),
         );
         if !matches!(self.view, AppView::Library | AppView::Chapters) {
-            // A held side key in Settings would run through the values, one
-            // repaint each. Only a press steps a value.
+            // Step a value only on a press. Each step repaints the screen,
+            // so a held side key does not repeat.
             if self.view == AppView::Settings
                 && matches!(button, Some(Button::PagePrevious | Button::PageNext))
             {
