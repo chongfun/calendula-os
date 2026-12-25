@@ -295,7 +295,7 @@ async fn refresh_ssd1677(
         busy_ms,
     };
     state.finish_refresh(plan);
-    esp_println::println!(
+    bench_log!(
         "s3-display: ssd1677 refresh mode={:?} asked={:?} busy_ms={} total_ms={} temp=internal panel_boot_c={:?} sht40_centi_c={:?}",
         settled.mode,
         requested,
@@ -380,7 +380,7 @@ async fn refresh_ssd2677(
     };
     let waveform = plan.waveform_code;
     state.finish_flush(plan);
-    esp_println::println!(
+    bench_log!(
         "s3-display: ssd2677 refresh mode={:?} asked={:?} busy_ms={} total_ms={} temp={} sht40_centi_c={:?} waveform={:02X?}",
         settled.mode,
         requested,
