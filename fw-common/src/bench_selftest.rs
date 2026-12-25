@@ -1716,8 +1716,8 @@ async fn scenario_panel_refresh() -> &'static str {
 }
 
 /// `deep-sleep`: check the boot, sleep, wake on the timer and repeat. The board
-/// does the checks and keeps the count, since RAM does not last. This times out
-/// on a board that has none.
+/// does the checks and keeps the count, since RAM does not last. The scenario
+/// times out on a board that does not call [`note_sleep_cycle`].
 async fn scenario_deep_sleep() -> Result_ {
     let Ok(cycle) = SLEEP_CYCLE
         .wait()
