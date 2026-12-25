@@ -267,25 +267,30 @@ case "$COMMAND" in
         # reaches it. It stands in for the storage task, so a reducer wait it
         # does not answer compiles cleanly and freezes the page; its tests
         # are what catch that. Both boards, because the site serves both.
-        WEB_MANIFEST=(--manifest-path tools/web-emulator/Cargo.toml)
-        echo "Checking web emulator formatting..."
-        cargo fmt "${WEB_MANIFEST[@]}" -- --check
+        #
+        # tools/web-reader is a third workspace: the storage task itself over a
+        # card in memory, for a visitor's own book.
+        for web_tool in web-emulator web-reader; do
+            WEB_MANIFEST=(--manifest-path tools/$web_tool/Cargo.toml)
+            echo "Checking $web_tool formatting..."
+            cargo fmt "${WEB_MANIFEST[@]}" -- --check
 
-        echo "Running web emulator clippy and tests for X4..."
-        cargo clippy "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets -- -D warnings
-        cargo test "${WEB_MANIFEST[@]}" --target "$HOST_TARGET"
+            echo "Running $web_tool clippy and tests for X4..."
+            cargo clippy "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets -- -D warnings
+            cargo test "${WEB_MANIFEST[@]}" --target "$HOST_TARGET"
 
-        echo "Running web emulator clippy and tests for X3..."
-        cargo clippy "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets \
-            --features device-x3 -- -D warnings
-        cargo test "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --features device-x3
+            echo "Running $web_tool clippy and tests for X3..."
+            cargo clippy "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets \
+                --features device-x3 -- -D warnings
+            cargo test "${WEB_MANIFEST[@]}" --target "$HOST_TARGET" --features device-x3
 
-        # The browser build is a different target with its own cfgs; the
-        # host runs above do not prove it compiles.
-        echo "Running web emulator clippy for the browser build, X4 and X3..."
-        cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown -- -D warnings
-        cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown \
-            --features device-x3 -- -D warnings
+            # The browser build is a different target with its own cfgs; the
+            # host runs above do not prove it compiles.
+            echo "Running $web_tool clippy for the browser build, X4 and X3..."
+            cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown -- -D warnings
+            cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown \
+                --features device-x3 -- -D warnings
+        done
         ;;
     build-firmware)
         echo "Building firmware for X4..."

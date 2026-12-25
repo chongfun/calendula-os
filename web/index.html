@@ -413,6 +413,12 @@
   @media (max-width: 560px) {
     .hints .kbonly { display: none; }
   }
+  .ownbook { margin-top: 26px; text-align: center; max-width: 56ch; }
+  .ownbook button { margin: 3px; border: 1px solid var(--line); cursor: pointer; font-size: 14px; padding: 9px 18px; }
+  .ownbook button[disabled] { opacity: .55; cursor: default; }
+  .ownbook p { font-size: 13.5px; line-height: 1.6; color: var(--prose); margin: 10px 0 0; }
+  .ownbook p:empty { display: none; }
+  body.dropping .screen { outline: 3px dashed var(--cal); outline-offset: 4px; }
   /* Hints follow the input model. These rules only hide, so the narrow-screen
      rule above still wins for the keyboard hints. */
   body:not(.touch-first) .hints .touchonly { display: none; }
@@ -614,6 +620,14 @@
   <span class="kbonly"><kbd>Q</kbd> sleep</span>
 </div>
 
+<div class="ownbook">
+  <button type="button" class="ghost" id="book-pick" aria-describedby="book-note">Open your own EPUB</button>
+  <button type="button" class="ghost" id="book-close" hidden>Back to the sample books</button>
+  <input type="file" id="book-file" accept=".epub,application/epub+zip" hidden>
+  <p id="book-note">Or drop one on this page. The book stays in your browser and is not uploaded. Your place in it is not saved.</p>
+  <p id="book-status" role="status"></p>
+</div>
+
 <main>
     <p>
       The emulator above runs the app and rendering code of CalendulaOS,
@@ -751,13 +765,13 @@
   // frontlight. The X3 is a separate wasm build.
   const BOARDS = {
     "x4-pro": { name: "Xteink X4 Pro", short: "X4 Pro", w: 800, h: 480,
-          wasm: "x4_web_emulator.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
+          wasm: "x4_web_emulator.wasm", reader: "x4_web_reader.wasm", panel: "UC8279 · 800 × 480 · 1-bit · touch", res: "800 × 480",
           pageTurn: "~553 ms measured, 480 ms panel busy", busyMs: 480, touchFirst: true },
     x4: { name: "Xteink X4", short: "X4", w: 800, h: 480,
-          wasm: "x4_web_emulator.wasm", panel: "GDEQ0426T82 · 800 × 480 · 1-bit", res: "800 × 480",
+          wasm: "x4_web_emulator.wasm", reader: "x4_web_reader.wasm", panel: "GDEQ0426T82 · 800 × 480 · 1-bit", res: "800 × 480",
           pageTurn: "~473 ms measured, 421 ms panel busy", busyMs: 421 },
     x3: { name: "Xteink X3", short: "X3", w: 792, h: 528,
-          wasm: "x3_web_emulator.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
+          wasm: "x3_web_emulator.wasm", reader: "x3_web_reader.wasm", panel: "UC8253 · 792 × 528 · 1-bit", res: "792 × 528",
           pageTurn: "~424 ms measured, 379 ms panel busy", busyMs: 379 },
   };
   const searchParams = new URLSearchParams(location.search);
@@ -874,12 +888,17 @@
   const { instance } = await WebAssembly.instantiateStreaming(
     fetch(cfg.wasm)
   );
-  const wasm = instance.exports;
+  // The module on the canvas: the sample books, or the reader a visitor's own
+  // book is open in. Both have the exports the canvas and the keys use.
+  const samples = instance.exports;
+  let wasm = samples;
   wasm.x4_boot();
-  if (touchFirstModel && typeof wasm.x4_set_input_model === "function") {
-    wasm.x4_set_input_model(1);
-    if (typeof wasm.x4_set_frontlight_available === "function") {
-      wasm.x4_set_frontlight_available(1);
+  function setInputModel(module) {
+    if (touchFirstModel && typeof module.x4_set_input_model === "function") {
+      module.x4_set_input_model(1);
+      if (typeof module.x4_set_frontlight_available === "function") {
+        module.x4_set_frontlight_available(1);
+      }
     }
     // The X4 Pro has a clock. Start it at the visitor's local time, which
     // they can change in Settings as they would on the device.
@@ -892,15 +911,16 @@
       );
     }
   }
+  setInputModel(wasm);
 
   // Hand a fetched body to the wasm: stage a buffer, copy, commit. The
   // memory view is taken after x4_book_alloc — growing the buffer can move
   // wasm memory.
   function deliverBook(index, text) {
     const bytes = new TextEncoder().encode(text);
-    const ptr = wasm.x4_book_alloc(bytes.length);
-    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
-    wasm.x4_book_ready(index);
+    const ptr = samples.x4_book_alloc(bytes.length);
+    new Uint8Array(samples.memory.buffer, ptr, bytes.length).set(bytes);
+    samples.x4_book_ready(index);
   }
 
   // The emulator flags the book it is waiting on (x4_book_wanted, polled in
@@ -1121,12 +1141,19 @@
   }
 
   function pump() {
-    const wanted = wasm.x4_book_wanted();
+    const wanted = samples.x4_book_wanted();
     if (wanted >= 0) requestBook(wanted);
     const now = performance.now();
-    if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
-    wasm.x4_tick(now);
-    presentPendingFrame();
+    try {
+      if (activePointerId !== null) cancelTouchIfGeometryChanged(now);
+      wasm.x4_tick(now);
+      presentPendingFrame();
+    } catch (err) {
+      // A book that stops its reader must not stop the page.
+      if (wasm === samples) throw err;
+      console.error("reader stopped", err);
+      closeOwnBook("The reader stopped on this book. The sample books are back.");
+    }
     requestAnimationFrame(pump);
   }
 
@@ -1231,6 +1258,8 @@
   function save() {
     const snap = new Uint32Array(wasm.memory.buffer, wasm.x4_snapshot_ptr(), 11);
     syncDeviceOrientation(snap[3]);
+    // Saves belong to the sample books. A visitor's own book leaves none.
+    if (wasm !== samples) return;
     localStorage.setItem(SAVE_KEY, JSON.stringify([...snap]));
     // pump() schedules its next frame after this returns, so a full or
     // blocked storage must not throw out of here and stop the emulator.
@@ -1283,6 +1312,136 @@
       event.preventDefault();
       press(map[event.key]);
     }
+  });
+
+  // --- A visitor's own book ------------------------------------------------
+  //
+  // It opens in a second module, the firmware's storage task over a card in
+  // memory, fetched the first time a book is chosen. Each book gets a new
+  // instance, and the canvas changes over only once there is a page to show.
+  const MAX_BOOK_BYTES = 100 * 1024 * 1024;
+  const REFUSALS = {
+    2: "The reader found no book in this file.",
+    17: "This book's file is damaged, or it is not an EPUB.",
+    18: "This book's format isn't supported.",
+    19: "This book is too large to open.",
+    20: "This book has no text to show.",
+  };
+  const bookPick = document.getElementById("book-pick");
+  const bookClose = document.getElementById("book-close");
+  const bookFile = document.getElementById("book-file");
+  const bookStatus = document.getElementById("book-status");
+  let readerModule = null;
+  let opening = false;
+
+  function changeModule(module) {
+    cancelActiveTouch(performance.now());
+    queued = null;
+    wasm = module;
+    // Not a frame number, so the next pass paints whatever is showing.
+    seq = -1;
+    bookClose.hidden = module === samples;
+  }
+
+  function closeOwnBook(message) {
+    try {
+      changeModule(samples);
+    } catch (_) {
+      // Lifting the finger can throw too in a reader that has stopped.
+      changeModule(samples);
+    }
+    bookStatus.textContent = message;
+  }
+
+  // Answers null once the book is open, or why it is not.
+  async function openOwnBook(file) {
+    if (file.size === 0) return "This file is empty.";
+    if (file.size > MAX_BOOK_BYTES) {
+      return "This file is larger than 100 MB, which is the most this page opens.";
+    }
+    try {
+      readerModule = readerModule || await WebAssembly.compileStreaming(fetch(cfg.reader));
+    } catch (err) {
+      console.error("reader download failed", err);
+      return "The reader did not download. Check your connection and try again.";
+    }
+    const own = (await WebAssembly.instantiate(readerModule, {})).exports;
+    setInputModel(own);
+    const room = own.x4_file_buffer_len();
+    // Any call can grow memory and detach the last view, so take the address
+    // first and a new view each time.
+    const put = (bytes) => {
+      const ptr = own.x4_file_buffer();
+      new Uint8Array(own.memory.buffer, ptr, bytes.length).set(bytes);
+    };
+    const name = new TextEncoder().encode(file.name).subarray(0, room);
+    put(name);
+    if (!own.x4_file_create(name.length)) return "This file could not be opened.";
+    for (let at = 0; at < file.size; at += room) {
+      let bytes;
+      try {
+        bytes = new Uint8Array(await file.slice(at, at + room).arrayBuffer());
+      } catch (_) {
+        return "Your browser could not read this file.";
+      }
+      put(bytes);
+      if (!own.x4_file_append(bytes.length)) return "This file could not be opened.";
+    }
+    // A long book takes a while, so let the page draw between steps.
+    let answer = 0;
+    while (answer === 0) {
+      const until = performance.now() + 12;
+      while (answer === 0 && performance.now() < until) answer = own.x4_open_step();
+      await sleep(0);
+    }
+    if (answer !== 1) return REFUSALS[answer] || "Can't open this book.";
+    changeModule(own);
+    return null;
+  }
+
+  async function chooseBook(file) {
+    if (!file || opening) return;
+    opening = true;
+    bookPick.disabled = true;
+    bookStatus.textContent = "Opening " + file.name + "\u2026";
+    let problem;
+    try {
+      problem = await openOwnBook(file);
+    } catch (err) {
+      console.error("book open failed", err);
+      problem = "The reader stopped while opening this book.";
+    }
+    opening = false;
+    bookPick.disabled = false;
+    bookStatus.textContent = problem === null
+      ? file.name + " is open on the reader."
+      : file.name + " did not open. " + problem;
+  }
+
+  bookPick.addEventListener("click", () => bookFile.click());
+  bookFile.addEventListener("change", () => {
+    chooseBook(bookFile.files[0]);
+    // So that choosing the same file again is still a change.
+    bookFile.value = "";
+  });
+  bookClose.addEventListener("click", () => {
+    closeOwnBook("The sample books are back.");
+    bookPick.focus();
+  });
+  const dragsFile = (event) => event.dataTransfer && event.dataTransfer.types.includes("Files");
+  addEventListener("dragover", (event) => {
+    if (!dragsFile(event)) return;
+    event.preventDefault();
+    document.body.classList.add("dropping");
+  });
+  addEventListener("dragleave", (event) => {
+    if (!event.relatedTarget) document.body.classList.remove("dropping");
+  });
+  addEventListener("drop", (event) => {
+    if (!dragsFile(event)) return;
+    event.preventDefault();
+    document.body.classList.remove("dropping");
+    chooseBook(event.dataTransfer.files[0]);
   });
 
   // First paint: the boot frame, with its full-refresh ceremony.

@@ -207,8 +207,9 @@ of PSRAM at boot and checks it, and runs without it when a check fails.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/FLASHING.md](docs/FLASHING.md).
 
-`tools/build-web.sh` builds one emulator wasm per panel geometry. The X4 Pro
-runs the X4 build with the touch-first input model:
+`tools/build-web.sh` builds one emulator wasm per panel geometry, and the reader
+that opens a visitor's own EPUB on the page. The X4 Pro runs the X4 build with
+the touch-first input model:
 
 ```sh
 tools/build-web.sh _site                # X4 + X3 wasm + index.html into _site/

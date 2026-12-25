@@ -1,0 +1,48 @@
+# The firmware's reader over a card in memory, for opening a visitor's own
+# EPUB on the site. It is a second wasm module beside `tools/web-emulator`, so
+# only a visitor who opens a book downloads it.
+[package]
+name = "x4-web-reader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# `touch-ui` is always wanted here. It is a feature only because the storage
+# crate's test device, which the tests include, reads it by that name.
+default = ["touch-ui"]
+touch-ui = []
+# Xteink X3 geometry (792x528), as in `tools/web-emulator`.
+device-x3 = ["display/device-x3", "storage/device-x3"]
+
+[dependencies]
+app-core = { path = "../../app-core", features = ["touch-ui"] }
+display = { path = "../../display" }
+fw-common = { path = "../../fw-common", features = ["touch-ui"] }
+proto = { path = "../../proto" }
+reader-cache = { path = "../../reader-cache" }
+storage = { path = "../../storage", features = ["touch-ui"] }
+ui = { path = "../../ui", features = ["touch-ui"] }
+# The same fork and commit as the root workspace: `storage` hands out its types.
+embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "430c69e3ed2172a17122037f05c4bfdf22a8c2ae", default-features = false }
+# The browser has no clock Rust's std can read, so the page's time drives the
+# mock driver.
+embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
+embassy-futures = "0.1.1"
+critical-section = { version = "1.2.0", features = ["std"] }
+
+[dev-dependencies]
+# The rest of what the storage crate's test device uses.
+fatfs = "0.3.6"
+upload-store = { path = "../../upload-store" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

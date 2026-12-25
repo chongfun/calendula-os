@@ -2832,19 +2832,47 @@ crate carries small stand-ins for it:
   page-in-chapter footer, loading book plate) — a change to that chrome in
   firmware needs the same change mirrored in `tools/web-emulator/src/lib.rs`
 
+### Opening a visitor's own EPUB
+
+`tools/web-reader` is a second wasm module, which the page fetches only when a
+visitor picks or drops an EPUB. It has no stand-in for storage. It runs the
+firmware's app task (`fw_common::app`), the real `StorageTask` and
+`storage::views` over a FAT16 card in memory that holds that one book, so page
+breaks, pictures and refusals are the device's own. Its tests compare every
+page of a book with the storage crate's test device over a card formatted by
+another FAT implementation.
+
+- `card.rs` formats the card and keeps only the blocks that are written
+- `display.rs` is the panel and storage loop, in the order
+  `fw-s3/src/tasks/display.rs` runs it, without uploads, updates, the sync
+  loan or progress plates. A change to that loop's rules may need the same
+  change here
+- `device.rs` turns the page's clock, keys and touches into what the input and
+  power tasks send. `embassy-time`'s mock driver is the clock, since a browser
+  gives Rust's std none
+- `lib.rs` has the exports the canvas code uses in `tools/web-emulator`, under
+  the same names, so the page can put either module on the canvas.
+  `tools/web-emulator/src/canvas.rs` is compiled into both
+
+Each book gets a new instance, because the firmware's channels are statics. The
+file goes from the browser into that instance's memory and nowhere else. The
+page takes files up to 100 MB and saves nothing for an opened book, so its place
+is gone once the page is closed. Sleep and wake keep the module running and put
+the page back, where the device restarts. Wi-Fi answers that the radio failed.
+
 Build, check, and deploy:
 
 ```sh
-tools/build-web.sh _site          # page, books, and one wasm per board
+tools/build-web.sh _site          # page, books, and two wasm modules per board
 python3 -m http.server -d _site   # local check; X4 Pro by default, ?board=x4 or ?board=x3 for the others
-tools/check.sh web-emulator       # fmt, clippy, and host tests, both boards
+tools/check.sh web-emulator       # fmt, clippy, and host tests for both modules, both boards
 ```
 
 `tools/check.sh emulator` and CI run the web emulator check too.
 `.github/workflows/pages.yml` runs the same build, checks the golden frames,
 exports browser-presented scenario screenshots into `images/screens/`, and
 publishes the site to GitHub Pages on every push to main that touches `web/`, the
-wasm crate, shared crates, or scenario fixtures. A tagged release dispatches
+wasm crates, shared crates, or scenario fixtures. A tagged release dispatches
 the Pages workflow with its tag, which copies that release's flash images into
 the Pages artifact so the ESP web flasher can fetch same-origin firmware. The
 built `.wasm` and release images are gitignored; only sources are committed.
