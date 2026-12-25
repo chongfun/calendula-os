@@ -2360,6 +2360,8 @@ card holds, and this one records what that means for identity.
 /READER/CACHE2/E<hash>/SECTIONS/S000.BIN
 /READER/CACHE2/E<hash>/SECTIONS/S001.BIN
 /READER/CATALOG.BIN
+/READER/FONTSAVE/<family>.L<size><weight>
+/READER/FONTSAVE/<family>.M<size><weight>
 /READER/INSTALL.JNL
 /READER/LABELS/<stem>.TXT
 /READER/LEDGER.JNL
@@ -2739,8 +2741,17 @@ holds for families too.
   widths and kerning of the four styles at its size and weight. It keeps them in
   PSRAM as the metric and kerning records of a pack, and `LayoutFace` answers for
   them as an open pack file would. A line is then broken by the same code as for
-  a pack, and a deep EPUB build does no work on the font. This takes 0.5 to 1.5
-  seconds in the emulator, at a wake too, because PSRAM starts out empty.
+  a pack, and a deep EPUB build does no work on the font. On the X4 Pro this
+  takes 0.4 to 1.1 seconds, most of it to load the file.
+- **Saving.** PSRAM is empty after a deep sleep, so the measures and the letters
+  drawn are kept in `/READER/FONTSAVE`, in two files for each family, size and
+  weight (`storage/src/saved_fonts.rs`). The measures are written once. The
+  letters are written at sleep and when the layout changes, if there are new
+  ones. A wake reads both and loads the font only when a page has a new letter.
+  A file is written over the last one in place, and its checksum shows a write
+  that was cut short. Files of families that are gone are deleted when another
+  family is measured. Raise the digit in `MAGIC` when letters are drawn
+  differently, and `MEASURE_REVISION` when they are measured differently.
 - **Drawing.** `prepare_letters` draws the letters a page needs before the page
   render starts. The render then only places them, with the even spacing of the
   gray faces. If a letter is not there, the page falls back to Literata as it does
@@ -2763,7 +2774,8 @@ PSRAM is 8 MB. The two gray planes take 96 KB, and the rest is a heap that
 code allocates from the session's heap only. The radio library asks for that heap
 by name. PSRAM loses its contents in deep sleep.
 
-`storage/tests/outline_font_pages.rs` reads a book in a family, on a card image.
+`storage/tests/outline_font_pages.rs` reads a book in a family, on a card image,
+and `outline_font_saved.rs` covers what is saved.
 `outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
 `outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a
 release build is a longer search.

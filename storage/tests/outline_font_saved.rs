@@ -1,0 +1,318 @@
+//! What the reader keeps on the card of the TTF and OTF fonts it has worked on,
+//! so that a wake does not load them again.
+#![cfg(feature = "outline-fonts")]
+
+mod support;
+
+use app_core::{AppView, Button};
+use display::fb::Framebuffer;
+use display::font::{FontFamily, FontSize, FontWeight, TypeSettings};
+use storage::card::Card as _;
+use storage::custom_font::{DrawOutcome, GlyphCache};
+use support::{epub_with_body, Card, Device};
+
+static TTF: &[u8] = include_bytes!("../../outline-font/fixtures/literata.ttf");
+static OTF: &[u8] = include_bytes!("../../outline-font/fixtures/literata.otf");
+
+const BOOK: &str = "Saved.epub";
+const FONT: &str = "READER/FONTS/Family/Font.ttf";
+const SAVED: &str = "READER/FONTSAVE";
+
+/// The first pages have few letters, and the last ones have more.
+fn body() -> String {
+    "<p>See the <b>sea</b> and the <i>tree</i>.</p>".repeat(120)
+        + &"<p>QUICK foxes jump.</p>".repeat(60)
+}
+
+fn card_with(fonts: &[(&str, &[u8])]) -> Card {
+    let card = Card::blank();
+    card.put(
+        &format!("BOOKS/{BOOK}"),
+        &epub_with_body("Saved", &body(), 17),
+    );
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    for (path, bytes) in fonts {
+        card.put(path, bytes);
+    }
+    card
+}
+
+fn one_family() -> Card {
+    card_with(&[(FONT, TTF)])
+}
+
+fn open_book(device: &mut Device) {
+    device.open_library();
+    device.point_at(BOOK);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    device.settle();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    assert!(device.store.custom_font_available(), "it is measured");
+}
+
+fn reading(card: &Card) -> Device {
+    let mut device = Device::wake(card);
+    device.app.font_family = FontFamily::Custom;
+    open_book(&mut device);
+    device
+}
+
+/// Draws the page as the display task does.
+fn glass(device: &mut Device) -> Vec<u8> {
+    let request = device.frame().expect("a frame is up");
+    storage::views::prepare_letters(
+        &mut device.card,
+        request,
+        &device.store,
+        &mut device.metrics,
+    );
+    let mut fb = Framebuffer::new();
+    fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
+    fb.set_frame(ui::app_render::fb_frame(request.orientation));
+    let page = reader_cache::layout::ReaderPagePlan::new(&device.store, device.app.page).page();
+    let outcome = device.card.with_root(|root| {
+        storage::custom_font::draw_reading_page_body(
+            root,
+            &mut fb,
+            &device.store,
+            &mut device.metrics,
+            &mut GlyphCache::new(),
+            page,
+            &mut || true,
+            |_, _| {},
+        )
+    });
+    assert_eq!(outcome.expect("card root"), DrawOutcome::Complete);
+    let gray = fb.gray_plane().expect("a gray plane").bytes().to_vec();
+    [fb.bytes().to_vec(), gray].concat()
+}
+
+/// Counts loads of a font by its last sector, which a scan does not read.
+fn watch_loads(card: &Card, font: &str) {
+    let (_, end) = *card.file_extents(font).last().expect("a font");
+    card.disk.watch_reads_in(Some((end - 1, end)));
+}
+
+fn saved_files(card: &Card) -> Vec<String> {
+    let mut files = card.list(SAVED);
+    files.sort();
+    files
+}
+
+fn adopt(device: &mut Device, size: FontSize, weight: FontWeight) {
+    let settings = TypeSettings {
+        size,
+        weight,
+        ..device.store.type_settings()
+    };
+    storage::book_build::adopt_layout(
+        &mut device.card,
+        &mut device.store,
+        &mut device.metrics,
+        settings,
+        true,
+    );
+}
+
+#[test]
+fn a_wake_does_not_load_the_font() {
+    let card = one_family();
+    let mut device = reading(&card);
+    device.turn(2);
+    let page = glass(&mut device);
+    device.sleep();
+    assert_eq!(saved_files(&card).len(), 2, "{:?}", saved_files(&card));
+
+    watch_loads(&card, FONT);
+    let mut woken = Device::wake(&card);
+    open_book(&mut woken);
+    assert!(glass(&mut woken) == page);
+    assert_eq!(card.disk.watched_reads(), 0);
+
+    // A page with new letters loads it, once.
+    woken.turn(1);
+    glass(&mut woken);
+    assert_eq!(card.disk.watched_reads(), 0, "nothing new on this one");
+    while (woken.app.page as usize) + 1 < woken.store.page_count() {
+        woken.turn(1);
+        glass(&mut woken);
+    }
+    assert_eq!(card.disk.watched_reads(), 1);
+    let last = glass(&mut woken);
+    woken.sleep();
+
+    // The new letters are saved beside the first ones.
+    watch_loads(&card, FONT);
+    let mut again = Device::wake(&card);
+    open_book(&mut again);
+    assert!(glass(&mut again) == last);
+    again.turn(1);
+    glass(&mut again);
+    assert_eq!(card.disk.watched_reads(), 0);
+}
+
+#[test]
+fn a_sleep_with_nothing_new_writes_nothing() {
+    let card = one_family();
+    let mut device = reading(&card);
+    glass(&mut device);
+    device.sleep();
+
+    let mut woken = Device::wake(&card);
+    open_book(&mut woken);
+    glass(&mut woken);
+    assert_eq!(woken.power_pressed(), None);
+    let writes = card.disk.writes();
+    woken.metrics.save_letters(&mut woken.card);
+    assert_eq!(card.disk.writes(), writes);
+}
+
+#[test]
+fn a_size_change_saves_the_letters_of_the_last_size() {
+    let card = one_family();
+    let mut device = reading(&card);
+    glass(&mut device);
+    adopt(&mut device, FontSize::Large, FontWeight::Normal);
+    assert_eq!(saved_files(&card).len(), 3, "{:?}", saved_files(&card));
+}
+
+/// Each damaged copy has to give the same page as a card with nothing saved.
+#[test]
+fn damaged_files_are_passed_over() {
+    let card = one_family();
+    let mut device = reading(&card);
+    device.turn(2);
+    let page = glass(&mut device);
+    device.sleep();
+
+    for name in saved_files(&card) {
+        let path = format!("{SAVED}/{name}");
+        let sound = card.read(&path).expect("saved");
+        let flipped = |at: usize| {
+            let mut bytes = sound.clone();
+            bytes[at] ^= 0x10;
+            bytes
+        };
+        let damaged = [
+            Vec::new(),
+            sound[..20].to_vec(),
+            sound[..sound.len() / 2].to_vec(),
+            sound[..sound.len() - 1].to_vec(),
+            vec![0xFF; sound.len()],
+            // The length, the family, the checksum and the contents.
+            flipped(17),
+            flipped(9),
+            flipped(21),
+            flipped(40),
+            flipped(sound.len() - 1),
+        ];
+        for bytes in damaged {
+            let copy = card.duplicate();
+            copy.delete(&path);
+            copy.put_short(&path, &bytes);
+            watch_loads(&copy, FONT);
+            let mut woken = Device::wake(&copy);
+            open_book(&mut woken);
+            assert!(glass(&mut woken) == page, "{name}");
+            assert_eq!(copy.disk.watched_reads(), 1, "{name}");
+        }
+        // What an earlier and longer save left behind does no harm.
+        let copy = card.duplicate();
+        copy.delete(&path);
+        copy.put_short(&path, &[&sound[..], &[7; 900]].concat());
+        watch_loads(&copy, FONT);
+        let mut woken = Device::wake(&copy);
+        open_book(&mut woken);
+        assert!(glass(&mut woken) == page, "{name}");
+        assert_eq!(copy.disk.watched_reads(), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_save_that_is_cut_short_is_passed_over() {
+    let card = one_family();
+    let mut device = reading(&card);
+    let first = glass(&mut device);
+    device.sleep();
+
+    let mut cut_short = 0;
+    for writes in 0..40 {
+        let copy = card.duplicate();
+        let mut woken = Device::wake(&copy);
+        open_book(&mut woken);
+        // Letters the last save did not have, so there is more to write.
+        let start = woken.app.page;
+        while (woken.app.page as usize) + 1 < woken.store.page_count() {
+            woken.turn(1);
+        }
+        glass(&mut woken);
+        copy.disk.fail_after_writes(writes);
+        woken.metrics.save_letters(&mut woken.card);
+        let failed = copy.disk.failed();
+        cut_short += u32::from(failed);
+        copy.disk.refuse_next_writes(0);
+        drop(woken);
+
+        let mut after = Device::wake(&copy);
+        open_book(&mut after);
+        assert_eq!(after.app.page, start);
+        assert!(glass(&mut after) == first, "{writes}");
+        if !failed {
+            break;
+        }
+    }
+    assert!(cut_short > 2, "{cut_short}");
+}
+
+#[test]
+fn files_of_a_family_that_is_gone_are_deleted() {
+    let card = one_family();
+    let mut device = reading(&card);
+    glass(&mut device);
+    device.sleep();
+    let before = saved_files(&card);
+    card.put_short(&format!("{SAVED}/NOTES.TXT"), b"not ours");
+
+    card.delete(FONT);
+    card.put("READER/FONTS/Family/Other.otf", OTF);
+    let mut device = reading(&card);
+    glass(&mut device);
+    device.sleep();
+    let after = saved_files(&card);
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert!(before.iter().all(|file| !after.contains(file)), "{after:?}");
+    assert!(after.contains(&"NOTES.TXT".to_string()));
+}
+
+/// The wake has to know that a file is no font without loading it again.
+#[test]
+fn a_font_that_cannot_be_used_is_remembered() {
+    // A bold by its header, with nothing usable after that.
+    let mut broken = TTF.to_vec();
+    let tables = usize::from(u16::from_be_bytes([broken[4], broken[5]]));
+    for record in (12..12 + tables * 16).step_by(16) {
+        if broken[record..].starts_with(b"OS/2") {
+            let at = u32::from_be_bytes(broken[record + 8..record + 12].try_into().unwrap());
+            let weight = at as usize + 4;
+            broken[weight..weight + 2].copy_from_slice(&700u16.to_be_bytes());
+        }
+        if broken[record..].starts_with(b"head") {
+            broken[record..record + 4].copy_from_slice(b"hexd");
+        }
+    }
+    let bold = "READER/FONTS/Family/Bold.ttf";
+    let card = card_with(&[(FONT, TTF), (bold, &broken)]);
+    let mut device = reading(&card);
+    let page = glass(&mut device);
+    device.sleep();
+
+    for font in [FONT, bold] {
+        watch_loads(&card, font);
+        let mut woken = Device::wake(&card);
+        open_book(&mut woken);
+        assert!(glass(&mut woken) == page);
+        assert_eq!(card.disk.watched_reads(), 0, "{font}");
+    }
+}

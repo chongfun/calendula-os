@@ -65,6 +65,15 @@ impl MetricCache {
         self.outline_off
     }
 
+    /// Saves the letters drawn in a family for the next wake. Call it before
+    /// memory is lost, outside a wireless session.
+    #[cfg(feature = "outline-fonts")]
+    pub fn save_letters(&mut self, card: &mut impl crate::card::Card) {
+        if let Some(fonts) = &mut self.outline {
+            fonts.save_letters(card);
+        }
+    }
+
     #[cfg(feature = "outline-fonts")]
     pub(crate) fn outline_fonts(&mut self) -> Option<&mut crate::outline_fonts::OutlineFonts> {
         self.outline.as_mut()

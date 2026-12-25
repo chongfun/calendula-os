@@ -11,6 +11,14 @@ use crate::{Face, FontFile, Hints, Letter, Pair, Tones, Width, Workspace};
 /// The letters kept for each style and size, in bytes. A page starts with at
 /// most half of it, so there is room for the letters it adds.
 const CUT_BYTES: usize = 256 * 1024;
+/// The most bytes [`Shelf::save`] writes for a style. English in one style takes
+/// about a tenth of it.
+const SAVED_BYTES: usize = 64 * 1024;
+const _: () = assert!(SAVED_BYTES < CUT_BYTES / 2);
+/// The length saved for a character the font lacks.
+const LACKED: u16 = u16::MAX;
+/// The character, the length of its bits and its shape.
+const SAVED_LETTER_BYTES: usize = 4 + 2 + 5;
 /// Regular, italic, bold and bold italic at one size.
 const MAX_CUTS: usize = 4;
 
@@ -68,6 +76,8 @@ struct Cut {
     /// `None` for a character the font cannot draw.
     letters: BTreeMap<char, Option<Letter>>,
     bytes: usize,
+    /// Whether there are letters since the last [`Shelf::mark_saved`].
+    unsaved: bool,
 }
 
 impl Cut {
@@ -144,6 +154,7 @@ impl Shelf {
                     .then(|| face.letter(ch, tones, &mut work))
                     .flatten();
                 cut.insert(ch, letter);
+                cut.unsaved = true;
             }
             Ok(())
         })?
@@ -174,19 +185,108 @@ impl Shelf {
     /// A letter [`Self::prepare`] has drawn. `None` when the font lacks it, or
     /// when it is not drawn yet.
     pub fn letter(&self, style: Style, px: u8, ch: char) -> Option<&Letter> {
-        let cut = self
-            .cuts
-            .iter()
-            .find(|cut| cut.style == style && cut.px == px)?;
-        cut.letters.get(&ch)?.as_ref()
+        self.cut(style, px)?.letters.get(&ch)?.as_ref()
     }
 
     /// Whether [`Self::prepare`] has found that the font lacks a letter. False
     /// for a letter it has not drawn yet.
     pub fn lacks(&self, style: Style, px: u8, ch: char) -> bool {
+        self.cut(style, px)
+            .is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+    }
+
+    fn cut(&self, style: Style, px: u8) -> Option<&Cut> {
         let mut cuts = self.cuts.iter();
-        let cut = cuts.find(|cut| cut.style == style && cut.px == px);
-        cut.is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+        cuts.find(|cut| cut.style == style && cut.px == px)
+    }
+
+    /// Whether a style has letters that were not in the last save.
+    pub fn has_unsaved(&self, style: Style, px: u8) -> bool {
+        self.cut(style, px).is_some_and(|cut| cut.unsaved)
+    }
+
+    pub fn mark_saved(&mut self, style: Style, px: u8) {
+        let mut cuts = self.cuts.iter_mut();
+        if let Some(cut) = cuts.find(|cut| cut.style == style && cut.px == px) {
+            cut.unsaved = false;
+        }
+    }
+
+    /// Writes a style's letters to the end of `out`, for [`Self::restore`].
+    pub fn save(&self, style: Style, px: u8, out: &mut Vec<u8>) {
+        let Some(cut) = self.cut(style, px) else {
+            return;
+        };
+        let end = out.len() + SAVED_BYTES;
+        for (ch, letter) in &cut.letters {
+            let bits = letter.as_ref().map_or(&[][..], |letter| &letter.bits);
+            let length = u16::try_from(bits.len()).unwrap_or(LACKED);
+            if (length == LACKED) || out.len() + SAVED_LETTER_BYTES + bits.len() > end {
+                continue;
+            }
+            // A full cut says that of letters the font has.
+            if letter.is_none() && cut.bytes >= CUT_BYTES {
+                continue;
+            }
+            out.extend_from_slice(&u32::from(*ch).to_le_bytes());
+            let length = if letter.is_some() { length } else { LACKED };
+            out.extend_from_slice(&length.to_le_bytes());
+            let blank = Letter::default();
+            let shape = letter.as_ref().unwrap_or(&blank);
+            let [x_offset, y_offset, shift_fp] =
+                [shape.x_offset, shape.y_offset, shape.shift_fp].map(|value| value as u8);
+            out.extend_from_slice(&[shape.width, shape.height, x_offset, y_offset, shift_fp]);
+            out.extend_from_slice(bits);
+        }
+    }
+
+    /// Takes back what [`Self::save`] wrote, beside the letters already here.
+    /// False when `saved` ends in the middle of a letter.
+    pub fn restore(&mut self, style: Style, px: u8, mut saved: &[u8]) -> bool {
+        self.use_cut(style, px);
+        let Some(cut) = self.cuts.last_mut() else {
+            return false;
+        };
+        while !saved.is_empty() {
+            let Some((head, rest)) = saved.split_first_chunk::<SAVED_LETTER_BYTES>() else {
+                return false;
+            };
+            let [c0, c1, c2, c3, l0, l1, width, height, x_offset, y_offset, shift_fp] = *head;
+            let length = u16::from_le_bytes([l0, l1]);
+            let lacked = length == LACKED;
+            let length = if lacked { 0 } else { usize::from(length) };
+            let Some((bits, rest)) = rest.split_at_checked(length) else {
+                return false;
+            };
+            let Some(ch) = char::from_u32(u32::from_le_bytes([c0, c1, c2, c3])) else {
+                return false;
+            };
+            saved = rest;
+            if cut.letters.contains_key(&ch) {
+                continue;
+            }
+            let letter = Letter {
+                width,
+                height,
+                x_offset: x_offset as i8,
+                y_offset: y_offset as i8,
+                shift_fp: shift_fp as i8,
+                bits: bits.to_vec(),
+            };
+            cut.insert(ch, (!lacked).then_some(letter));
+        }
+        true
+    }
+
+    /// Has a file refused as one that is not a font.
+    pub fn refuse(&mut self, file: u64) {
+        if !self.unusable.contains(&file) {
+            self.unusable.push(file);
+        }
+    }
+
+    pub fn tones(&self) -> Tones {
+        self.tones
     }
 
     /// The most bytes of font files it holds, and so the largest file.
@@ -223,6 +323,7 @@ impl Shelf {
                     hints: None,
                     letters: BTreeMap::new(),
                     bytes: 0,
+                    unsaved: false,
                 }
             }
         };

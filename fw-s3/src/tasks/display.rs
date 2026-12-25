@@ -814,6 +814,13 @@ pub async fn run(
                     (panel_slept && sleep_frame_settled).then_some(sleep_screen),
                 );
 
+                // PSRAM is lost in deep sleep. A wireless session has the heap
+                // these letters are not in.
+                if panel_slept && storage_task.epub_scratch.is_some() {
+                    font_metrics.save_letters(&mut media.card());
+                    bench_log!("bench: sleep phase=fonts t_ms={}", Instant::now().as_millis());
+                }
+
                 if panel_slept {
                     bench_log!(
                         "bench: sleep phase=complete ok=true elapsed_ms={} t_ms={}",
