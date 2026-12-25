@@ -18,10 +18,11 @@ const BOOK: &str = "Saved.epub";
 const FONT: &str = "READER/FONTS/Family/Font.ttf";
 const SAVED: &str = "READER/FONTSAVE";
 
-/// The first pages have few letters, and the last ones have more.
+/// The last pages have a letter that is not drawn ahead.
 fn body() -> String {
     "<p>See the <b>sea</b> and the <i>tree</i>.</p>".repeat(120)
         + &"<p>QUICK foxes jump.</p>".repeat(60)
+        + &"<p>\u{c9}t\u{e9}</p>".repeat(60)
 }
 
 fn card_with(fonts: &[(&str, &[u8])]) -> Card {
@@ -151,6 +152,77 @@ fn a_wake_does_not_load_the_font() {
     again.turn(1);
     glass(&mut again);
     assert_eq!(card.disk.watched_reads(), 0);
+}
+
+/// The first pages do not have the letters of the ones after them.
+#[test]
+fn common_letters_are_drawn_before_a_page_needs_them() {
+    let card = one_family();
+    let device = reading(&card);
+    assert!(!device.metrics.letters_owed());
+    device.sleep();
+
+    watch_loads(&card, FONT);
+    let mut woken = Device::wake(&card);
+    open_book(&mut woken);
+    assert!(!woken.metrics.letters_owed());
+    let page_has = |device: &Device, text: &str| {
+        let page = reader_cache::layout::ReaderPagePlan::new(&device.store, device.app.page).page();
+        let mut found = false;
+        ui::reading::for_each_drawable_block(&*device.store, page, |block| {
+            found |= block.text.contains(text);
+            true
+        });
+        found
+    };
+    while !page_has(&woken, "QUICK") {
+        woken.turn(1);
+    }
+    glass(&mut woken);
+    assert_eq!(card.disk.watched_reads(), 0);
+    while !page_has(&woken, "\u{c9}") {
+        woken.turn(1);
+    }
+    glass(&mut woken);
+    assert_eq!(card.disk.watched_reads(), 1);
+}
+
+/// A sleep can come before the letters are all drawn. The next wake does not
+/// load the font for the rest, but draws them once a page has loaded it.
+#[test]
+fn letters_cut_short_are_taken_up_when_the_font_is_loaded() {
+    let card = one_family();
+    let mut device = Device::wake(&card);
+    device.app.font_family = FontFamily::Custom;
+    device.open_library();
+    device.point_at(BOOK);
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert!(device.metrics.letters_owed());
+    // A press before the first letter leaves everything owed.
+    let presses = core::cell::Cell::new(0);
+    device.metrics.draw_letters_ahead(|| {
+        presses.set(presses.get() + 1);
+        presses.get()
+    });
+    assert!(device.metrics.letters_owed());
+    glass(&mut device);
+    device.metrics.save_letters(&mut device.card);
+    drop(device);
+
+    watch_loads(&card, FONT);
+    let mut woken = Device::wake(&card);
+    open_book(&mut woken);
+    assert!(!woken.metrics.letters_owed());
+    assert_eq!(card.disk.watched_reads(), 0);
+    while (woken.app.page as usize) + 1 < woken.store.page_count() {
+        woken.turn(1);
+    }
+    glass(&mut woken);
+    assert_eq!(card.disk.watched_reads(), 1);
+    assert!(woken.metrics.letters_owed());
+    woken.settle();
+    assert!(!woken.metrics.letters_owed());
 }
 
 #[test]

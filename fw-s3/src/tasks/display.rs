@@ -176,8 +176,7 @@ pub async fn run(
             } else {
                 let due = owed_work(
                     owed_rescan.is_some(),
-                    storage_task.background_owed(sd_library, refresh_planner.last_request())
-                        && !sd_library.text_holds_toc(),
+                    slice_owed(&storage_task, sd_library, &refresh_planner, font_metrics),
                 )
                 .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
@@ -222,8 +221,7 @@ pub async fn run(
             // it before it paints.
             let due = owed_work(
                 owed_rescan.is_some(),
-                storage_task.background_owed(sd_library, refresh_planner.last_request())
-                    && !sd_library.text_holds_toc(),
+                slice_owed(&storage_task, sd_library, &refresh_planner, font_metrics),
             )
             .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
@@ -259,8 +257,7 @@ pub async fn run(
 
         let owed_due_for_fifth = owed_work(
             owed_rescan.is_some(),
-            storage_task.background_owed(sd_library, refresh_planner.last_request())
-                && !sd_library.text_holds_toc(),
+            slice_owed(&storage_task, sd_library, &refresh_planner, font_metrics),
         )
         .filter(|_| !sync_session.active() && library_event_holder().storage_may_run());
 
@@ -296,13 +293,19 @@ pub async fn run(
                                 fw_common::active_type_relayout_request_id(),
                             )) =>
                 {
-                    storage_task.background_step(
-                        &mut media.card(),
-                        &mut FwHost,
-                        sd_library,
-                        font_metrics,
-                        refresh_planner.last_request(),
-                    );
+                    if storage_task.background_owed(sd_library, refresh_planner.last_request()) {
+                        storage_task.background_step(
+                            &mut media.card(),
+                            &mut FwHost,
+                            sd_library,
+                            font_metrics,
+                            refresh_planner.last_request(),
+                        );
+                    } else {
+                        font_metrics.draw_letters_ahead(|| {
+                            fw_common::BUTTON_PRESSES.load(Ordering::Relaxed)
+                        });
+                    }
                 }
                 Some(OwedWork::BuildSlice) | None => {}
             },
@@ -1276,6 +1279,19 @@ impl crate::sd_session::DisplayPainter<BoardPanel> for CatalogRefreshPainter<'_>
             &self.waker,
         );
     }
+}
+
+/// Whether an idle reader has a slice of work to do. Letters come last, and not
+/// in a wireless session, which has the heap they go in.
+fn slice_owed(
+    storage_task: &storage::task::StorageTask,
+    sd_library: &ReaderStore,
+    refresh_planner: &RefreshPlanner,
+    font_metrics: &storage::custom_font::MetricCache,
+) -> bool {
+    let letters = storage_task.epub_scratch.is_some() && font_metrics.letters_owed();
+    (letters || storage_task.background_owed(sd_library, refresh_planner.last_request()))
+        && !sd_library.text_holds_toc()
 }
 
 async fn owed_work_due(work: Option<OwedWork>, attempts: u8) {

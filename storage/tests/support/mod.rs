@@ -1774,6 +1774,11 @@ impl Device {
                 self.deliver();
                 continue;
             }
+            #[cfg(feature = "outline-fonts")]
+            if self.metrics.letters_owed() {
+                self.metrics.draw_letters_ahead(|| 0);
+                continue;
+            }
             return;
         }
         panic!("the storage task never went quiet");

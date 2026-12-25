@@ -2757,6 +2757,10 @@ holds for families too.
   gray faces. If a letter is not there, the page falls back to Literata as it does
   when a pack cannot be read. No letters are drawn during a wireless session,
   whose heap is too small for a font.
+- **Drawing ahead.** Once a font is loaded, an idle reader draws ASCII and common
+  punctuation in all four styles, in 50 ms slices after all other background work
+  (`draw_letters_ahead`). The first page after a wake then rarely needs the font.
+  A style whose file is not loaded waits until a page loads it.
 - **Missing characters.** A character that the font or the pack format lacks is
   measured and drawn as a question mark. Only Latin letters and punctuation are
   measured by their outline, and the others by how far they move the pen.

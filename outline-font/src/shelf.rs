@@ -44,6 +44,24 @@ pub trait Files {
     }
 }
 
+struct LoadedOnly<'a> {
+    go_on: &'a mut dyn FnMut() -> bool,
+}
+
+impl Files for LoadedOnly<'_> {
+    fn size(&mut self, _: u64) -> Option<usize> {
+        None
+    }
+
+    fn read(&mut self, _: u64, _: &mut dyn FnMut(&[u8])) -> bool {
+        false
+    }
+
+    fn go_on(&mut self) -> bool {
+        (self.go_on)()
+    }
+}
+
 /// Why a page's letters are not all there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -158,6 +176,24 @@ impl Shelf {
             }
             Ok(())
         })?
+    }
+
+    /// [`Self::prepare`] for text that no page needs yet. It does not load the
+    /// file or drop letters to make room, and is [`Refused::Unread`] instead.
+    pub fn prepare_ahead(
+        &mut self,
+        style: Style,
+        px: u8,
+        text: impl Iterator<Item = char>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Refused> {
+        let full = self
+            .cut(style, px)
+            .is_some_and(|cut| cut.bytes > CUT_BYTES / 2);
+        if full || !self.is_loaded(style.file) {
+            return Err(Refused::Unread);
+        }
+        self.prepare(style, px, text, &mut LoadedOnly { go_on })
     }
 
     /// Measures `text` in a style, loading its file.
@@ -297,6 +333,10 @@ impl Shelf {
     /// Whether the file was found not to be a font it can draw.
     pub fn is_unusable(&self, file: u64) -> bool {
         self.unusable.contains(&file)
+    }
+
+    pub fn is_loaded(&self, file: u64) -> bool {
+        self.files.iter().any(|held| held.file == file)
     }
 
     /// The bytes of font files held.

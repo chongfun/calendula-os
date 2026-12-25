@@ -62,6 +62,11 @@ const STYLES: [FontStyle; 4] = [
     FontStyle::Bold,
     FontStyle::BoldItalic,
 ];
+/// The characters beyond ASCII that most English pages use: dashes, curly
+/// quotes and an ellipsis.
+const PUNCTUATION: [char; 7] = [
+    '\u{2013}', '\u{2014}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2026}',
+];
 /// The advance saved for a character with an empty record.
 const NO_RECORD: u16 = u16::MAX;
 
@@ -326,6 +331,8 @@ pub struct OutlineFonts {
     tables: Vec<Tables>,
     /// The last one measured, whose letters are the ones to save.
     layout: Option<Layout>,
+    /// How many of [`STYLES`] have had their common letters drawn ahead.
+    drawn_ahead: usize,
     /// Told when work on a file from the card starts and ends.
     watch: fn(bool),
 }
@@ -342,6 +349,7 @@ impl OutlineFonts {
             shelf: Shelf::new(limit, tones),
             tables: Vec::new(),
             layout: None,
+            drawn_ahead: 0,
             watch: |_| {},
         }
     }
@@ -450,6 +458,7 @@ impl OutlineFonts {
             // The letters of the last one make room for this one's.
             self.save_letters(card);
             self.layout = None;
+            self.drawn_ahead = 0;
             self.restore(card, family, layout);
         }
         let mut faces = [FontPackFaceRecord::EMPTY; 4];
@@ -704,10 +713,45 @@ impl OutlineFonts {
             font,
             go_on,
         };
+        let was_loaded = self.shelf.is_loaded(style.file);
         (self.watch)(true);
         let drawn = self.shelf.prepare(style, want.px(), text, &mut source);
         (self.watch)(false);
+        if !was_loaded && self.shelf.is_loaded(style.file) {
+            // Letters that were passed over for want of the file can be drawn.
+            self.drawn_ahead = 0;
+        }
         drawn
+    }
+
+    /// Whether [`Self::draw_ahead`] has work to do.
+    pub fn letters_owed(&self) -> bool {
+        self.layout.is_some() && self.drawn_ahead < STYLES.len()
+    }
+
+    /// Draws the letters most pages use, before a page needs them, until
+    /// `go_on` says no. Styles whose file is not loaded are passed over, since
+    /// loading one takes most of a second. Needs as much stack as
+    /// [`Self::prepare`].
+    #[inline(never)]
+    pub fn draw_ahead(&mut self, go_on: &mut dyn FnMut() -> bool) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let family = self.family(layout.family);
+        (self.watch)(true);
+        while let Some(want) = layout.wants().get(self.drawn_ahead).copied() {
+            let style = family.and_then(|family| self.stand_in(family, want));
+            if let Some((_, style)) = style {
+                let text = (' '..='~').chain(PUNCTUATION);
+                let drawn = self.shelf.prepare_ahead(style, want.px(), text, go_on);
+                if drawn == Err(Refused::Stopped) {
+                    break;
+                }
+            }
+            self.drawn_ahead += 1;
+        }
+        (self.watch)(false);
     }
 
     /// Whether the font is known to lack a letter.

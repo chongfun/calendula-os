@@ -37,8 +37,9 @@ A variable font covers every weight with one file.
   up to more than 5 MB, pages that mix them take longer to draw.
 - Files placed directly in `/READER/FONTS/`, outside a folder, are ignored.
 - Choosing a typeface or size takes a second or two longer the first time than
-  with a built-in one. After a wake, the first page with a letter that has not
-  been drawn before can take up to a second longer.
+  with a built-in one. The letters most English pages use are drawn while you
+  read. After a wake, the first page with another letter that has not been drawn
+  before can take up to a second longer.
 - The reader keeps what it has worked out in `/READER/FONTSAVE/`. That folder can
   be deleted, and the reader makes it again.
 - Adding a file to the folder or removing one counts as a new typeface, so choose
