@@ -144,3 +144,19 @@ impl Framebuffer {
         }
     }
 }
+
+#[cfg(all(test, feature = "one-bit"))]
+mod one_bit_tests {
+    use super::super::FB_BYTES;
+    use super::*;
+    use std::boxed::Box;
+
+    /// The Sticky's linker script places a frame by this size.
+    #[test]
+    fn a_one_bit_frame_is_small_and_takes_no_gray_plane() {
+        assert_eq!(size_of::<Framebuffer>(), FB_BYTES + 1);
+        let mut fb = Framebuffer::new();
+        fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
+        assert!(!fb.can_hold_gray() && fb.gray_plane().is_none());
+    }
+}
