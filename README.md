@@ -133,11 +133,7 @@ click away.
 | **X4 Pro** | ESP32-S3, `fw-s3` | 800 × 480 | Touch, two side keys, Home pad, frontlight | Reference. Developed and bench-measured on hardware |
 | **X3** | ESP32-C3, `fw-c3` with `device-x3` | 792 × 528 | Front and side keys | Supported. Tested on hardware |
 | **X4** | ESP32-C3, `fw-c3` | 800 × 480 | Front and side keys | Supported. Host-verified only |
-<<<<<<< HEAD
 | **reTerminal Sticky** | ESP32-S3, `fw-s3` with `sticky` | 800 × 480 | Three keys, touch | In progress. Boots and refreshes its panel on hardware, no card yet |
-=======
-| **reTerminal Sticky** | ESP32-S3, `fw-s3` with `sticky` | 800 × 480 | Three keys, touch | In progress. Boots on hardware, no display yet |
->>>>>>> origin/main
 
 The **X4 Pro is the reference board**. It is the maintainer's daily reader,
 developed and bench-measured on hardware, and the emulator opens with it. The
