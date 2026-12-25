@@ -115,13 +115,14 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 6] = [
+const SCENARIOS: [&str; 7] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
     "reader-soak",
     "sleep-sync",
     "panel-refresh",
+    "deep-sleep",
 ];
 
 fn set_scenario(name: &str) {
@@ -353,6 +354,23 @@ pub fn note_panel_timing(ok: bool) {
 /// failing. The scenario still runs, and the record stops it being certified.
 pub fn report_card_timing_failed() {
     report_invalid("storage-cache", "card-failed");
+}
+
+/// One boot of `deep-sleep`, as the board found it.
+#[derive(Clone, Copy)]
+pub struct SleepCycle {
+    /// Sleeps so far in this run.
+    pub number: u32,
+    /// Whether the run has all the sleeps it wants.
+    pub last: bool,
+    pub ok: bool,
+}
+
+static SLEEP_CYCLE: Signal<CriticalSectionRawMutex, SleepCycle> = Signal::new();
+
+/// Called by a board that has checked its own boot for `deep-sleep`.
+pub fn note_sleep_cycle(cycle: SleepCycle) {
+    SLEEP_CYCLE.signal(cycle);
 }
 
 /// Called by the app task when a render settles.
@@ -1697,6 +1715,30 @@ async fn scenario_panel_refresh() -> &'static str {
     }
 }
 
+/// `deep-sleep`: check the boot, sleep, wake on the timer and repeat. The board
+/// does the checks and keeps the count, since RAM does not last. This times out
+/// on a board that has none.
+async fn scenario_deep_sleep() -> Result_ {
+    let Ok(cycle) = SLEEP_CYCLE
+        .wait()
+        .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
+        .await
+    else {
+        return "cycle-timeout";
+    };
+    if !cycle.ok {
+        return "cycle-failed";
+    }
+    if cycle.number > 0 {
+        report_completed("sleep_cycle", cycle.number);
+    }
+    if cycle.last {
+        return DONE;
+    }
+    request_sleep().await;
+    "sleep-refused"
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1743,13 +1785,14 @@ pub async fn run_with_config(
         "sleep-sync" => scenario_sleep_sync().await,
         "page-turn" => scenario_page_turn().await,
         "panel-refresh" => scenario_panel_refresh().await,
+        "deep-sleep" => scenario_deep_sleep().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep",
                 other
             );
             "unknown-scenario"

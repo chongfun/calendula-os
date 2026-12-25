@@ -14,6 +14,8 @@ use embedded_hal::digital::{ErrorType, OutputPin};
 use esp_hal::gpio::Pin as _;
 use esp_hal::peripherals::{GPIO, GPIO8, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
 use fw_common::pad::{PadLevel, ReconciledOutput};
+#[cfg(feature = "bench-selftest")]
+use fw_common::sticky_sleep::held_pads;
 use fw_common::sticky_sleep::{pad_sleep, PadSleep, LAST_RTC_PAD, SLEEP_PADS};
 
 use super::{
@@ -96,6 +98,8 @@ pub fn reconcile() -> HoldReport {
     });
 
     report.wrong = wrong_levels(BOOT_PADS.into_iter());
+    #[cfg(feature = "bench-selftest")]
+    critical_section::with(|cs| BOOT_REPORT.borrow(cs).set(Some(report)));
     report
 }
 
@@ -163,16 +167,39 @@ impl HoldReport {
             iso.dg_pad_autohold_en().bit(),
             self.wrong,
         );
-        esp_println::println!(
-            "s3-pads: latch hold={} lock={} rails epd={} sd={} touch={} charger_enabled={}",
-            pad_reads_high(POWER_HOLD_PIN),
-            pad_reads_high(POWER_LOCK_PIN),
-            pad_reads_high(EPD_POWER_PIN),
-            pad_reads_high(SD_POWER_PIN),
-            pad_reads_high(TOUCH_POWER_PIN),
-            !pad_reads_high(CHARGE_DISABLE_PIN),
-        );
+        log_levels();
     }
+}
+
+/// What [`reconcile`] found, for the `deep-sleep` bench scenario.
+#[cfg(feature = "bench-selftest")]
+static BOOT_REPORT: critical_section::Mutex<core::cell::Cell<Option<HoldReport>>> =
+    critical_section::Mutex::new(core::cell::Cell::new(None));
+
+/// Whether the boot pads read right, both at boot and now. After a sleep, this
+/// boot must also have found the holds that [`hold_for_deep_sleep`] sets.
+#[cfg(feature = "bench-selftest")]
+pub fn boot_was_clean(slept: bool) -> bool {
+    let Some(boot) = critical_section::with(|cs| BOOT_REPORT.borrow(cs).get()) else {
+        return false;
+    };
+    let held = held_pads();
+    let from_sleep =
+        boot.autohold && boot.rtc_held == held.rtc && boot.digital_held == held.digital;
+    boot.wrong == 0 && wrong_levels(BOOT_PADS.into_iter()) == 0 && (!slept || from_sleep)
+}
+
+/// Log what the latch, the rails and the charger enable read right now.
+pub fn log_levels() {
+    esp_println::println!(
+        "s3-pads: latch hold={} lock={} rails epd={} sd={} touch={} charger_enabled={}",
+        pad_reads_high(POWER_HOLD_PIN),
+        pad_reads_high(POWER_LOCK_PIN),
+        pad_reads_high(EPD_POWER_PIN),
+        pad_reads_high(SD_POWER_PIN),
+        pad_reads_high(TOUCH_POWER_PIN),
+        !pad_reads_high(CHARGE_DISABLE_PIN),
+    );
 }
 
 /// Leave every boot pad held, as an interrupted sleep would.

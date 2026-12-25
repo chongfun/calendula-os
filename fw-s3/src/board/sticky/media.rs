@@ -114,6 +114,9 @@ pub struct StickyMedia {
     /// Whether [`card_bench`](super::card_bench) still has to run.
     #[cfg(feature = "bench-selftest")]
     card_bench_due: bool,
+    /// Whether PSRAM started, until [`sleep_bench`](super::sleep_bench) has run.
+    #[cfg(feature = "bench-selftest")]
+    sleep_bench_due: Option<bool>,
 }
 
 impl StickyMedia {
@@ -132,11 +135,14 @@ impl StickyMedia {
             bench_frames: None,
             #[cfg(feature = "bench-selftest")]
             card_bench_due: super::card_bench::selected(),
+            #[cfg(feature = "bench-selftest")]
+            sleep_bench_due: None,
         }
     }
 
     #[cfg(feature = "bench-selftest")]
     pub fn lend_bench_frames(&mut self, frames: Option<[&'static mut Framebuffer; 2]>) {
+        self.sleep_bench_due = super::sleep_bench::selected().then_some(frames.is_some());
         self.bench_frames = frames.filter(|_| super::panel_bench::selected());
     }
 
@@ -160,10 +166,16 @@ impl StickyMedia {
         dark_background: bool,
         turn_off: bool,
     ) -> Result<RefreshMode, PanelError> {
+        #[cfg(feature = "bench-selftest")]
+        let started = Instant::now();
         let ran = self
             .panel_mut()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
             .await?;
+        #[cfg(feature = "bench-selftest")]
+        if let Some(psram_ready) = self.sleep_bench_due.take() {
+            super::sleep_bench::report(ran, started.elapsed().as_millis(), psram_ready);
+        }
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
             let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;

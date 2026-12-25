@@ -49,6 +49,14 @@ const START_TIMEOUT: Duration = Duration::from_millis(1_000);
 const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
+/// The starts in a row that did not finish, which a clean start clears.
+#[cfg(all(feature = "sticky", feature = "bench-selftest"))]
+pub fn unfinished_starts() -> u32 {
+    UNFINISHED_STARTS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(COUNT_TAG)
+}
+
 /// Start PSRAM and return all of it, holding leftover bytes. `None` when the
 /// device has to do without. Call once, early in boot.
 pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {

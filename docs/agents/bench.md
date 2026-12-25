@@ -211,6 +211,16 @@ does nothing, rather than quietly running the default under the wrong name.
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
 | `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
+| `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
+
+A `deep-sleep` build logs one `bench: sticky sleep` line per boot, once the first
+frame is drawn. It has the cycle, the reset and wake reasons, the first refresh,
+whether PSRAM started and how many starts it left unfinished. `holds_ok` means
+the boot found the holds that sleep sets and nothing else, and that every pad
+reads its level afterward. The first bad boot ends the run with
+`result=cycle-failed`. The count restarts at any boot that is not a wake. The
+console is a UART bridge, so the port stays open while the chip sleeps, and
+`esptool` can reach it at any time.
 
 On the reTerminal Sticky, a `storage-cache` build also times the card itself
 while the first frame is drawn. It logs one `bench: sticky card` line for each

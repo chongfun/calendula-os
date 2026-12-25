@@ -38,6 +38,8 @@ mod panel;
 #[cfg(feature = "bench-selftest")]
 mod panel_bench;
 mod panel_id;
+#[cfg(feature = "bench-selftest")]
+mod sleep_bench;
 mod temperature;
 
 /// OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes). One
