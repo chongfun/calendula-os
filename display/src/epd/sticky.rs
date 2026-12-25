@@ -342,7 +342,7 @@ pub enum RefreshStep<'a> {
         cmd: u8,
         data: &'a [u8],
     },
-    /// Wait for `BUSY` high and then low. No pulse means the refresh never ran,
+    /// Wait for `BUSY` high and then low. No pulse means the refresh did not run,
     /// which is an error.
     WaitRefresh,
 }
@@ -420,10 +420,9 @@ const SLEEP_BOOSTER_ON: &[SpiOp] = &[
 ];
 const POWER_DOWN: &[SpiOp] = SLEEP_BOOSTER_ON.split_at(4).0;
 /// Sleep from a state nobody knows. The reset stops the booster if it runs.
-///
 /// The update sequence that stops it is not safe here. Seeed's firmware skips
-/// that sequence after an update that already stopped the booster, because
-/// `BUSY` then never dropped on their SSD1677 board.
+/// that sequence once the booster is off, because `BUSY` then did not drop on
+/// their SSD1677 board.
 const SLEEP_BOOSTER_UNKNOWN: &[SpiOp] = &[SpiOp::Reset, DEEP_SLEEP];
 const SLEEP_BOOSTER_OFF: &[SpiOp] = &[DEEP_SLEEP];
 
