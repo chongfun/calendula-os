@@ -6,6 +6,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
+use core::cmp::Ordering;
 
 use skrifa::{
     raw::{types::Tag, TableProvider},
@@ -85,8 +86,7 @@ impl Kerning {
         let mut pairs = Vec::new();
         for ((left, right), &value) in &self.adjustments {
             let scaled = i32::from(value) * i32::from(px) * 16;
-            let half = self.units_per_em / 2 * scaled.signum();
-            let adjust = (scaled + half) / self.units_per_em;
+            let adjust = divide(scaled, self.units_per_em);
             if adjust.abs() < MIN_ADJUST {
                 continue;
             }
@@ -106,6 +106,18 @@ impl Kerning {
         pairs.sort();
         pairs
     }
+}
+
+/// Divides by a positive number and rounds as Python's `round` does. Halves go
+/// to the even side.
+fn divide(value: i32, by: i32) -> i32 {
+    let (below, rest) = (value.div_euclid(by), value.rem_euclid(by));
+    let up = match (rest * 2).cmp(&by) {
+        Ordering::Less => false,
+        Ordering::Equal => below % 2 != 0,
+        Ordering::Greater => true,
+    };
+    below + i32::from(up)
 }
 
 /// Font data from some offset on. Reads past the end give `None`.
@@ -363,6 +375,31 @@ mod tests {
         };
         let end = read(&mut found, Table(table));
         (end, found.adjustments, found.reads_left)
+    }
+
+    /// 16 pixels to 2,048 units turns 8 units into a sixteenth of a pixel.
+    #[test]
+    fn halves_round_to_even_as_in_the_tool() {
+        let sizes = [
+            (52, None),
+            (60, Some(8)),
+            (68, Some(8)),
+            (131, Some(16)),
+            (132, Some(16)),
+            (133, Some(17)),
+            (140, Some(18)),
+        ];
+        for (units, want) in sizes {
+            for sign in [1, -1] {
+                let kerning = Kerning {
+                    glyphs: Glyphs::from([(1, Vec::from([0x41]))]),
+                    adjustments: BTreeMap::from([((1, 1), units * sign)]),
+                    units_per_em: 2048,
+                };
+                let got = kerning.pairs(16).first().map(|pair| pair.adjust);
+                assert_eq!(got, want.map(|adjust: i16| adjust * sign), "{units}");
+            }
+        }
     }
 
     #[test]
