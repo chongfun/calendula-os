@@ -674,7 +674,8 @@ impl TouchRecognizer {
         self.cancel_with(CancelReason::TransportError)
     }
 
-    fn cancel_with(&mut self, reason: CancelReason) -> Option<GestureEvent> {
+    /// Cancels an active contact for `reason` and suppresses it until a clean lift.
+    pub fn cancel_with(&mut self, reason: CancelReason) -> Option<GestureEvent> {
         match self.phase {
             RecognizerPhase::Idle | RecognizerPhase::Stale => None,
             RecognizerPhase::Consumed => {

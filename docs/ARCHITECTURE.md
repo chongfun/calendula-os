@@ -872,6 +872,12 @@ with no new report is `NoReport`, an explicit report of zero contacts is a
 result is `Unavailable`. Gestures, hit maps and the sleep veto are the shared
 ones that the X4 Pro uses.
 
+A contact on the glass vetoes the idle sleep, on this board and on the X4 Pro.
+`TouchPollController` ends that veto after 8 seconds without a move of more than
+the tap drift, and after a minute even if the contact keeps moving. Reports of
+several contacts never count as moves. The finger then stays suppressed until it
+lifts. A reader face down in a bag therefore still goes to sleep.
+
 `fw_common::sticky_touch::map_touch_point` turns a raw point into what the reader
 sees, and its host tests compare that with the display's own `FbFrame` maps for
 every point in all four orientations. On this board raw X runs along the short

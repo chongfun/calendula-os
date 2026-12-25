@@ -19,6 +19,9 @@ pub async fn run(mut lpwr: LPWR<'static>) {
     let mut deadline = Instant::now() + idle;
     let mut sleep_generation: u32 = 0;
     let mut seen_activity = power_activity_snapshot();
+    // The activity at the last deferral that got a line. Every new contact is
+    // activity, so a contact gets one line however long it defers the sleep.
+    let mut logged_deferral = None;
 
     loop {
         match select(POWER_EVENTS.receive(), Timer::at(deadline)).await {
@@ -99,7 +102,12 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     continue;
                 }
                 if fw_common::sleep_vetoed_by_touch(SleepTrigger::Idle) {
-                    esp_println::println!("s3-power: idle timeout deferred; touch contact active");
+                    if logged_deferral != Some(seen_activity) {
+                        logged_deferral = Some(seen_activity);
+                        esp_println::println!(
+                            "s3-power: idle timeout deferred; touch contact active"
+                        );
+                    }
                     deadline = Instant::now() + Duration::from_millis(250);
                     continue;
                 }
