@@ -186,7 +186,9 @@ fn a_page_is_set_and_drawn_in_a_family() {
 
 #[test]
 fn letters_are_needed_before_a_page_is_drawn() {
-    let mut device = reading_in(&one_family(), 0);
+    // This page has a letter that is not drawn ahead.
+    let card = card_with("<p>\u{c9}</p>", &[("Literata/Literata.ttf", TTF)]);
+    let mut device = reading_in(&card, 0);
     assert_eq!(draw(&mut device).0, DrawOutcome::Failed);
     glass(&mut device);
     assert_eq!(draw(&mut device).0, DrawOutcome::Complete);
@@ -338,7 +340,7 @@ fn a_style_with_only_a_question_mark_is_drawn() {
 #[test]
 fn a_letter_that_could_not_be_loaded_is_not_a_question_mark() {
     let first = "<p>Start <b>here?</b></p>".repeat(60);
-    let body = first + &"<p>Then <b>QUIZ</b></p>".repeat(60);
+    let body = first + &"<p>Then <b>\u{c9}</b></p>".repeat(60);
     let card = with_bold(&body, &bold(true));
     let mut device = Device::wake(&card);
     // Room for one of the two files, so each page loads what it needs.
@@ -349,7 +351,7 @@ fn a_letter_that_could_not_be_loaded_is_not_a_question_mark() {
     device.app.font_family = FontFamily::Custom;
     open_book(&mut device);
     glass(&mut device);
-    while !lines(&device).iter().any(|line| line.contains("QUIZ")) {
+    while !lines(&device).iter().any(|line| line.contains('\u{c9}')) {
         device.turn(1);
     }
     let request = device.frame().expect("a frame is up");

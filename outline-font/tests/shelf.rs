@@ -234,3 +234,70 @@ fn a_panel_without_gray_gets_none() {
     assert!(gray_gray > 0);
     assert!(mono_black > gray_black && mono_black < gray_black + gray_gray);
 }
+
+#[test]
+fn saved_letters_are_the_ones_drawn() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let text = "Saved, and taken back? \u{4e00}";
+    prepare(&mut shelf, 0, text, &mut card).unwrap();
+    assert!(shelf.has_unsaved(style(0), PX));
+    let mut saved = Vec::new();
+    shelf.save(style(0), PX, &mut saved);
+    shelf.mark_saved(style(0), PX);
+    assert!(!shelf.has_unsaved(style(0), PX));
+    prepare(&mut shelf, 0, text, &mut card).unwrap();
+    assert!(!shelf.has_unsaved(style(0), PX), "nothing new");
+
+    let mut woken = Shelf::new(1 << 20, Tones::WithGray);
+    assert!(woken.restore(style(0), PX, &saved));
+    let mut empty = Card::new(&[JUNK]);
+    prepare(&mut woken, 0, text, &mut empty).unwrap();
+    assert_eq!(empty.reads, [0]);
+    assert!(!woken.has_unsaved(style(0), PX));
+    for ch in text.chars() {
+        let (was, is) = (&shelf, &woken);
+        assert_eq!(was.letter(style(0), PX, ch), is.letter(style(0), PX, ch));
+        assert_eq!(was.lacks(style(0), PX, ch), is.lacks(style(0), PX, ch));
+    }
+    assert!(woken.lacks(style(0), PX, '\u{4e00}'));
+
+    // A new letter goes on from there, as from letters that were not saved.
+    prepare(&mut shelf, 0, "g", &mut card).unwrap();
+    prepare(&mut woken, 0, "g", &mut card).unwrap();
+    assert_eq!(
+        shelf.letter(style(0), PX, 'g'),
+        woken.letter(style(0), PX, 'g')
+    );
+    assert!(woken.has_unsaved(style(0), PX));
+
+    for end in 0..saved.len() {
+        let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+        shelf.restore(style(0), PX, &saved[..end]);
+    }
+    assert!(!Shelf::new(1, Tones::WithGray).restore(style(0), PX, &saved[..saved.len() - 1]));
+}
+
+#[test]
+fn letters_drawn_ahead_do_not_load_a_file() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let ahead = |shelf: &mut Shelf, letters: usize| {
+        let mut left = letters;
+        shelf.prepare_ahead(style(0), PX, "abc".chars(), &mut || {
+            left = left.wrapping_sub(1);
+            left != usize::MAX
+        })
+    };
+    assert_eq!(ahead(&mut shelf, 9), Err(Refused::Unread));
+    prepare(&mut shelf, 0, "x", &mut card).unwrap();
+    assert!(shelf.is_loaded(0));
+
+    // `prepare_ahead` asks once before the work starts and once for each letter.
+    assert_eq!(ahead(&mut shelf, 2), Err(Refused::Stopped));
+    assert!(shelf.letter(style(0), PX, 'a').is_some());
+    assert!(shelf.letter(style(0), PX, 'b').is_none());
+    assert_eq!(ahead(&mut shelf, 9), Ok(()));
+    assert!(shelf.letter(style(0), PX, 'c').is_some());
+    assert_eq!(card.reads, [1]);
+}

@@ -28,6 +28,8 @@ pub mod outline_fonts;
 pub mod page_images;
 pub mod platform;
 pub mod progress;
+#[cfg(feature = "outline-fonts")]
+mod saved_fonts;
 pub mod sd_stats;
 pub mod task;
 pub mod views;

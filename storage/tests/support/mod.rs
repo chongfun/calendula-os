@@ -1546,6 +1546,8 @@ impl Device {
     /// must proceed. Everything but the card is lost with RAM.
     pub fn sleep(mut self) {
         assert_eq!(self.power_pressed(), None, "the sleep proceeded");
+        #[cfg(feature = "outline-fonts")]
+        self.metrics.save_letters(&mut self.card);
     }
 
     /// The Sleep arm, driven by the same [`SleepSequence`] as the firmware's:
@@ -1770,6 +1772,11 @@ impl Device {
                     self.last_render,
                 );
                 self.deliver();
+                continue;
+            }
+            #[cfg(feature = "outline-fonts")]
+            if self.metrics.letters_owed() {
+                self.metrics.draw_letters_ahead(|| 0);
                 continue;
             }
             return;
