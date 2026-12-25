@@ -213,10 +213,17 @@ does nothing, rather than quietly running the default under the wrong name.
 | `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
 
 On the reTerminal Sticky, a `storage-cache` build also times the card itself
-while the first frame is drawn. It logs two lines, `bench: sticky card init=` with
-the card's type, capacity, identification time and clocks, and
-`bench: sticky card result=` with write and read rates over a 256 KB file. It
-writes that file to the card's root as `CARDTEST.TMP` and deletes it. If either
+while the first frame is drawn. It logs one `bench: sticky card` line for each
+of four parts, in this order, and stops at the first part that fails:
+
+- `init=` has the card's type, size, identification time and the bus clocks.
+- `raw=` has read rates over 256 KB, one block and eight blocks per command.
+- `loans=` covers four panel refreshes, each between two reads of one session.
+- `file=` has write and read rates over a 256 KB file.
+
+Only `file=` needs a FAT volume, and only it writes to the card. It picks the
+first of `CARDTST0.TMP` to `CARDTST3.TMP` that does not exist in the card's root
+and deletes it afterward. A run that loses power can leave one behind. If any
 part fails, the run carries on with an `invalid=card-failed` record.
 
 ### The terminal protocol

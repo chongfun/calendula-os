@@ -851,10 +851,28 @@ and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
 names no controller, the panel gets no commands at all. Frames are dropped and
 the rest of the firmware runs.
 
-`SharedBus` in `sticky::media` owns the panel and implements `StorageTransport`,
-so a card session borrows the bus and the panel together. A progress repaint
-goes through the session's block device, as on the C3 boards. The card itself is
-not driven yet, and every session reports that it found none.
+`storage::shared_spi::SharedBus` owns the panel and implements
+`StorageTransport`, so a card session borrows the bus and the panel together. It
+is generic over the board's pins (`sticky::media::StickyBus`), so host tests run
+it and the SD driver against a model of the card
+(`storage/tests/shared_spi_scenarios.rs`). No part of it has run on a Sticky.
+
+- The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
+  session deselects the card and puts the panel's 10 MHz back.
+- A progress repaint goes through the session's block device, as on the C3
+  boards. The card is deselected and the clock is the panel's until it settles.
+- An identified card is not identified again in later sessions. An operation that
+  fails, or an empty slot, ends that. A card swapped unseen fails to mount, and
+  the session starts over.
+- The slot's switch (GPIO11, low with a card in) is read before every SPI
+  transaction. An empty slot gets no traffic, and the session fails with
+  `CardInit`, as a missing card does on the X4 Pro. If the card is pulled during
+  a session, the rest of that session fails even if a card comes back.
+- The display task and the input task read the switch through one shared `Input`.
+- GPIO8, the chip select, only ever has its level changed, because `Output::new`
+  would let the pad float.
+
+The card's rail stays on for the whole run.
 
 A refresh that did not settle leaves the state unknown, and the next one starts
 with an init and a full waveform. `FastClean` runs as a full refresh on both
@@ -2992,6 +3010,7 @@ storage::book_build     book open, cache build and replay, saved state (host-tes
 storage::book_images    the book's image index on the card, probing, the chapter lookup
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
+storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats
 proto::ota              chip-aware image validation (CHIP_ID_ESP32C3/S3, IDENTITY_X4_PRO, IDENTITY_STICKY)
@@ -3004,7 +3023,7 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, SSD1677 and SSD2677 panel, stand-in card
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
 fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)
