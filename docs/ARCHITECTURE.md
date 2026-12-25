@@ -899,7 +899,14 @@ have not been tested either.
   even if a card comes back. The next session identifies the card.
 - A refresh first identifies a card that no session has met, because a card in SD
   mode can take panel traffic for commands. That does not rescan the library, so
-  the books of a card put in at run time appear with the next scan.
+  the books of a card put in at run time appear with the next scan. A progress
+  repaint does the same for a card swapped in during its session, and that
+  session stays over. The panel's init and sleep commands go out without it,
+  as the boot probe of the panel does before any session can run. They are a
+  few fixed bytes, and both cards tested were identified after that probe.
+- A card that is going in counts as seated after twenty polls in a row with the
+  switch closed, which take 300 ms. One empty poll starts that count again. A
+  seated card stays seated through a bounce, until two polls in a row are empty.
 - GPIO8, the chip select, only ever has its level changed, because `Output::new`
   would let the pad float.
 

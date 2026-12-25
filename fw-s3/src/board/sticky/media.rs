@@ -151,6 +151,9 @@ impl StickyMedia {
         false
     }
 
+    /// This does not identify a new card first, unlike `flush`. Init and sleep
+    /// send a few fixed bytes, as the boot probe of the panel does before any
+    /// session can run. Each card tested was identified after that probe.
     pub async fn init_panel(&mut self) -> Result<(), PanelError> {
         self.panel_mut().init_panel().await
     }
@@ -187,6 +190,8 @@ impl StickyMedia {
     }
 
     pub async fn prestage_frame(&mut self, fb: &Framebuffer) -> Result<(), PanelError> {
+        // A whole frame goes out here, as in `flush`.
+        self.bus.identify_new_card();
         self.panel_mut().prestage_frame(fb).await
     }
 

@@ -45,6 +45,8 @@ enum Failure {
     Panel(PanelError),
     /// Two reads of the same blocks came back different.
     Unequal,
+    /// The panel was sent nothing, so the loan tested nothing.
+    NoRefresh,
     NoFreeName,
     Create,
     Write,
@@ -216,6 +218,10 @@ fn report_loans(
                         fw_common::poll_to_completion(refresh, waker)
                     })
                     .map_err(Failure::Panel)?;
+                // A board without a known controller drops the frame.
+                if settled.busy_ms == 0 {
+                    return Err(Failure::NoRefresh);
+                }
                 slowest_busy_ms = settled.busy_ms.max(slowest_busy_ms);
                 card.read(whole_blocks(chunk), BlockIdx(RAW_START))
                     .map_err(|_| Failure::Read)?;
