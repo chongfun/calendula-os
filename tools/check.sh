@@ -347,12 +347,12 @@ case "$COMMAND" in
         "$PYTHON" tools/check_dep_boundaries.py "$@"
         ;;
     s3-lint|s3-stack-frames)
-        # Match the C3 board selection: future S3 boards (e.g. Sticky) add
-        # a Cargo feature and a matrix entry without duplicating a toolchain job.
+        # Match the C3 board selection: an S3 board is a Cargo feature and a
+        # matrix entry, not another toolchain job.
         S3_BOARD="${1:-x4-pro}"
         case "$S3_BOARD" in
-            x4-pro) ;;
-            *) echo "usage: $0 {s3-lint|s3-stack-frames} [x4-pro]" >&2; exit 2 ;;
+            x4-pro|sticky) ;;
+            *) echo "usage: $0 {s3-lint|s3-stack-frames} [x4-pro|sticky]" >&2; exit 2 ;;
         esac
         require_python
         tools/cargo-s3.sh --version
@@ -403,7 +403,7 @@ case "$COMMAND" in
         # run_parallel splits a check on spaces, so refuse a board holding one
         # here. The checks then judge the board as one word.
         if [[ "$S3_BOARD" =~ [[:space:]] ]]; then
-            echo "usage: $0 s3 [x4-pro]" >&2
+            echo "usage: $0 s3 [x4-pro|sticky]" >&2
             exit 2
         fi
         run_parallel "s3-lint $S3_BOARD" "s3-stack-frames $S3_BOARD"
@@ -443,18 +443,23 @@ case "$COMMAND" in
         # stack-frames stays one check, since both boards build to one ELF path.
         run_parallel clippy-firmware stack-frames
         ;;
+    s3-stack-frames-all)
+        # One check for both boards, since they build to one ELF path.
+        "$0" s3-stack-frames x4-pro
+        "$0" s3-stack-frames sticky
+        ;;
     all)
         ALL_CHECKS=("${FAST_CHECKS[@]}" golden-frames test-emulator web-emulator
             clippy-firmware stack-frames)
         if [ -f "target/toolchains/export-esp.sh" ]; then
-            ALL_CHECKS+=(s3-lint s3-stack-frames)
+            ALL_CHECKS+=("s3-lint x4-pro" "s3-lint sticky" s3-stack-frames-all)
         else
-            echo "Skipping S3 checks (target/toolchains/export-esp.sh missing; run tools/setup-s3.sh for X4 Pro)."
+            echo "Skipping S3 checks (target/toolchains/export-esp.sh missing; run tools/setup-s3.sh for X4 Pro and Sticky)."
         fi
         run_parallel "${ALL_CHECKS[@]}"
         ;;
     *)
-        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
+        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
         echo "  'all' runs all required C3/root checks, plus S3 when tools/setup-s3.sh is installed."
         exit 1
         ;;
