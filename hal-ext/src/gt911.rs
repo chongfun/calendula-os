@@ -1,4 +1,5 @@
-//! Goodix GT911 capacitive touch controller — used on the Xteink X4 Pro.
+//! Goodix GT911 capacitive touch controller, used on the Xteink X4 Pro and the
+//! Seeed reTerminal Sticky.
 //!
 //! Uses 16-bit big-endian register addresses (`0x814E` status, `0x8150` first
 //! contact record), supports both standard (`coords_at_byte0 = false`) and
@@ -12,6 +13,13 @@ use embedded_hal_async::i2c::{Error, ErrorKind, I2c};
 pub const PRIMARY_ADDR: u8 = 0x5D;
 /// Alternate 7-bit I2C address when INT is held HIGH during reset.
 pub const ALT_ADDR: u8 = 0x14;
+
+/// First register of the block that [`Gt911::read_identity`] reads: four ASCII
+/// bytes of product ID, then the firmware version, the X extent and the Y extent,
+/// each two bytes long with the low byte first.
+pub const REG_IDENTITY: u16 = 0x8140;
+/// The most contacts that the controller tracks. A larger count is not a report.
+pub const MAX_CONTACTS: u8 = 5;
 
 /// Touch status register (`bit 7`: buffer ready, `bit 4`: capacitive key,
 /// `bits 3..0`: contact count).
@@ -194,6 +202,68 @@ pub struct TouchSample {
     pub raw_point: Option<TouchPoint>,
 }
 
+/// The coordinate range that the controller's own configuration sets. A raw
+/// coordinate runs from 0 to one less than the extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchExtent {
+    pub x: u16,
+    pub y: u16,
+}
+
+impl TouchExtent {
+    /// The GT911 has 12-bit coordinates. A chip without a configuration reports
+    /// zero, and a bus without a chip can read as all ones.
+    pub const fn is_plausible(self) -> bool {
+        self.x >= 2 && self.y >= 2 && self.x <= 4096 && self.y <= 4096
+    }
+
+    /// Moves a raw point from this range to the range of `to`. Both ends of one
+    /// range land on the ends of the other. This extent must be plausible.
+    pub const fn rescale(self, raw: TouchPoint, to: TouchExtent) -> TouchPoint {
+        TouchPoint {
+            x: rescale_axis(raw.x, self.x, to.x),
+            y: rescale_axis(raw.y, self.y, to.y),
+        }
+    }
+}
+
+const fn rescale_axis(value: u16, from: u16, to: u16) -> u16 {
+    if from == to {
+        return value;
+    }
+    let (from_max, to_max) = (from as u32 - 1, to as u32 - 1);
+    let value = if value as u32 > from_max {
+        from_max
+    } else {
+        value as u32
+    };
+    ((value * to_max + from_max / 2) / from_max) as u16
+}
+
+/// What the controller says about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// ASCII with trailing zeros, for example `911`.
+    pub product_id: [u8; 4],
+    pub firmware: u16,
+    pub extent: TouchExtent,
+}
+
+impl Identity {
+    /// The product ID up to its first zero, or `?` when it is not ASCII.
+    pub fn product(&self) -> &str {
+        let len = self
+            .product_id
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(self.product_id.len());
+        match core::str::from_utf8(&self.product_id[..len]) {
+            Ok(id) if id.is_ascii() => id,
+            _ => "?",
+        }
+    }
+}
+
 /// Digitizer-to-display mounting transform and point-record layout selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchTransform {
@@ -239,6 +309,44 @@ impl TouchTransform {
         swap_xy: true,
         flip_x: true,
         flip_y: false,
+        coords_at_byte0: true,
+    };
+
+    /// The coordinate range of the reTerminal Sticky's sensor, as its controller
+    /// reports it.
+    pub const STICKY_EXTENT: TouchExtent = TouchExtent { x: 480, y: 800 };
+
+    /// reTerminal Sticky raw coordinates to the panel's own buffer coordinates.
+    /// Raw Y runs along the long side in the direction of the buffer's X. Raw X
+    /// runs along the short side against the buffer's Y.
+    pub const STICKY_PANEL: Self = Self {
+        width: 800,
+        height: 480,
+        swap_xy: true,
+        flip_x: false,
+        flip_y: true,
+        coords_at_byte0: true,
+    };
+
+    /// reTerminal Sticky in `LandscapeButtonsBottom` (`FbFrame::Landscape`).
+    pub const STICKY_LANDSCAPE_BOTTOM: Self = Self {
+        flip_y: false,
+        ..Self::STICKY_PANEL
+    };
+
+    /// reTerminal Sticky in `LandscapeButtonsTop` (`FbFrame::LandscapeFlipped`).
+    pub const STICKY_LANDSCAPE_TOP: Self = Self {
+        flip_x: true,
+        ..Self::STICKY_PANEL
+    };
+
+    /// reTerminal Sticky in both portrait orientations (`FbFrame::Portrait`).
+    pub const STICKY_PORTRAIT: Self = Self {
+        width: 480,
+        height: 800,
+        swap_xy: false,
+        flip_x: false,
+        flip_y: true,
         coords_at_byte0: true,
     };
 
@@ -352,6 +460,23 @@ impl<I: I2c> Gt911<I> {
             Err(err) if matches!(err.kind(), ErrorKind::NoAcknowledge(_)) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    /// Reads the product ID, the firmware version and the configured extent.
+    pub async fn read_identity(&mut self) -> Result<Identity, I::Error> {
+        let mut block = [0u8; 10];
+        self.i2c
+            .write_read(self.addr, &REG_IDENTITY.to_be_bytes(), &mut block)
+            .await?;
+        let [i0, i1, i2, i3, fw_lo, fw_hi, x_lo, x_hi, y_lo, y_hi] = block;
+        Ok(Identity {
+            product_id: [i0, i1, i2, i3],
+            firmware: u16::from_le_bytes([fw_lo, fw_hi]),
+            extent: TouchExtent {
+                x: u16::from_le_bytes([x_lo, x_hi]),
+                y: u16::from_le_bytes([y_lo, y_hi]),
+            },
+        })
     }
 
     /// Polls [`REG_STATUS`]. When [`STATUS_BUFFER_READY`] is set, reads the
@@ -479,6 +604,64 @@ mod tests {
             t.decode_point(&make_record(true, 480, 800)),
             TouchPoint { x: 799, y: 0 }
         );
+    }
+
+    #[test]
+    fn identity_decodes_the_register_block() {
+        let bus_err = MockI2cError(ErrorKind::Bus);
+        let read = |read| I2cExpectation::WriteRead {
+            addr: ALT_ADDR,
+            write: vec![0x81, 0x40],
+            read,
+        };
+        let mut gt = Gt911::with_addr(
+            ScriptedI2c::new([
+                read(Ok(vec![
+                    b'9', b'1', b'1', 0, 0x60, 0x10, 0xE0, 0x01, 0x20, 0x03,
+                ])),
+                read(Ok(vec![0xFF; 10])),
+                read(Err(bus_err)),
+            ]),
+            ALT_ADDR,
+            TouchTransform::STICKY_PANEL,
+        );
+        let id = block_on(gt.read_identity()).unwrap();
+        assert_eq!(id.product(), "911");
+        assert_eq!(id.firmware, 0x1060);
+        assert_eq!(id.extent, TouchTransform::STICKY_EXTENT);
+        assert!(id.extent.is_plausible());
+
+        let floating = block_on(gt.read_identity()).unwrap();
+        assert_eq!(floating.product(), "?");
+        assert!(!floating.extent.is_plausible());
+        assert!(!TouchExtent { x: 0, y: 0 }.is_plausible());
+
+        assert_eq!(block_on(gt.read_identity()), Err(bus_err));
+        gt.i2c.assert_exhausted();
+    }
+
+    #[test]
+    fn rescale_keeps_the_ends_of_both_axes() {
+        let sensor = TouchTransform::STICKY_EXTENT;
+        let point = TouchPoint { x: 123, y: 456 };
+        assert_eq!(sensor.rescale(point, sensor), point);
+
+        let wide = TouchExtent { x: 1024, y: 600 };
+        for (raw, scaled) in [
+            ((0, 0), (0, 0)),
+            ((1023, 599), (479, 799)),
+            // A point past the end stays on the end.
+            ((1024, 600), (479, 799)),
+            ((512, 300), (240, 400)),
+        ] {
+            assert_eq!(
+                wide.rescale(TouchPoint { x: raw.0, y: raw.1 }, sensor),
+                TouchPoint {
+                    x: scaled.0,
+                    y: scaled.1
+                }
+            );
+        }
     }
 
     #[test]
