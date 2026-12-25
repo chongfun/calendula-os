@@ -818,7 +818,10 @@ pub async fn run(
                 // these letters are not in.
                 if panel_slept && storage_task.epub_scratch.is_some() {
                     font_metrics.save_letters(&mut media.card());
-                    bench_log!("bench: sleep phase=fonts t_ms={}", Instant::now().as_millis());
+                    bench_log!(
+                        "bench: sleep phase=fonts t_ms={}",
+                        Instant::now().as_millis()
+                    );
                 }
 
                 if panel_slept {

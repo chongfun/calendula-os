@@ -221,15 +221,16 @@ impl Tables {
         if widths != font_pack_codepoints().count() {
             return None;
         }
-        let widths = saved.bytes(widths * 4)?.chunks_exact(4).map(|record| {
-            let advance_fp = u16::from_le_bytes([record[2], record[3]]);
+        let (records, _) = saved.bytes(widths * 4)?.as_chunks::<4>();
+        let widths = records.iter().map(|&[width, x_offset, low, high]| {
+            let advance_fp = u16::from_le_bytes([low, high]);
             if advance_fp == NO_RECORD {
                 return [0; FONT_PACK_METRIC_BYTES];
             }
             width_record(Width {
                 advance_fp,
-                x_offset: record[1] as i8,
-                width: record[0],
+                x_offset: x_offset as i8,
+                width,
             })
         });
         Some(Self {
