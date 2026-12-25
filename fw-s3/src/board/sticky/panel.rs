@@ -232,21 +232,18 @@ async fn run_ops(
     ops: &[SpiOp],
 ) -> Result<(), PanelError> {
     for op in ops {
-        match (op, controller) {
-            // Seeed uses the probe's pulse with both controllers.
-            (SpiOp::Reset, StickyController::Ssd1677) => {
-                bus.reset_for(sticky::PROBE_RESET_LOW_MS, sticky::PROBE_RESET_SETTLE_MS)
-                    .await;
+        match op {
+            SpiOp::Reset => {
+                let (low_ms, settle_ms) = controller.reset_pulse_ms();
+                bus.reset_for(low_ms, settle_ms).await;
             }
-            (SpiOp::Reset, StickyController::Ssd2677) => {
-                bus.reset_for(ssd2677::RESET_LOW_MS, ssd2677::RESET_SETTLE_MS)
-                    .await;
+            SpiOp::WaitBusy if controller.busy_idles_high() => {
+                bus.wait_idle_high_after(controller.busy_grace_ms()).await?;
             }
-            (SpiOp::WaitBusy, StickyController::Ssd1677) => bus.wait_ready().await?,
-            (SpiOp::WaitBusy, StickyController::Ssd2677) => {
-                bus.wait_idle_high_after(ssd2677::BUSY_GRACE_MS).await?;
+            SpiOp::WaitBusy => {
+                bus.wait_idle_low_after(controller.busy_grace_ms()).await?;
             }
-            (SpiOp::Command { cmd, data }, _) => bus.command(*cmd, data).await?,
+            SpiOp::Command { cmd, data } => bus.command(*cmd, data).await?,
         }
     }
     Ok(())
@@ -378,7 +375,11 @@ async fn refresh_ssd2677(
             FlushStep::WaitIdle => {
                 bus.wait_idle_high_after(ssd2677::BUSY_GRACE_MS).await?;
             }
-            FlushStep::WaitRefresh => busy_ms = bus.wait_uc_idle_high_asserted().await?,
+            FlushStep::WaitRefresh => {
+                busy_ms = bus
+                    .wait_idle_high_asserted(ssd2677::REFRESH_ASSERT_MS)
+                    .await?;
+            }
             FlushStep::DelayMs(ms) => Timer::after_millis(ms).await,
         }
     }

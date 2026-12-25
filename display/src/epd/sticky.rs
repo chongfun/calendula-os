@@ -20,7 +20,7 @@
 //! line low. This is separate from [`probe`](super::probe), which looks for the
 //! X4 family's UltraChip parts.
 
-use super::{ssd1677, RefreshMode};
+use super::{ssd1677, ssd2677, RefreshMode};
 
 pub const CMD_READ_ID: u8 = 0x70;
 pub const ID_BYTES: usize = 3;
@@ -60,6 +60,35 @@ impl StickyController {
         match self {
             Self::Ssd1677 => "ssd1677",
             Self::Ssd2677 => "ssd2677",
+        }
+    }
+
+    /// Low time of a reset pulse, and the wait after it, both in ms.
+    ///
+    /// Seeed resets an SSD1677 for 10 ms. The probe's longer pulse is the one
+    /// that has run on a Sticky.
+    pub const fn reset_pulse_ms(self) -> (u64, u64) {
+        match self {
+            Self::Ssd1677 => (PROBE_RESET_LOW_MS, PROBE_RESET_SETTLE_MS),
+            Self::Ssd2677 => (ssd2677::RESET_LOW_MS, ssd2677::RESET_SETTLE_MS),
+        }
+    }
+
+    /// The level `BUSY` rests at.
+    pub const fn busy_idles_high(self) -> bool {
+        match self {
+            Self::Ssd1677 => false,
+            Self::Ssd2677 => true,
+        }
+    }
+
+    /// Wait after a short command before `BUSY` can be trusted to show it.
+    ///
+    /// Every init on the bench SSD1677 has seen `BUSY` rise within 2 ms.
+    pub const fn busy_grace_ms(self) -> u64 {
+        match self {
+            Self::Ssd1677 => 2,
+            Self::Ssd2677 => ssd2677::BUSY_GRACE_MS,
         }
     }
 }
@@ -480,6 +509,19 @@ mod tests {
                 Err(ProbeRefusal::Unstable)
             );
         }
+    }
+
+    #[test]
+    fn each_controller_has_its_own_reset_and_busy_line() {
+        let ssd1677 = StickyController::Ssd1677;
+        assert_eq!(ssd1677.reset_pulse_ms(), (20, 10));
+        assert!(!ssd1677.busy_idles_high());
+        assert_eq!(ssd1677.busy_grace_ms(), 2);
+
+        let ssd2677 = StickyController::Ssd2677;
+        assert_eq!(ssd2677.reset_pulse_ms(), (20, 10));
+        assert!(ssd2677.busy_idles_high());
+        assert_eq!(ssd2677.busy_grace_ms(), 1);
     }
 
     #[test]
