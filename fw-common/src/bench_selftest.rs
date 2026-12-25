@@ -115,12 +115,13 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 5] = [
+const SCENARIOS: [&str; 6] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
     "reader-soak",
     "sleep-sync",
+    "panel-refresh",
 ];
 
 fn set_scenario(name: &str) {
@@ -1668,6 +1669,19 @@ fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
 
+/// Wait for a board that times its own panel while it draws the first frame.
+/// On a board that does not, this ends with that frame.
+async fn scenario_panel_refresh() -> &'static str {
+    match SETTLED
+        .wait()
+        .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
+        .await
+    {
+        Ok(()) => "done",
+        Err(_) => "panel-timeout",
+    }
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1713,13 +1727,14 @@ pub async fn run_with_config(
         "reader-soak" => scenario_reader_soak().await,
         "sleep-sync" => scenario_sleep_sync().await,
         "page-turn" => scenario_page_turn().await,
+        "panel-refresh" => scenario_panel_refresh().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh",
                 other
             );
             "unknown-scenario"
