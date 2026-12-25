@@ -211,6 +211,13 @@ directly as TCP socket and HTTP buffers. Once loaned, the reader pipeline cannot
 the Wireless screen after the radio ran maps to `SyncCommand::Exit`, which is
 a software reset; boot restore then reloads the saved position.
 
+A board can cap the radio's transmit power through
+`BoardCapabilities::wifi_max_tx_power_qdbm`. The reTerminal Sticky asks for 17 dBm,
+as Seeed's firmware does, to limit heat near its card slot. The X4 Pro keeps the
+radio's default. The cap needs a running radio, so `cap_tx_power` in the S3
+`tasks/wifi.rs` applies it after `WifiController::new` and again after every
+`set_config`, and logs what the driver reports back.
+
 Before the loan the display task flushes any coalesced reading position
 to durable state, because the session's only exit is the reset; a failed
 flush refuses the loan rather than dismantling the scratch over an unsaved

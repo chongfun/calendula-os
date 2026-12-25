@@ -71,7 +71,6 @@ pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
 
 /// Optional Wi-Fi max TX power cap (`None` = radio default).
-#[allow(dead_code)]
 pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
 
 // --- Power & rail enables ---

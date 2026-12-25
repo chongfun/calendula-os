@@ -21,6 +21,39 @@ pub struct BoardCapabilities {
     pub wifi_max_tx_power_qdbm: Option<i8>,
 }
 
+/// What came of a board's Wi-Fi transmit cap, in quarter-dBm units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPowerCap<E> {
+    /// The board declares no cap, so the radio was not touched.
+    RadioDefault,
+    /// The radio took the cap and reports `radio` back, which can be lower,
+    /// because it does not have every step.
+    Capped {
+        asked: i8,
+        radio: Option<i8>,
+    },
+    Refused(E),
+}
+
+/// Give the radio a board's transmit cap. The radio only takes one while it is
+/// running, and may forget it when it stops, so this follows every start.
+pub fn apply_tx_power_cap<E>(
+    cap: Option<i8>,
+    set: impl FnOnce(i8) -> Result<(), E>,
+    read_back: impl FnOnce() -> Option<i8>,
+) -> TxPowerCap<E> {
+    let Some(asked) = cap else {
+        return TxPowerCap::RadioDefault;
+    };
+    match set(asked) {
+        Ok(()) => TxPowerCap::Capped {
+            asked,
+            radio: read_back(),
+        },
+        Err(error) => TxPowerCap::Refused(error),
+    }
+}
+
 /// Board-neutral frontlight actuator seam for shared runtime and upload tasks.
 pub trait FrontlightControl {
     /// Apply `brightness_pct` and `warmth_pct` (`0..=100`).
@@ -250,6 +283,46 @@ mod tests {
         #[cfg(feature = "touch-ui")]
         assert_eq!(sticky.input_model, UiInputModel::TouchFirst);
         assert_eq!(sticky.wifi_max_tx_power_qdbm, Some(68));
+    }
+
+    #[test]
+    fn a_board_without_a_transmit_cap_leaves_the_radio_alone() {
+        let result = apply_tx_power_cap::<()>(
+            None,
+            |_| panic!("the radio was given a cap"),
+            || panic!("the radio was asked for its cap"),
+        );
+        assert_eq!(result, TxPowerCap::RadioDefault);
+    }
+
+    #[test]
+    fn a_transmit_cap_reaches_the_radio_and_is_read_back() {
+        let radio = core::cell::Cell::new(80);
+        let result = apply_tx_power_cap::<()>(
+            Some(68),
+            |power| {
+                radio.set(power - 2);
+                Ok(())
+            },
+            || Some(radio.get()),
+        );
+        assert_eq!(
+            result,
+            TxPowerCap::Capped {
+                asked: 68,
+                radio: Some(66),
+            }
+        );
+    }
+
+    #[test]
+    fn a_refused_transmit_cap_is_not_read_back() {
+        let result = apply_tx_power_cap(
+            Some(68),
+            |_| Err("not started"),
+            || panic!("the radio was asked for its cap"),
+        );
+        assert_eq!(result, TxPowerCap::Refused("not started"));
     }
 
     #[test]

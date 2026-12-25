@@ -55,6 +55,7 @@ pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
     has_frontlight: false,
     has_home_key: false,
     input_model: UiInputModel::TouchFirst,
+    // 17 dBm, as in Seeed's firmware, against heat near the card slot.
     wifi_max_tx_power_qdbm: Some(68),
 };
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
@@ -62,6 +63,7 @@ pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
 // 7b47ebec7148d90cd5e2374e9a30e41ecc1e879d).
