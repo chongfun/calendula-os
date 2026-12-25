@@ -1225,6 +1225,23 @@ impl WebEmulator {
             .min(self.state.sd_chapter_count.saturating_sub(1));
     }
 
+    /// The title of the chapter `request` is reading, or empty while the
+    /// store still holds another book: a pick keeps the old book's store
+    /// until the new body arrives, and the key sheet can rise before then.
+    fn sd_chapter_title(
+        store: Option<&BookStore>,
+        store_book: Option<u16>,
+        request: app_core::RenderRequest,
+    ) -> &str {
+        let book = ReaderSource::from_book_id(request.book_id).sd_index();
+        if book.is_none() || book != store_book {
+            return "";
+        }
+        store
+            .and_then(|s| s.chapters.get(usize::from(request.chapter)))
+            .map_or("", |c| c.title.as_str())
+    }
+
     fn sd_reading_hub_model<'a>(
         state: &app_core::ReaderState,
         store: Option<&'a BookStore>,
@@ -1305,11 +1322,8 @@ impl WebEmulator {
                     self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
                 }
             } else {
-                let chapter_title = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.chapters.get(usize::from(request.chapter)))
-                    .map_or("", |c| c.title.as_str());
+                let chapter_title =
+                    Self::sd_chapter_title(self.store.as_ref(), self.store_book, request);
                 if ready {
                     ui::app_render::render_reading_sheet_overlay_with_hit_map(
                         &mut self.fb,
@@ -2971,6 +2985,47 @@ mod tests {
         emu.input(Button::Confirm, 3400.0);
         assert_eq!(emu.state.view, AppView::Reading);
         assert!(emu.state.reading_overlay.is_none());
+    }
+
+    /// A pick keeps the last book's store until the new body arrives. The
+    /// key sheet raised in that gap names no chapter, and once the book
+    /// has loaded it names the new book's own.
+    #[test]
+    fn the_key_sheet_does_not_name_the_last_books_chapter_while_a_pick_loads() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        let mut now = 3000.0;
+        let title = |emu: &WebEmulator| {
+            let request = emu.state.render_request(RenderKind::Page);
+            WebEmulator::sd_chapter_title(emu.store.as_ref(), emu.store_book, request).to_string()
+        };
+        press(&mut emu, &mut now, &[Button::Confirm]);
+        let alice = reading_shelf_index(&emu);
+        let alice_title = title(&emu);
+        assert!(!alice_title.is_empty(), "the open book names its chapter");
+
+        // Pick another book and raise the sheet before its body arrives.
+        go_home(&mut emu, &mut now);
+        press(&mut emu, &mut now, &[Button::Back]);
+        assert_eq!(emu.state.view, AppView::Library);
+        while usize::from(emu.state.selection) > CAROL_ROW {
+            press(&mut emu, &mut now, &[Button::Previous]);
+        }
+        emu.input(Button::Confirm, now + 100.0);
+        emu.input(Button::Confirm, now + 200.0);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        assert_ne!(reading_shelf_index(&emu), alice, "the pick is another book");
+        assert_eq!(emu.store_book, Some(alice), "whose body has not arrived");
+        assert_eq!(title(&emu), "");
+
+        settle(&mut emu, now + 200.0);
+        assert_ne!(emu.store_book, Some(alice));
+        assert_ne!(title(&emu), alice_title);
+        assert!(
+            !title(&emu).is_empty(),
+            "the loaded book names its own chapter"
+        );
     }
 
     /// A Wi-Fi session does not survive a sleep either: the wake shows the
