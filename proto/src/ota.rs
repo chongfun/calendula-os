@@ -746,6 +746,9 @@ pub const IDENTITY_X4: &str = "CalendulaOS X4 u2";
 pub const IDENTITY_X3: &str = "CalendulaOS X3 u2";
 /// Firmware identity for the ESP32-S3-based X4-Pro board. See [`IDENTITY_X4`].
 pub const IDENTITY_X4_PRO: &str = "CalendulaOS X4-Pro u1";
+/// Firmware identity for the Seeed reTerminal Sticky (ESP32-S3), whichever
+/// panel controller the unit carries. See [`IDENTITY_X4`].
+pub const IDENTITY_STICKY: &str = "CalendulaOS Sticky u1";
 
 /// The `<board>` field of each identity above, so code deciding which hardware
 /// an image is for compares against a constant rather than a literal.
@@ -755,6 +758,8 @@ pub const BOARD_X4: &str = "X4";
 pub const BOARD_X3: &str = "X3";
 /// Board field for [`IDENTITY_X4_PRO`]. See [`BOARD_X4`].
 pub const BOARD_X4_PRO: &str = "X4-Pro";
+/// Board field for [`IDENTITY_STICKY`]. See [`BOARD_X4`].
+pub const BOARD_STICKY: &str = "Sticky";
 
 /// The NUL-terminated name inside a fixed-width descriptor `project_name`
 /// field. An unterminated field is taken whole, matching how the bootloader
@@ -1211,6 +1216,41 @@ mod tests {
         assert_eq!(layout.slots[0].size, 0x770000);
         assert_eq!(layout.slots[1].offset, 0x780000);
         assert_eq!(layout.slots[1].size, 0x770000);
+    }
+
+    /// The factory table of the reTerminal Sticky, as `partitions-sticky.csv`
+    /// has it. Its slots start past 0x80000, and its flash is 32 MB.
+    #[test]
+    fn discovers_stock_sticky_ota_layout() {
+        const DATA: u8 = 0x01;
+        let table = [
+            partition_entry(DATA, 0x02, 0x9000, 0x7_D000),
+            partition_entry(DATA, 0x00, 0x8_6000, 0x2000),
+            partition_entry(DATA, 0x01, 0x8_8000, 0x1000),
+            partition_entry(
+                PARTITION_TYPE_APP,
+                PARTITION_SUBTYPE_APP_OTA_0,
+                0x9_0000,
+                0x60_0000,
+            ),
+            partition_entry(
+                PARTITION_TYPE_APP,
+                PARTITION_SUBTYPE_APP_OTA_0 + 1,
+                0x69_0000,
+                0x60_0000,
+            ),
+            partition_entry(DATA, 0x83, 0xC9_0000, 0x93_0000),
+            partition_entry(DATA, 0x83, 0x15C_0000, 0xA0_0000),
+            partition_entry(DATA, 0x03, 0x1FC_0000, 0x4_0000),
+            [0xFF; 32],
+        ]
+        .concat();
+        let layout = parse_ota_layout(&table, 0x200_0000).unwrap();
+        assert_eq!(layout.otadata.offset, 0x8_6000);
+        assert_eq!(layout.slots[0].offset, 0x9_0000);
+        assert_eq!(layout.slots[1].offset, 0x69_0000);
+        assert_eq!(layout.slots[1].size, 0x60_0000);
+        assert_eq!(slot_containing(&layout, 0x69_0000), Some(1));
     }
 
     #[test]
@@ -1747,6 +1787,7 @@ mod tests {
     const X4: &[u8] = IDENTITY_X4.as_bytes();
     const X3: &[u8] = IDENTITY_X3.as_bytes();
     const X4_PRO: &[u8] = IDENTITY_X4_PRO.as_bytes();
+    const STICKY: &[u8] = IDENTITY_STICKY.as_bytes();
 
     #[test]
     fn an_anchor_of_the_same_identity_can_apply_the_update() {
@@ -1761,6 +1802,22 @@ mod tests {
     fn an_anchor_for_the_other_board_cannot_apply_the_update() {
         assert!(!anchor_can_apply_update(&descriptor_field(X3), X4));
         assert!(!anchor_can_apply_update(&descriptor_field(X4), X3));
+    }
+
+    #[test]
+    fn the_two_s3_boards_refuse_each_others_images() {
+        assert!(anchor_can_apply_update(&descriptor_field(STICKY), STICKY));
+        assert!(staged_image_is_installable(
+            &descriptor_field(STICKY),
+            STICKY
+        ));
+        for (image, board) in [(X4_PRO, STICKY), (STICKY, X4_PRO), (X4, STICKY)] {
+            assert!(!anchor_can_apply_update(&descriptor_field(image), board));
+            assert!(!staged_image_is_installable(
+                &descriptor_field(image),
+                board
+            ));
+        }
     }
 
     /// Same product, same board, older updater: it may not know this trigger.
@@ -1820,7 +1877,7 @@ mod tests {
     /// field the bootloader actually stores.
     #[test]
     fn the_identities_fit_the_descriptor_field() {
-        for identity in [X4, X3, X4_PRO] {
+        for identity in [X4, X3, X4_PRO, STICKY] {
             assert!(identity.len() <= APP_DESC_PROJECT_NAME_LEN);
             assert_eq!(project_name(&descriptor_field(identity)), identity);
         }
@@ -2236,6 +2293,7 @@ mod tests {
         assert_eq!(IDENTITY_X4, "CalendulaOS X4 u2");
         assert_eq!(IDENTITY_X3, "CalendulaOS X3 u2");
         assert_eq!(IDENTITY_X4_PRO, "CalendulaOS X4-Pro u1");
+        assert_eq!(IDENTITY_STICKY, "CalendulaOS Sticky u1");
     }
 
     #[test]
@@ -2243,6 +2301,7 @@ mod tests {
         assert_eq!(parse_identity(X4), Some((&b"X4"[..], 2)));
         assert_eq!(parse_identity(X3), Some((&b"X3"[..], 2)));
         assert_eq!(parse_identity(X4_PRO), Some((&b"X4-Pro"[..], 1)));
+        assert_eq!(parse_identity(STICKY), Some((&b"Sticky"[..], 1)));
     }
 
     /// The parser handles `CalendulaOS <board> u<gen>` and nothing else, so the
@@ -2262,9 +2321,11 @@ mod tests {
         assert_eq!(identity_board(IDENTITY_X4), Some(BOARD_X4));
         assert_eq!(identity_board(IDENTITY_X3), Some(BOARD_X3));
         assert_eq!(identity_board(IDENTITY_X4_PRO), Some(BOARD_X4_PRO));
+        assert_eq!(identity_board(IDENTITY_STICKY), Some(BOARD_STICKY));
         assert_ne!(BOARD_X4, BOARD_X3);
         assert_ne!(BOARD_X4, BOARD_X4_PRO);
         assert_ne!(BOARD_X3, BOARD_X4_PRO);
+        assert_ne!(BOARD_X4_PRO, BOARD_STICKY);
     }
 
     #[test]
