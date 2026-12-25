@@ -141,6 +141,11 @@ pub async fn run(
         esp_hal::system::software_reset();
     }
 
+    #[cfg(feature = "font-selftest")]
+    if let Some(scratch) = storage_task.epub_scratch.as_deref_mut() {
+        crate::font_selftest::run(&mut media, scratch.image_band());
+    }
+
     let mut held_restore = HeldSleepRestore::new();
     let mut frontlight_tracker = fw_common::FrontlightHardwareTracker::new();
     // Sleep interrupted an upload session while this task was its sole

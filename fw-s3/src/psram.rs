@@ -49,6 +49,9 @@ const START_TIMEOUT: Duration = Duration::from_millis(1_000);
 const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
+/// The planes, and the memory they leave.
+pub type GrayPlanes = ([&'static mut Framebuffer; 2], &'static mut [u8]);
+
 /// Start PSRAM and return all of it, holding leftover bytes. `None` when the
 /// device has to do without. Call once, early in boot.
 pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {
@@ -128,15 +131,18 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
     Some(memory)
 }
 
-/// Two planes at the start of `memory` for the gray pixels of the frame being
-/// drawn and of the frame on the glass.
-pub fn gray_planes(memory: &'static mut [u8]) -> Option<[&'static mut Framebuffer; 2]> {
+/// Two planes from the start of `memory` for the gray pixels of the frame being
+/// drawn and of the frame on the glass, and the memory after them.
+pub fn gray_planes(memory: &'static mut [u8]) -> Option<GrayPlanes> {
+    const BYTES: usize = 2 * size_of::<Framebuffer>() + align_of::<Framebuffer>();
+    let (planes, rest) = memory.split_at_mut_checked(BYTES)?;
     // SAFETY: any bytes are a valid `MaybeUninit`.
-    let (_, slots, _) = unsafe { memory.align_to_mut::<MaybeUninit<Framebuffer>>() };
+    let (_, slots, _) = unsafe { planes.align_to_mut::<MaybeUninit<Framebuffer>>() };
     let [drawn, shown, ..] = slots else {
         return None;
     };
-    Some([drawn, shown].map(|slot| slot.write(Framebuffer::new())))
+    let planes = [drawn, shown].map(|slot| slot.write(Framebuffer::new()));
+    Some((planes, rest))
 }
 
 /// The flash chip's JEDEC ID, or 0 when the driver does not know it.

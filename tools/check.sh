@@ -138,7 +138,7 @@ case "$COMMAND" in
             --target "$HOST_TARGET" --all-targets -- -D warnings
         echo "Running host clippy (touch-ui)..."
         cargo clippy -p app-core -p ui -p fw-common -p storage \
-            --features touch-ui --target "$HOST_TARGET" --all-targets -- -D warnings
+            --features touch-ui,storage/outline-fonts --target "$HOST_TARGET" --all-targets -- -D warnings
         ;;
     clippy-firmware)
         # No argument keeps the local all-board gate; CI selects one board
@@ -192,7 +192,7 @@ case "$COMMAND" in
         if [ "$FEATURE_SET" != default ]; then
             echo "Running host tests (touch-ui)..."
             cargo test -p app-core -p ui -p fw-common -p storage \
-                --features touch-ui --target "$HOST_TARGET"
+                --features touch-ui,storage/outline-fonts --target "$HOST_TARGET"
         fi
         ;;
     test-host-x3)
@@ -363,7 +363,7 @@ case "$COMMAND" in
             echo "Checking shared crates with S3 compiler ($S3_TOOLCHAIN)..."
             RUSTUP_TOOLCHAIN="$S3_TOOLCHAIN" tools/cargo.sh check --target "$HOST_TARGET" --locked
             "$PYTHON" tools/check_dep_boundaries.py --require-s3
-            for selftest in "" ",ota-selftest" ",bench-selftest"; do
+            for selftest in "" ",ota-selftest" ",font-selftest" ",bench-selftest"; do
                 echo "Clippy: S3 $S3_BOARD features $S3_FEATURES$selftest"
                 tools/cargo-s3.sh clippy --release --locked --no-default-features \
                     --features "$S3_FEATURES$selftest" -- -D warnings

@@ -128,7 +128,7 @@ fn a_custom_font_has_no_gray_shapes() {
     .is_none());
 }
 
-fn literata(code: char) -> GrayGlyph {
+fn literata(code: char) -> GrayGlyph<'static> {
     let (family, size, weight, style) = (
         FontFamily::Literata,
         FontSize::Medium,

@@ -454,6 +454,15 @@ impl Card {
         f(&root)
     }
 
+    /// The card as the storage code takes it, outside of a [`Device`].
+    pub fn for_storage(&self) -> SessionCard {
+        SessionCard {
+            disk: self.disk.clone(),
+            progress: ProgressLog::default(),
+            refuse_read_after_mount: None,
+        }
+    }
+
     /// Byte ranges `(start, end)` occupied by the file at `path` inside the
     /// raw card image, walking its FAT16 cluster chain up to `entry.size`.
     pub fn file_extents(&self, path: &str) -> Vec<(usize, usize)> {

@@ -1,0 +1,163 @@
+//! What the shelf loads, keeps and drops.
+
+use outline_font::{Files, FontFile, Refused, Shelf, Style, Workspace};
+
+static TTF: &[u8] = include_bytes!("../fixtures/literata.ttf");
+static OTF: &[u8] = include_bytes!("../fixtures/literata.otf");
+static JUNK: &[u8] = &[7; 5000];
+
+const PX: u8 = 22;
+
+/// Files by their place, counting the reads of each.
+struct Card {
+    files: Vec<&'static [u8]>,
+    reads: Vec<usize>,
+    /// How much of a file can be read before the card gives up.
+    readable: usize,
+    /// How many times the work may go on.
+    steps: usize,
+}
+
+impl Card {
+    fn new(files: &[&'static [u8]]) -> Self {
+        Self {
+            files: files.to_vec(),
+            reads: vec![0; files.len()],
+            readable: usize::MAX,
+            steps: usize::MAX,
+        }
+    }
+}
+
+impl Files for Card {
+    fn size(&mut self, file: u64) -> Option<usize> {
+        self.files.get(file as usize).map(|data| data.len())
+    }
+
+    fn read(&mut self, file: u64, take: &mut dyn FnMut(&[u8])) -> bool {
+        self.reads[file as usize] += 1;
+        let data = self.files[file as usize];
+        let readable = data.len().min(self.readable);
+        data[..readable].chunks(512).for_each(take);
+        readable == data.len()
+    }
+
+    fn go_on(&mut self) -> bool {
+        let go_on = self.steps > 0;
+        self.steps = self.steps.saturating_sub(1);
+        go_on
+    }
+}
+
+fn style(file: u64) -> Style {
+    Style { file, weight: 400 }
+}
+
+fn prepare(shelf: &mut Shelf, file: u64, text: &str, card: &mut Card) -> Result<(), Refused> {
+    shelf.prepare(style(file), PX, text.chars(), card)
+}
+
+#[test]
+fn a_letter_is_the_one_the_font_draws() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20);
+    // The second page goes on from the first one's hints.
+    prepare(&mut shelf, 0, "Hello", &mut card).unwrap();
+    prepare(&mut shelf, 0, "worlds, Hag\u{4e00}", &mut card).unwrap();
+    assert_eq!(card.reads, [1]);
+
+    let font = FontFile::open(TTF, 400).unwrap();
+    let face = font.face(PX).unwrap();
+    let mut work = Workspace::default();
+    for ch in "Hello, worldsag".chars() {
+        let drawn = shelf.letter(style(0), PX, ch);
+        assert_eq!(drawn, face.letter(ch, &mut work).as_ref(), "{ch}");
+        assert!(drawn.is_some(), "{ch}");
+    }
+    assert_eq!(shelf.letter(style(0), PX, '\u{4e00}'), None);
+    assert_eq!(shelf.letter(style(0), PX, 'z'), None, "not asked for");
+    assert_eq!(shelf.letter(style(0), 26, 'H'), None, "another size");
+}
+
+#[test]
+fn the_file_used_longest_ago_makes_room() {
+    let mut card = Card::new(&[TTF, OTF, TTF]);
+    let mut shelf = Shelf::new(TTF.len() + OTF.len());
+    prepare(&mut shelf, 0, "a", &mut card).unwrap();
+    prepare(&mut shelf, 1, "a", &mut card).unwrap();
+    prepare(&mut shelf, 0, "b", &mut card).unwrap();
+    assert_eq!(card.reads, [1, 1, 0], "both fit");
+
+    // The third takes the place of the second, which was used before the first.
+    let mut card = Card::new(&[TTF, OTF, OTF]);
+    prepare(&mut shelf, 2, "a", &mut card).unwrap();
+    prepare(&mut shelf, 0, "c", &mut card).unwrap();
+    assert_eq!(card.reads, [0, 0, 1]);
+    assert!(shelf.file_bytes() <= TTF.len() + OTF.len());
+
+    // Its letters are still here, and only a new one needs the file.
+    prepare(&mut shelf, 1, "a", &mut card).unwrap();
+    assert_eq!(card.reads, [0, 0, 1]);
+    assert!(shelf.letter(style(1), PX, 'a').is_some());
+    prepare(&mut shelf, 1, "b", &mut card).unwrap();
+    assert_eq!(card.reads, [0, 1, 1]);
+}
+
+#[test]
+fn a_file_that_cannot_be_used_is_read_once() {
+    let mut card = Card::new(&[JUNK, OTF]);
+    let mut shelf = Shelf::new(OTF.len() - 1);
+    for file in [0, 1, 0, 1] {
+        let drawn = prepare(&mut shelf, file, "a", &mut card);
+        assert_eq!(drawn, Err(Refused::Unusable));
+    }
+    assert_eq!(card.reads, [1, 0], "a file over the limit is not read");
+    assert_eq!(shelf.file_bytes(), 0);
+
+    // After this the numbers can name other files.
+    shelf.clear();
+    card.files[0] = TTF;
+    prepare(&mut shelf, 0, "a", &mut card).unwrap();
+}
+
+#[test]
+fn a_failed_read_is_tried_again() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20);
+    card.readable = 3000;
+    assert_eq!(prepare(&mut shelf, 0, "a", &mut card), Err(Refused::Unread));
+    assert_eq!(shelf.file_bytes(), 0);
+    card.readable = usize::MAX;
+    prepare(&mut shelf, 0, "a", &mut card).unwrap();
+    assert!(shelf.letter(style(0), PX, 'a').is_some());
+}
+
+#[test]
+fn stopped_work_keeps_what_it_drew() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20);
+    // One step for the file and two for letters.
+    card.steps = 3;
+    assert_eq!(
+        prepare(&mut shelf, 0, "abc", &mut card),
+        Err(Refused::Stopped)
+    );
+    assert!(shelf.letter(style(0), PX, 'b').is_some());
+    assert!(shelf.letter(style(0), PX, 'c').is_none());
+    card.steps = usize::MAX;
+    prepare(&mut shelf, 0, "abc", &mut card).unwrap();
+    assert!(shelf.letter(style(0), PX, 'c').is_some());
+    assert_eq!(card.reads, [1]);
+}
+
+#[test]
+fn a_page_in_four_styles_keeps_them_all() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20);
+    let styles = [300, 400, 500, 600, 700].map(|weight| Style { file: 0, weight });
+    for style in styles {
+        shelf.prepare(style, PX, "a".chars(), &mut card).unwrap();
+    }
+    let held = styles.map(|style| shelf.letter(style, PX, 'a').is_some());
+    assert_eq!(held, [false, true, true, true, true]);
+}
