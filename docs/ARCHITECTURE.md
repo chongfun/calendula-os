@@ -651,8 +651,10 @@ answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
 agree. Anything else names no controller, and the panel must stay untouched.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
-decides when a refresh needs a new init or has to be a full one. No firmware uses
-either module yet, and neither has run on a Sticky.
+decides when a refresh needs a new init or has to be a full one. The Sticky build
+takes and logs the probe's two readings, but nothing acts on them yet. One unit
+read `FF FF FF`, `BUSY` low and `01`, as an SSD1677 should. The `ssd2677` module
+has not run on a Sticky.
 
 A live probe costs ~70 ms on the X4 and ~200 ms on the X3, whose UC8279d is not
 bench-proven to answer the short reset pulse and so retries a missed screening

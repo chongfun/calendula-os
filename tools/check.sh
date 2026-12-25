@@ -188,6 +188,8 @@ case "$COMMAND" in
         if [ "$FEATURE_SET" != touch-ui ]; then
             echo "Running host tests..."
             cargo test --target "$HOST_TARGET"
+            echo "Running host tests (one-bit display)..."
+            cargo test -p display --features one-bit --target "$HOST_TARGET"
         fi
         if [ "$FEATURE_SET" != default ]; then
             echo "Running host tests (touch-ui)..."

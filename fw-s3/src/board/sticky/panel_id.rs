@@ -6,12 +6,13 @@
 
 use display::epd::ssd1677;
 use display::epd::sticky::{self, ProbeReading, ProbeRefusal, StickyController};
+use embassy_time::{block_for, Duration, Instant};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Flex, InputConfig, OutputConfig, Pull};
-use esp_hal::time::{Duration, Instant};
 
-/// Half a bit period at about 500 kHz, inside [`sticky::PROBE_READ_MAX_HZ`].
+/// Half a bit period at about 500 kHz.
 const CLOCK_HALF_PERIOD_US: u32 = 1;
+const _: () = assert!(500_000 / CLOCK_HALF_PERIOD_US <= sticky::PROBE_READ_MAX_HZ);
 /// Longest wait for a command that draws nothing.
 const BUSY_LIMIT: Duration = Duration::from_millis(100);
 
@@ -138,16 +139,15 @@ impl IdBus<'_> {
 
     fn reset(&mut self) {
         self.lines.rst.set_low();
-        self.delay.delay_millis(sticky::PROBE_RESET_LOW_MS as u32);
+        block_for(Duration::from_millis(sticky::PROBE_RESET_LOW_MS));
         self.lines.rst.set_high();
-        self.delay
-            .delay_millis(sticky::PROBE_RESET_SETTLE_MS as u32);
+        block_for(Duration::from_millis(sticky::PROBE_RESET_SETTLE_MS));
     }
 
     fn pass(&mut self) -> ProbeReading {
         self.reset();
         let id = self.read_register(sticky::CMD_READ_ID);
-        self.delay.delay_millis(sticky::PROBE_BUSY_SETTLE_MS as u32);
+        block_for(Duration::from_millis(sticky::PROBE_BUSY_SETTLE_MS));
         let busy_high = self.lines.busy.is_high();
         let status = sticky::needs_status(id).then(|| {
             let [status] = self.read_register(sticky::CMD_READ_STATUS);
