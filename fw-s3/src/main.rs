@@ -27,8 +27,11 @@ mod log;
 #[cfg(feature = "bench-selftest")]
 pub mod bench_selftest;
 mod board;
+#[cfg(feature = "x4-pro")]
 mod display_flush;
+#[cfg(feature = "x4-pro")]
 mod epd_probe;
+#[cfg(feature = "x4-pro")]
 mod frontlight;
 mod hw_sha;
 mod input;
