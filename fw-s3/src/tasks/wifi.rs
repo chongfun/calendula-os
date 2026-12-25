@@ -89,7 +89,7 @@ pub fn credentials() -> Option<(&'static str, &'static str)> {
 
 /// Apply the board's transmit cap. Call this after every
 /// [`WifiController::set_config`], since a change of mode restarts the radio.
-/// A refused cap is logged and the session goes on.
+/// It logs a cap that the radio refuses, and the session goes on.
 fn cap_tx_power(controller: &mut WifiController<'_>) {
     let result = apply_tx_power_cap(
         crate::board::WIFI_MAX_TX_POWER_QDBM,
