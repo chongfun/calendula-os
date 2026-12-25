@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Build the distributable firmware images for the Xteink X4, X3, or X4 Pro.
+# Build the distributable firmware images for the Xteink X4, X3, or X4 Pro, or
+# the Seeed reTerminal Sticky.
 #
-# Usage: tools/build-release.sh [x4|x3|x4-pro]   (default x4)
+# Usage: tools/build-release.sh [x4|x3|x4-pro|sticky]   (default x4)
 #
 # Produces local development images in target/release-images/:
 #   firmware.bin         X4 app image for OTA slot app0/ota_0 (flash to 0x10000).
 #   firmware-x3.bin      X3 app image for OTA slot app0/ota_0 (flash to 0x10000).
 #   firmware-x4-pro.bin  X4 Pro (ESP32-S3) app image for app0/app1 OTA slots.
+#   firmware-sticky.bin  Sticky (ESP32-S3) app image for app0/app1 OTA slots.
 #   update.bin           X4 stock/OEM SD updater filename.
 #   update-x3.bin        X3 stock/OEM SD updater image; rename to update.bin on card.
 #   update-x4-pro.bin    X4 Pro SD updater artifact (same app image).
 #   FWUPDATE.BIN         X4 in-app SD updater filename.
 #   FWUPDX3.BIN          X3 in-app SD updater filename.
 #   FWUPDX4P.BIN         X4 Pro in-app SD updater filename.
+#   FWUPDSTK.BIN         Sticky in-app SD updater filename.
 #   full-flash*.bin      merged 16 MB image (bootloader + partition table + app)
 #                        for programming from 0x0. NEVER put this on an SD card.
+#                        Not built for the Sticky, whose stock data it would erase.
 #
 # GitHub releases publish app/SD images: firmware-x4.bin, firmware-x3.bin,
 # firmware-x4-pro.bin, update.bin, update-x3.bin, update-x4-pro.bin,
@@ -72,18 +76,37 @@ case "$DEVICE" in
     PARTS=partitions-x4-pro.csv
     ELF=fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
     ;;
-  *) echo "usage: $0 [x4|x3|x4-pro]" >&2; exit 2 ;;
+  sticky)
+    FEATURES=(--no-default-features --features "sticky,serial-log")
+    SUFFIX="-sticky"
+    # The stock firmware has no known SD updater.
+    STOCK_SD_ARTIFACT=""
+    STOCK_SD_CARD_NAME=""
+    IN_APP_SD_IMAGE=FWUPDSTK.BIN
+    CHIP=esp32s3
+    PARTS=partitions-sticky.csv
+    ELF=fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
+    ;;
+  *) echo "usage: $0 [x4|x3|x4-pro|sticky]" >&2; exit 2 ;;
 esac
 
 FLASH_SIZE=16mb
+[[ "$DEVICE" != "sticky" ]] || FLASH_SIZE=32mb
 APP_LABEL=app0                # the ota_0 partition's label in the partition table
 OUT=target/release-images
 FW="$OUT/firmware$SUFFIX.bin"
 FULL="$OUT/full-flash$SUFFIX.bin"
 
-if [[ "$DEVICE" == "x4-pro" ]]; then
+# The slot's offset and size, from its row in the partition table.
+read -r APP_OFFSET APP_SIZE < <(awk -F'[, ]+' -v label="$APP_LABEL" '$1 == label { print $4, $5 }' "$PARTS")
+
+if [[ "$CHIP" == "esp32s3" ]]; then
   echo "==> building fw-s3 ($DEVICE, release)"
-  tools/cargo-s3.sh build --release
+  if ((${#FEATURES[@]})); then
+    tools/cargo-s3.sh build --release "${FEATURES[@]}"
+  else
+    tools/cargo-s3.sh build --release
+  fi
 else
   echo "==> building fw-c3 ($DEVICE, release)"
   if ((${#FEATURES[@]})); then
@@ -106,28 +129,44 @@ common=(--chip "$CHIP" --flash-size "$FLASH_SIZE"
         --partition-table "$PARTS" --target-app-partition "$APP_LABEL"
         --ignore-app-descriptor)
 
-echo "==> firmware$SUFFIX.bin (app image, app0/ota_0 @ 0x10000)"
+echo "==> firmware$SUFFIX.bin (app image, app0/ota_0 @ $APP_OFFSET)"
 espflash save-image "${common[@]}" "$ELF" "$FW"
+fw_bytes=$(($(wc -c < "$FW")))
+if ((fw_bytes > APP_SIZE)); then
+  echo "error: $FW is $fw_bytes bytes, over the $((APP_SIZE)) of an app slot in $PARTS" >&2
+  exit 1
+fi
+echo "    $fw_bytes of $((APP_SIZE)) bytes in the slot"
 
-echo "==> $STOCK_SD_ARTIFACT (same app image, stock/OEM SD updater artifact)"
-cp "$FW" "$OUT/$STOCK_SD_ARTIFACT"
+if [[ -n "$STOCK_SD_ARTIFACT" ]]; then
+  echo "==> $STOCK_SD_ARTIFACT (same app image, stock/OEM SD updater artifact)"
+  cp "$FW" "$OUT/$STOCK_SD_ARTIFACT"
+fi
 if [[ "$IN_APP_SD_IMAGE" != "$STOCK_SD_ARTIFACT" ]]; then
   echo "==> $IN_APP_SD_IMAGE (same app image, Calendula in-app SD updater name)"
   cp "$FW" "$OUT/$IN_APP_SD_IMAGE"
 fi
 
-echo "==> full-flash$SUFFIX.bin (merged 16 MB, unlocked-only, write to 0x0)"
-espflash save-image "${common[@]}" --merge "$ELF" "$FULL"
+if [[ "$DEVICE" != "sticky" ]]; then
+  echo "==> full-flash$SUFFIX.bin (merged 16 MB, unlocked-only, write to 0x0)"
+  espflash save-image "${common[@]}" --merge "$ELF" "$FULL"
+fi
 
 echo
 echo "Artifacts in $OUT:"
-artifacts=("$FW" "$OUT/$STOCK_SD_ARTIFACT" "$FULL")
+artifacts=("$FW")
+[[ -z "$STOCK_SD_ARTIFACT" ]] || artifacts+=("$OUT/$STOCK_SD_ARTIFACT" "$FULL")
 if [[ "$IN_APP_SD_IMAGE" != "$STOCK_SD_ARTIFACT" ]]; then
   artifacts+=("$OUT/$IN_APP_SD_IMAGE")
 fi
 ls -la "${artifacts[@]}"
 echo
 echo "Flash paths (see docs/FLASHING.md):"
+if [[ "$DEVICE" == "sticky" ]]; then
+  echo "  Over USB          : write only the app slots and otadata; see docs/FLASHING.md."
+  echo "  Card update       : not yet. This build does not read the card, so $IN_APP_SD_IMAGE is not picked up."
+  exit 0
+fi
 echo "  Calendula SD update: copy $IN_APP_SD_IMAGE to the SD card root, then reboot."
 if [[ "$DEVICE" == "x4-pro" ]]; then
   echo "  Stock/OEM artifact : $STOCK_SD_ARTIFACT (same app image; unlocked S3 install uses esptool below)"
@@ -135,5 +174,5 @@ else
   echo "  Stock/OEM updater : copy $STOCK_SD_ARTIFACT as $STOCK_SD_CARD_NAME to the SD card root, then power"
   echo "                      on holding Power + Up on USB power."
 fi
-echo "  Unlocked, app only: esptool.py --chip $CHIP write_flash 0x10000 $FW"
+echo "  Unlocked, app only: esptool.py --chip $CHIP write_flash $APP_OFFSET $FW"
 echo "  Unlocked, whole   : esptool.py --chip $CHIP write_flash 0x0 $FULL"

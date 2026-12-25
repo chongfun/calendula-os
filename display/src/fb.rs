@@ -133,7 +133,8 @@ impl FbFrame {
 
 // repr(C) pins the layout: the firmware links one Framebuffer into an
 // exactly-sized linker slot, and each firmware crate's build.rs must track
-// this size. It is FB_BYTES + 1 on the ESP32-C3, where the gray layer is empty.
+// this size. It is FB_BYTES + 1 where the gray layer is empty: on the ESP32-C3
+// and in a `one-bit` build.
 #[repr(C)]
 pub struct Framebuffer {
     data: [u8; FB_BYTES],

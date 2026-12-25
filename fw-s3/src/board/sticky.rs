@@ -1,0 +1,527 @@
+//! Seeed reTerminal Sticky (ESP32-S3) board identity, pin map, power latch and
+//! rails, buttons, and the sensor bus. The panel and the card share SPI2, which
+//! this build does not start yet (see [`media`]).
+
+use app_core::touch::TouchPoint;
+use app_core::{Button, DisplayOrientation, UiInputModel};
+use embassy_time::block_for;
+use esp_hal::gpio::{Flex, Input, InputConfig, Pin as _, Pull};
+use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
+use esp_hal::peripherals::{
+    Peripherals, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16,
+    GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO9, I2C1, LPWR, PSRAM, SHA, TIMG0, TIMG1, WIFI,
+};
+use esp_hal::time::{Duration, Instant, Rate};
+use esp_hal::{Async, Blocking};
+use fw_common::board::{
+    BoardCapabilities, ConfirmPowerButton, ConfirmPowerEvent, DigitalButton, NoFrontlight,
+    PhysicalPoll, TouchPollResult,
+};
+use hal_ext::bq27220::Bq27220;
+
+use super::clock::BoardClock;
+
+mod media;
+mod pads;
+mod panel_id;
+
+/// OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes). One
+/// identity covers both panel controllers.
+pub const BOARD_IDENTITY: &str = proto::ota::IDENTITY_STICKY;
+
+/// Short human-readable board token used in boot logs.
+pub const BOARD_LOG_NAME: &str = "sticky";
+
+/// SD root OTA trigger filename.
+pub const OTA_TRIGGER_FILE: &str = "FWUPDSTK.BIN";
+
+/// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
+pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
+
+pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
+    has_frontlight: false,
+    has_home_key: false,
+    input_model: UiInputModel::TouchFirst,
+    wifi_max_tx_power_qdbm: Some(68),
+};
+pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
+pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
+pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+
+// The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
+// 7b47ebec7148d90cd5e2374e9a30e41ecc1e879d).
+
+// --- Power ---
+
+/// The two halves of the power latch, active high. On battery they are what
+/// keeps the board on once the key is let go.
+const POWER_HOLD_PIN: u8 = 45;
+const POWER_LOCK_PIN: u8 = 46;
+/// BQ25616 charge enable, active low. GPIO39 is a JTAG pad with a pull-up at
+/// reset, so charging stays off until this is driven.
+const CHARGE_DISABLE_PIN: u8 = 39;
+/// BQ25616 status, low while charging.
+const CHARGE_STATE_PIN: u8 = 40;
+/// High while USB or other external power is present.
+const EXTERNAL_POWER_PIN: u8 = 9;
+
+// --- Panel and microSD on SPI2 ---
+
+const EPD_MOSI_PIN: u8 = 14;
+const EPD_MISO_PIN: u8 = 12;
+const EPD_SCLK_PIN: u8 = 13;
+const EPD_CS_PIN: u8 = 15;
+const EPD_DC_PIN: u8 = 16;
+const EPD_RST_PIN: u8 = 17;
+const EPD_BUSY_PIN: u8 = 18;
+const EPD_POWER_PIN: u8 = 47;
+const SD_CS_PIN: u8 = 8;
+/// Low while a card is in the slot.
+const SD_DETECT_PIN: u8 = 11;
+const SD_POWER_PIN: u8 = 10;
+/// How long Seeed's firmware gives the panel and card rails to settle.
+const RAIL_SETTLE: Duration = Duration::from_millis(100);
+
+// --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51) ---
+
+/// GPIO0 is also the boot strap, which the USB bridge can pull low.
+const I2C_SCL_PIN: u8 = 0;
+const I2C_SDA_PIN: u8 = 1;
+
+// --- Touch, microphone and buzzer, all unused ---
+
+const TOUCH_RST_PIN: u8 = 41;
+const TOUCH_POWER_PIN: u8 = 42;
+const MIC_CLOCK_PIN: u8 = 19;
+const MIC_POWER_PIN: u8 = 38;
+const BUZZER_PIN: u8 = 48;
+
+// --- Active-low keys with 10K pull-ups on the board ---
+
+const KEY_UP_PIN: u8 = 5;
+/// Recovery chord with [`KEY_OK_PIN`].
+const KEY_DOWN_PIN: u8 = 6;
+/// Confirm on a click, Power on a hold. Also the deep-sleep wake key.
+const KEY_OK_PIN: u8 = 4;
+
+pub type BoardPanel = media::NoPanel;
+pub type BoardFrontlight = NoFrontlight;
+pub type BoardMedia = media::StickyMedia;
+pub type BoardInput = InputHardware;
+pub type BoardProbe = panel_id::PanelId;
+
+pub struct EarlyPeripherals {
+    pub timg0: TIMG0<'static>,
+    pub sha: SHA<'static>,
+    pub psram: PSRAM<'static>,
+    pub timg1: TIMG1<'static>,
+}
+
+pub struct SystemPeripherals {
+    pub from_cpu_intr2: FROM_CPU_INTR2<'static>,
+    pub lpwr: LPWR<'static>,
+    pub wifi: WIFI<'static>,
+}
+
+struct PanelPins {
+    mosi: GPIO14<'static>,
+    miso: GPIO12<'static>,
+    sclk: GPIO13<'static>,
+    cs: GPIO15<'static>,
+    dc: GPIO16<'static>,
+    rst: GPIO17<'static>,
+    busy: GPIO18<'static>,
+}
+
+struct SensorPins {
+    i2c1: I2C1<'static>,
+    scl: GPIO0<'static>,
+    sda: GPIO1<'static>,
+    charge_state: GPIO40<'static>,
+    external_power: GPIO9<'static>,
+    card_detect: GPIO11<'static>,
+}
+
+pub struct BoardBoot {
+    rails_on: Instant,
+    key_up: Input<'static>,
+    key_down: Input<'static>,
+    key_ok: Input<'static>,
+    panel: Option<PanelPins>,
+    sensors: SensorPins,
+    from_cpu_intr2: FROM_CPU_INTR2<'static>,
+    lpwr: LPWR<'static>,
+    wifi: WIFI<'static>,
+}
+
+/// Latches the power on and sets every rail before anything else runs.
+pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
+    let holds = pads::reconcile();
+    let rails_on = Instant::now();
+    holds.log();
+
+    let key = |pin: esp_hal::gpio::AnyPin<'static>, number: u8| {
+        assert_eq!(pin.number(), number);
+        Input::new(pin, InputConfig::default().with_pull(Pull::Up))
+    };
+    let boot = BoardBoot {
+        rails_on,
+        key_up: key(GPIO5::degrade(p.GPIO5), KEY_UP_PIN),
+        key_down: key(GPIO6::degrade(p.GPIO6), KEY_DOWN_PIN),
+        key_ok: key(GPIO4::degrade(p.GPIO4), KEY_OK_PIN),
+        panel: Some(PanelPins {
+            mosi: p.GPIO14,
+            miso: p.GPIO12,
+            sclk: p.GPIO13,
+            cs: p.GPIO15,
+            dc: p.GPIO16,
+            rst: p.GPIO17,
+            busy: p.GPIO18,
+        }),
+        sensors: SensorPins {
+            i2c1: p.I2C1,
+            scl: p.GPIO0,
+            sda: p.GPIO1,
+            charge_state: p.GPIO40,
+            external_power: p.GPIO9,
+            card_detect: p.GPIO11,
+        },
+        from_cpu_intr2: p.FROM_CPU_INTR2,
+        lpwr: p.LPWR,
+        wifi: p.WIFI,
+    };
+    let early = EarlyPeripherals {
+        timg0: p.TIMG0,
+        sha: p.SHA,
+        psram: p.PSRAM,
+        timg1: p.TIMG1,
+    };
+    (boot, early)
+}
+
+/// After a power-on, hold every boot pad and reset, so the next boot has real
+/// holds to lift. That boot is a software reset, so this happens once. It must
+/// follow the slot being marked valid, or the bootloader rolls back.
+#[cfg(feature = "bench-selftest")]
+fn rehearse_inherited_holds() {
+    use esp_hal::rtc_cntl::{reset_reason, SocResetReason};
+    if reset_reason(esp_hal::system::Cpu::ProCpu) != Some(SocResetReason::ChipPowerOn) {
+        return;
+    }
+    esp_println::println!("bench: sticky holds the boot pads and resets");
+    pads::hold_all();
+    // Let the UART send what it has.
+    esp_hal::delay::Delay::new().delay_millis(20);
+    esp_hal::system::software_reset();
+}
+
+impl BoardBoot {
+    /// Checks the Down + OK recovery chord before anything that could hang.
+    /// Up is not part of it, and GPIO0 cannot be, since it straps the boot.
+    pub fn recovery_combo_confirmed(&mut self) -> bool {
+        for _ in 0..5 {
+            if !(self.key_down.is_low() && self.key_ok.is_low()) {
+                return false;
+            }
+            block_for(embassy_time::Duration::from_millis(8));
+        }
+        true
+    }
+
+    /// Reads the panel controller's ID. It draws nothing.
+    pub fn init_display_storage(&mut self) -> (BoardMedia, BoardProbe) {
+        let pins = self.panel.take().expect("panel initialized once");
+        assert_eq!(pins.mosi.number(), EPD_MOSI_PIN);
+        assert_eq!(pins.miso.number(), EPD_MISO_PIN);
+        assert_eq!(pins.sclk.number(), EPD_SCLK_PIN);
+        assert_eq!(pins.cs.number(), EPD_CS_PIN);
+        assert_eq!(pins.dc.number(), EPD_DC_PIN);
+        assert_eq!(pins.rst.number(), EPD_RST_PIN);
+        assert_eq!(pins.busy.number(), EPD_BUSY_PIN);
+
+        while self.rails_on.elapsed() < RAIL_SETTLE {}
+        let id = panel_id::read(panel_id::PanelLines {
+            sclk: Flex::new(pins.sclk),
+            sda: Flex::new(pins.mosi),
+            cs: Flex::new(pins.cs),
+            dc: Flex::new(pins.dc),
+            rst: Flex::new(pins.rst),
+            busy: Flex::new(pins.busy),
+        });
+        for (index, pass) in id.passes.iter().enumerate() {
+            esp_println::println!(
+                "s3-boot: panel probe pass={} id_0x70={:02X?} busy_high={} status_0x2f={:02X?}",
+                index + 1,
+                pass.id,
+                pass.busy_high,
+                pass.status,
+            );
+        }
+        (media::StickyMedia::new(), id)
+    }
+
+    pub fn init_frontlight(&mut self) -> BoardFrontlight {
+        NoFrontlight
+    }
+
+    pub fn finish_input_and_system(self) -> (BoardInput, SystemPeripherals) {
+        #[cfg(feature = "bench-selftest")]
+        rehearse_inherited_holds();
+
+        let pins = self.sensors;
+        assert_eq!(pins.scl.number(), I2C_SCL_PIN);
+        assert_eq!(pins.sda.number(), I2C_SDA_PIN);
+        assert_eq!(pins.charge_state.number(), CHARGE_STATE_PIN);
+        assert_eq!(pins.external_power.number(), EXTERNAL_POWER_PIN);
+        assert_eq!(pins.card_detect.number(), SD_DETECT_PIN);
+        let i2c = I2c::new(
+            pins.i2c1,
+            I2cConfig::default()
+                .with_frequency(Rate::from_khz(400))
+                .with_timeout(BusTimeout::BusCycles(2000)),
+        )
+        .expect("I2C1 configuration is static and valid")
+        .with_scl(pins.scl)
+        .with_sda(pins.sda);
+
+        let pull_up = InputConfig::default().with_pull(Pull::Up);
+        let input = InputHardware {
+            i2c,
+            key_up: self.key_up,
+            key_down: self.key_down,
+            key_ok: self.key_ok,
+            power: PowerPins {
+                charge_state: Input::new(pins.charge_state, pull_up),
+                external_power: Input::new(pins.external_power, InputConfig::default()),
+                card_detect: Input::new(pins.card_detect, pull_up),
+            },
+        };
+        let system = SystemPeripherals {
+            from_cpu_intr2: self.from_cpu_intr2,
+            lpwr: self.lpwr,
+            wifi: self.wifi,
+        };
+        (input, system)
+    }
+}
+
+pub struct WakePins {
+    ok: Input<'static>,
+}
+
+impl WakePins {
+    pub fn power_is_pressed(&self) -> bool {
+        self.ok.is_low()
+    }
+}
+
+#[derive(Debug)]
+pub struct SleepPrepareError;
+
+/// Refuses every sleep. Deep sleep has to hold the power latch through it, and
+/// that is not written yet, so the shared power task keeps the board awake.
+pub fn prepare_deep_sleep(_wake: &mut WakePins) -> Result<(), SleepPrepareError> {
+    esp_println::println!("s3-sleep: sticky has no deep sleep yet; staying awake");
+    Err(SleepPrepareError)
+}
+
+struct PowerPins {
+    charge_state: Input<'static>,
+    external_power: Input<'static>,
+    card_detect: Input<'static>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PowerLevels {
+    external_power: bool,
+    charging: bool,
+    card_present: bool,
+}
+
+impl PowerPins {
+    fn sample(&self) -> PowerLevels {
+        PowerLevels {
+            external_power: self.external_power.is_high(),
+            charging: self.charge_state.is_low(),
+            card_present: self.card_detect.is_low(),
+        }
+    }
+}
+
+pub struct InputHardware {
+    i2c: I2c<'static, Blocking>,
+    key_up: Input<'static>,
+    key_down: Input<'static>,
+    key_ok: Input<'static>,
+    power: PowerPins,
+}
+
+impl InputHardware {
+    pub async fn init(
+        self,
+        on_initial_battery: impl FnOnce(u16, u8),
+    ) -> (InputRuntime, Option<(u16, u8)>) {
+        // Here rather than at boot, so the I2C1 interrupt binds on this task's
+        // executor.
+        let mut i2c = self.i2c.into_async();
+        let clock = BoardClock::init(&mut i2c).await;
+
+        let gauge = Bq27220::new(&mut i2c).read().await;
+        esp_println::println!("s3-gauge: bq27220 mv_soc={:?}", gauge);
+        let initial_battery = gauge.ok();
+        if let Some((mv, soc)) = initial_battery {
+            on_initial_battery(mv, soc);
+        }
+        // Raw levels, so a key stuck low shows up in a log.
+        esp_println::println!(
+            "s3-input: keys high up={} down={} ok={}",
+            self.key_up.is_high(),
+            self.key_down.is_high(),
+            self.key_ok.is_high(),
+        );
+        #[cfg(feature = "bench-selftest")]
+        report_sensors(&mut i2c).await;
+
+        let runtime = InputRuntime {
+            i2c,
+            key_up: self.key_up,
+            key_down: self.key_down,
+            wake_pins: Some(WakePins { ok: self.key_ok }),
+            up: DigitalButton::new(),
+            down: DigitalButton::new(),
+            ok: ConfirmPowerButton::new(),
+            power: self.power,
+            last_power: None,
+            gauge_ticks: 0,
+            clock,
+        };
+        (runtime, initial_battery)
+    }
+}
+
+/// The parts of the sensor bus an ordinary boot does not show.
+#[cfg(feature = "bench-selftest")]
+async fn report_sensors(i2c: &mut I2c<'static, Async>) {
+    use hal_ext::bm8563::{Bm8563, DEFAULT_ADDR};
+    {
+        let mut gauge = Bq27220::new(&mut *i2c);
+        esp_println::println!(
+            "bench: sticky gauge current_ma={:?} counters={:?}",
+            gauge.average_current_ma().await,
+            gauge.charge_counters().await,
+        );
+    }
+    // Write back the time just read, and read it again two seconds later. A
+    // clock that has lost its time is left for the reader to set.
+    let mut rtc = Bm8563::with_addr(i2c, DEFAULT_ADDR);
+    let before = rtc.read_time().await;
+    let written = match &before {
+        Ok(Some(time)) => Some(rtc.write_time(time).await),
+        _ => None,
+    };
+    embassy_time::Timer::after_secs(2).await;
+    let after = rtc.read_time().await;
+    esp_println::println!(
+        "bench: sticky clock before={:?} written={:?} after_2s={:?}",
+        before,
+        written,
+        after,
+    );
+}
+
+pub struct InputRuntime {
+    i2c: I2c<'static, Async>,
+    key_up: Input<'static>,
+    key_down: Input<'static>,
+    wake_pins: Option<WakePins>,
+    up: DigitalButton,
+    down: DigitalButton,
+    ok: ConfirmPowerButton,
+    power: PowerPins,
+    last_power: Option<PowerLevels>,
+    gauge_ticks: u16,
+    clock: BoardClock,
+}
+
+impl InputRuntime {
+    const GAUGE_POLL_TICKS: u16 = 200;
+
+    pub fn has_wake_pins(&self) -> bool {
+        self.wake_pins.is_some()
+    }
+
+    pub fn take_wake_pins(&mut self) -> WakePins {
+        self.wake_pins.take().expect("wake pins owned")
+    }
+
+    pub fn return_wake_pins(&mut self, pins: WakePins) {
+        self.wake_pins = Some(pins);
+        // The press that asked for sleep may still be down.
+        self.ok = ConfirmPowerButton::new();
+    }
+
+    pub fn poll_buttons(&mut self) -> PhysicalPoll {
+        let ok = self
+            .wake_pins
+            .as_ref()
+            .and_then(|pins| self.ok.poll(pins.power_is_pressed()));
+        let mut poll = PhysicalPoll::new(ok == Some(ConfirmPowerEvent::Power));
+        if ok == Some(ConfirmPowerEvent::Confirm) {
+            poll.push_button(Button::Confirm);
+        }
+        if self.up.poll(self.key_up.is_low()) {
+            poll.push_button(Button::PagePrevious);
+        }
+        if self.down.poll(self.key_down.is_low()) {
+            poll.push_button(Button::PageNext);
+        }
+        poll
+    }
+
+    pub fn any_nav_raw_pressed(&self) -> bool {
+        app_core::sleep_fence_page_pressed(self.key_up.is_low(), self.key_down.is_low())
+    }
+
+    /// The touch rail stays off, so there is no sample to read.
+    pub async fn poll_touch(&mut self) -> TouchPollResult {
+        TouchPollResult::Unavailable
+    }
+
+    pub async fn poll_clock(&mut self) {
+        self.clock.poll(&mut self.i2c).await;
+    }
+
+    pub async fn finish_clock_write(&mut self) {
+        self.clock.finish_write(&mut self.i2c).await;
+    }
+
+    pub async fn poll_telemetry(&mut self, last_battery: Option<(u16, u8)>) -> Option<(u16, u8)> {
+        let levels = self.power.sample();
+        if self.last_power != Some(levels) {
+            self.last_power = Some(levels);
+            esp_println::println!(
+                "s3-power: external_power={} charging={} card_present={}",
+                levels.external_power,
+                levels.charging,
+                levels.card_present,
+            );
+        }
+
+        self.gauge_ticks += 1;
+        if self.gauge_ticks < Self::GAUGE_POLL_TICKS {
+            return None;
+        }
+        self.gauge_ticks = 0;
+        let (mv, soc) = Bq27220::new(&mut self.i2c).read().await.ok()?;
+        last_battery
+            .is_none_or(|(_, last_soc)| last_soc.abs_diff(soc) >= 2)
+            .then_some((mv, soc))
+    }
+}
+
+/// Not reached, since [`InputRuntime::poll_touch`] has no samples to map.
+pub fn map_touch_point(_orientation: DisplayOrientation, raw: TouchPoint) -> TouchPoint {
+    raw
+}
+
+const _: () = assert!(BOARD_IDENTITY.len() <= 32);

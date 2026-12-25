@@ -133,12 +133,15 @@ click away.
 | **X4 Pro** | ESP32-S3, `fw-s3` | 800 × 480 | Touch, two side keys, Home pad, frontlight | Reference. Developed and bench-measured on hardware |
 | **X3** | ESP32-C3, `fw-c3` with `device-x3` | 792 × 528 | Front and side keys | Supported. Tested on hardware |
 | **X4** | ESP32-C3, `fw-c3` | 800 × 480 | Front and side keys | Supported. Host-verified only |
+| **reTerminal Sticky** | ESP32-S3, `fw-s3` with `sticky` | 800 × 480 | Three keys, touch | In progress. Boots on hardware, no display yet |
 
 The **X4 Pro is the reference board**. It is the maintainer's daily reader,
 developed and bench-measured on hardware, and the emulator opens with it. The
 X3 is still tested on hardware. The maintainer has no X4, so X4 changes are
-host-verified. All three stay supported. `tools/check.sh all` covers the X4
-and X3, plus the X4 Pro once `tools/setup-s3.sh` has installed its toolchain.
+host-verified. All three stay supported. The Seeed reTerminal
+Sticky port is not ready to use. `tools/check.sh all` covers the X4
+and X3, plus the X4 Pro and Sticky once `tools/setup-s3.sh` has installed their
+toolchain.
 
 The X4 Pro is its own platform and its own crate. On the two ESP32-C3 readers
 the board is a compile-time feature (workspace default is X4); X3 commands carry
@@ -178,7 +181,7 @@ tools/build-release.sh x4-pro                             # X4 Pro: build images
 tools/cargo-c3.sh run -p fw-c3 --release --features device-x3   # X3: build, flash, serial monitor
 tools/cargo-c3.sh run -p fw-c3 --release                  # X4: build, flash, serial monitor
 tools/check.sh fast                                       # fmt, clippy, host tests
-tools/check.sh s3                                         # X4 Pro firmware lint and stack check
+tools/check.sh s3                                         # X4 Pro firmware lint and stack check; add `sticky` for the Sticky
 tools/check.sh emulator                                   # X3 + X4 golden frames, web emulator
 tools/check.sh all                                        # complete required Rust/firmware verification, before a pull request
 ```
@@ -197,7 +200,7 @@ builds because it includes the firmware crates.
 The X4 Pro (ESP32-S3) firmware lives in `fw-s3` (`tools/setup-s3.sh`,
 `tools/cargo-s3.sh`, checked with `tools/check.sh s3`, packaged with
 `tools/build-release.sh x4-pro`), with board-specific wiring isolated in
-`fw-s3/src/board/` (`x4_pro`) and its 1-bit SDMMC transport in
+`fw-s3/src/board/` (`x4_pro` and `sticky`) and its 1-bit SDMMC transport in
 `fw-s3/src/sdmmc.rs`. It is a separate platform from the X3/X4 C3 images and
 runs the touch-first shell described under Features. It starts the chip's 8 MB
 of PSRAM at boot and checks it, and runs without it when a check fails.

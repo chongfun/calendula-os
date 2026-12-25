@@ -89,6 +89,72 @@ impl DigitalButton {
     }
 }
 
+/// What one press of a shared Confirm and Power key asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmPowerEvent {
+    /// A short press, reported when the key comes up.
+    Confirm,
+    /// A hold, reported once while the key is still down.
+    Power,
+}
+
+/// Tells a click from a hold on a key that is both Confirm and Power, polled
+/// like [`DigitalButton`]. A key already down at the start, such as from the
+/// press that switched the board on, reports nothing until it is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmPowerButton {
+    /// Debounced level.
+    down: bool,
+    /// Samples in a row that disagree with `down`.
+    differing: u8,
+    /// Polls since the debounced press. `None` once the press is used up.
+    held: Option<u8>,
+}
+
+impl ConfirmPowerButton {
+    /// Polls from the debounced press to [`ConfirmPowerEvent::Power`], about
+    /// 400 ms at the 15 ms input cadence.
+    pub const HOLD_TICKS: u8 = 27;
+
+    pub const fn new() -> Self {
+        Self {
+            down: true,
+            differing: 0,
+            held: None,
+        }
+    }
+
+    pub fn poll(&mut self, raw_pressed: bool) -> Option<ConfirmPowerEvent> {
+        if raw_pressed != self.down {
+            self.differing += 1;
+            if self.differing < DigitalButton::DEBOUNCE_TICKS {
+                return None;
+            }
+            self.down = raw_pressed;
+            self.differing = 0;
+            if raw_pressed {
+                self.held = Some(0);
+                return None;
+            }
+            return self.held.take().map(|_| ConfirmPowerEvent::Confirm);
+        }
+        self.differing = 0;
+        let held = self.held.as_mut()?;
+        *held += 1;
+        if *held < Self::HOLD_TICKS {
+            return None;
+        }
+        self.held = None;
+        Some(ConfirmPowerEvent::Power)
+    }
+}
+
+impl Default for ConfirmPowerButton {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Board-neutral touch controller sample passed to the shared input task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchSample {
@@ -156,6 +222,7 @@ impl PhysicalPoll {
 mod tests {
     use super::*;
     use crate::pad::{epd_reset_sleep_level, HoldCapability, PadHoldSpec, PadLevel, Polarity};
+    use std::vec::Vec;
 
     #[test]
     fn board_capabilities_distinguish_x4_pro_and_sticky_profiles() {
@@ -215,6 +282,72 @@ mod tests {
         assert!(!btn.poll(false));
         assert!(!btn.poll(true));
         assert!(btn.poll(true));
+    }
+
+    /// The events of `samples`, a list of (pressed, polls) runs.
+    fn confirm_power_events(samples: &[(bool, usize)]) -> Vec<ConfirmPowerEvent> {
+        let mut button = ConfirmPowerButton::new();
+        samples
+            .iter()
+            .flat_map(|&(pressed, polls)| core::iter::repeat_n(pressed, polls))
+            .filter_map(|pressed| button.poll(pressed))
+            .collect()
+    }
+
+    #[test]
+    fn a_click_confirms_on_release_and_a_hold_asks_for_power_once() {
+        use ConfirmPowerEvent::{Confirm, Power};
+        let hold = usize::from(ConfirmPowerButton::HOLD_TICKS);
+
+        assert_eq!(confirm_power_events(&[(false, 5), (true, 10)]), []);
+        assert_eq!(
+            confirm_power_events(&[(false, 5), (true, 10), (false, 5)]),
+            [Confirm]
+        );
+        // The last poll that is still a click, and the first that is a hold.
+        assert_eq!(
+            confirm_power_events(&[(false, 5), (true, hold + 1), (false, 5)]),
+            [Confirm]
+        );
+        assert_eq!(
+            confirm_power_events(&[(false, 5), (true, hold + 2)]),
+            [Power]
+        );
+        // Letting go after a hold is not also a click, however long the hold.
+        assert_eq!(
+            confirm_power_events(&[(false, 5), (true, 600), (false, 5), (true, 5), (false, 5)]),
+            [Power, Confirm]
+        );
+    }
+
+    #[test]
+    fn a_confirm_power_key_held_since_boot_waits_for_release() {
+        assert_eq!(confirm_power_events(&[(true, 200), (false, 5)]), []);
+        assert_eq!(
+            confirm_power_events(&[(true, 200), (false, 5), (true, 5), (false, 5)]),
+            [ConfirmPowerEvent::Confirm]
+        );
+    }
+
+    #[test]
+    fn a_confirm_power_key_ignores_single_poll_bounces() {
+        assert_eq!(
+            confirm_power_events(&[(false, 5), (true, 1), (false, 5)]),
+            []
+        );
+        // A bounce at the start and at the end of one press is one click.
+        assert_eq!(
+            confirm_power_events(&[
+                (false, 5),
+                (true, 1),
+                (false, 1),
+                (true, 8),
+                (false, 1),
+                (true, 1),
+                (false, 5)
+            ]),
+            [ConfirmPowerEvent::Confirm]
+        );
     }
 
     #[test]

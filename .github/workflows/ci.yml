@@ -215,8 +215,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Add 'sticky' when its board feature and firmware target land.
-        board: [x4-pro]
+        board: [x4-pro, sticky]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:

@@ -227,6 +227,38 @@ hold **Right + Power** (`GPIO7 + GPIO3`) at reset to recover to `app0`. Do not h
 strapping pin, and holding it low enters ROM download mode instead of starting
 Calendula's recovery check.
 
+## Seeed reTerminal Sticky
+
+Support is in progress. This build boots and logs, but does not draw or read the
+card yet.
+
+The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
+`otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
+Write only the app slots and `otadata`. The stock bootloader, partition table,
+`nvs`, `sys_storage` and `usr_storage` hold what the stock firmware needs, so
+`tools/build-release.sh sticky` makes no `full-flash` image.
+
+```sh
+tools/build-release.sh sticky      # firmware-sticky.bin and FWUPDSTK.BIN
+esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 32MB 0x90000 target/release-images/firmware-sticky.bin
+esptool --chip esp32s3 erase-region 0x86000 0x2000
+```
+
+With `otadata` erased the bootloader starts `app0`. That replaces the stock
+firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in
+`otadata` instead. The stock bootloader rolls back to the other slot when an image
+resets before it marks itself valid.
+
+An update from `FWUPDSTK.BIN` on the card needs CalendulaOS in `app0`. The
+updater writes `app1` and keeps `app0` as the copy to fall back to, so it refuses
+when `app0` holds other firmware. A unit that keeps the stock firmware in `app0`
+updates over USB.
+
+The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
+and `EN`. A serial monitor that sets one of them without the other resets the
+board or leaves it in the bootloader. Hold **Down + OK** (`GPIO6 + GPIO4`) at
+reset to go back from `app1` to `app0`.
+
 ## Flashing an unlocked unit
 
 ```sh

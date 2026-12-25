@@ -1,6 +1,6 @@
 use core::task::Waker;
 
-use crate::board::{BoardFrontlight, BoardMedia, BoardPanel};
+use crate::board::{BoardFrontlight, BoardMedia, BoardPanel, BoardProbe};
 use app_core::storage_loop::{
     loop_arm, owed_work, owed_work_delay_ms, Drained, LoopArm, OpenAction, OpenSequence, OwedWork,
     SleepAction, SleepRefusal, SleepSequence,
@@ -14,6 +14,7 @@ use display::epd::RefreshMode;
 use display::fb::Framebuffer;
 use embassy_futures::select::{select, select5, Either, Either5};
 use embassy_time::{Duration, Instant};
+use fw_common::board::FrontlightControl;
 pub(crate) use fw_common::send_display_event;
 use fw_common::{
     library_event_holder, own_waker, place_held_display_event, place_held_library_event,
@@ -76,7 +77,7 @@ pub async fn run(
     mut media: BoardMedia,
     mut frontlight: BoardFrontlight,
     mut woke_on_sleep_screen: Option<crate::sleep_marker::SleepScreen>,
-    probe_diag: crate::epd_probe::ProbeDiag,
+    probe_diag: BoardProbe,
     scratch: &'static mut ReaderCacheScratch<'static>,
     gray_planes: Option<[&'static mut Framebuffer; 2]>,
 ) {

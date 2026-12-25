@@ -60,7 +60,75 @@ impl ProbeDiag {
     pub const fn lut_ver(&self) -> u8 {
         probe::lut_ver(&self.ver)
     }
+
+    /// The controller part of `READER/PROBE.TXT`.
+    pub fn write_report(&self, out: &mut impl core::fmt::Write) {
+        let _ = writeln!(out, "result:     {}", self.verdict.as_str());
+        let _ = writeln!(out, "controller: {}", self.variant.as_str());
+        let _ = writeln!(out, "driver:     {}", active_driver_token(self.variant));
+        let _ = write!(out, "ver:       ");
+        for byte in self.ver {
+            let _ = write!(out, " {byte:02X}");
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "lut_ver:    {:02X}", self.lut_ver());
+        let _ = writeln!(out, "flg:        {:02X}", self.flg);
+        let _ = writeln!(out);
+        if self.mtp_valid {
+            let _ = writeln!(out, "mtp[0x000..0x{:03X}]:", MTP_BYTES - 1);
+            for (index, byte) in self.mtp.iter().enumerate() {
+                let separator = if index.is_multiple_of(16) { "" } else { " " };
+                let _ = write!(out, "{separator}{byte:02X}");
+                if (index + 1).is_multiple_of(16) {
+                    let _ = writeln!(out);
+                }
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "mtp: not read (initial status did not confirm idle panel)"
+            );
+        }
+    }
 }
+
+/// Active display driver token matching the runtime dispatch in
+/// [`crate::display_flush`].
+pub const fn active_driver_token(variant: X4ControllerVariant) -> &'static str {
+    match variant {
+        X4ControllerVariant::Ssd1677 => "ssd1677",
+        X4ControllerVariant::Uc8279X4 => "uc8279-x4",
+        X4ControllerVariant::Uc8179 => "uc8179",
+    }
+}
+
+const _: () = {
+    const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    assert!(eq_bytes(
+        active_driver_token(X4ControllerVariant::Ssd1677).as_bytes(),
+        b"ssd1677"
+    ));
+    assert!(eq_bytes(
+        active_driver_token(X4ControllerVariant::Uc8279X4).as_bytes(),
+        b"uc8279-x4"
+    ));
+    assert!(eq_bytes(
+        active_driver_token(X4ControllerVariant::Uc8179).as_bytes(),
+        b"uc8179"
+    ));
+};
 
 /// The five lines the probe drives. `sda` is the controller's bidirectional
 /// data pin (board MOSI). `rst` is wrapped in [`ReconciledOutput`] so any
