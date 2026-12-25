@@ -1,69 +1,86 @@
 //! The panel and the card, which share SPI2.
 //!
-//! [`SharedBus`] owns SPI2 through the panel, and is what a card session runs
-//! over. The session's block device borrows the whole bus, so nothing can paint
-//! during a session except through [`SessionProgress::report`], which hands that
-//! device back.
-//!
-//! The card is not driven yet. Every session finds none, and the boot pads keep
-//! it powered and deselected so it stays off the lines.
-
-use core::convert::Infallible;
+//! [`StickyBus`] is this board's half of [`storage::shared_spi`], which keeps
+//! the two apart. The display task owns it, so a refresh and a card session
+//! never overlap. A session holds the panel too, and paints only through
+//! [`SessionProgress::report`].
 
 use app_core::DisplayCommand;
+use display::epd::sticky::SPI_HZ;
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
 use embassy_time::Instant;
-use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx};
-use storage::card::{
-    CountingDevice, NoProgress, Root, SessionError, SessionProgress, StorageTransport,
-};
+use embedded_sdmmc::embedded_sdmmc_types::sdcard::CardType;
+use embedded_sdmmc::SdCard;
+use esp_hal::delay::Delay;
+use esp_hal::gpio::Input;
+use esp_hal::spi::master::SpiDma;
+use esp_hal::Async;
+use storage::card::{CountingDevice, NoProgress, Root, SessionError, SessionProgress};
+use storage::shared_spi::{CardSpi, SharedBus, SharedSpi, SpiCard};
 
+use super::pads::CardSelect;
 use super::panel::{PanelError, StickyPanel};
-use super::{BoardFrontlight, BoardPanel};
+use super::{spi_config, BoardFrontlight, BoardPanel};
 
-storage::impl_transport_card!(pub NoCard, SharedBus, NoCardDevice);
+pub type StickyCardBus = SharedBus<StickyBus>;
+pub type StickyCardDevice<'a> = SpiCard<'a, StickyBus>;
 
-/// SPI2, with the panel on it. Between sessions the bus is the panel's, at the
-/// panel's clock.
-pub struct SharedBus {
+storage::impl_transport_card!(pub StickyCard, StickyCardBus, StickyCardDevice);
+
+/// SPI2 with the panel on it, and the card's select and detect lines.
+pub struct StickyBus {
     panel: StickyPanel,
+    card_select: CardSelect,
+    /// Low while a card is in the slot. The input task reads it too.
+    card_detect: &'static Input<'static>,
 }
 
-impl StorageTransport for SharedBus {
-    type Device<'a> = NoCardDevice<'a>;
+impl SharedSpi for StickyBus {
+    type Spi = SpiDma<'static, Async>;
+    type Delay = Delay;
 
-    fn is_warm(&self) -> bool {
-        false
+    const PANEL_HZ: u32 = SPI_HZ;
+    /// What Seeed's own firmware runs the card at.
+    const CARD_HZ: u32 = 20_000_000;
+
+    fn spi_mut(&mut self) -> &mut Self::Spi {
+        self.panel.spi_mut()
     }
 
-    fn invalidate_card(&mut self) {}
-
-    fn acquire_device(&mut self) -> Result<NoCardDevice<'_>, SessionError> {
-        Err(SessionError::CardInit)
-    }
-}
-
-/// Never exists. It stands for the card, which borrows the bus and the panel
-/// with it.
-pub struct NoCardDevice<'a> {
-    never: Infallible,
-    bus: &'a mut SharedBus,
-}
-
-impl BlockDevice for NoCardDevice<'_> {
-    type Error = Infallible;
-
-    fn read(&self, _blocks: &mut [Block], _start: BlockIdx) -> Result<(), Infallible> {
-        match self.never {}
+    fn set_clock(&mut self, hz: u32) {
+        self.panel
+            .spi_mut()
+            .apply_config(&spi_config(hz))
+            .expect("the panel and card clocks are static and valid");
     }
 
-    fn write(&self, _blocks: &[Block], _start: BlockIdx) -> Result<(), Infallible> {
-        match self.never {}
+    fn deselect_panel(&mut self) {
+        self.panel.deselect();
     }
 
-    fn num_blocks(&self) -> Result<BlockCount, Infallible> {
-        match self.never {}
+    fn select_card(&mut self) {
+        self.card_select.select();
+    }
+
+    fn deselect_card(&mut self) {
+        self.card_select.deselect();
+    }
+
+    fn card_present(&self) -> bool {
+        self.card_detect.is_low()
+    }
+
+    fn delay(&self) -> Delay {
+        Delay::new()
+    }
+
+    #[allow(unsafe_code)] // The card driver marks this call unsafe.
+    fn mark_identified(card: &SdCard<CardSpi<'_, Self>, Delay>, card_type: CardType) {
+        // SAFETY: an earlier session identified the card as `card_type`, and
+        // the card rail stays on. If the card was swapped between sessions,
+        // the new one refuses to mount and the session starts over.
+        unsafe { card.mark_card_as_init(card_type) };
     }
 }
 
@@ -71,28 +88,35 @@ pub struct RescanProgress<'a> {
     painter: &'a mut dyn crate::sd_session::DisplayPainter<BoardPanel>,
 }
 
-impl SessionProgress<SharedBus> for RescanProgress<'_> {
+impl SessionProgress<StickyCardBus> for RescanProgress<'_> {
     fn now_ms(&mut self) -> u64 {
         Instant::now().as_millis()
     }
 
-    fn report(&mut self, device: &mut NoCardDevice<'_>, percent: u8) {
-        self.painter.paint(&mut device.bus.panel, percent);
+    fn report(&mut self, device: &mut StickyCardDevice<'_>, percent: u8) {
+        device.lend_panel(|bus| self.painter.paint(&mut bus.panel, percent));
     }
 }
 
 pub struct StickyMedia {
-    bus: SharedBus,
+    bus: StickyCardBus,
     /// Two frames for [`panel_bench`](super::panel_bench), until it has run.
     #[cfg(feature = "bench-selftest")]
     bench_frames: Option<[&'static mut Framebuffer; 2]>,
 }
 
 impl StickyMedia {
-    pub fn new(panel: StickyPanel) -> Self {
-        esp_println::println!("s3-media: this build mounts no card");
+    pub fn new(
+        panel: StickyPanel,
+        card_select: CardSelect,
+        card_detect: &'static Input<'static>,
+    ) -> Self {
         Self {
-            bus: SharedBus { panel },
+            bus: SharedBus::new(StickyBus {
+                panel,
+                card_select,
+                card_detect,
+            }),
             #[cfg(feature = "bench-selftest")]
             bench_frames: None,
         }
@@ -104,7 +128,7 @@ impl StickyMedia {
     }
 
     pub fn panel_mut(&mut self) -> &mut BoardPanel {
-        &mut self.bus.panel
+        &mut self.bus.board_mut().panel
     }
 
     pub fn can_show_gray(&self) -> bool {
@@ -112,7 +136,7 @@ impl StickyMedia {
     }
 
     pub async fn init_panel(&mut self) -> Result<(), PanelError> {
-        self.bus.panel.init_panel().await
+        self.panel_mut().init_panel().await
     }
 
     pub async fn flush(
@@ -124,13 +148,12 @@ impl StickyMedia {
         turn_off: bool,
     ) -> Result<RefreshMode, PanelError> {
         let ran = self
-            .bus
-            .panel
+            .panel_mut()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
             .await?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
-            let timed = super::panel_bench::time_refreshes(&mut self.bus.panel, fb, frames).await;
+            let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;
             fw_common::bench_selftest::note_panel_timing(matches!(timed, Ok(true)));
             timed?;
         }
@@ -138,24 +161,24 @@ impl StickyMedia {
     }
 
     pub async fn prestage_frame(&mut self, fb: &Framebuffer) -> Result<(), PanelError> {
-        self.bus.panel.prestage_frame(fb).await
+        self.panel_mut().prestage_frame(fb).await
     }
 
     pub async fn sleep_panel(&mut self) -> Result<(), PanelError> {
-        self.bus.panel.sleep().await
+        self.panel_mut().sleep().await
     }
 
     pub fn arm_sleep_holds(&mut self) {}
 
     pub fn release_sleep_holds(&mut self) {}
 
-    pub fn card(&mut self) -> NoCard<'_, NoProgress> {
-        NoCard::new(&mut self.bus)
+    pub fn card(&mut self) -> StickyCard<'_, NoProgress> {
+        StickyCard::new(&mut self.bus)
     }
 
     pub fn with_root<R>(
         &mut self,
-        f: impl for<'a> FnOnce(&Root<'a, CountingDevice<NoCardDevice<'a>>>) -> R,
+        f: impl for<'a> FnOnce(&Root<'a, CountingDevice<StickyCardDevice<'a>>>) -> R,
     ) -> Result<R, SessionError> {
         self.card().with_root(f)
     }
@@ -163,10 +186,10 @@ impl StickyMedia {
     pub fn with_reporting_card<R>(
         &mut self,
         painter: &mut dyn crate::sd_session::DisplayPainter<BoardPanel>,
-        f: impl FnOnce(&mut NoCard<'_, RescanProgress<'_>>) -> R,
+        f: impl FnOnce(&mut StickyCard<'_, RescanProgress<'_>>) -> R,
     ) -> R {
         let mut progress = RescanProgress { painter };
-        f(&mut NoCard::reporting(&mut self.bus, &mut progress))
+        f(&mut StickyCard::reporting(&mut self.bus, &mut progress))
     }
 
     pub async fn upload_session(
