@@ -164,7 +164,9 @@ echo
 echo "Flash paths (see docs/FLASHING.md):"
 if [[ "$DEVICE" == "sticky" ]]; then
   echo "  Over USB          : write only the app slots and otadata; see docs/FLASHING.md."
-  echo "  Card update       : not yet. This build does not read the card, so $IN_APP_SD_IMAGE is not picked up."
+  echo "  Card update       : copy $IN_APP_SD_IMAGE to the SD card root, then reboot. This needs a CalendulaOS"
+  echo "                      build that reads the card in app0. A unit with the stock firmware or an"
+  echo "                      earlier CalendulaOS build there updates over USB."
   exit 0
 fi
 echo "  Calendula SD update: copy $IN_APP_SD_IMAGE to the SD card root, then reboot."

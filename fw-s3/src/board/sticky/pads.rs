@@ -10,7 +10,8 @@
 use core::convert::Infallible;
 
 use embedded_hal::digital::{ErrorType, OutputPin};
-use esp_hal::peripherals::{GPIO, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
+use esp_hal::gpio::Pin as _;
+use esp_hal::peripherals::{GPIO, GPIO8, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
 use fw_common::pad::{PadLevel, ReconciledOutput};
 
 use super::{
@@ -161,7 +162,8 @@ impl OutputPin for BootPad {
 }
 
 impl BootPad {
-    fn drive(&mut self, high: bool) {
+    /// Change only the output level.
+    fn set_level(&mut self, high: bool) {
         let gpio = GPIO::regs();
         let (bank1, bit) = (self.0 >= 32, 1u32 << (self.0 % 32));
         // SAFETY: the W1TS and W1TC registers change only the bits written as
@@ -174,6 +176,12 @@ impl BootPad {
                 (true, false) => gpio.out1_w1tc().write(|w| w.bits(bit)),
             };
         }
+    }
+
+    fn drive(&mut self, high: bool) {
+        self.set_level(high);
+        let gpio = GPIO::regs();
+        let (bank1, bit) = (self.0 >= 32, 1u32 << (self.0 % 32));
         // SAFETY: 256 selects the plain GPIO output, and 1 is the GPIO function
         // of every pad's IO_MUX.
         unsafe {
@@ -204,6 +212,25 @@ impl BootPad {
             }
             _ => {}
         }
+    }
+}
+
+/// The card's chip select. [`reconcile`] has the pad driven high already, and
+/// `Output::new` would let it float for a moment, so this only changes its level.
+pub struct CardSelect(GPIO8<'static>);
+
+impl CardSelect {
+    pub fn new(pin: GPIO8<'static>) -> Self {
+        assert_eq!(pin.number(), SD_CS_PIN);
+        Self(pin)
+    }
+
+    pub fn select(&mut self) {
+        BootPad(self.0.number()).set_level(false);
+    }
+
+    pub fn deselect(&mut self) {
+        BootPad(self.0.number()).set_level(true);
     }
 }
 

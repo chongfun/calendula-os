@@ -2014,6 +2014,7 @@ dependencies = [
  "critical-section",
  "display",
  "embassy-time",
+ "embedded-hal 1.0.0",
  "embedded-sdmmc",
  "fw-common",
  "heapless 0.9.3",

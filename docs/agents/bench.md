@@ -214,7 +214,7 @@ does nothing, rather than quietly running the default under the wrong name.
 | `BENCH_SCENARIO` | What it drives | What the card needs |
 |---|---|---|
 | `page-turn` | Opens a book, turns 50 pages | The book you mean to time, reachable from the first row |
-| `storage-cache` | Three open/read/back cycles, 12 turns each | Enough pages to cross a section boundary |
+| `storage-cache` | Three open/read/back cycles, 12 turns each. The reTerminal Sticky first times its card (see below) | Enough pages to cross a section boundary |
 | `folder-nav` | 20 enter-and-leave round trips, 3 cursor steps apart | **Folders.** On a flat card every row is a book, so the run reports 0 folder entries and `--strict` fails, correctly. First measured 2026-09-09 on a foldered card: 20 of 20 round trips, every leave `ok`, depth held at 1 throughout, `--strict` clean |
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
@@ -234,6 +234,24 @@ nothing about the pixels, so somebody still has to look at the glass.
 The scenario then ends with `result=done` for `ok`, or `result=panel-failed` for the
 other two and for an error. `result=panel-timeout` means that no timing finished
 within 60 seconds, as on another board or without PSRAM.
+
+On the reTerminal Sticky, a `storage-cache` build also times the card itself
+while the first frame is drawn. It logs one `bench: sticky card` line for each
+of four parts, in this order, and stops at the first part that fails:
+
+- `init=` has the card's type, size, identification time and the bus clocks.
+- `raw=` has read rates over 256 KB, one block and eight blocks per command.
+- `loans=` covers four panel refreshes, each between two reads of one session.
+  It fails with `NoRefresh` when the panel was sent nothing, as on a unit whose
+  controller boot could not name.
+- `file=` has write and read rates over a 256 KB file.
+
+Only `file=` needs a FAT volume, and only it writes to the card. It picks the
+first of `CARDTST0.TMP` to `CARDTST3.TMP` that does not exist in the card's root
+and deletes it afterward. A run that loses power can leave one behind. If the
+delete fails, a `left=` line names the file and the error, and the `file=` line
+has the first thing that went wrong. If any part fails, the run carries on with
+an `invalid=card-failed` record.
 
 ### The terminal protocol
 

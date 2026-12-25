@@ -12,8 +12,8 @@ use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, Pin a
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
     Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15,
-    GPIO16, GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO9, I2C1, LPWR, PSRAM, SHA, SPI2,
-    TIMG0, TIMG1, WIFI,
+    GPIO16, GPIO17, GPIO18, GPIO4, GPIO40, GPIO5, GPIO6, GPIO8, GPIO9, I2C1, LPWR, PSRAM, SHA,
+    SPI2, TIMG0, TIMG1, WIFI,
 };
 use esp_hal::spi;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
@@ -24,10 +24,13 @@ use fw_common::board::{
     PhysicalPoll, TouchPollResult,
 };
 use hal_ext::bq27220::Bq27220;
-use static_cell::ConstStaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
+use storage::shared_spi::SlotWatch;
 
 use super::clock::BoardClock;
 
+#[cfg(feature = "bench-selftest")]
+mod card_bench;
 mod media;
 mod pads;
 mod panel;
@@ -110,6 +113,18 @@ const SPI_TX_BYTES: usize = 64;
 static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_TX_BYTES]>> =
     ConstStaticCell::new(InternalMemory::new([0; SPI_TX_BYTES]));
 
+/// The card session and the input task both read the slot's switch.
+static CARD_DETECT: StaticCell<Input<'static>> = StaticCell::new();
+/// What the input task has seen of the slot, for the card sessions.
+static CARD_SLOT: SlotWatch = SlotWatch::new();
+
+/// SPI2 at `hz`. The panel and the card use the same mode and differ in clock.
+fn spi_config(hz: u32) -> SpiConfig {
+    SpiConfig::default()
+        .with_frequency(Rate::from_hz(hz))
+        .with_mode(spi::Mode::_0)
+}
+
 // --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51, SHT40 0x44) ---
 
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
@@ -161,6 +176,7 @@ struct PanelPins {
     dc: GPIO16<'static>,
     rst: GPIO17<'static>,
     busy: GPIO18<'static>,
+    card_select: GPIO8<'static>,
 }
 
 struct SensorPins {
@@ -169,7 +185,6 @@ struct SensorPins {
     sda: GPIO1<'static>,
     charge_state: GPIO40<'static>,
     external_power: GPIO9<'static>,
-    card_detect: GPIO11<'static>,
 }
 
 pub struct BoardBoot {
@@ -179,6 +194,7 @@ pub struct BoardBoot {
     key_ok: Input<'static>,
     panel: Option<PanelPins>,
     sensors: SensorPins,
+    card_detect: &'static Input<'static>,
     from_cpu_intr2: FROM_CPU_INTR2<'static>,
     lpwr: LPWR<'static>,
     wifi: WIFI<'static>,
@@ -190,15 +206,15 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
     let rails_on = Instant::now();
     holds.log();
 
-    let key = |pin: esp_hal::gpio::AnyPin<'static>, number: u8| {
+    let pulled_up = |pin: esp_hal::gpio::AnyPin<'static>, number: u8| {
         assert_eq!(pin.number(), number);
         Input::new(pin, InputConfig::default().with_pull(Pull::Up))
     };
     let boot = BoardBoot {
         rails_on,
-        key_up: key(GPIO5::degrade(p.GPIO5), KEY_UP_PIN),
-        key_down: key(GPIO6::degrade(p.GPIO6), KEY_DOWN_PIN),
-        key_ok: key(GPIO4::degrade(p.GPIO4), KEY_OK_PIN),
+        key_up: pulled_up(GPIO5::degrade(p.GPIO5), KEY_UP_PIN),
+        key_down: pulled_up(GPIO6::degrade(p.GPIO6), KEY_DOWN_PIN),
+        key_ok: pulled_up(GPIO4::degrade(p.GPIO4), KEY_OK_PIN),
         panel: Some(PanelPins {
             spi2: p.SPI2,
             dma: p.DMA_CH0,
@@ -209,6 +225,7 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
             dc: p.GPIO16,
             rst: p.GPIO17,
             busy: p.GPIO18,
+            card_select: p.GPIO8,
         }),
         sensors: SensorPins {
             i2c1: p.I2C1,
@@ -216,8 +233,8 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
             sda: p.GPIO1,
             charge_state: p.GPIO40,
             external_power: p.GPIO9,
-            card_detect: p.GPIO11,
         },
+        card_detect: CARD_DETECT.init(pulled_up(GPIO11::degrade(p.GPIO11), SD_DETECT_PIN)),
         from_cpu_intr2: p.FROM_CPU_INTR2,
         lpwr: p.LPWR,
         wifi: p.WIFI,
@@ -260,10 +277,9 @@ impl BoardBoot {
         true
     }
 
-    /// Identifies the panel controller and gives it SPI2. It draws nothing.
-    ///
-    /// The boot pads keep the card powered and deselected throughout. Without
-    /// power it would clamp the lines the panel shares with it.
+    /// Identifies the panel controller and gives it and the card SPI2. Neither
+    /// is sent anything yet. The card already has power, and without it the card
+    /// would clamp the lines.
     pub fn init_display_storage(&mut self) -> (BoardMedia, BoardProbe) {
         let mut pins = self.panel.take().expect("panel initialized once");
         assert_eq!(pins.mosi.number(), EPD_MOSI_PIN);
@@ -296,19 +312,14 @@ impl BoardBoot {
             DMA_TX_BUF.take().get_mut().unsize(),
         )
         .expect("static DMA TX buffer is valid");
-        let spi = Spi::new(
-            pins.spi2,
-            SpiConfig::default()
-                .with_frequency(Rate::from_hz(SPI_HZ))
-                .with_mode(spi::Mode::_0),
-        )
-        .expect("SPI2 configuration is static and valid")
-        .with_sck(pins.sclk)
-        .with_mosi(pins.mosi)
-        .with_miso(pins.miso)
-        .with_dma(pins.dma)
-        .with_buffers(dma_rx, dma_tx)
-        .into_async();
+        let spi = Spi::new(pins.spi2, spi_config(SPI_HZ))
+            .expect("SPI2 configuration is static and valid")
+            .with_sck(pins.sclk)
+            .with_mosi(pins.mosi)
+            .with_miso(pins.miso)
+            .with_dma(pins.dma)
+            .with_buffers(dma_rx, dma_tx)
+            .into_async();
         // An SSD2677 idles high.
         let busy_pull = match id.controller {
             Ok(StickyController::Ssd2677) => Pull::Up,
@@ -322,7 +333,11 @@ impl BoardBoot {
             Output::new(pins.rst, Level::High, OutputConfig::default()),
             id.controller,
         );
-        (media::StickyMedia::new(panel), id)
+        let card_select = pads::CardSelect::new(pins.card_select);
+        (
+            media::StickyMedia::new(panel, card_select, self.card_detect),
+            id,
+        )
     }
 
     pub fn init_frontlight(&mut self) -> BoardFrontlight {
@@ -338,7 +353,6 @@ impl BoardBoot {
         assert_eq!(pins.sda.number(), I2C_SDA_PIN);
         assert_eq!(pins.charge_state.number(), CHARGE_STATE_PIN);
         assert_eq!(pins.external_power.number(), EXTERNAL_POWER_PIN);
-        assert_eq!(pins.card_detect.number(), SD_DETECT_PIN);
         let i2c = I2c::new(
             pins.i2c1,
             I2cConfig::default()
@@ -358,7 +372,7 @@ impl BoardBoot {
             power: PowerPins {
                 charge_state: Input::new(pins.charge_state, pull_up),
                 external_power: Input::new(pins.external_power, InputConfig::default()),
-                card_detect: Input::new(pins.card_detect, pull_up),
+                card_detect: self.card_detect,
             },
         };
         let system = SystemPeripherals {
@@ -393,7 +407,7 @@ pub fn prepare_deep_sleep(_wake: &mut WakePins) -> Result<(), SleepPrepareError>
 struct PowerPins {
     charge_state: Input<'static>,
     external_power: Input<'static>,
-    card_detect: Input<'static>,
+    card_detect: &'static Input<'static>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -573,6 +587,7 @@ impl InputRuntime {
 
     pub async fn poll_telemetry(&mut self, last_battery: Option<(u16, u8)>) -> Option<(u16, u8)> {
         let levels = self.power.sample();
+        CARD_SLOT.note(levels.card_present);
         if self.last_power != Some(levels) {
             self.last_power = Some(levels);
             esp_println::println!(

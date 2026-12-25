@@ -103,6 +103,16 @@ impl StickyPanel {
         }
     }
 
+    /// The bus the card shares. The caller deselects the panel first, and puts
+    /// the panel's clock back afterwards.
+    pub fn spi_mut(&mut self) -> &mut SpiDma<'static, Async> {
+        self.bus.spi_mut()
+    }
+
+    pub fn deselect(&mut self) {
+        self.bus.deselect_display();
+    }
+
     pub async fn init_panel(&mut self) -> Result<(), PanelError> {
         let start = Instant::now();
         let controller = match &mut self.backend {
