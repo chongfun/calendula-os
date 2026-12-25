@@ -747,8 +747,9 @@ pub const IDENTITY_X3: &str = "CalendulaOS X3 u2";
 /// Firmware identity for the ESP32-S3-based X4-Pro board. See [`IDENTITY_X4`].
 pub const IDENTITY_X4_PRO: &str = "CalendulaOS X4-Pro u1";
 /// Firmware identity for the Seeed reTerminal Sticky (ESP32-S3), whichever
-/// panel controller the unit carries. See [`IDENTITY_X4`].
-pub const IDENTITY_STICKY: &str = "CalendulaOS Sticky u1";
+/// panel controller the unit carries. See [`IDENTITY_X4`]. A `u1` build could
+/// not read the card, so it can neither take an update nor hand one off.
+pub const IDENTITY_STICKY: &str = "CalendulaOS Sticky u2";
 
 /// The `<board>` field of each identity above, so code deciding which hardware
 /// an image is for compares against a constant rather than a literal.
@@ -2293,7 +2294,7 @@ mod tests {
         assert_eq!(IDENTITY_X4, "CalendulaOS X4 u2");
         assert_eq!(IDENTITY_X3, "CalendulaOS X3 u2");
         assert_eq!(IDENTITY_X4_PRO, "CalendulaOS X4-Pro u1");
-        assert_eq!(IDENTITY_STICKY, "CalendulaOS Sticky u1");
+        assert_eq!(IDENTITY_STICKY, "CalendulaOS Sticky u2");
     }
 
     #[test]
@@ -2301,7 +2302,7 @@ mod tests {
         assert_eq!(parse_identity(X4), Some((&b"X4"[..], 2)));
         assert_eq!(parse_identity(X3), Some((&b"X3"[..], 2)));
         assert_eq!(parse_identity(X4_PRO), Some((&b"X4-Pro"[..], 1)));
-        assert_eq!(parse_identity(STICKY), Some((&b"Sticky"[..], 1)));
+        assert_eq!(parse_identity(STICKY), Some((&b"Sticky"[..], 2)));
     }
 
     /// The parser handles `CalendulaOS <board> u<gen>` and nothing else, so the
@@ -2408,6 +2409,14 @@ mod tests {
             &descriptor_field(b"CalendulaOS X4 u17"),
             X4
         ));
+    }
+
+    /// A Sticky build from before it could read its card, which is `u1`.
+    #[test]
+    fn a_sticky_build_that_cannot_read_the_card_is_refused() {
+        let earlier = descriptor_field(b"CalendulaOS Sticky u1");
+        assert!(!staged_image_is_installable(&earlier, STICKY));
+        assert!(!anchor_can_apply_update(&earlier, STICKY));
     }
 
     /// Regression test for [P1]: an identity alias like `u02` with leading zeros

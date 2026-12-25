@@ -143,7 +143,15 @@ impl StickyMedia {
         self.bench_frames = frames.filter(|_| super::panel_bench::selected());
     }
 
-    pub fn panel_mut(&mut self) -> &mut BoardPanel {
+    /// The panel for a plate, which the display task paints without `flush`.
+    /// This identifies a card put in since the last session before it returns
+    /// the panel, as `flush` does.
+    pub fn plate_panel(&mut self) -> &mut BoardPanel {
+        self.bus.identify_new_card();
+        self.panel()
+    }
+
+    fn panel(&mut self) -> &mut BoardPanel {
         &mut self.bus.board_mut().panel
     }
 
@@ -155,7 +163,7 @@ impl StickyMedia {
     /// send a few fixed bytes, as the boot probe of the panel does before any
     /// session can run. Each card tested was identified after that probe.
     pub async fn init_panel(&mut self) -> Result<(), PanelError> {
-        self.panel_mut().init_panel().await
+        self.panel().init_panel().await
     }
 
     pub async fn flush(
@@ -170,12 +178,12 @@ impl StickyMedia {
         // take panel traffic for commands.
         self.bus.identify_new_card();
         let ran = self
-            .panel_mut()
+            .panel()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
             .await?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
-            let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;
+            let timed = super::panel_bench::time_refreshes(self.panel(), fb, frames).await;
             fw_common::bench_selftest::note_panel_timing(matches!(timed, Ok(true)));
             timed?;
         }
@@ -192,11 +200,11 @@ impl StickyMedia {
     pub async fn prestage_frame(&mut self, fb: &Framebuffer) -> Result<(), PanelError> {
         // A whole frame goes out here, as in `flush`.
         self.bus.identify_new_card();
-        self.panel_mut().prestage_frame(fb).await
+        self.panel().prestage_frame(fb).await
     }
 
     pub async fn sleep_panel(&mut self) -> Result<(), PanelError> {
-        self.panel_mut().sleep().await
+        self.panel().sleep().await
     }
 
     pub fn arm_sleep_holds(&mut self) {}
