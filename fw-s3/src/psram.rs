@@ -50,23 +50,20 @@ const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
 /// The starts in a row that did not finish, which a clean start clears.
-#[cfg(all(feature = "sticky", feature = "bench-selftest"))]
 pub fn unfinished_starts() -> u32 {
-    UNFINISHED_STARTS
-        .load(Ordering::Relaxed)
-        .wrapping_sub(COUNT_TAG)
-}
-
-/// Start PSRAM and return all of it, holding leftover bytes. `None` when the
-/// device has to do without. Call once, early in boot.
-pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {
-    let unfinished = match UNFINISHED_STARTS
+    match UNFINISHED_STARTS
         .load(Ordering::Relaxed)
         .wrapping_sub(COUNT_TAG)
     {
         count @ 0..=MAX_UNFINISHED_STARTS => count,
         _ => 0,
-    };
+    }
+}
+
+/// Start PSRAM and return all of it, holding leftover bytes. `None` when the
+/// device has to do without. Call once, early in boot.
+pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {
+    let unfinished = unfinished_starts();
     if unfinished >= MAX_UNFINISHED_STARTS {
         esp_println::println!("s3-psram: off, {} starts did not finish", unfinished);
         return None;
