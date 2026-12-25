@@ -29,7 +29,8 @@ type Bus = EpdBus<
     Output<'static>,
 >;
 
-/// Rows in one SSD1677 transfer, which must fit the SPI's DMA buffer.
+/// Rows in one SSD1677 transfer. The DMA reads them straight from the frame,
+/// so they need no room in the SPI's own buffer.
 const SSD1677_CHUNK_ROWS: usize = 20;
 
 /// Rows of an SSD2677 transfer, with both frames packed together. It is static
