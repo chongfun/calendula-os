@@ -1,6 +1,7 @@
 use crate::{
-    render::render_shell, UiBook, UiImageMode, UiLibraryStatus, UiOrientation, UiRefreshPolicy,
-    UiShell, UiSyncStatus, UiTocItem, UiView,
+    render::{render_shell, ReadingSheetStatus},
+    UiBook, UiImageMode, UiLibraryStatus, UiOrientation, UiRefreshPolicy, UiShell, UiSyncStatus,
+    UiTocItem, UiView,
 };
 use app_core::{
     AppView, Button, DisplayOrientation, FrontButtons, ImageMode, RefreshPolicy, RenderRequest,
@@ -64,14 +65,18 @@ pub fn fb_frame(orientation: DisplayOrientation) -> FbFrame {
     }
 }
 
-/// Draw the summoned portrait key sheet over a finished reading page.
-/// Shared by every reading compositor (built-in books here, the firmware's
-/// SD reader paths, the web emulator), so the band and its labels cannot
-/// drift between them. A no-op unless the request holds the sheet up.
-pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest) {
+/// Draw the summoned portrait key sheet over a finished reading page, for
+/// every reading compositor, so the band cannot drift between them. A no-op
+/// unless the request holds the sheet up. `chapter_title` is the chapter
+/// being read, for the status line; an empty one leaves it out.
+pub fn render_reading_sheet_overlay(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    chapter_title: &str,
+) {
     #[cfg(feature = "touch-ui")]
     if request.input_model == app_core::UiInputModel::TouchFirst {
-        render_reading_overlay_with_model_inner(fb, request, None, None);
+        render_reading_overlay_with_model_inner(fb, request, None, chapter_title, None);
         return;
     }
     if !request.reading_overlay.is_bezel_sheet() || !app_core::is_portrait(request.orientation) {
@@ -81,7 +86,20 @@ pub fn render_reading_sheet_overlay(fb: &mut Framebuffer, request: RenderRequest
         fb,
         ui_orientation(request.orientation),
         request.front_buttons == FrontButtons::PagesLeft,
+        reading_sheet_status(request, chapter_title),
     );
+}
+
+/// The key sheet's status line for `request`. The progress is the one Home
+/// draws, and it is left out for a book whose page count is not known.
+fn reading_sheet_status(request: RenderRequest, chapter_title: &str) -> ReadingSheetStatus<'_> {
+    let measured = request.page_count > 0 && request.page < request.page_count;
+    ReadingSheetStatus {
+        chapter_title,
+        progress_permille: measured
+            .then(|| crate::render::book_progress_permille(request.page, request.page_count, 0)),
+        battery_percent: request.battery_percent,
+    }
 }
 
 #[cfg(feature = "touch-ui")]
@@ -90,7 +108,7 @@ pub fn render_reading_overlay_with_model(
     request: RenderRequest,
     hub: &ReadingHubModel<'_>,
 ) {
-    render_reading_overlay_with_model_inner(fb, request, Some(hub), None);
+    render_reading_overlay_with_model_inner(fb, request, Some(hub), hub.chapter_title, None);
 }
 
 #[cfg(feature = "touch-ui")]
@@ -100,7 +118,13 @@ pub fn render_reading_overlay_with_model_and_hit_map(
     hub: &ReadingHubModel<'_>,
     hit_map: &mut crate::hit_map::HitMap,
 ) {
-    render_reading_overlay_with_model_inner(fb, request, Some(hub), Some(hit_map));
+    render_reading_overlay_with_model_inner(
+        fb,
+        request,
+        Some(hub),
+        hub.chapter_title,
+        Some(hit_map),
+    );
 }
 
 #[cfg(feature = "touch-ui")]
@@ -138,9 +162,10 @@ pub fn populate_reading_hit_map(request: RenderRequest, hit_map: &mut crate::hit
 pub fn render_reading_sheet_overlay_with_hit_map(
     fb: &mut Framebuffer,
     request: RenderRequest,
+    chapter_title: &str,
     hit_map: &mut crate::hit_map::HitMap,
 ) {
-    render_reading_overlay_with_model_inner(fb, request, None, Some(hit_map));
+    render_reading_overlay_with_model_inner(fb, request, None, chapter_title, Some(hit_map));
 }
 
 #[cfg(feature = "touch-ui")]
@@ -182,15 +207,7 @@ fn reading_hub_model_from_ui_model<'a>(
     let can_next_chapter = !place_pending
         && caps.can_next_chapter()
         && chapter_count.is_some_and(|total| request.chapter.saturating_add(1) < total);
-    let chapter_title = if !model.chapter_title.is_empty() {
-        model.chapter_title
-    } else {
-        model
-            .chapters
-            .iter()
-            .find(|item| item.chapter == request.chapter)
-            .map_or("", |item| item.title)
-    };
+    let chapter_title = model_chapter_title(request, model);
     let (page_current, page_total) =
         if is_sd && !place_pending && request.page_count > 0 && request.page < request.page_count {
             (
@@ -220,6 +237,7 @@ fn render_reading_overlay_with_model_inner(
     fb: &mut Framebuffer,
     request: RenderRequest,
     hub: Option<&ReadingHubModel<'_>>,
+    chapter_title: &str,
     hit_map: Option<&mut crate::hit_map::HitMap>,
 ) {
     if request.input_model == app_core::UiInputModel::TouchFirst {
@@ -247,11 +265,13 @@ fn render_reading_overlay_with_model_inner(
         }
         return;
     }
+    let status = reading_sheet_status(request, chapter_title);
     if let Some(hit_map) = hit_map {
         crate::render::render_reading_sheet_with_hit_map(
             fb,
             ui_orientation(request.orientation),
             request.front_buttons == FrontButtons::PagesLeft,
+            status,
             hit_map,
         );
     } else {
@@ -259,6 +279,7 @@ fn render_reading_overlay_with_model_inner(
             fb,
             ui_orientation(request.orientation),
             request.front_buttons == FrontButtons::PagesLeft,
+            status,
         );
     }
 }
@@ -317,6 +338,19 @@ type HitMapOpt<'a> = Option<&'a mut crate::hit_map::HitMap>;
 #[cfg(not(feature = "touch-ui"))]
 type HitMapOpt<'a> = Option<&'a mut ()>;
 
+/// The title of the chapter `request` is reading: the one resolved over the
+/// whole book when the model has it, else the listed chapter's.
+fn model_chapter_title<'a>(request: RenderRequest, model: &UiRenderModel<'a>) -> &'a str {
+    if !model.chapter_title.is_empty() {
+        return model.chapter_title;
+    }
+    model
+        .chapters
+        .iter()
+        .find(|item| item.chapter == request.chapter)
+        .map_or("", |item| item.title)
+}
+
 fn render_request_inner(
     fb: &mut Framebuffer,
     request: RenderRequest,
@@ -336,16 +370,17 @@ fn render_request_inner(
             }
             return;
         }
+        let chapter_title = model_chapter_title(request, model);
         #[cfg(feature = "touch-ui")]
         if let Some(hit_map) = hit_map {
-            render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
+            render_reading_sheet_overlay_with_hit_map(fb, request, chapter_title, hit_map);
         } else {
-            render_reading_sheet_overlay(fb, request);
+            render_reading_sheet_overlay(fb, request, chapter_title);
         }
         #[cfg(not(feature = "touch-ui"))]
         {
             let _ = hit_map;
-            render_reading_sheet_overlay(fb, request);
+            render_reading_sheet_overlay(fb, request, chapter_title);
         }
         return;
     }
@@ -721,6 +756,35 @@ fn fmt_u32(n: u32, buf: &mut [u8; 10]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key sheet reports progress only for a page inside a measured
+    /// book, counting the page being read as Home's rule does.
+    #[test]
+    fn the_key_sheet_reports_progress_only_for_a_measured_book() {
+        let request = |page, sd_page_count| {
+            let mut state = app_core::ReaderState::boot();
+            state.page = page;
+            state.sd_page_count = sd_page_count;
+            state.sd_total_pages = sd_page_count;
+            state.battery_percent = 64;
+            state.render_request(app_core::RenderKind::Page)
+        };
+        let measured = request(37, 90);
+        assert_eq!(measured.page_count, 90, "the fixture is a measured book");
+        let status = reading_sheet_status(measured, "Chapter Two");
+        assert_eq!(status.chapter_title, "Chapter Two");
+        assert_eq!(status.battery_percent, 64);
+        assert_eq!(status.progress_permille, Some(422));
+
+        assert_eq!(
+            reading_sheet_status(request(0, 0), "").progress_permille,
+            None
+        );
+        assert_eq!(
+            reading_sheet_status(request(95, 90), "").progress_permille,
+            None
+        );
+    }
 
     /// The sleep plate draws the progress rule from a restored page, which no
     /// open may have clamped to the count yet. A page at the top of the range

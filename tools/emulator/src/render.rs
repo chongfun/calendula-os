@@ -73,6 +73,15 @@ pub fn render_request_with_hit_map(
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
     let mut model = demo_model(state, request, &rows, library_folder, &sd_toc);
+    // The firmware resolves a card book's chapter title from the card. A
+    // scenario that names its chapters stands in for that on the page.
+    if request.view == app_core::AppView::Reading
+        && app_core::ReaderSource::from_book_id(request.book_id).is_sd()
+    {
+        if let Some(title) = chapter_titles.get(usize::from(request.chapter)) {
+            model.chapter_title = title;
+        }
+    }
     // A scenario that names its font packs shows the selected one's name.
     if let Some(name) = font_packs.get(usize::from(request.font_pack)) {
         model.custom_font_name = name;

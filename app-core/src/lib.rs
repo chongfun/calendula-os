@@ -310,6 +310,20 @@ fn next_step(current: u8, steps: &[u8]) -> u8 {
     }
     steps[0]
 }
+
+/// The step below `current`, wrapping from the lowest to the highest. A
+/// value between two steps moves down to the lower one.
+fn previous_step(current: u8, steps: &[u8]) -> u8 {
+    let mut i = steps.len();
+    while i > 0 {
+        i -= 1;
+        if current > steps[i] {
+            return steps[i];
+        }
+    }
+    steps[steps.len() - 1]
+}
+
 pub const MAX_SD_CHAPTERS: usize = 128;
 pub const MAX_SD_CHAPTER_SUBSECTIONS: usize = 1024;
 pub const FIRST_SD_BOOK_ID: u32 = 2;
@@ -5400,6 +5414,13 @@ impl ReaderState {
             swap_front_pairs(self.front_buttons, Some(raw)),
         );
         if !matches!(self.view, AppView::Library | AppView::Chapters) {
+            // Step a value only on a press. Each step repaints the screen,
+            // so a held side key does not repeat.
+            if self.view == AppView::Settings
+                && matches!(button, Some(Button::PagePrevious | Button::PageNext))
+            {
+                return self;
+            }
             // Preserve the original physical repeat keys outside the two lists.
             if matches!(
                 raw,
@@ -5719,17 +5740,26 @@ impl ReaderState {
                 }
             }
             (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {}
-            (AppView::Settings, Some(Button::Next | Button::PageNext)) => {
+            (AppView::Settings, Some(Button::Next)) => {
                 next.selection = wrap_next(
                     self.selection,
                     settings_item_count(self.frontlight_available) as u16,
                 );
             }
-            (AppView::Settings, Some(Button::Previous | Button::PagePrevious)) => {
+            (AppView::Settings, Some(Button::Previous)) => {
                 next.selection = wrap_prev(
                     self.selection,
                     settings_item_count(self.frontlight_available) as u16,
                 );
+            }
+            // The side pair steps the selected value, back and forward, so
+            // a value one step behind is one press away. The front pair
+            // keeps moving between rows.
+            (AppView::Settings, Some(Button::PageNext)) => {
+                next = step_setting_by_row(next, self.selection, true);
+            }
+            (AppView::Settings, Some(Button::PagePrevious)) => {
+                next = step_setting_by_row(next, self.selection, false);
             }
             (AppView::Settings, Some(Button::Confirm)) => {
                 next = apply_setting(next);
@@ -8789,20 +8819,28 @@ pub fn orient_button(orientation: DisplayOrientation, button: Option<Button>) ->
     })
 }
 
-/// Settings rows, top to bottom: the type block first (typeface, then its
-/// size, weight, and spacing — broadest choice to finest adjustment), then
-/// the set-and-forget display rows.
-fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
+fn apply_setting_by_row(state: ReaderState, row: u16) -> ReaderState {
+    step_setting_by_row(state, row, true)
+}
+
+/// Move the setting on `row` one value along its cycle, forward or back,
+/// wrapping at both ends. Rows run top to bottom: the type block from
+/// broadest choice to finest (typeface, size, weight, spacing), then the
+/// set-and-forget display rows.
+fn step_setting_by_row(mut state: ReaderState, row: u16, forward: bool) -> ReaderState {
     match row {
         0 => {
-            (state.font_family, state.font_pack) =
-                next_typeface(state.font_family, state.font_pack, state.font_packs());
+            (state.font_family, state.font_pack) = if forward {
+                next_typeface(state.font_family, state.font_pack, state.font_packs())
+            } else {
+                previous_typeface(state.font_family, state.font_pack, state.font_packs())
+            };
         }
         1 => {
-            state.font_size = match state.font_size {
-                FontSize::Small => FontSize::Medium,
-                FontSize::Medium => FontSize::Large,
-                FontSize::Large => FontSize::Small,
+            state.font_size = match (state.font_size, forward) {
+                (FontSize::Small, true) | (FontSize::Large, false) => FontSize::Medium,
+                (FontSize::Medium, true) | (FontSize::Small, false) => FontSize::Large,
+                (FontSize::Large, true) | (FontSize::Medium, false) => FontSize::Small,
             };
         }
         2 => {
@@ -8812,10 +8850,10 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         3 => {
-            state.line_spacing = match state.line_spacing {
-                LineSpacing::Compact => LineSpacing::Normal,
-                LineSpacing::Normal => LineSpacing::Relaxed,
-                LineSpacing::Relaxed => LineSpacing::Compact,
+            state.line_spacing = match (state.line_spacing, forward) {
+                (LineSpacing::Compact, true) | (LineSpacing::Relaxed, false) => LineSpacing::Normal,
+                (LineSpacing::Normal, true) | (LineSpacing::Compact, false) => LineSpacing::Relaxed,
+                (LineSpacing::Relaxed, true) | (LineSpacing::Normal, false) => LineSpacing::Compact,
             };
         }
         4 => {
@@ -8825,10 +8863,16 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         5 => {
-            state.refresh_policy = match state.refresh_policy {
-                RefreshPolicy::FastOnly => RefreshPolicy::FullOnWake,
-                RefreshPolicy::FullOnWake => RefreshPolicy::FullEveryTen,
-                RefreshPolicy::FullEveryTen => RefreshPolicy::FastOnly,
+            state.refresh_policy = match (state.refresh_policy, forward) {
+                (RefreshPolicy::FastOnly, true) | (RefreshPolicy::FullEveryTen, false) => {
+                    RefreshPolicy::FullOnWake
+                }
+                (RefreshPolicy::FullOnWake, true) | (RefreshPolicy::FastOnly, false) => {
+                    RefreshPolicy::FullEveryTen
+                }
+                (RefreshPolicy::FullEveryTen, true) | (RefreshPolicy::FullOnWake, false) => {
+                    RefreshPolicy::FastOnly
+                }
             };
         }
         6 => {
@@ -8836,11 +8880,15 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             // portrait (front buttons below the screen). The buttons-above
             // portrait variant stays in the enum for the persistence format
             // but has no use case, so the cycle skips it.
-            state.orientation = match state.orientation {
-                DisplayOrientation::LandscapeButtonsBottom => {
+            state.orientation = match (state.orientation, forward) {
+                (DisplayOrientation::LandscapeButtonsBottom, true)
+                | (DisplayOrientation::PortraitButtonsLeft, false) => {
                     DisplayOrientation::LandscapeButtonsTop
                 }
-                DisplayOrientation::LandscapeButtonsTop => DisplayOrientation::PortraitButtonsLeft,
+                (DisplayOrientation::LandscapeButtonsTop, true)
+                | (DisplayOrientation::LandscapeButtonsBottom, false) => {
+                    DisplayOrientation::PortraitButtonsLeft
+                }
                 _ => DisplayOrientation::LandscapeButtonsBottom,
             };
         }
@@ -8851,26 +8899,34 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         8 => {
-            state.image_mode = match state.image_mode {
-                ImageMode::Display => ImageMode::Placeholder,
-                ImageMode::Placeholder => ImageMode::Suppress,
-                ImageMode::Suppress => ImageMode::Display,
+            state.image_mode = match (state.image_mode, forward) {
+                (ImageMode::Display, true) | (ImageMode::Suppress, false) => ImageMode::Placeholder,
+                (ImageMode::Placeholder, true) | (ImageMode::Display, false) => ImageMode::Suppress,
+                (ImageMode::Suppress, true) | (ImageMode::Placeholder, false) => ImageMode::Display,
             };
         }
         9 => {
-            state.margins = match state.margins {
-                Margins::Narrow => Margins::Book,
-                Margins::Book => Margins::Wide,
-                Margins::Wide => Margins::Narrow,
+            state.margins = match (state.margins, forward) {
+                (Margins::Narrow, true) | (Margins::Wide, false) => Margins::Book,
+                (Margins::Book, true) | (Margins::Narrow, false) => Margins::Wide,
+                (Margins::Wide, true) | (Margins::Book, false) => Margins::Narrow,
             };
         }
         10 if state.frontlight_available => {
-            let next_brightness = next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS);
-            state = state.set_frontlight_brightness(next_brightness);
+            let brightness = if forward {
+                next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS)
+            } else {
+                previous_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS)
+            };
+            state = state.set_frontlight_brightness(brightness);
         }
         11 if state.frontlight_available => {
-            let next_warmth = next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS);
-            state = state.set_frontlight_warmth(next_warmth);
+            let warmth = if forward {
+                next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+            } else {
+                previous_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+            };
+            state = state.set_frontlight_warmth(warmth);
         }
         _ => {}
     }
@@ -8957,6 +9013,18 @@ fn next_typeface(family: FontFamily, pack: u8, packs: u8) -> (FontFamily, u8) {
         FontFamily::Merriweather if packs > 0 => (FontFamily::Custom, 0),
         FontFamily::Custom if pack.saturating_add(1) < packs => (FontFamily::Custom, pack + 1),
         FontFamily::Merriweather | FontFamily::Custom => (FontFamily::Literata, 0),
+    }
+}
+
+/// The typeface before this one in the Settings cycle: the reverse of
+/// [`next_typeface`].
+fn previous_typeface(family: FontFamily, pack: u8, packs: u8) -> (FontFamily, u8) {
+    match family {
+        FontFamily::Literata if packs > 0 => (FontFamily::Custom, packs - 1),
+        FontFamily::Literata => (FontFamily::Merriweather, 0),
+        FontFamily::Merriweather => (FontFamily::Literata, 0),
+        FontFamily::Custom if pack > 0 && packs > 0 => (FontFamily::Custom, pack.min(packs) - 1),
+        FontFamily::Custom => (FontFamily::Merriweather, 0),
     }
 }
 
@@ -12331,6 +12399,148 @@ mod tests {
         assert!(resolves_place(&open_book_command(
             &changed, 0, 1, None, None, None
         )));
+    }
+
+    /// A Settings screen with the cursor on `row`, three font packs on the
+    /// card and a frontlight, so every row has its full cycle.
+    fn settings_on_row(row: u16) -> ReaderState {
+        let mut state = ReaderState::boot().with_frontlight_available(true);
+        state.view = AppView::Settings;
+        state.selection = row;
+        state.custom_font_available = true;
+        state.font_pack_count = 3;
+        state.battery_percent = CTX_BATTERY;
+        state
+    }
+
+    /// The battery reading a test press carries.
+    const CTX_BATTERY: u8 = 77;
+
+    /// A press of the key that sits where `button` does in the state's
+    /// hold, with the record of which key it was cleared, so two states
+    /// reached by different keys compare by what they hold.
+    fn stepped(state: ReaderState, button: Button) -> ReaderState {
+        let key = orient_button(state.orientation, Some(button)).unwrap_or(button);
+        let mut next = press(state, key);
+        next.last_button = None;
+        next
+    }
+
+    /// The side pair steps the selected value both ways and leaves the
+    /// cursor alone. The front pair keeps moving between rows.
+    #[test]
+    fn the_side_keys_step_a_setting_back_and_forward() {
+        let state = settings_on_row(1);
+        assert_eq!(state.font_size, FontSize::Medium);
+
+        let forward = stepped(state, Button::PageNext);
+        assert_eq!(forward.font_size, FontSize::Large);
+        assert_eq!(forward.selection, 1);
+        assert_eq!(forward.view, AppView::Settings);
+
+        let back = stepped(state, Button::PagePrevious);
+        assert_eq!(back.font_size, FontSize::Small);
+        assert_eq!(back.selection, 1);
+
+        assert_eq!(stepped(state, Button::Confirm), forward, "Confirm steps on");
+        assert_eq!(press(state, Button::Next).selection, 2);
+        assert_eq!(press(state, Button::Previous).selection, 0);
+        assert_eq!(press(state, Button::Next).font_size, state.font_size);
+    }
+
+    /// On every row a step back undoes a step forward, and stepping back
+    /// goes round the same cycle the other way and comes home.
+    #[test]
+    fn a_step_back_undoes_a_step_forward_on_every_settings_row() {
+        // Every value a Settings row holds. The level the light's toggle
+        // remembers follows the last lit level, so it is not one of them.
+        let value = |state: ReaderState| {
+            (
+                (state.font_family, state.font_pack, state.font_size),
+                (state.font_weight, state.line_spacing, state.alignment),
+                (state.refresh_policy, state.orientation, state.front_buttons),
+                (state.image_mode, state.margins),
+                (state.frontlight_brightness, state.frontlight_warmth),
+            )
+        };
+        let rows = u16::from(settings_item_count(true));
+        for row in 0..rows {
+            let start = settings_on_row(row);
+            let mut forward = [start; 16];
+            let mut len = 0;
+            let mut state = start;
+            loop {
+                let next = stepped(state, Button::PageNext);
+                assert_ne!(value(next), value(state), "row {row}: a step must move");
+                assert_eq!(
+                    value(stepped(next, Button::PagePrevious)),
+                    value(state),
+                    "row {row}: a step back must undo the step forward"
+                );
+                state = next;
+                if value(state) == value(start) {
+                    break;
+                }
+                assert!(len < forward.len(), "row {row}: the cycle must close");
+                forward[len] = state;
+                len += 1;
+            }
+
+            let mut state = start;
+            for expected in forward[..len].iter().rev() {
+                state = stepped(state, Button::PagePrevious);
+                assert_eq!(
+                    value(state),
+                    value(*expected),
+                    "row {row}: back runs the cycle in reverse"
+                );
+            }
+            assert_eq!(
+                value(stepped(state, Button::PagePrevious)),
+                value(start),
+                "row {row}"
+            );
+        }
+    }
+
+    /// A typeface from a pack the card no longer has steps back without
+    /// reaching below the first pack.
+    #[test]
+    fn a_step_back_from_a_missing_font_pack_stays_in_range() {
+        assert_eq!(
+            previous_typeface(FontFamily::Custom, 5, 2),
+            (FontFamily::Custom, 1)
+        );
+        assert_eq!(
+            previous_typeface(FontFamily::Custom, 2, 0),
+            (FontFamily::Merriweather, 0)
+        );
+        assert_eq!(
+            previous_typeface(FontFamily::Literata, 0, 0),
+            (FontFamily::Merriweather, 0)
+        );
+    }
+
+    /// A light level between two steps moves down to the lower one, and the
+    /// lowest wraps to the highest.
+    #[test]
+    fn a_step_down_lands_on_the_level_below() {
+        assert_eq!(previous_step(60, &FRONTLIGHT_LEVELS), 50);
+        assert_eq!(previous_step(50, &FRONTLIGHT_LEVELS), 25);
+        assert_eq!(previous_step(0, &FRONTLIGHT_LEVELS), 100);
+        assert_eq!(previous_step(100, &FRONTLIGHT_WARMTHS), 75);
+    }
+
+    /// Holding a side key in Settings does not run through the values. A
+    /// held front key still walks the rows.
+    #[test]
+    fn a_held_side_key_does_not_spin_a_setting() {
+        let state = settings_on_row(1);
+        for button in [Button::PageNext, Button::PagePrevious] {
+            assert_eq!(repeat(state, button), state);
+        }
+        assert_eq!(repeat(state, Button::Next).selection, 2);
+        assert_eq!(repeat(state, Button::Previous).selection, 0);
     }
 
     /// Cycling a setting back to where it started leaves the page valid, so

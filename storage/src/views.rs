@@ -137,6 +137,7 @@ fn finish_sd_reading_overlay(
     outcome: SdPageOutcome,
     hit_map: HitMapOpt<'_>,
 ) -> bool {
+    let chapter_title = sd_chapter_title(request, sd_library);
     #[cfg(feature = "touch-ui")]
     {
         if request.input_model == app_core::UiInputModel::TouchFirst {
@@ -169,7 +170,7 @@ fn finish_sd_reading_overlay(
         }
         match outcome {
             SdPageOutcome::Plate | SdPageOutcome::TypeRelayoutPlate => {
-                app_render::render_reading_sheet_overlay(fb, request);
+                app_render::render_reading_sheet_overlay(fb, request, chapter_title);
                 if let Some(hit_map) = hit_map {
                     *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
                 }
@@ -177,14 +178,19 @@ fn finish_sd_reading_overlay(
             }
             SdPageOutcome::Page | SdPageOutcome::Error => {
                 if let Some(hit_map) = hit_map {
-                    app_render::render_reading_sheet_overlay_with_hit_map(fb, request, hit_map);
+                    app_render::render_reading_sheet_overlay_with_hit_map(
+                        fb,
+                        request,
+                        chapter_title,
+                        hit_map,
+                    );
                 } else {
-                    app_render::render_reading_sheet_overlay(fb, request);
+                    app_render::render_reading_sheet_overlay(fb, request, chapter_title);
                 }
                 true
             }
             SdPageOutcome::Interrupted => {
-                app_render::render_reading_sheet_overlay(fb, request);
+                app_render::render_reading_sheet_overlay(fb, request, chapter_title);
                 if let Some(hit_map) = hit_map {
                     *hit_map = ui::hit_map::HitMap::EMPTY;
                 }
@@ -194,8 +200,8 @@ fn finish_sd_reading_overlay(
     }
     #[cfg(not(feature = "touch-ui"))]
     {
-        let _ = (sd_library, hit_map);
-        app_render::render_reading_sheet_overlay(fb, request);
+        let _ = hit_map;
+        app_render::render_reading_sheet_overlay(fb, request, chapter_title);
         outcome != SdPageOutcome::Interrupted
     }
 }
@@ -559,9 +565,7 @@ pub fn ui_model<'a>(
             title_len: row.title_len,
             volume: row.volume.as_str(),
             file_name: if row.is_dir { "" } else { row.name.as_str() },
-            // Only the touch Library draws the mark.
-            open: cfg!(feature = "touch-ui")
-                && sd_library.folder_row_is_reading_book(row, request.book_id),
+            open: sd_library.folder_row_is_reading_book(row, request.book_id),
         };
     }
     let (chapter_count, chapters_window_start, chapters_total) =
@@ -575,13 +579,7 @@ pub fn ui_model<'a>(
     // was resolved for -- so a colophon never names another book's chapter.
     // Keyed on source identity (not the loaded book) so it survives boot
     // restore, where the title is read before the book is opened.
-    let chapter_title = if !sd_library.current_chapter_title().is_empty()
-        && sd_library.current_chapter_source() == sd_library.persisted_identity(request.book_id)
-    {
-        sd_library.current_chapter_title()
-    } else {
-        ""
-    };
+    let chapter_title = sd_chapter_title(request, sd_library);
 
     UiRenderModel {
         active_book: UiBook {
@@ -942,13 +940,7 @@ fn sd_reading_hub_model<'a>(
     let fallback = catalog::active_book(request.book_id);
     let (book_title, _) =
         sd_library.active_book_labels(request.book_id, fallback.title, fallback.author);
-    let chapter_title = if !sd_library.current_chapter_title().is_empty()
-        && sd_library.current_chapter_source() == sd_library.persisted_identity(request.book_id)
-    {
-        sd_library.current_chapter_title()
-    } else {
-        ""
-    };
+    let chapter_title = sd_chapter_title(request, sd_library);
     let caps = request.touch_reading_hub;
     let place_pending = caps.place_pending();
     let authoritative_toc = sd_library.toc_total() > 0
@@ -977,6 +969,16 @@ fn sd_reading_hub_model<'a>(
         can_next_chapter: !place_pending && caps.can_next_chapter(),
         place_pending,
         build_percent: request.footer_percent,
+    }
+}
+
+/// The title of the chapter being read, or empty when the store's title
+/// belongs to another book or the chapter has none.
+fn sd_chapter_title(request: RenderRequest, sd_library: &ReaderStore) -> &str {
+    if sd_library.current_chapter_source() == sd_library.persisted_identity(request.book_id) {
+        sd_library.current_chapter_title()
+    } else {
+        ""
     }
 }
 
