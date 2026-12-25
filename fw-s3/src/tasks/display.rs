@@ -85,6 +85,9 @@ pub async fn run(
     static FB: static_cell::StaticCell<Framebuffer> = static_cell::StaticCell::new();
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
+    // PSRAM holds both the planes and the card's TTF and OTF fonts.
+    #[cfg(feature = "font-selftest")]
+    let has_psram = gray_planes.is_some();
     // Reading pages come out in gray only when the frames can hold it.
     if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
         fb.attach_gray(drawn);
@@ -142,7 +145,11 @@ pub async fn run(
     }
 
     #[cfg(feature = "font-selftest")]
-    if let Some(scratch) = storage_task.epub_scratch.as_deref_mut() {
+    if let Some(scratch) = storage_task
+        .epub_scratch
+        .as_deref_mut()
+        .filter(|_| has_psram)
+    {
         crate::font_selftest::run(&mut media, scratch.image_band());
     }
 
