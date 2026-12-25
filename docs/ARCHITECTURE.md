@@ -1053,37 +1053,52 @@ re-anchoring `touch_viewport_start` so `Orientation` stays visible across rotati
 `settings_return_origin = ReturnOrigin::Reading` and opening on the page containing
 `SettingKey::RefreshPolicy` via `touch_settings_page_start_for_key` so landscape skips the
 already-visible typography page while keeping page 1 reachable via `Prev`, and `TO BOOK` returns to
-bare Reading without resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
-or boundary options emit no actionable tap (0-refresh no-ops). When settled, `TouchTypeSheet`
+bare Reading without resurrecting `TouchTypeSheet`), while active, unavailable,
+or boundary options emit no actionable tap (0-refresh no-ops). `TouchTypeSheet`
 partitions its card body with swallow targets, sets `outside_tap = Some(DismissReadingOverlay)`, and
 sets `SwipePolicy::DISMISS_READING_OVERLAY` so tapping the exposed reading page or swiping downward
-dismisses the sheet (while horizontal swipes stay inert), whereas pending relayout clears both
-`outside_tap` and `swipe` (`SwipePolicy::NONE`) and leaves only `CLOSE` active (also retained via
-`HitMap::retain_type_close()`). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
-pointer: Some(new_settings), resolve_place: true }`, saving the departing anchor under the old
-layout before rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
-When `fw-common`'s `app_task` (`dispatch_transition_storage` / `apply_storage_dispatch_outcome`) accepts
-that command for sending or parking, it sets `ReaderState::touch_relayout_pending`
-(`TouchReadingHubCaps::RELAYOUT_PENDING`) and arms the hold and input fence (`TypeRelayoutState`,
-`arm_type_relayout_request`, gated via `type_relayout_work_pending()` / `app_input_lock()`), owning
-rollback on `StorageDispatch::Rejected`, `BookOpenFailed`, `BookOpenUnreadable`, or catalog-invalidating
-`Scanned`. Built-in guide edits update `ReaderState` and render directly without an SD reopen. Before starting an uncached relayout, `fw-s3`'s display task probes
-`storage::book_build::target_layout_cached` read-only as an advisory check (validating section
-metadata and file lengths, not every page anchor inside section bodies): when no dismissal
-intervenes and the subsequent cache load succeeds, cached flips skip the pending plate and settle
-directly in one refresh, whereas uncached rebuilds (or probes whose actual load falls back to
-rebuilding) draw a Close-only pending plate (`"Repaginating book…"` via
-`ui::app_render::draw_type_relayout_notice` above the disabled sheet over the live reading page) as
-refresh 1 and settle in refresh 2 (keeping synchronous SD-card text/image renders honest without
-publishing partial plates). Dismissing the sheet
-before an uncached plate is drawn skips that plate, while dismissing after a cache-hit result frame
-has been queued with the sheet open queues another frame to remove the sheet. During a pending uncached rebuild,
-interrupt-side dismissal latching (`TypeRelayoutTracker`, recording `Close`, physical `Back`, or a
-first capacitive `HomeTap`, swallowing duplicates and ignoring stale `frame_epoch` taps) defers the
-dismissal to completion, and active relayout work adds a `SleepTrigger::Idle` veto in
-`background_work_deferred_by_touch()` alongside active touch contact and pending edge-slide work
-(explicit `Power` sleep is not vetoed by the touch rule and passes through `AppSleepGate`, which delays
-`SleepNow` until the relayout open answers and the final display cycle completes). Hub-origin `ChapterPrev`/`ChapterNext` emits
+dismisses the sheet (while horizontal swipes stay inert).
+
+A choice on the sheet does not lay the book out. For a card book the app holds
+the choice in `ReaderState::type_draft`, and the request carries the drafted settings with
+`TouchReadingHubCaps::TYPE_SAMPLE`, so the sheet shows the choice at once over a
+short sample drawn in place of the page (`ui::app_render::draw_type_sample`, the
+page's own body code with the built-in faces). The storage crate draws a font
+pack's face over that stand-in, as it does for the portrait Settings preview,
+and a failed read puts the stand-in back. A draft that comes back to the type
+the sheet opened with is dropped, and the page returns.
+
+Every way out of the sheet (`CLOSE`, a tap or swipe down on the page, a page
+key, Home, `SETTINGS ->`) applies the draft in one step, so the book is laid out
+once for the last choice and not at all when nothing changed. Power closes the
+sheet the same way and the sleep waits for the new pages. An idle timeout with a
+draft waiting takes the path of a Power press. The built-in guide has no card
+layout to rebuild, so each choice applies to it directly.
+
+On a close that changes the type, `app_core::storage_command_for_transition`
+constructs `OpenBook { previous: Some(old_state), pointer: Some(new_settings),
+resolve_place: true }`, saving the departing anchor under the old layout before
+rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
+When `fw-common`'s `app_task` (`dispatch_transition_storage` /
+`apply_storage_dispatch_outcome`) accepts that command for sending or parking, it
+sets `ReaderState::touch_relayout_pending`
+(`TouchReadingHubCaps::RELAYOUT_PENDING`) and arms the hold and input fence,
+owning rollback on `StorageDispatch::Rejected`, `BookOpenFailed`,
+`BookOpenUnreadable`, or a catalog-invalidating `Scanned`. A rollback lands on the
+page in its old type with no sheet over it. Before the relayout, `fw-s3`'s display
+task probes `storage::book_build::target_layout_cached` read-only as an advisory
+check (validating section metadata and file lengths, not every page anchor inside
+section bodies). A layout already on the card settles in one refresh. Any other
+draws the departed page under a centered note (`"Repaginating book…"` via
+`ui::app_render::draw_type_relayout_notice`) with no touch targets
+(`HitMap::empty_plate`), or the ordinary loading plate once that page is no longer
+resident, and settles in a second refresh. Active relayout work adds a
+`SleepTrigger::Idle` veto in `background_work_deferred_by_touch()` alongside active
+touch contact and pending edge-slide work (explicit `Power` sleep is not vetoed by
+the touch rule and passes through `AppSleepGate`, which delays `SleepNow` until the
+relayout open answers and the final display cycle completes).
+
+Hub-origin `ChapterPrev`/`ChapterNext` emits
 `StorageCommand::JumpChapter` directly (never `ExtendSection`) armed with
 `OpenHoldKind::JumpChapter`, holds the pre-jump hub frame until `Loaded` /
 `BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and

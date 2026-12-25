@@ -148,7 +148,7 @@ fn finish_sd_reading_overlay(
                     }
                     true
                 }
-                SdPageOutcome::Page | SdPageOutcome::TypeRelayoutPlate => {
+                SdPageOutcome::Page => {
                     let hub = sd_reading_hub_model(request, sd_library);
                     if let Some(hit_map) = hit_map {
                         app_render::render_reading_overlay_with_model_and_hit_map(
@@ -168,7 +168,7 @@ fn finish_sd_reading_overlay(
             };
         }
         match outcome {
-            SdPageOutcome::Plate | SdPageOutcome::TypeRelayoutPlate => {
+            SdPageOutcome::Plate => {
                 app_render::render_reading_sheet_overlay(fb, request);
                 if let Some(hit_map) = hit_map {
                     *hit_map = ui::hit_map::HitMap::empty_plate(request.orientation, request.view);
@@ -216,22 +216,42 @@ pub fn page_can_be_staged(request: RenderRequest, sd_library: &ReaderStore) -> b
         && !reader_page_has_images(request, sd_library)
 }
 
+/// Whether `request` shows the sample of a type choice above the Type sheet
+/// in place of the book's page.
+fn shows_type_sample(request: RenderRequest) -> bool {
+    #[cfg(feature = "touch-ui")]
+    {
+        request.view == AppView::Reading
+            && request.input_model == app_core::UiInputModel::TouchFirst
+            && request.reading_overlay.is_touch_type_sheet()
+            && request.touch_reading_hub.type_sample()
+    }
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        let _ = request;
+        false
+    }
+}
+
 /// Whether `request` renders in a custom font read from the SD card.
 pub fn custom_face_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     request.view == AppView::Reading
+        && !shows_type_sample(request)
         && request.font_family == FontFamily::Custom
         && sd_library.custom_font_available()
 }
 
-/// Whether `request` previews the SD-card custom typeface in portrait
-/// BezelKeys Settings.
+/// Whether `request` previews the SD-card custom typeface, in portrait
+/// BezelKeys Settings or in the sample above the Type sheet.
 pub fn settings_custom_preview_on_card(request: RenderRequest, sd_library: &ReaderStore) -> bool {
     #[cfg(feature = "touch-ui")]
-    if request.input_model == app_core::UiInputModel::TouchFirst {
-        return false;
-    }
-    request.view == AppView::Settings
-        && app_core::is_portrait(request.orientation)
+    let shows_settings_preview = request.input_model != app_core::UiInputModel::TouchFirst;
+    #[cfg(not(feature = "touch-ui"))]
+    let shows_settings_preview = true;
+    let shows_settings_preview = shows_settings_preview
+        && request.view == AppView::Settings
+        && app_core::is_portrait(request.orientation);
+    (shows_settings_preview || shows_type_sample(request))
         && request.font_family == FontFamily::Custom
         && !display::font::builtin_custom_available()
         && request.font_pack < sd_library.font_pack_count()
@@ -267,6 +287,7 @@ fn resident_image_page(
     sd_library: &ReaderStore,
 ) -> Option<proto::cache::PageRecord> {
     (request.view == AppView::Reading
+        && !shows_type_sample(request)
         && ReaderSource::from_book_id(request.book_id).is_sd()
         && request.image_mode == app_core::ImageMode::Display
         && sd_library.book_has_images()
@@ -447,9 +468,9 @@ where
     finish_sd_reading_overlay(fb, request, sd_library, outcome, hit_map)
 }
 
-/// Replace the portrait Settings preview area with the SD `CUSTOM.FNT` face
-/// when available, restoring the built-in fallback if drawing fails after
-/// clearing the preview region.
+/// Replace the portrait Settings preview or the Type sheet's sample with the
+/// SD pack's face when available, restoring the built-in fallback if drawing
+/// fails after clearing the preview region.
 pub fn overlay_settings_custom_preview_from_root<
     D,
     T,
@@ -470,13 +491,32 @@ pub fn overlay_settings_custom_preview_from_root<
     if !settings_custom_preview_on_card(request, sd_library) {
         return;
     }
+    fb.set_frame(app_render::fb_frame(request.orientation));
+    #[cfg(feature = "touch-ui")]
+    if shows_type_sample(request) {
+        let bounds = app_render::type_sample_bounds(request);
+        if crate::custom_font::draw_settings_preview(
+            root,
+            fb,
+            sd_library,
+            font_metrics,
+            font_glyphs,
+            request.type_settings(),
+            bounds,
+            app_render::TYPE_SAMPLE_TEXT,
+        ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
+        {
+            ui::render::clear_settings_preview_area(fb, bounds);
+            app_render::draw_type_sample(fb, request);
+        }
+        return;
+    }
     let Some(bounds) = ui::render::settings_preview_bounds(
         app_render::ui_orientation(request.orientation),
         request.frontlight_available,
     ) else {
         return;
     };
-    fb.set_frame(app_render::fb_frame(request.orientation));
     let settings = ui::render::settings_preview_type(request);
     if crate::custom_font::draw_settings_preview(
         root,
@@ -486,6 +526,7 @@ pub fn overlay_settings_custom_preview_from_root<
         font_glyphs,
         settings,
         bounds,
+        ui::render::SETTINGS_PREVIEW_TEXT,
     ) == crate::custom_font::CustomPreviewOutcome::FailedAfterClear
     {
         ui::render::clear_settings_preview_area(fb, bounds);
@@ -983,8 +1024,6 @@ fn sd_reading_hub_model<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SdPageOutcome {
     Plate,
-    #[cfg(feature = "touch-ui")]
-    TypeRelayoutPlate,
     Error,
     Page,
     Interrupted,
@@ -1021,6 +1060,9 @@ fn reader_shows_terminal_error(request: RenderRequest, sd_library: &ReaderStore)
 /// the store does not yet hold it as the request wants it, and a render of
 /// the page follows once it does.
 fn loading_plate_due(request: RenderRequest, sd_library: &ReaderStore) -> bool {
+    if shows_type_sample(request) {
+        return false;
+    }
     #[cfg(feature = "touch-ui")]
     if reader_shows_terminal_error(request, sd_library) {
         return false;
@@ -1070,8 +1112,12 @@ fn draw_sd_reader_page_with(
     body: impl FnOnce(&mut Framebuffer, proto::cache::PageRecord) -> bool,
 ) -> SdPageOutcome {
     #[cfg(feature = "touch-ui")]
+    if shows_type_sample(request) {
+        app_render::draw_type_sample(fb, request);
+        return SdPageOutcome::Page;
+    }
+    #[cfg(feature = "touch-ui")]
     if request.input_model == app_core::UiInputModel::TouchFirst
-        && request.reading_overlay.is_touch_type_sheet()
         && request.touch_reading_hub.relayout_pending()
     {
         if sd_library.loaded_reader_handle() == ReaderStore::selected_book_index(request.book_id)
@@ -1085,13 +1131,12 @@ fn draw_sd_reader_page_with(
                 return SdPageOutcome::Interrupted;
             }
             draw_reader_footer(fb, request, sd_library, page_count);
+            app_render::draw_type_relayout_notice(fb);
         } else {
-            // No safe departed page to preview. Keep the request's pending
-            // sheet and Close-only map over a truthful loading background.
+            // The departed page is gone, so this is an ordinary loading plate.
             draw_sd_reader_loading(fb, request, sd_library);
         }
-        app_render::draw_type_relayout_notice(fb, request.orientation);
-        return SdPageOutcome::TypeRelayoutPlate;
+        return SdPageOutcome::Plate;
     }
     if loading_plate_due(request, sd_library) {
         draw_sd_reader_loading(fb, request, sd_library);
@@ -1459,10 +1504,8 @@ pub fn open_loading_plate_request(
 pub enum OpenPlate {
     None,
     BookOpen(RenderRequest),
-    TypeRelayout {
-        request: RenderRequest,
-        request_id: u32,
-    },
+    /// The page the reader left, under a note that the book is laid out again.
+    TypeRelayout(RenderRequest),
 }
 
 #[cfg(feature = "touch-ui")]
@@ -1471,10 +1514,8 @@ pub fn open_loading_plate_request_for_touch_display(
     card: &mut impl crate::card::Card,
     sd_library: &ReaderStore,
     refresh_planner: &RefreshPlanner,
-    relayout_dismissed: bool,
 ) -> OpenPlate {
     if let StorageCommand::OpenBook {
-        request_id,
         book_id,
         index,
         catalog_epoch,
@@ -1486,6 +1527,8 @@ pub fn open_loading_plate_request_for_touch_display(
     } = *command
     {
         if let Some(last) = refresh_planner.last_request() {
+            // The sheet closes as the open is sent, and the page that follows
+            // waits for the open, so the panel still shows the sheet.
             let is_type_relayout = last.input_model == app_core::UiInputModel::TouchFirst
                 && last.view == AppView::Reading
                 && last.reading_overlay.is_touch_type_sheet()
@@ -1493,9 +1536,8 @@ pub fn open_loading_plate_request_for_touch_display(
                 && ReaderSource::from_book_id(book_id).is_sd()
                 && catalog_epoch.is_none_or(|named| named == sd_library.catalog_epoch());
             if is_type_relayout {
-                if relayout_dismissed
-                    || (sd_library.type_settings() == type_settings
-                        && sd_library.portrait() == portrait)
+                if (sd_library.type_settings() == type_settings
+                    && sd_library.portrait() == portrait)
                     || crate::book_build::target_layout_cached(
                         card,
                         sd_library
@@ -1508,23 +1550,22 @@ pub fn open_loading_plate_request_for_touch_display(
                 {
                     return OpenPlate::None;
                 }
-                return OpenPlate::TypeRelayout {
-                    request: RenderRequest {
-                        font_size: type_settings.size,
-                        line_spacing: type_settings.spacing,
-                        font_weight: type_settings.weight,
-                        font_family: type_settings.family,
-                        alignment: type_settings.alignment,
-                        margins: type_settings.margins,
-                        reading_overlay: app_core::ReadingOverlay::TouchTypeSheet,
-                        touch_reading_hub: last
-                            .touch_reading_hub
-                            .with_relayout_pending(true)
-                            .with_book_unreadable(false),
-                        ..last
-                    },
-                    request_id,
-                };
+                return OpenPlate::TypeRelayout(RenderRequest {
+                    font_size: type_settings.size,
+                    line_spacing: type_settings.spacing,
+                    font_weight: type_settings.weight,
+                    font_family: type_settings.family,
+                    alignment: type_settings.alignment,
+                    margins: type_settings.margins,
+                    font_pack: type_settings.pack,
+                    reading_overlay: app_core::ReadingOverlay::None,
+                    touch_reading_hub: last
+                        .touch_reading_hub
+                        .with_type_sample(false)
+                        .with_relayout_pending(true)
+                        .with_book_unreadable(false),
+                    ..last
+                });
             }
         }
     }
@@ -1535,7 +1576,7 @@ pub fn open_loading_plate_request_for_touch_display(
 }
 
 /// Whether the active departed section in RAM reads a custom font or image from
-/// card when drawing a pending [`OpenPlate::TypeRelayout`] preview.
+/// card when drawing an [`OpenPlate::TypeRelayout`] page.
 #[cfg(feature = "touch-ui")]
 pub fn pending_type_plate_reads_card(
     request: RenderRequest,
@@ -1550,6 +1591,7 @@ pub fn pending_type_plate_reads_card(
         font_family: loaded_settings.family,
         alignment: loaded_settings.alignment,
         margins: loaded_settings.margins,
+        font_pack: loaded_settings.pack,
         ..request
     };
     (

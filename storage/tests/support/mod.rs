@@ -1598,6 +1598,33 @@ impl Device {
         self.settle();
     }
 
+    /// Pick `choice` on the Type sheet, opening the sheet over the page when
+    /// it is closed, and close it, which lays the book out again.
+    #[cfg(feature = "touch-ui")]
+    pub fn choose_type(&mut self, choice: app_core::touch::UiAction) {
+        self.sample_type(choice);
+        self.touch(app_core::touch::UiAction::DismissReadingOverlay);
+    }
+
+    /// [`Device::choose_type`], leaving the storage task's work queued.
+    #[cfg(feature = "touch-ui")]
+    pub fn choose_type_only(&mut self, choice: app_core::touch::UiAction) {
+        self.sample_type(choice);
+        self.touch_only(app_core::touch::UiAction::DismissReadingOverlay);
+    }
+
+    /// Pick `choice` on the Type sheet and leave the sheet open.
+    #[cfg(feature = "touch-ui")]
+    pub fn sample_type(&mut self, choice: app_core::touch::UiAction) {
+        use app_core::{touch::UiAction, ReadingOverlay};
+        for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            if self.app.reading_overlay != ReadingOverlay::TouchTypeSheet {
+                self.touch(UiAction::OpenReadingOverlay(overlay));
+            }
+        }
+        self.touch(choice);
+    }
+
     /// Dispatch a touch UI action and queue what it owes, running nothing.
     #[cfg(feature = "touch-ui")]
     pub fn touch_only(&mut self, action: app_core::touch::UiAction) {

@@ -420,11 +420,9 @@ pub enum CustomPreviewOutcome {
     FailedAfterClear,
 }
 
-/// Draw the portrait BezelKeys Settings preview paragraph using the SD
-/// pack `settings.pack` inside `bounds`, leaving `fb` untouched (`NotDrawn`) if
-/// the pack cannot be opened or returning `FailedAfterClear` if I/O fails
-/// or the preview would be illegible, so the caller can restore the built-in
-/// fallback.
+/// Draw `text` in the font pack `settings.pack` inside `bounds`. `NotDrawn`
+/// leaves `fb` untouched, and after `FailedAfterClear` the caller restores
+/// the built-in face.
 // Keep the pack's file state out of the caller's stack frame.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -442,6 +440,7 @@ pub fn draw_settings_preview<
     glyphs: &mut GlyphCache,
     settings: TypeSettings,
     bounds: ui::render::SettingsPreviewBounds,
+    text: &str,
 ) -> CustomPreviewOutcome
 where
     D: embedded_sdmmc::BlockDevice,
@@ -481,7 +480,6 @@ where
     };
     ui::render::clear_settings_preview_area(fb, bounds);
 
-    let text = ui::render::SETTINGS_PREVIEW_TEXT;
     let advance = ui::reading::line_advance(settings, TextRole::Body);
     let descent = (i16::from(face.line_height).saturating_sub(i16::from(face.baseline))).max(8);
     let ascent = i16::from(face.baseline);

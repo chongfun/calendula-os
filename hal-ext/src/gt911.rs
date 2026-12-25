@@ -55,6 +55,8 @@ enum HomeKeyPhase {
 pub struct HomeKeyTracker {
     window_ms: u32,
     phase: HomeKeyPhase,
+    /// The current press gives no single tap.
+    ignored: bool,
 }
 
 impl Default for HomeKeyTracker {
@@ -72,6 +74,7 @@ impl HomeKeyTracker {
         Self {
             window_ms,
             phase: HomeKeyPhase::Idle,
+            ignored: false,
         }
     }
 
@@ -90,11 +93,6 @@ impl HomeKeyTracker {
             )
     }
 
-    /// Whether the current press starts a new single/double-tap sequence.
-    pub const fn is_first_press(&self) -> bool {
-        matches!(self.phase, HomeKeyPhase::FirstDown)
-    }
-
     /// Whether the capacitive Home key is currently held down (`FirstDown` or
     /// `SecondDown`) and has not yet resolved.
     pub const fn is_pressed(&self) -> bool {
@@ -104,12 +102,31 @@ impl HomeKeyTracker {
         )
     }
 
+    /// Drops the single tap of the press that just began. A tap is known only
+    /// after `window_ms`, and may then meet another page than the one pressed.
+    /// A double tap still counts.
+    pub const fn ignore_press(&mut self) {
+        if matches!(self.phase, HomeKeyPhase::FirstDown) {
+            self.ignored = true;
+        }
+    }
+
+    /// What a press that turned out to be a single tap gives.
+    const fn single_tap(&self) -> HomeKeyEvent {
+        if self.ignored {
+            HomeKeyEvent::None
+        } else {
+            HomeKeyEvent::SingleTap
+        }
+    }
+
     /// Updates state from a sampled `pressed` reading at `now_ms`.
     pub const fn update(&mut self, pressed: bool, now_ms: u32) -> HomeKeyEvent {
         match self.phase {
             HomeKeyPhase::Idle => {
                 if pressed {
                     self.phase = HomeKeyPhase::FirstDown;
+                    self.ignored = false;
                 }
                 HomeKeyEvent::None
             }
@@ -125,15 +142,17 @@ impl HomeKeyTracker {
                 let is_expired = Self::expired(now_ms, expires_at_ms);
                 if pressed {
                     if is_expired {
+                        let tap = self.single_tap();
                         self.phase = HomeKeyPhase::FirstDown;
-                        HomeKeyEvent::SingleTap
+                        self.ignored = false;
+                        tap
                     } else {
                         self.phase = HomeKeyPhase::SecondDown;
                         HomeKeyEvent::None
                     }
                 } else if is_expired {
                     self.phase = HomeKeyPhase::Idle;
-                    HomeKeyEvent::SingleTap
+                    self.single_tap()
                 } else {
                     HomeKeyEvent::None
                 }
@@ -156,7 +175,7 @@ impl HomeKeyTracker {
             HomeKeyPhase::WaitingSecond { expires_at_ms } => {
                 if Self::expired(now_ms, expires_at_ms) {
                     self.phase = HomeKeyPhase::Idle;
-                    HomeKeyEvent::SingleTap
+                    self.single_tap()
                 } else {
                     HomeKeyEvent::None
                 }
@@ -171,7 +190,7 @@ impl HomeKeyTracker {
     pub const fn flush_pending(&mut self) -> bool {
         if matches!(self.phase, HomeKeyPhase::WaitingSecond { .. }) {
             self.phase = HomeKeyPhase::Idle;
-            true
+            !self.ignored
         } else {
             false
         }
@@ -743,6 +762,44 @@ mod tests {
         assert!(!key.is_pressed());
         assert_eq!(key.tick(1800), HomeKeyEvent::SingleTap);
         assert!(!key.is_pressed());
+    }
+
+    /// The page can change between a press and the moment its tap is known.
+    #[test]
+    fn an_ignored_home_press_gives_no_single_tap() {
+        let press = |key: &mut HomeKeyTracker, at, ignored| {
+            let event = key.update(true, at);
+            if ignored {
+                key.ignore_press();
+            }
+            assert_eq!(key.update(false, at + 40), HomeKeyEvent::None);
+            event
+        };
+
+        // However the wait ends, and only for that press.
+        let mut key = HomeKeyTracker::with_window_ms(350);
+        press(&mut key, 0, true);
+        assert_eq!(key.tick(390), HomeKeyEvent::None);
+        press(&mut key, 1000, true);
+        assert_eq!(key.update(false, 1390), HomeKeyEvent::None);
+        press(&mut key, 2000, true);
+        assert!(!key.flush_pending());
+        press(&mut key, 3000, false);
+        assert_eq!(key.tick(3390), HomeKeyEvent::SingleTap);
+
+        // A press that ends the wait of the one before it.
+        press(&mut key, 4000, false);
+        assert_eq!(press(&mut key, 4400, true), HomeKeyEvent::SingleTap);
+        assert_eq!(press(&mut key, 4800, false), HomeKeyEvent::None);
+        assert_eq!(key.tick(5190), HomeKeyEvent::SingleTap);
+
+        // A double tap still counts.
+        press(&mut key, 6000, true);
+        assert_eq!(key.update(true, 6100), HomeKeyEvent::None);
+        key.ignore_press();
+        assert_eq!(key.update(false, 6140), HomeKeyEvent::DoubleTap);
+        press(&mut key, 7000, false);
+        assert_eq!(key.tick(7390), HomeKeyEvent::SingleTap);
     }
 
     #[test]
