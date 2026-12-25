@@ -213,14 +213,33 @@ does nothing, rather than quietly running the default under the wrong name.
 | `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
 | `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
 
-A `deep-sleep` build logs one `bench: sticky sleep` line per boot, once the first
-frame is drawn. It has the cycle, the reset and wake reasons, the first refresh,
-whether PSRAM started and how many starts it left unfinished. `holds_ok` means
-the boot found the holds that sleep sets and nothing else, and that every pad
-reads its level afterward. The first bad boot ends the run with
-`result=cycle-failed`. The count restarts at any boot that is not a wake. The
-console is a UART bridge, so the port stays open while the chip sleeps, and
-`esptool` can reach it at any time.
+A `deep-sleep` build judges every boot once it has tried its first refresh:
+
+```
+bench: sticky sleep result=ok cycle=3/10 verdict=Going reset=Some(CoreDeepSleep) wake=...
+bench: sticky slept ms=20480 wrong_level=0x0 held_reads_wrong=0x0
+bench: sticky boot holds_ok=true psram_ready=true psram_unfinished=0 first_refresh=Some(Full) first_refresh_ms=1893
+```
+
+A wake passes if the timer caused it after 15 to 30 s on the RTC, every held pad
+read its level as the sleep began (`wrong_level`), and the boot found the holds
+that sleep sets and nothing else (`holds_ok`). PSRAM has to start, with no
+unfinished start before it, and the first refresh has to be a full one that
+worked. `held_reads_wrong` is only logged. It lists the held pads that read
+another level before the boot lifted the holds, and nobody knows yet whether a
+held pad can be read at all. The first boot after a power-on has no
+`sticky slept` line.
+
+`verdict` is the state of the run. The first bad boot fails it with the reason,
+and any reset that is not a wake also counts as one, as `Reset(code)`. The run
+then ends with `result=cycle-failed` and stays awake, and so does a run that
+reached ten sleeps. A verdict lasts until a power-on or an EN reset, such as the
+one `esptool` ends with, so later wakes report it again.
+
+Expect about 30 s per cycle, 20 of them asleep, and five minutes for the whole
+run. A console that is silent for a minute means that the reader did not wake or
+hung on the way into sleep. The console is a UART bridge, so the port stays open
+while the chip sleeps, and `esptool` can reach it at any time.
 
 On the reTerminal Sticky, a `storage-cache` build also times the card itself
 while the first frame is drawn. It logs one `bench: sticky card` line for each

@@ -109,6 +109,11 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     deadline = Instant::now() + Duration::from_millis(250);
                     continue;
                 }
+                #[cfg(feature = "bench-selftest")]
+                if fw_common::bench_selftest::sleep_run_is_over() {
+                    deadline = Instant::now() + idle;
+                    continue;
+                }
                 if wake_would_leave_slot(&mut refusal_logged) {
                     deadline = Instant::now() + idle;
                     continue;

@@ -171,11 +171,13 @@ impl StickyMedia {
         let ran = self
             .panel_mut()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
-            .await?;
+            .await;
         #[cfg(feature = "bench-selftest")]
         if let Some(psram_ready) = self.sleep_bench_due.take() {
-            super::sleep_bench::report(ran, started.elapsed().as_millis(), psram_ready);
+            let first = ran.as_ref().ok().copied();
+            super::sleep_bench::report(first, started.elapsed().as_millis(), psram_ready);
         }
+        let ran = ran?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
             let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;
