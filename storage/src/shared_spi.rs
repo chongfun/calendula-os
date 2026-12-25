@@ -69,6 +69,11 @@ impl SlotWatch {
                 .store((seated + 1).min(Self::SEATED_POLLS), Ordering::Relaxed);
             return;
         }
+        // A card that is still going in starts its count again. A seated one
+        // stays seated until the slot is empty, so a bounce does not unseat it.
+        if self.seated_polls.load(Ordering::Relaxed) < Self::SEATED_POLLS {
+            self.seated_polls.store(0, Ordering::Relaxed);
+        }
         let empty = self.empty_polls.load(Ordering::Relaxed);
         if empty == Self::EMPTY_POLLS {
             return;
@@ -182,12 +187,36 @@ impl<B: SharedSpi> SharedBus<B> {
         if self.was_emptied() {
             self.forget_card();
         }
-        let is_new = self.identified.is_none() && !self.refused;
-        if is_new && self.board.card_present() && self.board.slot_watch().card_is_seated() {
+        if self.new_card_is_seated() {
             // A failure is logged and remembered, and the refresh goes on.
             let _ = self.acquire_device();
             self.release_device();
         }
+    }
+
+    /// Whether a card that no session has met is all the way in.
+    fn new_card_is_seated(&self) -> bool {
+        let is_new = self.identified.is_none() && !self.refused;
+        is_new && self.board.card_present() && self.board.slot_watch().card_is_seated()
+    }
+
+    /// Identify a card that took the place of this session's card, before the
+    /// panel gets the bus. The session stays over, because its files were the
+    /// other card's.
+    fn identify_swapped_card(&mut self) {
+        if self.card_answers() || !self.new_card_is_seated() {
+            return;
+        }
+        self.removed = false;
+        self.board.deselect_card();
+        self.board.set_clock(IDENTIFY_HZ);
+        if self.clock_idle::<WAKE_BYTES>().is_ok() {
+            // A failure is logged and remembered, and the repaint goes on.
+            self.identified = self.identify().ok();
+            // As after a session, the card lets go of its data line.
+            let _ = self.clock_idle::<IDLE_BYTES>();
+        }
+        self.removed = true;
     }
 
     /// Whether the slot has been empty since the last call.
@@ -215,10 +244,13 @@ impl<B: SharedSpi> SharedBus<B> {
 
     /// Whether the card may be sent anything in this session.
     fn card_answers(&mut self) -> bool {
-        if !self.removed && (self.was_emptied() || self.slot_is_empty()) {
-            self.removed = true;
+        // The watch is read even after the session's card left, because a card
+        // that a loan identified since can leave as well.
+        if self.was_emptied() || (!self.removed && self.slot_is_empty()) {
             self.forget_card();
-            slog!("sd: card removed during a session");
+            if !core::mem::replace(&mut self.removed, true) {
+                slog!("sd: card removed during a session");
+            }
         }
         !self.removed
     }
@@ -362,9 +394,11 @@ pub struct SpiCard<'a, B: SharedSpi> {
 
 impl<B: SharedSpi> SpiCard<'_, B> {
     /// Hand the panel the bus between card operations. The card is deselected
-    /// and the clock is the panel's until `f` returns.
+    /// and the clock is the panel's until `f` returns. A card swapped in during
+    /// the session is identified first, as one is before any other refresh.
     pub fn lend_panel<R>(&mut self, f: impl FnOnce(&mut B) -> R) -> R {
         self.card.spi(|spi| {
+            spi.bus.identify_swapped_card();
             let board = &mut spi.bus.board;
             board.deselect_card();
             board.set_clock(B::PANEL_HZ);
@@ -383,12 +417,13 @@ impl<B: SharedSpi> SpiCard<'_, B> {
     fn checked<T>(&self, result: Result<T, SdCardError>) -> Result<T, SdCardError> {
         result.map_err(|error| {
             self.card.spi(|spi| {
-                spi.bus.identified = None;
+                // The bus forgot this session's card when it left. The failure
+                // sent nothing, so a card that a later loan identified stays known.
                 if spi.bus.removed {
-                    SdCardError::CardNotFound
-                } else {
-                    error
+                    return SdCardError::CardNotFound;
                 }
+                spi.bus.identified = None;
+                error
             })
         })
     }
@@ -569,6 +604,31 @@ mod tests {
             watch.note(true);
             assert!(watch.card_is_seated());
         }
+    }
+
+    #[test]
+    fn a_gap_while_a_card_goes_in_starts_the_count_again() {
+        let watch = SlotWatch::new();
+        watch.note(false);
+        watch.note(false);
+        for _ in 1..SlotWatch::SEATED_POLLS {
+            watch.note(true);
+        }
+        // One empty poll is not a removal, but the switch has not settled.
+        watch.note(false);
+        watch.note(true);
+        assert_eq!(watch.times_emptied(), 1);
+        assert!(!watch.card_is_seated());
+        for _ in 2..SlotWatch::SEATED_POLLS {
+            watch.note(true);
+        }
+        assert!(!watch.card_is_seated());
+        watch.note(true);
+        assert!(watch.card_is_seated());
+
+        // Seated, it stays so through a bounce.
+        watch.note(false);
+        assert!(watch.card_is_seated());
     }
 
     /// Answers each byte with its bitwise complement.

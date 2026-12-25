@@ -271,6 +271,8 @@ of four parts, in this order, and stops at the first part that fails:
 - `init=` has the card's type, size, identification time and the bus clocks.
 - `raw=` has read rates over 256 KB, one block and eight blocks per command.
 - `loans=` covers four panel refreshes, each between two reads of one session.
+  It fails with `NoRefresh` when the panel was sent nothing, as on a unit whose
+  controller boot could not name.
 - `file=` has write and read rates over a 256 KB file.
 
 Only `file=` needs a FAT volume, and only it writes to the card. It picks the
