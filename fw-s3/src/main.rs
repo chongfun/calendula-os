@@ -29,7 +29,10 @@ pub mod bench_selftest;
 mod board;
 mod display_flush;
 mod epd_probe;
+#[cfg(feature = "font-selftest")]
+mod font_selftest;
 mod frontlight;
+mod heap;
 mod hw_sha;
 mod input;
 mod mmu;
@@ -118,7 +121,12 @@ async fn main(spawner: Spawner) {
         esp_hal::system::software_reset();
     }
 
-    let gray_planes = psram::start(early.psram, early.timg1).and_then(psram::gray_planes);
+    let gray_planes = psram::start(early.psram, early.timg1)
+        .and_then(psram::gray_planes)
+        .map(|(planes, rest)| {
+            heap::start_reading(rest);
+            planes
+        });
 
     let reset = reset_reason(Cpu::ProCpu);
     let wake = wakeup_cause();

@@ -85,9 +85,10 @@ flowchart TD
 
 ## Rules
 
-- `#![no_std]`, no heap allocation in the reading path. The one
-  exception is the Wi-Fi sync session, which donates loaned buffers to
-  esp-alloc and ends in a reset (see "Wi-Fi sync session").
+- `#![no_std]`, no heap in internal RAM while reading. The Wi-Fi sync session
+  donates loaned buffers to esp-alloc and ends in a reset (see "Wi-Fi sync
+  session"). Boards with PSRAM keep card fonts in a heap there (see "Outline
+  fonts").
 - Two framebuffer allocations: active drawing buffer in main DRAM, previous-frame
   buffer in DRAM2. Each is 48,000 pixel bytes on X4 (800×480) or 52,272 on X3
   (792×528), 1 bpp.
@@ -131,8 +132,9 @@ ui/        shared shell rendering plus ui::reading, the reader page-plan seam
            (page bounds, ink measurement, wrapping) used by fw and host tools
 proto/     bounded book/storage/text/cache models, ZIP/EPUB/XHTML parser
            pieces, and chip-aware OTA validation (proto::ota)
-outline-font/ letters, widths and kerning from a TTF or OTF file. It needs an
-           allocator, so it stays out of fw-c3, and no firmware links it yet
+outline-font/ letters, widths and kerning from a TTF or OTF file, and the shelf
+           that holds loaded files. It needs an allocator, so it stays out of
+           fw-c3
 tools/emulator/ host-side development emulator and scenario runner
 tools/cargo.sh  Cargo wrapper on the rust-toolchain.toml pin
 tools/cargo-c3.sh C3 target and memory policy for firmware builds/checks
@@ -2704,9 +2706,10 @@ refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 ### Outline fonts
 
 `outline-font` draws letters from a TTF or OTF file in the same three tones and
-the same packed format as the gray faces. It is the first piece of card fonts in
-gray (#538), for boards with PSRAM. Font packs stay 1-bit. Nothing in the
-firmware uses the crate yet, and the reading path still has no heap.
+the same packed format as the gray faces. `storage::outline_fonts` finds the
+files on the card and loads them, on boards with PSRAM (#538). Font packs stay
+1-bit. Settings does not list these fonts yet and pages do not use them. Only the
+`font-selftest` build of `fw-s3` loads them.
 
 - The outlines and the auto-hinter come from `skrifa`. The crate's own rasterizer
   counts coverage in whole numbers as FreeType does, because hinted stems often
@@ -2720,6 +2723,20 @@ firmware uses the crate yet, and the reading path still has no heap.
 - An open size keeps under 8 KB of heap. A damaged file can ask for about 2 MB
   for a moment, and running out of memory resets the reader, so the heap needs
   that much spare. The `Workspace` keeps up to 850 KB of it until it is dropped.
+
+Each folder in `/READER/FONTS` is a family, named after the folder. The weight,
+slant and identity of a file come from its tables, so file names do not matter. A
+style the family lacks uses the closest one, slant first, and a variable font is
+drawn at the weight itself.
+
+`Shelf` holds up to 5 MB of files at once and drops the one used longest ago. A
+larger file is refused. Letters are kept apart from the files, 256 KB for each of
+four styles, so a page whose letters are all there reads nothing.
+
+PSRAM is 8 MB. The two gray planes take 96 KB, and the rest is a heap that
+`fw_s3::heap` keeps apart from the wireless session's. Once a session starts, Rust
+code allocates from the session's heap only. The radio library asks for that heap
+by name. PSRAM loses its contents in deep sleep.
 
 `outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
 `outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a
@@ -2994,6 +3011,8 @@ fw_s3::log                 `bench_log!` telemetry macro gated on `serial-log`
 fw_s3::bench_selftest      thin S3 wrapper over fw_common::bench_selftest (`bench-selftest` feature)
 fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + storage::card::Card + uploads
 fw_s3::views               thin S3 wrapper over storage::views (`HitMap`-populated renders and SD reader frames)
+fw_s3::heap                the PSRAM heap for card fonts, and the switch to the session's
+fw_s3::font_selftest       loads every card font at boot (`font-selftest` feature)
 fw_s3::sync_mem            one-way Wi-Fi heap loan and .dram2_prev_fb slot
 fw_s3::mmu                 ESP32-S3 MMU lookup for validating mapped OTA slots
 fw_s3::ota_update          FWUPDX4P.BIN SD updater using slot-0 anchor / slot-1 update policy

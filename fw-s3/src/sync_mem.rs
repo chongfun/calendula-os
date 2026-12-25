@@ -83,6 +83,7 @@ pub fn donate_heap(heap_a: RawRegion, heap_b: RawRegion, heap_c: RawRegion) {
             ));
         }
     }
+    crate::heap::start_wireless();
 }
 
 #[allow(unsafe_code)]

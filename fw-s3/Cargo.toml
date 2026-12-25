@@ -17,6 +17,9 @@ bench-selftest = ["serial-log", "fw-common/bench-selftest", "upload-store/bench-
 # Temporary on-device validation of the flash + otadata path without an SD card.
 # Never enabled in a release build.
 ota-selftest = []
+# Loads every TTF and OTF family on the card at boot and logs time, stack and
+# memory. Never enabled in a release build.
+font-selftest = ["storage/outline-fonts"]
 
 [dependencies]
 fw-common = { path = "../fw-common" }
@@ -46,7 +49,7 @@ esp-hal = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fe
 esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", default-features = false, features = ["esp32s3"] }
 esp-rtos = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc"] }
 esp-radio = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "wifi", "unstable"] }
-esp-alloc = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3"] }
+esp-alloc = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", default-features = false, features = ["compat", "esp32s3"] }
 embassy-net = { version = "0.9.1", features = ["proto-ipv4", "tcp", "udp", "dns", "dhcpv4", "medium-ethernet", "multicast"] }
 esp-println = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section"] }
 esp-backtrace = { git = "https://github.com/esp-rs/esp-hal.git", rev = "9a5810bbc4b8fed8cb218200e45d4f6a612b80da", features = ["esp32s3", "println"] }

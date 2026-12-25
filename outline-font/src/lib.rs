@@ -12,13 +12,17 @@
 
 extern crate alloc;
 
+mod header;
 mod kerning;
 mod raster;
+mod shelf;
 
 use alloc::vec::Vec;
 
+pub use header::{closest, Header};
 pub use kerning::{Kerning, Pair};
 use raster::{Bounds, Raster};
+pub use shelf::{Files, Refused, Shelf, Style};
 use skrifa::{
     charmap::Charmap,
     instance::{Location, LocationRef, Size},
@@ -63,9 +67,6 @@ impl<'a> FontFile<'a> {
 
     /// The font at `px` pixels to the em.
     pub fn face(&self, px: u8) -> Option<Face<'_>> {
-        let size = Size::new(f32::from(px));
-        let location = LocationRef::from(&self.location);
-        let outlines = self.font.outline_glyphs();
         let options = HintingOptions {
             engine: Engine::Auto(None),
             target: Target::Smooth {
@@ -74,14 +75,25 @@ impl<'a> FontFile<'a> {
                 preserve_linear_metrics: false,
             },
         };
-        Some(Face {
+        let size = Size::new(f32::from(px));
+        let outlines = self.font.outline_glyphs();
+        let hinting = HintingInstance::new(&outlines, size, &self.location, options).ok()?;
+        Some(self.face_with(px, Hints(hinting)))
+    }
+
+    /// [`Self::face`] without the slow part. `hints` must come from this font
+    /// at the same weight and `px`.
+    pub fn face_with(&self, px: u8, hints: Hints) -> Face<'_> {
+        let size = Size::new(f32::from(px));
+        let location = LocationRef::from(&self.location);
+        Face {
             charmap: self.font.charmap(),
+            outlines: self.font.outline_glyphs(),
             metrics: self.font.glyph_metrics(size, location),
-            hinting: HintingInstance::new(&outlines, size, location, options).ok()?,
-            outlines,
+            hints,
             location,
             size,
-        })
+        }
     }
 
     pub fn kerning(&self) -> Kerning {
@@ -89,12 +101,15 @@ impl<'a> FontFile<'a> {
     }
 }
 
+/// What the hinter works out about a font at one size.
+pub struct Hints(HintingInstance);
+
 /// A font file at one size.
 pub struct Face<'a> {
     charmap: Charmap<'a>,
     outlines: OutlineGlyphCollection<'a>,
     metrics: GlyphMetrics<'a>,
-    hinting: HintingInstance,
+    hints: Hints,
     location: LocationRef<'a>,
     size: Size,
 }
@@ -150,6 +165,10 @@ impl Tone {
 }
 
 impl Face<'_> {
+    pub fn into_hints(self) -> Hints {
+        self.hints
+    }
+
     /// How far the pen moves, in 12.4 fixed-point pixels. `None` when the font
     /// lacks `ch`.
     pub fn advance_fp(&self, ch: char) -> Option<u16> {
@@ -210,7 +229,7 @@ impl Face<'_> {
     fn settings<'s>(&'s self, hinting: Hinting, scratch: &'s mut [u8]) -> DrawSettings<'s> {
         match hinting {
             Hinting::None => DrawSettings::unhinted(self.size, self.location),
-            Hinting::Embedded => DrawSettings::hinted(&self.hinting, false),
+            Hinting::Embedded => DrawSettings::hinted(&self.hints.0, false),
         }
         .with_memory(Some(scratch))
     }
