@@ -2687,7 +2687,8 @@ ask for the auto-hinter. `display/tests/gray_tables.rs` pins the result.
 On an X4 Pro with PSRAM and a UC8279 panel, reading text is drawn in these
 shapes. Each frame there carries a second plane for its gray pixels
 (`display/src/fb/gray_layer.rs`), and drawing white erases gray, so a sheet over
-a page covers it. Menus, pictures, the page footer and card fonts stay 1-bit.
+a page covers it. TTF and OTF fonts from the card are drawn in gray too. Menus,
+pictures, the page footer and font packs stay 1-bit.
 Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 
 `fw_s3::display_flush` picks the refresh from what the two frames hold:
@@ -2708,8 +2709,7 @@ refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 `outline-font` draws letters from a TTF or OTF file in the same three tones and
 the same packed format as the gray faces. `storage::outline_fonts` finds the
 files on the card and loads them, on boards with PSRAM (#538). Font packs stay
-1-bit. Settings does not list these fonts yet and pages do not use them. Only the
-`font-selftest` build of `fw-s3` loads them.
+1-bit.
 
 - The outlines and the auto-hinter come from `skrifa`. The crate's own rasterizer
   counts coverage in whole numbers as FreeType does, because hinted stems often
@@ -2729,6 +2729,31 @@ slant and identity of a file come from its tables, so file names do not matter. 
 style the family lacks uses the closest one, slant first, and a variable font is
 drawn at the weight itself.
 
+A family sits in the reader's list of font packs, after the packs, and the eight
+places cover both. Its identity comes from the fonts in it, in any order, so
+renaming the folder keeps the choice, and adding or removing a font makes it
+another family. Everything under "SD font packs" that goes by identity and place
+holds for families too.
+
+- **Measuring.** When a layout is adopted, `OutlineFonts::measure` works out the
+  widths and kerning of the four styles at its size and weight. It keeps them in
+  PSRAM as the metric and kerning records of a pack, and `LayoutFace` answers for
+  them as an open pack file would. A line is then broken by the same code as for
+  a pack, and a deep EPUB build does no work on the font. This takes 0.5 to 1.5
+  seconds in the emulator, at a wake too, because PSRAM starts out empty.
+- **Drawing.** `prepare_letters` draws the letters a page needs before the page
+  render starts. The render then only places them, with the even spacing of the
+  gray faces. If a letter is not there, the page falls back to Literata as it does
+  when a pack cannot be read. No letters are drawn during a wireless session,
+  whose heap is too small for a font.
+- **Missing characters.** A character that the font or the pack format lacks is
+  measured and drawn as a question mark. Only Latin letters and punctuation are
+  measured by their outline, and the others by how far they move the pen.
+- **Crashes.** `fw_s3::font_guard` marks RTC memory while a font file is worked on.
+  If the reader starts and finds the mark, it leaves the families out until the
+  next start and keeps the saved choice. Otherwise a font that crashes the reader
+  would crash it at every wake.
+
 `Shelf` holds up to 5 MB of files at once and drops the one used longest ago. A
 larger file is refused. Letters are kept apart from the files, 256 KB for each of
 four styles, so a page whose letters are all there reads nothing.
@@ -2738,6 +2763,7 @@ PSRAM is 8 MB. The two gray planes take 96 KB, and the rest is a heap that
 code allocates from the session's heap only. The radio library asks for that heap
 by name. PSRAM loses its contents in deep sleep.
 
+`storage/tests/outline_font_pages.rs` reads a book in a family, on a card image.
 `outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
 `outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a
 release build is a longer search.

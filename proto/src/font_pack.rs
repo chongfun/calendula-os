@@ -170,6 +170,13 @@ impl FontPackFaceRecord {
     }
 }
 
+/// Every codepoint a pack can hold, in the order of its metrics.
+pub fn font_pack_codepoints() -> impl Iterator<Item = u16> {
+    FONT_PACK_RANGES
+        .iter()
+        .flat_map(|&(start, end)| start..=end)
+}
+
 pub fn font_pack_codepoint_index(codepoint: u16) -> Option<usize> {
     let mut offset = 0usize;
     for &(start, end) in FONT_PACK_RANGES {

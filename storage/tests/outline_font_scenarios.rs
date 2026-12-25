@@ -5,7 +5,7 @@ mod support;
 
 use display::font::{FontSize, FontStyle, FontWeight};
 use outline_font::Refused;
-use storage::outline_fonts::{CardFault, OutlineFonts, Want, LOADED_BYTES};
+use storage::outline_fonts::{CardFault, OutlineFonts, Tones, Want, LOADED_BYTES};
 use support::Card;
 
 static TTF: &[u8] = include_bytes!("../../outline-font/fixtures/literata.ttf");
@@ -34,7 +34,7 @@ fn card_with(files: &[(&str, &[u8])]) -> Card {
 }
 
 fn scanned(card: &Card) -> OutlineFonts {
-    let mut fonts = OutlineFonts::new(LOADED_BYTES);
+    let mut fonts = OutlineFonts::new(LOADED_BYTES, Tones::WithGray);
     card.session(|root| fonts.scan(root)).unwrap();
     fonts
 }
@@ -46,9 +46,8 @@ fn prepare(
     want: Want,
     text: &str,
 ) -> Result<(), Refused> {
-    let mut piece = [0; 4096];
     let card = &mut card.for_storage();
-    fonts.prepare(card, family, want, text.chars(), &mut piece, &mut || true)
+    fonts.prepare(card, family, want, text.chars(), &mut || true)
 }
 
 fn names(fonts: &OutlineFonts) -> Vec<&str> {
@@ -112,12 +111,11 @@ fn a_missing_style_uses_the_closest() {
 }
 
 #[test]
-fn a_file_over_the_limit_is_refused() {
+fn a_file_over_the_limit_is_left_out() {
     let card = card_with(&[("Literata/Literata.ttf", TTF)]);
-    let mut fonts = OutlineFonts::new(TTF.len() - 1);
+    let mut fonts = OutlineFonts::new(TTF.len() - 1, Tones::WithGray);
     card.session(|root| fonts.scan(root)).unwrap();
-    let drawn = prepare(&card, &mut fonts, 0, REGULAR, "a");
-    assert_eq!(drawn, Err(Refused::Unusable));
+    assert!(names(&fonts).is_empty());
 }
 
 #[test]
@@ -139,8 +137,47 @@ fn a_card_that_fails_keeps_the_list() {
     let mut failing = card.for_storage();
     failing.refuse_read_in_after_mount(12);
     let text = "a".chars();
-    let failed = fonts.prepare(&mut failing, 0, REGULAR, text, &mut [0; 512], &mut || true);
+    let failed = fonts.prepare(&mut failing, 0, REGULAR, text, &mut || true);
     card.disk.refuse_read_in(None);
     assert_eq!(failed, Err(Refused::Unread));
     prepare(&card, &mut fonts, 0, REGULAR, "a").unwrap();
+}
+
+/// One bad file must not hide the other families at every boot.
+#[test]
+fn a_family_that_cannot_be_read_does_not_hide_the_others() {
+    let card = card_with(&[("Bad/Bad.otf", OTF), ("Good/Good.ttf", TTF)]);
+    // Fail each read in turn on a fresh scan, as a bad sector does at boot.
+    let mut seen = Vec::new();
+    for reads in 0..40 {
+        let mut fonts = OutlineFonts::new(LOADED_BYTES, Tones::WithGray);
+        let scanned = card.session(|root| {
+            card.disk.refuse_read_in(Some(reads));
+            fonts.scan(root)
+        });
+        card.disk.refuse_read_in(None);
+        if scanned.is_err() {
+            seen.push(names(&fonts).join(" "));
+        }
+    }
+    assert!(seen.contains(&"Good".into()), "{seen:?}");
+    assert!(seen.contains(&"Bad".into()), "{seen:?}");
+}
+
+/// Copying a folder again can put its files in another order. The family is
+/// still the same one, so the same font has to be drawn.
+#[test]
+fn the_order_of_the_files_does_not_change_the_font() {
+    // Both are upright and regular.
+    let two: [(&str, &[u8]); 2] = [("Two/A.ttf", TTF), ("Two/B.otf", OTF)];
+    let [there, back] = [[two[0], two[1]], [two[1], two[0]]].map(|files| {
+        let card = card_with(&files);
+        let mut fonts = scanned(&card);
+        prepare(&card, &mut fonts, 0, REGULAR, "abcdefg").unwrap();
+        "abcdefg"
+            .chars()
+            .map(|ch| fonts.letter(0, REGULAR, ch).unwrap().bits.to_vec())
+            .collect::<Vec<_>>()
+    });
+    assert!(there == back);
 }

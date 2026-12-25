@@ -28,6 +28,7 @@ use reader_cache::{
 };
 use static_cell::ConstStaticCell;
 use storage::book_build::{self, ReaderCacheScratch};
+use storage::outline_fonts::{OutlineFonts, Tones, LOADED_BYTES};
 use storage::task::OwedRescan;
 use storage::views::{
     open_loading_plate_request_for_touch_display, rescan_plate_request,
@@ -86,7 +87,6 @@ pub async fn run(
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
     // PSRAM holds both the planes and the card's TTF and OTF fonts.
-    #[cfg(feature = "font-selftest")]
     let has_psram = gray_planes.is_some();
     // Reading pages come out in gray only when the frames can hold it.
     if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
@@ -114,6 +114,7 @@ pub async fn run(
     static FONT_METRICS: ConstStaticCell<storage::custom_font::MetricCache> =
         ConstStaticCell::new(storage::custom_font::MetricCache::new());
     let font_metrics = FONT_METRICS.take();
+    font_metrics.use_outline_fonts(card_fonts(has_psram, fb.can_hold_gray()));
     // Glyph bitmaps read for one page are still held for the next.
     static FONT_GLYPHS: ConstStaticCell<storage::custom_font::GlyphCache> =
         ConstStaticCell::new(storage::custom_font::GlyphCache::new());
@@ -145,12 +146,8 @@ pub async fn run(
     }
 
     #[cfg(feature = "font-selftest")]
-    if let Some(scratch) = storage_task
-        .epub_scratch
-        .as_deref_mut()
-        .filter(|_| has_psram)
-    {
-        crate::font_selftest::run(&mut media, scratch.image_band());
+    if has_psram {
+        crate::font_selftest::run(&mut media);
     }
 
     let mut held_restore = HeldSleepRestore::new();
@@ -281,7 +278,14 @@ pub async fn run(
                             waker: own_waker().await,
                         };
                         media.with_reporting_card(&mut painter, |card| {
-                            storage_task.rescan(owed, card, &mut FwHost, sd_library, portrait);
+                            storage_task.rescan(
+                                owed,
+                                card,
+                                &mut FwHost,
+                                sd_library,
+                                font_metrics,
+                                portrait,
+                            );
                         });
                     }
                 }
@@ -351,6 +355,7 @@ pub async fn run(
                         storage::book_build::load_font_pack_name(
                             &mut media.card(),
                             sd_library,
+                            font_metrics,
                             request.font_pack,
                         );
                     }
@@ -1298,6 +1303,21 @@ async fn park_until_resumed(generation: u32) -> SleepResume {
     }
 }
 
+/// What draws the card's TTF and OTF fonts, when the reader can use them.
+fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
+    let crashed = crate::font_guard::take_crash();
+    if crashed {
+        esp_println::println!("s3-fonts: off this time, a card font stopped the last start");
+    }
+    let tones = if shows_gray {
+        Tones::WithGray
+    } else {
+        Tones::BlackOnly
+    };
+    (has_psram && !crashed)
+        .then(|| OutlineFonts::new(LOADED_BYTES, tones).watched_by(crate::font_guard::at_work))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn render_reader_from_card(
@@ -1323,11 +1343,16 @@ fn render_reader_from_card(
     let custom = custom_family == display::font::FontFamily::Custom
         && !display::font::builtin_custom_available()
         && sd_library.custom_font_available();
+    // A wireless session has the scratch, and the memory letters would go to.
+    let may_draw_letters = custom && epub_scratch.is_some();
     let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {
         Some(scratch) => scratch.image_band(),
         None if custom => &mut [][..],
         None => return false,
     };
+    if may_draw_letters {
+        storage::views::prepare_letters(&mut media.card(), request, sd_library, fonts.metrics);
+    }
     media
         .with_root(|root| {
             crate::views::render_reader_from_root_with_hit_map(

@@ -167,12 +167,32 @@ impl<'a> GrayGlyph<'a> {
 
     /// Draw with the top left of the box at frame (`x`, `y`).
     pub fn draw(&self, fb: &mut Framebuffer, x: i32, y: i32) {
-        let Some((black, gray)) = self.masks() else {
-            return;
-        };
         let (width, height) = (usize::from(self.width), usize::from(self.height));
+        let Some((black, gray)) = self.masks() else {
+            return self.draw_rows(fb, x, y);
+        };
         fb.blit_bitmap(x, y, &black, width, height, false);
         fb.blit_gray(x, y, &gray, width, height);
+    }
+
+    /// Draws a glyph of any size, one row at a time.
+    #[cold]
+    fn draw_rows(&self, fb: &mut Framebuffer, x: i32, y: i32) {
+        let width = usize::from(self.width);
+        let mut tones = self.tones();
+        for row in 0..i32::from(self.height) {
+            let (mut black, mut gray) = ([0u8; 32], [0u8; 32]);
+            for (column, tone) in tones.by_ref().take(width).enumerate() {
+                let bit = 0x80 >> (column % 8);
+                match tone {
+                    Tone::White => {}
+                    Tone::Black => black[column / 8] |= bit,
+                    Tone::Gray => gray[column / 8] |= bit,
+                }
+            }
+            fb.blit_bitmap(x, y + row, &black, width, 1, false);
+            fb.blit_gray(x, y + row, &gray, width, 1);
+        }
     }
 
     pub fn has_ink(&self) -> bool {

@@ -343,3 +343,36 @@ fn covered_gray_does_not_make_frames_differ() {
     erased.set_pixel(30, 40, true);
     assert!(erased.same_as(&Framebuffer::new()) && Framebuffer::new().same_as(&erased));
 }
+
+/// Card fonts can have letters larger than any built-in one.
+#[test]
+fn a_glyph_over_forty_pixels_a_side_is_drawn() {
+    let (width, height) = (45u8, 60u8);
+    // Black, gray and white in turn, as `10`, `11` and `0`.
+    let count = usize::from(width) * usize::from(height);
+    let pattern = [true, false, true, true, false];
+    let bits: Vec<bool> = pattern.into_iter().cycle().take(count * 2).collect();
+    let bits: Vec<u8> = bits
+        .chunks(8)
+        .map(|byte| byte.iter().fold(0, |all, bit| all << 1 | u8::from(*bit)) << (8 - byte.len()))
+        .collect();
+    let glyph = GrayGlyph {
+        width,
+        height,
+        x_offset: 0,
+        y_offset: 0,
+        shift_fp: 0,
+        bits: &bits,
+    };
+    let mut fb = Framebuffer::new();
+    fb.attach_gray(Box::leak(Box::new(Framebuffer::new())));
+    glyph.draw(&mut fb, 10, 20);
+    let gray = fb.gray_plane().expect("a gray plane");
+    for (at, tone) in glyph.tones().enumerate() {
+        let (x, y) = (10 + at % usize::from(width), 20 + at / usize::from(width));
+        let want = [Tone::Black, Tone::Gray, Tone::White][at % 3];
+        assert_eq!(tone, want);
+        assert_eq!(!fb.pixel(x, y), want == Tone::Black, "{x} {y}");
+        assert_eq!(!gray.pixel(x, y), want == Tone::Gray, "{x} {y}");
+    }
+}

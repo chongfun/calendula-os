@@ -275,6 +275,25 @@ fn resident_image_page(
     .then(|| layout::ReaderPagePlan::new(sd_library, request.page).page())
 }
 
+/// Makes the letters of the page `request` asks for ready, when it is set in a
+/// TTF or OTF family. Call it before the render, outside an SD session.
+#[cfg(feature = "outline-fonts")]
+pub fn prepare_letters(
+    card: &mut impl crate::card::Card,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    metrics: &mut crate::custom_font::MetricCache,
+) {
+    let shown = sd_library.loaded_reader_row(request.book_id).is_some()
+        && sd_library.reader_status() == BookLoadStatus::Ready
+        && sd_library.page_count() > 0
+        && sd_library.holds_global_page(request.page);
+    if shown {
+        let page = layout::ReaderPagePlan::new(sd_library, request.page).page();
+        crate::outline_fonts::prepare_page(card, sd_library, metrics, page);
+    }
+}
+
 /// Renders a reading page from inside an SD session: its pictures stream
 /// from the book's pack through `band` (an empty band draws their
 /// placeholders), and with `custom` its text is drawn in the custom face,
