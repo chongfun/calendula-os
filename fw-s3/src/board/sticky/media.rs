@@ -85,8 +85,9 @@ impl SharedSpi for StickyBus {
     #[allow(unsafe_code)] // The card driver marks this call unsafe.
     fn mark_identified(card: &SdCard<CardSpi<'_, Self>, Delay>, card_type: CardType) {
         // SAFETY: an earlier session identified the card as `card_type`, and
-        // the card rail stays on. If the card was swapped between sessions,
-        // the new one refuses to mount and the session starts over.
+        // the card rail stays on until deep sleep, which ends in a reset. If the
+        // card was swapped between sessions, the new one refuses to mount and
+        // the session starts over.
         unsafe { card.mark_card_as_init(card_type) };
     }
 }
@@ -187,8 +188,11 @@ impl StickyMedia {
         self.panel_mut().sleep().await
     }
 
+    /// Nothing happens here, because a sleep can still be canceled after this.
+    /// `prepare_deep_sleep` cuts the rails and sets the holds once it cannot.
     pub fn arm_sleep_holds(&mut self) {}
 
+    /// See [`Self::arm_sleep_holds`].
     pub fn release_sleep_holds(&mut self) {}
 
     pub fn card(&mut self) -> StickyCard<'_, NoProgress> {

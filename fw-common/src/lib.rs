@@ -32,6 +32,7 @@ pub mod log;
 pub mod mdns;
 pub mod pad;
 pub mod stage;
+pub mod sticky_sleep;
 #[cfg(feature = "touch-ui")]
 pub mod touch_frame;
 #[cfg(feature = "touch-ui")]

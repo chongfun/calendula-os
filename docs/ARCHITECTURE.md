@@ -847,7 +847,39 @@ next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
 faces, and logs over UART0 because its USB port is a UART bridge. There is no
-touch, and the board refuses deep sleep.
+touch.
+
+### The Sticky's deep sleep
+
+The idle timeout and a hold of the OK key both end in deep sleep, and the OK key
+wakes the chip through ext1. `prepare_deep_sleep` arms the key first, since that
+is the only step that can fail. Then `sticky::pads` walks
+`fw_common::sticky_sleep::SLEEP_PADS`, which lists what every pad does during
+sleep and why. The two latch pads stay high and held. The panel and card rails go
+off, and every line to a part without power is low or not driven. The charger
+stays enabled.
+
+The X4 Pro sets its panel holds in `arm_sleep_holds`, when a sleep can still be
+canceled. Nothing happens there on the Sticky, so a canceled sleep finds both
+rails on and the card still identified.
+
+The digital pads (GPIO22 and up) only keep their holds through deep sleep with
+`dg_pad_autohold_en` set. With it, esp-hal also turns off the digital pads that
+have no hold as the chip goes to sleep. That takes the flash pads away while a
+helper of its loop still runs from flash. The helper is in the instruction cache
+by then, because the loop has already called it for GPIO22.
+
+A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
+card is identified again, and the panel starts with an init and a full waveform.
+
+Stock firmware cannot use the card or the panel while their pads are held. Only
+the last step before sleep sets those holds, and a wake boots Calendula, which
+lifts them. A reset through EN, which `esptool` also uses, clears them as well.
+Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
+are read, `reconcile` has already run, so stock firmware starts with nothing held.
+
+A timer wake was tested on USB power. Waking with the key and sleeping on battery
+have not been tested.
 
 ### The Sticky's panel and the bus it shares
 
@@ -879,7 +911,7 @@ it and the SD driver against a model of the card
 - GPIO8, the chip select, only ever has its level changed, because `Output::new`
   would let the pad float.
 
-The card's rail stays on for the whole run.
+The card's rail stays on until deep sleep.
 
 A refresh that did not settle leaves the state unknown, and the next one starts
 with an init and a full waveform. `FastClean` runs as a full refresh on both
@@ -3017,6 +3049,7 @@ storage::book_build     book open, cache build and replay, saved state (host-tes
 storage::book_images    the book's image index on the card, probing, the chapter lookup
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
+fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
 storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats
@@ -3030,7 +3063,7 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch, pad holds and deep sleep, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
 fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)

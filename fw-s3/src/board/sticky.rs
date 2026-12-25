@@ -8,7 +8,9 @@ use display::epd::sticky::{StickyController, SPI_HZ};
 use embassy_time::block_for;
 use esp_hal::dma::aligned::InternalMemory;
 use esp_hal::dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf};
-use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, Pin as _, Pull};
+use esp_hal::gpio::{
+    Event, Flex, Input, InputConfig, Level, Output, OutputConfig, Pin as _, Pull, WakeupConfig,
+};
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
     Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15,
@@ -392,11 +394,20 @@ impl WakePins {
 #[derive(Debug)]
 pub struct SleepPrepareError;
 
-/// Refuses every sleep. Deep sleep has to hold the power latch through it, and
-/// that is not written yet, so the shared power task keeps the board awake.
-pub fn prepare_deep_sleep(_wake: &mut WakePins) -> Result<(), SleepPrepareError> {
-    esp_println::println!("s3-sleep: sticky has no deep sleep yet; staying awake");
-    Err(SleepPrepareError)
+/// Arms the OK key as the wake source, then cuts the rails and holds the pads.
+/// Only the first step can fail, so a refused sleep leaves every rail on. The
+/// display task has put the panel to sleep and is parked, so the bus is idle.
+pub fn prepare_deep_sleep(wake: &mut WakePins) -> Result<(), SleepPrepareError> {
+    if let Err(err) = wake
+        .ok
+        .apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
+    {
+        esp_println::println!("s3-sleep: wakeup config err={:?}; aborting sleep", err);
+        return Err(SleepPrepareError);
+    }
+    wake.ok.listen(Event::LowLevel);
+    pads::hold_for_deep_sleep();
+    Ok(())
 }
 
 struct PowerPins {

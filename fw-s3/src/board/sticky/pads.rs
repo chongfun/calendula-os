@@ -1,9 +1,10 @@
-//! Boot-time pad levels and the release of holds an earlier run left behind.
+//! Boot-time pad levels, the release of holds an earlier run left behind, and
+//! the holds that deep sleep needs.
 //!
-//! A held pad ignores its driver, and a hold survives every reset but a power
-//! cycle, reflashing included. `Output::new` lifts the hold while the driver is
-//! still off, which would drop the power latch, so these pads are set up here
-//! at register level and keep the drivers they get.
+//! A held pad ignores its driver, and a hold survives a software reset and a wake
+//! from deep sleep. `Output::new` lifts the hold while the driver is still off,
+//! which would drop the power latch, so these pads are set up here at register
+//! level and keep the drivers they get.
 
 #![allow(unsafe_code)] // Raw GPIO, IO_MUX and RTC register writes.
 
@@ -13,10 +14,14 @@ use embedded_hal::digital::{ErrorType, OutputPin};
 use esp_hal::gpio::Pin as _;
 use esp_hal::peripherals::{GPIO, GPIO8, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
 use fw_common::pad::{PadLevel, ReconciledOutput};
+use fw_common::sticky_sleep::{pad_sleep, PadSleep, LAST_RTC_PAD, SLEEP_PADS};
 
 use super::{
-    BUZZER_PIN, CHARGE_DISABLE_PIN, EPD_POWER_PIN, MIC_CLOCK_PIN, MIC_POWER_PIN, POWER_HOLD_PIN,
-    POWER_LOCK_PIN, SD_CS_PIN, SD_POWER_PIN, TOUCH_POWER_PIN, TOUCH_RST_PIN,
+    BUZZER_PIN, CHARGE_DISABLE_PIN, CHARGE_STATE_PIN, EPD_BUSY_PIN, EPD_CS_PIN, EPD_DC_PIN,
+    EPD_MISO_PIN, EPD_MOSI_PIN, EPD_POWER_PIN, EPD_RST_PIN, EPD_SCLK_PIN, EXTERNAL_POWER_PIN,
+    I2C_SCL_PIN, I2C_SDA_PIN, KEY_DOWN_PIN, KEY_OK_PIN, KEY_UP_PIN, MIC_CLOCK_PIN, MIC_POWER_PIN,
+    POWER_HOLD_PIN, POWER_LOCK_PIN, SD_CS_PIN, SD_DETECT_PIN, SD_POWER_PIN, TOUCH_POWER_PIN,
+    TOUCH_RST_PIN,
 };
 
 /// Every pad driven for the whole run, in the order it is set up. The latch
@@ -36,10 +41,6 @@ const BOOT_PADS: [(u8, PadLevel); 11] = [
     (MIC_CLOCK_PIN, PadLevel::Low),
     (BUZZER_PIN, PadLevel::Low),
 ];
-
-/// GPIO0 to GPIO21 are held through the RTC domain, the rest through a
-/// register whose bit 0 is GPIO21.
-const LAST_RTC_PAD: u8 = 21;
 
 /// Function select of a pad that follows the GPIO output registers.
 const GPIO_OUT_SEL: u16 = 256;
@@ -94,13 +95,54 @@ pub fn reconcile() -> HoldReport {
         w.dg_pad_force_unhold().clear_bit()
     });
 
+    report.wrong = wrong_levels(BOOT_PADS.into_iter());
+    report
+}
+
+/// The pads that do not read the level they are driven to, as bits.
+fn wrong_levels(pads: impl Iterator<Item = (u8, PadLevel)>) -> u64 {
     esp_hal::rom::ets_delay_us(10);
-    for (gpio, level) in BOOT_PADS {
-        if pad_reads_high(gpio) != (level == PadLevel::High) {
-            report.wrong |= 1 << gpio;
+    pads.filter(|&(gpio, level)| pad_reads_high(gpio) != (level == PadLevel::High))
+        .fold(0, |wrong, (gpio, _)| wrong | 1 << gpio)
+}
+
+/// Set every pad up for deep sleep and hold it. This cuts the panel and card
+/// rails, so nothing may use the bus again before the chip resets. The latch is
+/// high already, and driving it high again changes nothing on the pad.
+pub fn hold_for_deep_sleep() {
+    for (gpio, sleep) in SLEEP_PADS {
+        match sleep {
+            PadSleep::Held(level) => {
+                BootPad(gpio).drive(level == PadLevel::High);
+                set_hold(gpio, true);
+            }
+            PadSleep::Off => BootPad(gpio).turn_off(),
+            PadSleep::WakeKey | PadSleep::Input => {}
         }
     }
-    report
+    let rtc = LPWR::regs();
+    // The hold bits of the digital pads only last through deep sleep with this
+    // set. It also makes esp-hal turn off the digital pads that have no hold as
+    // it enters deep sleep.
+    rtc.dig_iso().modify(|_, w| {
+        w.dg_pad_force_unhold().clear_bit();
+        w.dg_pad_autohold_en().set_bit()
+    });
+
+    let wrong = wrong_levels(
+        SLEEP_PADS
+            .into_iter()
+            .filter_map(|(gpio, sleep)| match sleep {
+                PadSleep::Held(level) => Some((gpio, level)),
+                _ => None,
+            }),
+    );
+    esp_println::println!(
+        "s3-pads: sleep rtc_hold={:#x} digital_hold={:#x} wrong_level={:#x}",
+        rtc.pad_hold().read().bits(),
+        rtc.dig_pad_hold().read().bits(),
+        wrong,
+    );
 }
 
 impl HoldReport {
@@ -141,8 +183,8 @@ pub fn hold_all() {
     }
 }
 
-/// An output set up through the registers without lifting its hold. The first
-/// write turns the driver on, so the level is there before the pad follows it.
+/// A pad set up through the registers without lifting its hold. The first write
+/// turns the driver on, so the level is there before the pad follows it.
 struct BootPad(u8);
 
 impl ErrorType for BootPad {
@@ -199,7 +241,44 @@ impl BootPad {
                 gpio.enable_w1ts().write(|w| w.bits(bit));
             }
         }
-        // An earlier program may have left the pad with the RTC mux.
+        self.leave_rtc_mux();
+    }
+
+    /// Turn the driver, the input buffer and the pulls off. An RTC pad is then
+    /// held, and esp-hal does the rest for a digital one as it enters deep sleep.
+    /// Until then a digital pad keeps its function, so UART0 can still log.
+    fn turn_off(&mut self) {
+        let gpio = GPIO::regs();
+        let bit = 1u32 << (self.0 % 32);
+        if self.0 >= 32 {
+            // SAFETY: a W1TC register changes only the bits written as one.
+            gpio.enable1_w1tc().write(|w| unsafe { w.bits(bit) });
+        } else {
+            // SAFETY: as above.
+            gpio.enable_w1tc().write(|w| unsafe { w.bits(bit) });
+        }
+        if self.0 > LAST_RTC_PAD {
+            return;
+        }
+        // SAFETY: 256 selects the plain GPIO output, whose driver is off now, and
+        // 1 is the GPIO function of every pad's IO_MUX.
+        unsafe {
+            gpio.func_out_sel_cfg(usize::from(self.0))
+                .write(|w| w.out_sel().bits(GPIO_OUT_SEL));
+            IO_MUX::regs().gpio(usize::from(self.0)).modify(|_, w| {
+                w.mcu_sel().bits(IO_MUX_GPIO);
+                w.fun_ie().clear_bit();
+                w.fun_wpu().clear_bit();
+                w.fun_wpd().clear_bit()
+            });
+        }
+        self.leave_rtc_mux();
+        set_hold(self.0, true);
+    }
+
+    /// Give the pad to the digital mux. An earlier program may have left it with
+    /// the RTC one.
+    fn leave_rtc_mux(&mut self) {
         let rtc_io = RTC_IO::regs();
         match self.0 {
             0..=14 => {
@@ -207,8 +286,26 @@ impl BootPad {
                     .touch_pad(usize::from(self.0))
                     .modify(|_, w| w.mux_sel().clear_bit());
             }
+            15 => {
+                rtc_io.xtal_32p_pad().modify(|_, w| w.mux_sel().clear_bit());
+            }
+            16 => {
+                rtc_io.xtal_32n_pad().modify(|_, w| w.mux_sel().clear_bit());
+            }
+            17 => {
+                rtc_io.pad_dac1().modify(|_, w| w.mux_sel().clear_bit());
+            }
+            18 => {
+                rtc_io.pad_dac2().modify(|_, w| w.mux_sel().clear_bit());
+            }
             19 => {
                 rtc_io.rtc_pad19().modify(|_, w| w.mux_sel().clear_bit());
+            }
+            20 => {
+                rtc_io.rtc_pad20().modify(|_, w| w.mux_sel().clear_bit());
+            }
+            21 => {
+                rtc_io.rtc_pad21().modify(|_, w| w.mux_sel().clear_bit());
             }
             _ => {}
         }
@@ -262,10 +359,64 @@ fn pad_reads_high(gpio: u8) -> bool {
 
 const _: () = {
     assert!(BOOT_PADS[0].0 == POWER_HOLD_PIN && BOOT_PADS[1].0 == POWER_LOCK_PIN);
-    // `BootPad` clears the RTC mux of these pads only.
+    // The sleep table lives in a crate that has host tests and numbers the pads
+    // itself. These check it against the pin map.
+    let (high, low) = (
+        PadSleep::Held(PadLevel::High),
+        PadSleep::Held(PadLevel::Low),
+    );
+    assert!(sleeps(&[POWER_HOLD_PIN, POWER_LOCK_PIN], high));
+    assert!(sleeps(
+        &[EPD_POWER_PIN, SD_POWER_PIN, TOUCH_POWER_PIN, MIC_POWER_PIN],
+        low
+    ));
+    assert!(sleeps(
+        &[
+            EPD_RST_PIN,
+            EPD_CS_PIN,
+            EPD_DC_PIN,
+            EPD_SCLK_PIN,
+            EPD_MOSI_PIN,
+            SD_CS_PIN
+        ],
+        low
+    ));
+    assert!(sleeps(
+        &[BUZZER_PIN, CHARGE_DISABLE_PIN, TOUCH_RST_PIN, MIC_CLOCK_PIN],
+        low
+    ));
+    assert!(sleeps(
+        &[EPD_MISO_PIN, EPD_BUSY_PIN, CHARGE_STATE_PIN],
+        PadSleep::Off
+    ));
+    assert!(sleeps(&[KEY_OK_PIN], PadSleep::WakeKey));
+    assert!(sleeps(
+        &[
+            KEY_UP_PIN,
+            KEY_DOWN_PIN,
+            SD_DETECT_PIN,
+            EXTERNAL_POWER_PIN,
+            I2C_SCL_PIN,
+            I2C_SDA_PIN
+        ],
+        PadSleep::Input
+    ));
+};
+
+const fn sleeps(pads: &[u8], expected: PadSleep) -> bool {
     let mut i = 0;
-    while i < BOOT_PADS.len() {
-        assert!(matches!(BOOT_PADS[i].0, 0..=14 | 19 | 22..=48));
+    while i < pads.len() {
+        let same = match (pad_sleep(pads[i]), expected) {
+            (Some(PadSleep::Held(a)), PadSleep::Held(b)) => a as u8 == b as u8,
+            (Some(PadSleep::Off), PadSleep::Off)
+            | (Some(PadSleep::WakeKey), PadSleep::WakeKey)
+            | (Some(PadSleep::Input), PadSleep::Input) => true,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
         i += 1;
     }
-};
+    true
+}
