@@ -862,13 +862,26 @@ the input task polls, so the keys work meanwhile. The interrupt line's level as
 reset rises picks the I2C address, 0x5D or 0x14. The firmware then looks at both.
 It logs the address, the product ID, the firmware version and the coordinate
 range from the chip. If three resets find no controller, the board cuts the rail,
-logs that only the keys work, and tries again every 30 seconds. The input task
-also restarts a controller from a cold rail after ten failed polls in a row.
+logs that only the keys work, and tries again every 30 seconds. A chip with
+another product ID than "911", which Seeed's firmware also requires, counts as no
+controller. The firmware clears the status register of the chip that it found,
+because a frame from before the reset would read as a finger.
+
+`RunningTouch` in the same module decides what each read of a running controller
+means. The input task restarts the controller from a cold rail after ten failed
+reads in a row, or at once when a line of the idle bus is low. The bus pull-ups
+are on the touch rail, so a low line means that the rail is off, and each read on
+such a bus could block the processor for 50 ms while esp-hal tries to free it. A
+restarted controller never reports the lift of a finger that was down before, so
+the first result after a start is a lift, which frees the recognizer for the next
+tap.
 
 `poll_touch` keeps the four results of the shared `TouchPollResult` apart. A poll
 with no new report is `NoReport`, an explicit report of zero contacts is a
-`Sample` without a point, and a bus error or an impossible contact count is
-`TransportError`, which cancels the contact. While the controller starts, the
+`Sample` without a point. A bus error, an impossible contact count or a point far
+outside the coordinate range is `TransportError`, which cancels the contact. A
+report with a new track ID but no lift between counts as two contacts, because one
+finger left and another landed between two reads. While the controller starts, the
 result is `Unavailable`. Gestures, hit maps and the sleep veto are the shared
 ones that the X4 Pro uses.
 
@@ -890,12 +903,25 @@ side and raw Y along the long side:
 | `LandscapeButtonsTop` | `x = 799 - raw_y`, `y = 479 - raw_x` |
 | Both portrait holds | `x = raw_x`, `y = 799 - raw_y` |
 
-A controller that reports another range has its points scaled to 480 x 800 first.
-The mapping comes from two other Sticky drivers and from this board's own write
-direction. Nobody has compared it with a finger on the glass yet.
+Settings cannot select `PortraitButtonsRight`, which draws through the same frame
+as `PortraitButtonsLeft`. On a unit with the SSD2677 panel the table is right only
+if `ssd2677::fill_chunk` puts the buffer the same way up as the SSD1677 path does,
+and no such unit has run this firmware.
 
-A `serial-log` build writes one `s3-touch:` line when a contact starts, one for
-each gesture with its action, and one when the contact ends.
+A controller that reports another range has its points scaled to 480 x 800 first,
+and the log warns about the range. The mapping comes from two other Sticky drivers
+and from this board's own write direction. The owner checked it by hand on a
+release build of b674ec26, in `PortraitButtonsLeft` on USB power. The four corners,
+the edge midpoints, four swipes, the footer, Back, a list row, page turns by tap
+and swipe, and a center tap all did the right thing, without an error or a contact
+that nobody made. Both landscape holds rest on host tests, and nobody has tried
+touch on battery.
+
+A `serial-log` build writes `s3-touch:` lines after it has sent the action, since
+a print blocks. A contact gets one line when it starts and one for its gesture
+with the action. It gets a last line when the controller reports the lift, or when
+a failed read cancels it. A second finger also gets a line. The X4 Pro only logs
+the actions.
 
 GPIO3 is also a strap. The chip reads it at a reset only when the
 `STRAP_JTAG_SEL` fuse is set. The boot log prints the fuse and the level it read.
