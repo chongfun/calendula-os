@@ -86,6 +86,11 @@ pub async fn run(
     static FB: static_cell::StaticCell<Framebuffer> = static_cell::StaticCell::new();
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
+    #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
+    let gray_planes: Option<[&'static mut Framebuffer; 2]> = {
+        media.lend_bench_frames(gray_planes);
+        None
+    };
     // Reading pages come out in gray only when the frames can hold it.
     if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
         fb.attach_gray(drawn);
@@ -521,10 +526,11 @@ pub async fn run(
                         // A normal Reading render can draw the loading plate
                         // too, not just the storage-driven flush_plate path.
                         // Keep that fact until the real page replaces it.
+                        let counted = counted_mode(mode, effective_mode);
                         if shows_plate {
-                            refresh_planner.record_loading_plate(request, mode);
+                            refresh_planner.record_loading_plate(request, counted);
                         } else {
-                            refresh_planner.record_render_showing(request, mode, shows_pictures);
+                            refresh_planner.record_render_showing(request, counted, shows_pictures);
                         }
                         prev_fb.copy_from(fb);
                     }
@@ -1106,6 +1112,15 @@ fn sanitize_held_restore_request(mut req: RenderRequest) -> RenderRequest {
     req
 }
 
+/// The refresh the planner records after asking for `asked` and getting `ran`.
+const fn counted_mode(asked: RefreshMode, ran: RefreshMode) -> RefreshMode {
+    if crate::board::PLANNER_COUNTS_REFRESH_THAT_RAN {
+        ran
+    } else {
+        asked
+    }
+}
+
 async fn flush_plate(
     panel: &mut BoardPanel,
     fb: &Framebuffer,
@@ -1145,7 +1160,8 @@ async fn flush_plate(
     } else {
         fw_common::invalidate_touch_frame();
     }
-    if panel.flush(fb, prev_fb, mode, false, false).await.is_ok() {
+    if let Ok(ran) = panel.flush(fb, prev_fb, mode, false, false).await {
+        let mode = counted_mode(mode, ran);
         publish_plate(hit_map);
         if matches!(plate_mode, PlateMode::BootIndexing) {
             refresh_planner.record_boot_plate(request, mode);

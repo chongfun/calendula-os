@@ -63,6 +63,8 @@ pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 
 /// Whether X4 Pro provides a controllable frontlight.
+/// The refresh planner counts the refresh it asked for.
+pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = false;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 
 /// Whether X4 Pro has a capacitive Home key.

@@ -199,6 +199,12 @@ pub const fn ssd1677_temperature_c(raw: [u8; 2]) -> Option<i8> {
     }
 }
 
+/// Hundredths of a degree C as whole degrees, rounded to nearest.
+pub fn whole_degrees_c(centi_c: i16) -> i8 {
+    let whole = (i32::from(centi_c) + 50).div_euclid(100);
+    whole.clamp(i8::MIN.into(), i8::MAX.into()) as i8
+}
+
 /// What a refresh writes to the SSD1677's second plane, which a fast refresh
 /// compares the new frame with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +603,21 @@ mod tests {
         state.slept();
         assert_eq!(state, Ssd1677State::new());
         assert!(state.begin_refresh(RefreshMode::Fast, false).needs_init);
+    }
+
+    #[test]
+    fn hundredths_round_to_the_nearest_degree() {
+        for (centi_c, whole) in [
+            (2_049, 20),
+            (2_050, 21),
+            (-49, 0),
+            (-51, -1),
+            (12_500, 125),
+            (i16::MAX, i8::MAX),
+            (i16::MIN, i8::MIN),
+        ] {
+            assert_eq!(whole_degrees_c(centi_c), whole, "{centi_c}");
+        }
     }
 
     #[test]
