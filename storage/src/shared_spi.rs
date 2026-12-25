@@ -35,11 +35,9 @@ const COMMAND_BYTES: usize = 6;
 const EMPTY_SAMPLES: u32 = 5;
 const EMPTY_SAMPLE_GAP_US: u32 = 250;
 
-/// What a task that polls the slot's switch has seen. A session only looks at
-/// the switch while it talks to the card, so without this it would miss a card
-/// that was swapped in between.
-///
-/// One task calls [`note`](Self::note), and the bus reads the result.
+/// What a task that polls the slot's switch has seen. A session looks at the
+/// switch only while it talks to the card, so the watch catches a card swapped
+/// in between. One task calls [`note`](Self::note), and the bus reads the result.
 pub struct SlotWatch {
     empty_polls: AtomicU8,
     seated_polls: AtomicU8,
@@ -338,7 +336,7 @@ impl<B: SharedSpi> StorageTransport for SharedBus<B> {
             None => self.identify()?,
         };
         self.identified = Some(card_type);
-        // This driver is told the type, so it never sends CMD0.
+        // This driver is told the type, so it does not send CMD0.
         let card = self.driver(0);
         B::mark_identified(&card, card_type);
         card.spi(|spi| spi.bus.board.set_clock(B::CARD_HZ));
@@ -441,12 +439,10 @@ impl<B> ErrorType for CardSpi<'_, B> {
 }
 
 impl<B: SharedSpi> CardSpi<'_, B> {
-    /// End a multi-block write that an earlier session never finished. A card
-    /// left in one takes CMD0 for data. The CMD0 that went unanswered came with
-    /// enough bytes to fill the block under way, and the CRC refuses that block.
-    /// To a card in SPI mode the token otherwise means nothing. One that is still
-    /// in SD mode takes it for the start of a command, and the clocks after it
-    /// complete that command, so the next CMD0 is read as one.
+    /// End a multi-block write that an earlier session left unfinished. The
+    /// unanswered CMD0 filled the block under way, and the CRC refuses that block.
+    /// A card in SPI mode ignores the token otherwise. A card in SD mode reads the
+    /// token as a command start, and the clocks after it complete that command.
     fn end_abandoned_write(&mut self) -> Result<(), CardSpiError> {
         let mut token = [0xFF; 1 + COMMAND_BYTES];
         token[0] = STOP_WRITING;
