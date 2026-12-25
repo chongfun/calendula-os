@@ -9,7 +9,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
 use fw_common::board::TouchPollResult;
-use fw_common::touch_input::TouchPollController;
+use fw_common::touch_input::{TouchPollController, TouchPollOutcome};
 use hal_ext::gt911::{HomeKeyEvent, HomeKeyTracker};
 use static_cell::ConstStaticCell;
 
@@ -404,6 +404,12 @@ pub async fn run(hw: InputHardware) {
                         board::map_touch_point,
                     )
                 };
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
                 // A contact started or continued while Home is held (or
                 // resolved) is conflicting too. Keep its physical veto
                 // but suppress its gesture until a clean lift.
@@ -477,6 +483,12 @@ pub async fn run(hw: InputHardware) {
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                 }
                 let outcome = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
                 if !home_active {
                     publish_edge_slide(outcome.edge_slide);
                 } else if let Some(ev) = outcome.edge_slide {
@@ -504,6 +516,12 @@ pub async fn run(hw: InputHardware) {
                 }
             }
             TouchPollResult::TransportError => {
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &TouchPollOutcome::NONE,
+                );
                 publish_edge_slide(touch_ctrl.on_transport_error(pre_meta, post_meta));
                 let home_resolved =
                     board::HAS_HOME_KEY && home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
@@ -535,6 +553,7 @@ pub async fn run(hw: InputHardware) {
             if runtime.any_nav_raw_pressed() {
                 fw_common::note_physical_input_activity(phys_ctx.view);
             }
+            runtime.pause_touch();
             SLEEP_INPUT_FENCE_ACKS.send(()).await;
         }
     }

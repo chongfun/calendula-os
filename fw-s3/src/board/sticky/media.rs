@@ -174,7 +174,7 @@ impl StickyMedia {
             .await?;
         #[cfg(feature = "bench-selftest")]
         if let Some(psram_ready) = self.sleep_bench_due.take() {
-            super::sleep_bench::report(ran, started.elapsed().as_millis(), psram_ready);
+            super::sleep_bench::report(ran, started.elapsed().as_millis(), psram_ready).await;
         }
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {

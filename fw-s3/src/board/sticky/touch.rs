@@ -1,0 +1,442 @@
+//! The GT911 touch controller on I2C0, with its own rail and reset line. The
+//! input task owns it and starts it one step per poll, so a controller that is
+//! missing or stops answering never holds up the keys.
+//!
+//! The addresses, times and order of the start are from `sticky_touch.cpp` and
+//! `gt911.cpp` in Seeed's OSHW-reTerminal-Sticky (MIT, 7b47ebec).
+
+use app_core::touch::{EdgeSlideEndReason, GestureEvent, TouchPoint, UiAction};
+use app_core::{AppView, DisplayOrientation};
+use embassy_time::{with_timeout, Duration, Instant};
+use esp_hal::efuse::{read_bit, STRAP_JTAG_SEL};
+use esp_hal::gpio::{Flex, InputConfig, Level, OutputConfig, Pin as _, Pull};
+use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
+use esp_hal::peripherals::{GPIO2, GPIO21, GPIO3, GPIO41, GPIO42, I2C0};
+use esp_hal::time::Rate;
+use esp_hal::{Async, Blocking};
+use fw_common::board::{TouchPollResult, TouchSample};
+use fw_common::sticky_touch::{
+    map_touch_point, panel_point, TouchBringUp, TouchStep, RESETS_PER_ROUND, RETRY_AFTER_MS,
+};
+use fw_common::TouchPollOutcome;
+use hal_ext::gt911::{
+    Gt911, Identity, TouchExtent, TouchTransform, ALT_ADDR, MAX_CONTACTS, PRIMARY_ADDR,
+};
+
+use super::{pads, TOUCH_INT_PIN, TOUCH_SCL_PIN, TOUCH_SDA_PIN};
+
+/// Failed polls in a row before the controller is started again from a cold rail.
+const LOST_AFTER: u8 = 10;
+/// A poll takes well under a millisecond. A controller that loses its rail pulls
+/// the bus low, and the I2C driver alone then waits a quarter of a second, which
+/// would hold up the keys.
+const BUS_LIMIT: Duration = Duration::from_millis(10);
+
+pub struct TouchPins {
+    pub i2c0: I2C0<'static>,
+    pub scl: GPIO2<'static>,
+    pub sda: GPIO3<'static>,
+    pub int: GPIO21<'static>,
+    pub rst: GPIO41<'static>,
+    pub power: GPIO42<'static>,
+}
+
+/// The controller's bus and lines, before the input task takes them.
+pub struct TouchHardware {
+    i2c: I2c<'static, Blocking>,
+    int: Flex<'static>,
+    lines: pads::TouchLines,
+}
+
+impl TouchHardware {
+    pub fn new(pins: TouchPins) -> Self {
+        assert_eq!(pins.scl.number(), TOUCH_SCL_PIN);
+        assert_eq!(pins.sda.number(), TOUCH_SDA_PIN);
+        assert_eq!(pins.int.number(), TOUCH_INT_PIN);
+        let i2c = I2c::new(
+            pins.i2c0,
+            I2cConfig::default()
+                .with_frequency(Rate::from_khz(400))
+                .with_timeout(BusTimeout::BusCycles(2000)),
+        )
+        .expect("I2C0 configuration is static and valid")
+        .with_scl(pins.scl)
+        .with_sda(pins.sda);
+        let mut int = Flex::new(pins.int);
+        int.apply_output_config(&OutputConfig::default());
+        int.apply_input_config(&InputConfig::default().with_pull(Pull::None));
+        int.set_input_enable(true);
+        Self {
+            i2c,
+            int,
+            lines: pads::TouchLines::new(pins.rst, pins.power),
+        }
+    }
+
+    /// Runs in the input task, so the I2C0 interrupt binds on its executor.
+    pub fn into_touch(self) -> Touch {
+        // GPIO3 is SDA and also a strap. The chip reads it at a reset only when
+        // this fuse is set, and then it picks where the JTAG signals come from.
+        esp_println::println!(
+            "s3-touch: gpio3 strap high={} jtag_follows_strap={}",
+            pads::gpio3_strapped_high(),
+            read_bit(STRAP_JTAG_SEL),
+        );
+        Touch {
+            i2c: self.i2c.into_async(),
+            int: self.int,
+            lines: self.lines,
+            state: State::Starting(TouchBringUp::new(now_ms())),
+            paused: false,
+            log: TouchLog::new(),
+        }
+    }
+}
+
+enum State {
+    Starting(TouchBringUp),
+    Ready {
+        addr: u8,
+        extent: TouchExtent,
+        errors: u8,
+    },
+}
+
+pub struct Touch {
+    i2c: I2c<'static, Async>,
+    int: Flex<'static>,
+    lines: pads::TouchLines,
+    state: State,
+    paused: bool,
+    log: TouchLog,
+}
+
+impl Touch {
+    /// Stops using the bus, so the board can cut the rail for deep sleep. The
+    /// caller polls for the last time before this.
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// Carries on after a sleep that did not happen. The rail stayed on.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub async fn poll(&mut self) -> TouchPollResult {
+        if self.paused {
+            return TouchPollResult::Unavailable;
+        }
+        match self.state {
+            State::Starting(ref mut bring_up) => {
+                if let Some(step) = bring_up.poll(now_ms()) {
+                    self.run_step(step).await;
+                }
+                TouchPollResult::Unavailable
+            }
+            State::Ready { addr, extent, .. } => {
+                let result = self.read_report(addr, extent).await;
+                self.count_errors(result);
+                result
+            }
+        }
+    }
+
+    async fn read_report(&mut self, addr: u8, extent: TouchExtent) -> TouchPollResult {
+        let mut chip = Gt911::with_addr(&mut self.i2c, addr, TouchTransform::STICKY_PANEL);
+        let Ok(polled) = with_timeout(BUS_LIMIT, chip.poll()).await else {
+            return TouchPollResult::TransportError;
+        };
+        match polled {
+            Ok(None) => TouchPollResult::NoReport,
+            Ok(Some(report)) if report.count > MAX_CONTACTS => TouchPollResult::TransportError,
+            Ok(Some(report)) => TouchPollResult::Sample(TouchSample {
+                count: report.count,
+                raw_point: report.raw_point.map(|raw| {
+                    let raw = extent.rescale(raw, TouchTransform::STICKY_EXTENT);
+                    TouchPoint::new(raw.x, raw.y)
+                }),
+                home_key: false,
+            }),
+            Err(_) => TouchPollResult::TransportError,
+        }
+    }
+
+    fn count_errors(&mut self, result: TouchPollResult) {
+        let State::Ready { errors, .. } = &mut self.state else {
+            return;
+        };
+        if result != TouchPollResult::TransportError {
+            *errors = 0;
+            return;
+        }
+        *errors += 1;
+        if *errors >= LOST_AFTER {
+            esp_println::println!("s3-touch: gt911 stopped answering; starting it again");
+            self.restart();
+        }
+    }
+
+    async fn run_step(&mut self, step: TouchStep) {
+        match step {
+            TouchStep::PowerOff => self.power_off(),
+            TouchStep::PowerOn => self.lines.set_power(true),
+            TouchStep::HoldReset { int_high } => {
+                self.lines.set_reset(false);
+                self.drive_int(int_high.into());
+            }
+            TouchStep::ReleaseReset => self.lines.set_reset(true),
+            TouchStep::IntLow => self.drive_int(Level::Low),
+            TouchStep::IntFloat => self.int.set_output_enable(false),
+            TouchStep::Identify => self.identify().await,
+        }
+    }
+
+    fn drive_int(&mut self, level: Level) {
+        self.int.set_level(level);
+        self.int.set_output_enable(true);
+    }
+
+    /// The rail goes first. A high reset line would feed the controller.
+    fn power_off(&mut self) {
+        self.lines.set_power(false);
+        self.lines.set_reset(false);
+        self.int.set_output_enable(false);
+        #[cfg(feature = "bench-selftest")]
+        note_address(0);
+    }
+
+    /// Looks for the controller at the address that the reset asked for and then
+    /// at the other one.
+    async fn identify(&mut self) {
+        let State::Starting(bring_up) = &mut self.state else {
+            return;
+        };
+        let int_high = bring_up.int_high();
+        let asked = if int_high { ALT_ADDR } else { PRIMARY_ADDR };
+        let other = if int_high { PRIMARY_ADDR } else { ALT_ADDR };
+        for addr in [asked, other] {
+            let mut chip = Gt911::with_addr(&mut self.i2c, addr, TouchTransform::STICKY_PANEL);
+            let Ok(Ok(id)) = with_timeout(BUS_LIMIT, chip.read_identity()).await else {
+                continue;
+            };
+            if id.extent.is_plausible() {
+                self.ready(addr, id, int_high);
+                return;
+            }
+            esp_println::println!("s3-touch: gt911 addr=0x{:02X} bad identity {:?}", addr, id);
+        }
+        if bring_up.failed(now_ms()) {
+            self.power_off();
+            esp_println::println!(
+                "s3-touch: no gt911 at 0x{:02X} or 0x{:02X} after {} resets; keys only, trying again in {} s",
+                PRIMARY_ADDR,
+                ALT_ADDR,
+                RESETS_PER_ROUND,
+                RETRY_AFTER_MS / 1000,
+            );
+        }
+    }
+
+    fn ready(&mut self, addr: u8, id: Identity, reset_int_high: bool) {
+        esp_println::println!(
+            "s3-touch: gt911 addr=0x{:02X} id={} fw=0x{:04X} extent={}x{} reset_int_high={} int_high={} t_ms={}",
+            addr,
+            id.product(),
+            id.firmware,
+            id.extent.x,
+            id.extent.y,
+            reset_int_high,
+            self.int.is_high(),
+            now_ms(),
+        );
+        #[cfg(feature = "bench-selftest")]
+        note_address(addr);
+        self.state = State::Ready {
+            addr,
+            extent: id.extent,
+            errors: 0,
+        };
+    }
+
+    /// Logs what one poll found and what the shared recognizer made of it.
+    pub fn log(
+        &mut self,
+        view: AppView,
+        orientation: DisplayOrientation,
+        result: TouchPollResult,
+        outcome: &TouchPollOutcome,
+    ) {
+        self.log.note(view, orientation, result, outcome);
+    }
+
+    /// Starts the controller again, beginning with a cut of its rail.
+    pub fn restart(&mut self) {
+        #[cfg(feature = "bench-selftest")]
+        note_address(0);
+        self.state = State::Starting(TouchBringUp::restart(now_ms()));
+    }
+}
+
+fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
+/// The address the controller answers at, or 0 while it is not running.
+#[cfg(feature = "bench-selftest")]
+static ADDRESS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "bench-selftest")]
+fn note_address(addr: u8) {
+    ADDRESS.store(addr, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "bench-selftest")]
+pub fn address() -> u8 {
+    ADDRESS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Waits for the controller to answer, and returns 0 if it has not after `limit`.
+#[cfg(feature = "bench-selftest")]
+pub async fn wait_for_address(limit: Duration) -> u8 {
+    let started = Instant::now();
+    while address() == 0 && started.elapsed() < limit {
+        embassy_time::Timer::after_millis(10).await;
+    }
+    address()
+}
+
+/// The contact on the glass, for the line that its lift gets.
+struct Contact {
+    down_ms: u32,
+    reports: u32,
+    last: TouchPoint,
+}
+
+/// Writes one line when a contact starts, one per gesture and one when it ends.
+/// A bench build for `touch-report` also writes every report.
+struct TouchLog {
+    contact: Option<Contact>,
+    #[cfg(feature = "bench-selftest")]
+    counts: super::touch_bench::ReportCounts,
+}
+
+impl TouchLog {
+    const fn new() -> Self {
+        Self {
+            contact: None,
+            #[cfg(feature = "bench-selftest")]
+            counts: super::touch_bench::ReportCounts::new(),
+        }
+    }
+
+    fn note(
+        &mut self,
+        view: AppView,
+        orientation: DisplayOrientation,
+        result: TouchPollResult,
+        outcome: &TouchPollOutcome,
+    ) {
+        #[cfg(feature = "bench-selftest")]
+        self.counts.note(orientation, result, outcome);
+
+        let sample = match result {
+            TouchPollResult::Unavailable => return,
+            TouchPollResult::NoReport => None,
+            TouchPollResult::Sample(sample) => Some(sample),
+            TouchPollResult::TransportError => {
+                if self.contact.take().is_some() {
+                    bench_log!("s3-touch: read failed, contact canceled");
+                }
+                return;
+            }
+        };
+        if let Some(raw) = sample.and_then(|sample| sample.raw_point) {
+            if self.contact.is_none() {
+                let (panel, logical) = (panel_point(raw), map_touch_point(orientation, raw));
+                bench_log!(
+                    "s3-touch: down raw=({},{}) n={} panel=({},{}) logical=({},{}) orient={:?} view={:?}",
+                    raw.x,
+                    raw.y,
+                    sample.map_or(0, |sample| sample.count),
+                    panel.x,
+                    panel.y,
+                    logical.x,
+                    logical.y,
+                    orientation,
+                    view,
+                );
+            }
+            let contact = self.contact.get_or_insert(Contact {
+                down_ms: now_ms(),
+                reports: 0,
+                last: raw,
+            });
+            contact.reports += 1;
+            contact.last = raw;
+        }
+        if let Some(gesture) = outcome.gesture {
+            log_gesture(gesture, outcome.action.map(|(action, _)| action));
+        }
+        if sample.is_some_and(|sample| sample.raw_point.is_none()) {
+            if let Some(contact) = self.contact.take() {
+                let logical = map_touch_point(orientation, contact.last);
+                bench_log!(
+                    "s3-touch: up raw=({},{}) logical=({},{}) held_ms={} reports={}",
+                    contact.last.x,
+                    contact.last.y,
+                    logical.x,
+                    logical.y,
+                    now_ms().wrapping_sub(contact.down_ms),
+                    contact.reports,
+                );
+            }
+        }
+    }
+}
+
+fn log_gesture(gesture: GestureEvent, action: Option<UiAction>) {
+    let (start, end) = match gesture {
+        GestureEvent::Tap { start, end, .. }
+        | GestureEvent::Swipe { start, end, .. }
+        | GestureEvent::EdgeSlideEnd { start, end, .. } => (start, end),
+        GestureEvent::LongPress { start, current, .. } => (start, current),
+        GestureEvent::Canceled { reason, .. } => {
+            bench_log!("s3-touch: gesture=canceled reason={:?}", reason);
+            return;
+        }
+        // The Sticky has no light, so no screen turns edge slides on.
+        GestureEvent::EdgeSlideStart { .. } | GestureEvent::EdgeSlideUpdate { .. } => return,
+    };
+    bench_log!(
+        "s3-touch: gesture={} logical=({},{})..({},{}) action={:?}",
+        gesture_name(gesture),
+        start.x,
+        start.y,
+        end.x,
+        end.y,
+        action,
+    );
+}
+
+pub fn gesture_name(gesture: GestureEvent) -> &'static str {
+    use app_core::touch::SwipeDirection::{Down, Left, Right, Up};
+    match gesture {
+        GestureEvent::Tap { .. } => "tap",
+        GestureEvent::LongPress { .. } => "hold",
+        GestureEvent::Swipe { direction, .. } => match direction {
+            Left => "swipe-left",
+            Right => "swipe-right",
+            Up => "swipe-up",
+            Down => "swipe-down",
+        },
+        GestureEvent::EdgeSlideEnd {
+            reason: EdgeSlideEndReason::Canceled(_),
+            ..
+        }
+        | GestureEvent::Canceled { .. } => "canceled",
+        GestureEvent::EdgeSlideStart { .. }
+        | GestureEvent::EdgeSlideUpdate { .. }
+        | GestureEvent::EdgeSlideEnd { .. } => "edge-slide",
+    }
+}
