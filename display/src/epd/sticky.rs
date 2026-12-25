@@ -273,6 +273,39 @@ pub fn whole_degrees_c(centi_c: i16) -> i8 {
     whole.clamp(i8::MIN.into(), i8::MAX.into()) as i8
 }
 
+/// Failed SHT40 polls in a row that the last good reading outlives. The polls are
+/// about a minute apart.
+pub const TEMPERATURE_HELD_POLLS: u8 = 3;
+
+/// The last good SHT40 reading, kept through a few failed polls.
+///
+/// Without one, an SSD2677 gets the waveform for a warm room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldTemperature {
+    pub centi_c: Option<i16>,
+    pub failed_polls: u8,
+}
+
+impl HeldTemperature {
+    /// What to hold after a poll that read `reading`, or `None` if it failed.
+    pub const fn after_poll(self, reading: Option<i16>) -> Self {
+        match reading {
+            Some(_) => Self {
+                centi_c: reading,
+                failed_polls: 0,
+            },
+            None if self.failed_polls < TEMPERATURE_HELD_POLLS => Self {
+                centi_c: self.centi_c,
+                failed_polls: self.failed_polls + 1,
+            },
+            None => Self {
+                centi_c: None,
+                failed_polls: self.failed_polls,
+            },
+        }
+    }
+}
+
 /// What a refresh writes to the SSD1677's second plane, which a fast refresh
 /// compares the new frame with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1035,6 +1068,29 @@ mod tests {
         let _ = state.begin_power_down();
         assert_eq!(state.begin_sleep(), reset_and_sleep);
         assert_eq!(state.begin_sleep(), reset_and_sleep);
+    }
+
+    #[test]
+    fn a_temperature_outlives_three_failed_polls() {
+        let mut held = HeldTemperature::default().after_poll(None);
+        assert_eq!(held.centi_c, None);
+        held = held.after_poll(Some(-350));
+        for poll in 1..=3 {
+            held = held.after_poll(None);
+            assert_eq!(held.centi_c, Some(-350), "failed poll {poll}");
+        }
+        for _ in 0..300 {
+            held = held.after_poll(None);
+            assert_eq!(held.centi_c, None);
+        }
+
+        // A good poll starts the count again.
+        held = held.after_poll(Some(410)).after_poll(None).after_poll(None);
+        held = held.after_poll(Some(420));
+        for _ in 0..3 {
+            held = held.after_poll(None);
+        }
+        assert_eq!(held.centi_c, Some(420));
     }
 
     #[test]
