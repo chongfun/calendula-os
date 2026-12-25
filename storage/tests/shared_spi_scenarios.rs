@@ -19,6 +19,10 @@ use support::{Card as RamCard, Disk};
 
 const PANEL_HZ: u32 = 10_000_000;
 const CARD_HZ: u32 = 20_000_000;
+/// SD Physical Layer: the clock while a card identifies.
+const SPEC_IDENTIFY_HZ: u32 = 400_000;
+/// Clocks a card needs after power, deselected, before its first command.
+const SPEC_WAKE_CLOCKS: usize = 74;
 
 const START_BLOCK: u8 = 0xFE;
 const WRITE_MULTIPLE: u8 = 0xFC;
@@ -54,6 +58,10 @@ struct SdModel {
     /// Never answers, as a card with bad contacts does.
     silent: bool,
     reject_writes: bool,
+    /// Clocks seen deselected at the identification clock since power.
+    wake_clocks: usize,
+    /// Send the next data block with a CRC that does not match it.
+    corrupt_reads: bool,
 }
 
 impl SdModel {
@@ -69,13 +77,16 @@ impl SdModel {
             commands: Vec::new(),
             silent: false,
             reject_writes: false,
+            wake_clocks: 0,
+            corrupt_reads: false,
         }
     }
 
     fn queue_data(&mut self, data: &[u8]) {
         self.output.push_back(START_BLOCK);
         self.output.extend(data);
-        self.output.extend(crc16(data).to_be_bytes());
+        let crc = crc16(data) ^ u16::from(self.corrupt_reads);
+        self.output.extend(crc.to_be_bytes());
     }
 
     fn queue_block(&mut self, block: u32) {
@@ -92,6 +103,9 @@ impl SdModel {
         let number = frame[0] & 0x3F;
         self.commands.push(number);
         if self.silent || (number != 0 && !self.spi_mode) {
+            return;
+        }
+        if number == 0 && !self.spi_mode && self.wake_clocks < SPEC_WAKE_CLOCKS {
             return;
         }
         let r1 = u8::from(!self.identified);
@@ -160,6 +174,10 @@ impl SdModel {
         let answer = self.output.pop_front().unwrap_or(0xFF);
         match core::mem::replace(&mut self.input, Input::Command) {
             Input::Command => {
+                assert!(
+                    !self.frame.is_empty() || sent == 0xFF || sent & 0xC0 == 0x40,
+                    "the data line is low while the card is only read: {sent:#04x}"
+                );
                 if !self.frame.is_empty() || sent & 0xC0 == 0x40 {
                     self.frame.push(sent);
                 }
@@ -229,6 +247,8 @@ struct Wire {
     /// The card leaves the slot once this many more bytes have gone out.
     pull_after: Option<usize>,
     panel_bytes: Vec<u8>,
+    /// Selected since the last idle clocks, so it may still drive its data line.
+    card_holds_data_line: bool,
 }
 
 impl Wire {
@@ -253,18 +273,27 @@ impl Wire {
         }
         if !self.card_selected {
             assert_eq!(sent, 0xFF, "only idle clocks go out unselected");
+            if self.hz <= SPEC_IDENTIFY_HZ {
+                self.card.wake_clocks += 8;
+            }
+            self.card_holds_data_line = false;
             return 0xFF;
         }
+        self.card_holds_data_line = true;
         assert!(self.hz <= CARD_HZ, "a card byte above the card's clock");
         let answer = self.card.exchange(sent);
         if self.card.spi_mode && !self.card.identified {
-            assert!(self.hz <= IDENTIFY_HZ, "identified above the slow clock");
+            assert!(
+                self.hz <= SPEC_IDENTIFY_HZ,
+                "identified above the slow clock"
+            );
         }
         answer
     }
 
     fn pull(&mut self) {
         self.present = false;
+        self.card_holds_data_line = false;
     }
 
     /// Put a card in. It has just been powered, so it is not in SPI mode.
@@ -414,6 +443,7 @@ fn bus_with(card: &RamCard) -> (FakeBus, Rc<RefCell<Wire>>) {
         bytes_to_empty_slot: 0,
         pull_after: None,
         panel_bytes: Vec::new(),
+        card_holds_data_line: false,
     }));
     let board = FakeBoard {
         spi: FakeSpi(wire.clone()),
@@ -428,6 +458,10 @@ fn assert_panel_has_the_bus(bus: &mut FakeBus, wire: &Rc<RefCell<Wire>>) {
         let wire = wire.borrow();
         assert!(!wire.card_selected, "the card is still selected");
         assert_eq!(wire.hz, PANEL_HZ);
+        assert!(
+            !wire.card_holds_data_line,
+            "no idle clocks after the session"
+        );
     }
     bus.board_mut().paint(0x5A);
     assert_eq!(wire.borrow().panel_bytes.last(), Some(&0x5A));
@@ -532,6 +566,7 @@ fn a_pulled_card_ends_the_session() {
             let mut blocks = vec![Block::new(); 8];
             assert!(file.read_blocks(&mut blocks).is_err());
             let sent = wire.borrow().card_bytes;
+            assert!(!wire.borrow().card_selected, "selected after the pull");
 
             // It comes back unidentified, so this session leaves it alone.
             wire.borrow_mut().insert(card.disk.clone());
@@ -597,6 +632,7 @@ fn a_refresh_during_a_session_has_the_bus_to_itself() {
     assert_eq!(wire.borrow().panel_bytes, [50, 60]);
     assert_eq!(wire.borrow().bytes_to_empty_slot, 0);
     assert_panel_has_the_bus(&mut bus, &wire);
+    assert!(!bus.is_warm(), "the pull was seen when the session ended");
 }
 
 #[test]
@@ -639,4 +675,108 @@ fn a_failed_write_identifies_the_card_again() {
 
     assert_eq!(read_file(&mut bus, "BOOK.BIN").as_deref(), Ok(&b"text"[..]));
     assert_eq!(wire.borrow().count(0), 2);
+}
+
+#[test]
+fn the_identification_clock_is_the_specifications() {
+    assert_eq!(IDENTIFY_HZ, SPEC_IDENTIFY_HZ);
+}
+
+#[test]
+fn an_empty_slot_forgets_the_card_without_the_retry() {
+    let card = card_with("BOOK.BIN", b"text");
+    let (mut bus, wire) = bus_with(&card);
+    assert_eq!(read_file(&mut bus, "BOOK.BIN").as_deref(), Ok(&b"text"[..]));
+    assert!(bus.is_warm());
+    wire.borrow_mut().pull();
+    assert!(bus.acquire_device().is_err());
+    bus.release_device();
+    assert!(!bus.is_warm());
+}
+
+#[test]
+fn a_panel_left_selected_is_deselected_before_the_card_is_used() {
+    let card = card_with("BOOK.BIN", b"text");
+    let (mut bus, wire) = bus_with(&card);
+    // A refresh that failed partway.
+    wire.borrow_mut().panel_selected = true;
+    assert_eq!(read_file(&mut bus, "BOOK.BIN").as_deref(), Ok(&b"text"[..]));
+    assert!(wire.borrow().panel_bytes.is_empty());
+    assert_panel_has_the_bus(&mut bus, &wire);
+}
+
+struct StuckPainter;
+
+impl SessionProgress<FakeBus> for StuckPainter {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn report(&mut self, device: &mut FakeDevice<'_>, percent: u8) {
+        device.lend_panel(|board| {
+            board.paint(percent);
+            // The refresh failed with the panel still selected.
+            board.wire.borrow_mut().panel_selected = true;
+        });
+    }
+}
+
+#[test]
+fn a_loan_that_leaves_the_panel_selected_still_returns_the_bus() {
+    let card = card_with("BOOK.BIN", &[9; 2048]);
+    let (mut bus, wire) = bus_with(&card);
+    let mut painter = StuckPainter;
+    FakeCard::reporting(&mut bus, &mut painter)
+        .with_root_reporting(|root, sink| {
+            let file = root
+                .open_file_in_dir("BOOK.BIN", Mode::ReadOnly)
+                .expect("open the file");
+            let mut half = [0; 1024];
+            sink.report(50);
+            assert_eq!(file.read(&mut half).expect("read after"), 1024);
+            assert_eq!(half, [9; 1024]);
+        })
+        .expect("the session runs");
+    assert_eq!(wire.borrow().panel_bytes, [50]);
+    assert_panel_has_the_bus(&mut bus, &wire);
+}
+
+#[test]
+fn a_failed_read_identifies_the_card_again() {
+    let card = card_with("BOOK.BIN", &[5; 1024]);
+    let (mut bus, wire) = bus_with(&card);
+    FakeCard::new(&mut bus)
+        .with_root(|root| {
+            let file = root
+                .open_file_in_dir("BOOK.BIN", Mode::ReadOnly)
+                .expect("open the file");
+            wire.borrow_mut().card.corrupt_reads = true;
+            let mut blocks = vec![Block::new(); 2];
+            assert!(file.read_blocks(&mut blocks).is_err());
+            wire.borrow_mut().card.corrupt_reads = false;
+        })
+        .expect("the session had started");
+    assert_panel_has_the_bus(&mut bus, &wire);
+    assert!(!bus.is_warm());
+    assert_eq!(
+        read_file(&mut bus, "BOOK.BIN").as_deref(),
+        Ok(&[5; 1024][..])
+    );
+    assert_eq!(wire.borrow().count(0), 2);
+}
+
+#[test]
+fn a_pulled_card_is_reported_as_not_found() {
+    let card = card_with("BOOK.BIN", b"text");
+    let (mut bus, wire) = bus_with(&card);
+    let device = bus.acquire_device().expect("the card identifies");
+    wire.borrow_mut().pull();
+    let mut blocks = [Block::new()];
+    assert!(matches!(
+        device.read(&mut blocks, BlockIdx(0)),
+        Err(embedded_sdmmc::SdCardError::CardNotFound)
+    ));
+    assert!(!wire.borrow().card_selected);
+    bus.release_device();
+    assert_panel_has_the_bus(&mut bus, &wire);
 }
