@@ -1363,10 +1363,10 @@ mod type_sheet {
     fn changing_the_pack_mid_book_sets_the_book_again_in_it() {
         let card = two_packs();
         let mut device = on_the_type_sheet(&card);
-        device.touch(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
+        device.choose_type(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
         assert_settled(&device, FontFamily::Merriweather, 0, None);
 
-        device.touch(typeface(SettingValue::FontFamily(FontFamily::Custom)));
+        device.choose_type(typeface(SettingValue::FontFamily(FontFamily::Custom)));
         assert_settled(&device, FontFamily::Custom, 0, Some("ALPHA.FNT"));
         let bare = (
             device.store.custom_font_identity(),
@@ -1375,7 +1375,7 @@ mod type_sheet {
         );
         assert_eq!(bare.0, ui::custom_font::layout_identity(BARE));
 
-        device.touch(typeface(SettingValue::FontPack(1)));
+        device.choose_type(typeface(SettingValue::FontPack(1)));
         assert_settled(&device, FontFamily::Custom, 1, Some("BRAVO.FNT"));
         assert_eq!(
             device.store.custom_font_identity(),
@@ -1384,12 +1384,12 @@ mod type_sheet {
         assert_ne!(device.store.page_fingerprint(device.app.page), bare.1);
 
         // Back in the first pack, the book is set as it was.
-        device.touch(typeface(SettingValue::FontFamily(FontFamily::Custom)));
+        device.choose_type(typeface(SettingValue::FontFamily(FontFamily::Custom)));
         assert_settled(&device, FontFamily::Custom, 0, Some("ALPHA.FNT"));
         assert_eq!(lines(&device), bare.2);
 
         // The choice is what the next boot restores.
-        device.touch(typeface(SettingValue::FontPack(1)));
+        device.choose_type(typeface(SettingValue::FontPack(1)));
         device.sleep();
         let woken = Device::wake(&card);
         assert_eq!(
@@ -1404,14 +1404,14 @@ mod type_sheet {
     fn literata_picked_after_an_unlisted_boot_is_saved() {
         let card = two_packs();
         let mut device = on_the_type_sheet(&card);
-        device.touch(typeface(SettingValue::FontPack(1)));
+        device.choose_type(typeface(SettingValue::FontPack(1)));
         device.sleep();
         card.disk.refuse_reads_with_magic(Some(*FONT_PACK_MAGIC));
         let mut device = on_the_type_sheet(&card);
         card.disk.refuse_reads_with_magic(None);
         assert_settled(&device, FontFamily::Literata, 0, None);
         for family in [FontFamily::Merriweather, FontFamily::Literata] {
-            device.touch(typeface(SettingValue::FontFamily(family)));
+            device.choose_type(typeface(SettingValue::FontFamily(family)));
             assert_settled(&device, family, 0, None);
         }
         device.sleep();
@@ -1424,7 +1424,7 @@ mod type_sheet {
     /// else under way.
     fn settled_lines(pack: u8) -> Vec<String> {
         let mut device = on_the_type_sheet(&two_packs());
-        device.touch(typeface(match pack {
+        device.choose_type(typeface(match pack {
             0 => SettingValue::FontFamily(FontFamily::Custom),
             pack => SettingValue::FontPack(pack),
         }));
@@ -1456,7 +1456,7 @@ mod type_sheet {
         device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
         let cache_dir = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
         card.delete(&format!("{cache_dir}/CONT.BIN"));
-        device.touch_only(value);
+        device.choose_type_only(value);
         device.run_queued();
         assert!(
             device
@@ -1588,8 +1588,8 @@ mod type_sheet {
     fn a_pack_chosen_while_another_is_being_set_is_refused() {
         let mut device = on_the_type_sheet(&two_packs());
         // Nothing runs between the two choices: the first is still owed.
-        device.touch_only(typeface(SettingValue::FontFamily(FontFamily::Custom)));
-        device.touch_only(typeface(SettingValue::FontPack(1)));
+        device.choose_type_only(typeface(SettingValue::FontFamily(FontFamily::Custom)));
+        device.choose_type_only(typeface(SettingValue::FontPack(1)));
         device.run_queued();
         device.settle();
         // The Type sheet takes no change while a relayout is owed, so the
