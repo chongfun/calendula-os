@@ -20,6 +20,7 @@ pub async fn run(mut lpwr: LPWR<'static>) {
     let mut sleep_generation: u32 = 0;
     let mut seen_activity = power_activity_snapshot();
 
+    let mut refusal_logged = false;
     loop {
         match select(POWER_EVENTS.receive(), Timer::at(deadline)).await {
             Either::First(event) => match event {
@@ -45,6 +46,10 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     browser_seq,
                 } => {
                     sleep_generation = sleep_generation.wrapping_add(1);
+                    if wake_would_leave_slot(&mut refusal_logged) {
+                        deadline = Instant::now() + idle;
+                        continue;
+                    }
                     let res = enter_sleep(
                         sleep_generation,
                         SleepTrigger::Explicit,
@@ -104,6 +109,10 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     continue;
                 }
                 esp_println::println!("s3-power: idle timeout");
+                if wake_would_leave_slot(&mut refusal_logged) {
+                    deadline = Instant::now() + idle;
+                    continue;
+                }
                 sleep_generation = sleep_generation.wrapping_add(1);
                 match enter_sleep(sleep_generation, SleepTrigger::Idle, idle, seen_activity).await {
                     SleepOutcome::Continue(new_idle) => {
@@ -140,6 +149,19 @@ enum SleepOutcome {
 }
 
 /// If multiple notifications accumulated during a sleep handshake, use the
+/// Whether to stay awake because a wake may not come back to this firmware. The
+/// log says so once.
+fn wake_would_leave_slot(logged: &mut bool) -> bool {
+    if crate::ota_update::wake_keeps_slot() {
+        return false;
+    }
+    if !*logged {
+        *logged = true;
+        esp_println::println!("s3-power: no deep sleep; the running slot is not confirmed valid");
+    }
+    true
+}
+
 /// latest producer-observed activity rather than the first queued event.
 fn idle_after_sleep(
     before: PowerActivitySnapshot,

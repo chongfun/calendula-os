@@ -640,6 +640,19 @@ pub fn plan_mark_app_valid(
     })
 }
 
+/// Whether the next reset starts the slot that this boot started, as far as
+/// `otadata` decides it. A deep-sleep wake is a reset too.
+///
+/// An entry still in its trial state is the exception. The bootloader rolls back
+/// from an image that was started once and never marked valid, so the next reset
+/// starts the other slot. Erased `otadata` has no trial state.
+pub fn next_reset_keeps_slot(
+    sector0: &[u8; SELECT_ENTRY_LEN],
+    sector1: &[u8; SELECT_ENTRY_LEN],
+) -> bool {
+    plan_mark_app_valid(sector0, sector1).is_none()
+}
+
 /// The single otadata write that makes `dest_slot` the next boot target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OtaSwitch {
@@ -1731,6 +1744,34 @@ mod tests {
 
         let valid = sw.entry.to_bytes();
         assert_eq!(plan_mark_app_valid(&old, &valid), None);
+    }
+
+    #[test]
+    fn only_an_unmarked_trial_changes_the_slot_at_the_next_reset() {
+        let erased = [0xFFu8; SELECT_ENTRY_LEN];
+        let entry = |seq, state| SelectEntry::new(seq, state).to_bytes();
+        // Flashed over USB, so no update ever wrote an entry.
+        assert!(next_reset_keeps_slot(&erased, &erased));
+        assert!(next_reset_keeps_slot(&entry(1, OTA_IMG_VALID), &erased));
+
+        for trial in [OTA_IMG_NEW, OTA_IMG_PENDING_VERIFY] {
+            let old = entry(3, OTA_IMG_VALID);
+            let new = entry(4, trial);
+            assert!(!next_reset_keeps_slot(&old, &new));
+            // Marking the slot is what makes it safe.
+            let marked = plan_mark_app_valid(&old, &new).expect("a trial can be marked");
+            assert!(next_reset_keeps_slot(&old, &marked.entry.to_bytes()));
+            // An older entry in its trial state does not count.
+            assert!(next_reset_keeps_slot(
+                &entry(3, trial),
+                &entry(4, OTA_IMG_VALID)
+            ));
+        }
+        // The bootloader has rolled back already and stays where it is.
+        assert!(next_reset_keeps_slot(
+            &entry(3, OTA_IMG_VALID),
+            &entry(4, OTA_IMG_ABORTED)
+        ));
     }
 
     #[test]
