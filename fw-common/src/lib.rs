@@ -7,6 +7,8 @@
 pub use app_core::*;
 pub use channels::*;
 #[cfg(feature = "touch-ui")]
+pub use clock::*;
+#[cfg(feature = "touch-ui")]
 pub use touch_frame::*;
 #[cfg(feature = "touch-ui")]
 pub use touch_input::{
@@ -24,6 +26,8 @@ pub mod bench_selftest;
 pub mod board;
 pub mod catalog;
 pub mod channels;
+#[cfg(feature = "touch-ui")]
+pub mod clock;
 pub mod log;
 pub mod mdns;
 pub mod pad;
@@ -143,6 +147,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(wake_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -251,6 +256,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -316,6 +322,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -425,6 +432,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(gated_task.as_mut().poll(&mut cx), Poll::Pending));
@@ -510,6 +518,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -692,6 +701,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(
@@ -1630,6 +1640,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             })
             .unwrap();
         assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));

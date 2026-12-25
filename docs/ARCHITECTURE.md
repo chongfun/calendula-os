@@ -958,8 +958,11 @@ pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
 emitting 9 card targets (or 10 when the underlying reading page supports
 frontlight edge slides) plus outside-tap dismiss, strict modal
 isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
-key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps left/right tap
-and horizontal swipe page turns plus a center-tap bordered opaque white Imprint
+key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps tap
+and horizontal swipe page turns (five targets from `reading_tap_zones`: the
+left quarter of the page at full height goes back, the middle half of the
+width by the middle half of the height opens the hub, and the bands above and
+below the hub zone and the right quarter go forward) plus a bordered opaque white Imprint
 `ReadingOverlay::TouchHub` card (9 base hit targets: `HeaderInfo` swallow,
 `Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
 document-order navigation, `Library`, `Contents`, `Aa` enabled only when
@@ -1068,6 +1071,113 @@ label follows the destination (`HOME`, `UP`, or `TO BOOK`). Library uses the
 same rectangle for `CANCEL` during a pending browse, including partial rescan
 redraws. The book actions sheet handles taps there through its outside dismissal
 rule.
+
+Every touch screen returns from that one place. Wireless and Book details draw
+the same footer (`HOME` or `TO BOOK` sending `UiAction::Back`, and `CLOSE`
+sending `UiAction::DismissLibraryModal`), and no touch header carries a return
+control. The book actions sheet has one way out, the footer `CANCEL` and any
+tap outside the card, and only the row that opens a screen (`Book details`)
+draws an arrow. `Clear cache` runs at once and draws none.
+
+Touch `Settings` shows every choice it can as segments, `Images` included
+(`Display`, `Placeholder`, `Suppress`). A stepper is left for the typeface and
+the two light rows. A stepper end with nothing further draws nothing and
+pushes no target. The light rows step with a minus and a plus through
+`UiAction::StepFrontlight { warmth, up }`, which moves one level from the
+current value on `FRONTLIGHT_LEVELS` or `FRONTLIGHT_WARMTHS`, so a second tap
+counts even though the label is still the old one. The light and its saved
+value change on each step. The label repaints once:
+`app_core::touch_step_defers_repaint` holds it for
+`TOUCH_STEP_REPAINT_QUIET_MS` after the last step, and for
+`TOUCH_STEP_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
+refresh would drop the tap in progress. Any other render draws the current
+label and cancels the held one. Both emulators hold the repaint the same way.
+
+On a board with a clock, Settings ends with a `Clock` row showing the time,
+or `not set`, and a `Set` button (`UiAction::OpenClock`). It is not a
+`SettingKey`, and the time is not saved, because the clock chip keeps it. The
+eleventh row closes up the row spacing
+(`touch_settings_visible_rows`, `SettingsRowMetrics::for_list`), so portrait
+stays one page and landscape two. A board without a clock has no Clock row
+and keeps the roomier spacing. The reading hub's header shows the time left of
+the battery when the clock is set.
+
+`Set` opens the Set clock screen, which is the Settings view with
+`ReaderState::clock_draft` holding the time being composed. It starts from the
+clock's reading, or `CLOCK_DRAFT_START` (12:00) when the clock has none. Plus
+and minus over the hours, the minute tens and the minute ones send
+`UiAction::StepClock { field, up }`, each group wrapping alone
+(`step_clock_minutes`). The digit steps hold their repaint as the light steps
+do. `SET CLOCK` sends `UiAction::SetClock`; the footer `CANCEL`, Home and
+leaving Settings drop the draft. While the draft is open no other Settings
+action runs.
+
+The same screen chooses how times are written, with `12-hour` and `24-hour`
+buttons above the digits in portrait and beside them in landscape
+(`UiAction::SetClockFormat`). `ClockFormat` is a setting: it holds as soon as
+it is tapped, whether or not the time is then set, and `format_clock` writes
+the Clock row and the hub header as `21:41` or `9:41 PM`. On the 12-hour
+clock the screen adds AM or PM as a fourth group (`ClockField::Meridiem`),
+where either step is the other half of the day, and the hour turns through
+its own half. A draft is a minute of the day whichever format shows it.
+
+The format is saved with the other settings. It rides
+`PersistedAppState::clock_format` and `PointerSettings::clock_format` into bit
+5 of the `AppStateRecord` alignment byte (`proto::nvm::pack_clock_format`),
+beside the alignment, image mode and margins, and comes back on the
+`Restored` and `SettingsRestored` events. Zero is 24-hour, so a record written
+without the bit reads as 24-hour and the record version stays the same. The
+field is not behind `touch-ui`: a board with no clock shows no time but hands
+the bit back as it found it, so a card that visits one keeps the choice.
+
+The reducer keeps no time. `WallClock` is `ABSENT` on a board with no clock,
+`UNSET` for a clock with no time, or a minute of the day. The app task copies
+the latest reading in with `ReaderState::with_clock` before each input, and
+`send_render` stamps the request with the reading at that moment.
+`app_core::touch_clock_set` names the one input that sets the clock, and the
+app task passes its time to `fw_common::request_wall_clock_set`. A frame
+carries the draft as `ClockDraft`, two bytes, which keeps `RenderRequest` at
+128 bytes under `touch-ui`.
+
+`fw_common::clock` is the cell between the two tasks. The X4 Pro input task
+owns the BM8563 because it owns I2C0. Each poll `InputRuntime::poll_clock`
+takes a waiting time (`take_wall_clock_set`), writes it with the seconds at
+zero and the chip's date kept (or 2026-01-01 when the chip has no valid
+date), then reads the chip about once a second and publishes the reading. A
+reading published while a set is waiting is dropped, so the old time cannot
+reappear after `SET CLOCK`. A failed read keeps the last reading. The input
+task tries a failed write again on the next two polls of the chip
+(`ClockWrite`) and does not publish a reading in between. A newer time
+replaces one still being tried. Before the device sleeps the task uses up the
+tries that are left, because deep sleep restarts the firmware and would drop
+them. When every try fails the next reading shows the chip's own time. The
+sleep frame carries no time, since it stands for as
+long as the device is off.
+The desktop emulator takes a scenario-wide `clock = "9:41"` or `"unset"` and
+has no clock without it; its window gives a touch board a clock with no time
+set, at start and on a switch to that board. A scenario's
+`clock_format = "12-hour"` starts it with that format saved, and `[expect]`
+can check `clock_format`. The web emulator starts a touch board at the
+visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.
+
+A touch Library row marks the book the reader has open with a bar in the left
+margin and a heavier title (`UiLibraryRow::open`). The store answers it by
+place and size (`ReaderStore::folder_row_is_reading_book`), so a book of the
+same name in another folder is not marked. `BezelKeys` rows leave it false.
+
+A tap is refused while a refresh is in flight, with one exception. When the
+display task starts a render that `app_core::render_is_touch_page_turn` calls
+a page turn (bare Reading over bare Reading, same book and orientation) and
+the published frame is a bare reading page, it leaves the touch frame standing
+(`fence_touch_frame_for_render`) and publishes the new map in place
+(`publish_carried_touch_frame`) when it routes the same
+(`HitMap::routes_like`). The frame keeps its epoch, so a contact that began
+before the render still resolves. `PublishedFrameMeta::reading_page` tells the
+app task, which then takes `PagePrev` and `PageNext` during a render the way
+it takes a page key (`page_turn_tap_rides_render`) and turns again when the
+render ends. Hub taps and edge slides still wait for the settled frame. A
+render that draws anything else, or a frame retired in between, publishes
+normally under a new epoch.
 
 Both native (`--input-model touch-first`)
 and web (`?model=touch-first`) emulators expose explicit model selection alongside
@@ -2826,7 +2936,7 @@ fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT
 fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
-fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch
+fw_s3::input               InterruptExecutor<2> (FROM_CPU_INTR2, Priority1) input task: I2C0 (Bm8563/Cw2017/Gt911), digital buttons, charger stat, wake-pin handoff, `TouchPollController` + `HitMap` touch, clock reads and sets through `fw_common::clock`
 fw_s3::log                 `bench_log!` telemetry macro gated on `serial-log`
 fw_s3::bench_selftest      thin S3 wrapper over fw_common::bench_selftest (`bench-selftest` feature)
 fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + storage::card::Card + uploads

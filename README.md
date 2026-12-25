@@ -66,14 +66,23 @@ click away.
 - **A shell drawn for fingers**: Home, Library, Contents, Settings and
   Wireless show controls you tap. Swipe to page through a list. Library,
   Contents and Settings show the page count at the top left, and a tap on the
-  center of the footer returns Home, goes up a folder, or resumes your book
-- **Reading by touch**: tap either side of the page or swipe to turn it. Tap
-  the center for the reading hub, with chapter steps, Library, Contents,
-  Home, and an Aa sheet that changes the type over the live page
+  center of the footer returns Home, goes up a folder, or resumes your book.
+  Every screen returns from that same place, and Library marks the book you
+  have open
+- **Reading by touch**: tap the left edge of the page to go back, and the
+  right side, top or bottom to go forward, or swipe. A tap made while the page
+  is still changing turns the next one. Tap the middle for the reading hub,
+  with chapter steps, Library, Contents, Home, and an Aa sheet that changes
+  the type over the live page
 - **Frontlight**: cool and warm light. While reading, slide along the left
   edge for brightness and the right edge for warmth. Double-tap Home to
-  switch the light on or off. Settings has both controls too, and the reader
-  remembers them
+  switch the light on or off. Settings has both controls too, where each tap
+  on - or + changes the light at once, and the reader remembers them
+- **A clock you set on the device**: Settings has a Clock row. Tap Set, step
+  the hours and minutes, and tap Set clock. The reading hub then shows the
+  time beside the battery. The same screen switches between the 24-hour and
+  12-hour clock, and the reader remembers the choice. The clock keeps running
+  while the reader sleeps
 - **Keys when you want them**: the two side keys turn pages, and the
   capacitive Home pad goes Home
 

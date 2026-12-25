@@ -1880,6 +1880,38 @@ impl ReaderStore {
         self.folder_rows().get(offset)
     }
 
+    /// Whether `row` of the folder being browsed is the book `book_id` names
+    /// for the reader, matched by root, locator and size. The loaded book
+    /// answers before the staged one, because staging another row for an
+    /// open leaves the old book loaded until that open lands.
+    pub fn folder_row_is_reading_book(&self, row: &FolderRow, book_id: u32) -> bool {
+        if row.is_dir {
+            return false;
+        }
+        let open = if self.loaded_book_identity(book_id).is_some() {
+            self.loaded_book_snapshot()
+        } else {
+            self.reading_book_identity(book_id).and_then(|identity| {
+                self.active_book_snapshot().filter(|staged| {
+                    staged.identity == identity
+                        && self.active_reader_handle == Self::selected_book_index(book_id)
+                })
+            })
+        };
+        let Some(open) = open else {
+            return false;
+        };
+        let folder = self.browse.path().as_str();
+        let in_folder = match open.path.strip_suffix(row.name.as_str()) {
+            Some(rest) if folder.is_empty() => rest.is_empty(),
+            Some(rest) => rest
+                .strip_suffix(proto::library_path::SEPARATOR)
+                .is_some_and(|rest| rest == folder),
+            None => false,
+        };
+        in_folder && row.at == open.root && row.size == open.identity.1
+    }
+
     /// The known row nearest the page at `start`, for the listing to seek
     /// from: a resident row or a checkpoint in the same region, before or
     /// after it. `None` when nothing is in that region, or `start` opens it.
@@ -4107,6 +4139,74 @@ mod tests {
         // Another handle is not the loaded book's, so it gets the row.
         let other = app_core::ReaderSource::sd(1).book_id();
         assert_eq!(store.loaded_book_identity(other), None);
+    }
+
+    /// The Library marks the open book by root, locator and size, so a file
+    /// of the same name in another folder or root, or of another size, is
+    /// not it. Staging a different row for an open leaves the mark where the
+    /// loaded book is.
+    #[test]
+    fn folder_row_is_the_reading_book_only_at_its_own_place() {
+        use proto::library_path::BookRoot;
+        let mut store = Box::new(ReaderStore::new());
+        let alias = embedded_sdmmc::ShortFileName::this_dir();
+        let book_id = app_core::ReaderSource::sd(0).book_id();
+        store.set_active_entry(
+            0,
+            "Dune.epub",
+            Some(BookRoot::Library),
+            "Herbert/Dune.epub",
+            3_000,
+            0x1234_5678,
+            None,
+            None,
+        );
+        store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        assert!(store.loaded_book_identity(book_id).is_some());
+
+        let marks = |store: &ReaderStore| -> std::vec::Vec<bool> {
+            store
+                .folder_rows()
+                .iter()
+                .map(|row| store.folder_row_is_reading_book(row, book_id))
+                .collect()
+        };
+
+        // At the library root the same file name is another book.
+        store.begin_folder_page(0);
+        store.push_folder_row("Dune.epub", alias, false, 3_000, BookRoot::Library);
+        store.push_folder_row("Herbert", alias, true, 0, BookRoot::Library);
+        assert_eq!(marks(&store), [false, false]);
+
+        // In its own folder: the row with its root and size, and no other.
+        let _ = store
+            .browse_mut()
+            .choose(1, "Herbert", app_core::browse::Row::Folder);
+        assert_eq!(store.browse().path().as_str(), "Herbert");
+        store.begin_folder_page(0);
+        store.push_folder_row("Dune.epub", alias, false, 3_000, BookRoot::Library);
+        store.push_folder_row("Dune.epub", alias, false, 3_001, BookRoot::Library);
+        store.push_folder_row("Dune.epub", alias, false, 3_000, BookRoot::CardRoot);
+        store.push_folder_row("Messiah Dune.epub", alias, false, 3_000, BookRoot::Library);
+        store.push_folder_row("Dune.epub", alias, true, 3_000, BookRoot::Library);
+        assert_eq!(marks(&store), [true, false, false, false, false]);
+
+        // Another handle does not match any row here.
+        let other = app_core::ReaderSource::sd(1).book_id();
+        assert!(!store.folder_row_is_reading_book(&store.folder_rows()[0], other));
+
+        // A row staged ahead of its open does not take the mark.
+        store.set_active_entry(
+            1,
+            "Messiah Dune.epub",
+            Some(BookRoot::Library),
+            "Herbert/Messiah Dune.epub",
+            3_000,
+            0x0bad_cafe,
+            None,
+            None,
+        );
+        assert_eq!(marks(&store), [true, false, false, false, false]);
     }
 
     /// A failed open keeps the handle, so the reader view shows this book's

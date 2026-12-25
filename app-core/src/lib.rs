@@ -99,12 +99,20 @@ pub const fn touch_toc_visible_rows(portrait: bool) -> usize {
     }
 }
 
+/// The most rows the `TouchFirst` Settings list holds at its roomy spacing
+/// with a whole number of pages either way up: one portrait page, two
+/// landscape ones.
+pub const TOUCH_SETTINGS_ROOMY_ROWS: usize = 10;
+
 /// Number of Settings rows shown per aligned page under [`UiInputModel::TouchFirst`].
-pub const fn touch_settings_visible_rows(portrait: bool) -> usize {
-    if portrait {
-        10
+/// A list longer than [`TOUCH_SETTINGS_ROOMY_ROWS`] closes up its rows to
+/// seat one more per page, which keeps the page counts where they were.
+pub const fn touch_settings_visible_rows(portrait: bool, total_rows: usize) -> usize {
+    let roomy = if portrait { 10 } else { 5 };
+    if total_rows > TOUCH_SETTINGS_ROOMY_ROWS {
+        roomy + 1
     } else {
-        5
+        roomy
     }
 }
 
@@ -1112,6 +1120,13 @@ pub const fn setting_key_for_row(row: usize, frontlight_available: bool) -> Opti
     }
 }
 
+/// Rows in the `TouchFirst` Settings list: its settings, then the Clock row
+/// on a board that has a clock.
+#[cfg(feature = "touch-ui")]
+pub const fn touch_settings_row_count(frontlight_available: bool, clock: WallClock) -> usize {
+    settings_item_count_for_model(frontlight_available, true) as usize + clock.available() as usize
+}
+
 /// Find the 0-based displayed row index of `target` in `TouchFirst` Settings.
 #[cfg(feature = "touch-ui")]
 pub const fn touch_settings_row_for_key(
@@ -1137,10 +1152,11 @@ pub const fn touch_settings_row_for_key(
 pub const fn touch_settings_page_start_for_key(
     target: SettingKey,
     frontlight_available: bool,
+    clock: WallClock,
     portrait: bool,
 ) -> usize {
-    let total = settings_item_count_for_model(frontlight_available, true) as usize;
-    let rows = touch_settings_visible_rows(portrait);
+    let total = touch_settings_row_count(frontlight_available, clock);
+    let rows = touch_settings_visible_rows(portrait, total);
     match touch_settings_row_for_key(target, frontlight_available) {
         Some(row) => aligned_page_start(row, total, rows),
         None => 0,
@@ -1287,6 +1303,145 @@ impl TouchReadingHubCaps {
     }
 }
 
+/// How a time of day is written: 24-hour, or 12-hour with AM and PM.
+///
+/// The format is saved with the other settings. Every board carries it, so
+/// a card that visits a board with no clock comes back with the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClockFormat {
+    #[default]
+    TwentyFourHour = 0,
+    TwelveHour = 1,
+}
+
+impl ClockFormat {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::TwentyFourHour),
+            1 => Some(Self::TwelveHour),
+            _ => None,
+        }
+    }
+}
+
+/// Minutes in a day, the range of a [`WallClock`] reading.
+#[cfg(feature = "touch-ui")]
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+
+/// The time of day as the board's clock last reported it, to the minute.
+///
+/// `app-core` keeps no time of its own. The firmware copies the clock's
+/// reading in before each input and stamps it on each render.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClock(u16);
+
+#[cfg(feature = "touch-ui")]
+impl WallClock {
+    /// The board has no clock, so nothing offers one.
+    pub const ABSENT: Self = Self(u16::MAX);
+    /// The board has a clock with no time to give: it has not been set, or
+    /// it lost power since.
+    pub const UNSET: Self = Self(u16::MAX - 1);
+
+    /// A clock reading `minute_of_day` minutes past midnight.
+    pub const fn at(minute_of_day: u16) -> Self {
+        Self(minute_of_day % MINUTES_PER_DAY)
+    }
+
+    pub const fn available(self) -> bool {
+        self.0 != Self::ABSENT.0
+    }
+
+    pub const fn minute_of_day(self) -> Option<u16> {
+        if self.0 < MINUTES_PER_DAY {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+}
+
+/// The time being composed on the Set clock screen, as a frame carries it.
+/// It is two bytes so that [`RenderRequest`] stays inside its size budget.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockDraft(u16);
+
+#[cfg(feature = "touch-ui")]
+impl ClockDraft {
+    /// Settings shows its list and no time is being composed.
+    pub const NONE: Self = Self(u16::MAX);
+
+    pub const fn new(minute_of_day: Option<u16>) -> Self {
+        match minute_of_day {
+            Some(minute) => Self(minute % MINUTES_PER_DAY),
+            None => Self::NONE,
+        }
+    }
+
+    pub const fn minute_of_day(self) -> Option<u16> {
+        if self.0 < MINUTES_PER_DAY {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+}
+
+/// One digit group on the Set clock screen.
+#[cfg(feature = "touch-ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClockField {
+    Hour = 0,
+    MinuteTens = 1,
+    MinuteOnes = 2,
+    /// AM or PM, on a 12-hour clock. A step either way is the other half
+    /// of the day.
+    Meridiem = 3,
+}
+
+/// Where the Set clock screen starts when the clock has no time to offer.
+#[cfg(feature = "touch-ui")]
+pub const CLOCK_DRAFT_START: u16 = 12 * 60;
+
+/// Step one digit group of a time of day. Each group wraps on its own and
+/// leaves the others alone, like the wheels of a travel clock. On a 12-hour
+/// clock the hour turns through its own half of the day, and AM or PM is a
+/// group of its own.
+#[cfg(feature = "touch-ui")]
+pub const fn step_clock_minutes(
+    minute_of_day: u16,
+    field: ClockField,
+    up: bool,
+    format: ClockFormat,
+) -> u16 {
+    let minute_of_day = minute_of_day % MINUTES_PER_DAY;
+    let (hour, minute) = (minute_of_day / 60, minute_of_day % 60);
+    let (tens, ones) = (minute / 10, minute % 10);
+    const fn wrap(value: u16, count: u16, up: bool) -> u16 {
+        if up {
+            (value + 1) % count
+        } else {
+            (value + count - 1) % count
+        }
+    }
+    match field {
+        ClockField::Hour => {
+            let hour = match format {
+                ClockFormat::TwentyFourHour => wrap(hour, 24, up),
+                ClockFormat::TwelveHour => hour / 12 * 12 + wrap(hour % 12, 12, up),
+            };
+            hour * 60 + minute
+        }
+        ClockField::MinuteTens => hour * 60 + wrap(tens, 6, up) * 10 + ones,
+        ClockField::MinuteOnes => hour * 60 + tens * 10 + wrap(ones, 10, up),
+        ClockField::Meridiem => (minute_of_day + MINUTES_PER_DAY / 2) % MINUTES_PER_DAY,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderRequest {
     pub kind: RenderKind,
@@ -1354,6 +1509,16 @@ pub struct RenderRequest {
     /// Aligned first-row index of the current paginated list view (`TouchFirst`).
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
+    /// The time of day this frame shows, where it shows one.
+    #[cfg(feature = "touch-ui")]
+    pub clock: WallClock,
+    /// The time being composed on the Set clock screen, or
+    /// [`ClockDraft::NONE`] when Settings shows its list.
+    #[cfg(feature = "touch-ui")]
+    pub clock_draft: ClockDraft,
+    /// How this frame writes a time.
+    #[cfg(feature = "touch-ui")]
+    pub clock_format: ClockFormat,
     pub sync_status: SyncStatus,
     /// Saved network name for the Wireless screen; len 0 when none.
     pub wifi_ssid: [u8; 32],
@@ -2898,6 +3063,7 @@ fn departing_record(previous: &ReaderState, next: &ReaderState) -> PersistedAppS
         front_buttons: now.front_buttons,
         alignment: now.alignment,
         margins: now.margins,
+        clock_format: now.clock_format,
         font_list: now.font_list,
         image_mode: now.image_mode,
         frontlight_available: now.frontlight_available,
@@ -3669,6 +3835,7 @@ pub enum LibraryEvent {
         alignment: u8,
         image_mode: u8,
         margins: u8,
+        clock_format: u8,
     },
     /// The saved reading settings, sent when the saved book is no longer in
     /// the catalog. Without them the next save writes the defaults over the
@@ -3684,6 +3851,7 @@ pub enum LibraryEvent {
         alignment: u8,
         image_mode: u8,
         margins: u8,
+        clock_format: u8,
     },
     /// Saved dual-channel frontlight brightness and warmth loaded from
     /// `/READER/LIGHTA.BIN` / `LIGHTB.BIN`.
@@ -4450,6 +4618,7 @@ pub struct PersistedAppState {
     pub alignment: u8,
     pub image_mode: u8,
     pub margins: u8,
+    pub clock_format: u8,
     /// The list of font packs `font_family` names a place in, by the `list`
     /// of [`LibraryEvent::CustomFont`]. Zero under a built-in family.
     pub font_list: u8,
@@ -4470,6 +4639,7 @@ pub struct PointerSettings {
     pub refresh_policy: u8,
     pub front_buttons: u8,
     pub image_mode: u8,
+    pub clock_format: u8,
     pub frontlight_available: bool,
     pub frontlight_brightness: u8,
     pub frontlight_warmth: u8,
@@ -4483,6 +4653,7 @@ impl PointerSettings {
             refresh_policy: state.refresh_policy,
             front_buttons: state.front_buttons,
             image_mode: state.image_mode,
+            clock_format: state.clock_format,
             frontlight_available: state.frontlight_available,
             frontlight_brightness: state.frontlight_brightness,
             frontlight_warmth: state.frontlight_warmth,
@@ -4546,6 +4717,8 @@ pub struct ReaderState {
     pub font_list: u8,
     pub alignment: Alignment,
     pub margins: Margins,
+    /// How a time is written, on a board that shows one.
+    pub clock_format: ClockFormat,
     pub image_mode: ImageMode,
     /// Whether the card has an SD font pack. See [`Self::font_packs`] for
     /// how many.
@@ -4633,6 +4806,13 @@ pub struct ReaderState {
     pub touch_chapter_jump_seq: u16,
     #[cfg(feature = "touch-ui")]
     pub builtin_chapter_count: u8,
+    /// The board clock's reading as of the last input.
+    #[cfg(feature = "touch-ui")]
+    pub clock: WallClock,
+    /// The time being composed on the Set clock screen; see
+    /// [`RenderRequest::clock_draft`].
+    #[cfg(feature = "touch-ui")]
+    pub clock_draft: Option<u16>,
 }
 
 impl ReaderState {
@@ -4719,6 +4899,7 @@ impl ReaderState {
             font_list: 0,
             alignment: Alignment::Justified,
             margins: Margins::Narrow,
+            clock_format: ClockFormat::TwentyFourHour,
             image_mode: ImageMode::Display,
             custom_font_available: false,
             font_pack_count: 0,
@@ -4768,6 +4949,10 @@ impl ReaderState {
             touch_chapter_jump_seq: 0,
             #[cfg(feature = "touch-ui")]
             builtin_chapter_count: 0,
+            #[cfg(feature = "touch-ui")]
+            clock: WallClock::ABSENT,
+            #[cfg(feature = "touch-ui")]
+            clock_draft: None,
         }
     }
 
@@ -4782,6 +4967,14 @@ impl ReaderState {
     /// Enables or disables board frontlight controls in Settings.
     pub const fn with_frontlight_available(mut self, available: bool) -> Self {
         self.frontlight_available = available;
+        self
+    }
+
+    /// Copies in the board clock's latest reading. The Set clock screen's
+    /// draft is the reader's own and does not follow it.
+    #[cfg(feature = "touch-ui")]
+    pub const fn with_clock(mut self, clock: WallClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -4868,6 +5061,11 @@ impl ReaderState {
         {
             if next.view != AppView::Reading {
                 next.touch_relayout_pending = false;
+            }
+            // The Set clock screen lives inside Settings. Any input that
+            // opens or leaves Settings closes it.
+            if self.view != AppView::Settings || next.view != AppView::Settings {
+                next.clock_draft = None;
             }
             if !ReaderSource::from_book_id(next.book_id).is_sd() {
                 next.touch_place_pending = false;
@@ -5141,6 +5339,12 @@ impl ReaderState {
                 self
             }
             AppView::Settings => {
+                if self.clock_draft.is_some() {
+                    // Leaving the Set clock screen drops its draft. The
+                    // clock keeps the time it had.
+                    self.clock_draft = None;
+                    return self;
+                }
                 let mut return_view = match self.settings_return_origin {
                     ReturnOrigin::Home => AppView::Home,
                     ReturnOrigin::Reading => AppView::Reading,
@@ -5589,6 +5793,7 @@ impl ReaderState {
         alignment: u8,
         image_mode: u8,
         margins: u8,
+        clock_format: u8,
     ) {
         if let Some(orientation) = display_orientation_from_u8(reading_orientation) {
             self.orientation = orientation;
@@ -5620,6 +5825,9 @@ impl ReaderState {
         }
         if let Some(margins) = Margins::from_u8(margins) {
             self.margins = margins;
+        }
+        if let Some(format) = ClockFormat::from_u8(clock_format) {
+            self.clock_format = format;
         }
     }
 
@@ -6148,6 +6356,7 @@ impl ReaderState {
                 alignment,
                 image_mode,
                 margins,
+                clock_format,
             } => {
                 self.book_id = book_id;
                 #[cfg(feature = "touch-ui")]
@@ -6193,6 +6402,7 @@ impl ReaderState {
                     alignment,
                     image_mode,
                     margins,
+                    clock_format,
                 );
             }
             LibraryEvent::SettingsRestored {
@@ -6206,6 +6416,7 @@ impl ReaderState {
                 alignment,
                 image_mode,
                 margins,
+                clock_format,
             } => {
                 self.read_request_pending = false;
                 self.adopt_saved_settings(
@@ -6219,6 +6430,7 @@ impl ReaderState {
                     alignment,
                     image_mode,
                     margins,
+                    clock_format,
                 );
             }
             LibraryEvent::FrontlightRestored { brightness, warmth } => {
@@ -6418,6 +6630,12 @@ impl ReaderState {
             },
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
+            #[cfg(feature = "touch-ui")]
+            clock: self.clock,
+            #[cfg(feature = "touch-ui")]
+            clock_draft: ClockDraft::new(self.clock_draft),
+            #[cfg(feature = "touch-ui")]
+            clock_format: self.clock_format,
             sync_status: self.sync_status,
             wifi_ssid: self.wifi_ssid,
             wifi_ssid_len: self.wifi_ssid_len,
@@ -6440,6 +6658,7 @@ impl ReaderState {
             alignment: self.alignment as u8,
             image_mode: self.image_mode as u8,
             margins: self.margins as u8,
+            clock_format: self.clock_format as u8,
             font_list: if self.font_family == FontFamily::Custom {
                 self.font_list
             } else {
@@ -7236,14 +7455,14 @@ impl ReaderState {
                     touch_toc_visible_rows(portrait),
                 ) as u16
             }
-            AppView::Settings => clamp_page_start(
-                usize::from(self.touch_viewport_start),
-                usize::from(settings_item_count_for_model(
-                    self.frontlight_available,
-                    true,
-                )),
-                touch_settings_visible_rows(portrait),
-            ) as u16,
+            AppView::Settings => {
+                let total = touch_settings_row_count(self.frontlight_available, self.clock);
+                clamp_page_start(
+                    usize::from(self.touch_viewport_start),
+                    total,
+                    touch_settings_visible_rows(portrait, total),
+                ) as u16
+            }
             AppView::Home | AppView::Reading | AppView::Wireless => 0,
         };
     }
@@ -7265,6 +7484,7 @@ impl ReaderState {
             self.touch_viewport_start = touch_settings_page_start_for_key(
                 SettingKey::Orientation,
                 self.frontlight_available,
+                self.clock,
                 is_portrait(self.orientation),
             ) as u16;
         } else if is_portrait(self.orientation) != is_portrait(prev_orientation) {
@@ -7318,11 +7538,11 @@ impl ReaderState {
                 self
             }
             AppView::Settings => {
-                let total = usize::from(settings_item_count_for_model(
-                    self.frontlight_available,
-                    true,
-                ));
-                let rows = touch_settings_visible_rows(portrait);
+                if self.clock_draft.is_some() {
+                    return self;
+                }
+                let total = touch_settings_row_count(self.frontlight_available, self.clock);
+                let rows = touch_settings_visible_rows(portrait, total);
                 let cur = usize::from(self.touch_viewport_start);
                 let start = if forward {
                     step_page_next(cur, total, rows)
@@ -7465,6 +7685,7 @@ impl ReaderState {
                     touch_settings_page_start_for_key(
                         SettingKey::RefreshPolicy,
                         next.frontlight_available,
+                        next.clock,
                         is_portrait(next.orientation),
                     ) as u16
                 } else {
@@ -7620,6 +7841,23 @@ impl ReaderState {
 
     #[cfg(feature = "touch-ui")]
     fn apply_touch_action(self, ctx: ReducerContext, action: touch::UiAction) -> Self {
+        // The Set clock screen owns Settings while it is up. Only its own
+        // controls and the ways out act, whatever a stale frame or a swipe
+        // sends.
+        if self.view == AppView::Settings
+            && self.clock_draft.is_some()
+            && !matches!(
+                action,
+                touch::UiAction::StepClock { .. }
+                    | touch::UiAction::SetClock
+                    | touch::UiAction::SetClockFormat(_)
+                    | touch::UiAction::Back
+                    | touch::UiAction::Home
+                    | touch::UiAction::LegacyButton(Button::Back)
+            )
+        {
+            return self;
+        }
         match action {
             touch::UiAction::LegacyButton(button) => {
                 if button == Button::Power {
@@ -7871,6 +8109,77 @@ impl ReaderState {
             touch::UiAction::SetFrontlight { brightness, warmth } => {
                 self.set_frontlight(brightness, warmth)
             }
+            touch::UiAction::StepFrontlight { warmth, up } => {
+                let key = if warmth {
+                    SettingKey::FrontlightWarmth
+                } else {
+                    SettingKey::FrontlightBrightness
+                };
+                if !self.frontlight_available || !self.can_adjust_touch_setting(key) {
+                    return self;
+                }
+                let (current, steps): (u8, &[u8]) = if warmth {
+                    (self.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+                } else {
+                    (self.frontlight_brightness, &FRONTLIGHT_LEVELS)
+                };
+                let target = if up {
+                    steps.iter().copied().find(|&step| step > current)
+                } else {
+                    steps.iter().copied().rfind(|&step| step < current)
+                };
+                match target {
+                    Some(value) if warmth => self.set_frontlight_warmth(value),
+                    Some(value) => self.set_frontlight_brightness(value),
+                    None => self,
+                }
+            }
+            touch::UiAction::OpenClock => {
+                let mut next = self;
+                if self.input_model == UiInputModel::TouchFirst
+                    && self.view == AppView::Settings
+                    && self.clock.available()
+                {
+                    next.clock_draft =
+                        Some(self.clock.minute_of_day().unwrap_or(CLOCK_DRAFT_START));
+                }
+                next
+            }
+            touch::UiAction::StepClock { field, up } => {
+                let mut next = self;
+                // AM and PM exist only on a 12-hour clock. A 24-hour screen
+                // offers no such step, so one from a stale frame does nothing.
+                let offered =
+                    field != ClockField::Meridiem || self.clock_format == ClockFormat::TwelveHour;
+                if self.view == AppView::Settings && offered {
+                    if let Some(draft) = self.clock_draft {
+                        next.clock_draft =
+                            Some(step_clock_minutes(draft, field, up, self.clock_format));
+                    }
+                }
+                next
+            }
+            touch::UiAction::SetClockFormat(format) => {
+                let mut next = self;
+                // The format is a setting, so it holds at once and is saved
+                // with the others. The time being composed stays as it is.
+                if self.view == AppView::Settings && self.clock_draft.is_some() {
+                    next.clock_format = format;
+                }
+                next
+            }
+            touch::UiAction::SetClock => {
+                let mut next = self;
+                if self.view == AppView::Settings && self.clock.available() {
+                    if let Some(draft) = self.clock_draft {
+                        // The firmware sees the draft close on this action
+                        // and writes the time to the board's clock.
+                        next.clock = WallClock::at(draft);
+                        next.clock_draft = None;
+                    }
+                }
+                next
+            }
             touch::UiAction::StartPortal => {
                 let mut next = self;
                 if next.view == AppView::Wireless
@@ -8010,7 +8319,10 @@ impl ReaderState {
                     touch_first,
                 ));
                 let visible_rows = if touch_first {
-                    touch_settings_visible_rows(portrait)
+                    touch_settings_visible_rows(
+                        portrait,
+                        touch_settings_row_count(self.frontlight_available, self.clock),
+                    )
                 } else {
                     settings_visible_rows(portrait, self.frontlight_available)
                 };
@@ -8072,6 +8384,94 @@ pub fn touch_first_input_owes_render(
     prev_req.battery_percent = 0;
     next_req.battery_percent = 0;
     prev_req != next_req
+}
+
+/// How long a Settings step control stays quiet after a tap before its
+/// value repaints. Long enough that unhurried taps fall inside one window,
+/// since a tap that lands during the refresh is dropped.
+#[cfg(feature = "touch-ui")]
+pub const TOUCH_STEP_REPAINT_QUIET_MS: u32 = 750;
+
+/// How long that repaint waits again when its window ends with a finger on
+/// the glass. Starting a refresh then would drop the tap in progress.
+#[cfg(feature = "touch-ui")]
+pub const TOUCH_STEP_REPAINT_CONTACT_RETRY_MS: u32 = 200;
+
+/// Whether an input was a Settings step whose repaint can wait for the taps
+/// to stop: a light row or a digit on the Set clock screen. The steps are
+/// relative, so each tap counts before the frame shows the last one. If the
+/// step changed anything else on screen, the repaint does not wait.
+#[cfg(feature = "touch-ui")]
+pub fn touch_step_defers_repaint(
+    event: InputEvent,
+    previous: &ReaderState,
+    next: &ReaderState,
+) -> bool {
+    let InputEvent::Touch { action, .. } = event else {
+        return false;
+    };
+    if next.input_model != UiInputModel::TouchFirst || next.view != AppView::Settings {
+        return false;
+    }
+    let stepped = match action {
+        touch::UiAction::StepFrontlight { .. }
+            if next.frontlight_available
+                && (previous.frontlight_brightness != next.frontlight_brightness
+                    || previous.frontlight_warmth != next.frontlight_warmth) =>
+        {
+            previous.set_frontlight(next.frontlight_brightness, next.frontlight_warmth)
+        }
+        touch::UiAction::StepClock { .. }
+            if previous.clock_draft.is_some()
+                && next.clock_draft.is_some()
+                && previous.clock_draft != next.clock_draft =>
+        {
+            let mut stepped = *previous;
+            stepped.clock_draft = next.clock_draft;
+            stepped
+        }
+        _ => return false,
+    };
+    stepped.render_request(RenderKind::Page) == next.render_request(RenderKind::Page)
+}
+
+/// The time an input set the board's clock to, in minutes past midnight: the
+/// Set clock screen's Set, taken with a draft open. The reducer has no clock
+/// to write, so whoever applied the input writes this to the board's.
+#[cfg(feature = "touch-ui")]
+pub fn touch_clock_set(
+    event: InputEvent,
+    previous: &ReaderState,
+    next: &ReaderState,
+) -> Option<u16> {
+    let InputEvent::Touch {
+        action: touch::UiAction::SetClock,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match (previous.clock_draft, next.clock_draft) {
+        (Some(draft), None) if next.clock.minute_of_day() == Some(draft) => Some(draft),
+        _ => None,
+    }
+}
+
+/// Whether drawing `next` over `shown` is a page turn: one reading page of a
+/// book replacing another with nothing over either, held the same way up.
+/// The tap zones are the same on both, so the display keeps them live
+/// through the refresh and a tap during it turns another page.
+#[cfg(feature = "touch-ui")]
+pub fn render_is_touch_page_turn(shown: &RenderRequest, next: &RenderRequest) -> bool {
+    let bare_page = |request: &RenderRequest| {
+        request.input_model == UiInputModel::TouchFirst
+            && request.view == AppView::Reading
+            && request.reading_overlay.is_none()
+    };
+    bare_page(shown)
+        && bare_page(next)
+        && shown.book_id == next.book_id
+        && shown.orientation == next.orientation
 }
 
 #[cfg(feature = "touch-ui")]
@@ -9433,6 +9833,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(
@@ -9742,7 +10143,9 @@ mod tests {
         // C3 and 120 -> 128 under `touch-ui`. The channel pays 32 bytes and
         // the planner 8.
         //
-        // `font_pack` takes one of the spare bytes in that word.
+        // `font_pack` takes one of the spare bytes in that word. Under
+        // `touch-ui` the clock, its two-byte draft and the clock format fill
+        // the rest of it, so the next field starts a new word.
         #[cfg(not(feature = "touch-ui"))]
         assert_eq!(core::mem::size_of::<RenderRequest>(), 120);
         #[cfg(feature = "touch-ui")]
@@ -10565,6 +10968,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
             // The browse answers. Each settles a `LibraryBrowse` wait, and a
             // dropped one leaves the Library rail held on a press nothing
@@ -12864,6 +13268,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(restored.font_size, FontSize::Large);
@@ -13006,6 +13411,7 @@ mod tests {
                 alignment: 1,
                 image_mode: 1,
                 margins: 0,
+                clock_format: 0,
             },
         );
         // Every field differs from the boot default, or adopting it proves nothing.
@@ -13051,6 +13457,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins: 0,
+            clock_format: 0,
         }
         .must_be_delivered());
     }
@@ -13422,6 +13829,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(state.book_id, ReaderSource::sd(2).book_id());
@@ -13473,6 +13881,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(state.selection, home_selection);
@@ -14015,6 +14424,7 @@ mod tests {
                     alignment: 0,
                     image_mode: 0,
                     margins: 0,
+                    clock_format: 0,
                 },
             );
             (next.font_family, next.font_pack)
@@ -14052,6 +14462,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(state.book_id, 2);
@@ -14113,6 +14524,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(state.book_id, book_b);
@@ -14254,6 +14666,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins: 0,
+            clock_format: 0,
         };
         let woken = ReaderState::boot_into_reading().apply_library_event(CTX, restored);
         assert_eq!(woken.view, AppView::Reading);
@@ -14287,6 +14700,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(builtin.view, AppView::Home);
@@ -15415,6 +15829,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins: 0,
+            clock_format: 0,
             font_list: 0,
             frontlight_available: false,
             frontlight_brightness: 0,
@@ -16569,6 +16984,7 @@ mod tests {
             alignment: 0,
             image_mode: 0,
             margins,
+            clock_format: 0,
         };
         let restored = ReaderState::boot().apply_library_event(CTX, saved(Margins::Wide as u8));
         assert_eq!(restored.margins, Margins::Wide);
@@ -16809,8 +17225,12 @@ mod tests {
         assert_eq!(touch_library_visible_rows(false), 6);
         assert_eq!(touch_toc_visible_rows(true), 11);
         assert_eq!(touch_toc_visible_rows(false), 6);
-        assert_eq!(touch_settings_visible_rows(true), 10);
-        assert_eq!(touch_settings_visible_rows(false), 5);
+        assert_eq!(touch_settings_visible_rows(true, 10), 10);
+        assert_eq!(touch_settings_visible_rows(false, 10), 5);
+        // One row more than the roomy list holds closes the rows up
+        // instead of adding a page for it.
+        assert_eq!(touch_settings_visible_rows(true, 11), 11);
+        assert_eq!(touch_settings_visible_rows(false, 11), 6);
 
         // Empty list stays at page 1 of 1 with start 0.
         assert_eq!(aligned_page_start(4, 0, 10), 0);
@@ -17506,6 +17926,431 @@ mod tests {
         assert_eq!(touch.reading_overlay, ReadingOverlay::None);
         assert_eq!(touch.page, page);
         assert_eq!(touch.view, AppView::Reading);
+    }
+
+    /// Light steps are relative to the app's value, so taps sent against one
+    /// drawn frame each move a level, stop at the ends, and act only where
+    /// the light rows are shown.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_light_steps_walk_the_levels_from_the_current_value() {
+        let step = |state: ReaderState, warmth: bool, up: bool| {
+            state.apply_input(
+                CTX,
+                InputEvent::Touch {
+                    action: touch::UiAction::StepFrontlight { warmth, up },
+                    frame_epoch: 0,
+                },
+            )
+        };
+        let mut state = ReaderState::boot().with_frontlight_available(true);
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Settings;
+        state = state.set_frontlight(0, 0);
+
+        // The same frame's "raise" target, tapped past the last level.
+        for expected in [10, 25, 50, 75, 100, 100] {
+            state = step(state, false, true);
+            assert_eq!(state.frontlight_brightness, expected);
+        }
+        assert_eq!(state.frontlight_warmth, 0);
+
+        for expected in [75, 50, 25, 10, 0, 0] {
+            state = step(state, false, false);
+            assert_eq!(state.frontlight_brightness, expected);
+        }
+
+        state = step(step(state, true, true), true, true);
+        assert_eq!(state.frontlight_warmth, 50);
+        state = step(state, true, false);
+        assert_eq!(state.frontlight_warmth, 25);
+        assert_eq!(state.frontlight_brightness, 0);
+
+        // A value between levels, as an edge slide can leave, steps to the
+        // nearest level in the direction asked.
+        state = state.set_frontlight(40, 60);
+        assert_eq!(step(state, false, true).frontlight_brightness, 50);
+        assert_eq!(step(state, false, false).frontlight_brightness, 25);
+        assert_eq!(step(state, true, true).frontlight_warmth, 75);
+        assert_eq!(step(state, true, false).frontlight_warmth, 50);
+
+        // No light, or a screen that does not show the rows: nothing moves.
+        let mut dark = state;
+        dark.frontlight_available = false;
+        assert_eq!(step(dark, false, true), dark);
+        let mut home = state;
+        home.view = AppView::Home;
+        assert_eq!(step(home, false, true), home);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn touch_action(state: ReaderState, action: touch::UiAction) -> ReaderState {
+        state.apply_input(
+            CTX,
+            InputEvent::Touch {
+                action,
+                frame_epoch: 0,
+            },
+        )
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn touch_settings_with_clock(clock: WallClock) -> ReaderState {
+        let mut state = ReaderState::boot()
+            .with_frontlight_available(true)
+            .with_clock(clock);
+        state.input_model = UiInputModel::TouchFirst;
+        state.view = AppView::Settings;
+        state
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn clock_digit_groups_wrap_on_their_own() {
+        use ClockField::{Hour, Meridiem, MinuteOnes, MinuteTens};
+        let at = |hour: u16, minute: u16| hour * 60 + minute;
+        let step =
+            |from, field, up| step_clock_minutes(from, field, up, ClockFormat::TwentyFourHour);
+        assert_eq!(step(at(9, 41), Hour, true), at(10, 41));
+        assert_eq!(step(at(23, 41), Hour, true), at(0, 41));
+        assert_eq!(step(at(0, 41), Hour, false), at(23, 41));
+        assert_eq!(step(at(9, 41), MinuteTens, true), at(9, 51));
+        assert_eq!(step(at(9, 51), MinuteTens, true), at(9, 1));
+        assert_eq!(step(at(9, 1), MinuteTens, false), at(9, 51));
+        assert_eq!(step(at(9, 49), MinuteOnes, true), at(9, 40));
+        assert_eq!(step(at(9, 40), MinuteOnes, false), at(9, 49));
+        // The last minute of the day stays inside the day whichever way.
+        assert_eq!(step(at(23, 59), MinuteOnes, true), at(23, 50));
+        assert_eq!(step(at(23, 59), MinuteTens, true), at(23, 9));
+
+        // On a 12-hour clock the hour turns through its own half of the day:
+        // 11 AM goes up to 12 AM and 12 PM goes down to 11 PM.
+        let step12 = |from, field, up| step_clock_minutes(from, field, up, ClockFormat::TwelveHour);
+        assert_eq!(step12(at(9, 41), Hour, true), at(10, 41));
+        assert_eq!(step12(at(11, 41), Hour, true), at(0, 41));
+        assert_eq!(step12(at(0, 41), Hour, false), at(11, 41));
+        assert_eq!(step12(at(23, 41), Hour, true), at(12, 41));
+        assert_eq!(step12(at(12, 41), Hour, false), at(23, 41));
+        // AM or PM is its own group. A step in either direction switches
+        // to the other half of the day.
+        for up in [true, false] {
+            assert_eq!(step12(at(9, 41), Meridiem, up), at(21, 41));
+            assert_eq!(step12(at(21, 41), Meridiem, up), at(9, 41));
+            assert_eq!(step12(at(0, 5), Meridiem, up), at(12, 5));
+        }
+        // The minutes step the same way on either clock.
+        assert_eq!(step12(at(23, 59), MinuteOnes, true), at(23, 50));
+        assert_eq!(step12(at(23, 59), MinuteTens, true), at(23, 9));
+        assert_eq!(WallClock::at(MINUTES_PER_DAY + 5).minute_of_day(), Some(5));
+        assert!(WallClock::UNSET.available());
+        assert_eq!(WallClock::UNSET.minute_of_day(), None);
+        assert!(!WallClock::ABSENT.available());
+    }
+
+    /// The 12-hour or 24-hour choice is made on the Set clock screen, holds
+    /// at once, and is a saved setting. It does not touch the time.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn clock_format_is_chosen_on_the_set_clock_screen_and_saved_as_a_setting() {
+        use touch::UiAction;
+        let list = touch_settings_with_clock(WallClock::at(9 * 60 + 41));
+        assert_eq!(list.clock_format, ClockFormat::TwentyFourHour);
+        assert_eq!(list.persisted().clock_format, 0);
+        // The list offers no format control, so one from a stale frame does
+        // nothing there.
+        let twelve = UiAction::SetClockFormat(ClockFormat::TwelveHour);
+        assert_eq!(touch_action(list, twelve), list);
+
+        let open = touch_action(list, UiAction::OpenClock);
+        let chosen = touch_action(open, twelve);
+        assert_eq!(chosen.clock_format, ClockFormat::TwelveHour);
+        assert_eq!(chosen.clock_draft, open.clock_draft);
+        assert_eq!(chosen.clock, open.clock);
+        assert_eq!(
+            chosen.render_request(RenderKind::Page).clock_format,
+            ClockFormat::TwelveHour
+        );
+        // Choosing a format writes nothing to the board's clock.
+        let tap = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        assert_eq!(touch_clock_set(tap(twelve), &open, &chosen), None);
+
+        // It is saved like any setting, whichever record carries it.
+        assert_eq!(chosen.persisted().clock_format, 1);
+        assert!(progress_owed(&open, &chosen, None));
+        assert_eq!(
+            PointerSettings::from_persisted(chosen.persisted()).clock_format,
+            1
+        );
+        assert_eq!(departing_record(&open, &chosen).clock_format, 1);
+        // Choosing the current format again does not trigger a save.
+        assert!(!progress_owed(&chosen, &touch_action(chosen, twelve), None));
+
+        // AM and PM are a group of their own on the 12-hour clock, and the
+        // hour turns inside its half of the day.
+        let meridiem = UiAction::StepClock {
+            field: ClockField::Meridiem,
+            up: true,
+        };
+        let evening = touch_action(chosen, meridiem);
+        assert_eq!(evening.clock_draft, Some(21 * 60 + 41));
+        let hour_up = UiAction::StepClock {
+            field: ClockField::Hour,
+            up: true,
+        };
+        let mut late = evening;
+        for _ in 0..3 {
+            late = touch_action(late, hour_up);
+        }
+        assert_eq!(late.clock_draft, Some(12 * 60 + 41));
+        // The 24-hour screen has no AM or PM to step.
+        assert_eq!(touch_action(open, meridiem), open);
+
+        // Leaving the screen, or setting the time, keeps the format.
+        assert_eq!(
+            touch_action(evening, UiAction::Back).clock_format,
+            ClockFormat::TwelveHour
+        );
+        let set = touch_action(evening, UiAction::SetClock);
+        assert_eq!(set.clock_format, ClockFormat::TwelveHour);
+        assert_eq!(set.clock, WallClock::at(21 * 60 + 41));
+        // Reopen the screen and switch back to the 24-hour clock.
+        let reopened = touch_action(set, UiAction::OpenClock);
+        let back_to_24 = touch_action(
+            reopened,
+            UiAction::SetClockFormat(ClockFormat::TwentyFourHour),
+        );
+        assert_eq!(back_to_24.clock_format, ClockFormat::TwentyFourHour);
+        assert_eq!(back_to_24.clock_draft, Some(21 * 60 + 41));
+
+        // A restore brings the saved format back. A value this firmware does
+        // not know leaves the format as it was.
+        let saved = |clock_format| LibraryEvent::SettingsRestored {
+            reading_orientation: 0,
+            refresh_policy: 0,
+            font_size: FontSize::Medium as u8,
+            line_spacing: LineSpacing::Normal as u8,
+            font_weight: 0,
+            font_family: 0,
+            front_buttons: 0,
+            alignment: 0,
+            image_mode: 0,
+            margins: 0,
+            clock_format,
+        };
+        let restored = ReaderState::boot().apply_library_event(CTX, saved(1));
+        assert_eq!(restored.clock_format, ClockFormat::TwelveHour);
+        assert_eq!(
+            restored.apply_library_event(CTX, saved(2)).clock_format,
+            ClockFormat::TwelveHour
+        );
+        assert_eq!(
+            restored.apply_library_event(CTX, saved(0)).clock_format,
+            ClockFormat::TwentyFourHour
+        );
+    }
+
+    /// The Set clock screen composes a time apart from the running clock and
+    /// writes it only on Set. Every other way out leaves the clock alone.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn set_clock_screen_composes_a_draft_and_sets_it_only_on_set() {
+        use touch::UiAction;
+        let running = WallClock::at(9 * 60 + 41);
+        let list = touch_settings_with_clock(running);
+
+        let open = touch_action(list, UiAction::OpenClock);
+        assert_eq!(open.clock_draft, Some(9 * 60 + 41));
+        assert_eq!(open.view, AppView::Settings);
+
+        // A minute passing does not move the draft under the reader's taps.
+        let later = open.with_clock(WallClock::at(9 * 60 + 42));
+        let stepped = touch_action(
+            touch_action(
+                later,
+                UiAction::StepClock {
+                    field: ClockField::Hour,
+                    up: true,
+                },
+            ),
+            UiAction::StepClock {
+                field: ClockField::MinuteOnes,
+                up: false,
+            },
+        );
+        assert_eq!(stepped.clock_draft, Some(10 * 60 + 40));
+        assert_eq!(stepped.clock, WallClock::at(9 * 60 + 42));
+
+        let set = touch_action(stepped, UiAction::SetClock);
+        assert_eq!(set.clock, WallClock::at(10 * 60 + 40));
+        assert_eq!(set.clock_draft, None);
+        assert_eq!(set.view, AppView::Settings);
+
+        // Only that Set tells the firmware to write the board's clock.
+        let tap = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        assert_eq!(
+            touch_clock_set(tap(UiAction::SetClock), &stepped, &set),
+            Some(10 * 60 + 40)
+        );
+        assert_eq!(touch_clock_set(tap(UiAction::SetClock), &set, &set), None);
+        assert_eq!(touch_clock_set(tap(UiAction::Back), &stepped, &set), None);
+        let step = UiAction::StepClock {
+            field: ClockField::Hour,
+            up: true,
+        };
+        assert_eq!(touch_clock_set(tap(step), &later, &stepped), None);
+        assert_eq!(
+            touch_clock_set(InputEvent::home_tap(80), &stepped, &set),
+            None
+        );
+
+        // The footer's way back, the Home key and the Home action all drop
+        // the draft.
+        let back = touch_action(stepped, UiAction::Back);
+        assert_eq!(back.clock_draft, None);
+        assert_eq!(back.view, AppView::Settings);
+        assert_eq!(back.clock, stepped.clock);
+        let home_key = stepped.apply_input(CTX, InputEvent::home_tap(80));
+        assert_eq!(home_key.clock_draft, None);
+        assert_eq!(home_key.clock, stepped.clock);
+        let home = touch_action(stepped, UiAction::Home);
+        assert_eq!((home.view, home.clock_draft), (AppView::Home, None));
+        // Coming back to Settings shows the list.
+        let again = touch_action(home, UiAction::OpenView(AppView::Settings));
+        assert_eq!((again.view, again.clock_draft), (AppView::Settings, None));
+
+        // While the screen is up, nothing behind it acts.
+        for behind in [
+            UiAction::ListPageNext,
+            UiAction::OpenClock,
+            UiAction::StepFrontlight {
+                warmth: false,
+                up: true,
+            },
+            UiAction::SetSetting {
+                key: SettingKey::FontWeight,
+                value: SettingValue::FontWeight(FontWeight::Heavy),
+            },
+            UiAction::OpenView(AppView::Library),
+        ] {
+            assert_eq!(touch_action(stepped, behind), stepped, "{behind:?}");
+        }
+
+        // A clock with no time starts the draft at noon, and Set gives it one.
+        let unset = touch_action(
+            touch_settings_with_clock(WallClock::UNSET),
+            UiAction::OpenClock,
+        );
+        assert_eq!(unset.clock_draft, Some(CLOCK_DRAFT_START));
+        assert_eq!(
+            touch_action(unset, UiAction::SetClock).clock,
+            WallClock::at(CLOCK_DRAFT_START)
+        );
+
+        // Nothing opens or sets the clock on a board without one, or from
+        // another screen.
+        let absent = touch_settings_with_clock(WallClock::ABSENT);
+        assert_eq!(touch_action(absent, UiAction::OpenClock), absent);
+        assert_eq!(touch_action(list, UiAction::SetClock), list);
+        assert_eq!(
+            touch_action(
+                list,
+                UiAction::StepClock {
+                    field: ClockField::Hour,
+                    up: true
+                }
+            ),
+            list
+        );
+        let mut library = list;
+        library.view = AppView::Library;
+        assert_eq!(touch_action(library, UiAction::OpenClock).clock_draft, None);
+    }
+
+    /// The Clock row is one more row than the roomy list holds, so the list
+    /// seats it by closing up: still one portrait page and two landscape.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn clock_row_joins_the_settings_list_without_adding_a_page() {
+        let clock = WallClock::UNSET;
+        assert_eq!(touch_settings_row_count(true, WallClock::ABSENT), 10);
+        assert_eq!(touch_settings_row_count(true, clock), 11);
+        assert_eq!(touch_settings_row_count(false, clock), 9);
+        for (portrait, pages) in [(true, 1), (false, 2)] {
+            let total = touch_settings_row_count(true, clock);
+            let rows = touch_settings_visible_rows(portrait, total);
+            assert_eq!(viewport_page_info(0, total, rows).1, pages);
+        }
+        // The Type sheet's jump still lands on the page that holds Refresh.
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, true, clock, false),
+            0
+        );
+        assert_eq!(
+            touch_settings_page_start_for_key(SettingKey::Orientation, true, clock, false),
+            6
+        );
+
+        let mut state = touch_settings_with_clock(clock);
+        state.orientation = DisplayOrientation::LandscapeButtonsTop;
+        let second = touch_action(state, touch::UiAction::ListPageNext);
+        assert_eq!(second.touch_viewport_start, 6);
+        assert_eq!(
+            touch_action(second, touch::UiAction::ListPageNext).touch_viewport_start,
+            6
+        );
+    }
+
+    /// A digit step on the Set clock screen holds its repaint like a light
+    /// step does. Opening, setting and leaving repaint at once.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn clock_digit_steps_hold_their_repaint() {
+        use touch::UiAction;
+        let event = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        let step = UiAction::StepClock {
+            field: ClockField::MinuteTens,
+            up: true,
+        };
+        let list = touch_settings_with_clock(WallClock::at(600));
+        let open = touch_action(list, UiAction::OpenClock);
+        assert!(!touch_step_defers_repaint(
+            event(UiAction::OpenClock),
+            &list,
+            &open
+        ));
+        let stepped = touch_action(open, step);
+        assert!(touch_step_defers_repaint(event(step), &open, &stepped));
+        // A step the reducer refused changes nothing and owes nothing.
+        assert!(!touch_step_defers_repaint(event(step), &list, &list));
+        let set = touch_action(stepped, UiAction::SetClock);
+        assert!(!touch_step_defers_repaint(
+            event(UiAction::SetClock),
+            &stepped,
+            &set
+        ));
+        let back = touch_action(stepped, UiAction::Back);
+        assert!(!touch_step_defers_repaint(
+            event(UiAction::Back),
+            &stepped,
+            &back
+        ));
+        // The frame carries the clock and the draft to the renderer.
+        let request = stepped.render_request(RenderKind::Page);
+        assert_eq!(request.clock, WallClock::at(600));
+        assert_eq!(request.clock_draft.minute_of_day(), Some(610));
+        assert_eq!(
+            back.render_request(RenderKind::Page).clock_draft,
+            ClockDraft::NONE
+        );
     }
 
     #[cfg(feature = "touch-ui")]
@@ -18438,6 +19283,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         state.input_model = UiInputModel::TouchFirst;
@@ -18944,6 +19790,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(restored.view, AppView::Reading);
@@ -18982,6 +19829,7 @@ mod tests {
                 alignment: 0,
                 image_mode: 0,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert_eq!(stale_restored.catalog_epoch, 7);
@@ -19012,6 +19860,7 @@ mod tests {
                     alignment: 0,
                     image_mode: 0,
                     margins: 0,
+                    clock_format: 0,
                 },
             )
         };
@@ -20151,6 +21000,7 @@ mod tests {
                 alignment: pending.alignment as u8,
                 image_mode: pending.image_mode as u8,
                 margins: 0,
+                clock_format: 0,
             },
         );
         assert!(!restored.touch_relayout_pending);
@@ -20180,31 +21030,66 @@ mod tests {
             Some(8)
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, false, false),
+            touch_settings_page_start_for_key(
+                SettingKey::RefreshPolicy,
+                false,
+                WallClock::ABSENT,
+                false
+            ),
             5
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, true, false),
+            touch_settings_page_start_for_key(
+                SettingKey::RefreshPolicy,
+                true,
+                WallClock::ABSENT,
+                false
+            ),
             5
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::RefreshPolicy, true, true),
+            touch_settings_page_start_for_key(
+                SettingKey::RefreshPolicy,
+                true,
+                WallClock::ABSENT,
+                true
+            ),
             0
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::FrontButtons, true, false),
+            touch_settings_page_start_for_key(
+                SettingKey::FrontButtons,
+                true,
+                WallClock::ABSENT,
+                false
+            ),
             0
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, false, false),
+            touch_settings_page_start_for_key(
+                SettingKey::FrontlightBrightness,
+                false,
+                WallClock::ABSENT,
+                false
+            ),
             0
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, true, false),
+            touch_settings_page_start_for_key(
+                SettingKey::FrontlightBrightness,
+                true,
+                WallClock::ABSENT,
+                false
+            ),
             5
         );
         assert_eq!(
-            touch_settings_page_start_for_key(SettingKey::FrontlightBrightness, true, true),
+            touch_settings_page_start_for_key(
+                SettingKey::FrontlightBrightness,
+                true,
+                WallClock::ABSENT,
+                true
+            ),
             0
         );
 

@@ -62,12 +62,13 @@ pub fn render_request_with_hit_map(
     state: &app_core::ReaderState,
     request: app_core::RenderRequest,
     library_entries: &[(String, bool)],
+    open_row: Option<usize>,
     library_folder: &str,
     chapter_titles: &[String],
     font_packs: &[String],
     hit_map: &mut HitMap,
 ) {
-    let rows = library_rows(library_entries);
+    let rows = library_rows(library_entries, open_row);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
@@ -85,11 +86,13 @@ pub fn render_request_with_hit_map(
     }
 }
 
-/// The scenario's rows in the shape the shell draws them.
-fn library_rows(entries: &[(String, bool)]) -> Vec<ui::UiLibraryRow<'_>> {
+/// The scenario's rows in the shape the shell draws them. `open_row` is the
+/// row of this listing that holds the open book, when the book is in it.
+fn library_rows(entries: &[(String, bool)], open_row: Option<usize>) -> Vec<ui::UiLibraryRow<'_>> {
     entries
         .iter()
-        .map(|(name, is_folder)| ui::UiLibraryRow {
+        .enumerate()
+        .map(|(row, (name, is_folder))| ui::UiLibraryRow {
             name: name.as_str(),
             is_folder: *is_folder,
             series: "",
@@ -97,6 +100,7 @@ fn library_rows(entries: &[(String, bool)]) -> Vec<ui::UiLibraryRow<'_>> {
             title_len: 0,
             volume: "",
             file_name: "",
+            open: !*is_folder && open_row == Some(row),
         })
         .collect()
 }
@@ -106,9 +110,10 @@ pub fn render_sleep(
     state: &app_core::ReaderState,
     request: app_core::RenderRequest,
     library_entries: &[(String, bool)],
+    open_row: Option<usize>,
     library_folder: &str,
 ) {
-    let rows = library_rows(library_entries);
+    let rows = library_rows(library_entries, open_row);
     let model = demo_model(state, request, &rows, library_folder, &None);
     render_shared_sleep(fb, request, &model);
 }
@@ -359,6 +364,7 @@ mod tests {
             &state,
             state.render_request(app_core::RenderKind::Page),
             &[(String::from("SD Book 1"), false)],
+            None,
             "",
             &[],
             &[],

@@ -1,6 +1,7 @@
-# TouchFirst Settings page 2 in landscape (Refresh, Orientation, Images, Frontlight, Warmth).
+# TouchFirst Settings page 2 in landscape (Orientation, Images, Frontlight, Warmth, Clock).
 input_model = "touch-first"
 frontlight = true
+clock = "9:41"
 
 [[steps]]
 touch = "down"
@@ -14,20 +15,20 @@ x = 400
 y = 768
 advance_ms = 40
 
-# Switch to Landscape directly on Portrait Settings (Orientation row 6: y=464..520, x=320 hits LandscapeButtonsBottom on X4 & X3) and stay on Orientation's page (touch_viewport_start = 5).
+# Switch to Landscape directly on Portrait Settings (Orientation row 6: y=435..491, x=320 hits LandscapeButtonsBottom on X4 & X3) and stay on Orientation's page (touch_viewport_start = 6).
 [[steps]]
 touch = "down"
 x = 320
-y = 492
+y = 463
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 320
-y = 492
+y = 463
 advance_ms = 40
 
 [expect]
 view = "Settings"
 orientation = "landscape-bottom"
-touch_viewport_start = 5
+touch_viewport_start = 6

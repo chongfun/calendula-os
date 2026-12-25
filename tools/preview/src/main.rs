@@ -1996,6 +1996,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "Flowers for Algernon.epub",
+            open: false,
         },
         UiLibraryRow {
             name: "The Time Machine.epub",
@@ -2005,6 +2006,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "The Time Machine.epub",
+            open: false,
         },
         UiLibraryRow {
             name: "Unsong.epub",
@@ -2014,6 +2016,7 @@ fn write_shell_preview(
             title_len: 0,
             volume: "",
             file_name: "Unsong.epub",
+            open: false,
         },
     ];
     let chapters = [
@@ -2110,6 +2113,12 @@ fn write_shell_preview(
         input_model: ui::UiInputModel::BezelKeys,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: 0,
+        #[cfg(feature = "touch-ui")]
+        clock: ui::WallClock::ABSENT,
+        #[cfg(feature = "touch-ui")]
+        clock_draft: None,
+        #[cfg(feature = "touch-ui")]
+        clock_format: ui::ClockFormat::TwentyFourHour,
         library_window_start: 0,
         library_total: entries.len() as u16,
         chapters: &chapters,

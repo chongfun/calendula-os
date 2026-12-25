@@ -296,6 +296,12 @@ pub struct Emulator {
     /// The counts (count, books) of the latest depth-0 listing, used as a
     /// fallback on wake if no parent history exists.
     library_root_counts: (u16, u16),
+    /// The listing the open book was picked from: its depth and the folder
+    /// rows that lead to it. A book the scenario starts with is at the root.
+    open_book_listing: (u8, Vec<u16>),
+    /// The listing of the book an open in flight replaces. A refused open
+    /// puts that book back, and this listing with it.
+    open_listing_rollback: Option<(u8, Vec<u16>)>,
     last_storage: Option<StorageCommand>,
     /// Scenario-driven: leave picked per-book actions unsettled so `Busy`
     /// reaches a frame. Off for interactive use, where a clear that never
@@ -326,6 +332,17 @@ pub struct Emulator {
     frontlight_save_count: u64,
     last_frontlight_save: Option<(u8, u8)>,
     frame_epoch: u32,
+    /// When a Settings step control repaints its value, as the firmware's
+    /// app task holds it: set by a light or clock step, cleared by any render.
+    step_repaint_at_ms: Option<u32>,
+    /// The latest time a touch call gave, which is the only clock there is.
+    touch_now_ms: u32,
+    /// The board clock: what it read when it was last set, and when that
+    /// was on `touch_now_ms`. Absent until a scenario or the window gives
+    /// the emulated board one.
+    wall_clock: app_core::WallClock,
+    wall_clock_set_at_ms: u32,
+    wall_clock_set_count: u64,
     fb_revision: u64,
     displayed_hit_map: HitMap,
     down_hit_map: Option<HitMap>,
@@ -389,6 +406,8 @@ impl Emulator {
             font_packs: Vec::new(),
             library_folder: String::new(),
             library_parent: Vec::new(),
+            open_book_listing: (0, Vec::new()),
+            open_listing_rollback: None,
             library_root_counts: (0, 0),
             last_storage: None,
             hold_storage: false,
@@ -414,6 +433,11 @@ impl Emulator {
             frontlight_save_count: 0,
             last_frontlight_save: None,
             frame_epoch: 0,
+            step_repaint_at_ms: None,
+            touch_now_ms: 0,
+            wall_clock: app_core::WallClock::ABSENT,
+            wall_clock_set_at_ms: 0,
+            wall_clock_set_count: 0,
             fb_revision: 0,
             displayed_hit_map: HitMap::EMPTY,
             down_hit_map: None,
@@ -462,6 +486,51 @@ impl Emulator {
                 self.render(app_core::RenderKind::Page);
             }
         }
+    }
+
+    /// Give the emulated board a clock reading `clock` as of now, or take
+    /// its clock away.
+    pub fn set_wall_clock(&mut self, clock: app_core::WallClock) {
+        self.wall_clock = clock;
+        self.wall_clock_set_at_ms = self.touch_now_ms;
+        self.state = self.state.with_clock(self.wall_clock_now());
+    }
+
+    /// Start with `format` as the saved clock format, as a restore would.
+    pub fn set_clock_format(&mut self, format: app_core::ClockFormat) {
+        self.state.clock_format = format;
+    }
+
+    /// The emulated board clock's reading: the time it was set to, moved on
+    /// by the emulated time since.
+    pub fn wall_clock_now(&self) -> app_core::WallClock {
+        match self.wall_clock.minute_of_day() {
+            Some(minute_of_day) => {
+                let elapsed_min =
+                    self.touch_now_ms.wrapping_sub(self.wall_clock_set_at_ms) / 60_000;
+                let minutes =
+                    (u32::from(minute_of_day) + elapsed_min) % u32::from(app_core::MINUTES_PER_DAY);
+                app_core::WallClock::at(minutes as u16)
+            }
+            None => self.wall_clock,
+        }
+    }
+
+    /// How many times the Set clock screen has set the board clock.
+    pub fn wall_clock_set_count(&self) -> u64 {
+        self.wall_clock_set_count
+    }
+
+    /// Switch boards the way the window's Model control does. The touch
+    /// board has a clock, so a reader without one gets a clock with no time
+    /// set, as the window gives one started on that board.
+    #[cfg(any(feature = "gui", test))]
+    pub fn switch_board(&mut self, input_model: UiInputModel) {
+        // The clock goes in first, so the switch's own frame shows it.
+        if input_model == UiInputModel::TouchFirst && !self.state.clock.available() {
+            self.set_wall_clock(app_core::WallClock::UNSET);
+        }
+        self.set_input_model(input_model);
     }
 
     pub fn set_input_model(&mut self, input_model: UiInputModel) {
@@ -639,10 +708,18 @@ impl Emulator {
         {
             return;
         }
+        // As the firmware's app task does, read the board clock before the
+        // reducer runs, so the Set clock screen starts from the time now.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let previous = self.state;
         self.state = self.state.apply_input(self.ctx, event);
         if matches!(event, InputEvent::ButtonRepeat { .. }) && self.state == previous {
             return;
+        }
+        if app_core::touch_clock_set(event, &previous, &self.state).is_some() {
+            self.wall_clock = self.state.clock;
+            self.wall_clock_set_at_ms = self.touch_now_ms;
+            self.wall_clock_set_count += 1;
         }
         self.retire_open_outside_reading();
         if ReaderSource::from_book_id(self.state.book_id).is_sd()
@@ -815,6 +892,13 @@ impl Emulator {
             }
             let frame_usable = !self.displayed_hit_map.overflowed();
             if !awaiting_jump_result
+                && app_core::touch_step_defers_repaint(event, &previous, &self.state)
+            {
+                self.step_repaint_at_ms = Some(
+                    self.touch_now_ms
+                        .wrapping_add(app_core::TOUCH_STEP_REPAINT_QUIET_MS),
+                );
+            } else if !awaiting_jump_result
                 && app_core::touch_first_input_owes_render(
                     &previous,
                     &self.state,
@@ -936,6 +1020,44 @@ impl Emulator {
                 && self.sd_reader_status == EmulatedReaderStatus::Loading)
     }
 
+    /// Move the emulated clock, repainting a held Settings step value once
+    /// its quiet window has ended. With a finger down the repaint waits,
+    /// as it does on the device, where it would drop the tap in progress.
+    pub fn advance_clock(&mut self, now_ms: u32) {
+        self.touch_now_ms = now_ms;
+        let Some(at_ms) = self.step_repaint_at_ms else {
+            return;
+        };
+        if now_ms.wrapping_sub(at_ms) > u32::MAX / 2 {
+            return;
+        }
+        if self.touch.is_active() {
+            self.step_repaint_at_ms =
+                Some(now_ms.wrapping_add(app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS));
+        } else {
+            self.settle_step_repaint();
+        }
+    }
+
+    /// Whether a Settings step's value repaint is still owed.
+    #[cfg(feature = "gui")]
+    pub fn step_repaint_pending(&self) -> bool {
+        self.step_repaint_at_ms.is_some()
+    }
+
+    /// Draw the light labels a step left out of date, if any are. Skip a
+    /// sleeping panel, because the wake paints the screen with the labels.
+    /// With a finger down the repaint stays owed, as it does on the device.
+    pub fn settle_step_repaint(&mut self) {
+        if self.touch.is_active() {
+            return;
+        }
+        let owed = self.step_repaint_at_ms.take().is_some();
+        if owed && !self.sleeping && self.state.view == AppView::Settings {
+            self.render(app_core::RenderKind::Page);
+        }
+    }
+
     pub fn touch_down(
         &mut self,
         x: u16,
@@ -943,6 +1065,7 @@ impl Emulator {
         now_ms: u32,
         target_bounds: Option<display::Rect>,
     ) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping || self.touch_open_pending() {
             return None;
         }
@@ -972,6 +1095,7 @@ impl Emulator {
     }
 
     pub fn touch_move(&mut self, x: u16, y: u16, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping {
             return None;
         }
@@ -989,6 +1113,7 @@ impl Emulator {
     }
 
     pub fn touch_up(&mut self, point: Option<(u16, u16)>, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         let pt = point.map(|(x, y)| self.clamp_logical_point(x, y));
         let event = self.touch.up(pt, now_ms);
         let down_map = self.down_hit_map.take();
@@ -1017,6 +1142,7 @@ impl Emulator {
     }
 
     pub fn touch_tick(&mut self, now_ms: u32) -> Option<GestureEvent> {
+        self.advance_clock(now_ms);
         if self.sleeping {
             return None;
         }
@@ -1180,6 +1306,20 @@ impl Emulator {
         self.relist_entries();
     }
 
+    /// Which listing is shown: its depth and the folder rows that lead to it.
+    fn shown_listing(&self) -> (u8, Vec<u16>) {
+        let picks = self.library_parent.iter().map(|&(_, _, row)| row);
+        (self.state.library_depth, picks.collect())
+    }
+
+    /// The row of the shown listing that holds the open book. The emulated
+    /// card numbers a book by its row in the listing it was picked from, so
+    /// the same number in another listing is a different book.
+    fn open_library_row(&self) -> Option<usize> {
+        let index = ReaderSource::from_book_id(self.state.book_id).sd_index()?;
+        (self.shown_listing() == self.open_book_listing).then_some(index as usize)
+    }
+
     /// The emulated card's rows for the listing the reducer last took.
     fn relist_entries(&mut self) {
         let books = self.state.library_books;
@@ -1227,6 +1367,7 @@ impl Emulator {
         }
         self.sd_open_layout = None;
         self.sd_open_rollback = None;
+        self.open_listing_rollback = None;
     }
 
     fn cancel_touch_jump(&mut self) {
@@ -1612,6 +1753,20 @@ impl Emulator {
         if removed_relayout_row {
             self.state.invalidate_stale_reading_session(self.ctx);
         }
+        // A book row the reducer took opens the book from the listing shown.
+        let mut listing_before_pick = None;
+        if let LibraryEvent::RowIsBook {
+            request_id, index, ..
+        } = event
+        {
+            let waited = before.library_browse.request_id() == Some(request_id);
+            let opened = self.state.view == AppView::Reading
+                && self.state.book_id == ReaderSource::sd(index).book_id();
+            if waited && opened {
+                let shown = self.shown_listing();
+                listing_before_pick = Some(std::mem::replace(&mut self.open_book_listing, shown));
+            }
+        }
         // After the reducer, and only for the book it settled on. A load
         // answering a book the reader has already left would otherwise show
         // the emulated reader as ready for the one still loading.
@@ -1735,6 +1890,7 @@ impl Emulator {
         };
         if matched_open {
             let rollback = self.sd_open_rollback.take();
+            let listing_rollback = self.open_listing_rollback.take();
             self.cancel_pending_sd_open();
             if let LibraryEvent::BookOpenFailed {
                 catalog_mismatch,
@@ -1745,6 +1901,9 @@ impl Emulator {
                 if let Some((rollback, status)) = rollback {
                     self.state = self.state.restore_after_failed_open(rollback);
                     self.sd_reader_status = status;
+                    if let Some(listing) = listing_rollback {
+                        self.open_book_listing = listing;
+                    }
                 } else {
                     self.sd_reader_status = EmulatedReaderStatus::Error;
                 }
@@ -1912,6 +2071,7 @@ impl Emulator {
             if matches!(command, StorageCommand::OpenBook { .. }) {
                 if self.state.input_model == UiInputModel::TouchFirst {
                     self.track_touch_open(&before, &command);
+                    self.open_listing_rollback = listing_before_pick;
                 } else {
                     self.cancel_pending_sd_open();
                     self.active_book_layout = None;
@@ -2068,7 +2228,10 @@ impl Emulator {
 
     fn render(&mut self, kind: app_core::RenderKind) {
         self.cancel_active_touch_for_conflict();
+        self.step_repaint_at_ms = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
+        // The firmware stamps the clock's reading where it sends a render.
+        self.state = self.state.with_clock(self.wall_clock_now());
         let request = self.state.render_request(kind);
         let loading_plate = request.view == AppView::Reading
             && ReaderSource::from_book_id(request.book_id).is_sd()
@@ -2088,11 +2251,13 @@ impl Emulator {
             display::render::draw_ascii(&mut self.fb, message, 20, 72, false);
             self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
         } else {
+            let open_row = self.open_library_row();
             crate::render::render_request_with_hit_map(
                 &mut self.fb,
                 &self.state,
                 request,
                 &self.library_entries,
+                open_row,
                 &self.library_folder,
                 &self.chapter_titles,
                 &self.font_packs,
@@ -2128,13 +2293,16 @@ impl Emulator {
 
     fn sleep_panel(&mut self) {
         self.cancel_active_touch_for_conflict();
+        self.step_repaint_at_ms = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         self.displayed_hit_map = HitMap::EMPTY;
+        let open_row = self.open_library_row();
         crate::render::render_sleep(
             &mut self.fb,
             &self.state,
             self.state.render_request(app_core::RenderKind::Page),
             &self.library_entries,
+            open_row,
             &self.library_folder,
         );
         #[cfg(feature = "device-x3")]
@@ -2731,12 +2899,18 @@ struct EmulatorApp {
 #[cfg(feature = "gui")]
 impl EmulatorApp {
     fn new(sd_root: Option<PathBuf>, input_model: UiInputModel) -> Self {
+        let mut emulator = Emulator::boot_with_options(
+            sd_root,
+            input_model,
+            input_model == UiInputModel::TouchFirst,
+        );
+        // The touch board has a clock. It starts with no time, as the
+        // device's does until its reader sets one in Settings.
+        if input_model == UiInputModel::TouchFirst {
+            emulator.set_wall_clock(app_core::WallClock::UNSET);
+        }
         Self {
-            emulator: Emulator::boot_with_options(
-                sd_root,
-                input_model,
-                input_model == UiInputModel::TouchFirst,
-            ),
+            emulator,
             texture: None,
             frame_upload: FrameUploadState::default(),
             started_at: std::time::Instant::now(),
@@ -2787,9 +2961,12 @@ impl eframe::App for EmulatorApp {
                 }
             }
         }
+        // The window sleeps between events, so the emulated clock moves
+        // before a key or a sidebar control draws a frame with the time.
+        let now_ms = self.now_ms();
+        self.emulator.advance_clock(now_ms);
         self.handle_keys(ctx);
 
-        let now_ms = self.now_ms();
         egui::SidePanel::right("state").show(ctx, |ui| {
             let state = self.emulator.state();
             ui.heading("X4 Emulator");
@@ -2853,7 +3030,7 @@ impl eframe::App for EmulatorApp {
                     .clicked();
                 if bezel_clicked || touch_clicked {
                     self.touch_bridge.cancel_active(&mut self.emulator, now_ms);
-                    self.emulator.set_input_model(model);
+                    self.emulator.switch_board(model);
                 }
             });
             ui.separator();
@@ -2906,12 +3083,15 @@ impl eframe::App for EmulatorApp {
                     displayed_epoch,
                     now_ms,
                 );
+                self.emulator.advance_clock(now_ms);
                 if self.frame_upload.is_stale(self.emulator.fb_revision()) {
                     ctx.request_repaint();
                 } else if self.touch_bridge.pointer_down
                     || self.emulator.touch_phase() != RecognizerPhase::Idle
                 {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else if self.emulator.step_repaint_pending() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         });
@@ -3153,6 +3333,49 @@ mod tests {
         assert_eq!(emu.state.view, app_core::AppView::Library);
         assert_eq!(emu.state.library_menu, app_core::LibraryMenu::None);
         assert_eq!(emu.state.selection, 0);
+    }
+
+    /// A book picked inside a folder carries its row there as its number.
+    /// The root row with the same number is another book and is not marked.
+    #[test]
+    fn the_open_book_is_marked_only_in_the_listing_it_was_picked_from() {
+        let mut emu = Emulator::boot(None);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // A root of three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        emu.input(Button::Previous);
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.library_depth, 1, "into the folder");
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        assert_eq!(
+            ReaderSource::from_book_id(emu.state.book_id).sd_index(),
+            Some(0)
+        );
+
+        // The first Back raises the reading sheet, the second goes Home.
+        emu.input(Button::Back);
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Home);
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        assert_eq!(emu.state.library_depth, 1, "back in the folder");
+        assert_eq!(emu.open_library_row(), Some(0));
+        emu.input(Button::Back);
+        assert_eq!(emu.state.library_depth, 0, "out to the root");
+        assert_eq!(emu.open_library_row(), None);
     }
 
     /// A rescan resets the simulated card to the root with the newly
@@ -5083,6 +5306,13 @@ mod tests {
             .bounds
     }
 
+    fn has_action(emu: &Emulator, target: UiAction) -> bool {
+        emu.displayed_hit_map()
+            .targets()
+            .iter()
+            .any(|t| t.tap == Some(target))
+    }
+
     fn find_setting_rect(
         emu: &Emulator,
         key: app_core::SettingKey,
@@ -6021,6 +6251,117 @@ mod tests {
         assert_eq!(emu.state().view, AppView::Library);
     }
 
+    /// A refused open puts the previous book back. Its mark goes back to
+    /// the listing that book was picked from.
+    #[test]
+    fn a_refused_open_inside_a_folder_leaves_the_mark_with_the_previous_book() {
+        let mut clock = 1000u32;
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // The root holds three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        let library_row = |row| UiAction::ListRow {
+            view: AppView::Library,
+            row,
+            toggle_expand: false,
+        };
+        let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_btn, &mut clock);
+        let root_book = find_target_rect(&emu, library_row(0));
+        tap_center(&mut emu, root_book, &mut clock);
+        let (book_id, open_tag) = emu.sd_open_pending.expect("root book open");
+        emu.library_event(LibraryEvent::Loaded {
+            book_id,
+            pages: 10,
+            complete: true,
+            chapters: 1,
+            current_chapter: 0,
+            chapter_pages: [0; app_core::MAX_SD_CHAPTERS],
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(0),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
+        });
+
+        emu.home_tap();
+        let lib_btn = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib_btn, &mut clock);
+        assert_eq!(emu.open_library_row(), Some(0), "marked at the root");
+        let folder = find_target_rect(&emu, library_row(3));
+        tap_center(&mut emu, folder, &mut clock);
+        assert_eq!(emu.state().library_depth, 1, "into the folder");
+        assert_eq!(emu.open_library_row(), None);
+
+        let folder_book = find_target_rect(&emu, library_row(1));
+        tap_center(&mut emu, folder_book, &mut clock);
+        let (refused_book, refused_tag) = emu.sd_open_pending.expect("folder book open");
+        assert_ne!(refused_book, book_id);
+        emu.library_event(LibraryEvent::BookOpenFailed {
+            book_id: refused_book,
+            catalog_mismatch: false,
+            catalog_epoch: None,
+            request_tag: refused_tag,
+        });
+        assert_eq!(emu.state().book_id, book_id, "the root book is back");
+        assert_eq!(emu.state().library_depth, 1, "still in the folder");
+        assert_eq!(emu.open_library_row(), None, "its mark is not in here");
+        assert_eq!(emu.open_book_listing, (0, Vec::new()));
+    }
+
+    /// A scenario that holds storage answers a pick itself. The mark follows
+    /// that answer the same way it follows the emulator's own.
+    #[test]
+    fn a_held_pick_answered_by_hand_marks_the_book_in_its_folder() {
+        let mut emu = Emulator::boot(None);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 3,
+            catalog_epoch: 1,
+        });
+        // The root holds three books and one folder.
+        emu.library_event(LibraryEvent::FolderListed {
+            request_id: None,
+            browse_epoch: emu.state.library_browse_epoch.wrapping_add(1),
+            depth: 0,
+            count: 4,
+            books: 3,
+            selection: 0,
+        });
+        emu.input(Button::Back);
+        assert_eq!(emu.state.view, app_core::AppView::Library);
+        emu.input(Button::Previous);
+        emu.input(Button::Confirm);
+        assert_eq!(emu.state.library_depth, 1, "into the folder");
+
+        emu.set_hold_storage(true);
+        emu.input(Button::Confirm);
+        let request_id = emu
+            .state
+            .library_browse
+            .request_id()
+            .expect("the pick waits for its answer");
+        emu.library_event(LibraryEvent::RowIsBook {
+            request_id,
+            index: 0,
+            catalog_epoch: emu.state.catalog_epoch,
+        });
+        assert_eq!(emu.state.view, app_core::AppView::Reading);
+        assert_eq!(emu.open_book_listing.0, 1);
+        assert_eq!(emu.open_library_row(), Some(0));
+    }
+
     #[test]
     fn touch_first_emulator_unreadable_retry_and_scan_retires_pending_jump() {
         let mut clock = 1000u32;
@@ -6458,30 +6799,122 @@ mod tests {
             emu.home_tap();
             let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
             tap_center(&mut emu, open_settings, &mut clock);
-            let want_b = UiAction::SetSetting {
-                key: app_core::SettingKey::FrontlightBrightness,
-                value: app_core::SettingValue::FrontlightBrightness(75),
+            let brighter = UiAction::StepFrontlight {
+                warmth: false,
+                up: true,
             };
-            if emu
-                .displayed_hit_map()
-                .targets()
-                .iter()
-                .all(|t| t.tap != Some(want_b))
-            {
+            if !has_action(&emu, brighter) {
                 let next_page = find_target_rect(&emu, UiAction::ListPageNext);
                 tap_center(&mut emu, next_page, &mut clock);
             }
+            // Each step changes the light and saves it at once. The label
+            // repaints once, after the taps have stopped.
             let r_settings = emu.refresh_count();
-            let b_rect = find_target_rect(&emu, want_b);
+            let b_rect = find_target_rect(&emu, brighter);
             tap_center(&mut emu, b_rect, &mut clock);
             assert_eq!(emu.state().frontlight_brightness, 75);
-            assert_eq!(emu.refresh_count(), r_settings + 1);
             assert_eq!(emu.last_frontlight_pwm(), Some((75, 50)));
             assert_eq!(emu.last_frontlight_save(), Some((75, 50)));
+            tap_center(&mut emu, b_rect, &mut clock);
+            assert_eq!(emu.state().frontlight_brightness, 100);
+            assert_eq!(emu.last_frontlight_pwm(), Some((100, 50)));
+            assert_eq!(emu.last_frontlight_save(), Some((100, 50)));
+            assert_eq!(emu.refresh_count(), r_settings, "steps hold the repaint");
+            clock += app_core::TOUCH_STEP_REPAINT_QUIET_MS;
+            emu.touch_tick(clock);
+            assert_eq!(emu.refresh_count(), r_settings + 1, "one repaint for both");
+            assert!(
+                !has_action(&emu, brighter),
+                "the repainted row has no step past the top level"
+            );
             emu.toggle_frontlight();
             assert_eq!(emu.state().frontlight_brightness, 0);
             assert_eq!(emu.refresh_count(), r_settings + 2);
         }
+    }
+
+    /// Power can arrive inside a Settings step's quiet window. Sleep drops
+    /// the held repaint, so nothing draws on the sleep frame.
+    #[test]
+    fn a_held_settings_step_repaint_does_not_draw_on_a_sleeping_panel() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 1_000u32;
+        let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+        tap_center(&mut emu, open_settings, &mut clock);
+        let brighter = UiAction::StepFrontlight {
+            warmth: false,
+            up: true,
+        };
+        if !has_action(&emu, brighter) {
+            let next_page = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_page, &mut clock);
+        }
+        let step = find_target_rect(&emu, brighter);
+        let level = emu.state().frontlight_brightness;
+        tap_center(&mut emu, step, &mut clock);
+        assert_ne!(emu.state().frontlight_brightness, level, "the step landed");
+
+        emu.input(Button::Power);
+        assert!(emu.sleeping());
+        let asleep = emu.refresh_count();
+        clock += app_core::TOUCH_STEP_REPAINT_QUIET_MS;
+        emu.touch_tick(clock);
+        emu.settle_step_repaint();
+        assert!(emu.sleeping());
+        assert_eq!(emu.refresh_count(), asleep, "the sleep frame stays up");
+    }
+
+    #[test]
+    fn a_finger_held_at_the_settle_keeps_the_settings_step_repaint_owed() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        let mut clock = 1_000u32;
+        let open_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
+        tap_center(&mut emu, open_settings, &mut clock);
+        let brighter = UiAction::StepFrontlight {
+            warmth: false,
+            up: true,
+        };
+        if !has_action(&emu, brighter) {
+            let next_page = find_target_rect(&emu, UiAction::ListPageNext);
+            tap_center(&mut emu, next_page, &mut clock);
+        }
+        let step = find_target_rect(&emu, brighter);
+        tap_center(&mut emu, step, &mut clock);
+
+        // The next tap is still down when the scenario settles.
+        let (x, y) = (step.x + step.w / 2, step.y + step.h / 2);
+        emu.touch_down(x, y, clock, None);
+        assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+        let drawn = emu.refresh_count();
+        emu.settle_step_repaint();
+        assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+        assert_eq!(emu.refresh_count(), drawn, "the labels wait for the lift");
+        // The lift below is a step of its own and would owe a repaint
+        // anyway, so check here that the first one is still owed.
+        assert!(emu.step_repaint_at_ms.is_some(), "the repaint stays owed");
+
+        clock += 40;
+        emu.touch_up(Some((x, y)), clock);
+        emu.settle_step_repaint();
+        assert_eq!(emu.refresh_count(), drawn + 1, "one repaint after the lift");
+    }
+
+    #[test]
+    fn the_window_model_switch_gives_the_touch_board_a_clock() {
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+        emu.switch_board(UiInputModel::TouchFirst);
+        assert_eq!(emu.state().clock, app_core::WallClock::UNSET);
+
+        // A clock the reader already set survives a switch away and back.
+        emu.set_wall_clock(app_core::WallClock::at(600));
+        emu.switch_board(UiInputModel::BezelKeys);
+        emu.switch_board(UiInputModel::TouchFirst);
+        assert_eq!(emu.state().clock.minute_of_day(), Some(600));
+
+        // A scenario's own switch leaves the board without a clock.
+        let mut headless = Emulator::boot_with_options(None, UiInputModel::BezelKeys, false);
+        headless.set_input_model(UiInputModel::TouchFirst);
+        assert!(!headless.state().clock.available());
     }
 
     #[test]
@@ -6781,19 +7214,23 @@ mod tests {
             SettingValue,
         };
 
+        // The two light rows step by `StepFrontlight`, not by a value.
         let has_key = |emu: &Emulator, target: SettingKey| {
-            emu.displayed_hit_map().targets().iter().any(|t| {
-                matches!(
-                    t.tap,
-                    Some(UiAction::SetSetting { key, .. }) if key == target
-                )
-            })
-        };
-        let has_action = |emu: &Emulator, target: UiAction| {
             emu.displayed_hit_map()
                 .targets()
                 .iter()
-                .any(|t| t.tap == Some(target))
+                .any(|t| match t.tap {
+                    Some(UiAction::SetSetting { key, .. }) => key == target,
+                    Some(UiAction::StepFrontlight { warmth, .. }) => {
+                        target
+                            == if warmth {
+                                SettingKey::FrontlightWarmth
+                            } else {
+                                SettingKey::FrontlightBrightness
+                            }
+                    }
+                    _ => false,
+                })
         };
 
         for orientation in [
@@ -6831,7 +7268,7 @@ mod tests {
                 // Home -> Settings still opens at page 1.
                 let portrait = app_core::is_portrait(orientation);
                 let total = usize::from(settings_item_count_for_model(frontlight_available, true));
-                let visible_rows = touch_settings_visible_rows(portrait);
+                let visible_rows = touch_settings_visible_rows(portrait, total);
                 let home_settings = find_target_rect(&emu, UiAction::OpenView(AppView::Settings));
                 tap_center(&mut emu, home_settings, &mut clock);
                 assert_eq!(emu.state().view, AppView::Settings);
@@ -10624,6 +11061,7 @@ mod tests {
                 &scrolled,
                 request,
                 &emu.library_entries,
+                emu.open_library_row(),
                 &emu.library_folder,
                 &emu.chapter_titles,
                 &emu.font_packs,

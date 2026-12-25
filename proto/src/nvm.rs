@@ -31,6 +31,19 @@ pub const fn unpack_margins(byte: u8) -> u8 {
     (byte >> 3) & 3
 }
 
+/// Adds the clock format (bit 5) to the packed `alignment` byte of
+/// [`AppStateRecord`]. Earlier firmware writes 0 there, which is the 24-hour
+/// clock. `1` is the 12-hour clock.
+pub const fn pack_clock_format(byte: u8, clock_format: u8) -> u8 {
+    (byte & !(1 << 5)) | ((clock_format & 1) << 5)
+}
+
+/// Reads the clock format from the packed `alignment` byte of
+/// [`AppStateRecord`].
+pub const fn unpack_clock_format(byte: u8) -> u8 {
+    (byte >> 5) & 1
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppStateRecord {
     pub book_id: u32,
@@ -1282,6 +1295,34 @@ mod tests {
             assert_ne!(bytes[35], 1);
             assert_eq!(bytes[35] & 1, 1);
         }
+    }
+
+    #[test]
+    fn app_state_alignment_byte_carries_the_clock_format_in_bit_five() {
+        for format in 0..=1u8 {
+            for margins in 0..=2u8 {
+                for mode in 0..=2u8 {
+                    let mut rec = record();
+                    let rest = pack_margins(pack_alignment_and_image_mode(1, mode), margins);
+                    rec.alignment = pack_clock_format(rest, format);
+                    let decoded = AppStateRecord::decode(&rec.encode()).expect("decodes");
+                    assert_eq!(unpack_clock_format(decoded.alignment), format);
+                    // The other settings in the byte read as they did.
+                    assert_eq!(
+                        unpack_alignment_and_image_mode(decoded.alignment),
+                        (1, mode)
+                    );
+                    assert_eq!(unpack_margins(decoded.alignment), margins);
+                }
+            }
+        }
+        // A record from before the clock reads as 24-hour, and writing
+        // 24-hour leaves such a byte as it was.
+        let before = pack_margins(pack_alignment_and_image_mode(1, 2), 2);
+        assert_eq!(unpack_clock_format(before), 0);
+        assert_eq!(pack_clock_format(before, 0), before);
+        // Setting the format back clears the bit.
+        assert_eq!(pack_clock_format(pack_clock_format(before, 1), 0), before);
     }
 
     #[test]

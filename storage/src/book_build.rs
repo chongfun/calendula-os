@@ -1410,9 +1410,12 @@ pub fn apply_global_settings(
     record.line_spacing = settings.line_spacing;
     record.font_weight = settings.font_weight;
     record.front_buttons = settings.front_buttons;
-    record.alignment = proto::nvm::pack_margins(
-        proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode),
-        settings.margins,
+    record.alignment = proto::nvm::pack_clock_format(
+        proto::nvm::pack_margins(
+            proto::nvm::pack_alignment_and_image_mode(settings.alignment, settings.image_mode),
+            settings.margins,
+        ),
+        settings.clock_format,
     );
 }
 

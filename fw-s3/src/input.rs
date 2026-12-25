@@ -311,6 +311,12 @@ pub async fn run(hw: InputHardware) {
                 Either3::Third(()) => {}
             }
         }
+        if fence_requested {
+            // Finish any clock write now. Deep sleep restarts the firmware
+            // and drops a held one, and the bus work has to come before the
+            // last touch sample.
+            runtime.finish_clock_write().await;
+        }
 
         let phys_ctx = unpack_physical_context(PHYSICAL_BUTTON_CONTEXT.load(Ordering::Relaxed));
         let poll_now_ms = Instant::now().as_millis() as u32;
@@ -517,6 +523,9 @@ pub async fn run(hw: InputHardware) {
         if let Some((mv, soc)) = runtime.poll_telemetry(last_battery).await {
             last_battery = Some((mv, soc));
             emit_sample(None, mv, soc, false);
+        }
+        if !fence_requested {
+            runtime.poll_clock().await;
         }
 
         if fence_requested {

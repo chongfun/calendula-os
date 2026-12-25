@@ -1,7 +1,9 @@
-# TouchFirst Settings page 1 in portrait with Custom typeface enabled.
+# TouchFirst Settings in portrait with Custom typeface enabled and the board
+# clock running: eleven rows on the one page.
 input_model = "touch-first"
 frontlight = true
 custom_font = true
+clock = "9:41"
 
 [[steps]]
 touch = "down"

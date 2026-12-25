@@ -3,7 +3,7 @@
 
 pub use app_core::LibraryMenu;
 #[cfg(feature = "touch-ui")]
-pub use app_core::UiInputModel;
+pub use app_core::{ClockFormat, UiInputModel, WallClock};
 use app_core::{PortalPsk, PortalSsid, ShelfAddress};
 
 pub mod app_render;
@@ -143,6 +143,9 @@ pub struct UiLibraryRow<'a> {
     /// The book's file name on the card, for Book details; empty when the
     /// row has none to show.
     pub file_name: &'a str,
+    /// The book the reader has open, which the touch Library marks so the
+    /// way back to it is findable in a long list. Always false for a folder.
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +239,16 @@ pub struct UiShell<'a> {
     pub touch_library_in_folder: bool,
     #[cfg(feature = "touch-ui")]
     pub touch_viewport_start: u16,
+    /// The board clock's reading for this frame; see [`app_core::WallClock`].
+    #[cfg(feature = "touch-ui")]
+    pub clock: app_core::WallClock,
+    /// The time the Set clock screen is composing, in minutes past
+    /// midnight. `Some` draws that screen in place of the Settings list.
+    #[cfg(feature = "touch-ui")]
+    pub clock_draft: Option<u16>,
+    /// How this frame writes a time: 24-hour, or 12-hour with AM and PM.
+    #[cfg(feature = "touch-ui")]
+    pub clock_format: app_core::ClockFormat,
 }
 
 #[cfg(test)]
@@ -305,6 +318,12 @@ mod tests {
             touch_library_in_folder: false,
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: 0,
+            #[cfg(feature = "touch-ui")]
+            clock: app_core::WallClock::ABSENT,
+            #[cfg(feature = "touch-ui")]
+            clock_draft: None,
+            #[cfg(feature = "touch-ui")]
+            clock_format: app_core::ClockFormat::TwentyFourHour,
         };
         for rendered in [format!("{status:?}"), format!("{shell:?}")] {
             assert!(

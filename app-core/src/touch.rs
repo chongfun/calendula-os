@@ -798,6 +798,19 @@ pub enum UiAction {
     ToggleFrontlight,
     /// Apply an explicit frontlight brightness/warmth level.
     SetFrontlight { brightness: u8, warmth: u8 },
+    /// Step brightness (or warmth) one supported level from the app's current
+    /// value. Relative, so repeated taps on one drawn frame keep stepping
+    /// while the repaint that shows the new value is still owed.
+    StepFrontlight { warmth: bool, up: bool },
+    /// Open the Set clock screen from the Settings list.
+    OpenClock,
+    /// Step one digit group of the time being composed. Relative, like
+    /// [`UiAction::StepFrontlight`], so quick taps all count.
+    StepClock { field: crate::ClockField, up: bool },
+    /// Set the board's clock to the composed time and return to the list.
+    SetClock,
+    /// Choose how times are written, from the Set clock screen.
+    SetClockFormat(crate::ClockFormat),
     /// Start Wireless portal/sync flow from `NotConfigured` / `Idle` / `Error`.
     StartPortal,
     /// Begin or confirm forgetting the saved Wi-Fi network.
@@ -1054,6 +1067,31 @@ impl HitMap {
 
     pub const fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    /// Whether this is the map of a reading page with nothing over it: the
+    /// page-turn zones and the hub zone, the same on every page of a book
+    /// held one way up.
+    pub fn is_bare_reading_page(&self) -> bool {
+        self.view == crate::AppView::Reading
+            && self.modal == TouchModal::None
+            && !self.overflowed
+            && self.swipe == SwipePolicy::READING_TOUCH
+    }
+
+    /// Whether a tap or swipe lands the same way on `other`. Edge-slide
+    /// eligibility may differ, since that follows the page drawn.
+    pub fn routes_like(&self, other: &Self) -> bool {
+        self.targets() == other.targets()
+            && self.swipe == other.swipe
+            && self.outside_tap == other.outside_tap
+            && self.orientation == other.orientation
+            && self.frame_width == other.frame_width
+            && self.frame_height == other.frame_height
+            && self.view == other.view
+            && self.modal == other.modal
+            && self.overflowed == other.overflowed
+            && self.swipe_swallow_mask == other.swipe_swallow_mask
     }
 
     pub fn targets(&self) -> &[HitTarget] {

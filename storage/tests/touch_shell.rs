@@ -4375,3 +4375,66 @@ fn failed_sd_mount_during_refresh_keeps_resident_section_and_touch_targets() {
     assert_eq!(map_after.len(), map_before.len());
     assert_eq!(fb_after.bytes(), fb_before.bytes());
 }
+
+/// The 12-hour clock is a saved setting. It comes back after a sleep whichever
+/// record was written last: a settings save, a book open's pointer or a page
+/// save. The time itself is the board clock's and is not on the card.
+#[test]
+fn clock_format_survives_sleep_through_settings_saves_opens_and_page_turns() {
+    use app_core::{ClockFormat, WallClock};
+
+    let card = Card::blank();
+    card.put("BOOKS/One.epub", &epub("One", 3, 611));
+    card.put("BOOKS/Two.epub", &epub("Two", 3, 612));
+    let wake = |card: &Card| {
+        let mut device = touch_device(card);
+        device.app = device.app.with_clock(WallClock::at(9 * 60 + 41));
+        device
+    };
+    let choose_format = |device: &mut Device, format| {
+        device.touch(UiAction::OpenView(AppView::Settings));
+        device.touch(UiAction::OpenClock);
+        device.touch(UiAction::SetClockFormat(format));
+        device.touch(UiAction::Back);
+        assert_eq!(device.app.clock_format, format);
+    };
+    let open_row = |device: &mut Device, row| {
+        device.touch(UiAction::OpenView(AppView::Library));
+        device.touch(UiAction::ListRow {
+            view: AppView::Library,
+            row,
+            toggle_expand: false,
+        });
+        assert_eq!(device.app.view, AppView::Reading);
+    };
+
+    // A reader with a book open chooses the 12-hour clock in Settings.
+    let mut device = wake(&card);
+    assert_eq!(device.app.clock_format, ClockFormat::TwentyFourHour);
+    open_row(&mut device, 0);
+    choose_format(&mut device, ClockFormat::TwelveHour);
+    device.sleep();
+
+    // Opening another book writes the pointer record. It keeps the format.
+    let mut device = wake(&card);
+    assert_eq!(device.app.clock_format, ClockFormat::TwelveHour);
+    open_row(&mut device, 1);
+    device.sleep();
+
+    // So does a page save.
+    let mut device = wake(&card);
+    assert_eq!(device.app.clock_format, ClockFormat::TwelveHour);
+    device.touch(UiAction::OpenView(AppView::Reading));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::ChapterNext);
+    assert_eq!(device.app.chapter, 1);
+    device.sleep();
+
+    // Choosing the 24-hour clock again is saved the same way.
+    let mut device = wake(&card);
+    assert_eq!(device.app.clock_format, ClockFormat::TwelveHour);
+    assert_eq!(device.app.chapter, 1);
+    choose_format(&mut device, ClockFormat::TwentyFourHour);
+    device.sleep();
+    assert_eq!(wake(&card).app.clock_format, ClockFormat::TwentyFourHour);
+}
