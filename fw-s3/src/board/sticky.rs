@@ -71,6 +71,8 @@ pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+/// `log_touch` writes each gesture with its action.
+pub const LOGS_GESTURES: bool = true;
 pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,

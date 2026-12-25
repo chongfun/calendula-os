@@ -70,6 +70,7 @@ pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 
 /// Whether X4 Pro has a capacitive Home key.
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+pub const LOGS_GESTURES: bool = false;
 
 /// Optional Wi-Fi max TX power cap (`None` = radio default).
 pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;

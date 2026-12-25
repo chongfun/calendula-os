@@ -404,12 +404,6 @@ pub async fn run(hw: InputHardware) {
                         board::map_touch_point,
                     )
                 };
-                runtime.log_touch(
-                    post_phys_ctx.view,
-                    post_phys_ctx.orientation,
-                    poll_res,
-                    &outcome,
-                );
                 // A contact started or continued while Home is held (or
                 // resolved) is conflicting too. Keep its physical veto
                 // but suppress its gesture until a clean lift.
@@ -463,11 +457,20 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
-                            bench_log!("s3-touch: action={:?} epoch={}", action, frame_epoch);
                             emit_touch_action(touch_view, action, frame_epoch);
+                            if !board::LOGS_GESTURES {
+                                bench_log!("s3-touch: action={:?} epoch={}", action, frame_epoch);
+                            }
                         }
                     }
                 }
+                // A print can block, so the action goes first.
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
             }
             TouchPollResult::NoReport => {
                 let home_resolved = board::HAS_HOME_KEY
@@ -483,12 +486,6 @@ pub async fn run(hw: InputHardware) {
                     fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                 }
                 let outcome = touch_ctrl.on_no_report(now_ms, pre_meta, post_meta);
-                runtime.log_touch(
-                    post_phys_ctx.view,
-                    post_phys_ctx.orientation,
-                    poll_res,
-                    &outcome,
-                );
                 if !home_active {
                     publish_edge_slide(outcome.edge_slide);
                 } else if let Some(ev) = outcome.edge_slide {
@@ -509,11 +506,23 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
-                            bench_log!("s3-touch: hold action={:?} epoch={}", action, frame_epoch);
                             emit_touch_action(touch_ctrl.active_view(), action, frame_epoch);
+                            if !board::LOGS_GESTURES {
+                                bench_log!(
+                                    "s3-touch: hold action={:?} epoch={}",
+                                    action,
+                                    frame_epoch
+                                );
+                            }
                         }
                     }
                 }
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
             }
             TouchPollResult::TransportError => {
                 runtime.log_touch(
