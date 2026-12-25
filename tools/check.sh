@@ -205,11 +205,12 @@ case "$COMMAND" in
         echo "Running X3 host tests..."
         cargo test -p display --features device-x3 --target "$HOST_TARGET"
         # Run only the preview-specific tests in the other crates: their
-        # unrelated fixtures may assume X4 geometry.
+        # unrelated fixtures may assume X4 geometry. `shared_spi` draws nothing,
+        # and the C3 boards compile it too.
         cargo test -p ui --features display/device-x3 --target "$HOST_TARGET" \
             settings_preview_updates_with_typography_and_stays_bounded
         cargo test -p storage --features device-x3 --target "$HOST_TARGET" \
-            --test settings_preview_scenarios
+            --test settings_preview_scenarios --test shared_spi_scenarios
         ;;
     golden-frames)
         echo "Checking emulator golden frames for X4..."

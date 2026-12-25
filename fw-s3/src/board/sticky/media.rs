@@ -17,7 +17,7 @@ use esp_hal::gpio::Input;
 use esp_hal::spi::master::SpiDma;
 use esp_hal::Async;
 use storage::card::{CountingDevice, NoProgress, Root, SessionError, SessionProgress};
-use storage::shared_spi::{CardSpi, SharedBus, SharedSpi, SpiCard};
+use storage::shared_spi::{CardSpi, SharedBus, SharedSpi, SlotWatch, SpiCard};
 
 use super::pads::CardSelect;
 use super::panel::{PanelError, StickyPanel};
@@ -76,6 +76,10 @@ impl SharedSpi for StickyBus {
 
     fn card_present(&self) -> bool {
         self.card_detect.is_low()
+    }
+
+    fn slot_watch(&self) -> &SlotWatch {
+        &super::CARD_SLOT
     }
 
     fn delay(&self) -> Delay {
@@ -166,6 +170,9 @@ impl StickyMedia {
         dark_background: bool,
         turn_off: bool,
     ) -> Result<RefreshMode, PanelError> {
+        // A card put in since the last session is still in SD mode, where it can
+        // take panel traffic for commands.
+        self.bus.identify_new_card();
         #[cfg(feature = "bench-selftest")]
         let started = Instant::now();
         let ran = self

@@ -98,9 +98,10 @@ flowchart TD
 - Reader state ownership is single-writer: only `app_task` mutates page/menu state.
 - Messages are small `Copy` values. Bulk bytes stay in caller-owned buffers.
 - Power requests display sleep through `display_task`; it never touches SPI.
-- Hardware assumptions live in one of two places:
+- Hardware assumptions live in one of three places:
   - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) and `fw-s3/src/board/sticky.rs` for S3 boards.
   - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `ssd2677`, `sticky`, `probe`).
+  - How a card on a shared SPI bus is identified in `storage/src/shared_spi.rs`: the 400 kHz clock, the wake and idle byte counts, the wait limits and the card-switch timing. Only the Sticky uses it. `fw-c3/src/sd_session.rs` has its own copy of the clock and the byte counts for the X3 and X4.
 
 ## Workspace
 
@@ -657,7 +658,8 @@ The reTerminal Sticky has a question of its own, SSD1677 or SSD2677, and
 `display::epd::sticky` answers it apart from the probe above. An SSD2677 has to
 answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
-agree. Anything else names no controller, and the panel must stay untouched.
+agree. If they name no controller, boot tries two more. After that the panel gets
+no commands beyond the probe's reads.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
 decides when a refresh needs a new init or has to be a full one. `Ssd1677State`
 in `display::epd::sticky` does the same for that controller. One unit read
@@ -920,14 +922,26 @@ The panel and the microSD card are both on SPI2. An unpowered card pulls the
 lines down, so the boot pads turn both rails on and deselect the card before
 anything uses the bus. `sticky::panel_id` then identifies the controller by hand,
 and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
-names no controller, the panel gets no commands at all. Frames are dropped and
-the rest of the firmware runs.
+names no controller, the panel gets no commands beyond the probe's reads. Frames
+are dropped and the rest of the firmware runs.
+
+Such a boot also leaves its slot unmarked (`PanelId::may_mark_slot_valid`), since
+nobody can see what the image does. If the image came from a card update, the stock
+bootloader returns to the other slot at the next reset. An image that was marked
+valid on an earlier boot stays valid.
 
 `storage::shared_spi::SharedBus` owns the panel and implements
 `StorageTransport`, so a card session borrows the bus and the panel together. It
 is generic over the board's pins (`sticky::media::StickyBus`), so host tests run
 it and the SD driver against a model of the card
-(`storage/tests/shared_spi_scenarios.rs`). No part of it has run on a Sticky.
+(`storage/tests/shared_spi_scenarios.rs`).
+
+On a Sticky, an earlier build of this code identified two cards, read raw blocks,
+refreshed the panel four times inside one session, and wrote and read back a
+file. Later builds scanned a library and turned pages. The wait limit, the
+refusal and the switch handling below have not run on one yet. Pulling a card
+while idle or during a scan, an upload over Wi-Fi, and an update from the card
+have not been tested either.
 
 - The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
   session deselects the card and puts the panel's 10 MHz back.
@@ -936,27 +950,49 @@ it and the SD driver against a model of the card
 - An identified card is not identified again in later sessions. An operation that
   fails, or an empty slot, ends that. A card swapped unseen fails to mount, and
   the session starts over.
+- An identification sends at most 75,000 bytes, which take 1.5 s at 400 kHz. A
+  card that never answers gets three CMD0 and about 31,000 bytes, which take 0.6 s
+  plus 0.3 s of the driver's delays. The time between transfers comes on top and
+  has not been measured. If the first try fails, the second one starts by ending a
+  multi-block write, because a card left in one takes CMD0 for data.
+- A card that fails both tries gets no more traffic until the slot has been empty
+  or the board restarts, so it costs one wait and not one for each session. A
+  failure of the SPI peripheral does not count, and neither does one while the
+  card is still being pushed in.
 - The slot's switch (GPIO11, low with a card in) is read before every SPI
-  transaction. An empty slot gets no traffic, and the session fails with
-  `CardInit`, as a missing card does on the X4 Pro. If the card is pulled during
-  a session, the rest of that session fails even if a card comes back.
-- The display task and the input task read the switch through one shared `Input`.
+  transaction. It has no filter, so the slot counts as empty only after five
+  samples over 1 ms. An empty slot gets no traffic, and the session fails with
+  `CardInit`, as a missing card does on the X4 Pro.
+- The input task polls the same switch through one shared `Input`, and a
+  `SlotWatch` tells the bus when two polls in a row found the slot empty. That
+  catches a card pulled or swapped while the panel has the bus or an upload
+  session waits.
+- Once the slot has been empty, the rest of that session fails without traffic,
+  even if a card comes back. The next session identifies the card.
+- A refresh first identifies a card that no session has met, because a card in SD
+  mode can take panel traffic for commands. That does not rescan the library, so
+  the books of a card put in at run time appear with the next scan.
 - GPIO8, the chip select, only ever has its level changed, because `Output::new`
   would let the pad float.
 
 The card's rail stays on until deep sleep.
 
-A refresh that did not settle leaves the state unknown, and the next one starts
-with an init and a full waveform. `FastClean` runs as a full refresh on both
-controllers. On this board the planner counts the refresh that ran, not the one
-it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
+`Ssd1677Refresh::steps` and `ssd2677::FlushPlan::steps` list what each refresh
+sends, and host tests check that order. A refresh that did not settle leaves the
+state unknown, and the next one starts with an init and a full waveform. A sleep
+from that state resets an SSD1677 to stop its booster, and then sends deep sleep.
+
+`FastClean` runs as a full refresh on both controllers. On this board the planner
+counts the refresh that ran, not the one it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
 one for 469 ms at a panel reading of 26 C. Changing between them needs no new
-init, only the border setting that goes with each.
+init. Every refresh sends the border setting (`0x3C`) and Display Update Control 1
+(`0x21`) that go with its kind.
 
 The SSD1677 picks its waveform from its own temperature sensor, as in Seeed's
 firmware. The SHT40 on the sensor bus (`sticky::temperature`) picks the SSD2677's.
-It read 23.6 C when the SSD1677 read 26 C. If it fails, the refresh takes the
-code for 21 to 30 C.
+It read 23.5 C when the SSD1677 read 26 C. It is polled about once a minute, and
+its last good reading outlives three failed polls in a row. Without a reading, the
+refresh takes the code for 21 to 30 C.
 
 ### Staging the next page
 

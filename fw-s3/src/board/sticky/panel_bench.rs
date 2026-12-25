@@ -1,16 +1,12 @@
 //! The `panel-refresh` bench scenario. It times the panel's refreshes once, after
 //! the first frame has settled. It needs PSRAM for its two frames.
 
-use core::ops::RangeInclusive;
-
+use display::epd::sticky::timing::{RefreshTimes, Verdict};
 use display::epd::RefreshMode;
 use display::fb::Framebuffer;
 
 use super::panel::{PanelError, StickyPanel};
 
-/// What a full waveform can plausibly take. Outside this the panel did not do
-/// what it was told, and nothing more is timed.
-const FULL_BUSY_MS: RangeInclusive<u64> = 500..=10_000;
 const FAST_RUNS: usize = 10;
 const FULL_RUNS: usize = 3;
 /// Side of the black square drawn in the middle of the frame.
@@ -19,23 +15,6 @@ const SQUARE: usize = 200;
 /// Whether this build is for this scenario.
 pub fn selected() -> bool {
     option_env!("BENCH_SCENARIO") == Some("panel-refresh")
-}
-
-struct Spread {
-    min: u64,
-    max: u64,
-}
-
-impl Spread {
-    const EMPTY: Self = Self {
-        min: u64::MAX,
-        max: 0,
-    };
-
-    fn add(&mut self, value: u64) {
-        self.min = self.min.min(value);
-        self.max = self.max.max(value);
-    }
 }
 
 /// Draw a square over `home` and take it away again, in fast refreshes and then
@@ -55,28 +34,25 @@ pub async fn time_refreshes(
         marked.fill_span(left, y, SQUARE, false);
     }
 
+    let mut times = RefreshTimes::default();
     let first = panel
         .refresh(plain, plain, RefreshMode::Full, false)
         .await?;
-    if first.mode != RefreshMode::Full || !FULL_BUSY_MS.contains(&first.busy_ms) {
+    times.add(RefreshMode::Full, first.mode, first.busy_ms);
+    if !times.full_is_plausible() {
         esp_println::println!("bench: sticky refresh result=implausible first={:?}", first);
         return Ok(false);
     }
 
-    let mut fast = Spread::EMPTY;
-    let mut full = Spread::EMPTY;
-    full.add(first.busy_ms);
-    let mut kept_modes = true;
     let (mut shown, mut next) = (&*plain, &*marked);
     for run in 0..FAST_RUNS + FULL_RUNS {
-        let (mode, spread) = if run < FAST_RUNS {
-            (RefreshMode::Fast, &mut fast)
+        let mode = if run < FAST_RUNS {
+            RefreshMode::Fast
         } else {
-            (RefreshMode::Full, &mut full)
+            RefreshMode::Full
         };
         let settled = panel.refresh(next, shown, mode, false).await?;
-        kept_modes &= settled.mode == mode;
-        spread.add(settled.busy_ms);
+        times.add(mode, settled.mode, settled.busy_ms);
         panel.prestage_frame(next).await?;
         core::mem::swap(&mut shown, &mut next);
     }
@@ -85,26 +61,23 @@ pub async fn time_refreshes(
     let changed = panel
         .refresh(plain, shown, RefreshMode::Fast, false)
         .await?;
-    kept_modes &= changed.mode == RefreshMode::Fast;
-    fast.add(changed.busy_ms);
-    full.add(
-        panel
-            .refresh(plain, plain, RefreshMode::Full, false)
-            .await?
-            .busy_ms,
-    );
+    times.add(RefreshMode::Fast, changed.mode, changed.busy_ms);
+    let last = panel
+        .refresh(plain, plain, RefreshMode::Full, false)
+        .await?;
+    times.add(RefreshMode::Full, last.mode, last.busy_ms);
 
-    // A fast refresh that takes as long as a full one ran a full waveform.
-    let ok = kept_modes && fast.max * 2 < full.min;
+    let verdict = times.verdict();
+    let RefreshTimes { full, fast, .. } = times;
     esp_println::println!(
         "bench: sticky refresh result={} full_n={} full_busy_ms={}..{} fast_n={} fast_busy_ms={}..{}",
-        if ok { "ok" } else { "failed" },
-        FULL_RUNS + 2,
+        verdict.as_str(),
+        full.count,
         full.min,
         full.max,
-        FAST_RUNS + 1,
+        fast.count,
         fast.min,
         fast.max,
     );
-    Ok(ok)
+    Ok(verdict == Verdict::Ok)
 }
