@@ -6,12 +6,14 @@ Checks Cargo's resolved dependency graphs (``cargo metadata --format-version 1
 ``dev`` dependencies) for:
 
 1. Shared crates (``app-core``, ``display``, ``ui``, ``proto``, ``upload-store``,
-   ``reader-cache``, ``storage``, ``fw-common``, ``hal-ext``) on the host
-   target and as transitive subgraphs inside ``fw-c3`` and ``fw-s3``:
+   ``reader-cache``, ``storage``, ``fw-common``, ``hal-ext``,
+   ``outline-font``) on the host target and as transitive subgraphs inside
+   ``fw-c3`` and ``fw-s3``:
    - zero packages matching ``esp-*``, ``esp32*``, or ``xtensa-*``
    - zero enabled features in ``{esp32c3, esp32s3, unsafe-assume-single-core}``
 2. ``fw-c3`` (``riscv32imc-unknown-none-elf``, default and ``--features device-x3``):
-   - zero packages matching ``fw-s3``, ``esp32s3``, or ``xtensa-*``
+   - zero packages matching ``fw-s3``, ``esp32s3``, ``outline-font``, or
+     ``xtensa-*``
    - zero enabled ``esp32s3`` features
 3. ``fw-s3`` (unfiltered metadata in ``--root-only``/default mode, and
    ``--filter-platform xtensa-esp32s3-none-elf`` via ``tools/cargo-s3.sh`` when
@@ -47,6 +49,7 @@ SHARED_CRATES: tuple[str, ...] = (
     "storage",
     "fw-common",
     "hal-ext",
+    "outline-font",
 )
 SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = ("esp-", "esp32", "xtensa-")
 SHARED_FORBIDDEN_FEATURES: frozenset[str] = frozenset(
@@ -54,7 +57,8 @@ SHARED_FORBIDDEN_FEATURES: frozenset[str] = frozenset(
 )
 
 C3_TARGET = "riscv32imc-unknown-none-elf"
-C3_FORBIDDEN_EXACT: frozenset[str] = frozenset({"fw-s3", "esp32s3"})
+# `outline-font` needs a heap, which these boards have no memory for.
+C3_FORBIDDEN_EXACT: frozenset[str] = frozenset({"fw-s3", "esp32s3", "outline-font"})
 C3_FORBIDDEN_PREFIXES: tuple[str, ...] = ("xtensa-",)
 C3_FORBIDDEN_FEATURES: frozenset[str] = frozenset({"esp32s3"})
 
