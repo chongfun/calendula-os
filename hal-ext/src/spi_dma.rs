@@ -175,12 +175,33 @@ where
         Ok(clock::elapsed_ms(start))
     }
 
+    /// Wait `grace_ms`, then up to 15 s for BUSY to be LOW, for the short
+    /// commands of a controller that idles LOW. Their pulse can be over before
+    /// anyone looks, so a missing one is not an error. A refresh needs
+    /// [`Self::wait_ready`], which reports it.
+    pub async fn wait_idle_low_after(&mut self, grace_ms: u64) -> Result<u64, BusyError> {
+        let start = clock::now();
+        clock::after_millis(grace_ms).await;
+        clock::with_timeout(Duration::from_secs(15), self.busy.wait_for_low())
+            .await
+            .map_err(|_| BusyError::TimedOut)?
+            .map_err(|_| BusyError::TimedOut)?;
+        Ok(clock::elapsed_ms(start))
+    }
+
     /// Strict UC8279 two-phase wait for display refresh commands (`DRF`):
     /// returns [`BusyError::NeverAsserted`] if BUSY never drops LOW within
     /// 50 ms so a missed refresh command cannot be recorded as a settled frame.
     pub async fn wait_uc_idle_high_asserted(&mut self) -> Result<u64, BusyError> {
+        self.wait_idle_high_asserted(50).await
+    }
+
+    /// [`Self::wait_uc_idle_high_asserted`] for a controller that may take up to
+    /// `assert_ms` to pull BUSY LOW.
+    pub async fn wait_idle_high_asserted(&mut self, assert_ms: u64) -> Result<u64, BusyError> {
         let start = clock::now();
-        match clock::with_timeout(Duration::from_millis(50), self.busy.wait_for_low()).await {
+        let asserted = Duration::from_millis(assert_ms);
+        match clock::with_timeout(asserted, self.busy.wait_for_low()).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err(BusyError::NeverAsserted),
             Err(_) if self.busy.is_high().unwrap_or(true) => return Err(BusyError::NeverAsserted),
@@ -644,6 +665,50 @@ mod tests {
             let (result, _) = clock::run_until_ready(bus.wait_idle_high_after(1));
             assert_eq!(result, Err(BusyError::TimedOut));
         }
+    }
+
+    #[test]
+    fn wait_idle_low_after_accepts_no_pulse_but_not_a_stuck_busy() {
+        // BUSY rose and fell before the wait began.
+        let mut bus = make_bus(MockBusyPin::new(Some((0, Ok(()))), None));
+        let (result, clock_events) = clock::run_until_ready(bus.wait_idle_low_after(2));
+        assert_eq!(result, Ok(2));
+        assert_eq!(
+            clock_events,
+            vec![
+                ClockEvent::AfterMillis { at_ms: 0, ms: 2 },
+                ClockEvent::WithTimeout {
+                    at_ms: 2,
+                    timeout_ms: 15_000,
+                },
+            ]
+        );
+
+        let mut bus = make_bus(MockBusyPin::new(Some((8, Ok(()))), None));
+        let (result, _) = clock::run_until_ready(bus.wait_idle_low_after(2));
+        assert_eq!(result, Ok(8));
+
+        for stuck in [None, Some((10, Err(MockPinError)))] {
+            let mut bus = make_bus(MockBusyPin::new(stuck, None));
+            let (result, _) = clock::run_until_ready(bus.wait_idle_low_after(2));
+            assert_eq!(result, Err(BusyError::TimedOut));
+        }
+    }
+
+    #[test]
+    fn wait_idle_high_asserted_allows_a_late_edge_but_not_a_missing_one() {
+        let late = || MockBusyPin::new(Some((80, Ok(()))), Some((900, Ok(()))));
+        let mut bus = make_bus(late());
+        let (result, _) = clock::run_until_ready(bus.wait_idle_high_asserted(100));
+        assert_eq!(result, Ok(900));
+
+        let mut bus = make_bus(late());
+        let (result, _) = clock::run_until_ready(bus.wait_uc_idle_high_asserted());
+        assert_eq!(result, Err(BusyError::NeverAsserted));
+
+        let mut bus = make_bus(MockBusyPin::new(None, Some((0, Ok(())))));
+        let (result, _) = clock::run_until_ready(bus.wait_idle_high_asserted(100));
+        assert_eq!(result, Err(BusyError::NeverAsserted));
     }
 
     #[test]

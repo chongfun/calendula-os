@@ -198,6 +198,14 @@ BENCH_SCENARIO=folder-nav tools/cargo-c3.sh build --release -p fw-c3 \
   --features device-x3,bench-selftest
 ```
 
+The ESP32-S3 boards build from `fw-s3`. For the X4 Pro, name `x4-pro` in place of
+`sticky`:
+
+```sh
+BENCH_SCENARIO=panel-refresh tools/cargo-s3.sh build --release \
+  --no-default-features --features sticky,bench-selftest
+```
+
 Compile time and not run time because there is nothing to ask. The radio is
 off by design, and the firmware reads no serial, so a flash is the control
 channel. Naming a scenario that does not exist prints the valid list and
@@ -210,19 +218,53 @@ does nothing, rather than quietly running the default under the wrong name.
 | `folder-nav` | 20 enter-and-leave round trips, 3 cursor steps apart | **Folders.** On a flat card every row is a book, so the run reports 0 folder entries and `--strict` fails, correctly. First measured 2026-09-09 on a foldered card: 20 of 20 round trips, every leave `ok`, depth held at 1 throughout, `--strict` clean |
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
-| `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
+| `panel-refresh` | reTerminal Sticky only. After the first frame settles, and inside its flush, draws and removes a square in 11 fast and 5 full refreshes (see below). `bench.py` has no suite for it | Nothing |
 | `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
 | `touch-report` | reTerminal Sticky only. Cuts the touch rail ten times, then logs every touch report for ten minutes (see below). `bench.py` has no suite for it | Nothing, but somebody has to touch the screen |
 
-A `deep-sleep` build logs one `bench: sticky sleep` line per boot, once the first
-frame is drawn. It has the cycle, the reset and wake reasons, the first refresh,
-whether PSRAM started and how many starts it left unfinished. `holds_ok` means
-the boot found the holds that sleep sets and nothing else, and that every pad
-reads its level afterward. `touch_addr` is the address of the touch controller,
-which has to be running by then, and is 0x00 if it is not. The first bad boot ends the run with
-`result=cycle-failed`. The count restarts at any boot that is not a wake. The
-console is a UART bridge, so the port stays open while the chip sleeps, and
-`esptool` can reach it at any time.
+A `panel-refresh` build logs one `bench: sticky refresh` line, unless an SPI or
+`BUSY` error stops it first. Its `result=` judges how long `BUSY` was held. It says
+nothing about the pixels, so somebody still has to look at the glass.
+
+- `ok`: every refresh ran as the kind asked for, and the times fit a full and a
+  fast waveform.
+- `failed`: a refresh ran as another kind, or a fast one took more than half as long
+  as a full one.
+- `implausible`: `BUSY` was held for a time that fits no waveform. If that was the
+  first refresh, the line has only `first=` and nothing more is sent.
+
+The scenario then ends with `result=done` for `ok`, or `result=panel-failed` for the
+other two and for an error. `result=panel-timeout` means that no timing finished
+within 60 seconds, as on another board or without PSRAM.
+
+A `deep-sleep` build judges every boot once it has tried its first refresh:
+
+```
+bench: sticky sleep result=ok cycle=3/10 verdict=Going reset=Some(CoreDeepSleep) wake=...
+bench: sticky slept ms=20480 wrong_level=0x0 held_reads_wrong=0x0
+bench: sticky boot holds_ok=true psram_ready=true psram_unfinished=0 first_refresh=Some(Full) first_refresh_ms=1893 touch_addr=0x5D
+```
+
+A wake passes if the timer caused it after 15 to 30 s on the RTC, every held pad
+read its level as the sleep began (`wrong_level`), and the boot found the holds
+that sleep sets and nothing else (`holds_ok`). PSRAM has to start, with no
+unfinished start before it, and the first refresh has to be a full one that
+worked. The touch controller has to answer within 3 s of that refresh, and
+`touch_addr` is 0x00 if it did not. `held_reads_wrong` is only logged. It lists
+the held pads that read another level before the boot lifted the holds, and nobody
+knows yet whether a held pad can be read at all. The first boot after a power-on
+has no `sticky slept` line.
+
+`verdict` is the state of the run. The first bad boot fails it with the reason,
+and any reset that is not a wake also counts as one, as `Reset(code)`. The run
+then ends with `result=cycle-failed` and stays awake, and so does a run that
+reached ten sleeps. A verdict lasts until a power-on or an EN reset, such as the
+one `esptool` ends with, so later wakes report it again.
+
+Expect about 30 s per cycle, 20 of them asleep, and five minutes for the whole
+run. A console that is silent for a minute means that the reader did not wake or
+hung on the way into sleep. The console is a UART bridge, so the port stays open
+while the chip sleeps, and `esptool` can reach it at any time.
 
 A `touch-report` build first cuts the touch rail and starts the controller again,
 ten times. Each cycle logs one `bench: sticky touch rail` line with the address,
@@ -252,8 +294,10 @@ of four parts, in this order, and stops at the first part that fails:
 
 Only `file=` needs a FAT volume, and only it writes to the card. It picks the
 first of `CARDTST0.TMP` to `CARDTST3.TMP` that does not exist in the card's root
-and deletes it afterward. A run that loses power can leave one behind. If any
-part fails, the run carries on with an `invalid=card-failed` record.
+and deletes it afterward. A run that loses power can leave one behind. If the
+delete fails, a `left=` line names the file and the error, and the `file=` line
+has the first thing that went wrong. If any part fails, the run carries on with
+an `invalid=card-failed` record.
 
 ### The terminal protocol
 

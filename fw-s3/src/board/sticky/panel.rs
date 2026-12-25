@@ -6,7 +6,9 @@
 //! No SSD2677 unit has run its half.
 
 use display::epd::ssd2677::{self, FlushStep, FrameSource, PanelState};
-use display::epd::sticky::{self, ProbeRefusal, RedPlane, Ssd1677State, StickyController};
+use display::epd::sticky::{
+    self, ProbeRefusal, RamFrame, RefreshStep, Ssd1677State, StickyController,
+};
 use display::epd::{ssd1677, RefreshMode, SpiOp};
 use display::fb::Framebuffer;
 use display::Rect;
@@ -27,7 +29,8 @@ type Bus = EpdBus<
     Output<'static>,
 >;
 
-/// Rows in one SSD1677 transfer, which must fit the SPI's DMA buffer.
+/// Rows in one SSD1677 transfer. The DMA reads them straight from the frame,
+/// so they need no room in the SPI's own buffer.
 const SSD1677_CHUNK_ROWS: usize = 20;
 
 /// Rows of an SSD2677 transfer, with both frames packed together. It is static
@@ -178,7 +181,8 @@ impl StickyPanel {
         let bus = &mut self.bus;
         match &mut self.backend {
             Backend::Ssd1677(state) if mode == RefreshMode::PowerDown => {
-                power_down_ssd1677(bus, state).await?;
+                run_ops(bus, StickyController::Ssd1677, state.begin_power_down()).await?;
+                state.finish_power_down();
                 Ok(Settled { mode, busy_ms: 0 })
             }
             Backend::Ssd1677(state) => {
@@ -215,11 +219,16 @@ impl StickyPanel {
     pub async fn sleep(&mut self) -> Result<(), PanelError> {
         let controller = match &mut self.backend {
             Backend::Ssd1677(state) => {
-                power_down_ssd1677(&mut self.bus, state).await?;
-                self.bus
-                    .command(ssd1677::CMD_DEEP_SLEEP, &[sticky::SSD1677_DEEP_SLEEP])
-                    .await?;
-                state.slept();
+                let controller = StickyController::Ssd1677;
+                let sent = run_ops(&mut self.bus, controller, state.begin_sleep()).await;
+                if let Err(err) = sent {
+                    esp_println::println!(
+                        "s3-display: ssd1677 sleep err={:?}, trying again after a reset",
+                        err
+                    );
+                    run_ops(&mut self.bus, controller, state.begin_sleep()).await?;
+                }
+                state.finish_sleep();
                 Timer::after_millis(sticky::SSD1677_SLEEP_SETTLE_MS).await;
                 StickyController::Ssd1677
             }
@@ -242,21 +251,18 @@ async fn run_ops(
     ops: &[SpiOp],
 ) -> Result<(), PanelError> {
     for op in ops {
-        match (op, controller) {
-            // Seeed uses the probe's pulse with both controllers.
-            (SpiOp::Reset, StickyController::Ssd1677) => {
-                bus.reset_for(sticky::PROBE_RESET_LOW_MS, sticky::PROBE_RESET_SETTLE_MS)
-                    .await;
+        match op {
+            SpiOp::Reset => {
+                let (low_ms, settle_ms) = controller.reset_pulse_ms();
+                bus.reset_for(low_ms, settle_ms).await;
             }
-            (SpiOp::Reset, StickyController::Ssd2677) => {
-                bus.reset_for(ssd2677::RESET_LOW_MS, ssd2677::RESET_SETTLE_MS)
-                    .await;
+            SpiOp::WaitBusy if controller.busy_idles_high() => {
+                bus.wait_idle_high_after(controller.busy_grace_ms()).await?;
             }
-            (SpiOp::WaitBusy, StickyController::Ssd1677) => bus.wait_ready().await?,
-            (SpiOp::WaitBusy, StickyController::Ssd2677) => {
-                bus.wait_idle_high_after(ssd2677::BUSY_GRACE_MS).await?;
+            SpiOp::WaitBusy => {
+                bus.wait_idle_low_after(controller.busy_grace_ms()).await?;
             }
-            (SpiOp::Command { cmd, data }, _) => bus.command(*cmd, data).await?,
+            SpiOp::Command { cmd, data } => bus.command(*cmd, data).await?,
         }
     }
     Ok(())
@@ -272,29 +278,34 @@ async fn refresh_ssd1677(
 ) -> Result<Settled, PanelError> {
     let start = Instant::now();
     let plan = state.begin_refresh(requested, turn_off);
-    if plan.needs_init {
-        run_ops(bus, StickyController::Ssd1677, ssd1677::INIT_SEQUENCE).await?;
-    }
-    write_ssd1677_ram(bus, ssd1677::CMD_WRITE_RAM_BW, fb).await?;
-    match plan.red {
-        RedPlane::Keep => {}
-        RedPlane::Previous => {
-            write_ssd1677_ram(bus, ssd1677::CMD_WRITE_RAM_RED, prev_fb).await?;
+    let mut busy_ms = 0;
+    for step in plan.steps() {
+        match step {
+            RefreshStep::Init => {
+                run_ops(bus, StickyController::Ssd1677, ssd1677::INIT_SEQUENCE).await?;
+            }
+            RefreshStep::WriteRam { cmd, frame } => {
+                let frame = match frame {
+                    RamFrame::Current => fb,
+                    RamFrame::Previous => prev_fb,
+                };
+                write_ssd1677_ram(bus, cmd, frame).await?;
+            }
+            RefreshStep::Command { cmd, data } => bus.command(cmd, data).await?,
+            RefreshStep::WaitRefresh => {
+                let activated = Instant::now();
+                bus.wait_ready().await?;
+                busy_ms = activated.elapsed().as_millis();
+            }
         }
-        RedPlane::Current => write_ssd1677_ram(bus, ssd1677::CMD_WRITE_RAM_RED, fb).await?,
     }
-    bus.command(ssd1677::CMD_BORDER_WAVEFORM, &plan.border)
-        .await?;
-    bus.command(ssd1677::CMD_DISPLAY_UPDATE_CTRL1, &plan.update_control_1)
-        .await?;
-    let busy_ms = activate_ssd1677(bus, &plan.update_control_2).await?;
 
     let settled = Settled {
         mode: plan.effective_mode,
         busy_ms,
     };
     state.finish_refresh(plan);
-    esp_println::println!(
+    bench_log!(
         "s3-display: ssd1677 refresh mode={:?} asked={:?} busy_ms={} total_ms={} temp=internal panel_boot_c={:?} sht40_centi_c={:?}",
         settled.mode,
         requested,
@@ -305,29 +316,6 @@ async fn refresh_ssd1677(
     );
     log_refresh(settled, false, start, state.is_powered());
     Ok(settled)
-}
-
-/// Run an update sequence, and return how long `BUSY` was held.
-async fn activate_ssd1677(bus: &mut Bus, sequence: &[u8; 1]) -> Result<u64, PanelError> {
-    bus.command(ssd1677::CMD_DISPLAY_UPDATE_CTRL2, sequence)
-        .await?;
-    bus.command(ssd1677::CMD_MASTER_ACTIVATION, &[]).await?;
-    let start = Instant::now();
-    bus.wait_ready().await?;
-    Ok(start.elapsed().as_millis())
-}
-
-async fn power_down_ssd1677(bus: &mut Bus, state: &mut Ssd1677State) -> Result<(), PanelError> {
-    if !state.begin_power_down() {
-        return Ok(());
-    }
-    // FreeInk also puts the border setting back before it powers down.
-    let border = sticky::ssd1677_border(RefreshMode::PowerDown);
-    bus.command(ssd1677::CMD_BORDER_WAVEFORM, &[border]).await?;
-    let sequence = sticky::ssd1677_update_control_2(RefreshMode::PowerDown, true);
-    activate_ssd1677(bus, &[sequence]).await?;
-    state.finish_power_down();
-    Ok(())
 }
 
 async fn write_ssd1677_ram(
@@ -388,7 +376,11 @@ async fn refresh_ssd2677(
             FlushStep::WaitIdle => {
                 bus.wait_idle_high_after(ssd2677::BUSY_GRACE_MS).await?;
             }
-            FlushStep::WaitRefresh => busy_ms = bus.wait_uc_idle_high_asserted().await?,
+            FlushStep::WaitRefresh => {
+                busy_ms = bus
+                    .wait_idle_high_asserted(ssd2677::REFRESH_ASSERT_MS)
+                    .await?;
+            }
             FlushStep::DelayMs(ms) => Timer::after_millis(ms).await,
         }
     }
@@ -398,7 +390,7 @@ async fn refresh_ssd2677(
     };
     let waveform = plan.waveform_code;
     state.finish_flush(plan);
-    esp_println::println!(
+    bench_log!(
         "s3-display: ssd2677 refresh mode={:?} asked={:?} busy_ms={} total_ms={} temp={} sht40_centi_c={:?} waveform={:02X?}",
         settled.mode,
         requested,

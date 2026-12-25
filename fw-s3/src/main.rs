@@ -157,7 +157,12 @@ async fn main(spawner: Spawner) {
 
     let (media, probe_diag) = boot.init_display_storage();
     let frontlight = boot.init_frontlight();
-    ota_update::mark_running_slot_valid();
+    ota_update::check_running_slot();
+    if probe_diag.may_mark_slot_valid() {
+        ota_update::mark_running_slot_valid();
+    } else {
+        esp_println::println!("s3-ota: slot not marked valid, no panel controller identified");
+    }
     let (input_hw, sys) = boot.finish_input_and_system();
 
     // Run input polling on an interrupt-priority executor (`FROM_CPU_INTR2` at

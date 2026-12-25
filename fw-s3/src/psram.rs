@@ -49,8 +49,18 @@ const START_TIMEOUT: Duration = Duration::from_millis(1_000);
 const CHECK_BYTES: usize = 64 * 1024;
 const CHECK_WORDS: usize = CHECK_BYTES / 4;
 
+/// What [`start`] found in [`UNFINISHED_STARTS`], before a clean start clears it.
+#[cfg(all(feature = "bench-selftest", feature = "sticky"))]
+static FOUND_UNFINISHED: AtomicU32 = AtomicU32::new(0);
+
+/// The starts in a row that had not finished when this boot began.
+#[cfg(all(feature = "bench-selftest", feature = "sticky"))]
+pub fn unfinished_before_this_boot() -> u32 {
+    FOUND_UNFINISHED.load(Ordering::Relaxed)
+}
+
 /// The starts in a row that did not finish, which a clean start clears.
-pub fn unfinished_starts() -> u32 {
+fn unfinished_starts() -> u32 {
     match UNFINISHED_STARTS
         .load(Ordering::Relaxed)
         .wrapping_sub(COUNT_TAG)
@@ -64,6 +74,8 @@ pub fn unfinished_starts() -> u32 {
 /// device has to do without. Call once, early in boot.
 pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mut [u8]> {
     let unfinished = unfinished_starts();
+    #[cfg(all(feature = "bench-selftest", feature = "sticky"))]
+    FOUND_UNFINISHED.store(unfinished, Ordering::Relaxed);
     if unfinished >= MAX_UNFINISHED_STARTS {
         esp_println::println!("s3-psram: off, {} starts did not finish", unfinished);
         return None;

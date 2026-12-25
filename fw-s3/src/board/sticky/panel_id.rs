@@ -5,7 +5,7 @@
 //! then asked for its temperature, which draws nothing.
 
 use display::epd::ssd1677;
-use display::epd::sticky::{self, ProbeReading, ProbeRefusal, StickyController};
+use display::epd::sticky::{self, Probe, ProbeReading, ProbeRefusal, StickyController};
 use embassy_time::{block_for, Duration, Instant};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Flex, InputConfig, OutputConfig, Pull};
@@ -32,6 +32,8 @@ pub struct PanelLines<'d> {
 pub struct PanelId {
     passes: [ProbeReading; 2],
     pub controller: Result<StickyController, ProbeRefusal>,
+    /// Why an earlier pair of passes named no controller.
+    first_refusal: Option<ProbeRefusal>,
     /// The temperature register of an SSD1677, unless it did not settle.
     temperature: Option<[u8; 2]>,
 }
@@ -40,6 +42,12 @@ impl PanelId {
     /// The panel's own temperature, in whole degrees C.
     pub fn temperature_c(&self) -> Option<i8> {
         self.temperature.and_then(sticky::ssd1677_temperature_c)
+    }
+
+    /// Whether the running image may mark its slot valid. It may not while
+    /// nobody can see what the image does.
+    pub const fn may_mark_slot_valid(&self) -> bool {
+        sticky::may_mark_slot_valid(self.controller)
     }
 
     /// The controller, or why the probe named none.
@@ -51,6 +59,9 @@ impl PanelId {
     }
 
     pub fn log(&self) {
+        if let Some(refusal) = self.first_refusal {
+            esp_println::println!("s3-boot: panel probe ran again after {}", refusal.as_str());
+        }
         for (index, pass) in self.passes.iter().enumerate() {
             esp_println::println!(
                 "s3-boot: panel probe pass={} id_0x70={:02X?} busy_high={} status_0x2f={:02X?}",
@@ -72,6 +83,9 @@ impl PanelId {
     /// The controller part of `READER/PROBE.TXT`.
     pub fn write_report(&self, out: &mut impl core::fmt::Write) {
         let _ = writeln!(out, "controller: {}", self.verdict());
+        if let Some(refusal) = self.first_refusal {
+            let _ = writeln!(out, "first try: {}", refusal.as_str());
+        }
         for (index, pass) in self.passes.iter().enumerate() {
             let _ = writeln!(
                 out,
@@ -86,17 +100,19 @@ impl PanelId {
     }
 }
 
-/// Identify the controller from two passes. The lines come back as they
-/// must be for SPI to take over: inputs, with CS pulled up and reset still driven
-/// high.
+/// Identify the controller. The lines come back as they must be for SPI to take
+/// over: inputs, with CS pulled up and reset still driven high.
 pub fn read(lines: PanelLines<'_>) -> PanelId {
     let mut bus = IdBus {
         lines,
         delay: Delay::new(),
     };
     bus.configure();
-    let passes = core::array::from_fn(|_| bus.pass());
-    let controller = sticky::identify(passes.map(Some));
+    let Probe {
+        passes,
+        controller,
+        first_refusal,
+    } = sticky::probe(|| bus.pass());
     let temperature = match controller {
         Ok(StickyController::Ssd1677) => bus.ssd1677_temperature(),
         Ok(StickyController::Ssd2677) | Err(_) => None,
@@ -104,6 +120,7 @@ pub fn read(lines: PanelLines<'_>) -> PanelId {
     PanelId {
         passes,
         controller,
+        first_refusal,
         temperature,
     }
 }

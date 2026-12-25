@@ -22,12 +22,13 @@ use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
     BoardCapabilities, ConfirmPowerButton, ConfirmPowerEvent, DigitalButton, NoFrontlight,
-    PhysicalPoll, TouchPollResult,
+    PhysicalPoll, QuarterDbm, TouchPollResult,
 };
 pub use fw_common::sticky_touch::map_touch_point;
 use fw_common::TouchPollOutcome;
 use hal_ext::bq27220::Bq27220;
 use static_cell::{ConstStaticCell, StaticCell};
+use storage::shared_spi::SlotWatch;
 
 use super::clock::BoardClock;
 
@@ -59,13 +60,7 @@ pub const OTA_TRIGGER_FILE: &str = "FWUPDSTK.BIN";
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 
-pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
-    has_frontlight: false,
-    has_home_key: false,
-    input_model: UiInputModel::TouchFirst,
-    // 17 dBm, as in Seeed's firmware, against heat near the card slot.
-    wifi_max_tx_power_qdbm: Some(68),
-};
+pub const CAPABILITIES: BoardCapabilities = BoardCapabilities::STICKY;
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 /// Count the refresh that ran, because a `FastClean` runs as a full one here.
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
@@ -73,15 +68,15 @@ pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
 /// `log_touch` writes each gesture with its action.
 pub const LOGS_GESTURES: bool = true;
-pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
+pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
 // 7b47ebec7148d90cd5e2374e9a30e41ecc1e879d).
 
 // --- Power ---
 
-/// The two halves of the power latch, active high. On battery they are what
-/// keeps the board on once the key is let go.
+/// The data and the clock of the flip-flop that keeps the board on once the key
+/// is let go. See [`pads`] for the order they may change in.
 const POWER_HOLD_PIN: u8 = 45;
 const POWER_LOCK_PIN: u8 = 46;
 /// BQ25616 charge enable, active low. GPIO39 is a JTAG pad with a pull-up at
@@ -103,7 +98,8 @@ const EPD_RST_PIN: u8 = 17;
 const EPD_BUSY_PIN: u8 = 18;
 const EPD_POWER_PIN: u8 = 47;
 const SD_CS_PIN: u8 = 8;
-/// Low while a card is in the slot.
+/// Low while a card is in the slot. The only pull-up is the chip's own, which
+/// [`early_boot`] turns on.
 const SD_DETECT_PIN: u8 = 11;
 const SD_POWER_PIN: u8 = 10;
 /// How long Seeed's firmware gives the panel and card rails to settle.
@@ -117,11 +113,17 @@ static DMA_RX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_RX_BYTES]>> =
     ConstStaticCell::new(InternalMemory::new([0; SPI_RX_BYTES]));
 static DMA_TX_DESC: ConstStaticCell<InternalMemory<[DmaDescriptor; 1]>> =
     ConstStaticCell::new(InternalMemory::new([DmaDescriptor::EMPTY; 1]));
-static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; 4092]>> =
-    ConstStaticCell::new(InternalMemory::new([0; 4092]));
+/// Holds only what the DMA cannot read in place, which is data in flash. That is
+/// the init tables, at most 8 bytes a command. Longer data from flash would go
+/// out in pieces.
+const SPI_TX_BYTES: usize = 64;
+static DMA_TX_BUF: ConstStaticCell<InternalMemory<[u8; SPI_TX_BYTES]>> =
+    ConstStaticCell::new(InternalMemory::new([0; SPI_TX_BYTES]));
 
 /// The card session and the input task both read the slot's switch.
 static CARD_DETECT: StaticCell<Input<'static>> = StaticCell::new();
+/// What the input task has seen of the slot, for the card sessions.
+static CARD_SLOT: SlotWatch = SlotWatch::new();
 
 /// SPI2 at `hz`. The panel and the card use the same mode and differ in clock.
 fn spi_config(hz: u32) -> SpiConfig {
@@ -135,6 +137,8 @@ fn spi_config(hz: u32) -> SpiConfig {
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
 const I2C_SDA_PIN: u8 = 1;
+/// Interrupt line of the gauge and the motion sensor. Nothing here reads it.
+const SENSOR_INT_PIN: u8 = 7;
 
 // --- Touch controller on I2C0 (GT911 0x5D or 0x14) ---
 
@@ -149,8 +153,14 @@ const TOUCH_POWER_PIN: u8 = 42;
 // --- Microphone and buzzer, both unused ---
 
 const MIC_CLOCK_PIN: u8 = 19;
+const MIC_DATA_PIN: u8 = 20;
 const MIC_POWER_PIN: u8 = 38;
 const BUZZER_PIN: u8 = 48;
+
+// --- UART0, the console, through a CH343P USB bridge ---
+
+const UART0_TX_PIN: u8 = 43;
+const UART0_RX_PIN: u8 = 44;
 
 // --- Active-low keys with 10K pull-ups on the board ---
 
@@ -420,9 +430,12 @@ impl WakePins {
 #[derive(Debug)]
 pub struct SleepPrepareError;
 
-/// Arms the OK key as the wake source, then cuts the rails and holds the pads.
-/// Only the first step can fail, so a refused sleep leaves every rail on. The
-/// display task has put the panel to sleep and is parked, and the input task has
+/// Asks for a wake on the OK key, then cuts the rails and holds the pads. The
+/// request is the only step that can fail and return, so it runs first, and a
+/// refused sleep leaves every rail on. esp-hal arms the key itself inside
+/// `sleep_deep`, after the rails are off. From there it sleeps or panics, and the
+/// panic handler resets into [`pads::reconcile`], which turns the rails on again.
+/// The display task has put the panel to sleep and is parked, and the input task has
 /// paused touch, so both buses are idle.
 pub fn prepare_deep_sleep(wake: &mut WakePins) -> Result<(), SleepPrepareError> {
     if let Err(err) = wake
@@ -647,6 +660,7 @@ impl InputRuntime {
 
     pub async fn poll_telemetry(&mut self, last_battery: Option<(u16, u8)>) -> Option<(u16, u8)> {
         let levels = self.power.sample();
+        CARD_SLOT.note(levels.card_present);
         if self.last_power != Some(levels) {
             self.last_power = Some(levels);
             esp_println::println!(

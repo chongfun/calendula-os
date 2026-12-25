@@ -37,7 +37,7 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, WithTimeout};
-use portable_atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use portable_atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::{
     note_button_press, note_power_activity, runtime_log, AppView, Button, DisplayOrientation,
@@ -381,6 +381,15 @@ static SLEEP_CYCLE: Signal<CriticalSectionRawMutex, SleepCycle> = Signal::new();
 /// Called by a board that has checked its own boot for `deep-sleep`.
 pub fn note_sleep_cycle(cycle: SleepCycle) {
     SLEEP_CYCLE.signal(cycle);
+}
+
+/// Whether `deep-sleep` has ended. A device that went on to sleep after its idle
+/// timeout would wake on the timer again and again.
+static SLEEP_RUN_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Asked by the power task before an idle sleep.
+pub fn sleep_run_is_over() -> bool {
+    SLEEP_RUN_OVER.load(Ordering::Relaxed)
 }
 
 /// Called by the app task when a render settles.
@@ -1711,7 +1720,7 @@ fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
 
-/// Wait for a board that times its own panel while it draws the first frame.
+/// Wait for a board that times its own panel after the first frame settles.
 /// This times out on a board that does not.
 async fn scenario_panel_refresh() -> &'static str {
     match PANEL_TIMING
@@ -1726,7 +1735,7 @@ async fn scenario_panel_refresh() -> &'static str {
 }
 
 /// `deep-sleep`: check the boot, sleep, wake on the timer and repeat. The board
-/// does the checks and keeps the count, since RAM does not last. The scenario
+/// does the checks and keeps the run, since RAM does not last. The scenario
 /// times out on a board that does not call [`note_sleep_cycle`].
 async fn scenario_deep_sleep() -> Result_ {
     let Ok(cycle) = SLEEP_CYCLE
@@ -1822,7 +1831,11 @@ pub async fn run_with_config(
         "sleep-sync" => scenario_sleep_sync().await,
         "page-turn" => scenario_page_turn().await,
         "panel-refresh" => scenario_panel_refresh().await,
-        "deep-sleep" => scenario_deep_sleep().await,
+        "deep-sleep" => {
+            let result = scenario_deep_sleep().await;
+            SLEEP_RUN_OVER.store(true, Ordering::Relaxed);
+            result
+        }
         "touch-report" => scenario_touch_report().await,
         other => {
             // Naming a scenario that does not exist should say so rather

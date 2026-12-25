@@ -205,11 +205,12 @@ case "$COMMAND" in
         echo "Running X3 host tests..."
         cargo test -p display --features device-x3 --target "$HOST_TARGET"
         # Run only the preview-specific tests in the other crates: their
-        # unrelated fixtures may assume X4 geometry.
+        # unrelated fixtures may assume X4 geometry. `shared_spi` draws nothing,
+        # and the C3 boards compile it too.
         cargo test -p ui --features display/device-x3 --target "$HOST_TARGET" \
             settings_preview_updates_with_typography_and_stays_bounded
         cargo test -p storage --features device-x3 --target "$HOST_TARGET" \
-            --test settings_preview_scenarios
+            --test settings_preview_scenarios --test shared_spi_scenarios
         ;;
     golden-frames)
         echo "Checking emulator golden frames for X4..."
@@ -397,6 +398,11 @@ case "$COMMAND" in
             "$PYTHON" -m unittest tools/stack_frames.py
             LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$LLVM_DIR/llvm-nm" \
                 "$PYTHON" tools/stack_frames.py --arch xtensa --budget 24576 \
+                fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
+            # Both boards enter deep sleep through the same esp-hal code.
+            echo "Checking that deep sleep stays out of flash once its pads are off..."
+            "$PYTHON" -m unittest tools/sleep_entry.py
+            LLVM_OBJDUMP="$S3_OBJDUMP" "$PYTHON" tools/sleep_entry.py \
                 fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
         fi
         ;;

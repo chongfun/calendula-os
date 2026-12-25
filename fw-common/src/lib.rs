@@ -31,6 +31,8 @@ pub mod clock;
 pub mod log;
 pub mod mdns;
 pub mod pad;
+#[cfg(any(test, feature = "bench-selftest"))]
+pub mod sleep_run;
 pub mod stage;
 pub mod sticky_sleep;
 #[cfg(feature = "touch-ui")]

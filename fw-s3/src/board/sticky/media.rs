@@ -17,7 +17,7 @@ use esp_hal::gpio::Input;
 use esp_hal::spi::master::SpiDma;
 use esp_hal::Async;
 use storage::card::{CountingDevice, NoProgress, Root, SessionError, SessionProgress};
-use storage::shared_spi::{CardSpi, SharedBus, SharedSpi, SpiCard};
+use storage::shared_spi::{CardSpi, SharedBus, SharedSpi, SlotWatch, SpiCard};
 
 use super::pads::CardSelect;
 use super::panel::{PanelError, StickyPanel};
@@ -76,6 +76,10 @@ impl SharedSpi for StickyBus {
 
     fn card_present(&self) -> bool {
         self.card_detect.is_low()
+    }
+
+    fn slot_watch(&self) -> &SlotWatch {
+        &super::CARD_SLOT
     }
 
     fn delay(&self) -> Delay {
@@ -166,16 +170,21 @@ impl StickyMedia {
         dark_background: bool,
         turn_off: bool,
     ) -> Result<RefreshMode, PanelError> {
+        // A card put in since the last session is still in SD mode, where it can
+        // take panel traffic for commands.
+        self.bus.identify_new_card();
         #[cfg(feature = "bench-selftest")]
         let started = Instant::now();
         let ran = self
             .panel_mut()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
-            .await?;
+            .await;
         #[cfg(feature = "bench-selftest")]
         if let Some(psram_ready) = self.sleep_bench_due.take() {
-            super::sleep_bench::report(ran, started.elapsed().as_millis(), psram_ready).await;
+            let first = ran.as_ref().ok().copied();
+            super::sleep_bench::report(first, started.elapsed().as_millis(), psram_ready).await;
         }
+        let ran = ran?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
             let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;

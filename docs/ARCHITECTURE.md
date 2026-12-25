@@ -99,9 +99,10 @@ flowchart TD
 - Reader state ownership is single-writer: only `app_task` mutates page/menu state.
 - Messages are small `Copy` values. Bulk bytes stay in caller-owned buffers.
 - Power requests display sleep through `display_task`; it never touches SPI.
-- Hardware assumptions live in one of two places:
+- Hardware assumptions live in one of three places:
   - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) and `fw-s3/src/board/sticky.rs` for S3 boards.
   - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `ssd2677`, `sticky`, `probe`).
+  - How a card on a shared SPI bus is identified in `storage/src/shared_spi.rs`: the 400 kHz clock, the wake and idle byte counts, the wait limits and the card-switch timing. Only the Sticky uses it. `fw-c3/src/sd_session.rs` has its own copy of the clock and the byte counts for the X3 and X4.
 
 ## Workspace
 
@@ -213,11 +214,12 @@ the Wireless screen after the radio ran maps to `SyncCommand::Exit`, which is
 a software reset; boot restore then reloads the saved position.
 
 A board can cap the radio's transmit power through
-`BoardCapabilities::wifi_max_tx_power_qdbm`. The reTerminal Sticky asks for 17 dBm,
+`BoardCapabilities::wifi_max_tx_power`. The reTerminal Sticky asks for 17 dBm,
 as Seeed's firmware does, to limit heat near its card slot. The X4 Pro keeps the
 radio's default. The cap needs a running radio, so `cap_tx_power` in the S3
 `tasks/wifi.rs` applies it after `WifiController::new` and again after every
-`set_config`, and logs what the driver reports back.
+`set_config`, and logs what the driver reports back. A driver that reports more than
+the cap gets its own log line.
 
 Before the loan the display task flushes any coalesced reading position
 to durable state, because the session's only exit is the reset; a failed
@@ -657,7 +659,8 @@ The reTerminal Sticky has a question of its own, SSD1677 or SSD2677, and
 `display::epd::sticky` answers it apart from the probe above. An SSD2677 has to
 answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
-agree. Anything else names no controller, and the panel must stay untouched.
+agree. If they name no controller, boot tries two more. After that the panel gets
+no commands beyond the probe's reads.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
 decides when a refresh needs a new init or has to be a full one. `Ssd1677State`
 in `display::epd::sticky` does the same for that controller. One unit read
@@ -835,10 +838,18 @@ Addressing handles the hardware specifics of each controller:
 ### The Sticky's power latch and pads
 
 The reTerminal Sticky (`--no-default-features --features sticky`) keeps its
-own power on through GPIO45 and GPIO46. `board::early_boot` drives them first, then
-sets every rail, the charger enable, the touch reset, and the unused microphone
-and buzzer pads to a level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`). The
-touch rail starts off, and the input task turns it on later.
+own power on through a D flip-flop. GPIO45 (hold) is its data and GPIO46 (lock) its
+clock. A rise of the lock copies the hold to the output, which keeps the board on
+while it is high, and otherwise the output does not change. So the hold has to be
+high before the lock rises, and the lock must not rise while the hold is low. A
+software reset drops both pads and is still safe, because a low lock keeps the
+output as it is. This comes from Seeed's schematic. Nobody has run the board on
+battery with this firmware yet.
+
+`board::early_boot` drives the hold, then the lock. After them it sets every rail,
+the charger enable, the touch reset, and the unused microphone and buzzer pads to a
+level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`). The touch rail starts off,
+and the input task turns it on later.
 
 An earlier run can leave those pads held, and a held pad ignores its driver.
 `Output::new` in esp-hal lifts a hold while the driver is still off, so
@@ -926,15 +937,36 @@ the actions.
 GPIO3 is also a strap. The chip reads it at a reset only when the
 `STRAP_JTAG_SEL` fuse is set. The boot log prints the fuse and the level it read.
 
+### How the S3 boards enter deep sleep
+
+`fw_s3::tasks::power` runs the same steps on the X4 Pro and the Sticky once the
+panel is asleep. It borrows the wake key from the input task and waits until the
+key has read released for 60 ms (`app_core::WakeKeyGate`), because the key wakes
+the chip by its level and a bouncing contact would do so at once. A press during
+that wait cancels a sleep that the idle timeout started. After an explicit request
+the press is the request, so the sleep goes on when it ends. The input task then
+answers a fence with one last poll and uses no bus until it gets the key back, so
+the sleep cannot cut an I2C transfer short.
+
+A wake is a reset, and the bootloader starts the other slot if the running one was
+not marked valid. The other slot can hold stock firmware, which does not lift the
+pad holds that a sleep leaves. So the reader stays awake, and logs that once, while
+the running slot is still on trial in `otadata`, or if the boot could not read
+`otadata`. Erased `otadata`, as after a flash over USB, has no trial.
+
 ### The Sticky's deep sleep
 
 The idle timeout and a hold of the OK key both end in deep sleep, and the OK key
-wakes the chip through ext1. `prepare_deep_sleep` arms the key first, since that
-is the only step that can fail. Then `sticky::pads` walks
+wakes the chip through ext1. `prepare_deep_sleep` asks for that wake first, since
+the request is the only step that can fail and return. esp-hal arms the key later,
+inside `sleep_deep`, when the rails are off already. From there it sleeps or
+panics, and the panic handler resets into `pads::reconcile`, which turns the rails
+on again. After the request, `sticky::pads` walks
 `fw_common::sticky_sleep::SLEEP_PADS`, which lists what every pad does during
 sleep and why. The two latch pads stay high and held. The panel, card and touch
-rails go off, and every line to a part without power is low or not driven. The charger
-stays enabled.
+rails go off, and every line to a part without power is low or not driven. The card
+detect pad is off too, because a card holds it at ground and the only pull-up is the
+chip's own. The charger stays enabled.
 
 The X4 Pro sets its panel holds in `arm_sleep_holds`, when a sleep can still be
 canceled. Nothing happens there on the Sticky, so a canceled sleep finds its
@@ -946,7 +978,9 @@ The digital pads (GPIO22 and up) only keep their holds through deep sleep with
 `dg_pad_autohold_en` set. With it, esp-hal also turns off the digital pads that
 have no hold as the chip goes to sleep. That takes the flash pads away while a
 helper of its loop still runs from flash. The helper is in the instruction cache
-by then, because the loop has already called it for GPIO22.
+by then, because the loop has already called it for GPIO22. The loop is in RAM only
+because the compiler inlines it. `tools/sleep_entry.py` checks both in every image
+that `tools/check.sh s3-stack-frames` builds.
 
 A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
 card is identified again, the panel starts with an init and a full waveform, and
@@ -954,12 +988,13 @@ the touch controller starts from a cold rail.
 
 Stock firmware cannot use the card or the panel while their pads are held. Only
 the last step before sleep sets those holds, and a wake boots Calendula, which
-lifts them. A reset through EN, which `esptool` also uses, clears them as well.
+lifts them. The check of the running slot above ensures that. A reset through EN, which `esptool` also uses, clears them as well.
 Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
 are read, `reconcile` has already run, so stock firmware starts with nothing held.
 
-A timer wake was tested on USB power. Waking with the key and sleeping on battery
-have not been tested.
+The timer wake and one wake with the key were tested on USB power, before the
+release wait, the slot check and the card detect change. Sleeping on battery has
+not been tested.
 
 ### The Sticky's panel and the bus it shares
 
@@ -967,14 +1002,26 @@ The panel and the microSD card are both on SPI2. An unpowered card pulls the
 lines down, so the boot pads turn both rails on and deselect the card before
 anything uses the bus. `sticky::panel_id` then identifies the controller by hand,
 and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
-names no controller, the panel gets no commands at all. Frames are dropped and
-the rest of the firmware runs.
+names no controller, the panel gets no commands beyond the probe's reads. Frames
+are dropped and the rest of the firmware runs.
+
+Such a boot also leaves its slot unmarked (`PanelId::may_mark_slot_valid`), since
+nobody can see what the image does. If the image came from a card update, the stock
+bootloader returns to the other slot at the next reset. An image that was marked
+valid on an earlier boot stays valid.
 
 `storage::shared_spi::SharedBus` owns the panel and implements
 `StorageTransport`, so a card session borrows the bus and the panel together. It
 is generic over the board's pins (`sticky::media::StickyBus`), so host tests run
 it and the SD driver against a model of the card
-(`storage/tests/shared_spi_scenarios.rs`). No part of it has run on a Sticky.
+(`storage/tests/shared_spi_scenarios.rs`).
+
+On a Sticky, an earlier build of this code identified two cards, read raw blocks,
+refreshed the panel four times inside one session, and wrote and read back a
+file. Later builds scanned a library and turned pages. The wait limit, the
+refusal and the switch handling below have not run on one yet. Pulling a card
+while idle or during a scan, an upload over Wi-Fi, and an update from the card
+have not been tested either.
 
 - The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
   session deselects the card and puts the panel's 10 MHz back.
@@ -983,27 +1030,49 @@ it and the SD driver against a model of the card
 - An identified card is not identified again in later sessions. An operation that
   fails, or an empty slot, ends that. A card swapped unseen fails to mount, and
   the session starts over.
+- An identification sends at most 75,000 bytes, which take 1.5 s at 400 kHz. A
+  card that never answers gets three CMD0 and about 31,000 bytes, which take 0.6 s
+  plus 0.3 s of the driver's delays. The time between transfers comes on top and
+  has not been measured. If the first try fails, the second one starts by ending a
+  multi-block write, because a card left in one takes CMD0 for data.
+- A card that fails both tries gets no more traffic until the slot has been empty
+  or the board restarts, so it costs one wait and not one for each session. A
+  failure of the SPI peripheral does not count, and neither does one while the
+  card is still being pushed in.
 - The slot's switch (GPIO11, low with a card in) is read before every SPI
-  transaction. An empty slot gets no traffic, and the session fails with
-  `CardInit`, as a missing card does on the X4 Pro. If the card is pulled during
-  a session, the rest of that session fails even if a card comes back.
-- The display task and the input task read the switch through one shared `Input`.
+  transaction. It has no filter, so the slot counts as empty only after five
+  samples over 1 ms. An empty slot gets no traffic, and the session fails with
+  `CardInit`, as a missing card does on the X4 Pro.
+- The input task polls the same switch through one shared `Input`, and a
+  `SlotWatch` tells the bus when two polls in a row found the slot empty. That
+  catches a card pulled or swapped while the panel has the bus or an upload
+  session waits.
+- Once the slot has been empty, the rest of that session fails without traffic,
+  even if a card comes back. The next session identifies the card.
+- A refresh first identifies a card that no session has met, because a card in SD
+  mode can take panel traffic for commands. That does not rescan the library, so
+  the books of a card put in at run time appear with the next scan.
 - GPIO8, the chip select, only ever has its level changed, because `Output::new`
   would let the pad float.
 
 The card's rail stays on until deep sleep.
 
-A refresh that did not settle leaves the state unknown, and the next one starts
-with an init and a full waveform. `FastClean` runs as a full refresh on both
-controllers. On this board the planner counts the refresh that ran, not the one
-it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
+`Ssd1677Refresh::steps` and `ssd2677::FlushPlan::steps` list what each refresh
+sends, and host tests check that order. A refresh that did not settle leaves the
+state unknown, and the next one starts with an init and a full waveform. A sleep
+from that state resets an SSD1677 to stop its booster, and then sends deep sleep.
+
+`FastClean` runs as a full refresh on both controllers. On this board the planner
+counts the refresh that ran, not the one it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
 one for 469 ms at a panel reading of 26 C. Changing between them needs no new
-init, only the border setting that goes with each.
+init. Every refresh sends the border setting (`0x3C`) and Display Update Control 1
+(`0x21`) that go with its kind.
 
 The SSD1677 picks its waveform from its own temperature sensor, as in Seeed's
 firmware. The SHT40 on the sensor bus (`sticky::temperature`) picks the SSD2677's.
-It read 23.6 C when the SSD1677 read 26 C. If it fails, the refresh takes the
-code for 21 to 30 C.
+It read 23.5 C when the SSD1677 read 26 C. It is polled about once a minute, and
+its last good reading outlives three failed polls in a row. Without a reading, the
+refresh takes the code for 21 to 30 C.
 
 ### Staging the next page
 
@@ -3131,6 +3200,7 @@ storage::image_decode   decoding images into the orientation packs, nearest the 
 storage::image_session  the request and idle image passes, one SD session each
 fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
 fw_common::sticky_touch    the reTerminal Sticky's touch mapping and the start steps of its GT911 (host-tested)
+fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)
 storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats

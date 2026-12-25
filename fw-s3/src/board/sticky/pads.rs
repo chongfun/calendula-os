@@ -3,8 +3,14 @@
 //!
 //! A held pad ignores its driver, and a hold survives a software reset and a wake
 //! from deep sleep. `Output::new` lifts the hold while the driver is still off,
-//! which would drop the power latch, so these pads are set up here at register
-//! level and keep the drivers they get.
+//! which would let the rails and the card select drop for a moment, so these pads
+//! are set up here at register level and keep the drivers they get.
+//!
+//! The power latch is a flip-flop. GPIO45 (hold) is its data and GPIO46 (lock) its
+//! clock, so a rise of the lock copies the hold to the output that keeps the board
+//! on. The hold has to be high before the lock rises, and the lock must never rise
+//! while the hold is low. With the lock low or steady the output stays as it is, so
+//! a software reset, which drops both pads, does not switch the board off.
 
 #![allow(unsafe_code)] // Raw GPIO, IO_MUX and RTC register writes.
 
@@ -21,14 +27,15 @@ use fw_common::sticky_sleep::{pad_sleep, PadSleep, LAST_RTC_PAD, SLEEP_PADS};
 use super::{
     BUZZER_PIN, CHARGE_DISABLE_PIN, CHARGE_STATE_PIN, EPD_BUSY_PIN, EPD_CS_PIN, EPD_DC_PIN,
     EPD_MISO_PIN, EPD_MOSI_PIN, EPD_POWER_PIN, EPD_RST_PIN, EPD_SCLK_PIN, EXTERNAL_POWER_PIN,
-    I2C_SCL_PIN, I2C_SDA_PIN, KEY_DOWN_PIN, KEY_OK_PIN, KEY_UP_PIN, MIC_CLOCK_PIN, MIC_POWER_PIN,
-    POWER_HOLD_PIN, POWER_LOCK_PIN, SD_CS_PIN, SD_DETECT_PIN, SD_POWER_PIN, TOUCH_INT_PIN,
-    TOUCH_POWER_PIN, TOUCH_RST_PIN, TOUCH_SCL_PIN, TOUCH_SDA_PIN,
+    I2C_SCL_PIN, I2C_SDA_PIN, KEY_DOWN_PIN, KEY_OK_PIN, KEY_UP_PIN, MIC_CLOCK_PIN, MIC_DATA_PIN,
+    MIC_POWER_PIN, POWER_HOLD_PIN, POWER_LOCK_PIN, SD_CS_PIN, SD_DETECT_PIN, SD_POWER_PIN,
+    SENSOR_INT_PIN, TOUCH_INT_PIN, TOUCH_POWER_PIN, TOUCH_RST_PIN, TOUCH_SCL_PIN, TOUCH_SDA_PIN,
+    UART0_RX_PIN, UART0_TX_PIN,
 };
 
-/// Every pad driven for the whole run, in the order it is set up. The latch
-/// comes first, because the board needs it to stay on. [`TouchLines`] and
-/// [`CardSelect`] change their pads later, and the others keep these levels.
+/// Every pad driven for the whole run, in the order it is set up. The hold comes
+/// before the lock, which would switch the board off if it rose first. [`TouchLines`]
+/// and [`CardSelect`] change their pads later, and the others keep these levels.
 const BOOT_PADS: [(u8, PadLevel); 11] = [
     (POWER_HOLD_PIN, PadLevel::High),
     (POWER_LOCK_PIN, PadLevel::High),
@@ -61,6 +68,11 @@ pub struct HoldReport {
     strap: u32,
     /// The pads that do not read back the level they are driven to.
     wrong: u64,
+    /// The pads of the sleep table that read another level before any hold was
+    /// lifted. Nothing says that a held pad still reads its level, so the bench
+    /// logs these and does not judge them.
+    #[cfg(feature = "bench-selftest")]
+    held_reads_wrong: u64,
 }
 
 /// Drive every boot pad to its level, lift each hold behind its own driver,
@@ -73,6 +85,8 @@ pub fn reconcile() -> HoldReport {
         autohold: rtc.dig_iso().read().dg_pad_autohold_en().bit(),
         strap: GPIO::regs().strap().read().bits(),
         wrong: 0,
+        #[cfg(feature = "bench-selftest")]
+        held_reads_wrong: wrong_levels(sleep_levels()),
     };
 
     // GPIO19 and GPIO20 start out as the chip's USB pads. Here they are the
@@ -101,7 +115,10 @@ pub fn reconcile() -> HoldReport {
 
     report.wrong = wrong_levels(BOOT_PADS.into_iter());
     #[cfg(feature = "bench-selftest")]
-    critical_section::with(|cs| BOOT_REPORT.borrow(cs).set(Some(report)));
+    {
+        critical_section::with(|cs| BOOT_REPORT.borrow(cs).set(Some(report)));
+        super::sleep_bench::note_boot();
+    }
     report
 }
 
@@ -112,8 +129,18 @@ fn wrong_levels(pads: impl Iterator<Item = (u8, PadLevel)>) -> u64 {
         .fold(0, |wrong, (gpio, _)| wrong | 1 << gpio)
 }
 
-/// Set every pad up for deep sleep and hold it. This cuts the panel and card
-/// rails, so nothing may use the bus again before the chip resets. The latch is
+/// The pads that deep sleep holds at a level.
+fn sleep_levels() -> impl Iterator<Item = (u8, PadLevel)> {
+    SLEEP_PADS
+        .into_iter()
+        .filter_map(|(gpio, sleep)| match sleep {
+            PadSleep::Held(level) => Some((gpio, level)),
+            _ => None,
+        })
+}
+
+/// Set every pad up for deep sleep and hold it. This cuts the panel, card and touch
+/// rails, so nothing may use their buses again before the chip resets. The latch is
 /// high already, and driving it high again changes nothing on the pad.
 pub fn hold_for_deep_sleep() {
     for (gpio, sleep) in SLEEP_PADS {
@@ -135,14 +162,9 @@ pub fn hold_for_deep_sleep() {
         w.dg_pad_autohold_en().set_bit()
     });
 
-    let wrong = wrong_levels(
-        SLEEP_PADS
-            .into_iter()
-            .filter_map(|(gpio, sleep)| match sleep {
-                PadSleep::Held(level) => Some((gpio, level)),
-                _ => None,
-            }),
-    );
+    let wrong = wrong_levels(sleep_levels());
+    #[cfg(feature = "bench-selftest")]
+    super::sleep_bench::note_sleep(wrong);
     esp_println::println!(
         "s3-pads: sleep rtc_hold={:#x} digital_hold={:#x} wrong_level={:#x}",
         rtc.pad_hold().read().bits(),
@@ -177,6 +199,13 @@ impl HoldReport {
 #[cfg(feature = "bench-selftest")]
 static BOOT_REPORT: critical_section::Mutex<core::cell::Cell<Option<HoldReport>>> =
     critical_section::Mutex::new(core::cell::Cell::new(None));
+
+/// See [`HoldReport::held_reads_wrong`].
+#[cfg(feature = "bench-selftest")]
+pub fn held_reads_wrong() -> u64 {
+    critical_section::with(|cs| BOOT_REPORT.borrow(cs).get())
+        .map_or(0, |boot| boot.held_reads_wrong)
+}
 
 /// Whether the boot pads read right, both at boot and now. After a sleep, this
 /// boot must also have found the holds that [`hold_for_deep_sleep`] sets.
@@ -470,13 +499,17 @@ const _: () = {
         &[
             KEY_UP_PIN,
             KEY_DOWN_PIN,
-            SD_DETECT_PIN,
             EXTERNAL_POWER_PIN,
             I2C_SCL_PIN,
             I2C_SDA_PIN
         ],
         PadSleep::Input
     ));
+    assert!(sleeps(
+        &[SD_DETECT_PIN, MIC_DATA_PIN, UART0_TX_PIN, UART0_RX_PIN],
+        PadSleep::Off
+    ));
+    assert!(sleeps(&[SENSOR_INT_PIN], PadSleep::Input));
 };
 
 const fn sleeps(pads: &[u8], expected: PadSleep) -> bool {
