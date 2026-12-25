@@ -56,7 +56,7 @@ pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
     wifi_max_tx_power_qdbm: Some(68),
 };
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
-/// A clean always runs as a full refresh here, and so settles one that is owed.
+/// Count the refresh that ran, because a `FastClean` runs as a full one here.
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
@@ -425,7 +425,7 @@ impl InputHardware {
         // Here rather than at boot, so the I2C1 interrupt binds on this task's
         // executor.
         let mut i2c = self.i2c.into_async();
-        // First, so an SSD2677 has it for its first refresh.
+        // This comes first, so an SSD2677 has it for its first refresh.
         let temperature = temperature::read_sht40(&mut i2c).await;
         esp_println::println!(
             "s3-temp: sht40 centi_c={:?} panel_c={:?}",

@@ -39,8 +39,8 @@ impl Spread {
 }
 
 /// Draw a square over `home` and take it away again, in fast refreshes and then
-/// in full ones, with no init where the kind changes. Leaves `home` on the glass
-/// from a full refresh.
+/// in full ones. No init runs where the kind changes. The last refresh is a full
+/// one that leaves `home` on the glass.
 pub async fn time_refreshes(
     panel: &mut StickyPanel,
     home: &Framebuffer,

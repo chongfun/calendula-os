@@ -38,7 +38,7 @@ pub fn record_panel(reading: Option<i8>) {
 }
 
 /// Take a reading and keep it for [`sht40_centi_c`]. This holds the sensor bus
-/// for about 10 ms. A failure costs a refresh nothing but its temperature.
+/// for about 10 ms. After a failure, refreshes go on without a temperature.
 pub async fn read_sht40<I: embedded_hal_async::i2c::I2c>(i2c: I) -> Result<i16, Error<I::Error>> {
     let reading = Sht40::new(i2c).read_centi_c(&mut embassy_time::Delay).await;
     let stored = *reading.as_ref().unwrap_or(&UNKNOWN);

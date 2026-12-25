@@ -165,7 +165,7 @@ impl IdBus<'_> {
         self.reset();
         self.write_register(ssd1677::CMD_SW_RESET, None);
         self.wait_busy_low()?;
-        // The internal sensor.
+        // This selects the internal sensor.
         self.write_register(ssd1677::CMD_TEMP_SENSOR, Some(0x80));
         self.write_register(
             ssd1677::CMD_DISPLAY_UPDATE_CTRL2,

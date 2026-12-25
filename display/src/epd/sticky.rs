@@ -569,7 +569,7 @@ mod tests {
             // The booster may be running, so a sleep has to stop it.
             assert!(state.is_powered());
             assert!(!state.wants_red());
-            // A late staging call must not vouch for the glass.
+            // A late staging call must not mark the glass as known.
             state.red_staged();
             let plan = state.begin_refresh(RefreshMode::Fast, false);
             assert!(plan.needs_init);
@@ -582,7 +582,7 @@ mod tests {
     fn power_down_is_sent_once_and_then_a_full_refresh_follows() {
         let mut state = settled();
         assert!(state.begin_power_down());
-        // Not finished: still powered, so it is sent again.
+        // The first one did not finish, so it is sent again.
         assert!(state.begin_power_down());
         state.finish_power_down();
         assert!(!state.begin_power_down());

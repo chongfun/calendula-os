@@ -30,8 +30,8 @@ type Bus = EpdBus<
 /// Rows in one SSD1677 transfer, which must fit the SPI's DMA buffer.
 const SSD1677_CHUNK_ROWS: usize = 20;
 
-/// Both frames of an SSD2677 transfer, packed. Static so the refresh futures,
-/// some of which run on the stack, do not each hold one.
+/// Rows of an SSD2677 transfer, with both frames packed together. It is static
+/// because some refresh futures run on the stack and would each hold one.
 static SSD2677_CHUNK: ConstStaticCell<[u8; ssd2677::CHUNK_BYTES]> =
     ConstStaticCell::new([0; ssd2677::CHUNK_BYTES]);
 
@@ -68,7 +68,7 @@ enum Backend {
 pub struct Settled {
     /// The refresh that ran, which can differ from the one requested.
     pub mode: RefreshMode,
-    /// How long `BUSY` was held. Zero without a refresh.
+    /// How long `BUSY` was held, or zero if nothing was refreshed.
     pub busy_ms: u64,
 }
 
@@ -233,7 +233,7 @@ async fn run_ops(
 ) -> Result<(), PanelError> {
     for op in ops {
         match (op, controller) {
-            // The probe's pulse, which Seeed uses with both controllers.
+            // Seeed uses the probe's pulse with both controllers.
             (SpiOp::Reset, StickyController::Ssd1677) => {
                 bus.reset_for(sticky::PROBE_RESET_LOW_MS, sticky::PROBE_RESET_SETTLE_MS)
                     .await;
@@ -311,8 +311,7 @@ async fn power_down_ssd1677(bus: &mut Bus, state: &mut Ssd1677State) -> Result<(
     if !state.begin_power_down() {
         return Ok(());
     }
-    // FreeInk puts the border back first, so it does not float at the fast
-    // refresh's level.
+    // FreeInk also puts the border setting back before it powers down.
     let border = sticky::ssd1677_border(RefreshMode::PowerDown);
     bus.command(ssd1677::CMD_BORDER_WAVEFORM, &[border]).await?;
     let sequence = sticky::ssd1677_update_control_2(RefreshMode::PowerDown, true);
