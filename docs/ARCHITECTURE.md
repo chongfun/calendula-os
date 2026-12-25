@@ -131,6 +131,8 @@ ui/        shared shell rendering plus ui::reading, the reader page-plan seam
            (page bounds, ink measurement, wrapping) used by fw and host tools
 proto/     bounded book/storage/text/cache models, ZIP/EPUB/XHTML parser
            pieces, and chip-aware OTA validation (proto::ota)
+outline-font/ letters, widths and kerning from a TTF or OTF file. It needs an
+           allocator, so it stays out of fw-c3, and no firmware links it yet
 tools/emulator/ host-side development emulator and scenario runner
 tools/cargo.sh  Cargo wrapper on the rust-toolchain.toml pin
 tools/cargo-c3.sh C3 target and memory policy for firmware builds/checks
@@ -2720,6 +2722,30 @@ Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 Gray turns leave a light residue, so after eight fast turns one cleans under every
 refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 `display/src/epd/uc8279_text.rs`.
+
+### Outline fonts
+
+`outline-font` draws letters from a TTF or OTF file in the same three tones and
+the same packed format as the gray faces. It is the first piece of card fonts in
+gray (#538), for boards with PSRAM. Font packs stay 1-bit. Nothing in the
+firmware uses the crate yet, and the reading path still has no heap.
+
+- The outlines and the auto-hinter come from `skrifa`. The crate's own rasterizer
+  counts coverage in whole numbers as FreeType does, because hinted stems often
+  land exactly on a cut.
+- Advances are the font's own, to a sixteenth of a pixel. The built-in faces round
+  theirs to whole pixels.
+- Kerning follows `kerning_entries` in `tools/fontgen_common.py`.
+- A letter takes up to 23.4 KB of stack from an OTF and 14.5 KB from a TTF, and
+  opening a size takes 15.5 KB. So letters have to be made high up in the display
+  task, before the page is drawn.
+- An open size keeps under 8 KB of heap. A damaged file can ask for about 2 MB
+  for a moment, and running out of memory resets the reader, so the heap needs
+  that much spare. The `Workspace` keeps up to 850 KB of it until it is dropped.
+
+`outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
+`outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a
+release build is a longer search.
 
 ## Development emulator
 
