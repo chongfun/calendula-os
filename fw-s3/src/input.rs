@@ -337,6 +337,12 @@ pub async fn run(hw: InputHardware) {
                     fw_common::note_physical_input_activity(post_phys_ctx.view);
                 }
                 let home_event = home_key.update(sample_home, now_ms);
+                // Home does nothing over the repagination note. The new page
+                // may be up by the time the tap is known, and it was not the
+                // page pressed.
+                if begins_press && fw_common::type_relayout_work_pending() {
+                    home_key.ignore_press();
+                }
                 let home_resolved = match home_event {
                     HomeKeyEvent::SingleTap => emit_home_single_tap(post_phys_ctx, last_battery),
                     HomeKeyEvent::DoubleTap => {

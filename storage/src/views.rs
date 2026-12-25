@@ -1591,6 +1591,7 @@ pub fn pending_type_plate_reads_card(
         font_family: loaded_settings.family,
         alignment: loaded_settings.alignment,
         margins: loaded_settings.margins,
+        font_pack: loaded_settings.pack,
         ..request
     };
     (

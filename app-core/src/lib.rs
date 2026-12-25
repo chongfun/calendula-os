@@ -5023,6 +5023,7 @@ impl ReaderState {
         self.reading_overlay = self.reading_overlay.for_input_model(input_model);
         if !matches!(input_model, UiInputModel::TouchFirst) {
             self.touch_relayout_pending = false;
+            self.type_draft = None;
         }
         self
     }
@@ -18961,6 +18962,23 @@ mod tests {
             Some(StorageCommand::OpenBook { type_settings, .. })
                 if type_settings == settings.type_settings()
         ));
+    }
+
+    /// Only an emulator changes models with a book open. The sheet goes, and
+    /// no storage request would follow a choice it left behind.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn leaving_the_touch_model_drops_the_type_choice() {
+        let sheet = type_sheet_over_card_book();
+        let chosen = step_typeface(sheet, SettingValue::FontPack(1));
+        assert_eq!(chosen.with_input_model(UiInputModel::TouchFirst), chosen);
+
+        let bezel = chosen.with_input_model(UiInputModel::BezelKeys);
+        assert_eq!(bezel.reading_overlay, ReadingOverlay::None);
+        assert_eq!(bezel.type_draft, None);
+        let shown = bezel.render_request(RenderKind::Page);
+        assert_eq!(shown.type_settings(), sheet.type_settings());
+        assert!(!shown.touch_reading_hub.type_sample());
     }
 
     /// A rescan that takes the chosen pack away leaves the page's own type.
