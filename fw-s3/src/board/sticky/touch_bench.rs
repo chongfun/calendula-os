@@ -8,6 +8,7 @@ use esp_hal::Async;
 use fw_common::board::TouchPollResult;
 use fw_common::sticky_touch::{map_touch_point, panel_point};
 use fw_common::TouchPollOutcome;
+use hal_ext::bm8563::{self, Bm8563};
 use hal_ext::bq27220::Bq27220;
 
 use super::touch::{address, gesture_name, Touch};
@@ -23,8 +24,8 @@ pub fn selected() -> bool {
 }
 
 /// Cuts the touch rail ten times and starts the controller again, while it reads
-/// the gauge and the SHT40 on the other bus. Returns whether the controller came
-/// back every time and no sensor read failed.
+/// the gauge, the SHT40 and the clock on the other bus. Returns whether the
+/// controller came back every time and no sensor read failed.
 pub async fn cycle_rail(touch: &mut Touch, sensors: &mut I2c<'static, Async>) -> bool {
     let mut all_ok = true;
     for cycle in 1..=CYCLES {
@@ -35,8 +36,13 @@ pub async fn cycle_rail(touch: &mut Touch, sensors: &mut I2c<'static, Async>) ->
             touch.poll().await;
             let gauge_ok = Bq27220::new(&mut *sensors).read().await.is_ok();
             let sht40_ok = temperature::read_sht40(&mut *sensors).await.is_ok();
-            reads += 2;
-            failed += u32::from(!gauge_ok) + u32::from(!sht40_ok);
+            // A clock that lost its time still answers.
+            let clock_ok = Bm8563::with_addr(&mut *sensors, bm8563::DEFAULT_ADDR)
+                .read_time()
+                .await
+                .is_ok();
+            reads += 3;
+            failed += u32::from(!gauge_ok) + u32::from(!sht40_ok) + u32::from(!clock_ok);
             let addr = address();
             if addr != 0 || started.elapsed() > START_TIMEOUT {
                 break addr;
@@ -101,7 +107,7 @@ impl ReportCounts {
             TouchPollResult::Sample(sample) => {
                 let down = sample.count > 0;
                 self.contacts += u32::from(down && !self.down);
-                self.lifts += u32::from(!down);
+                self.lifts += u32::from(!down && self.down);
                 self.down = down;
             }
             TouchPollResult::TransportError => self.errors += 1,

@@ -226,7 +226,8 @@ console is a UART bridge, so the port stays open while the chip sleeps, and
 
 A `touch-report` build first cuts the touch rail and starts the controller again,
 ten times. Each cycle logs one `bench: sticky touch rail` line with the address,
-the time it took, and how many reads of the gauge and the SHT40 failed meanwhile.
+the time it took, and how many reads of the gauge, the SHT40 and the clock failed
+meanwhile.
 After that the reader stays awake and draws nothing by itself. Every report gets a
 line with its raw, panel and logical points, the orientation, the gesture and the
 action:
