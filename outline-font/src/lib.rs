@@ -422,8 +422,8 @@ impl Extent {
         let bounds = Bounds {
             x0: floor(self.x.0),
             y0: floor(self.y.0),
-            x1: -floor(-self.x.1),
-            y1: -floor(-self.y.1),
+            x1: ceil(self.x.1),
+            y1: ceil(self.y.1),
         };
         let near = |at: i32| (-MAX_SIDE..=MAX_SIDE).contains(&at);
         let fits = near(bounds.x0) && near(bounds.y0) && near(bounds.x1) && near(bounds.y1);
@@ -460,7 +460,30 @@ fn floor(v: f32) -> i32 {
     whole.saturating_sub(i32::from(v < whole as f32))
 }
 
+fn ceil(v: f32) -> i32 {
+    // The least i32 has no opposite.
+    floor(-v).saturating_neg()
+}
+
 /// Halves go away from zero.
 fn round(v: f32) -> i32 {
     (if v < 0.0 { v - 0.5 } else { v + 0.5 }) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nested composites multiply their scales, so a damaged file gets here.
+    #[test]
+    fn a_letter_too_large_for_whole_numbers_has_no_bounds() {
+        for far in [2_147_483_648.0, 1e30, f32::INFINITY] {
+            for (x, y) in [(far, 0.0), (0.0, far), (-far, 0.0), (0.0, -far)] {
+                let mut extent = Extent::default();
+                extent.add(0.0, 0.0);
+                extent.add(x, y);
+                assert_eq!(extent.bounds(), None, "{x} {y}");
+            }
+        }
+    }
 }
