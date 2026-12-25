@@ -361,10 +361,23 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
     // Home direct-maps the physical key column and the reducer ignores the
     // front-pair swap there (see apply_input), so its labels stay put too.
     layout.pages_left = false;
-    dash_key(fb, layout, 0, "library", false, hit_map);
-    dash_key(fb, layout, 1, "continue", true, hit_map);
-    dash_key(fb, layout, 2, "wireless", false, hit_map);
-    dash_key(fb, layout, 3, "settings", false, hit_map);
+    for (slot, label) in ["library", "continue", "wireless", "settings"]
+        .into_iter()
+        .enumerate()
+    {
+        dash_key(fb, layout, slot, label, slot == 1, hit_map);
+        if layout.portrait {
+            // Home's keys are its whole menu, so portrait names each one
+            // above its icon. The other screens' icons stand alone.
+            draw_text_centered(
+                fb,
+                literata_small(FontStyle::Regular),
+                label,
+                layout.key_pos(slot),
+                layout.frame_height - PORTRAIT_KEY_LABEL_LIFT,
+            );
+        }
+    }
     #[cfg(feature = "touch-ui")]
     if let Some(sink) = hit_map.as_mut() {
         let (x0, x1) = content_x_span(layout);
@@ -420,10 +433,22 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         shell.active_book.progress_permille,
     );
     progress_rule(fb, layout.content_x, title_y + 100, 240, permille);
+    // The rule's number, once the book has a position to report. An
+    // unmeasured book draws the bare rule.
+    if shell.page_count > 0 || permille > 0 {
+        let mut buf = [0u8; 8];
+        draw_text(
+            fb,
+            literata_small(FontStyle::Regular),
+            percent_label(usize::from(permille.min(1000) / 10), &mut buf),
+            layout.content_x + 240 + 12,
+            title_y + 105,
+            false,
+        );
+    }
 
-    // Colophon: the chapter name alone, in the book's italic voice —
-    // the progress rule already answers "how far". Roman numeral
-    // fallback when the book has no usable chapter title.
+    // Colophon: the chapter name alone, in the book's italic voice.
+    // Roman numeral fallback when the book has no usable chapter title.
     draw_chapter_colophon(
         fb,
         shell.chapters,
@@ -821,7 +846,14 @@ fn render_library(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Optio
                 false,
             );
         } else {
-            draw_library_book(fb, body, layout, entry, shell.library_folder, y);
+            // The open book is set in bold, as the chapter being read is in
+            // Contents. The arrow stays the mark of the selection.
+            let font = if entry.open {
+                literata(FontStyle::Bold)
+            } else {
+                body
+            };
+            draw_library_book(fb, font, layout, entry, shell.library_folder, y);
         }
         #[cfg(feature = "touch-ui")]
         if let Some(sink) = hit_map.as_mut() {
@@ -2546,11 +2578,26 @@ fn render_settings(
             pack: 0,
         };
         let _ = draw_settings_preview_builtin(fb, bounds, settings);
+        // The preview takes the footer, so the line sits under the heading.
+        draw_text_centered(
+            fb,
+            literata_small(FontStyle::Italic),
+            SETTINGS_KEYS_HINT,
+            layout.heading_cx,
+            SETTINGS_KEYS_HINT_Y,
+        );
     } else if total_rows > visible_rows {
-        position_footer(fb, layout, selected + 1, total_rows);
+        hinted_position_footer(fb, layout, selected + 1, total_rows, SETTINGS_KEYS_HINT);
     }
     finish_working_screen(fb, shell, layout);
 }
+
+/// Teaches the side pair's job in Settings, the one binding there that no
+/// key label sits beside. It names the keys by what they do in a book.
+const SETTINGS_KEYS_HINT: &str = "page keys step the value";
+
+/// Baseline of the hint in portrait, between the heading rule and the rows.
+const SETTINGS_KEYS_HINT_Y: i16 = 80;
 
 /// Fixed passage rendered below the portrait BezelKeys Settings rows so the
 /// reader can judge typeface, size, weight, spacing, and alignment live.
@@ -2942,6 +2989,15 @@ fn push_rail_key(
     }
 }
 
+/// Rows from the bottom of a portrait frame up to the top of the rule that
+/// marks the primary key, which is the top of the key strip's ink. The
+/// icon's top edge is 36 rows up.
+pub const PORTRAIT_PRIMARY_MARK_LIFT: i16 = 43;
+
+/// Rows from the bottom of a portrait frame up to the baseline of Home's
+/// key labels, clear of the primary mark below them.
+const PORTRAIT_KEY_LABEL_LIFT: i16 = 52;
+
 /// An em-dash faces the physical button; the label is letterspaced
 /// small caps, bold for the screen's one primary action.
 fn dash_key(
@@ -2958,14 +3014,28 @@ fn dash_key(
     push_rail_key(fb, layout, slot, hit_map);
     if layout.portrait {
         // Portrait keys are named by a 1bpp icon centered over the button,
-        // not by a letterspaced label; `primary` carries no weight here.
+        // not by a letterspaced label. A short rule above the icon marks
+        // the primary key, where landscape sets the label in bold.
         let glyph = crate::icons::icon_for_label(label);
+        let x = layout.key_pos(slot) - crate::icons::ICON_SIZE / 2;
         crate::icons::draw_icon(
             fb,
             glyph,
-            layout.key_pos(slot) - crate::icons::ICON_SIZE / 2,
+            x,
             layout.frame_height - 24 - crate::icons::ICON_SIZE / 2,
         );
+        if primary {
+            fill_rect(
+                fb,
+                Rect::new(
+                    x as u16,
+                    (layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT) as u16,
+                    crate::icons::ICON_SIZE as u16,
+                    2,
+                ),
+                false,
+            );
+        }
         return;
     }
     let style = if primary {
@@ -3008,14 +3078,75 @@ fn dash_unused(fb: &mut Framebuffer, layout: ShellLayout, slot: usize) {
 }
 
 /// The summoned reading key sheet: portrait reading stays chrome-free, and
-/// a named-key press raises this white band over the page's bottom edge —
-/// footer and all, the page reserves nothing for it. A hairline closes its
-/// top edge; inside, four 1bpp icons sit on one baseline, each centered
-/// over the physical button it names (following the front-pair swap), so
-/// the band stays shallow. Paging dismisses it (the reducer owns that).
-pub fn render_reading_sheet(fb: &mut Framebuffer, orientation: UiOrientation, pages_left: bool) {
+/// a named-key press raises this white band over the page's bottom edge.
+/// A hairline closes its top edge. Inside sit the status line and four
+/// icons, each over the button it names. Paging dismisses it.
+pub fn render_reading_sheet(
+    fb: &mut Framebuffer,
+    orientation: UiOrientation,
+    pages_left: bool,
+    status: ReadingSheetStatus<'_>,
+) {
     let mut sink: Option<HitMapSink<'_>> = None;
-    render_reading_sheet_inner(fb, orientation, pages_left, &mut sink);
+    render_reading_sheet_inner(fb, orientation, pages_left, status, &mut sink);
+}
+
+/// What the reading key sheet says about the book, on the line above its
+/// keys. The reading page itself shows only the page within the chapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadingSheetStatus<'a> {
+    /// Empty when the chapter has no title to show.
+    pub chapter_title: &'a str,
+    /// How far through the book the page is, or `None` for a book that has
+    /// not been measured.
+    pub progress_permille: Option<u16>,
+    pub battery_percent: u8,
+}
+
+/// The sheet's status line: the progress rule and its percentage, then the
+/// chapter, in Home's order, with the battery in the corner as on the
+/// other screens.
+fn draw_reading_sheet_status(
+    fb: &mut Framebuffer,
+    top: i16,
+    width: i16,
+    status: ReadingSheetStatus<'_>,
+) {
+    const INSET: i16 = 16;
+    const RULE_W: i16 = 72;
+    let small = literata_small(FontStyle::Regular);
+    let baseline = top + 21;
+
+    let mut buf = [0u8; 8];
+    let battery = percent_label(usize::from(status.battery_percent.min(100)), &mut buf);
+    let battery_x = width - INSET - measure_text(small, battery) as i16;
+    draw_text(fb, small, battery, battery_x, baseline, false);
+
+    let mut title_x = INSET;
+    if let Some(permille) = status.progress_permille {
+        progress_rule(fb, INSET, baseline - 5, RULE_W, permille);
+        let mut buf = [0u8; 8];
+        let percent = percent_label(usize::from(permille.min(1000) / 10), &mut buf);
+        title_x = draw_text(fb, small, percent, INSET + RULE_W + 8, baseline, false) + 16;
+    }
+    if !status.chapter_title.is_empty() {
+        draw_end_truncated(
+            fb,
+            literata_small(FontStyle::Italic),
+            status.chapter_title,
+            title_x,
+            baseline,
+            (battery_x - 24 - title_x).max(0) as usize,
+        );
+    }
+}
+
+/// `value` followed by a percent sign.
+fn percent_label(value: usize, buf: &mut [u8; 8]) -> &str {
+    let mut cursor = 0;
+    push_usize(buf, &mut cursor, value);
+    push_str(buf, &mut cursor, "%");
+    core::str::from_utf8(&buf[..cursor]).unwrap_or("")
 }
 
 #[cfg(feature = "touch-ui")]
@@ -3049,16 +3180,18 @@ pub fn render_reading_sheet_with_hit_map(
     fb: &mut Framebuffer,
     orientation: UiOrientation,
     pages_left: bool,
+    status: ReadingSheetStatus<'_>,
     hit_map: &mut HitMap,
 ) {
     populate_reading_sheet_hit_map(orientation, pages_left, hit_map);
-    render_reading_sheet(fb, orientation, pages_left);
+    render_reading_sheet(fb, orientation, pages_left, status);
 }
 
 fn render_reading_sheet_inner(
     fb: &mut Framebuffer,
     orientation: UiOrientation,
     pages_left: bool,
+    status: ReadingSheetStatus<'_>,
     hit_map: &mut Option<HitMapSink<'_>>,
 ) {
     let mut layout = ShellLayout::for_orientation(orientation);
@@ -3066,19 +3199,13 @@ fn render_reading_sheet_inner(
     // The reducer only holds the sheet up in portrait; landscape callers
     // never reach here.
     debug_assert!(layout.portrait);
-    let top = layout.frame_height - crate::reading::PORTRAIT_READING_SHEET_HEIGHT;
+    let height = crate::reading::PORTRAIT_READING_SHEET_HEIGHT
+        + crate::reading::PORTRAIT_READING_SHEET_STATUS_HEIGHT;
+    let top = layout.frame_height - height;
     let width = fb.frame_width() as u16;
-    fill_rect(
-        fb,
-        Rect::new(
-            0,
-            top as u16,
-            width,
-            crate::reading::PORTRAIT_READING_SHEET_HEIGHT as u16,
-        ),
-        true,
-    );
+    fill_rect(fb, Rect::new(0, top as u16, width, height as u16), true);
     hline(fb, 0, top, width as i16);
+    draw_reading_sheet_status(fb, top, width as i16, status);
     dash_key(fb, layout, 0, "home", false, hit_map);
     dash_key(fb, layout, 1, "contents", true, hit_map);
     dash_key(fb, layout, 2, "previous", false, hit_map);
@@ -3212,14 +3339,13 @@ fn draw_toc_row(
     };
 
     if item.page == 0 {
-        draw_text_truncated(
+        draw_end_truncated(
             fb,
             body,
             title,
             title_x,
             y,
             (layout.content_right - title_x).max(0) as usize,
-            false,
         );
         return;
     }
@@ -3231,8 +3357,11 @@ fn draw_toc_row(
     let page_w = measure_text(body, page) as i16;
 
     let title_max = (layout.content_right - title_x - page_w - 40).max(40) as usize;
-    let shown = fit_text(body, title, title_max as u16);
-    let end_x = draw_text(fb, body, shown, title_x, y, false);
+    let (shown, cut) = end_truncated(body, title, title_max as u16);
+    let mut end_x = draw_text(fb, body, shown, title_x, y, false);
+    if cut {
+        end_x = draw_text(fb, body, OMISSION, end_x, y, false);
+    }
     let mut dx = end_x + 16;
     while dx < layout.content_right - page_w - 14 {
         fill_rect(fb, Rect::new(dx as u16, (y - 2) as u16, 1, 1), false);
@@ -4803,6 +4932,212 @@ mod tests {
         }
     }
 
+    /// The portrait key strip marks the primary key with a rule above its
+    /// icon and leaves the other keys bare.
+    #[test]
+    fn portrait_marks_the_primary_key_above_its_icon() {
+        let orientation = UiOrientation::PortraitButtonsLeft;
+        let layout = ShellLayout::for_orientation(orientation);
+        let mut fb = Framebuffer::new();
+        fb.set_frame(frame_for(orientation));
+        let shell = UiShell {
+            library_move_pending: false,
+            library_rescanning: false,
+            ..rescan_shell(orientation, None)
+        };
+        render_shell(&mut fb, &shell);
+        let mark_top = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
+        let icon_top = layout.frame_height - 36;
+        let marked = |slot: usize| {
+            let x = layout.key_pos(slot);
+            has_black_pixel_in_rect(&fb, x - 12, mark_top, x + 12, icon_top)
+        };
+        assert!(marked(1), "the open key is the Library's primary key");
+        for slot in [0, 2, 3] {
+            assert!(!marked(slot), "slot {slot} is not primary");
+        }
+    }
+
+    /// Portrait Home names its four keys above their icons. Landscape
+    /// already spells them out beside the buttons.
+    #[test]
+    fn portrait_home_names_its_keys() {
+        let orientation = UiOrientation::PortraitButtonsLeft;
+        let layout = ShellLayout::for_orientation(orientation);
+        let band = |view: UiView| {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame_for(orientation));
+            let shell = UiShell {
+                view,
+                library_move_pending: false,
+                library_rescanning: false,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb, &shell);
+            let top = layout.frame_height - PORTRAIT_KEY_LABEL_LIFT - 14;
+            let bottom = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
+            [0usize, 1, 2, 3].map(|slot| {
+                let x = layout.key_pos(slot);
+                has_black_pixel_in_rect(&fb, x - 40, top, x + 40, bottom)
+            })
+        };
+        assert_eq!(band(UiView::Home), [true; 4]);
+        assert_eq!(band(UiView::Settings), [false; 4]);
+    }
+
+    /// Home writes the progress as a number beside its rule once the book
+    /// has been measured, and draws the bare rule before that.
+    #[test]
+    fn home_numbers_its_progress_rule_for_a_measured_book() {
+        for orientation in [
+            UiOrientation::LandscapeButtonsBottom,
+            UiOrientation::PortraitButtonsLeft,
+        ] {
+            let layout = ShellLayout::for_orientation(orientation);
+            let beside_rule = |page_count: u32| {
+                let mut fb = Framebuffer::new();
+                fb.set_frame(frame_for(orientation));
+                let shell = UiShell {
+                    view: UiView::Home,
+                    page: 37,
+                    page_count,
+                    active_book: crate::UiBook {
+                        title: "Short",
+                        author: "",
+                        progress_permille: 0,
+                    },
+                    ..rescan_shell(orientation, None)
+                };
+                render_shell(&mut fb, &shell);
+                // Right of the rule and above the key strip nothing else
+                // on Home reaches, so any ink there is the number.
+                let x = layout.content_x + 240 + 8;
+                has_black_pixel_in_rect(&fb, x, 60, x + 50, fb.frame_height() as i16 - 100)
+            };
+            assert!(
+                beside_rule(90),
+                "{orientation:?}: a measured book shows its percent"
+            );
+            assert!(
+                !beside_rule(0),
+                "{orientation:?}: an unmeasured book shows the bare rule"
+            );
+        }
+    }
+
+    /// The reading sheet's status line draws the progress rule and the
+    /// chapter only when it has them, and a long chapter title stops short
+    /// of the battery.
+    #[test]
+    fn reading_sheet_status_shows_what_it_has_and_keeps_clear_of_the_battery() {
+        let orientation = UiOrientation::PortraitButtonsLeft;
+        let layout = ShellLayout::for_orientation(orientation);
+        let width = FbFrame::Portrait.width() as i16;
+        let top = layout.frame_height
+            - crate::reading::PORTRAIT_READING_SHEET_HEIGHT
+            - crate::reading::PORTRAIT_READING_SHEET_STATUS_HEIGHT;
+        let rail_top = layout.frame_height - PORTRAIT_PRIMARY_MARK_LIFT;
+        let draw = |status: ReadingSheetStatus<'_>| {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame_for(orientation));
+            fb.clear(false);
+            render_reading_sheet(&mut fb, orientation, false, status);
+            fb
+        };
+        let small = literata_small(FontStyle::Regular);
+        let battery_x = width - 16 - measure_text(small, "100%") as i16;
+
+        let bare = draw(ReadingSheetStatus {
+            chapter_title: "",
+            progress_permille: None,
+            battery_percent: 100,
+        });
+        assert!(
+            !has_black_pixel_in_rect(&bare, 0, top + 1, battery_x - 1, rail_top),
+            "an unmeasured book with no chapter title shows the battery alone"
+        );
+        assert!(has_black_pixel_in_rect(
+            &bare,
+            battery_x,
+            top + 1,
+            width,
+            rail_top
+        ));
+
+        let full = draw(ReadingSheetStatus {
+            chapter_title:
+                "A Remarkably Long Chapter Title That Runs On Well Past The Battery Corner",
+            progress_permille: Some(420),
+            battery_percent: 100,
+        });
+        assert!(
+            has_black_pixel_in_rect(&full, 16, top + 1, 16 + 72, rail_top),
+            "a measured book draws its progress rule"
+        );
+        assert!(
+            has_black_pixel_in_rect(&full, 160, top + 1, battery_x - 24, rail_top),
+            "the chapter title follows the percentage"
+        );
+        assert!(
+            !has_black_pixel_in_rect(&full, battery_x - 23, top + 1, battery_x - 1, rail_top),
+            "a long chapter title stops short of the battery"
+        );
+        assert!(
+            (0..width).all(|x| !full.pixel(x as usize, top as usize)),
+            "the hairline closes the sheet's top edge"
+        );
+    }
+
+    /// The Library sets the open book in bold on the key boards too, with
+    /// the selection arrow free to sit on another row.
+    #[test]
+    fn bezel_library_sets_the_open_book_in_bold() {
+        let orientation = UiOrientation::PortraitButtonsLeft;
+        let layout = ShellLayout::for_orientation(orientation);
+        let row = |name, open| crate::UiLibraryRow {
+            name,
+            is_folder: false,
+            series: "",
+            title_suffix: "",
+            title_len: 0,
+            volume: "",
+            file_name: "",
+            open,
+        };
+        let draw = |open: bool| {
+            let entries = [row("First Book", false), row("Second Book", open)];
+            let mut fb = Framebuffer::new();
+            fb.set_frame(frame_for(orientation));
+            let shell = UiShell {
+                selection: 0,
+                library_entries: &entries,
+                library_total: 2,
+                library_move_pending: false,
+                library_rescanning: false,
+                ..rescan_shell(orientation, None)
+            };
+            render_shell(&mut fb, &shell);
+            fb
+        };
+        let (plain, marked) = (draw(false), draw(true));
+        let second_y = FIRST_ROW_Y + ROW_STEP;
+        let ink = |fb: &Framebuffer, y: i16| {
+            (y - 24..y + 8)
+                .flat_map(|py| (layout.content_x..layout.content_right).map(move |px| (px, py)))
+                .filter(|&(px, py)| !fb.pixel(px as usize, py as usize))
+                .count()
+        };
+        assert!(
+            ink(&marked, second_y) > ink(&plain, second_y),
+            "the open book's row carries more ink in bold"
+        );
+        assert_eq!(
+            ink(&marked, FIRST_ROW_Y),
+            ink(&plain, FIRST_ROW_Y),
+            "the other row is unchanged"
+        );
+    }
+
     #[test]
     fn pending_relist_draws_reading_the_card_instead_of_an_empty_library() {
         let orientation = UiOrientation::LandscapeButtonsBottom;
@@ -6354,6 +6689,7 @@ mod tests {
             &mut fb,
             UiOrientation::PortraitButtonsLeft,
             true,
+            ReadingSheetStatus::default(),
             &mut map,
         );
         assert_eq!(map.modal, TouchModal::ReadingSheet);
@@ -7880,11 +8216,22 @@ mod tests {
             let page_str = "35";
             let page_w = measure_text(bold, page_str) as i16;
             let title_max = (layout.content_right - layout.content_x - page_w - 40).max(40) as u16;
-            let shown = fit_text(bold, chapters[4].title, title_max);
-            let shown_w = measure_text(bold, shown) as i16;
+            let (shown, cut) = end_truncated(bold, chapters[4].title, title_max);
+            let shown_w = (measure_text(bold, shown) + measure_text(bold, OMISSION)) as i16;
+            assert!(cut, "{orientation:?}: test title must actually truncate");
             assert!(
-                shown.len() < chapters[4].title.len(),
-                "{orientation:?}: test title must actually truncate"
+                shown_w <= title_max as i16,
+                "{orientation:?}: the cut title and its ellipsis must fit the title's measure"
+            );
+            assert!(
+                has_black_pixel_in_rect(
+                    &fb,
+                    layout.content_x + measure_text(bold, shown) as i16,
+                    row_long_y - 6,
+                    layout.content_x + shown_w,
+                    row_long_y + 2,
+                ),
+                "{orientation:?}: a cut title must end in an ellipsis"
             );
             assert!(
                 !has_black_pixel_in_rect(
@@ -8277,7 +8624,7 @@ mod tests {
                         0,
                         bounds.bottom + 1,
                         fb_base.frame_width() as i16,
-                        fb_base.frame_height() as i16 - 36,
+                        fb_base.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
                     ),
                     "ink leaked below preview bottom (frontlight={frontlight})"
                 );
@@ -8345,7 +8692,7 @@ mod tests {
                             0,
                             bounds.bottom + 1,
                             fb_var.frame_width() as i16,
-                            fb_var.frame_height() as i16 - 36,
+                            fb_var.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
                         ),
                         "variant {idx} leaked below preview bottom"
                     );
@@ -8430,7 +8777,7 @@ mod tests {
                         0,
                         bounds.bottom + 1,
                         fb_lr.frame_width() as i16,
-                        fb_lr.frame_height() as i16 - 36,
+                        fb_lr.frame_height() as i16 - PORTRAIT_PRIMARY_MARK_LIFT,
                     ),
                     "Large Relaxed leaked below preview bottom (frontlight={frontlight})"
                 );

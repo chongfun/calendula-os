@@ -316,7 +316,7 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
         !has_black_pixel_in_rows(
             &fb_medium,
             bounds.bottom + 1,
-            fb_medium.frame_height() as i16 - 36
+            fb_medium.frame_height() as i16 - ui::render::PORTRAIT_PRIMARY_MARK_LIFT
         ),
         "SD custom preview must stay above bottom key strip"
     );

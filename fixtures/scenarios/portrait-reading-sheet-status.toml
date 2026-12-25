@@ -1,0 +1,45 @@
+# The portrait key sheet's status line for a measured card book: the progress
+# rule with its percentage, the chapter title cut with an ellipsis where it
+# would reach the battery, and the battery in the corner.
+chapter_titles = [
+  "Preface",
+  "Part I: Foundations",
+  "Sustained Observation in Quiet Light and Other Long Afternoons",
+]
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The landing on a scripted page asks for that page, and this answers it.
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The named key summons the sheet.
+[[steps]]
+button = "Confirm"
+
+[expect]
+view = "Reading"
+orientation = "portrait-left"
+reading_sheet = true
+book_id = 2
+chapter = 2

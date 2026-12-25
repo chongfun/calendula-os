@@ -94,7 +94,14 @@ click away.
   real EPUB titles without opening the books
 - **Lists by key on the X4 and X3**: press Previous or Next to move one row in
   Library or Contents. Hold either key to page through the list. Repeats
-  stop at the first or last page
+  stop at the first or last page. The Library shows the book you are reading
+  in bold
+- **Settings by key on the X4 and X3**: Previous and Next move between rows.
+  The two side keys step the selected value back or forward, so going past
+  the one you wanted costs one press to undo
+- **Status on the key sheet**: in portrait on the X4 and X3, the press that
+  brings up the key icons over a page also shows how far through the book
+  you are, the chapter, and the battery
 - **Local Wi-Fi shelf** — upload, list, and delete books from your browser;
   scan the code on the Wireless screen or type the address under it. The
   address is new each session, and nobody on the network can reach the shelf
