@@ -20,7 +20,7 @@
 //! line low. This is separate from [`probe`](super::probe), which looks for the
 //! X4 family's UltraChip parts.
 
-use super::RefreshMode;
+use super::{ssd1677, RefreshMode};
 
 pub const CMD_READ_ID: u8 = 0x70;
 pub const ID_BYTES: usize = 3;
@@ -179,6 +179,166 @@ pub const fn ssd1677_border(mode: RefreshMode) -> u8 {
     match mode {
         RefreshMode::Fast => 0x80,
         RefreshMode::Full | RefreshMode::FastClean | RefreshMode::PowerDown => 0x01,
+    }
+}
+
+/// Argument to [`ssd1677::CMD_DEEP_SLEEP`]: mode 2, which Seeed and FreeInk
+/// both use here. It drops the controller's RAM, and only a reset wakes it.
+pub const SSD1677_DEEP_SLEEP: u8 = 0x03;
+/// Seeed's wait after sending [`SSD1677_DEEP_SLEEP`].
+pub const SSD1677_SLEEP_SETTLE_MS: u64 = 100;
+
+/// Whole degrees C from an SSD1677's temperature register.
+///
+/// A line nobody drives reads all ones, which would pass for -1 C.
+pub const fn ssd1677_temperature_c(raw: [u8; 2]) -> Option<i8> {
+    match (raw, raw[0] as i8) {
+        ([0xFF, 0xFF], _) => None,
+        (_, whole @ -30..=70) => Some(whole),
+        _ => None,
+    }
+}
+
+/// What a refresh writes to the SSD1677's second plane, which a fast refresh
+/// compares the new frame with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedPlane {
+    /// It already holds the frame on the glass.
+    Keep,
+    /// The frame on the glass, for a fast refresh.
+    Previous,
+    /// The new frame, for a full refresh.
+    Current,
+}
+
+/// One SSD1677 refresh, from [`Ssd1677State::begin_refresh`].
+///
+/// Hand it to [`Ssd1677State::finish_refresh`] only once `BUSY` has released.
+/// Without that, the next refresh starts with an init and a full waveform.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ssd1677Refresh {
+    /// The refresh that runs, which can differ from the one requested.
+    pub effective_mode: RefreshMode,
+    /// Run [`ssd1677::INIT_SEQUENCE`] first. This one is part of the refresh,
+    /// so do not call [`Ssd1677State::initialized`] for it.
+    pub needs_init: bool,
+    pub red: RedPlane,
+    pub border: [u8; 1],
+    pub update_control_1: [u8; 2],
+    pub update_control_2: [u8; 1],
+    after: Ssd1677State,
+}
+
+/// What is known about a Sticky's SSD1677 and its glass between refreshes.
+///
+/// Each `begin` call drops that knowledge and its `finish` call restores it, so
+/// an error or a dropped future in between leaves the panel marked unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ssd1677State {
+    ready: bool,
+    /// The booster and clock may be on.
+    powered: bool,
+    /// The glass shows the caller's previous frame.
+    glass_known: bool,
+    /// The second plane holds that frame too.
+    red_staged: bool,
+}
+
+impl Ssd1677State {
+    /// The state at boot, and after the panel's supply rail has been off.
+    pub const fn new() -> Self {
+        Self {
+            ready: false,
+            powered: false,
+            glass_known: false,
+            red_staged: false,
+        }
+    }
+
+    /// Record that the caller ran [`ssd1677::INIT_SEQUENCE`] on its own. The
+    /// next refresh is a full one.
+    pub const fn initialized(&mut self) {
+        *self = Self {
+            ready: true,
+            ..Self::new()
+        };
+    }
+
+    pub const fn is_powered(&self) -> bool {
+        self.powered
+    }
+
+    /// Plan a refresh. For `PowerDown`, use [`Self::begin_power_down`].
+    pub const fn begin_refresh(
+        &mut self,
+        requested: RefreshMode,
+        turn_off: bool,
+    ) -> Ssd1677Refresh {
+        let mode = ssd1677_refresh_mode(requested, self.ready && self.glass_known);
+        let fast = matches!(mode, RefreshMode::Fast);
+        let plan = Ssd1677Refresh {
+            effective_mode: mode,
+            needs_init: !self.ready,
+            red: match (fast, self.red_staged) {
+                (true, true) => RedPlane::Keep,
+                (true, false) => RedPlane::Previous,
+                (false, _) => RedPlane::Current,
+            },
+            border: [ssd1677_border(mode)],
+            update_control_1: ssd1677::update_control_1(mode),
+            update_control_2: [ssd1677_update_control_2(mode, turn_off)],
+            after: Self {
+                ready: true,
+                powered: !turn_off,
+                glass_known: true,
+                red_staged: !fast,
+            },
+        };
+        *self = Self {
+            powered: true,
+            ..Self::new()
+        };
+        plan
+    }
+
+    /// Record that the refresh settled. The next refresh treats the frame just
+    /// sent as the previous one.
+    pub const fn finish_refresh(&mut self, plan: Ssd1677Refresh) {
+        *self = plan.after;
+    }
+
+    /// Whether the frame on the glass should now be written to the second
+    /// plane, so the next fast refresh need not. Call [`Self::red_staged`] after.
+    pub const fn wants_red(&self) -> bool {
+        self.ready && self.glass_known && !self.red_staged
+    }
+
+    pub const fn red_staged(&mut self) {
+        self.red_staged = self.glass_known;
+    }
+
+    /// Start to stop the booster and clock. `false` if they are already off and
+    /// nothing should be sent.
+    pub const fn begin_power_down(&mut self) -> bool {
+        let powered = self.powered;
+        if powered {
+            *self = Self {
+                powered: true,
+                ..Self::new()
+            };
+        }
+        powered
+    }
+
+    /// Record that the booster is off. The next refresh is a full one.
+    pub const fn finish_power_down(&mut self) {
+        self.initialized();
+    }
+
+    /// Record that deep sleep was sent.
+    pub const fn slept(&mut self) {
+        *self = Self::new();
     }
 }
 
@@ -346,5 +506,105 @@ mod tests {
         ] {
             assert_eq!(ssd1677_refresh_mode(requested, old_plane_valid), effective);
         }
+    }
+
+    /// A state that has just finished a full refresh with the booster on.
+    fn settled() -> Ssd1677State {
+        let mut state = Ssd1677State::new();
+        state.initialized();
+        let plan = state.begin_refresh(RefreshMode::Full, false);
+        state.finish_refresh(plan);
+        state
+    }
+
+    #[test]
+    fn the_first_refresh_after_an_init_is_full() {
+        for requested in [RefreshMode::Fast, RefreshMode::FastClean, RefreshMode::Full] {
+            let mut state = Ssd1677State::new();
+            state.initialized();
+            let plan = state.begin_refresh(requested, false);
+            assert_eq!(plan.effective_mode, RefreshMode::Full);
+            assert!(!plan.needs_init);
+            assert_eq!(plan.red, RedPlane::Current);
+            assert_eq!(plan.border, [0x01]);
+            assert_eq!(plan.update_control_1, [0x40, 0x00]);
+            assert_eq!(plan.update_control_2, [0xF4]);
+        }
+    }
+
+    #[test]
+    fn a_fast_refresh_gets_the_previous_frame_once() {
+        let mut state = settled();
+        assert!(!state.wants_red());
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert_eq!(plan.effective_mode, RefreshMode::Fast);
+        assert_eq!(plan.red, RedPlane::Keep);
+        assert_eq!(plan.border, [0x80]);
+        assert_eq!(plan.update_control_1, [0x00, 0x00]);
+        assert_eq!(plan.update_control_2, [0xFC]);
+        state.finish_refresh(plan);
+
+        let mut unstaged = state;
+        assert!(unstaged.wants_red());
+        let plan = unstaged.begin_refresh(RefreshMode::Fast, false);
+        assert_eq!(plan.red, RedPlane::Previous);
+
+        state.red_staged();
+        assert!(!state.wants_red());
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert_eq!(plan.red, RedPlane::Keep);
+    }
+
+    #[test]
+    fn a_refresh_that_never_settled_costs_an_init_and_a_full_one() {
+        for interrupted in [RefreshMode::Fast, RefreshMode::Full] {
+            let mut state = settled();
+            let _ = state.begin_refresh(interrupted, false);
+            // The booster may be running, so a sleep has to stop it.
+            assert!(state.is_powered());
+            assert!(!state.wants_red());
+            // A late staging call must not vouch for the glass.
+            state.red_staged();
+            let plan = state.begin_refresh(RefreshMode::Fast, false);
+            assert!(plan.needs_init);
+            assert_eq!(plan.effective_mode, RefreshMode::Full);
+            assert_eq!(plan.red, RedPlane::Current);
+        }
+    }
+
+    #[test]
+    fn power_down_is_sent_once_and_then_a_full_refresh_follows() {
+        let mut state = settled();
+        assert!(state.begin_power_down());
+        // Not finished: still powered, so it is sent again.
+        assert!(state.begin_power_down());
+        state.finish_power_down();
+        assert!(!state.begin_power_down());
+        let plan = state.begin_refresh(RefreshMode::Fast, false);
+        assert_eq!(plan.effective_mode, RefreshMode::Full);
+        assert!(!plan.needs_init);
+
+        let mut state = settled();
+        let plan = state.begin_refresh(RefreshMode::Full, true);
+        assert_eq!(plan.update_control_2, [0xF7]);
+        state.finish_refresh(plan);
+        assert!(!state.begin_power_down());
+    }
+
+    #[test]
+    fn deep_sleep_needs_a_new_init() {
+        let mut state = settled();
+        state.slept();
+        assert_eq!(state, Ssd1677State::new());
+        assert!(state.begin_refresh(RefreshMode::Fast, false).needs_init);
+    }
+
+    #[test]
+    fn a_floating_or_absurd_temperature_is_unknown() {
+        assert_eq!(ssd1677_temperature_c([0x17, 0x80]), Some(23));
+        assert_eq!(ssd1677_temperature_c([0xFF, 0x00]), Some(-1));
+        assert_eq!(ssd1677_temperature_c([0xFF, 0xFF]), None);
+        assert_eq!(ssd1677_temperature_c([0x7F, 0xF0]), None);
+        assert_eq!(ssd1677_temperature_c([0x80, 0x00]), None);
     }
 }

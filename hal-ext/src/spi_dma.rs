@@ -47,6 +47,15 @@ where
         Timer::after_millis(20).await;
     }
 
+    /// Reset with a pulse of `low_ms`, then wait `settle_ms`, for panels that
+    /// need longer than the pulse of [`Self::reset`].
+    pub async fn reset_for(&mut self, low_ms: u64, settle_ms: u64) {
+        let _ = self.rst.set_low();
+        clock::after_millis(low_ms).await;
+        let _ = self.rst.set_high();
+        clock::after_millis(settle_ms).await;
+    }
+
     pub async fn command(&mut self, cmd: u8, data: &[u8]) -> Result<(), SPI::Error> {
         self.select_command();
         let command_result = self.spi.write(&[cmd]).await;
@@ -147,6 +156,18 @@ where
         let start = clock::now();
         let _ = clock::with_timeout(Duration::from_millis(50), self.busy.wait_for_low()).await;
         clock::after_millis(1).await;
+        clock::with_timeout(Duration::from_secs(30), self.busy.wait_for_high())
+            .await
+            .map_err(|_| BusyError::TimedOut)?
+            .map_err(|_| BusyError::TimedOut)?;
+        Ok(clock::elapsed_ms(start))
+    }
+
+    /// Wait `grace_ms`, then up to 30 s for BUSY to be HIGH, for controllers
+    /// whose quick commands may never pull it LOW.
+    pub async fn wait_idle_high_after(&mut self, grace_ms: u64) -> Result<u64, BusyError> {
+        let start = clock::now();
+        clock::after_millis(grace_ms).await;
         clock::with_timeout(Duration::from_secs(30), self.busy.wait_for_high())
             .await
             .map_err(|_| BusyError::TimedOut)?
@@ -590,6 +611,39 @@ mod tests {
         bus.rst_mut().set_high().unwrap();
         assert!(bus.rst_mut().high);
         assert_eq!(bus.rst_mut().high_calls, 1);
+    }
+
+    #[test]
+    fn reset_for_holds_the_pulse_and_then_settles() {
+        let mut bus = make_bus(MockBusyPin::new(None, None));
+        let ((), clock_events) = clock::run_until_ready(bus.reset_for(20, 10));
+        assert_eq!(
+            clock_events,
+            vec![
+                ClockEvent::AfterMillis { at_ms: 0, ms: 20 },
+                ClockEvent::AfterMillis { at_ms: 20, ms: 10 },
+            ]
+        );
+        assert!(bus.rst_mut().high);
+        assert_eq!(bus.rst_mut().low_calls, 1);
+        assert_eq!(bus.rst_mut().high_calls, 1);
+    }
+
+    #[test]
+    fn wait_idle_high_after_accepts_no_pulse_but_not_a_stuck_busy() {
+        let mut bus = make_bus(MockBusyPin::new(None, Some((0, Ok(())))));
+        let (result, _) = clock::run_until_ready(bus.wait_idle_high_after(1));
+        assert_eq!(result, Ok(1));
+
+        let mut bus = make_bus(MockBusyPin::new(None, Some((80, Ok(())))));
+        let (result, _) = clock::run_until_ready(bus.wait_idle_high_after(1));
+        assert_eq!(result, Ok(80));
+
+        for stuck in [None, Some((10, Err(MockPinError)))] {
+            let mut bus = make_bus(MockBusyPin::new(None, stuck));
+            let (result, _) = clock::run_until_ready(bus.wait_idle_high_after(1));
+            assert_eq!(result, Err(BusyError::TimedOut));
+        }
     }
 
     #[test]
