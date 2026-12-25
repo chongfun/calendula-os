@@ -398,6 +398,11 @@ case "$COMMAND" in
             LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$LLVM_DIR/llvm-nm" \
                 "$PYTHON" tools/stack_frames.py --arch xtensa --budget 24576 \
                 fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
+            # Both boards enter deep sleep through the same esp-hal code.
+            echo "Checking that deep sleep stays out of flash once its pads are off..."
+            "$PYTHON" -m unittest tools/sleep_entry.py
+            LLVM_OBJDUMP="$S3_OBJDUMP" "$PYTHON" tools/sleep_entry.py \
+                fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
         fi
         ;;
     s3)
