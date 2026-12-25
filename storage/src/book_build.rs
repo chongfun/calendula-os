@@ -1,4 +1,5 @@
 use crate::card::Card;
+use crate::custom_font::MetricCache;
 use crate::line_window::{End, LineWindow, Measure, Span, LINE_WINDOW_BYTES};
 use display::font::{fixed_ceil, fixed_round, FontFamily, FontStyle, TypeSettings};
 use embassy_time::Instant;
@@ -403,7 +404,7 @@ pub fn build_or_load_book_cache(
     requested_chapter: u16,
     target_pages: usize,
     scratch: &mut ReaderCacheScratch<'_>,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
 ) -> BookBuildOutcome {
     // The suspended walk as it stood on entry. Only the fast path can leave one
     // untouched — every other route clears it before its first writer runs — so
@@ -585,7 +586,7 @@ pub fn continue_book_build(
     library: &mut ReaderStore,
     current_page: u32,
     scratch: &mut ReaderCacheScratch<'_>,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
 ) -> BackgroundStep {
     // Taken, not borrowed: every path out of here either stores a fresh resume
     // or means the build is over, so the old one must not survive by default.
@@ -702,7 +703,7 @@ pub fn build_or_load_book_cache_from_root<
     requested_chapter: u16,
     target_pages: usize,
     scratch: &mut ReaderCacheScratch<'_>,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
 ) -> BookLoadStatus
 where
     D: embedded_sdmmc::BlockDevice,
@@ -2503,7 +2504,11 @@ pub fn store_frontlight_in_root<D: embedded_sdmmc::BlockDevice>(
 /// for the whole folder, the list stays as it is. With no list yet, as at
 /// boot, the packs it did read are better than none.
 #[inline(never)]
-pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
+pub fn scan_font_packs(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    #[cfg_attr(not(feature = "outline-fonts"), allow(unused_variables))] fonts: &mut MetricCache,
+) -> u8 {
     if display::font::builtin_custom_available() {
         slog!(
             "font: builtin custom '{}' identity={:016x}",
@@ -2519,8 +2524,17 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     }
     let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
     let mut ask = || {
-        card.with_root(|root| files::scan_font_packs(root, &mut packs))
-            .unwrap_or(Err(()))
+        card.with_root(|root| {
+            #[allow(unused_mut)]
+            let mut scan = files::scan_font_packs(root, &mut packs)?;
+            #[cfg(feature = "outline-fonts")]
+            if let Some(fonts) = fonts.outline_fonts() {
+                scan.unread |= fonts.scan(root).is_err();
+                scan.count = fonts.list_after(scan.count, &mut packs);
+            }
+            Ok(scan)
+        })
+        .unwrap_or(Err(()))
     };
     let scan = match ask() {
         Ok(scan) if !scan.unread => Ok(scan),
@@ -2528,7 +2542,11 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
     };
     let count = match scan {
         Ok(scan) if !scan.unread || library.font_pack_count() == 0 => {
-            library.set_font_list_whole(!scan.unread);
+            #[cfg(feature = "outline-fonts")]
+            let left_out = fonts.outline_off();
+            #[cfg(not(feature = "outline-fonts"))]
+            let left_out = false;
+            library.set_font_list_whole(!scan.unread && !left_out);
             scan.count
         }
         _ => {
@@ -2561,7 +2579,15 @@ pub fn scan_font_packs(card: &mut impl Card, library: &mut ReaderStore) -> u8 {
 /// one. A pack that cannot be read leaves the Custom typeface unavailable,
 /// and pages are then measured and drawn in the built-in fallback.
 #[inline(never)]
-pub fn load_layout_font_pack(card: &mut impl Card, library: &mut ReaderStore) {
+pub fn load_layout_font_pack(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    #[cfg_attr(not(feature = "outline-fonts"), allow(unused_variables))] fonts: &mut MetricCache,
+) {
+    #[cfg(feature = "outline-fonts")]
+    if crate::outline_fonts::load_layout_family(card, library, fonts) {
+        return;
+    }
     if library.custom_font_faces_wanted().is_none() {
         return;
     }
@@ -2583,18 +2609,32 @@ pub fn load_layout_font_pack(card: &mut impl Card, library: &mut ReaderStore) {
 pub fn adopt_layout(
     card: &mut impl Card,
     library: &mut ReaderStore,
+    fonts: &mut MetricCache,
     settings: TypeSettings,
     portrait: bool,
 ) {
     if library.set_layout(settings, portrait) {
-        load_layout_font_pack(card, library);
+        load_layout_font_pack(card, library, fonts);
     }
 }
 
 /// Make the name of the pack at `pack` resident, for a view that shows it.
 #[inline(never)]
-pub fn load_font_pack_name(card: &mut impl Card, library: &mut ReaderStore, pack: u8) {
+pub fn load_font_pack_name(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    #[cfg_attr(not(feature = "outline-fonts"), allow(unused_variables))] fonts: &mut MetricCache,
+    pack: u8,
+) {
     if library.font_pack_name_is_for(pack) || pack >= library.font_pack_count() {
+        return;
+    }
+    #[cfg(feature = "outline-fonts")]
+    if let Some(name) = fonts
+        .outline_fonts()
+        .and_then(|fonts| fonts.name_of(library.font_pack_identity(pack)))
+    {
+        library.set_font_pack_name(pack, name);
         return;
     }
     let _ = card.with_root(|root| files::load_font_pack_name(root, library, pack));
@@ -3018,7 +3058,7 @@ fn build_or_load_epub_cache_from_file<
     resume: Option<BookBuildResume>,
     library: &mut ReaderStore,
     scratch: &mut ReaderCacheScratch<'_>,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
 ) -> Result<(), ReaderCacheError>
 where
     D: embedded_sdmmc::BlockDevice,
@@ -3127,7 +3167,7 @@ fn build_or_load_epub_cache_from_zip<
     resume: Option<BookBuildResume>,
     open_started: Instant,
     library: &mut ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
     scratch: ZipBuildScratch<'_>,
 ) -> Result<Option<(BookBuildResume, proto::progress::JobProgress)>, ReaderCacheError>
 where
@@ -4137,7 +4177,7 @@ fn try_replay_content_cache<
     requested_global_page: u32,
     library: &mut ReaderStore,
     scratch: &mut ReaderCacheScratch<'_>,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
 ) -> ContentReplayOutcome
 where
     D: embedded_sdmmc::BlockDevice,
@@ -4291,7 +4331,7 @@ fn replay_content_records<
     sections_dir: Option<&'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>,
     source_identity: (u32, u32),
     library: &mut ReaderStore,
-    font_metrics: &mut crate::custom_font::MetricCache,
+    font_metrics: &mut MetricCache,
     section_count: &mut usize,
     total_pages: &mut u32,
     book_partial: &mut bool,
@@ -5225,7 +5265,7 @@ struct LibraryBlockSink<
     /// writes then fail per section and the book publishes as partial.
     sections_dir: Option<&'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>,
     source_identity: (u32, u32),
-    font_metrics: &'a mut crate::custom_font::MetricCache,
+    font_metrics: &'a mut MetricCache,
     section_count: &'a mut usize,
     total_pages: &'a mut u32,
     book_partial: &'a mut bool,
@@ -5300,7 +5340,7 @@ where
         root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
         sections_dir: Option<&'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>,
         source_identity: (u32, u32),
-        font_metrics: &'a mut crate::custom_font::MetricCache,
+        font_metrics: &'a mut MetricCache,
         section_count: &'a mut usize,
         total_pages: &'a mut u32,
         book_partial: &'a mut bool,
@@ -5437,7 +5477,7 @@ impl CustomLineInkCursor {
         &mut self,
         root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
         library: &ReaderStore,
-        metrics: &mut crate::custom_font::MetricCache,
+        metrics: &mut MetricCache,
         text: &str,
     ) -> bool
     where
@@ -5548,7 +5588,7 @@ where
     fn push_ink_str(
         root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
         library: &mut ReaderStore,
-        font_metrics: &mut crate::custom_font::MetricCache,
+        font_metrics: &mut MetricCache,
         line_ink: &mut LineInkCursor,
         text: &str,
     ) {
@@ -7225,7 +7265,7 @@ struct SinkMeasure<
 {
     root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     library: &'m mut ReaderStore,
-    metrics: &'m mut crate::custom_font::MetricCache,
+    metrics: &'m mut MetricCache,
     settings: TypeSettings,
     hyphenation: Hyphenation,
     custom: bool,
@@ -7247,7 +7287,7 @@ where
     fn new(
         root: &'r Directory<'r, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
         library: &'m mut ReaderStore,
-        metrics: &'m mut crate::custom_font::MetricCache,
+        metrics: &'m mut MetricCache,
         hyphenation: Hyphenation,
     ) -> Self {
         let settings = library.type_settings();

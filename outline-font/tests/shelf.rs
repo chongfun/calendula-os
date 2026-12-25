@@ -1,6 +1,6 @@
 //! What the shelf loads, keeps and drops.
 
-use outline_font::{Files, FontFile, Refused, Shelf, Style, Workspace};
+use outline_font::{Files, FontFile, Refused, Shelf, Style, Tones, Workspace};
 
 static TTF: &[u8] = include_bytes!("../fixtures/literata.ttf");
 static OTF: &[u8] = include_bytes!("../fixtures/literata.otf");
@@ -60,7 +60,7 @@ fn prepare(shelf: &mut Shelf, file: u64, text: &str, card: &mut Card) -> Result<
 #[test]
 fn a_letter_is_the_one_the_font_draws() {
     let mut card = Card::new(&[TTF]);
-    let mut shelf = Shelf::new(1 << 20);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
     // The second page goes on from the first one's hints.
     prepare(&mut shelf, 0, "Hello", &mut card).unwrap();
     prepare(&mut shelf, 0, "worlds, Hag\u{4e00}", &mut card).unwrap();
@@ -71,7 +71,11 @@ fn a_letter_is_the_one_the_font_draws() {
     let mut work = Workspace::default();
     for ch in "Hello, worldsag".chars() {
         let drawn = shelf.letter(style(0), PX, ch);
-        assert_eq!(drawn, face.letter(ch, &mut work).as_ref(), "{ch}");
+        assert_eq!(
+            drawn,
+            face.letter(ch, Tones::WithGray, &mut work).as_ref(),
+            "{ch}"
+        );
         assert!(drawn.is_some(), "{ch}");
     }
     assert_eq!(shelf.letter(style(0), PX, '\u{4e00}'), None);
@@ -82,7 +86,7 @@ fn a_letter_is_the_one_the_font_draws() {
 #[test]
 fn the_file_used_longest_ago_makes_room() {
     let mut card = Card::new(&[TTF, OTF, TTF]);
-    let mut shelf = Shelf::new(TTF.len() + OTF.len());
+    let mut shelf = Shelf::new(TTF.len() + OTF.len(), Tones::WithGray);
     prepare(&mut shelf, 0, "a", &mut card).unwrap();
     prepare(&mut shelf, 1, "a", &mut card).unwrap();
     prepare(&mut shelf, 0, "b", &mut card).unwrap();
@@ -106,7 +110,7 @@ fn the_file_used_longest_ago_makes_room() {
 #[test]
 fn a_file_that_cannot_be_used_is_read_once() {
     let mut card = Card::new(&[JUNK, OTF]);
-    let mut shelf = Shelf::new(OTF.len() - 1);
+    let mut shelf = Shelf::new(OTF.len() - 1, Tones::WithGray);
     for file in [0, 1, 0, 1] {
         let drawn = prepare(&mut shelf, file, "a", &mut card);
         assert_eq!(drawn, Err(Refused::Unusable));
@@ -123,7 +127,7 @@ fn a_file_that_cannot_be_used_is_read_once() {
 #[test]
 fn a_failed_read_is_tried_again() {
     let mut card = Card::new(&[TTF]);
-    let mut shelf = Shelf::new(1 << 20);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
     card.readable = 3000;
     assert_eq!(prepare(&mut shelf, 0, "a", &mut card), Err(Refused::Unread));
     assert_eq!(shelf.file_bytes(), 0);
@@ -135,7 +139,7 @@ fn a_failed_read_is_tried_again() {
 #[test]
 fn stopped_work_keeps_what_it_drew() {
     let mut card = Card::new(&[TTF]);
-    let mut shelf = Shelf::new(1 << 20);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
     // One step for the file and two for letters.
     card.steps = 3;
     assert_eq!(
@@ -153,11 +157,80 @@ fn stopped_work_keeps_what_it_drew() {
 #[test]
 fn a_page_in_four_styles_keeps_them_all() {
     let mut card = Card::new(&[TTF]);
-    let mut shelf = Shelf::new(1 << 20);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
     let styles = [300, 400, 500, 600, 700].map(|weight| Style { file: 0, weight });
     for style in styles {
         shelf.prepare(style, PX, "a".chars(), &mut card).unwrap();
     }
     let held = styles.map(|style| shelf.letter(style, PX, 'a').is_some());
     assert_eq!(held, [false, true, true, true, true]);
+}
+
+#[test]
+fn a_letter_fits_the_width_it_is_measured_at() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let text = "The quick, brown fox; jumps over (lazy) dogs? \u{4e00}";
+    let measured = shelf
+        .measure(style(0), PX, text.chars(), &mut card)
+        .unwrap();
+    prepare(&mut shelf, 0, text, &mut card).unwrap();
+    assert_eq!(card.reads, [1]);
+    assert_eq!(measured.widths.len(), text.chars().count());
+
+    let font = FontFile::open(TTF, 400).unwrap();
+    let face = font.face(PX).unwrap();
+    assert_eq!(measured.kerning, font.kerning().pairs(PX));
+    for (ch, width) in text.chars().zip(&measured.widths) {
+        let Some(letter) = shelf.letter(style(0), PX, ch) else {
+            assert!(width.is_none(), "{ch}");
+            continue;
+        };
+        let width = width.unwrap();
+        assert_eq!(Some(width.advance_fp), face.advance_fp(ch), "{ch}");
+        if letter.width == 0 {
+            assert_eq!(width.width, 0);
+            continue;
+        }
+        // Where the pen draws it, moved back to where its outline is.
+        let shift = f32::from(letter.shift_fp) / 16.0;
+        let left = f32::from(letter.x_offset) + shift;
+        let right = left + f32::from(letter.width);
+        let from = f32::from(width.x_offset);
+        assert!(left > from - 1.0, "{ch}: {left} {width:?}");
+        assert!(right < from + f32::from(width.width) + 1.0, "{ch}: {right}");
+    }
+}
+
+#[test]
+fn a_panel_without_gray_gets_none() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::BlackOnly);
+    prepare(&mut shelf, 0, "g", &mut card).unwrap();
+    let mono = shelf.letter(style(0), PX, 'g').unwrap();
+    let font = FontFile::open(TTF, 400).unwrap();
+    let gray = font
+        .face(PX)
+        .unwrap()
+        .letter('g', Tones::WithGray, &mut Workspace::default())
+        .unwrap();
+    let black = |bits: &[u8], area: usize| {
+        let mut at = 0;
+        let mut next = || {
+            at += 1;
+            bits[(at - 1) / 8] >> (7 - (at - 1) % 8) & 1
+        };
+        (0..area).fold((0, 0), |(black, gray), _| match next() {
+            0 => (black, gray),
+            _ if next() == 1 => (black, gray + 1),
+            _ => (black + 1, gray),
+        })
+    };
+    let area =
+        |letter: &outline_font::Letter| usize::from(letter.width) * usize::from(letter.height);
+    let (mono_black, mono_gray) = black(&mono.bits, area(mono));
+    let (gray_black, gray_gray) = black(&gray.bits, area(&gray));
+    assert_eq!(mono_gray, 0);
+    assert!(gray_gray > 0);
+    assert!(mono_black > gray_black && mono_black < gray_black + gray_gray);
 }

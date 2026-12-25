@@ -10,9 +10,9 @@ use std::path::PathBuf;
 /// byte padded to a word, and the gray layer's pointer and flag.
 const PREV_FB_BYTES: usize = (800 / 8 * 480) + 4 + 8;
 
-/// Minimum main-stack headroom (`_stack_start - _stack_end`) above the ~27 KiB
-/// EPUB-open peak.
-const MIN_STACK_BYTES: usize = 28 * 1024;
+/// Minimum main-stack headroom (`_stack_start - _stack_end`). An EPUB open peaks
+/// at about 27 KiB. Measuring an OTF from the card peaks at about 34 KiB.
+const MIN_STACK_BYTES: usize = 36 * 1024;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BENCH_SCENARIO");

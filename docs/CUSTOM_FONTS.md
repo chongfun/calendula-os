@@ -1,14 +1,50 @@
 # Custom fonts
 
-CalendulaOS supports up to eight optional custom reader typefaces. Users do not
-copy a raw TTF or OTF file to the device; each font first has to be converted
-into CalendulaOS' bounded font pack format, a `.FNT` file.
+CalendulaOS supports up to eight optional custom reader typefaces. There are two
+ways to add one:
 
-Settings shows each valid font pack on the card as another Typeface choice,
-after the built-in typefaces, using the display name stored in the pack. If no
-valid pack is installed, Settings stays unchanged.
+- **On the X4 Pro**, copy the TTF or OTF files to the card. Text is drawn in gray,
+  as it is in the built-in typefaces.
+- **On any reader**, convert the font into a font pack, a `.FNT` file. Text is
+  drawn in black and white. The X3 and X4 do not have the memory to open TTF and
+  OTF files, so this is the only way there.
 
-## Install a custom font
+Settings shows each one as another Typeface choice, after the built-in typefaces.
+Font packs come first and use the name stored in the pack. If the card has no
+custom fonts, Settings stays unchanged.
+
+## TTF and OTF files (X4 Pro)
+
+1. Make a folder for the typeface inside `/READER/FONTS/`. The folder's name is
+   the name Settings shows:
+
+   ```text
+   /READER/FONTS/Merriweather/Merriweather-Regular.ttf
+   /READER/FONTS/Merriweather/Merriweather-Italic.ttf
+   /READER/FONTS/Merriweather/Merriweather-Bold.ttf
+   /READER/FONTS/Merriweather/Merriweather-BoldItalic.ttf
+   ```
+
+   Create the `READER/FONTS` directories if they do not exist. The files can have
+   any names, because the reader looks inside them for the weight and slant.
+2. Eject the SD card, insert it into the reader, and reboot.
+3. Open Settings and choose the typeface by name.
+
+Only one file is required. A style that is missing uses the closest one there is.
+A variable font covers every weight with one file.
+
+- A font file can be up to 5 MB. Larger files are not used. If the four styles add
+  up to more than 5 MB, pages that mix them take longer to draw.
+- Files placed directly in `/READER/FONTS/`, outside a folder, are ignored.
+- Choosing a typeface or size takes a second or two longer than with a built-in
+  one, and so does waking the reader.
+- Adding a file to the folder or removing one counts as a new typeface, so choose
+  it in Settings again.
+- If a font file crashes the reader, it leaves these typefaces out at the next
+  start and opens the book in Literata. The start after that tries again. Remove
+  the file if it keeps happening.
+
+## Install a font pack
 
 1. Pick the font files you want to use. A regular TTF/OTF face is required.
    Italic, bold, and bold italic faces are optional.
@@ -48,12 +84,12 @@ valid pack is installed, Settings stays unchanged.
 4. Eject the SD card, insert it into the reader, and reboot.
 5. Open Settings and choose the custom typeface by name.
 
-## Several packs
+## Several typefaces
 
 Put each pack in `/READER/FONTS/` under its own file name. The reader lists
 them in file name order, so `1SERIF.FNT` comes before `2SANS.FNT`. The Typeface
-setting steps through the built-in typefaces and then through the packs in that
-order.
+setting steps through the built-in typefaces, then through the packs in that
+order, then through the font folders by name.
 
 The reader remembers the chosen pack by its contents and not by its file name
 or its place in the list. Renaming a pack or adding another keeps the choice
@@ -93,11 +129,11 @@ has less free RAM and reads each page's glyphs again.
 
 ## Current limits
 
-- The reader lists the first eight packs in `/READER/FONTS/` by file name and
-  ignores the rest.
+- The reader lists the first eight typefaces in `/READER/FONTS/` and ignores the
+  rest. Packs come first, by file name, and then folders by name.
 - Two copies of the same pack are listed once.
 - Pack file names are 8.3 names in capitals, such as `BITTER.FNT`.
-- Raw `.ttf` and `.otf` files on the SD card are ignored.
+- The X3 and X4 ignore `.ttf` and `.otf` files on the SD card.
 - Missing styles fall back to the closest supplied face while building the pack.
 - Keep font licensing in mind. Only install fonts you have the right to use.
 - The website does not build or upload custom fonts yet; the local converter is

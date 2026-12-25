@@ -1445,6 +1445,19 @@ const CTX: ReducerContext = ReducerContext::new(1, 4);
 /// most commands a sleep can find queued, and so the drain's budget.
 const STORAGE_QUEUE_DEPTH: usize = 4;
 
+/// The font cache the firmware starts with, which on a touch board can use the
+/// card's TTF and OTF fonts.
+fn font_cache() -> MetricCache {
+    #[allow(unused_mut)]
+    let mut cache = MetricCache::new();
+    #[cfg(feature = "outline-fonts")]
+    {
+        use storage::outline_fonts::{OutlineFonts, Tones, LOADED_BYTES};
+        cache.use_outline_fonts(Some(OutlineFonts::new(LOADED_BYTES, Tones::WithGray)));
+    }
+    cache
+}
+
 /// One power-on of the device: everything in RAM, over a card that outlives it.
 pub struct Device {
     pub card: SessionCard,
@@ -1479,6 +1492,16 @@ impl Device {
         device
     }
 
+    /// As [`Self::wake`], on a boot that leaves the card's TTF and OTF fonts
+    /// out, as the one after a font crashed the reader does.
+    #[cfg(feature = "outline-fonts")]
+    pub fn wake_without_outline_fonts(card: &Card) -> Device {
+        let mut device = Device::power_on(card);
+        device.metrics.use_outline_fonts(None);
+        device.settle();
+        device
+    }
+
     /// As [`Self::wake`], but stop once the boot's own commands have run:
     /// whatever they requeued, a catalog refresh included, waits for the
     /// test, as it waits for the firmware's loop.
@@ -1497,7 +1520,7 @@ impl Device {
                 refuse_read_after_mount: None,
             },
             store: Box::new(ReaderStore::new()),
-            metrics: Box::new(MetricCache::new()),
+            metrics: Box::new(font_cache()),
             task: StorageTask::default(),
             sync: SyncSession::default(),
             app: ReaderState::boot(),
@@ -1780,6 +1803,7 @@ impl Device {
             &mut self.card,
             &mut self.host,
             &mut self.store,
+            &mut self.metrics,
             portrait,
         );
         self.deliver();

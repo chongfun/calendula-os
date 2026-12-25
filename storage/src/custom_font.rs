@@ -5,13 +5,15 @@
 //! `ui::custom_font`, behind [`PackSource`] and [`PackReader`], where host
 //! tests can count the opens. This module is the implementation of those
 //! two traits over `embedded_sdmmc`, and the drawing that reads the glyph
-//! bitmaps they point at.
+//! bitmaps they point at. A family of TTF or OTF files answers the same traits
+//! from memory (`crate::outline_fonts`).
 
 use display::fb::Framebuffer;
 use display::font::{
     fixed_ceil, fixed_round, Alignment, FontSize, FontStyle, FontWeight, GlyphMetric, TypeSettings,
     STYLE_MARKER,
 };
+use display::gray::{EvenSpacing, GrayGlyph};
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::cache::PageRecord;
 use proto::font_pack::{
@@ -24,9 +26,58 @@ use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
 use ui::custom_font::{drawn_codepoint, MetricRecord, PackReader, PackSource, RunGlyph};
 
-/// The metric cache is pure RAM bookkeeping, so it lives with the
-/// measurement logic in `ui`; firmware keeps the name it has always used.
-pub use ui::custom_font::MetricCache;
+/// The metrics and kerning of the faces in use, and the card's TTF and OTF
+/// families on a board that has the memory for them. The metric cache is pure
+/// RAM bookkeeping, so it lives with the measurement logic in `ui`.
+#[derive(Default)]
+pub struct MetricCache {
+    metrics: ui::custom_font::MetricCache,
+    #[cfg(feature = "outline-fonts")]
+    outline: Option<crate::outline_fonts::OutlineFonts>,
+    /// The board can use the families but does without them this time.
+    #[cfg(feature = "outline-fonts")]
+    outline_off: bool,
+}
+
+impl MetricCache {
+    pub const fn new() -> Self {
+        Self {
+            metrics: ui::custom_font::MetricCache::new(),
+            #[cfg(feature = "outline-fonts")]
+            outline: None,
+            #[cfg(feature = "outline-fonts")]
+            outline_off: false,
+        }
+    }
+
+    /// Lists the card's TTF and OTF families beside its packs from the next
+    /// scan on. With `None` they are left out, and a saved choice of one is
+    /// kept for a later boot.
+    #[cfg(feature = "outline-fonts")]
+    pub fn use_outline_fonts(&mut self, fonts: Option<crate::outline_fonts::OutlineFonts>) {
+        self.outline_off = fonts.is_none();
+        self.outline = fonts;
+    }
+
+    /// Whether a scan leaves out families the card may hold.
+    #[cfg(feature = "outline-fonts")]
+    pub(crate) fn outline_off(&self) -> bool {
+        self.outline_off
+    }
+
+    #[cfg(feature = "outline-fonts")]
+    pub(crate) fn outline_fonts(&mut self) -> Option<&mut crate::outline_fonts::OutlineFonts> {
+        self.outline.as_mut()
+    }
+}
+
+impl core::ops::Deref for MetricCache {
+    type Target = ui::custom_font::MetricCache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.metrics
+    }
+}
 
 /// Glyph bitmaps read for a page draw. The firmware owns it and decides
 /// whether it outlives the draw.
@@ -50,6 +101,66 @@ pub enum DrawOutcome {
     Aborted,
     /// The face could not draw the page. The frame may hold some lines.
     Failed,
+}
+
+/// An open font that pages are drawn from.
+pub(crate) trait FaceFile {
+    /// The key of the face record for a typeface setting.
+    fn key(&self, size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
+        face_key(size, weight, style)
+    }
+
+    /// Reads metrics and kerning, as long as `go_on` says yes. Sets `aborted`
+    /// when it said no.
+    fn reader<'a>(
+        &'a self,
+        go_on: &'a mut dyn FnMut() -> bool,
+        aborted: &'a mut bool,
+    ) -> impl PackReader + 'a;
+
+    /// The shape of a letter in `face`, for a font that keeps them in memory.
+    /// The others give a bitmap to [`Self::read_bitmap`].
+    fn letter(&self, _face: FontPackFaceRecord, _ch: char) -> Option<GrayGlyph<'_>> {
+        None
+    }
+
+    fn read_bitmap(
+        &self,
+        offset: u32,
+        bytes: &mut [u8],
+        go_on: &mut dyn FnMut() -> bool,
+        aborted: &mut bool,
+    ) -> Option<()>;
+}
+
+impl<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize> FaceFile
+    for File<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    fn reader<'a>(
+        &'a self,
+        go_on: &'a mut dyn FnMut() -> bool,
+        aborted: &'a mut bool,
+    ) -> impl PackReader + 'a {
+        DrawPackReader {
+            file: self,
+            go_on,
+            aborted,
+        }
+    }
+
+    fn read_bitmap(
+        &self,
+        offset: u32,
+        bytes: &mut [u8],
+        go_on: &mut dyn FnMut() -> bool,
+        aborted: &mut bool,
+    ) -> Option<()> {
+        self.seek_from_start(offset).ok()?;
+        read_full_while(self, bytes, go_on, aborted)
+    }
 }
 
 const MAX_ROW_BYTES: usize = 32;
@@ -213,12 +324,25 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    #[cfg(feature = "outline-fonts")]
+    if let Some(face) = crate::outline_fonts::layout_face(cache.outline.as_ref(), source) {
+        return ui::custom_font::for_each_metric(
+            &face,
+            &mut cache.metrics,
+            source.custom_font_identity(),
+            |style| face_of(&face, source, size, weight, style),
+            text,
+            default_style,
+            previous,
+            visit,
+        );
+    }
     ui::custom_font::for_each_metric(
         &SdFontPack {
             root,
             file: source.custom_font_file(),
         },
-        cache,
+        &mut cache.metrics,
         source.custom_font_identity(),
         |style| custom_face(source, size, weight, style),
         text,
@@ -247,12 +371,23 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    #[cfg(feature = "outline-fonts")]
+    if let Some(face) = crate::outline_fonts::layout_face(cache.outline.as_ref(), source) {
+        return ui::custom_font::kerning(
+            &face,
+            &mut cache.metrics,
+            source.custom_font_identity(),
+            face_of(&face, source, size, weight, style),
+            left,
+            right,
+        );
+    }
     ui::custom_font::kerning(
         &SdFontPack {
             root,
             file: source.custom_font_file(),
         },
-        cache,
+        &mut cache.metrics,
         source.custom_font_identity(),
         custom_face(source, size, weight, style),
         left,
@@ -280,7 +415,7 @@ pub fn draw_reading_page_body<
     glyphs: &mut GlyphCache,
     page: PageRecord,
     go_on: &mut dyn FnMut() -> bool,
-    mut draw_image: impl FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
+    draw_image: impl FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
 ) -> DrawOutcome
 where
     D: embedded_sdmmc::BlockDevice,
@@ -291,6 +426,20 @@ where
     }
     if !go_on() {
         return DrawOutcome::Aborted;
+    }
+    #[cfg(feature = "outline-fonts")]
+    if let Some(face) = crate::outline_fonts::layout_face(cache.outline.as_ref(), source) {
+        let font = CustomFontFile {
+            file: &face,
+            source,
+            identity: source.custom_font_identity(),
+            cache: &mut cache.metrics,
+            bitmaps: glyphs,
+            go_on,
+            aborted: false,
+            spacing: EvenSpacing::default(),
+        };
+        return draw_page_in(fb, font, page, draw_image);
     }
     let Some(cache_root) = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok() else {
         return DrawOutcome::Failed;
@@ -310,15 +459,27 @@ where
     else {
         return DrawOutcome::Failed;
     };
-    let mut font = CustomFontFile {
+    let font = CustomFontFile {
         file: &file,
         source,
         identity: source.custom_font_identity(),
-        cache,
+        cache: &mut cache.metrics,
         bitmaps: glyphs,
         go_on,
         aborted: false,
+        spacing: EvenSpacing::default(),
     };
+    draw_page_in(fb, font, page, draw_image)
+}
+
+/// Draws every block of `page` in an open font.
+fn draw_page_in<F: FaceFile>(
+    fb: &mut Framebuffer,
+    mut font: CustomFontFile<'_, F>,
+    page: PageRecord,
+    mut draw_image: impl FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
+) -> DrawOutcome {
+    let source = font.source;
     let settings = source.type_settings();
     let page_box = ui::reading::ReadingBlocks::page_box(source);
     let mut ok = true;
@@ -474,10 +635,11 @@ where
         file: &file,
         source,
         identity: source.custom_font_identity_for(settings),
-        cache,
+        cache: &mut cache.metrics,
         bitmaps: glyphs,
         go_on: &mut || true,
         aborted: false,
+        spacing: EvenSpacing::default(),
     };
     ui::render::clear_settings_preview_area(fb, bounds);
 
@@ -556,42 +718,31 @@ where
     }
 }
 
-struct CustomFontFile<
-    'file,
-    'volume,
-    D,
-    T,
-    const MAX_DIRS: usize,
-    const MAX_FILES: usize,
-    const MAX_VOLUMES: usize,
-> where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
-    file: &'file File<'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+struct CustomFontFile<'file, F> {
+    file: &'file F,
     source: &'file ReaderStore,
     /// The key of `file`'s glyphs and metrics in the caches.
     identity: u64,
-    cache: &'file mut MetricCache,
+    cache: &'file mut ui::custom_font::MetricCache,
     bitmaps: &'file mut GlyphCache,
     go_on: &'file mut dyn FnMut() -> bool,
     /// Set when `go_on` refused a line or a glyph read.
     aborted: bool,
+    /// Where the letters of the line in hand sit, for those with a shape in
+    /// memory.
+    spacing: EvenSpacing,
 }
 
-impl<
-        'file,
-        'volume,
-        D,
-        T,
-        const MAX_DIRS: usize,
-        const MAX_FILES: usize,
-        const MAX_VOLUMES: usize,
-    > CustomFontFile<'file, 'volume, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>
-where
-    D: embedded_sdmmc::BlockDevice,
-    T: TimeSource,
-{
+impl<F: FaceFile> CustomFontFile<'_, F> {
+    fn face(
+        &self,
+        size: FontSize,
+        weight: FontWeight,
+        style: FontStyle,
+    ) -> Option<FontPackFaceRecord> {
+        face_of(self.file, self.source, size, weight, style)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_styled_line(
         &mut self,
@@ -603,6 +754,7 @@ where
         x: i16,
         baseline_y: i16,
     ) -> Option<i16> {
+        self.spacing = EvenSpacing::default();
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
         let mut previous = None;
@@ -615,13 +767,13 @@ where
                 }
                 continue;
             }
-            let face = custom_face(self.source, size, weight, style)?;
+            let face = self.face(size, weight, style)?;
             let metric = self.metric_for_char(face, ch)?;
             let drawn = drawn_codepoint(face, ch);
             if let Some(left) = previous {
                 cursor_fp += self.kerning(face, left, drawn)?;
             }
-            self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
+            self.draw_glyph(fb, face, ch, metric, cursor_fp, baseline_y)?;
             cursor_fp += i32::from(metric.advance_fp);
             previous = Some(drawn);
         }
@@ -801,6 +953,7 @@ where
         images: Option<&ui::reading::InlineImages>,
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
+        self.spacing = EvenSpacing::default();
         let mut pen = i32::from(x) << 4;
         let mut previous = None;
         let per_gap = extra / gaps as i16;
@@ -827,13 +980,13 @@ where
                     }
                     continue;
                 }
-                let face = custom_face(self.source, size, weight, style)?;
+                let face = self.face(size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
                 let drawn = drawn_codepoint(face, ch);
                 if let Some(left) = previous {
                     pen += self.kerning(face, left, drawn)?;
                 }
-                self.draw_glyph(fb, face, ch, metric, fixed_round(pen), baseline_y)?;
+                self.draw_glyph(fb, face, ch, metric, pen, baseline_y)?;
                 pen += i32::from(metric.advance_fp);
                 previous = Some(drawn);
                 if ui::reading::closes_word_gap(text.as_bytes(), offset + index) {
@@ -863,6 +1016,7 @@ where
         baseline_y: i16,
         draw_image: &mut dyn FnMut(&mut Framebuffer, &ui::reading::ReaderImage<'_>),
     ) -> Option<i16> {
+        self.spacing = EvenSpacing::default();
         let mut cursor_fp = i32::from(x) << 4;
         let mut style = default_style;
         let mut previous = None;
@@ -886,13 +1040,13 @@ where
                     }
                     continue;
                 }
-                let face = custom_face(self.source, size, weight, style)?;
+                let face = self.face(size, weight, style)?;
                 let metric = self.metric_for_char(face, ch)?;
                 let drawn = drawn_codepoint(face, ch);
                 if let Some(left) = previous {
                     cursor_fp += self.kerning(face, left, drawn)?;
                 }
-                self.draw_glyph(fb, face, ch, metric, fixed_round(cursor_fp), baseline_y)?;
+                self.draw_glyph(fb, face, ch, metric, cursor_fp, baseline_y)?;
                 cursor_fp += i32::from(metric.advance_fp);
                 previous = Some(drawn);
             }
@@ -928,7 +1082,7 @@ where
                     }
                     continue;
                 }
-                let face = custom_face(self.source, size, weight, style)?;
+                let face = self.face(size, weight, style)?;
                 ink.push_char(self, face, ch)?;
             }
         }
@@ -947,7 +1101,7 @@ where
         let Some((ch, style)) = ui::reading::hanging_tail(text, default_style) else {
             return Some(0);
         };
-        let face = custom_face(self.source, size, weight, style)?;
+        let face = self.face(size, weight, style)?;
         let metric = self.metric_for_char(face, ch)?;
         let advance = fixed_round(metric.advance_fp as i32);
         Some(ui::reading::hanging_overhang_for_advance(ch, advance))
@@ -971,7 +1125,7 @@ where
                 }
                 continue;
             }
-            let face = custom_face(self.source, size, weight, style)?;
+            let face = self.face(size, weight, style)?;
             ink.push_char(self, face, ch)?;
         }
         Some(ink.width())
@@ -983,14 +1137,22 @@ where
         face: FontPackFaceRecord,
         ch: char,
         metric: GlyphMetric,
-        x: i16,
+        pen_fp: i32,
         baseline_y: i16,
     ) -> Option<()> {
         if metric.offset == ui::custom_font::RAISED_DIGIT_OFFSET {
-            draw_raised_digit(fb, face, ch, x, baseline_y);
+            self.spacing = EvenSpacing::default();
+            draw_raised_digit(fb, face, ch, fixed_round(pen_fp), baseline_y);
+            Some(())
+        } else if let Some(letter) = self.file.letter(face, ch) {
+            letter.draw(
+                fb,
+                self.spacing.place(pen_fp, &letter) + i32::from(letter.x_offset),
+                i32::from(baseline_y) + i32::from(letter.y_offset),
+            );
             Some(())
         } else {
-            self.draw_glyph_bitmap(fb, face, metric, x, baseline_y)
+            self.draw_glyph_bitmap(fb, face, metric, fixed_round(pen_fp), baseline_y)
         }
     }
 
@@ -1010,11 +1172,7 @@ where
             aborted,
             ..
         } = self;
-        let mut reader = DrawPackReader {
-            file,
-            go_on: *go_on,
-            aborted,
-        };
+        let mut reader = file.reader(*go_on, aborted);
         cache.load_and_kern(&mut reader, identity, face, left, right)
     }
 
@@ -1033,11 +1191,7 @@ where
             aborted,
             ..
         } = self;
-        let mut reader = DrawPackReader {
-            file,
-            go_on: *go_on,
-            aborted,
-        };
+        let mut reader = file.reader(*go_on, aborted);
         match cache.fill_and_lookup(&mut reader, identity, face, ch) {
             ui::custom_font::MetricLookup::Found(metric) => Some(metric),
             ui::custom_font::MetricLookup::Missing | ui::custom_font::MetricLookup::IoError => None,
@@ -1077,8 +1231,7 @@ where
                 *aborted = true;
                 return None;
             }
-            file.seek_from_start(offset).ok()?;
-            read_full_while(file, bytes, *go_on, aborted)
+            file.read_bitmap(offset, bytes, *go_on, aborted)
         })?;
         // Same whole-glyph blit the built-in faces take: it batches the
         // portrait column writes eight rows at a time instead of paying a
@@ -1195,7 +1348,7 @@ where
                     return None;
                 }
             }
-            self.draw_glyph(fb, face, ch, metric, x, baseline_y)?;
+            self.draw_glyph(fb, face, ch, metric, cursor_fp, baseline_y)?;
             cursor_fp += i32::from(metric.advance_fp);
             if ui::reading::closes_word_gap(line.as_bytes(), index) {
                 cursor_fp += i32::from(extra_per_gap + slack.step()) << 4;
@@ -1258,6 +1411,18 @@ fn draw_raised_digit(
         metric.height as usize,
         false,
     );
+}
+
+/// The record of the face an open font sets a style in.
+fn face_of(
+    file: &impl FaceFile,
+    source: &ReaderStore,
+    size: FontSize,
+    weight: FontWeight,
+    style: FontStyle,
+) -> Option<FontPackFaceRecord> {
+    let (size_px, style) = file.key(size, weight, style);
+    source.custom_font_face(size_px, style)
 }
 
 fn custom_face(
@@ -1353,16 +1518,12 @@ impl CustomInkCursor {
         }
     }
 
-    fn push_char<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+    fn push_char(
         &mut self,
-        font: &mut CustomFontFile<'_, '_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+        font: &mut CustomFontFile<'_, impl FaceFile>,
         face: FontPackFaceRecord,
         ch: char,
-    ) -> Option<()>
-    where
-        D: embedded_sdmmc::BlockDevice,
-        T: TimeSource,
-    {
+    ) -> Option<()> {
         let metric = font.metric_for_char(face, ch)?;
         let drawn = drawn_codepoint(face, ch);
         if let Some(left) = self.previous {

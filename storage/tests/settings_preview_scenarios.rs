@@ -218,6 +218,7 @@ fn adopt_custom_layout(device: &mut Device) {
     storage::book_build::adopt_layout(
         &mut device.card,
         &mut device.store,
+        &mut device.metrics,
         display::font::TypeSettings {
             family: FontFamily::Custom,
             ..display::font::TypeSettings::DEFAULT

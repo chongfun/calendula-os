@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use display::font::{family_weighted, BitmapFont, FontFamily, FontSize, FontStyle, FontWeight};
 use display::gray::{gray_weighted, GrayFont, Tone};
-use outline_font::{FontFile, Letter, Workspace};
+use outline_font::{FontFile, Letter, Tones, Workspace};
 
 const TTF: &[u8] = include_bytes!("../fixtures/literata.ttf");
 const OTF: &[u8] = include_bytes!("../fixtures/literata.otf");
@@ -71,7 +71,7 @@ fn compare(data: &[u8], weight: u16, size: (FontSize, u8), against: FontWeight) 
     let (mut inked, mut off) = (0, 0);
     for &codepoint in font.codepoints {
         let ch = char::from_u32(codepoint.into()).unwrap();
-        let Some(letter) = face.letter(ch, &mut work) else {
+        let Some(letter) = face.letter(ch, Tones::WithGray, &mut work) else {
             continue;
         };
         let want = gray.glyph(font, codepoint).unwrap();
@@ -138,7 +138,8 @@ fn a_weight_past_the_end_of_the_axis_is_the_last_one() {
     let shape = |weight| {
         let file = FontFile::open(VARIABLE, weight).unwrap();
         let face = file.face(22).unwrap();
-        face.letter('g', &mut Workspace::default()).unwrap()
+        face.letter('g', Tones::WithGray, &mut Workspace::default())
+            .unwrap()
     };
     assert_eq!(shape(u16::MAX), shape(900));
     assert_eq!(shape(0), shape(200));
@@ -168,7 +169,7 @@ fn the_kerning_is_the_built_in_kerning() {
 fn a_space_has_a_width_and_no_pixels() {
     let file = FontFile::open(TTF, 400).unwrap();
     let face = file.face(22).unwrap();
-    let space = face.letter(' ', &mut Workspace::default());
+    let space = face.letter(' ', Tones::WithGray, &mut Workspace::default());
     assert_eq!(space, Some(Letter::default()));
     assert!(face.advance_fp(' ').unwrap() > 16);
 }
@@ -177,7 +178,10 @@ fn a_space_has_a_width_and_no_pixels() {
 fn a_letter_the_font_lacks_is_none() {
     let file = FontFile::open(TTF, 400).unwrap();
     let face = file.face(22).unwrap();
-    assert_eq!(face.letter('\u{3042}', &mut Workspace::default()), None);
+    assert_eq!(
+        face.letter('\u{3042}', Tones::WithGray, &mut Workspace::default()),
+        None
+    );
     assert_eq!(face.advance_fp('\u{3042}'), None);
 }
 
@@ -188,7 +192,7 @@ fn a_used_workspace_draws_the_same() {
     let face = file.face(26).unwrap();
     let mut used = Workspace::default();
     for ch in ('!'..='~').chain('!'..='~') {
-        let fresh = face.letter(ch, &mut Workspace::default());
-        assert_eq!(face.letter(ch, &mut used), fresh, "{ch}");
+        let fresh = face.letter(ch, Tones::WithGray, &mut Workspace::default());
+        assert_eq!(face.letter(ch, Tones::WithGray, &mut used), fresh, "{ch}");
     }
 }

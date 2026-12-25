@@ -2,21 +2,32 @@
 //!
 //! Each folder in `/READER/FONTS` is a family. What a file is comes from the
 //! file, so its name does not matter. A scan reads only headers, and a file is
-//! loaded when a page needs a letter from it.
+//! loaded when a style is measured or a page needs a letter from it.
+//!
+//! A family sits in the reader's list of font packs, and its widths and kerning
+//! are kept in the layout of a pack file. Breaking lines then works as it does
+//! for a pack.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-use display::font::{FontSize, FontStyle, FontWeight};
+use display::font::{FontFamily, FontSize, FontStyle, FontWeight, StyledChars};
 use display::gray::GrayGlyph;
 use embedded_sdmmc::{BlockDevice, Directory, LfnBuffer, Mode, ShortFileName, TimeSource};
-use outline_font::{closest, Files, Header, Refused, Shelf, Style};
+pub use outline_font::Tones;
+use outline_font::{closest, Files, Header, Measures, Refused, Shelf, Style, Width};
 use proto::font_pack::{
-    FONT_PACK_DIR, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
+    font_pack_codepoint_index, font_pack_codepoints, FontPackFaceRecord, FONT_PACK_DIR,
+    FONT_PACK_KERNING_BYTES, FONT_PACK_MAX_KERNING_PAIRS, FONT_PACK_MAX_NAME_BYTES,
+    FONT_PACK_METRIC_BYTES, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
 };
+use reader_cache::store::{FontPackEntry, FontPackFile, ReaderStore};
+use ui::custom_font::{MetricRecord, PackReader, PackSource};
 
 use crate::card::Card;
+use crate::custom_font::{FaceFile, MetricCache};
 
 /// The most bytes of font files loaded at once. PSRAM has 7.9 MB for card
 /// fonts. Drawn letters take up to 1 MB, and drawing one from a damaged file
@@ -25,6 +36,24 @@ pub const LOADED_BYTES: usize = 5 * 1024 * 1024;
 const MAX_FAMILIES: usize = 32;
 /// The most files looked at in a family's folder.
 const MAX_FILES_IN_FAMILY: usize = 32;
+
+/// Part of every family's identity. Raise it when a font is measured
+/// differently, so the pages stored for it are counted again.
+const MEASURE_REVISION: u64 = 1;
+/// The tables kept: four styles in the size in use and in the last one.
+const MAX_TABLES: usize = 8;
+/// Where a style's tables would be in a pack file. The kerning follows the
+/// widths of every character a pack can hold.
+const TABLE_BYTES: u32 = 0x1_0000;
+const KERNING_AT: u32 = 0x8000;
+const _: () = {
+    let widths = proto::font_pack::FONT_PACK_CODEPOINT_COUNT as usize * FONT_PACK_METRIC_BYTES;
+    assert!(widths <= KERNING_AT as usize);
+    let kerning = FONT_PACK_MAX_KERNING_PAIRS * FONT_PACK_KERNING_BYTES;
+    assert!(kerning <= (TABLE_BYTES - KERNING_AT) as usize);
+};
+/// Read from the card at once, on the stack, as PSRAM cannot take it straight.
+const PIECE_BYTES: usize = 4096;
 
 /// How the reader asks for a font.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +84,42 @@ impl Want {
     fn italic(self) -> bool {
         matches!(self.style, FontStyle::Italic | FontStyle::BoldItalic)
     }
+
+    /// The style and weight in a face record of a family. A pack has no face
+    /// for regular text set heavy, and uses its bold.
+    fn code(self) -> u8 {
+        self.style as u8 + 4 * self.weight as u8
+    }
+
+    /// What a record from [`Tables::face`] is for.
+    fn of_face(face: FontPackFaceRecord) -> Option<Self> {
+        Some(Self {
+            size: match face.size_px {
+                FONT_PACK_SIZE_SMALL => FontSize::Small,
+                FONT_PACK_SIZE_MEDIUM => FontSize::Medium,
+                FONT_PACK_SIZE_LARGE => FontSize::Large,
+                _ => return None,
+            },
+            weight: FontWeight::from_u8(face.style / 4)?,
+            style: match face.style % 4 {
+                0 => FontStyle::Regular,
+                1 => FontStyle::Italic,
+                2 => FontStyle::Bold,
+                _ => FontStyle::BoldItalic,
+            },
+        })
+    }
+
+    /// The key of its face record.
+    fn face_key(self) -> (u8, u8) {
+        (self.px(), self.code())
+    }
+
+    /// Where its tables start, as an offset no other has.
+    fn table_offset(self) -> u32 {
+        // Not zero, which is where a pack has its header.
+        TABLE_BYTES * (1 + u32::from(self.code()) + 8 * self.size as u32)
+    }
 }
 
 struct FontOnCard {
@@ -68,22 +133,121 @@ struct Family {
     name: String,
     folder: ShortFileName,
     fonts: Vec<FontOnCard>,
+    /// Which fonts are in it, in any order.
+    identity: u64,
+}
+
+/// The widths and kerning of one style, as records of a pack file.
+#[derive(Clone)]
+struct Tables {
+    family: u64,
+    want: Want,
+    /// What stands in for the style wanted.
+    drawn: Style,
+    widths: Vec<MetricRecord>,
+    kerning: Vec<u8>,
+}
+
+impl Tables {
+    fn new(family: u64, want: Want, drawn: Style, measures: &Measures) -> Self {
+        // A character the font lacks is drawn as a question mark.
+        let missing = font_pack_codepoints()
+            .position(|codepoint| codepoint == u16::from(b'?'))
+            .and_then(|at| *measures.widths.get(at)?)
+            .unwrap_or_default();
+        let widths = font_pack_codepoints().zip(&measures.widths);
+        let widths = widths.map(|(codepoint, width)| {
+            // An empty record here has the reader draw its own raised digit.
+            let raised = display::font::superscript_digit_value(codepoint).is_some();
+            match width {
+                Some(width) => width_record(*width),
+                None if raised => [0; FONT_PACK_METRIC_BYTES],
+                None => width_record(missing),
+            }
+        });
+        let pairs = measures.kerning.iter().take(FONT_PACK_MAX_KERNING_PAIRS);
+        Self {
+            family,
+            want,
+            drawn,
+            widths: widths.collect(),
+            kerning: pairs
+                .flat_map(|pair| {
+                    let [a, b] = pair.left.to_le_bytes();
+                    let [c, d] = pair.right.to_le_bytes();
+                    let [e, f] = pair.adjust.to_le_bytes();
+                    [a, b, c, d, e, f]
+                })
+                .collect(),
+        }
+    }
+
+    fn face(&self) -> FontPackFaceRecord {
+        let (px, at) = (self.want.px(), self.want.table_offset());
+        FontPackFaceRecord {
+            size_px: px,
+            style: self.want.code(),
+            // Only for placing raised digits. Pages have their own spacing.
+            line_height: px + px / 4,
+            baseline: px,
+            metrics_offset: at,
+            metric_count: self.widths.len() as u32,
+            kerning_offset: at + KERNING_AT,
+            kerning_count: (self.kerning.len() / FONT_PACK_KERNING_BYTES) as u32,
+            ..FontPackFaceRecord::EMPTY
+        }
+    }
+}
+
+fn width_record(width: Width) -> MetricRecord {
+    let [low, high] = width.advance_fp.to_le_bytes();
+    // The length is not zero, which would say the character is missing.
+    let x_offset = width.x_offset as u8;
+    [0, 0, 0, 0, 1, 0, width.width, 1, x_offset, 0, low, high]
 }
 
 impl Family {
-    fn closest(&self, want: Want) -> Option<(&FontOnCard, Style)> {
-        let headers = self.fonts.iter().map(|font| font.header);
+    fn identity_of(fonts: &[FontOnCard]) -> u64 {
+        let fonts = fonts.iter().map(|font| {
+            let Header {
+                identity,
+                italic,
+                weights: (low, high),
+            } = font.header;
+            let style = u64::from(low) << 32 | u64::from(high) << 16 | u64::from(italic);
+            mix(identity ^ mix(style))
+        });
+        // Zero means no pack.
+        mix(fonts.fold(MEASURE_REVISION, u64::wrapping_add)).max(1)
+    }
+
+    /// The font that stands in for a style, out of those `shelf` can draw.
+    fn closest(&self, shelf: &Shelf, want: Want) -> Option<(&FontOnCard, Style)> {
+        let fonts = self.fonts.iter();
+        let mut usable = fonts.filter(|font| !shelf.is_unusable(font.header.identity));
+        let headers = usable.clone().map(|font| font.header);
         let (at, weight) = closest(headers, want.weight(), want.italic())?;
-        let font = self.fonts.get(at)?;
+        let font = usable.nth(at)?;
         let file = font.header.identity;
         Some((font, Style { file, weight }))
     }
+}
+
+/// The last step of SplitMix64.
+fn mix(value: u64) -> u64 {
+    let value = (value ^ value >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let value = (value ^ value >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ value >> 31
 }
 
 /// The card's families, and what is loaded of them.
 pub struct OutlineFonts {
     families: Vec<Family>,
     shelf: Shelf,
+    /// Least recently used first.
+    tables: Vec<Tables>,
+    /// Told when work on a file from the card starts and ends.
+    watch: fn(bool),
 }
 
 /// The card could not be read.
@@ -92,14 +256,24 @@ pub struct CardFault;
 
 impl OutlineFonts {
     /// `limit` is the most bytes of font files to hold, as [`LOADED_BYTES`].
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, tones: Tones) -> Self {
         Self {
             families: Vec::new(),
-            shelf: Shelf::new(limit),
+            shelf: Shelf::new(limit, tones),
+            tables: Vec::new(),
+            watch: |_| {},
         }
     }
 
-    /// Lists the families again, by name. On a fault the old list stays.
+    /// Calls `watch` with true before work on a file from the card and with
+    /// false after it, for a board that wants to know what it crashed in.
+    pub fn watched_by(mut self, watch: fn(bool)) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// Lists the families again, by name. On a fault the old list stays. If
+    /// there is none, the families that could be read are listed.
     pub fn scan<D, T, const ND: usize, const NF: usize, const NV: usize>(
         &mut self,
         root: &Directory<'_, D, T, ND, NF, NV>,
@@ -113,13 +287,28 @@ impl OutlineFonts {
             return Ok(());
         };
         let mut families = family_folders(&folder)?;
+        let mut scanned = Ok(());
         for family in &mut families {
-            family.fonts = family_fonts(&folder, &family.folder)?;
+            (self.watch)(true);
+            let fonts = family_fonts(&folder, &family.folder);
+            (self.watch)(false);
+            family.fonts = fonts.unwrap_or_else(|fault| {
+                scanned = Err(fault);
+                Vec::new()
+            });
+            let limit = self.shelf.limit() as u64;
+            family.fonts.retain(|font| u64::from(font.size) <= limit);
+            // The folder may list the files in another order after a copy, and
+            // which of two alike fonts is used must not change with it.
+            family.fonts.sort_by_key(|font| font.header.identity);
+            family.identity = Family::identity_of(&family.fonts);
         }
         families.retain(|family| !family.fonts.is_empty());
         families.sort_by_cached_key(|family| family.name.to_lowercase());
-        self.families = families;
-        Ok(())
+        if scanned.is_ok() || self.families.is_empty() {
+            self.families = families;
+        }
+        scanned
     }
 
     /// The names of the families, in order.
@@ -127,11 +316,119 @@ impl OutlineFonts {
         self.families.iter().map(|family| family.name.as_str())
     }
 
+    /// Puts the families after the first `count` of `packs`, as many as fit, and
+    /// returns how many there are then. A second copy of a family is left out.
+    pub(crate) fn list_after(&self, count: usize, packs: &mut [FontPackEntry]) -> usize {
+        let families = self.families.iter().enumerate();
+        let families = families
+            .filter(|(at, family)| self.family(family.identity) == Some(*at))
+            .filter_map(|(_, family)| {
+                Some(FontPackEntry {
+                    identity: family.identity,
+                    file: FontPackFile::new(&alloc::format!("{}", family.folder))?,
+                })
+            });
+        let free = packs[count..].iter_mut();
+        count
+            + free
+                .zip(families)
+                .map(|(pack, family)| *pack = family)
+                .count()
+    }
+
+    /// The name of the family with this identity, cut to what the store keeps.
+    pub(crate) fn name_of(&self, identity: u64) -> Option<&str> {
+        let name = &self.families[self.family(identity)?].name;
+        Some(&name[..name.floor_char_boundary(FONT_PACK_MAX_NAME_BYTES)])
+    }
+
+    fn family(&self, identity: u64) -> Option<usize> {
+        let mut families = self.families.iter();
+        families.position(|family| family.identity == identity)
+    }
+
+    /// Measures the four styles of a family at one size and weight, so
+    /// text can be measured in them. Needs as much stack as
+    /// [`Self::prepare`], and can take a second or two.
+    #[inline(never)]
+    pub fn measure(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        size: FontSize,
+        weight: FontWeight,
+    ) -> Result<[FontPackFaceRecord; 4], Refused> {
+        let styles = [
+            FontStyle::Regular,
+            FontStyle::Italic,
+            FontStyle::Bold,
+            FontStyle::BoldItalic,
+        ];
+        let mut faces = [FontPackFaceRecord::EMPTY; 4];
+        for (face, style) in faces.iter_mut().zip(styles) {
+            let want = Want {
+                size,
+                weight,
+                style,
+            };
+            let tables = loop {
+                match self.tables_for(card, family, want) {
+                    // The shelf knows the file now, so another one is next.
+                    Err(Refused::Unusable) if self.stand_in(family, want).is_some() => {}
+                    tables => break tables?,
+                }
+            };
+            *face = tables.face();
+            self.tables
+                .retain(|held| (held.family, held.want) != (tables.family, want));
+            if self.tables.len() == MAX_TABLES {
+                self.tables.remove(0);
+            }
+            self.tables.push(tables);
+        }
+        Ok(faces)
+    }
+
+    fn stand_in(&self, family: usize, want: Want) -> Option<(&FontOnCard, Style)> {
+        self.families.get(family)?.closest(&self.shelf, want)
+    }
+
+    fn tables_for(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        want: Want,
+    ) -> Result<Tables, Refused> {
+        let family = self.families.get(family).ok_or(Refused::Unusable)?;
+        let (font, drawn) = family.closest(&self.shelf, want).ok_or(Refused::Unusable)?;
+        // A style the family lacks is often one that is measured already.
+        let held = self.tables.iter().find(|held| {
+            (held.family, held.want.size, held.drawn) == (family.identity, want.size, drawn)
+        });
+        if let Some(held) = held {
+            return Ok(Tables {
+                want,
+                ..held.clone()
+            });
+        }
+        let mut source = OneFile {
+            card,
+            folder: family.folder,
+            font,
+            go_on: &mut || true,
+        };
+        let text = font_pack_codepoints()
+            .map(|codepoint| char::from_u32(u32::from(codepoint)).unwrap_or('?'));
+        (self.watch)(true);
+        let measures = self.shelf.measure(drawn, want.px(), text, &mut source);
+        (self.watch)(false);
+        let measures = measures?;
+        Ok(Tables::new(family.identity, want, drawn, &measures))
+    }
+
     /// Makes the letters of `text` ready to draw. Needs 24 KB of stack, so call
     /// it before a page is drawn and not from within the drawing. The card is
-    /// not touched unless a file has to be loaded.
-    ///
-    /// `piece` is a buffer the card can read into. `go_on` is asked before each
+    /// not touched unless a file has to be loaded. `go_on` is asked before each
     /// letter.
     #[inline(never)]
     pub fn prepare(
@@ -140,24 +437,32 @@ impl OutlineFonts {
         family: usize,
         want: Want,
         text: impl Iterator<Item = char>,
-        piece: &mut [u8],
         go_on: &mut dyn FnMut() -> bool,
     ) -> Result<(), Refused> {
         let family = self.families.get(family).ok_or(Refused::Unusable)?;
-        let (font, style) = family.closest(want).ok_or(Refused::Unusable)?;
+        let (font, style) = family.closest(&self.shelf, want).ok_or(Refused::Unusable)?;
         let mut source = OneFile {
             card,
             folder: family.folder,
             font,
-            piece,
             go_on,
         };
-        self.shelf.prepare(style, want.px(), text, &mut source)
+        (self.watch)(true);
+        let drawn = self.shelf.prepare(style, want.px(), text, &mut source);
+        (self.watch)(false);
+        drawn
     }
 
-    /// A letter that is ready. `None` when the font lacks it.
+    /// Whether the font is known to lack a letter.
+    fn lacks(&self, family: usize, want: Want, ch: char) -> bool {
+        self.stand_in(family, want)
+            .is_some_and(|(_, style)| self.shelf.lacks(style, want.px(), ch))
+    }
+
+    /// A letter that is ready. `None` when the font lacks it, or when it is not
+    /// drawn yet.
     pub fn letter(&self, family: usize, want: Want, ch: char) -> Option<GrayGlyph<'_>> {
-        let (_, style) = self.families.get(family)?.closest(want)?;
+        let (_, style) = self.stand_in(family, want)?;
         let letter = self.shelf.letter(style, want.px(), ch)?;
         Some(GrayGlyph {
             width: letter.width,
@@ -167,6 +472,201 @@ impl OutlineFonts {
             shift_fp: letter.shift_fp,
             bits: &letter.bits,
         })
+    }
+}
+
+/// Answers as an open pack file would.
+struct TableReader<'a> {
+    tables: &'a [Tables],
+    identity: u64,
+}
+
+impl TableReader<'_> {
+    /// The tables `offset` is in, and how far in.
+    fn at(&self, offset: u32) -> Option<(&Tables, usize)> {
+        let start = offset - offset % TABLE_BYTES;
+        let tables = self
+            .tables
+            .iter()
+            .find(|tables| tables.family == self.identity && tables.want.table_offset() == start)?;
+        Some((tables, (offset - start) as usize))
+    }
+}
+
+impl PackReader for TableReader<'_> {
+    fn read_records(&mut self, offset: u32, records: &mut [MetricRecord]) -> Option<()> {
+        let (tables, at) = self.at(offset)?;
+        let held = tables.widths.get(at / FONT_PACK_METRIC_BYTES..)?;
+        records.copy_from_slice(held.get(..records.len())?);
+        Some(())
+    }
+
+    fn read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
+        let (tables, at) = self.at(offset)?;
+        let held = tables.kerning.get(at.checked_sub(KERNING_AT as usize)?..)?;
+        bytes.copy_from_slice(held.get(..bytes.len())?);
+        Some(())
+    }
+}
+
+/// The family the reader's layout is set in.
+pub(crate) struct LayoutFace<'a> {
+    fonts: &'a OutlineFonts,
+    family: usize,
+}
+
+/// `None` when the layout is set in anything else.
+pub(crate) fn layout_face<'a>(
+    fonts: Option<&'a OutlineFonts>,
+    source: &ReaderStore,
+) -> Option<LayoutFace<'a>> {
+    let settings = source.type_settings();
+    if settings.family != FontFamily::Custom {
+        return None;
+    }
+    let fonts = fonts?;
+    let family = fonts.family(source.font_pack_identity(settings.pack))?;
+    Some(LayoutFace { fonts, family })
+}
+
+impl LayoutFace<'_> {
+    fn tables(&self) -> TableReader<'_> {
+        TableReader {
+            tables: &self.fonts.tables,
+            identity: self.fonts.families[self.family].identity,
+        }
+    }
+}
+
+impl PackSource for LayoutFace<'_> {
+    fn with_reader(&self, read: &mut dyn FnMut(&mut dyn PackReader)) -> bool {
+        read(&mut self.tables());
+        true
+    }
+}
+
+impl FaceFile for LayoutFace<'_> {
+    fn key(&self, size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
+        let want = Want {
+            size,
+            weight,
+            style,
+        };
+        want.face_key()
+    }
+
+    fn reader<'a>(
+        &'a self,
+        _: &'a mut dyn FnMut() -> bool,
+        _: &'a mut bool,
+    ) -> impl PackReader + 'a {
+        self.tables()
+    }
+
+    fn letter(&self, face: FontPackFaceRecord, ch: char) -> Option<GrayGlyph<'_>> {
+        let want = Want::of_face(face)?;
+        let ch = drawn_character(ch);
+        let letter = self.fonts.letter(self.family, want, ch);
+        // A letter that is not drawn yet fails the page instead.
+        let lacks = || self.fonts.lacks(self.family, want, ch);
+        letter.or_else(|| {
+            let stand_in = lacks().then_some('?')?;
+            self.fonts.letter(self.family, want, stand_in)
+        })
+    }
+
+    fn read_bitmap(
+        &self,
+        _: u32,
+        _: &mut [u8],
+        _: &mut dyn FnMut() -> bool,
+        _: &mut bool,
+    ) -> Option<()> {
+        None
+    }
+}
+
+/// The character drawn for `ch`. Lines are measured for those a pack can hold,
+/// whatever else the font has.
+fn drawn_character(ch: char) -> char {
+    let codepoint = u16::try_from(u32::from(ch)).ok();
+    let held = codepoint.and_then(font_pack_codepoint_index);
+    held.map_or('?', |_| ch)
+}
+
+/// Measures the family the layout is set in, so its lines can be broken. False
+/// when the layout is set in anything else. When a family cannot be measured,
+/// the reader falls back to a built-in face as it does for a pack.
+pub(crate) fn load_layout_family(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    cache: &mut MetricCache,
+) -> bool {
+    let settings = library.type_settings();
+    let identity = library.font_pack_identity(settings.pack);
+    let Some(fonts) = cache.outline_fonts() else {
+        return false;
+    };
+    let family = fonts.family(identity);
+    let Some(family) = family.filter(|_| settings.family == FontFamily::Custom) else {
+        return false;
+    };
+    match fonts.measure(card, family, settings.size, settings.weight) {
+        Ok(faces) => library.set_font_pack_faces(identity, &faces),
+        Err(refused) => {
+            slog!("font: family {} cannot be measured: {:?}", family, refused);
+            // The faces in hand may be this family's at another size.
+            library.set_font_pack_faces(0, &[]);
+        }
+    }
+    true
+}
+
+/// Makes the letters of a reading page ready, when the layout is set in a
+/// family. Call it before the page is drawn, from high on the stack.
+#[inline(never)]
+pub fn prepare_page(
+    card: &mut impl Card,
+    source: &ReaderStore,
+    cache: &mut MetricCache,
+    page: proto::cache::PageRecord,
+) {
+    let Some(fonts) = cache.outline_fonts() else {
+        return;
+    };
+    let Some(LayoutFace { family, .. }) = layout_face(Some(fonts), source) else {
+        return;
+    };
+    let mut letters = [(); 4].map(|()| BTreeSet::new());
+    ui::reading::for_each_drawable_block(source, page, |block| {
+        for (style, ch) in StyledChars::new(block.text, block.style) {
+            letters[style as usize].insert(drawn_character(ch));
+        }
+        true
+    });
+    let settings = source.type_settings();
+    let styles = [
+        FontStyle::Regular,
+        FontStyle::Italic,
+        FontStyle::Bold,
+        FontStyle::BoldItalic,
+    ];
+    for style in styles {
+        let mut text = core::mem::take(&mut letters[style as usize]);
+        if text.is_empty() {
+            continue;
+        }
+        // It stands in for what the font lacks.
+        text.insert('?');
+        let want = Want {
+            size: settings.size,
+            weight: settings.weight,
+            style,
+        };
+        let drawn = fonts.prepare(card, family, want, text.into_iter(), &mut || true);
+        if let Err(refused) = drawn {
+            slog!("font: letters cannot be drawn: {:?}", refused);
+        }
     }
 }
 
@@ -215,6 +715,7 @@ where
                         name,
                         folder: entry.name,
                         fonts: Vec::new(),
+                        identity: 0,
                     });
                 }
             }
@@ -300,7 +801,6 @@ struct OneFile<'a, C> {
     card: &'a mut C,
     folder: ShortFileName,
     font: &'a FontOnCard,
-    piece: &'a mut [u8],
     go_on: &'a mut dyn FnMut() -> bool,
 }
 
@@ -312,18 +812,15 @@ impl<C: Card> Files for OneFile<'_, C> {
     #[inline(never)]
     fn read(&mut self, _: u64, take: &mut dyn FnMut(&[u8])) -> bool {
         let Self {
-            card,
-            folder,
-            font,
-            piece,
-            ..
+            card, folder, font, ..
         } = self;
+        let mut piece = [0; PIECE_BYTES];
         let read = card.with_root(|root| {
             let fonts = fonts_folder(root).ok()??;
             let folder = fonts.open_dir(*folder).ok()?;
             let file = folder.open_file_in_dir(font.file, Mode::ReadOnly).ok()?;
             loop {
-                match file.read(piece).ok()? {
+                match file.read(&mut piece).ok()? {
                     0 => return Some(()),
                     count => take(&piece[..count]),
                 }

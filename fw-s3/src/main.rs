@@ -29,6 +29,7 @@ pub mod bench_selftest;
 mod board;
 mod display_flush;
 mod epd_probe;
+mod font_guard;
 #[cfg(feature = "font-selftest")]
 mod font_selftest;
 mod frontlight;
