@@ -2829,6 +2829,14 @@ The firmware now has the e-reader surfaces as explicit app state:
   preserve space for this preview with the additional Margins row.
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
+  Under `BezelKeys` the front Previous and Next keys move between rows and
+  Confirm steps the selected value forward. The side pair steps that value
+  back (`PagePrevious`) and forward (`PageNext`), both wrapping, so a value
+  one step behind is one press away. A held side key does not repeat there.
+  The screen says so in `"page keys step the value"`, under the heading in
+  portrait and in the footer corner in landscape. The side pair follows the
+  hold like every other key, so after a step on the Orientation row the
+  key that now sits in the page-forward position is the one that steps on.
 
 In BezelKeys Library and Contents, each screen normally starts at an
 aligned visible-row boundary. Expanding a parent chapter in Contents
@@ -2851,7 +2859,10 @@ moves, scrolls off screen, or collapses its parent), shows
 `"page-back expands sections"` / `"page-back collapses sections"` in the
 footer only when `PagePrevious` can expand or collapse the selected
 branch, and waits for the list load before accepting a navigation or
-chapter choice.
+chapter choice. A Contents title too long for its row ends in an ellipsis
+before the dot leader. The Library sets the book the reader has open in bold
+on every board, with the selection arrow free to sit on another row; the
+touch Library adds a bar in the margin.
 
 Every surface renders in one hold, so `Home`, `Library`, and `Settings` share
 the reading posture rather than rotating independently. Calendula boots into
@@ -2861,9 +2872,22 @@ The shared orientation enum, its persisted byte values, and the cycle order
 remain preserved for saved-state compatibility. Home leads with the current
 book: its title is the visual anchor, with a restrained menu down the side for Continue,
 Library, Sync, and Settings.
-Reading mode keeps the page quiet: tiny book title, rendered-screen count within
-the chapter, symbolic battery, and a thin whole-book progress bar. Home shows a
-small battery percentage because it is a status surface. On the X4, GPIO0 is
+Reading mode keeps the page quiet. Its only furniture is the rendered-screen
+count within the chapter. Under `BezelKeys` the rest is on the portrait key
+sheet, which a named key raises over the bottom of the page. Above its four
+key icons the sheet carries one status line: the whole-book progress rule with
+its percentage, the chapter title (cut with an ellipsis before it reaches the
+battery), and the battery percentage in the corner. The progress is the one
+Home draws, and a book whose page count is not known yet shows no rule. Home
+shows a small battery percentage because it is a status surface, and writes
+the progress as a percentage beside its rule once the book is measured.
+
+Portrait `BezelKeys` screens name each key with an icon over its button. A
+short rule above an icon marks the primary key, the one Confirm presses,
+where landscape sets that key's label in bold. Home's four keys are its whole
+menu, so portrait Home also writes each key's name above its icon.
+
+On the X4, GPIO0 is
 the rough battery source, read through a 2:1 divider assumption. Each sample is
 the median of five conversions, smoothed against the earlier samples (three
 parts old to one part new) and mapped to a percentage through a 14-point Li-Po

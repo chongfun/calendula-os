@@ -1304,15 +1304,27 @@ impl WebEmulator {
                 } else {
                     self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
                 }
-            } else if ready {
-                ui::app_render::render_reading_sheet_overlay_with_hit_map(
-                    &mut self.fb,
-                    request,
-                    &mut self.displayed_hit_map,
-                );
             } else {
-                ui::app_render::render_reading_sheet_overlay(&mut self.fb, request);
-                self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
+                let chapter_title = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.chapters.get(usize::from(request.chapter)))
+                    .map_or("", |c| c.title.as_str());
+                if ready {
+                    ui::app_render::render_reading_sheet_overlay_with_hit_map(
+                        &mut self.fb,
+                        request,
+                        chapter_title,
+                        &mut self.displayed_hit_map,
+                    );
+                } else {
+                    ui::app_render::render_reading_sheet_overlay(
+                        &mut self.fb,
+                        request,
+                        chapter_title,
+                    );
+                    self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
+                }
             }
         } else {
             self.draw_shell(request, false);

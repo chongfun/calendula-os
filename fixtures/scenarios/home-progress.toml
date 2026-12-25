@@ -1,0 +1,40 @@
+# Home for a measured card book: the progress rule carries its percentage,
+# and portrait names the four keys above their icons with the rule over
+# Continue marking the primary key.
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The landing on a scripted page asks for that page, and this answers it.
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The first Back raises the key sheet, the second goes Home.
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Back"
+
+[expect]
+view = "Home"
+orientation = "portrait-left"
+book_id = 2
