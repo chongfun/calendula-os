@@ -700,6 +700,12 @@ page turns differ by controller:
   trigger the fast waveform (~421 ms). A turn to a staged page (see below)
   starts the waveform without drawing or writing anything first.
 
+  Because the first flush after an init always writes both RAMs in full, the
+  init sequence does not fill them. Until that flush they hold random data or
+  the frames from before a sleep. A flush that wants to skip the RED write must
+  not do it on the first refresh after an init (`display::epd::red_ram_source`).
+  The emulator's panel refuses a refresh with either RAM unwritten since reset.
+
   That fast waveform is the panel's own display-mode-2 set from OTP, and OTP
   has only one: the same 21 frames at 50 Hz at every temperature (3 frames, a
   16-frame main phase, 1 and 1). The full refresh's OTP sets, by contrast, run

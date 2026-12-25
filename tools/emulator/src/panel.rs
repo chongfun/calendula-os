@@ -3,18 +3,25 @@ use crate::panel_common::{
     HISTORY_RESET,
 };
 use display::epd::{
-    ram_x_counter, ram_x_range, ram_y_counter, ram_y_range, RefreshMode, SpiOp, CMD_DEEP_SLEEP,
-    CMD_DISPLAY_UPDATE_CTRL1, CMD_DISPLAY_UPDATE_CTRL2, CMD_MASTER_ACTIVATION,
-    CMD_SET_RAM_X_COUNTER, CMD_SET_RAM_X_RANGE, CMD_SET_RAM_Y_COUNTER, CMD_SET_RAM_Y_RANGE,
-    CMD_WRITE_RAM_BW, CMD_WRITE_RAM_RED, INIT_SEQUENCE,
+    ram_x_counter, ram_x_range, ram_y_counter, ram_y_range, red_ram_source, RedRamSource,
+    RefreshMode, SpiOp, CMD_DEEP_SLEEP, CMD_DISPLAY_UPDATE_CTRL1, CMD_DISPLAY_UPDATE_CTRL2,
+    CMD_MASTER_ACTIVATION, CMD_SET_RAM_X_COUNTER, CMD_SET_RAM_X_RANGE, CMD_SET_RAM_Y_COUNTER,
+    CMD_SET_RAM_Y_RANGE, CMD_WRITE_RAM_BW, CMD_WRITE_RAM_RED, INIT_SEQUENCE,
 };
 use display::fb::Framebuffer;
 use display::{FB_BYTES, HEIGHT, ROW_BYTES, WIDTH};
+
+/// Stands in for the random contents of a RAM nothing has written yet.
+static UNWRITTEN_RAM: [u8; FB_BYTES] = [0xA5; FB_BYTES];
 
 #[derive(Debug)]
 pub struct PanelModel {
     bw_ram: [u8; FB_BYTES],
     red_ram: [u8; FB_BYTES],
+    /// Whether each RAM was written since the last reset. The init sequence
+    /// fills neither, so until then they hold whatever power-up left.
+    bw_written: bool,
+    red_written: bool,
     deep_sleep: bool,
     initialized: bool,
     x_range: [u8; 4],
@@ -30,8 +37,10 @@ pub struct PanelModel {
 impl PanelModel {
     pub fn new() -> Self {
         Self {
-            bw_ram: [0xFF; FB_BYTES],
-            red_ram: [0xFF; FB_BYTES],
+            bw_ram: UNWRITTEN_RAM,
+            red_ram: UNWRITTEN_RAM,
+            bw_written: false,
+            red_written: false,
             deep_sleep: false,
             initialized: false,
             x_range: [0; 4],
@@ -108,12 +117,10 @@ impl PanelModel {
         previous_staged: bool,
     ) -> Result<FlushOutcome, String> {
         self.write_framebuffer_bw(current)?;
-        if mode == RefreshMode::Fast {
-            if !previous_staged {
-                self.write_framebuffer_red(previous)?;
-            }
-        } else {
-            self.write_framebuffer_red(current)?;
+        match red_ram_source(mode, previous_staged) {
+            None => {}
+            Some(RedRamSource::Previous) => self.write_framebuffer_red(previous)?,
+            Some(RedRamSource::Current) => self.write_framebuffer_red(current)?,
         }
         self.refresh(mode)?;
         // Every sequence here ends on a completed BUSY wait, so nothing is
@@ -143,6 +150,14 @@ impl PanelModel {
     }
 
     pub fn refresh(&mut self, mode: RefreshMode) -> Result<(), String> {
+        // Strict for every mode, RED bypass or not: init leaves both RAMs
+        // unwritten, so the first flush has to write both.
+        if !self.bw_written || !self.red_written {
+            return Err(format!(
+                "refresh {mode:?} with unwritten RAM (bw written {}, red written {})",
+                self.bw_written, self.red_written
+            ));
+        }
         if mode == RefreshMode::FastClean {
             self.command(
                 display::epd::CMD_WRITE_TEMPERATURE,
@@ -210,8 +225,14 @@ impl PanelModel {
         self.command(CMD_SET_RAM_X_COUNTER, &ram_x_counter(display::Rect::FULL))?;
         self.command(CMD_SET_RAM_Y_COUNTER, &ram_y_counter(display::Rect::FULL))?;
         let target = match ram_command {
-            CMD_WRITE_RAM_BW => &mut self.bw_ram,
-            CMD_WRITE_RAM_RED => &mut self.red_ram,
+            CMD_WRITE_RAM_BW => {
+                self.bw_written = true;
+                &mut self.bw_ram
+            }
+            CMD_WRITE_RAM_RED => {
+                self.red_written = true;
+                &mut self.red_ram
+            }
             _ => return Err(format!("unsupported RAM command 0x{ram_command:02X}")),
         };
         let mut y = 0;
@@ -229,6 +250,12 @@ impl PanelModel {
     fn reset(&mut self) {
         self.deep_sleep = false;
         self.initialized = false;
+        // Deep sleep mode 1 keeps the RAMs, a power cut does not. Model the
+        // power cut, the case no flush may depend on.
+        self.bw_ram = UNWRITTEN_RAM;
+        self.red_ram = UNWRITTEN_RAM;
+        self.bw_written = false;
+        self.red_written = false;
         self.history.push(HISTORY_RESET.into());
     }
 
@@ -282,8 +309,50 @@ mod tests {
     fn refresh_records_mode() {
         let mut panel = PanelModel::new();
         panel.init_sequence().unwrap();
+        panel.write_framebuffer_bw(&Framebuffer::new()).unwrap();
+        panel.write_framebuffer_red(&Framebuffer::new()).unwrap();
         panel.refresh(RefreshMode::Fast).unwrap();
         assert_eq!(panel.last_refresh(), Some(RefreshMode::Fast));
+    }
+
+    #[test]
+    fn first_flush_after_any_init_writes_both_rams() {
+        let mut previous = Framebuffer::new();
+        previous.clear(true);
+        let mut current = Framebuffer::new();
+        current.clear(false);
+        for mode in [
+            RefreshMode::Full,
+            RefreshMode::Fast,
+            RefreshMode::FastClean,
+            RefreshMode::PowerDown,
+        ] {
+            let mut panel = PanelModel::new();
+            // A cold boot, then a wake after a display sleep.
+            for _ in 0..2 {
+                panel.init_sequence().unwrap();
+                assert_eq!(panel.bw_ram, UNWRITTEN_RAM);
+                assert_eq!(panel.red_ram, UNWRITTEN_RAM);
+                let owed = panel.flush(&current, &previous, mode, false).unwrap();
+                panel.settle(owed.settle_ms).unwrap();
+                assert_eq!(&panel.bw_ram[..], current.bytes(), "{mode:?}");
+                let red = if mode == RefreshMode::Fast {
+                    &previous
+                } else {
+                    &current
+                };
+                assert_eq!(&panel.red_ram[..], red.bytes(), "{mode:?}");
+                panel.deep_sleep().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_prestage_claim_after_init_is_refused() {
+        let mut panel = PanelModel::new();
+        let fb = Framebuffer::new();
+        panel.init_sequence().unwrap();
+        assert!(panel.flush(&fb, &fb, RefreshMode::Fast, true).is_err());
     }
 
     #[test]

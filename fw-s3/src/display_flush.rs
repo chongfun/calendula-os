@@ -300,12 +300,14 @@ async fn flush_ssd1677(
     }
 
     write_ssd1677_ram(epd, ssd1677::CMD_WRITE_RAM_BW, fb).await?;
-    if effective_mode == RefreshMode::Fast {
-        if !was_old_plane_valid {
+    match ssd1677::red_ram_source(effective_mode, was_old_plane_valid) {
+        None => {}
+        Some(ssd1677::RedRamSource::Previous) => {
             write_ssd1677_ram(epd, ssd1677::CMD_WRITE_RAM_RED, prev_fb).await?;
         }
-    } else {
-        write_ssd1677_ram(epd, ssd1677::CMD_WRITE_RAM_RED, fb).await?;
+        Some(ssd1677::RedRamSource::Current) => {
+            write_ssd1677_ram(epd, ssd1677::CMD_WRITE_RAM_RED, fb).await?;
+        }
     }
 
     if effective_mode == RefreshMode::FastClean {
