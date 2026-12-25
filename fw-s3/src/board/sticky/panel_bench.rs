@@ -40,12 +40,12 @@ impl Spread {
 
 /// Draw a square over `home` and take it away again, in fast refreshes and then
 /// in full ones. No init runs where the kind changes. The last refresh is a full
-/// one that leaves `home` on the glass.
+/// one that leaves `home` on the glass. Returns whether the timings make sense.
 pub async fn time_refreshes(
     panel: &mut StickyPanel,
     home: &Framebuffer,
     frames: [&'static mut Framebuffer; 2],
-) -> Result<(), PanelError> {
+) -> Result<bool, PanelError> {
     let [plain, marked] = frames;
     plain.copy_from(home);
     marked.copy_from(home);
@@ -60,7 +60,7 @@ pub async fn time_refreshes(
         .await?;
     if first.mode != RefreshMode::Full || !FULL_BUSY_MS.contains(&first.busy_ms) {
         esp_println::println!("bench: sticky refresh result=implausible first={:?}", first);
-        return Ok(());
+        return Ok(false);
     }
 
     let mut fast = Spread::EMPTY;
@@ -94,14 +94,11 @@ pub async fn time_refreshes(
             .busy_ms,
     );
 
+    // A fast refresh that takes as long as a full one ran a full waveform.
+    let ok = kept_modes && fast.max * 2 < full.min;
     esp_println::println!(
         "bench: sticky refresh result={} full_n={} full_busy_ms={}..{} fast_n={} fast_busy_ms={}..{}",
-        // A fast refresh that takes as long as a full one ran a full waveform.
-        if kept_modes && fast.max * 2 < full.min {
-            "ok"
-        } else {
-            "failed"
-        },
+        if ok { "ok" } else { "failed" },
         FULL_RUNS + 2,
         full.min,
         full.max,
@@ -109,5 +106,5 @@ pub async fn time_refreshes(
         fast.min,
         fast.max,
     );
-    Ok(())
+    Ok(ok)
 }

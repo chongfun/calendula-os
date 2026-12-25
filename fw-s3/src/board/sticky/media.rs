@@ -130,7 +130,9 @@ impl StickyMedia {
             .await?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
-            super::panel_bench::time_refreshes(&mut self.bus.panel, fb, frames).await?;
+            let timed = super::panel_bench::time_refreshes(&mut self.bus.panel, fb, frames).await;
+            fw_common::bench_selftest::note_panel_timing(matches!(timed, Ok(true)));
+            timed?;
         }
         Ok(ran)
     }

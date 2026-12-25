@@ -341,6 +341,14 @@ fn current_front_buttons() -> app_core::FrontButtons {
     }
 }
 
+/// Whether the board's own panel timing succeeded, for `panel-refresh`.
+static PANEL_TIMING: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+/// Called by a board that has timed its panel for `panel-refresh`.
+pub fn note_panel_timing(ok: bool) {
+    PANEL_TIMING.signal(ok);
+}
+
 /// Called by the app task when a render settles.
 pub fn note_settled() {
     SETTLED.signal(());
@@ -1670,14 +1678,15 @@ fn scenario_name() -> &'static str {
 }
 
 /// Wait for a board that times its own panel while it draws the first frame.
-/// On a board that does not, this ends with that frame.
+/// This times out on a board that does not.
 async fn scenario_panel_refresh() -> &'static str {
-    match SETTLED
+    match PANEL_TIMING
         .wait()
         .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
         .await
     {
-        Ok(()) => "done",
+        Ok(true) => "done",
+        Ok(false) => "panel-failed",
         Err(_) => "panel-timeout",
     }
 }
