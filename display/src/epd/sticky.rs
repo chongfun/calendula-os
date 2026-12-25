@@ -175,6 +175,35 @@ pub fn identify(passes: [Option<ProbeReading>; 2]) -> Result<StickyController, P
     verdict
 }
 
+/// What the boot probe found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// The passes that decided it.
+    pub passes: [ProbeReading; 2],
+    pub controller: Result<StickyController, ProbeRefusal>,
+    /// Why the first two passes named no controller, if a second try ran.
+    pub first_refusal: Option<ProbeRefusal>,
+}
+
+/// Identify the controller from two calls of `pass`, or from two more if those
+/// name none. One disturbed read would otherwise leave the screen blank until
+/// the next boot.
+pub fn probe(mut pass: impl FnMut() -> ProbeReading) -> Probe {
+    let mut attempt = |first_refusal| {
+        let passes = [pass(), pass()];
+        Probe {
+            passes,
+            controller: identify(passes.map(Some)),
+            first_refusal,
+        }
+    };
+    let first = attempt(None);
+    match first.controller {
+        Ok(_) => first,
+        Err(refusal) => attempt(Some(refusal)),
+    }
+}
+
 /// The refresh a Sticky's SSD1677 runs for a requested one.
 ///
 /// `Fast` needs the previous frame in the controller's second plane.
@@ -632,6 +661,43 @@ mod tests {
                 Err(ProbeRefusal::Unstable)
             );
         }
+    }
+
+    /// Run the probe over `readings`, and count the passes it took.
+    fn probe_over(readings: &[ProbeReading]) -> (Probe, usize) {
+        let mut left = readings.iter();
+        let probe = probe(|| *left.next().expect("the probe took too many passes"));
+        (probe, readings.len() - left.len())
+    }
+
+    #[test]
+    fn a_refused_probe_is_tried_once_more() {
+        let conflict = ProbeReading {
+            busy_high: true,
+            ..SSD1677
+        };
+
+        let (good, passes) = probe_over(&[SSD1677; 4]);
+        assert_eq!(passes, 2);
+        assert_eq!(good.controller, Ok(StickyController::Ssd1677));
+        assert_eq!(good.first_refusal, None);
+
+        // The second try is judged alone, so it needs two good passes itself.
+        for (first, refusal) in [
+            ([conflict, SSD1677], ProbeRefusal::Unstable),
+            ([conflict, conflict], ProbeRefusal::Conflict),
+        ] {
+            let (second, passes) = probe_over(&[first[0], first[1], SSD1677, SSD1677]);
+            assert_eq!(passes, 4);
+            assert_eq!(second.controller, Ok(StickyController::Ssd1677));
+            assert_eq!(second.passes, [SSD1677; 2]);
+            assert_eq!(second.first_refusal, Some(refusal));
+        }
+
+        let (refused, passes) = probe_over(&[conflict, conflict, SSD1677, conflict, SSD1677]);
+        assert_eq!(passes, 4);
+        assert_eq!(refused.controller, Err(ProbeRefusal::Unstable));
+        assert_eq!(refused.first_refusal, Some(ProbeRefusal::Conflict));
     }
 
     #[test]
