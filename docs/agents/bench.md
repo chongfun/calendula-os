@@ -206,11 +206,18 @@ does nothing, rather than quietly running the default under the wrong name.
 | `BENCH_SCENARIO` | What it drives | What the card needs |
 |---|---|---|
 | `page-turn` | Opens a book, turns 50 pages | The book you mean to time, reachable from the first row |
-| `storage-cache` | Three open/read/back cycles, 12 turns each | Enough pages to cross a section boundary |
+| `storage-cache` | Three open/read/back cycles, 12 turns each. The reTerminal Sticky first times its card (see below) | Enough pages to cross a section boundary |
 | `folder-nav` | 20 enter-and-leave round trips, 3 cursor steps apart | **Folders.** On a flat card every row is a book, so the run reports 0 folder entries and `--strict` fails, correctly. First measured 2026-09-09 on a foldered card: 20 of 20 round trips, every leave `ok`, depth held at 1 throughout, `--strict` clean |
 | `reader-soak` | Turns, a chapter jump, Home and Library returns, then sleep | A book with chapters |
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
 | `panel-refresh` | reTerminal Sticky only. Draws and removes a square in 11 fast and 5 full refreshes while the first frame is drawn, and logs one `bench: sticky refresh` line. `bench.py` has no suite for it | Nothing |
+
+On the reTerminal Sticky, a `storage-cache` build also times the card itself
+while the first frame is drawn. It logs two lines, `bench: sticky card init=` with
+the card's type, capacity, identification time and clocks, and
+`bench: sticky card result=` with write and read rates over a 256 KB file. It
+writes that file to the card's root as `CARDTEST.TMP` and deletes it. If either
+part fails, the run carries on with an `invalid=card-failed` record.
 
 ### The terminal protocol
 

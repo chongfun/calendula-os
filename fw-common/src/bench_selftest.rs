@@ -349,6 +349,12 @@ pub fn note_panel_timing(ok: bool) {
     PANEL_TIMING.signal(ok);
 }
 
+/// Called by a board that timed its own card for `storage-cache` and found it
+/// failing. The scenario still runs, and the record stops it being certified.
+pub fn report_card_timing_failed() {
+    report_invalid("storage-cache", "card-failed");
+}
+
 /// Called by the app task when a render settles.
 pub fn note_settled() {
     SETTLED.signal(());

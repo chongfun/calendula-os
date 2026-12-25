@@ -36,6 +36,13 @@ pub struct StickyBus {
     card_detect: &'static Input<'static>,
 }
 
+#[cfg(feature = "bench-selftest")]
+impl StickyBus {
+    pub fn panel_mut(&mut self) -> &mut StickyPanel {
+        &mut self.panel
+    }
+}
+
 impl SharedSpi for StickyBus {
     type Spi = SpiDma<'static, Async>;
     type Delay = Delay;
@@ -103,6 +110,9 @@ pub struct StickyMedia {
     /// Two frames for [`panel_bench`](super::panel_bench), until it has run.
     #[cfg(feature = "bench-selftest")]
     bench_frames: Option<[&'static mut Framebuffer; 2]>,
+    /// Whether [`card_bench`](super::card_bench) still has to run.
+    #[cfg(feature = "bench-selftest")]
+    card_bench_due: bool,
 }
 
 impl StickyMedia {
@@ -119,6 +129,8 @@ impl StickyMedia {
             }),
             #[cfg(feature = "bench-selftest")]
             bench_frames: None,
+            #[cfg(feature = "bench-selftest")]
+            card_bench_due: super::card_bench::selected(),
         }
     }
 
@@ -156,6 +168,13 @@ impl StickyMedia {
             let timed = super::panel_bench::time_refreshes(self.panel_mut(), fb, frames).await;
             fw_common::bench_selftest::note_panel_timing(matches!(timed, Ok(true)));
             timed?;
+        }
+        #[cfg(feature = "bench-selftest")]
+        if core::mem::take(&mut self.card_bench_due) {
+            let waker = fw_common::own_waker().await;
+            if !super::card_bench::time_card(&mut self.bus, fb, &waker) {
+                fw_common::bench_selftest::report_card_timing_failed();
+            }
         }
         Ok(ran)
     }

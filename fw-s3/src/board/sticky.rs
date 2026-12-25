@@ -28,6 +28,8 @@ use static_cell::{ConstStaticCell, StaticCell};
 
 use super::clock::BoardClock;
 
+#[cfg(feature = "bench-selftest")]
+mod card_bench;
 mod media;
 mod pads;
 mod panel;
