@@ -249,6 +249,11 @@ firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` 
 `otadata` instead. The stock bootloader rolls back to the other slot when an image
 resets before it marks itself valid.
 
+An update from `FWUPDSTK.BIN` on the card needs CalendulaOS in `app0`. The
+updater writes `app1` and keeps `app0` as the copy to fall back to, so it refuses
+when `app0` holds other firmware. A unit that keeps the stock firmware in `app0`
+updates over USB.
+
 The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
 and `EN`. A serial monitor that sets one of them without the other resets the
 board or leaves it in the bootloader. Hold **Down + OK** (`GPIO6 + GPIO4`) at
