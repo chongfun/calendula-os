@@ -204,6 +204,14 @@ pub fn probe(mut pass: impl FnMut() -> ProbeReading) -> Probe {
     }
 }
 
+/// Whether the running image may mark its slot valid.
+///
+/// Without a controller nobody can see what the image does. A slot left
+/// unmarked lets the bootloader go back to the other one.
+pub const fn may_mark_slot_valid(controller: Result<StickyController, ProbeRefusal>) -> bool {
+    controller.is_ok()
+}
+
 /// The refresh a Sticky's SSD1677 runs for a requested one.
 ///
 /// `Fast` needs the previous frame in the controller's second plane.
@@ -698,6 +706,23 @@ mod tests {
         assert_eq!(passes, 4);
         assert_eq!(refused.controller, Err(ProbeRefusal::Unstable));
         assert_eq!(refused.first_refusal, Some(ProbeRefusal::Conflict));
+    }
+
+    #[test]
+    fn a_slot_is_marked_valid_only_with_a_controller() {
+        for controller in [StickyController::Ssd1677, StickyController::Ssd2677] {
+            assert!(may_mark_slot_valid(Ok(controller)));
+        }
+        for refusal in [
+            ProbeRefusal::Timeout,
+            ProbeRefusal::Unstable,
+            ProbeRefusal::Conflict,
+            ProbeRefusal::AllZeros,
+            ProbeRefusal::AllOnes,
+            ProbeRefusal::UnknownId,
+        ] {
+            assert!(!may_mark_slot_valid(Err(refusal)));
+        }
     }
 
     #[test]

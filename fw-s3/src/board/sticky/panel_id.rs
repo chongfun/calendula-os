@@ -44,6 +44,12 @@ impl PanelId {
         self.temperature.and_then(sticky::ssd1677_temperature_c)
     }
 
+    /// Whether the running image may mark its slot valid. It may not while
+    /// nobody can see what the image does.
+    pub const fn may_mark_slot_valid(&self) -> bool {
+        sticky::may_mark_slot_valid(self.controller)
+    }
+
     /// The controller, or why the probe named none.
     const fn verdict(&self) -> &'static str {
         match self.controller {
