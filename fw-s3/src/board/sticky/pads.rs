@@ -394,6 +394,12 @@ pub fn gpio3_strapped_high() -> bool {
     GPIO::regs().strap().read().bits() & (1 << 5) != 0
 }
 
+/// Whether a line of the idle touch bus reads low. Its pull-ups are on the touch
+/// rail, so a controller without power pulls both lines down.
+pub fn touch_bus_is_low() -> bool {
+    !pad_reads_high(TOUCH_SCL_PIN) || !pad_reads_high(TOUCH_SDA_PIN)
+}
+
 fn set_hold(gpio: u8, held: bool) {
     let rtc = LPWR::regs();
     let change = |bits: u32, bit: u32| if held { bits | bit } else { bits & !bit };

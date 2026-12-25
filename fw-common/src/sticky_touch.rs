@@ -1,5 +1,6 @@
 //! The reTerminal Sticky's touch panel: how its coordinates map to the screen,
-//! and the order and timing of the steps that start its GT911.
+//! the order and timing of the steps that start its GT911, and what each read of
+//! the running controller means.
 //!
 //! The panel transform comes from two Sticky drivers that agree. Seeed's
 //! OSHW-reTerminal-Sticky (7b47ebec) and FreeInk's SDK (4aee76c9) both name the
@@ -9,10 +10,16 @@
 
 use app_core::touch::{elapsed_ms, TouchPoint};
 use app_core::DisplayOrientation;
-use hal_ext::gt911::{self, TouchTransform};
+use hal_ext::gt911::{self, TouchExtent, TouchTransform, MAX_CONTACTS};
+
+use crate::board::{TouchPollResult, TouchSample};
 
 /// The transform from raw touch coordinates to what the reader sees in
-/// `orientation`.
+/// `orientation`. Both portrait holds draw through the same frame, and Settings
+/// cannot select `PortraitButtonsRight`.
+///
+/// The SSD1677 path sets which way up the buffer is. A unit with the SSD2677 needs
+/// its `fill_chunk` to agree.
 pub const fn touch_transform(orientation: DisplayOrientation) -> TouchTransform {
     match orientation {
         DisplayOrientation::LandscapeButtonsBottom => TouchTransform::STICKY_LANDSCAPE_BOTTOM,
@@ -158,6 +165,109 @@ impl TouchBringUp {
     }
 }
 
+/// Failed reads in a row before the controller is started again from a cold rail.
+pub const LOST_AFTER: u8 = 10;
+
+/// A raw point moved to the range of the Sticky's sensor. `None` when the point is
+/// more than an eighth past the controller's own `extent`. Such a point is not a
+/// finger, and a clamp would make it a tap in a corner.
+fn sensor_point(extent: TouchExtent, raw: gt911::TouchPoint) -> Option<TouchPoint> {
+    let near = |value: u16, extent: u16| value <= extent.saturating_add(extent / 8);
+    if !near(raw.x, extent.x) || !near(raw.y, extent.y) {
+        return None;
+    }
+    let point = extent.rescale(raw, TouchTransform::STICKY_EXTENT);
+    Some(TouchPoint::new(point.x, point.y))
+}
+
+/// What the board got from one read of the running controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchRead {
+    /// A line of the idle bus was low, so the board did not read. The pull-ups are
+    /// on the controller's rail, and a read on such a bus can block for 50 ms.
+    BusLow,
+    Failed,
+    NoReport,
+    Report(gt911::TouchSample),
+}
+
+/// Turns the reads of a controller that has started into poll results, and tells
+/// when the controller is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunningTouch {
+    extent: TouchExtent,
+    failures: u8,
+    /// The track ID of the finger on the glass.
+    track: Option<u8>,
+}
+
+impl RunningTouch {
+    /// Also returns the result to report before the first read. That result is a
+    /// lift, because a restarted controller never reports the lift of a finger that
+    /// was down when it stopped. The failed reads before a restart have canceled
+    /// that finger's gesture, so the lift cannot be a tap.
+    pub const fn start(extent: TouchExtent) -> (Self, TouchPollResult) {
+        let running = Self {
+            extent,
+            failures: 0,
+            track: None,
+        };
+        let lift = TouchPollResult::Sample(TouchSample {
+            count: 0,
+            raw_point: None,
+            home_key: false,
+        });
+        (running, lift)
+    }
+
+    pub fn result(&mut self, read: TouchRead) -> TouchPollResult {
+        let result = match read {
+            TouchRead::BusLow => {
+                self.failures = LOST_AFTER;
+                return TouchPollResult::TransportError;
+            }
+            TouchRead::Failed => None,
+            TouchRead::NoReport => Some(TouchPollResult::NoReport),
+            TouchRead::Report(report) => self.sample(report).map(TouchPollResult::Sample),
+        };
+        self.failures = match result {
+            Some(_) => 0,
+            None => self.failures.saturating_add(1),
+        };
+        result.unwrap_or(TouchPollResult::TransportError)
+    }
+
+    /// Whether the caller has to start the controller again.
+    pub const fn is_lost(&self) -> bool {
+        self.failures >= LOST_AFTER
+    }
+
+    /// `None` for a report that the controller cannot mean.
+    fn sample(&mut self, report: gt911::TouchSample) -> Option<TouchSample> {
+        if report.count > MAX_CONTACTS {
+            return None;
+        }
+        let raw_point = match report.raw_point {
+            Some(raw) => Some(sensor_point(self.extent, raw)?),
+            None => None,
+        };
+        // A new track ID without a lift means that one finger left and another
+        // landed between two reads. The two points are not one swipe, so the
+        // recognizer gets them as two contacts.
+        let changed = matches!((self.track, report.track_id), (Some(old), Some(new)) if old != new);
+        self.track = report.track_id;
+        Some(TouchSample {
+            count: if changed {
+                report.count.max(2)
+            } else {
+                report.count
+            },
+            raw_point,
+            home_key: false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,10 +358,13 @@ mod tests {
             }
         }
         // The controller can report its extent itself, which is one past the end.
-        assert_eq!(
-            map_touch_point(PortraitButtonsLeft, TouchPoint::new(480, 800)),
-            TouchPoint::new(479, 0)
-        );
+        for orientation in ORIENTATIONS {
+            assert_eq!(
+                map_touch_point(orientation, TouchPoint::new(480, 800)),
+                map_touch_point(orientation, TouchPoint::new(479, 799)),
+                "{orientation:?}"
+            );
+        }
     }
 
     fn list_row(row: u8) -> UiAction {
@@ -420,6 +533,183 @@ mod tests {
             bring_up.poll(now + RETRY_AFTER_MS),
             Some(TouchStep::PowerOn)
         );
+    }
+
+    fn report(count: u8, track_id: u8, x: u16, y: u16) -> TouchRead {
+        let raw = (count > 0).then_some(gt911::TouchPoint { x, y });
+        TouchRead::Report(gt911::TouchSample {
+            count,
+            track_id: raw.map(|_| track_id),
+            home_key: false,
+            point: raw,
+            raw_point: raw,
+        })
+    }
+
+    fn contact(count: u8, x: u16, y: u16) -> TouchPollResult {
+        TouchPollResult::Sample(TouchSample {
+            count,
+            raw_point: Some(TouchPoint::new(x, y)),
+            home_key: false,
+        })
+    }
+
+    /// The list screen with a recognizer that gets each poll result the way the
+    /// input task hands it on, 15 ms apart.
+    struct Screen {
+        store: TouchFrameStore,
+        controller: TouchPollController,
+        now_ms: u32,
+    }
+
+    impl Screen {
+        const HOLD: DisplayOrientation = DisplayOrientation::PortraitButtonsLeft;
+
+        fn new() -> Self {
+            let mut store = TouchFrameStore::new();
+            store.publish(&list_map(Self::HOLD));
+            Self {
+                store,
+                controller: TouchPollController::new(),
+                now_ms: 0,
+            }
+        }
+
+        fn poll(&mut self, result: TouchPollResult) -> Option<UiAction> {
+            self.now_ms += 15;
+            let meta = self.store.meta();
+            let outcome = match result {
+                TouchPollResult::Unavailable => return None,
+                TouchPollResult::TransportError => {
+                    self.controller.on_transport_error(meta, meta);
+                    return None;
+                }
+                TouchPollResult::NoReport => self.controller.on_no_report(self.now_ms, meta, meta),
+                TouchPollResult::Sample(sample) if sample.count > 1 => {
+                    self.controller.on_multi_contact(self.now_ms)
+                }
+                TouchPollResult::Sample(sample) => self.controller.on_sample(
+                    sample.raw_point,
+                    self.now_ms,
+                    meta,
+                    meta,
+                    |map| self.store.snapshot(map),
+                    map_touch_point,
+                ),
+            };
+            outcome.action.map(|(action, _)| action)
+        }
+
+        /// What a finger that lands on row 0 and lifts does.
+        fn tap_row(&mut self, running: &mut RunningTouch) -> Option<UiAction> {
+            let raw = finger_on(Self::HOLD, 240, 96);
+            assert_eq!(self.poll(running.result(report(1, 0, raw.x, raw.y))), None);
+            self.poll(running.result(report(0, 0, 0, 0)))
+        }
+    }
+
+    #[test]
+    fn the_first_tap_after_a_restart_in_mid_contact_works() {
+        for lost_by in [TouchRead::Failed, TouchRead::BusLow] {
+            let mut screen = Screen::new();
+            let (mut running, first) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+            assert_eq!(screen.poll(first), None);
+            assert_eq!(screen.poll(running.result(report(1, 0, 240, 700))), None);
+            while !running.is_lost() {
+                assert_eq!(screen.poll(running.result(lost_by)), None);
+            }
+            assert!(screen.controller.is_stale());
+
+            let (mut running, first) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+            assert_eq!(screen.poll(first), None);
+            assert_eq!(screen.tap_row(&mut running), Some(list_row(0)));
+        }
+    }
+
+    #[test]
+    fn a_low_bus_loses_the_controller_at_once_and_failures_after_ten() {
+        let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+        for good in [TouchRead::NoReport, report(0, 0, 0, 0)] {
+            for _ in 1..LOST_AFTER {
+                assert_eq!(
+                    running.result(TouchRead::Failed),
+                    TouchPollResult::TransportError
+                );
+                assert!(!running.is_lost());
+            }
+            // One read that works starts the count again.
+            assert_ne!(running.result(good), TouchPollResult::TransportError);
+        }
+        for _ in 0..LOST_AFTER {
+            assert!(!running.is_lost());
+            running.result(TouchRead::Failed);
+        }
+        assert!(running.is_lost());
+
+        let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+        assert_eq!(
+            running.result(TouchRead::BusLow),
+            TouchPollResult::TransportError
+        );
+        assert!(running.is_lost());
+    }
+
+    #[test]
+    fn reports_that_no_finger_makes_are_failed_reads() {
+        let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+        // The extent is legal, and a little more is still a finger at the edge.
+        for (x, y) in [(480, 800), (540, 900)] {
+            assert_eq!(running.result(report(1, 0, x, y)), contact(1, x, y));
+        }
+        assert_eq!(running.result(report(5, 0, 1, 2)), contact(5, 1, 2));
+        for (failures, wild) in (1..).zip([
+            report(1, 0, 541, 2),
+            report(1, 0, 1, 901),
+            report(1, 0, 0xFFFF, 0xFFFF),
+            report(6, 0, 1, 2),
+        ]) {
+            assert_eq!(running.result(wild), TouchPollResult::TransportError);
+            assert_eq!(running.failures, failures);
+        }
+    }
+
+    #[test]
+    fn a_controller_with_another_range_is_scaled_to_the_sensor() {
+        let (mut running, _) = RunningTouch::start(TouchExtent { x: 1024, y: 600 });
+        for (raw, scaled) in [
+            ((0, 0), (0, 0)),
+            ((512, 300), (240, 400)),
+            ((1023, 599), (479, 799)),
+            ((1100, 650), (479, 799)),
+        ] {
+            assert_eq!(
+                running.result(report(1, 0, raw.0, raw.1)),
+                contact(1, scaled.0, scaled.1)
+            );
+        }
+        assert_eq!(
+            running.result(report(1, 0, 0, 676)),
+            TouchPollResult::TransportError
+        );
+    }
+
+    /// One finger lifts at the left and another lands at the right before the next
+    /// read, so the count stays at one.
+    #[test]
+    fn a_change_of_finger_between_two_reads_is_not_a_swipe() {
+        for (second_track, swipes) in [(0, true), (1, false)] {
+            let mut screen = Screen::new();
+            let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
+            assert_eq!(screen.poll(running.result(report(1, 0, 60, 400))), None);
+            for _ in 0..2 {
+                let read = report(1, second_track, 420, 400);
+                assert_eq!(screen.poll(running.result(read)), None);
+            }
+            let action = screen.poll(running.result(report(0, 0, 0, 0)));
+            assert_eq!(action.is_some(), swipes, "{action:?}");
+            // The lift clears the track, so any finger can tap next.
+            assert_eq!(screen.tap_row(&mut running), Some(list_row(0)));
+        }
     }
 
     #[test]
