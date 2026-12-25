@@ -31,6 +31,9 @@ use embassy_sync::signal::Signal;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchPollOutcome {
     pub action: Option<(UiAction, u32)>,
+    /// The gesture that the recognizer reported. Boards only log it, and the
+    /// firmware acts on `action`.
+    pub gesture: Option<GestureEvent>,
     pub edge_slide: Option<EdgeSlideEvent>,
     pub record_physical_activity: bool,
     pub activity_view: Option<AppView>,
@@ -39,6 +42,7 @@ pub struct TouchPollOutcome {
 impl TouchPollOutcome {
     pub const NONE: Self = Self {
         action: None,
+        gesture: None,
         edge_slide: None,
         record_physical_activity: false,
         activity_view: None,
@@ -383,6 +387,7 @@ impl TouchPollController {
                     });
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -398,6 +403,7 @@ impl TouchPollController {
                 });
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -410,6 +416,7 @@ impl TouchPollController {
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                gesture: Some(ev),
                 edge_slide,
                 record_physical_activity: false,
                 activity_view: (action.is_some() || edge_slide.is_some())
@@ -433,6 +440,7 @@ impl TouchPollController {
                 let edge_slide = self.enter_inactive_hold();
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -466,6 +474,7 @@ impl TouchPollController {
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                gesture: filtered,
                 edge_slide,
                 record_physical_activity: false,
                 activity_view: (action.is_some() || edge_slide.is_some()).then_some(view),
@@ -495,6 +504,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -505,6 +515,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -514,6 +525,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -546,6 +558,7 @@ impl TouchPollController {
             .map(|act| (act, snap_meta.action_epoch));
         TouchPollOutcome {
             action,
+            gesture: ev,
             edge_slide,
             record_physical_activity: true,
             activity_view: self.recognizer.is_active().then_some(self.active_map.view),
@@ -573,6 +586,7 @@ impl TouchPollController {
                 let edge_slide = self.enter_inactive_hold();
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -599,6 +613,7 @@ impl TouchPollController {
                             .map(|act| (act, post_meta.action_epoch));
                         return TouchPollOutcome {
                             action,
+                            gesture: Some(ev),
                             edge_slide,
                             record_physical_activity: false,
                             activity_view: (action.is_some() || edge_slide.is_some())
@@ -614,6 +629,7 @@ impl TouchPollController {
                             .map(|act| (act, post_meta.action_epoch));
                         return TouchPollOutcome {
                             action,
+                            gesture: Some(ev),
                             edge_slide: None,
                             record_physical_activity: false,
                             activity_view: action.map(|_| self.active_map.view),
@@ -717,6 +733,7 @@ impl TouchPollController {
         let edge_slide = self.enter_inactive_hold();
         TouchPollOutcome {
             action: None,
+            gesture: None,
             edge_slide,
             record_physical_activity: was_idle,
             activity_view: None,
@@ -754,6 +771,23 @@ mod tests {
         };
         map.push(target);
         map
+    }
+
+    /// A tap at the one point that these tests press.
+    fn tapped(id: u32, frame_epoch: u32) -> Option<GestureEvent> {
+        let point = TouchPoint::new(50, 50);
+        Some(GestureEvent::Tap {
+            contact: ContactIdentity { id, frame_epoch },
+            start: point,
+            end: point,
+        })
+    }
+
+    fn stationary_timeout(id: u32, frame_epoch: u32) -> Option<GestureEvent> {
+        Some(GestureEvent::Canceled {
+            contact: ContactIdentity { id, frame_epoch },
+            reason: CancelReason::StationaryTimeout,
+        })
     }
 
     fn identity_map(_ori: DisplayOrientation, raw: TouchPoint) -> TouchPoint {
@@ -876,6 +910,7 @@ mod tests {
             out,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: Some(AppView::Reading),
@@ -928,6 +963,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                gesture: tapped(2, meta2.epoch),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -971,7 +1007,13 @@ mod tests {
         // 8s without fresh GT911 report clears contact_veto while suppressing release until lift.
         assert_eq!(ctrl.on_no_report(9_099, meta, meta), TouchPollOutcome::NONE);
         assert!(ctrl.contact_veto());
-        assert_eq!(ctrl.on_no_report(9_100, meta, meta), TouchPollOutcome::NONE);
+        assert_eq!(
+            ctrl.on_no_report(9_100, meta, meta),
+            TouchPollOutcome {
+                gesture: stationary_timeout(1, meta.epoch),
+                ..TouchPollOutcome::NONE
+            }
+        );
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
@@ -1006,6 +1048,7 @@ mod tests {
             down,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1089,6 +1132,7 @@ mod tests {
                 down,
                 TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide: None,
                     record_physical_activity: true,
                     activity_view: None,
@@ -1252,7 +1296,13 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        assert_eq!(timed_out, TouchPollOutcome::NONE);
+        assert_eq!(
+            timed_out,
+            TouchPollOutcome {
+                gesture: stationary_timeout(1, meta.epoch),
+                ..TouchPollOutcome::NONE
+            }
+        );
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
@@ -1287,6 +1337,14 @@ mod tests {
             held,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Back), meta.epoch)),
+                gesture: Some(GestureEvent::LongPress {
+                    contact: ContactIdentity {
+                        id: 2,
+                        frame_epoch: meta.epoch,
+                    },
+                    start: TouchPoint::new(50, 50),
+                    current: TouchPoint::new(51, 50),
+                }),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -1372,6 +1430,7 @@ mod tests {
             skewed,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1431,6 +1490,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                gesture: tapped(2, meta2.epoch),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -1532,6 +1592,7 @@ mod tests {
             down_stale,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1957,6 +2018,7 @@ mod tests {
             sim_down,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
