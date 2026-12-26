@@ -9,7 +9,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
 use fw_common::board::TouchPollResult;
-use fw_common::touch_input::TouchPollController;
+use fw_common::touch_input::{TouchPollController, TouchPollOutcome};
 use hal_ext::gt911::{HomeKeyEvent, HomeKeyTracker};
 use static_cell::ConstStaticCell;
 
@@ -466,11 +466,20 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
-                            bench_log!("s3-touch: action={:?} epoch={}", action, frame_epoch);
                             emit_touch_action(touch_view, action, frame_epoch);
+                            if !board::LOGS_GESTURES {
+                                bench_log!("s3-touch: action={:?} epoch={}", action, frame_epoch);
+                            }
                         }
                     }
                 }
+                // A print can block, so the action goes first.
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
             }
             TouchPollResult::NoReport => {
                 let home_resolved = board::HAS_HOME_KEY
@@ -506,13 +515,31 @@ pub async fn run(hw: InputHardware) {
                             publish_edge_slide(touch_ctrl.cancel_for_physical_input(false, now_ms));
                             fw_common::set_touch_contact_veto(touch_ctrl.contact_veto());
                         } else {
-                            bench_log!("s3-touch: hold action={:?} epoch={}", action, frame_epoch);
                             emit_touch_action(touch_ctrl.active_view(), action, frame_epoch);
+                            if !board::LOGS_GESTURES {
+                                bench_log!(
+                                    "s3-touch: hold action={:?} epoch={}",
+                                    action,
+                                    frame_epoch
+                                );
+                            }
                         }
                     }
                 }
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &outcome,
+                );
             }
             TouchPollResult::TransportError => {
+                runtime.log_touch(
+                    post_phys_ctx.view,
+                    post_phys_ctx.orientation,
+                    poll_res,
+                    &TouchPollOutcome::NONE,
+                );
                 publish_edge_slide(touch_ctrl.on_transport_error(pre_meta, post_meta));
                 let home_resolved =
                     board::HAS_HOME_KEY && home_key.tick(now_ms) == HomeKeyEvent::SingleTap;
@@ -544,6 +571,7 @@ pub async fn run(hw: InputHardware) {
             if runtime.any_nav_raw_pressed() {
                 fw_common::note_physical_input_activity(phys_ctx.view);
             }
+            runtime.pause_touch();
             SLEEP_INPUT_FENCE_ACKS.send(()).await;
             fenced = true;
         }

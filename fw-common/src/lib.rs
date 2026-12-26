@@ -36,6 +36,8 @@ pub mod sleep_run;
 pub mod stage;
 pub mod sticky_sleep;
 #[cfg(feature = "touch-ui")]
+pub mod sticky_touch;
+#[cfg(feature = "touch-ui")]
 pub mod touch_frame;
 #[cfg(feature = "touch-ui")]
 pub mod touch_input;

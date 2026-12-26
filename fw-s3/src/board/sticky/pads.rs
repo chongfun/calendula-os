@@ -18,7 +18,7 @@ use core::convert::Infallible;
 
 use embedded_hal::digital::{ErrorType, OutputPin};
 use esp_hal::gpio::Pin as _;
-use esp_hal::peripherals::{GPIO, GPIO8, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
+use esp_hal::peripherals::{GPIO, GPIO41, GPIO42, GPIO8, IO_MUX, LPWR, RTC_IO, USB_DEVICE};
 use fw_common::pad::{PadLevel, ReconciledOutput};
 #[cfg(feature = "bench-selftest")]
 use fw_common::sticky_sleep::held_pads;
@@ -29,11 +29,13 @@ use super::{
     EPD_MISO_PIN, EPD_MOSI_PIN, EPD_POWER_PIN, EPD_RST_PIN, EPD_SCLK_PIN, EXTERNAL_POWER_PIN,
     I2C_SCL_PIN, I2C_SDA_PIN, KEY_DOWN_PIN, KEY_OK_PIN, KEY_UP_PIN, MIC_CLOCK_PIN, MIC_DATA_PIN,
     MIC_POWER_PIN, POWER_HOLD_PIN, POWER_LOCK_PIN, SD_CS_PIN, SD_DETECT_PIN, SD_POWER_PIN,
-    SENSOR_INT_PIN, TOUCH_POWER_PIN, TOUCH_RST_PIN, UART0_RX_PIN, UART0_TX_PIN,
+    SENSOR_INT_PIN, TOUCH_INT_PIN, TOUCH_POWER_PIN, TOUCH_RST_PIN, TOUCH_SCL_PIN, TOUCH_SDA_PIN,
+    UART0_RX_PIN, UART0_TX_PIN,
 };
 
 /// Every pad driven for the whole run, in the order it is set up. The hold comes
-/// before the lock, which would switch the board off if it rose first.
+/// before the lock, which would switch the board off if it rose first. [`TouchLines`]
+/// and [`CardSelect`] change their pads later, and the others keep these levels.
 const BOOT_PADS: [(u8, PadLevel); 11] = [
     (POWER_HOLD_PIN, PadLevel::High),
     (POWER_LOCK_PIN, PadLevel::High),
@@ -42,7 +44,8 @@ const BOOT_PADS: [(u8, PadLevel); 11] = [
     // An unpowered card would load the bus it shares with the panel.
     (SD_POWER_PIN, PadLevel::High),
     (EPD_POWER_PIN, PadLevel::High),
-    // Reset low with the rail off, so the pad does not feed the controller.
+    // Reset low with the rail off, so the pad does not feed the controller. The
+    // input task turns the rail on.
     (TOUCH_RST_PIN, PadLevel::Low),
     (TOUCH_POWER_PIN, PadLevel::Low),
     (MIC_POWER_PIN, PadLevel::Low),
@@ -136,8 +139,8 @@ fn sleep_levels() -> impl Iterator<Item = (u8, PadLevel)> {
         })
 }
 
-/// Set every pad up for deep sleep and hold it. This cuts the panel and card
-/// rails, so nothing may use the bus again before the chip resets. The latch is
+/// Set every pad up for deep sleep and hold it. This cuts the panel, card and touch
+/// rails, so nothing may use their buses again before the chip resets. The latch is
 /// high already, and driving it high again changes nothing on the pad.
 pub fn hold_for_deep_sleep() {
     for (gpio, sleep) in SLEEP_PADS {
@@ -214,7 +217,10 @@ pub fn boot_was_clean(slept: bool) -> bool {
     let held = held_pads();
     let from_sleep =
         boot.autohold && boot.rtc_held == held.rtc && boot.digital_held == held.digital;
-    boot.wrong == 0 && wrong_levels(BOOT_PADS.into_iter()) == 0 && (!slept || from_sleep)
+    let fixed = BOOT_PADS
+        .into_iter()
+        .filter(|&(gpio, _)| gpio != TOUCH_RST_PIN && gpio != TOUCH_POWER_PIN);
+    boot.wrong == 0 && wrong_levels(fixed) == 0 && (!slept || from_sleep)
 }
 
 /// Log what the latch, the rails and the charger enable read right now.
@@ -386,6 +392,43 @@ impl CardSelect {
     }
 }
 
+/// The touch controller's reset line and rail. [`reconcile`] has both pads driven
+/// low already, and `Output::new` would let them float for a moment, so this only
+/// changes their levels.
+pub struct TouchLines {
+    rst: GPIO41<'static>,
+    power: GPIO42<'static>,
+}
+
+impl TouchLines {
+    pub fn new(rst: GPIO41<'static>, power: GPIO42<'static>) -> Self {
+        assert_eq!(rst.number(), TOUCH_RST_PIN);
+        assert_eq!(power.number(), TOUCH_POWER_PIN);
+        Self { rst, power }
+    }
+
+    /// The reset line is active low.
+    pub fn set_reset(&mut self, high: bool) {
+        BootPad(self.rst.number()).set_level(high);
+    }
+
+    pub fn set_power(&mut self, on: bool) {
+        BootPad(self.power.number()).set_level(on);
+    }
+}
+
+/// What the chip read on GPIO3 as it came out of the last reset. The strap
+/// register has GPIO3 in bit 5.
+pub fn gpio3_strapped_high() -> bool {
+    GPIO::regs().strap().read().bits() & (1 << 5) != 0
+}
+
+/// Whether a line of the idle touch bus reads low. Its pull-ups are on the touch
+/// rail, so a controller without power pulls both lines down.
+pub fn touch_bus_is_low() -> bool {
+    !pad_reads_high(TOUCH_SCL_PIN) || !pad_reads_high(TOUCH_SDA_PIN)
+}
+
 fn set_hold(gpio: u8, held: bool) {
     let rtc = LPWR::regs();
     let change = |bits: u32, bit: u32| if held { bits | bit } else { bits & !bit };
@@ -441,7 +484,14 @@ const _: () = {
         low
     ));
     assert!(sleeps(
-        &[EPD_MISO_PIN, EPD_BUSY_PIN, CHARGE_STATE_PIN],
+        &[
+            EPD_MISO_PIN,
+            EPD_BUSY_PIN,
+            CHARGE_STATE_PIN,
+            TOUCH_SCL_PIN,
+            TOUCH_SDA_PIN,
+            TOUCH_INT_PIN
+        ],
         PadSleep::Off
     ));
     assert!(sleeps(&[KEY_OK_PIN], PadSleep::WakeKey));

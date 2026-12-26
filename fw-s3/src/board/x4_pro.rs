@@ -3,7 +3,7 @@
 
 use app_core::buttons::PowerEdge;
 use app_core::touch::TouchPoint;
-use app_core::{Button, DisplayCommand, DisplayOrientation, UiInputModel};
+use app_core::{AppView, Button, DisplayCommand, DisplayOrientation, UiInputModel};
 use display::epd::probe::X4ControllerVariant;
 use display::epd::{ssd1677, uc8179, uc8279_x4, RefreshMode};
 use display::fb::Framebuffer;
@@ -28,6 +28,7 @@ use fw_common::board::{
     BoardCapabilities, DigitalButton, PhysicalPoll, QuarterDbm, TouchPollResult, TouchSample,
 };
 use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity, ReconciledOutput};
+use fw_common::TouchPollOutcome;
 use hal_ext::cw2017::{Cw2017, X4_PRO_BATINFO};
 use hal_ext::gt911::{self, Gt911, TouchTransform};
 use static_cell::{ConstStaticCell, StaticCell};
@@ -65,6 +66,7 @@ pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 
 /// Whether X4 Pro has a capacitive Home key.
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+pub const LOGS_GESTURES: bool = false;
 
 /// Optional Wi-Fi max TX power cap (`None` = radio default).
 pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
@@ -848,6 +850,20 @@ impl InputRuntime {
             }
             TouchPollResult::Unavailable
         }
+    }
+
+    /// The Sticky pauses touch here before it cuts the rail. This board keeps
+    /// polling until the chip sleeps.
+    pub fn pause_touch(&mut self) {}
+
+    /// Only the Sticky logs its touches.
+    pub fn log_touch(
+        &mut self,
+        _view: AppView,
+        _orientation: DisplayOrientation,
+        _result: TouchPollResult,
+        _outcome: &TouchPollOutcome,
+    ) {
     }
 
     pub async fn poll_clock(&mut self) {

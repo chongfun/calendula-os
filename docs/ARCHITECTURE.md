@@ -65,6 +65,7 @@ flowchart TD
 
     app_task -.-> fw_common
     fw_common -.-> app_core
+    fw_common -.-> hal_ext
     display_task -.-> app_core
     display_task -.-> fw_common
     display_task -.-> display_crate
@@ -846,8 +847,9 @@ output as it is. This comes from Seeed's schematic. Nobody has run the board on
 battery with this firmware yet.
 
 `board::early_boot` drives the hold, then the lock. After them it sets every rail,
-the charger enable, and the unused microphone, buzzer and touch pads to a fixed
-level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`).
+the charger enable, the touch reset, and the unused microphone and buzzer pads to a
+level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`). The touch rail starts off,
+and the input task turns it on later.
 
 An earlier run can leave those pads held, and a held pad ignores its driver.
 `Output::new` in esp-hal lifts a hold while the driver is still off, so
@@ -857,8 +859,83 @@ checks this on every power-on. It holds the pads, resets once, and logs what the
 next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
-faces, and logs over UART0 because its USB port is a UART bridge. There is no
-touch.
+faces, and logs over UART0 because its USB port is a UART bridge.
+
+### The Sticky's touch controller
+
+The GT911 has I2C0 to itself (GPIO2, GPIO3), away from the gauge, clock and
+SHT40 on I2C1. It also has its own rail (GPIO42), reset (GPIO41) and interrupt
+line (GPIO21). `sticky::touch` owns all of it inside the input task.
+
+The controller needs about half a second of waits to start.
+`fw_common::sticky_touch::TouchBringUp` hands out those steps one at a time as
+the input task polls, so the keys work meanwhile. The interrupt line's level as
+reset rises picks the I2C address, 0x5D or 0x14. The firmware then looks at both.
+It logs the address, the product ID, the firmware version and the coordinate
+range from the chip. If three resets find no controller, the board cuts the rail,
+logs that only the keys work, and tries again every 30 seconds. A chip with
+another product ID than "911", which Seeed's firmware also requires, counts as no
+controller. The firmware clears the status register of the chip that it found,
+because a frame from before the reset would read as a finger.
+
+`RunningTouch` in the same module decides what each read of a running controller
+means. The input task restarts the controller from a cold rail after ten failed
+reads in a row, or at once when a line of the idle bus is low. The bus pull-ups
+are on the touch rail, so a low line means that the rail is off, and each read on
+such a bus could block the processor for 50 ms while esp-hal tries to free it. A
+restarted controller never reports the lift of a finger that was down before, so
+the first result after a start is a lift, which frees the recognizer for the next
+tap.
+
+`poll_touch` keeps the four results of the shared `TouchPollResult` apart. A poll
+with no new report is `NoReport`, an explicit report of zero contacts is a
+`Sample` without a point. A bus error, an impossible contact count or a point far
+outside the coordinate range is `TransportError`, which cancels the contact. A
+report with a new track ID but no lift between counts as two contacts, because one
+finger left and another landed between two reads. While the controller starts, the
+result is `Unavailable`. Gestures, hit maps and the sleep veto are the shared
+ones that the X4 Pro uses.
+
+A contact on the glass vetoes the idle sleep, on this board and on the X4 Pro.
+`TouchPollController` ends that veto after 8 seconds without a move of more than
+the tap drift, and after a minute even if the contact keeps moving. Reports of
+several contacts never count as moves. The finger then stays suppressed until it
+lifts. A reader face down in a bag therefore still goes to sleep.
+
+`fw_common::sticky_touch::map_touch_point` turns a raw point into what the reader
+sees, and its host tests compare that with the display's own `FbFrame` maps for
+every point in all four orientations. On this board raw X runs along the short
+side and raw Y along the long side:
+
+| | From raw (480 x 800) |
+|---|---|
+| Panel buffer | `x = raw_y`, `y = 479 - raw_x` |
+| `LandscapeButtonsBottom` | `x = raw_y`, `y = raw_x` |
+| `LandscapeButtonsTop` | `x = 799 - raw_y`, `y = 479 - raw_x` |
+| Both portrait holds | `x = raw_x`, `y = 799 - raw_y` |
+
+Settings cannot select `PortraitButtonsRight`, which draws through the same frame
+as `PortraitButtonsLeft`. On a unit with the SSD2677 panel the table is right only
+if `ssd2677::fill_chunk` puts the buffer the same way up as the SSD1677 path does,
+and no such unit has run this firmware.
+
+A controller that reports another range has its points scaled to 480 x 800 first,
+and the log warns about the range. The mapping comes from two other Sticky drivers
+and from this board's own write direction. The owner checked it by hand on a
+release build of b674ec26, in `PortraitButtonsLeft` on USB power. The four corners,
+the edge midpoints, four swipes, the footer, Back, a list row, page turns by tap
+and swipe, and a center tap all did the right thing, without an error or a contact
+that nobody made. Both landscape holds rest on host tests, and nobody has tried
+touch on battery.
+
+A `serial-log` build writes `s3-touch:` lines after it has sent the action, since
+a print blocks. A contact gets one line when it starts and one for its gesture
+with the action. It gets a last line when the controller reports the lift, or when
+a failed read cancels it. A second finger also gets a line. The X4 Pro only logs
+the actions.
+
+GPIO3 is also a strap. The chip reads it at a reset only when the
+`STRAP_JTAG_SEL` fuse is set. The boot log prints the fuse and the level it read.
 
 ### How the S3 boards enter deep sleep
 
@@ -888,14 +965,16 @@ inside `sleep_deep`, when the rails are off already. From there it sleeps or
 panics, and the panic handler resets into `pads::reconcile`, which turns the rails
 on again. After the request, `sticky::pads` walks
 `fw_common::sticky_sleep::SLEEP_PADS`, which lists what every pad does during
-sleep and why. The two latch pads stay high and held. The panel and card rails go
-off, and every line to a part without power is low or not driven. The card detect
-pad is off too, because a card holds it at ground and the only pull-up is the
+sleep and why. The two latch pads stay high and held. The panel, card and touch
+rails go off, and every line to a part without power is low or not driven. The card
+detect pad is off too, because a card holds it at ground and the only pull-up is the
 chip's own. The charger stays enabled.
 
 The X4 Pro sets its panel holds in `arm_sleep_holds`, when a sleep can still be
-canceled. Nothing happens there on the Sticky, so a canceled sleep finds both
-rails on and the card still identified.
+canceled. Nothing happens there on the Sticky, so a canceled sleep finds its
+rails on and the card still identified. The input task stops using the touch bus
+as it answers the last fence before sleep (`pause_touch`), and carries on when it
+gets the wake key back.
 
 The digital pads (GPIO22 and up) only keep their holds through deep sleep with
 `dg_pad_autohold_en` set. With it, esp-hal also turns off the digital pads that
@@ -906,7 +985,8 @@ because the compiler inlines it. `tools/sleep_entry.py` checks both in every ima
 that `tools/check.sh s3-stack-frames` builds or `tools/build-release.sh` packages.
 
 A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
-card is identified again, and the panel starts with an init and a full waveform.
+card is identified again, the panel starts with an init and a full waveform, and
+the touch controller starts from a cold rail.
 
 Stock firmware cannot use the card or the panel while their pads are held. Only
 the last step before sleep sets those holds, and a wake boots Calendula, which
@@ -3128,6 +3208,7 @@ storage::book_images    the book's image index on the card, probing, the chapter
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
 fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
+fw_common::sticky_touch    the reTerminal Sticky's touch mapping and the start steps of its GT911 (host-tested)
 fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)
 storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
@@ -3142,7 +3223,7 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::board::sticky       reTerminal Sticky pin map, power latch, pad holds and deep sleep, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch, pad holds and deep sleep, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it, GT911 touch on I2C0
 fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)

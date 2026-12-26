@@ -29,6 +29,8 @@ pub struct SleepBoot {
     pub psram_ok: bool,
     /// Whether the first refresh this boot tried ran, and as a full one.
     pub first_refresh_ok: bool,
+    /// Whether the touch controller answered.
+    pub touch_ok: bool,
 }
 
 /// Why a run failed.
@@ -44,6 +46,7 @@ pub enum SleepFault {
     Holds,
     Psram,
     FirstRefresh,
+    Touch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +89,7 @@ impl SleepRun {
                 SleepFault::Holds => (7, 0),
                 SleepFault::Psram => (8, 0),
                 SleepFault::FirstRefresh => (9, 0),
+                SleepFault::Touch => (10, 0),
             },
         };
         TAG | u32::from_be_bytes([0, verdict, detail, self.cycle])
@@ -108,6 +112,7 @@ impl SleepRun {
             7 => SleepVerdict::Failed(SleepFault::Holds),
             8 => SleepVerdict::Failed(SleepFault::Psram),
             9 => SleepVerdict::Failed(SleepFault::FirstRefresh),
+            10 => SleepVerdict::Failed(SleepFault::Touch),
             _ => return None,
         };
         Some(Self { cycle, verdict })
@@ -136,6 +141,7 @@ pub fn judge(last: u32, boot: &SleepBoot, cycles: u8) -> SleepRun {
         _ if !boot.holds_ok => Some(SleepFault::Holds),
         _ if !boot.psram_ok => Some(SleepFault::Psram),
         _ if !boot.first_refresh_ok => Some(SleepFault::FirstRefresh),
+        _ if !boot.touch_ok => Some(SleepFault::Touch),
         _ => None,
     };
     let verdict = match fault {
@@ -164,6 +170,7 @@ mod tests {
         holds_ok: true,
         psram_ok: true,
         first_refresh_ok: true,
+        touch_ok: true,
     };
     /// A first boot has no sleep to check.
     const FIRST: SleepBoot = SleepBoot {
@@ -246,6 +253,13 @@ mod tests {
                     ..WAKE
                 },
             ),
+            (
+                SleepFault::Touch,
+                SleepBoot {
+                    touch_ok: false,
+                    ..WAKE
+                },
+            ),
         ];
         for (fault, boot) in bad {
             assert_eq!(after(&[WAKE, boot]), run(2, Failed(fault)), "{fault:?}");
@@ -309,6 +323,7 @@ mod tests {
             Failed(SleepFault::Holds),
             Failed(SleepFault::Psram),
             Failed(SleepFault::FirstRefresh),
+            Failed(SleepFault::Touch),
         ];
         for verdict in verdicts {
             let state = run(9, verdict);

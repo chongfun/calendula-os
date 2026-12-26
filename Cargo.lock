@@ -1218,14 +1218,17 @@ version = "0.1.0"
 dependencies = [
  "app-core",
  "critical-section",
+ "display",
  "embassy-futures",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
  "embedded-hal 1.0.0",
+ "hal-ext",
  "heapless 0.9.3",
  "portable-atomic",
  "proto",
+ "ui",
  "upload-store",
 ]
 

@@ -115,7 +115,7 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 7] = [
+const SCENARIOS: [&str; 8] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
@@ -123,6 +123,7 @@ const SCENARIOS: [&str; 7] = [
     "sleep-sync",
     "panel-refresh",
     "deep-sleep",
+    "touch-report",
 ];
 
 fn set_scenario(name: &str) {
@@ -348,6 +349,15 @@ static PANEL_TIMING: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 /// Called by a board that has timed its panel for `panel-refresh`.
 pub fn note_panel_timing(ok: bool) {
     PANEL_TIMING.signal(ok);
+}
+
+/// Whether the board's touch controller came back from every cut of its rail, for
+/// `touch-report`.
+static TOUCH_RAIL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+/// Called by a board that has cycled its touch rail for `touch-report`.
+pub fn note_touch_rail(ok: bool) {
+    TOUCH_RAIL.signal(ok);
 }
 
 /// Called by a board that timed its own card for `storage-cache` and found it
@@ -1748,6 +1758,34 @@ async fn scenario_deep_sleep() -> Result_ {
     "sleep-refused"
 }
 
+/// How long `touch-report` keeps the reader awake for somebody to touch it.
+const TOUCH_REPORT_MS: u64 = 600_000;
+
+/// `touch-report`: the board cycles its touch rail and then logs every report,
+/// even once this has ended. This only keeps the reader awake, so every touch in
+/// the log is a real one.
+async fn scenario_touch_report() -> Result_ {
+    match TOUCH_RAIL
+        .wait()
+        .with_timeout(Duration::from_secs(60))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return "touch-rail-failed",
+        Err(_) => return "touch-rail-timeout",
+    }
+    runtime_log!(
+        "bench-selftest: logging every touch report, awake for {} ms",
+        TOUCH_REPORT_MS
+    );
+    let until = Instant::now() + Duration::from_millis(TOUCH_REPORT_MS);
+    while Instant::now() < until {
+        let _ = note_power_activity(current_view().unwrap_or(AppView::Home));
+        Timer::after_secs(30).await;
+    }
+    DONE
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1799,13 +1837,14 @@ pub async fn run_with_config(
             SLEEP_RUN_OVER.store(true, Ordering::Relaxed);
             result
         }
+        "touch-report" => scenario_touch_report().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report",
                 other
             );
             "unknown-scenario"

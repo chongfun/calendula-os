@@ -42,8 +42,10 @@ pub const SLEEP_PADS: [(u8, PadSleep); 33] = [
     (47, Held(Low)),
     // The card rail. A wake is a fresh boot, so it identifies the card again.
     (10, Held(Low)),
-    // The touch, microphone and buzzer supplies, which are off all the time.
+    // The touch rail. The controller cannot wake the chip, and it needs a full
+    // reset after a sleep anyway.
     (42, Held(Low)),
+    // The microphone and buzzer supplies, which are off all the time.
     (38, Held(Low)),
     (48, Held(Low)),
     // Charge disable. Low keeps the charger working while the reader sleeps.
@@ -57,7 +59,8 @@ pub const SLEEP_PADS: [(u8, PadSleep); 33] = [
     (14, Held(Low)),
     // The card's select. It has a pull-up to the card rail, which is off.
     (8, Held(Low)),
-    // The touch reset and the microphone clock, both to parts without power.
+    // The touch reset, which is high while the reader is awake, and the
+    // microphone clock. Both go to parts without power.
     (41, Held(Low)),
     (19, Held(Low)),
     // Outputs of the card, the panel and the microphone, all without power.

@@ -1,9 +1,8 @@
 //! Seeed reTerminal Sticky (ESP32-S3) board identity, pin map, power latch and
 //! rails, buttons, and the sensor bus. The panel and the card share SPI2 (see
-//! [`media`]).
+//! [`media`]), and the touch controller has I2C0 to itself (see [`touch`]).
 
-use app_core::touch::TouchPoint;
-use app_core::{Button, DisplayOrientation, UiInputModel};
+use app_core::{AppView, Button, DisplayOrientation, UiInputModel};
 use display::epd::sticky::{StickyController, SPI_HZ};
 use embassy_time::block_for;
 use esp_hal::dma::aligned::InternalMemory;
@@ -25,6 +24,8 @@ use fw_common::board::{
     BoardCapabilities, ConfirmPowerButton, ConfirmPowerEvent, DigitalButton, NoFrontlight,
     PhysicalPoll, QuarterDbm, TouchPollResult,
 };
+pub use fw_common::sticky_touch::map_touch_point;
+use fw_common::TouchPollOutcome;
 use hal_ext::bq27220::Bq27220;
 use static_cell::{ConstStaticCell, StaticCell};
 use storage::shared_spi::SlotWatch;
@@ -42,6 +43,9 @@ mod panel_id;
 #[cfg(feature = "bench-selftest")]
 mod sleep_bench;
 mod temperature;
+mod touch;
+#[cfg(feature = "bench-selftest")]
+mod touch_bench;
 
 /// OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes). One
 /// identity covers both panel controllers.
@@ -62,6 +66,8 @@ pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+/// `log_touch` writes each gesture with its action.
+pub const LOGS_GESTURES: bool = true;
 pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
@@ -134,10 +140,18 @@ const I2C_SDA_PIN: u8 = 1;
 /// Interrupt line of the gauge and the motion sensor. Nothing here reads it.
 const SENSOR_INT_PIN: u8 = 7;
 
-// --- Touch, microphone and buzzer, all unused ---
+// --- Touch controller on I2C0 (GT911 0x5D or 0x14) ---
 
+const TOUCH_SCL_PIN: u8 = 2;
+/// GPIO3 is also a strap, which picks the source of the JTAG signals on a chip
+/// whose fuses ask for that.
+const TOUCH_SDA_PIN: u8 = 3;
+const TOUCH_INT_PIN: u8 = 21;
 const TOUCH_RST_PIN: u8 = 41;
 const TOUCH_POWER_PIN: u8 = 42;
+
+// --- Microphone and buzzer, both unused ---
+
 const MIC_CLOCK_PIN: u8 = 19;
 const MIC_DATA_PIN: u8 = 20;
 const MIC_POWER_PIN: u8 = 38;
@@ -203,6 +217,7 @@ pub struct BoardBoot {
     key_ok: Input<'static>,
     panel: Option<PanelPins>,
     sensors: SensorPins,
+    touch: touch::TouchPins,
     card_detect: &'static Input<'static>,
     from_cpu_intr2: FROM_CPU_INTR2<'static>,
     lpwr: LPWR<'static>,
@@ -242,6 +257,14 @@ pub fn early_boot(p: Peripherals) -> (BoardBoot, EarlyPeripherals) {
             sda: p.GPIO1,
             charge_state: p.GPIO40,
             external_power: p.GPIO9,
+        },
+        touch: touch::TouchPins {
+            i2c0: p.I2C0,
+            scl: p.GPIO2,
+            sda: p.GPIO3,
+            int: p.GPIO21,
+            rst: p.GPIO41,
+            power: p.GPIO42,
         },
         card_detect: CARD_DETECT.init(pulled_up(GPIO11::degrade(p.GPIO11), SD_DETECT_PIN)),
         from_cpu_intr2: p.FROM_CPU_INTR2,
@@ -375,6 +398,7 @@ impl BoardBoot {
         let pull_up = InputConfig::default().with_pull(Pull::Up);
         let input = InputHardware {
             i2c,
+            touch: touch::TouchHardware::new(self.touch),
             key_up: self.key_up,
             key_down: self.key_down,
             key_ok: self.key_ok,
@@ -411,7 +435,8 @@ pub struct SleepPrepareError;
 /// refused sleep leaves every rail on. esp-hal arms the key itself inside
 /// `sleep_deep`, after the rails are off. From there it sleeps or panics, and the
 /// panic handler resets into [`pads::reconcile`], which turns the rails on again.
-/// The display task has put the panel to sleep and is parked, so the bus is idle.
+/// The display task has put the panel to sleep and is parked, and the input task has
+/// paused touch, so both buses are idle.
 pub fn prepare_deep_sleep(wake: &mut WakePins) -> Result<(), SleepPrepareError> {
     if let Err(err) = wake
         .ok
@@ -450,6 +475,7 @@ impl PowerPins {
 
 pub struct InputHardware {
     i2c: I2c<'static, Blocking>,
+    touch: touch::TouchHardware,
     key_up: Input<'static>,
     key_down: Input<'static>,
     key_ok: Input<'static>,
@@ -489,8 +515,17 @@ impl InputHardware {
         #[cfg(feature = "bench-selftest")]
         report_sensors(&mut i2c).await;
 
+        #[cfg_attr(not(feature = "bench-selftest"), allow(unused_mut))]
+        let mut touch = self.touch.into_touch();
+        #[cfg(feature = "bench-selftest")]
+        if touch_bench::selected() {
+            let ok = touch_bench::cycle_rail(&mut touch, &mut i2c).await;
+            fw_common::bench_selftest::note_touch_rail(ok);
+        }
+
         let runtime = InputRuntime {
             i2c,
+            touch,
             key_up: self.key_up,
             key_down: self.key_down,
             wake_pins: Some(WakePins { ok: self.key_ok }),
@@ -539,6 +574,7 @@ async fn report_sensors(i2c: &mut I2c<'static, Async>) {
 
 pub struct InputRuntime {
     i2c: I2c<'static, Async>,
+    touch: touch::Touch,
     key_up: Input<'static>,
     key_down: Input<'static>,
     wake_pins: Option<WakePins>,
@@ -569,6 +605,7 @@ impl InputRuntime {
         self.wake_pins = Some(pins);
         // The press that asked for sleep may still be down.
         self.ok = ConfirmPowerButton::new();
+        self.touch.resume();
     }
 
     pub fn poll_buttons(&mut self) -> PhysicalPoll {
@@ -593,9 +630,24 @@ impl InputRuntime {
         app_core::sleep_fence_page_pressed(self.key_up.is_low(), self.key_down.is_low())
     }
 
-    /// The touch rail stays off, so there is no sample to read.
     pub async fn poll_touch(&mut self) -> TouchPollResult {
-        TouchPollResult::Unavailable
+        self.touch.poll().await
+    }
+
+    /// Leaves the touch bus alone from here on, since the rail is about to go.
+    /// [`Self::return_wake_pins`] undoes this when the sleep is canceled.
+    pub fn pause_touch(&mut self) {
+        self.touch.pause();
+    }
+
+    pub fn log_touch(
+        &mut self,
+        view: AppView,
+        orientation: DisplayOrientation,
+        result: TouchPollResult,
+        outcome: &TouchPollOutcome,
+    ) {
+        self.touch.log(view, orientation, result, outcome);
     }
 
     pub async fn poll_clock(&mut self) {
@@ -639,11 +691,6 @@ impl InputRuntime {
             .is_none_or(|(_, last_soc)| last_soc.abs_diff(soc) >= 2)
             .then_some((mv, soc))
     }
-}
-
-/// Not reached, since [`InputRuntime::poll_touch`] has no samples to map.
-pub fn map_touch_point(_orientation: DisplayOrientation, raw: TouchPoint) -> TouchPoint {
-    raw
 }
 
 const _: () = assert!(BOARD_IDENTITY.len() <= 32);

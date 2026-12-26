@@ -5,15 +5,20 @@
 use core::sync::atomic::Ordering;
 
 use display::epd::RefreshMode;
+use embassy_time::Duration;
 use esp_hal::rtc_cntl::{reset_reason, wakeup_cause, Rtc, SocResetReason, WakeupSource};
 use esp_hal::system::Cpu;
 use fw_common::bench_selftest::{note_sleep_cycle, SleepCycle};
 use fw_common::sleep_run::{judge, BootStart, SleepBoot, SleepVerdict};
 use portable_atomic::AtomicU32;
 
-use super::pads;
+use super::panel::FirstFlush;
+use super::{pads, touch};
 
 const CYCLES: u8 = 10;
+/// How long after the first refresh the controller may answer. This is more than
+/// one round of resets takes.
+const TOUCH_LIMIT: Duration = Duration::from_secs(3);
 
 /// The run, as a [`SleepRun`](fw_common::sleep_run::SleepRun) word.
 #[allow(unsafe_code)] // #[ram] expands to the unsafe link_section attribute.
@@ -59,9 +64,8 @@ pub fn note_boot() {
     BOOTED_AT_MS.store(rtc_ms(), Ordering::Relaxed);
 }
 
-/// Log what this boot found, judge it, and tell the scenario. `first` is the first
-/// refresh the boot tried, or `None` if it failed.
-pub fn report(first: Option<RefreshMode>, first_ms: u64, psram_ready: bool) {
+/// Log what this boot found, judge it, and tell the scenario.
+pub async fn report(first: FirstFlush, psram_ready: bool) {
     let reset = reset_reason(Cpu::ProCpu);
     let wake = wakeup_cause();
     let slept = reset == Some(SocResetReason::CoreDeepSleep);
@@ -72,6 +76,9 @@ pub fn report(first: Option<RefreshMode>, first_ms: u64, psram_ready: bool) {
         | u64::from(SLEEP_WRONG[0].load(Ordering::Relaxed));
     let psram_unfinished = crate::psram::unfinished_before_this_boot();
     let holds_ok = pads::boot_was_clean(slept);
+    // The input task of a bench build reads every sensor before it starts touch,
+    // so the first frame can be done before the controller is.
+    let touch_addr = touch::address_by(first.ended + TOUCH_LIMIT).await;
 
     let boot = SleepBoot {
         start: if slept {
@@ -84,7 +91,8 @@ pub fn report(first: Option<RefreshMode>, first_ms: u64, psram_ready: bool) {
         sleep_levels_ok: sleep_wrong == 0,
         holds_ok,
         psram_ok: psram_ready && psram_unfinished == 0,
-        first_refresh_ok: first == Some(RefreshMode::Full),
+        first_refresh_ok: first.ran == Some(RefreshMode::Full),
+        touch_ok: touch_addr != 0,
     };
     let run = judge(RUN.load(Ordering::Relaxed), &boot, CYCLES);
     RUN.store(run.to_word(), Ordering::Relaxed);
@@ -109,12 +117,13 @@ pub fn report(first: Option<RefreshMode>, first_ms: u64, psram_ready: bool) {
         );
     }
     esp_println::println!(
-        "bench: sticky boot holds_ok={} psram_ready={} psram_unfinished={} first_refresh={:?} first_refresh_ms={}",
+        "bench: sticky boot holds_ok={} psram_ready={} psram_unfinished={} first_refresh={:?} first_refresh_ms={} touch_addr=0x{:02X}",
         holds_ok,
         psram_ready,
         psram_unfinished,
-        first,
-        first_ms,
+        first.ran,
+        first.took_ms,
+        touch_addr,
     );
     pads::log_levels();
     note_sleep_cycle(SleepCycle {
