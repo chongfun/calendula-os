@@ -586,7 +586,7 @@ pub async fn run(
                         shows_plate,
                     );
                     if !skipped {
-                        esp_println::println!(
+                        bench_log!(
                             "s3-display: flush ok view={:?} mode={:?} t_ms={}",
                             request.view,
                             mode,

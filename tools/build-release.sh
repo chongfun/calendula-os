@@ -77,7 +77,8 @@ case "$DEVICE" in
     ELF=fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
     ;;
   sticky)
-    FEATURES=(--no-default-features --features "sticky,serial-log")
+    # Without serial-log, whose lines cost time on the UART console even on battery.
+    FEATURES=(--no-default-features --features sticky)
     SUFFIX="-sticky"
     # The stock firmware has no known SD updater.
     STOCK_SD_ARTIFACT=""
