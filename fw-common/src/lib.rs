@@ -51,6 +51,8 @@ pub mod catalog;
 pub mod channels;
 #[cfg(feature = "touch-ui")]
 pub mod clock;
+#[cfg(feature = "touch-ui")]
+pub mod contact_track;
 pub mod log;
 pub mod mdns;
 pub mod pad;

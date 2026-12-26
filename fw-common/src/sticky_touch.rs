@@ -13,6 +13,7 @@ use app_core::DisplayOrientation;
 use hal_ext::gt911::{self, TouchExtent, TouchTransform, MAX_CONTACTS};
 
 use crate::board::{TouchPollResult, TouchSample};
+use crate::contact_track::ContactTrack;
 
 /// The transform from raw touch coordinates to what the reader sees in
 /// `orientation`. Both portrait holds draw through the same frame, and Settings
@@ -197,8 +198,7 @@ pub enum TouchRead {
 pub struct RunningTouch {
     extent: TouchExtent,
     failures: u8,
-    /// The track ID of the finger on the glass.
-    track: Option<u8>,
+    track: ContactTrack,
 }
 
 impl RunningTouch {
@@ -210,7 +210,7 @@ impl RunningTouch {
         let running = Self {
             extent,
             failures: 0,
-            track: None,
+            track: ContactTrack::new(),
         };
         let lift = TouchPollResult::Sample(TouchSample {
             count: 0,
@@ -251,19 +251,10 @@ impl RunningTouch {
             Some(raw) => Some(sensor_point(self.extent, raw)?),
             None => None,
         };
-        // A new track ID without a lift means that one finger left and another
-        // landed between two reads. The two points are not one swipe, so the
-        // recognizer gets them as two contacts.
-        let changed = matches!((self.track, report.track_id), (Some(old), Some(new)) if old != new);
-        self.track = report.track_id;
         Some(TouchSample {
-            count: if changed {
-                report.count.max(2)
-            } else {
-                report.count
-            },
             raw_point,
             home_key: false,
+            ..self.track.sample(report)
         })
     }
 }
@@ -691,25 +682,6 @@ mod tests {
             running.result(report(1, 0, 0, 676)),
             TouchPollResult::TransportError
         );
-    }
-
-    /// One finger lifts at the left and another lands at the right before the next
-    /// read, so the count stays at one.
-    #[test]
-    fn a_change_of_finger_between_two_reads_is_not_a_swipe() {
-        for (second_track, swipes) in [(0, true), (1, false)] {
-            let mut screen = Screen::new();
-            let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
-            assert_eq!(screen.poll(running.result(report(1, 0, 60, 400))), None);
-            for _ in 0..2 {
-                let read = report(1, second_track, 420, 400);
-                assert_eq!(screen.poll(running.result(read)), None);
-            }
-            let action = screen.poll(running.result(report(0, 0, 0, 0)));
-            assert_eq!(action.is_some(), swipes, "{action:?}");
-            // The lift clears the track, so any finger can tap next.
-            assert_eq!(screen.tap_row(&mut running), Some(list_row(0)));
-        }
     }
 
     #[test]

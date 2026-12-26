@@ -2,7 +2,6 @@
 //! peripheral bring-up, media/input seams, and deep-sleep pad hold contract.
 
 use app_core::buttons::PowerEdge;
-use app_core::touch::TouchPoint;
 use app_core::{AppView, Button, DisplayCommand, DisplayOrientation, UiInputModel};
 use display::epd::probe::X4ControllerVariant;
 use display::epd::{ssd1677, uc8179, uc8279_x4, RefreshMode};
@@ -25,8 +24,9 @@ use esp_hal::spi::{
 use esp_hal::time::Rate;
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
-    BoardCapabilities, DigitalButton, PhysicalPoll, QuarterDbm, TouchPollResult, TouchSample,
+    BoardCapabilities, DigitalButton, PhysicalPoll, QuarterDbm, TouchPollResult,
 };
+use fw_common::contact_track::ContactTrack;
 use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity, ReconciledOutput};
 use fw_common::TouchPollOutcome;
 use hal_ext::cw2017::{Cw2017, X4_PRO_BATINFO};
@@ -756,6 +756,8 @@ impl InputHardware {
             last_charging: None,
             touch_addr,
             touch_retry_ticks: 0,
+            contact: ContactTrack::new(),
+            several_logged: false,
             gauge_ready,
             gauge_ticks: 0,
             clock,
@@ -778,6 +780,9 @@ pub struct InputRuntime {
     last_charging: Option<bool>,
     touch_addr: Option<u8>,
     touch_retry_ticks: u16,
+    contact: ContactTrack,
+    /// Whether the line about several contacts is out for this contact.
+    several_logged: bool,
     gauge_ready: bool,
     gauge_ticks: u16,
     clock: BoardClock,
@@ -829,11 +834,7 @@ impl InputRuntime {
                 touch.poll().await
             };
             match poll_res {
-                Ok(Some(sample)) => TouchPollResult::Sample(TouchSample {
-                    count: sample.count,
-                    raw_point: sample.raw_point.map(|pt| TouchPoint::new(pt.x, pt.y)),
-                    home_key: sample.home_key,
-                }),
+                Ok(Some(report)) => TouchPollResult::Sample(self.contact.sample(report)),
                 Ok(None) => TouchPollResult::NoReport,
                 Err(_) => TouchPollResult::TransportError,
             }
@@ -855,14 +856,22 @@ impl InputRuntime {
     /// polling until the chip sleeps.
     pub fn pause_touch(&mut self) {}
 
-    /// Only the Sticky logs its touches.
+    /// Writes one line for a contact that several fingers made. The input task logs
+    /// the actions, and only the Sticky logs every contact.
     pub fn log_touch(
         &mut self,
         _view: AppView,
         _orientation: DisplayOrientation,
-        _result: TouchPollResult,
+        result: TouchPollResult,
         _outcome: &TouchPollOutcome,
     ) {
+        let TouchPollResult::Sample(sample) = result else {
+            return;
+        };
+        if sample.count > 1 && !self.several_logged {
+            bench_log!("s3-touch: several contacts, gesture dropped");
+        }
+        self.several_logged = sample.count > 1 || (self.several_logged && sample.count > 0);
     }
 
     pub async fn poll_clock(&mut self) {

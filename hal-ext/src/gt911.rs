@@ -1,11 +1,9 @@
 //! Goodix GT911 capacitive touch controller, used on the Xteink X4 Pro and the
 //! Seeed reTerminal Sticky.
 //!
-//! Uses 16-bit big-endian register addresses (`0x814E` status, `0x8150` first
-//! contact record), supports both standard (`coords_at_byte0 = false`) and
-//! X4 Pro coordinate-first (`coords_at_byte0 = true`) 8-byte point layouts,
-//! and decodes the capacitive Home key bit (`0x814E & 0x10`). Generic over any
-//! async `I2c` bus so it remains MCU-neutral and host-testable.
+//! Uses 16-bit big-endian register addresses (`0x814E` status, `0x814F` first
+//! contact record) and decodes the capacitive Home key bit (`0x814E & 0x10`).
+//! Generic over any async `I2c` bus so it remains MCU-neutral and host-testable.
 
 use embedded_hal_async::i2c::{Error, ErrorKind, I2c};
 
@@ -24,10 +22,8 @@ pub const MAX_CONTACTS: u8 = 5;
 /// Touch status register (`bit 7`: buffer ready, `bit 4`: capacitive key,
 /// `bits 3..0`: contact count).
 pub const REG_STATUS: u16 = 0x814E;
-/// First contact 8-byte point record register (`coords_at_byte0 = true`).
-pub const REG_FIRST_POINT: u16 = 0x8150;
-/// Standard GT911 first contact record register (`track_id` at byte 0).
-pub const REG_STANDARD_FIRST_POINT: u16 = 0x814F;
+/// First contact record: the track ID, then X and Y with the low byte first.
+pub const REG_FIRST_POINT: u16 = 0x814F;
 
 /// Status bit indicating a fresh controller frame is ready to read.
 pub const STATUS_BUFFER_READY: u8 = 0x80;
@@ -217,8 +213,7 @@ pub struct TouchPoint {
 pub struct TouchSample {
     pub count: u8,
     /// The number that the controller gives the first contact for as long as it
-    /// stays down. `None` without a contact, and on a [`TouchTransform`] that does
-    /// not read it.
+    /// stays down. `None` without a contact.
     pub track_id: Option<u8>,
     pub home_key: bool,
     pub point: Option<TouchPoint>,
@@ -293,7 +288,7 @@ impl Identity {
     }
 }
 
-/// Digitizer-to-display mounting transform and point-record layout selector.
+/// Digitizer-to-display mounting transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchTransform {
     pub width: u16,
@@ -301,13 +296,12 @@ pub struct TouchTransform {
     pub swap_xy: bool,
     pub flip_x: bool,
     pub flip_y: bool,
-    pub coords_at_byte0: bool,
 }
 
 impl TouchTransform {
     /// Confirmed Xteink X4 Pro landscape configuration from FreeInk
     /// `BoardConfig.h`: portrait sensor (`480x800`) mounted over an `800x480`
-    /// landscape panel with `swap_xy`, `flip_y`, and `coords_at_byte0`.
+    /// landscape panel with `swap_xy` and `flip_y`.
     /// Matches Calendula's `LandscapeButtonsTop` (`FbFrame::LandscapeFlipped`).
     pub const X4_PRO_LANDSCAPE: Self = Self {
         width: 800,
@@ -315,7 +309,6 @@ impl TouchTransform {
         swap_xy: true,
         flip_x: false,
         flip_y: true,
-        coords_at_byte0: true,
     };
 
     /// Xteink X4 Pro upright portrait transform (`480x800`), matching
@@ -326,7 +319,6 @@ impl TouchTransform {
         swap_xy: false,
         flip_x: false,
         flip_y: false,
-        coords_at_byte0: true,
     };
 
     /// Xteink X4 Pro `LandscapeButtonsBottom` (`FbFrame::Landscape`, `800x480`),
@@ -338,7 +330,6 @@ impl TouchTransform {
         swap_xy: true,
         flip_x: true,
         flip_y: false,
-        coords_at_byte0: true,
     };
 
     /// The coordinate range of the reTerminal Sticky's sensor, as its controller
@@ -354,7 +345,6 @@ impl TouchTransform {
         swap_xy: true,
         flip_x: false,
         flip_y: true,
-        coords_at_byte0: false,
     };
 
     /// reTerminal Sticky in `LandscapeButtonsBottom` (`FbFrame::Landscape`).
@@ -376,33 +366,13 @@ impl TouchTransform {
         swap_xy: false,
         flip_x: false,
         flip_y: true,
-        coords_at_byte0: false,
     };
-
-    /// Register address for the 8-byte primary contact record matching
-    /// [`Self::coords_at_byte0`].
-    pub const fn first_point_reg(&self) -> u16 {
-        if self.coords_at_byte0 {
-            REG_FIRST_POINT
-        } else {
-            REG_STANDARD_FIRST_POINT
-        }
-    }
-
-    /// The track ID that a record from [`Self::first_point_reg`] starts with.
-    pub const fn track_id(&self, record: &[u8; 8]) -> Option<u8> {
-        if self.coords_at_byte0 {
-            None
-        } else {
-            Some(record[0])
-        }
-    }
 
     /// Extracts raw sensor `(x, y)` coordinates from an 8-byte contact record.
     pub const fn raw_point(&self, record: &[u8; 8]) -> TouchPoint {
-        let offset = if self.coords_at_byte0 { 0 } else { 1 };
-        let x = u16::from_le_bytes([record[offset], record[offset + 1]]);
-        let y = u16::from_le_bytes([record[offset + 2], record[offset + 3]]);
+        let [_, x_lo, x_hi, y_lo, y_hi, ..] = *record;
+        let x = u16::from_le_bytes([x_lo, x_hi]);
+        let y = u16::from_le_bytes([y_lo, y_hi]);
         TouchPoint { x, y }
     }
 
@@ -546,14 +516,14 @@ impl<I: I2c> Gt911<I> {
         let count = status & 0x0F;
         let (track_id, point, raw_point) = if count > 0 {
             let mut record = [0u8; 8];
-            let point_reg = self.transform.first_point_reg().to_be_bytes();
+            let point_reg = REG_FIRST_POINT.to_be_bytes();
             self.i2c
                 .write_read(self.addr, &point_reg, &mut record)
                 .await
                 .map_err(|error| PollError::new(PollErrorPhase::PointRead, error))?;
             let raw = self.transform.raw_point(&record);
             (
-                self.transform.track_id(&record),
+                Some(record[0]),
                 Some(self.transform.map_raw(raw)),
                 Some(raw),
             )
@@ -582,45 +552,11 @@ mod tests {
     use embedded_hal_async::i2c::{ErrorKind, NoAcknowledgeSource};
     use std::vec;
 
-    fn make_record(coords_at_byte0: bool, raw_x: u16, raw_y: u16) -> [u8; 8] {
+    /// A contact with track ID 3.
+    fn make_record(raw_x: u16, raw_y: u16) -> [u8; 8] {
         let [xl, xh] = raw_x.to_le_bytes();
         let [yl, yh] = raw_y.to_le_bytes();
-        if coords_at_byte0 {
-            [xl, xh, yl, yh, 0x20, 0x00, 0x00, 0x00]
-        } else {
-            [0x03, xl, xh, yl, yh, 0x20, 0x00, 0x00]
-        }
-    }
-
-    #[test]
-    fn decodes_points_with_coords_at_byte0_true_and_false() {
-        let byte0_rec = make_record(true, 120, 350);
-        let t_byte0 = TouchTransform {
-            width: 800,
-            height: 480,
-            swap_xy: false,
-            flip_x: false,
-            flip_y: false,
-            coords_at_byte0: true,
-        };
-        assert_eq!(
-            t_byte0.decode_point(&byte0_rec),
-            TouchPoint { x: 120, y: 350 }
-        );
-
-        let std_rec = make_record(false, 640, 200);
-        let t_std = TouchTransform {
-            coords_at_byte0: false,
-            flip_x: true,
-            ..t_byte0
-        };
-        assert_eq!(
-            t_std.decode_point(&std_rec),
-            TouchPoint {
-                x: 799 - 640,
-                y: 200
-            }
-        );
+        [0x03, xl, xh, yl, yh, 0x20, 0x00, 0x00]
     }
 
     #[test]
@@ -629,27 +565,27 @@ mod tests {
         // Portrait sensor (0..480 x 0..800) mapped with swap_xy + flip_y to 800x480:
         // (0, 0) -> bottom-left (0, 479)
         assert_eq!(
-            t.decode_point(&make_record(true, 0, 0)),
+            t.decode_point(&make_record(0, 0)),
             TouchPoint { x: 0, y: 479 }
         );
         // (479, 0) -> top-left (0, 0)
         assert_eq!(
-            t.decode_point(&make_record(true, 479, 0)),
+            t.decode_point(&make_record(479, 0)),
             TouchPoint { x: 0, y: 0 }
         );
         // (0, 799) -> bottom-right (799, 479)
         assert_eq!(
-            t.decode_point(&make_record(true, 0, 799)),
+            t.decode_point(&make_record(0, 799)),
             TouchPoint { x: 799, y: 479 }
         );
         // (479, 799) -> top-right (799, 0)
         assert_eq!(
-            t.decode_point(&make_record(true, 479, 799)),
+            t.decode_point(&make_record(479, 799)),
             TouchPoint { x: 799, y: 0 }
         );
         // Out-of-bounds raw coordinates clamp cleanly before flipping.
         assert_eq!(
-            t.decode_point(&make_record(true, 480, 800)),
+            t.decode_point(&make_record(480, 800)),
             TouchPoint { x: 799, y: 0 }
         );
     }
@@ -671,18 +607,17 @@ mod tests {
             ),
             (T::STICKY_PORTRAIT, [(0, 799), (479, 799), (0, 0), (479, 0)]),
         ] {
-            assert_eq!(transform.first_point_reg(), REG_STANDARD_FIRST_POINT);
             for ((raw_x, raw_y), (x, y)) in raw.into_iter().zip(mapped) {
                 assert_eq!(
-                    transform.decode_point(&make_record(false, raw_x, raw_y)),
+                    transform.decode_point(&make_record(raw_x, raw_y)),
                     TouchPoint { x, y },
                     "{transform:?} raw ({raw_x}, {raw_y})"
                 );
             }
             // One past the end lands on the last corner.
             assert_eq!(
-                transform.decode_point(&make_record(false, 480, 800)),
-                transform.decode_point(&make_record(false, 479, 799)),
+                transform.decode_point(&make_record(480, 800)),
+                transform.decode_point(&make_record(479, 799)),
             );
         }
     }
@@ -835,7 +770,7 @@ mod tests {
 
     #[test]
     fn poll_handles_not_ready_home_key_touch_and_status_clearing() {
-        let point_record = make_record(true, 479, 799); // maps to (799, 0)
+        let point_record = make_record(479, 799); // maps to (799, 0)
 
         let mut gt = Gt911::new(
             ScriptedI2c::new([
@@ -875,7 +810,7 @@ mod tests {
                 },
                 I2cExpectation::WriteRead {
                     addr: PRIMARY_ADDR,
-                    write: vec![0x81, 0x50],
+                    write: vec![0x81, 0x4F],
                     read: Ok(point_record.to_vec()),
                 },
                 I2cExpectation::Write {
@@ -912,7 +847,7 @@ mod tests {
             block_on(gt.poll()),
             Ok(Some(TouchSample {
                 count: 1,
-                track_id: None,
+                track_id: Some(3),
                 home_key: true,
                 point: Some(TouchPoint { x: 799, y: 0 }),
                 raw_point: Some(TouchPoint { x: 479, y: 799 }),
@@ -933,7 +868,7 @@ mod tests {
                 },
                 I2cExpectation::WriteRead {
                     addr: PRIMARY_ADDR,
-                    write: vec![0x81, 0x50],
+                    write: vec![0x81, 0x4F],
                     read: Err(bus_err),
                 },
             ]),
@@ -950,7 +885,7 @@ mod tests {
     fn poll_tags_status_read_point_retry_and_status_clear_errors() {
         let bus_err = MockI2cError(ErrorKind::Bus);
         let nak_err = MockI2cError(ErrorKind::NoAcknowledge(NoAcknowledgeSource::Data));
-        let point_record = make_record(true, 120, 350);
+        let point_record = make_record(120, 350);
         let mut gt = Gt911::new(
             ScriptedI2c::new([
                 // 1. StatusRead fails before checking buffer ready.
@@ -967,7 +902,7 @@ mod tests {
                 },
                 I2cExpectation::WriteRead {
                     addr: PRIMARY_ADDR,
-                    write: vec![0x81, 0x50],
+                    write: vec![0x81, 0x4F],
                     read: Err(nak_err),
                 },
                 // 3. Successful retry reads same retained point and clears status.
@@ -978,7 +913,7 @@ mod tests {
                 },
                 I2cExpectation::WriteRead {
                     addr: PRIMARY_ADDR,
-                    write: vec![0x81, 0x50],
+                    write: vec![0x81, 0x4F],
                     read: Ok(point_record.to_vec()),
                 },
                 I2cExpectation::Write {
@@ -1131,60 +1066,5 @@ mod tests {
         assert_eq!(tracker.update(false, u32::MAX - 100), HomeKeyEvent::None);
         assert_eq!(tracker.tick(248), HomeKeyEvent::None);
         assert_eq!(tracker.tick(249), HomeKeyEvent::SingleTap);
-    }
-
-    #[test]
-    fn poll_reads_standard_point_register_and_decodes_coordinates() {
-        let transform = TouchTransform {
-            width: 800,
-            height: 480,
-            swap_xy: false,
-            flip_x: false,
-            flip_y: false,
-            coords_at_byte0: false,
-        };
-        assert_eq!(transform.first_point_reg(), REG_STANDARD_FIRST_POINT);
-
-        // Standard layout starts at 0x814F: [track_id, x_lo, x_hi, y_lo, y_hi, ...].
-        let status_reg = REG_STATUS.to_be_bytes().to_vec();
-        let point_reg = REG_STANDARD_FIRST_POINT.to_be_bytes().to_vec();
-        let x: u16 = 120;
-        let y: u16 = 350;
-        let record = vec![
-            0x03,
-            x.to_le_bytes()[0],
-            x.to_le_bytes()[1],
-            y.to_le_bytes()[0],
-            y.to_le_bytes()[1],
-            0x20,
-            0x00,
-            0x00,
-        ];
-        let mut clear_cmd = status_reg.clone();
-        clear_cmd.push(0x00);
-
-        let i2c = ScriptedI2c::new([
-            I2cExpectation::WriteRead {
-                addr: PRIMARY_ADDR,
-                write: status_reg,
-                read: Ok(vec![STATUS_BUFFER_READY | 1]),
-            },
-            I2cExpectation::WriteRead {
-                addr: PRIMARY_ADDR,
-                write: point_reg,
-                read: Ok(record),
-            },
-            I2cExpectation::Write {
-                addr: PRIMARY_ADDR,
-                data: clear_cmd,
-                result: Ok(()),
-            },
-        ]);
-        let mut touch = Gt911::new(i2c, transform);
-        let sample = block_on(touch.poll()).unwrap().unwrap();
-        assert_eq!(sample.track_id, Some(3));
-        assert_eq!(sample.raw_point, Some(TouchPoint { x: 120, y: 350 }));
-        assert_eq!(sample.point, Some(TouchPoint { x: 120, y: 350 }));
-        touch.i2c.assert_exhausted();
     }
 }
