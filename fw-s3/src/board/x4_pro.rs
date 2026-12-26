@@ -25,7 +25,7 @@ use esp_hal::spi::{
 use esp_hal::time::Rate;
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
-    BoardCapabilities, DigitalButton, PhysicalPoll, TouchPollResult, TouchSample,
+    BoardCapabilities, DigitalButton, PhysicalPoll, QuarterDbm, TouchPollResult, TouchSample,
 };
 use fw_common::pad::{HoldCapability, PadHoldSpec, PadLevel, Polarity, ReconciledOutput};
 use hal_ext::cw2017::{Cw2017, X4_PRO_BATINFO};
@@ -52,12 +52,7 @@ pub const OTA_TRIGGER_FILE: &str = "FWUPDX4P.BIN";
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 
 /// Static capability profile for the X4 Pro.
-pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
-    has_frontlight: true,
-    has_home_key: true,
-    input_model: UiInputModel::TouchFirst,
-    wifi_max_tx_power_qdbm: None,
-};
+pub const CAPABILITIES: BoardCapabilities = BoardCapabilities::X4_PRO;
 
 /// Interaction model for X4 Pro (`TouchFirst`).
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
@@ -72,8 +67,7 @@ pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
 
 /// Optional Wi-Fi max TX power cap (`None` = radio default).
-#[allow(dead_code)]
-pub const WIFI_MAX_TX_POWER_QDBM: Option<i8> = CAPABILITIES.wifi_max_tx_power_qdbm;
+pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
 
 // --- Power & rail enables ---
 

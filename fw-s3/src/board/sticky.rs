@@ -8,7 +8,9 @@ use display::epd::sticky::{StickyController, SPI_HZ};
 use embassy_time::block_for;
 use esp_hal::dma::aligned::InternalMemory;
 use esp_hal::dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf};
-use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, Pin as _, Pull};
+use esp_hal::gpio::{
+    Event, Flex, Input, InputConfig, Level, Output, OutputConfig, Pin as _, Pull, WakeupConfig,
+};
 use esp_hal::i2c::master::{BusTimeout, Config as I2cConfig, I2c};
 use esp_hal::peripherals::{
     Peripherals, DMA_CH0, FROM_CPU_INTR2, GPIO0, GPIO1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15,
@@ -21,7 +23,7 @@ use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal::{Async, Blocking};
 use fw_common::board::{
     BoardCapabilities, ConfirmPowerButton, ConfirmPowerEvent, DigitalButton, NoFrontlight,
-    PhysicalPoll, TouchPollResult,
+    PhysicalPoll, QuarterDbm, TouchPollResult,
 };
 use hal_ext::bq27220::Bq27220;
 use static_cell::{ConstStaticCell, StaticCell};
@@ -37,6 +39,8 @@ mod panel;
 #[cfg(feature = "bench-selftest")]
 mod panel_bench;
 mod panel_id;
+#[cfg(feature = "bench-selftest")]
+mod sleep_bench;
 mod temperature;
 
 /// OTA firmware identity (`esp_app_desc_t.project_name`, <= 32 bytes). One
@@ -52,25 +56,21 @@ pub const OTA_TRIGGER_FILE: &str = "FWUPDSTK.BIN";
 /// ESP-IDF image header `chip_id` expected for ESP32-S3 images.
 pub const CHIP_ID: u16 = proto::ota::CHIP_ID_ESP32S3;
 
-pub const CAPABILITIES: BoardCapabilities = BoardCapabilities {
-    has_frontlight: false,
-    has_home_key: false,
-    input_model: UiInputModel::TouchFirst,
-    wifi_max_tx_power_qdbm: Some(68),
-};
+pub const CAPABILITIES: BoardCapabilities = BoardCapabilities::STICKY;
 pub const INPUT_MODEL: UiInputModel = CAPABILITIES.input_model;
 /// Count the refresh that ran, because a `FastClean` runs as a full one here.
 pub const PLANNER_COUNTS_REFRESH_THAT_RAN: bool = true;
 pub const HAS_FRONTLIGHT: bool = CAPABILITIES.has_frontlight;
 pub const HAS_HOME_KEY: bool = CAPABILITIES.has_home_key;
+pub const WIFI_MAX_TX_POWER: Option<QuarterDbm> = CAPABILITIES.wifi_max_tx_power;
 
 // The pin map is from `pin_config.h` in Seeed's OSHW-reTerminal-Sticky (MIT,
 // 7b47ebec7148d90cd5e2374e9a30e41ecc1e879d).
 
 // --- Power ---
 
-/// The two halves of the power latch, active high. On battery they are what
-/// keeps the board on once the key is let go.
+/// The data and the clock of the flip-flop that keeps the board on once the key
+/// is let go. See [`pads`] for the order they may change in.
 const POWER_HOLD_PIN: u8 = 45;
 const POWER_LOCK_PIN: u8 = 46;
 /// BQ25616 charge enable, active low. GPIO39 is a JTAG pad with a pull-up at
@@ -92,7 +92,8 @@ const EPD_RST_PIN: u8 = 17;
 const EPD_BUSY_PIN: u8 = 18;
 const EPD_POWER_PIN: u8 = 47;
 const SD_CS_PIN: u8 = 8;
-/// Low while a card is in the slot.
+/// Low while a card is in the slot. The only pull-up is the chip's own, which
+/// [`early_boot`] turns on.
 const SD_DETECT_PIN: u8 = 11;
 const SD_POWER_PIN: u8 = 10;
 /// How long Seeed's firmware gives the panel and card rails to settle.
@@ -130,14 +131,22 @@ fn spi_config(hz: u32) -> SpiConfig {
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
 const I2C_SDA_PIN: u8 = 1;
+/// Interrupt line of the gauge and the motion sensor. Nothing here reads it.
+const SENSOR_INT_PIN: u8 = 7;
 
 // --- Touch, microphone and buzzer, all unused ---
 
 const TOUCH_RST_PIN: u8 = 41;
 const TOUCH_POWER_PIN: u8 = 42;
 const MIC_CLOCK_PIN: u8 = 19;
+const MIC_DATA_PIN: u8 = 20;
 const MIC_POWER_PIN: u8 = 38;
 const BUZZER_PIN: u8 = 48;
+
+// --- UART0, the console, through a CH343P USB bridge ---
+
+const UART0_TX_PIN: u8 = 43;
+const UART0_RX_PIN: u8 = 44;
 
 // --- Active-low keys with 10K pull-ups on the board ---
 
@@ -397,11 +406,23 @@ impl WakePins {
 #[derive(Debug)]
 pub struct SleepPrepareError;
 
-/// Refuses every sleep. Deep sleep has to hold the power latch through it, and
-/// that is not written yet, so the shared power task keeps the board awake.
-pub fn prepare_deep_sleep(_wake: &mut WakePins) -> Result<(), SleepPrepareError> {
-    esp_println::println!("s3-sleep: sticky has no deep sleep yet; staying awake");
-    Err(SleepPrepareError)
+/// Asks for a wake on the OK key, then cuts the rails and holds the pads. The
+/// request is the only step that can fail and return, so it runs first, and a
+/// refused sleep leaves every rail on. esp-hal arms the key itself inside
+/// `sleep_deep`, after the rails are off. From there it sleeps or panics, and the
+/// panic handler resets into [`pads::reconcile`], which turns the rails on again.
+/// The display task has put the panel to sleep and is parked, so the bus is idle.
+pub fn prepare_deep_sleep(wake: &mut WakePins) -> Result<(), SleepPrepareError> {
+    if let Err(err) = wake
+        .ok
+        .apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
+    {
+        esp_println::println!("s3-sleep: wakeup config err={:?}; aborting sleep", err);
+        return Err(SleepPrepareError);
+    }
+    wake.ok.listen(Event::LowLevel);
+    pads::hold_for_deep_sleep();
+    Ok(())
 }
 
 struct PowerPins {

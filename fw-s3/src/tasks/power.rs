@@ -5,7 +5,8 @@ use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 use fw_common::{
     power_activity_snapshot, signal_sleep_cancelled, AppView, DisplayCommand,
-    PowerActivitySnapshot, PowerEvent, SleepResume, SleepTrigger, DISPLAY_COMMANDS, POWER_EVENTS,
+    PowerActivitySnapshot, PowerEvent, SleepResume, SleepTrigger, WakeKeyGate, WakeKeyStep,
+    DISPLAY_COMMANDS, POWER_EVENTS,
 };
 
 const fn idle_timeout(view: AppView) -> Duration {
@@ -19,6 +20,7 @@ pub async fn run(mut lpwr: LPWR<'static>) {
     let mut deadline = Instant::now() + idle;
     let mut sleep_generation: u32 = 0;
     let mut seen_activity = power_activity_snapshot();
+    let mut refusal_logged = false;
 
     loop {
         match select(POWER_EVENTS.receive(), Timer::at(deadline)).await {
@@ -44,6 +46,10 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     ui_seq,
                     browser_seq,
                 } => {
+                    if wake_would_leave_slot(&mut refusal_logged) {
+                        deadline = Instant::now() + idle;
+                        continue;
+                    }
                     sleep_generation = sleep_generation.wrapping_add(1);
                     let res = enter_sleep(
                         sleep_generation,
@@ -103,6 +109,15 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     deadline = Instant::now() + Duration::from_millis(250);
                     continue;
                 }
+                #[cfg(feature = "bench-selftest")]
+                if fw_common::bench_selftest::sleep_run_is_over() {
+                    deadline = Instant::now() + idle;
+                    continue;
+                }
+                if wake_would_leave_slot(&mut refusal_logged) {
+                    deadline = Instant::now() + idle;
+                    continue;
+                }
                 esp_println::println!("s3-power: idle timeout");
                 sleep_generation = sleep_generation.wrapping_add(1);
                 match enter_sleep(sleep_generation, SleepTrigger::Idle, idle, seen_activity).await {
@@ -137,6 +152,19 @@ enum SleepOutcome {
         activity_before_sleep: PowerActivitySnapshot,
         trigger: SleepTrigger,
     },
+}
+
+/// Whether to stay awake because a wake may not come back to this firmware. The
+/// log says so once.
+fn wake_would_leave_slot(logged: &mut bool) -> bool {
+    if crate::ota_update::wake_keeps_slot() {
+        return false;
+    }
+    if !*logged {
+        *logged = true;
+        esp_println::println!("s3-power: no deep sleep; the running slot is not confirmed valid");
+    }
+    true
 }
 
 /// If multiple notifications accumulated during a sleep handshake, use the
@@ -243,14 +271,55 @@ async fn deep_sleep(
 ) -> (LPWR<'static>, Duration) {
     let mut wake = input::take_wake_pins().await;
 
-    // Keep input_task polling other buttons and touch throughout this interval;
-    // only the wake/power-rail GPIO handles are loaned.
-    while wake.power_is_pressed() {
+    let mut key = WakeKeyGate::new(trigger);
+    loop {
+        // Keep input_task polling other buttons and touch throughout this interval;
+        // only the wake/power-rail GPIO handles are loaned.
+        loop {
+            match key.sample(wake.power_is_pressed()) {
+                WakeKeyStep::Released => break,
+                WakeKeyStep::Cancel => return cancel_for_wake_key(lpwr, generation, wake).await,
+                WakeKeyStep::Wait => {}
+            }
+            if let Some(reason) =
+                activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
+            {
+                esp_println::println!(
+                    "s3-sleep: gen={} cancelled while waiting for Power ({:?})",
+                    generation,
+                    reason
+                );
+                signal_sleep_cancelled(generation, reason);
+                input::return_wake_pins(wake).await;
+                let idle = match reason {
+                    SleepResume::Activity(view) => idle_timeout(view),
+                    _ => idle_timeout(AppView::Wireless),
+                };
+                return (lpwr, idle);
+            }
+            if fw_common::sleep_vetoed_by_touch(trigger) {
+                let view = power_activity_snapshot().ui_view();
+                esp_println::println!(
+                    "s3-sleep: gen={} cancelled while waiting for Power (touch contact)",
+                    generation
+                );
+                signal_sleep_cancelled(generation, SleepResume::Activity(view));
+                input::return_wake_pins(wake).await;
+                return (lpwr, idle_timeout(view));
+            }
+            Timer::after_millis(WakeKeyGate::POLL_MS).await;
+        }
+
+        // Wait for the input task to poll touch/buttons and sample raw nav-button
+        // levels. Two 15ms debounce samples are not guaranteed by a fixed 20ms
+        // grace period; the acknowledgement fences the producer before the final
+        // snapshot. Nothing may await between that check and sleep_deep().
+        input::fence_input_before_sleep().await;
         if let Some(reason) =
             activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
         {
             esp_println::println!(
-                "s3-sleep: gen={} cancelled while Power held ({:?})",
+                "s3-sleep: gen={} cancelled after wake-pin handoff ({:?})",
                 generation,
                 reason
             );
@@ -265,46 +334,24 @@ async fn deep_sleep(
         if fw_common::sleep_vetoed_by_touch(trigger) {
             let view = power_activity_snapshot().ui_view();
             esp_println::println!(
-                "s3-sleep: gen={} cancelled while Power held (touch contact)",
+                "s3-sleep: gen={} cancelled after wake-pin handoff (touch contact)",
                 generation
             );
             signal_sleep_cancelled(generation, SleepResume::Activity(view));
             input::return_wake_pins(wake).await;
             return (lpwr, idle_timeout(view));
         }
-        Timer::after_millis(10).await;
-    }
 
-    // Wait for the input task to poll touch/buttons and sample raw nav-button
-    // levels. Two 15ms debounce samples are not guaranteed by a fixed 20ms
-    // grace period; the acknowledgement fences the producer before the final
-    // snapshot. Nothing may await between that check and sleep_deep().
-    input::fence_input_before_sleep().await;
-    if let Some(reason) =
-        activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
-    {
-        esp_println::println!(
-            "s3-sleep: gen={} cancelled after wake-pin handoff ({:?})",
-            generation,
-            reason
-        );
-        signal_sleep_cancelled(generation, reason);
-        input::return_wake_pins(wake).await;
-        let idle = match reason {
-            SleepResume::Activity(view) => idle_timeout(view),
-            _ => idle_timeout(AppView::Wireless),
-        };
-        return (lpwr, idle);
-    }
-    if fw_common::sleep_vetoed_by_touch(trigger) {
-        let view = power_activity_snapshot().ui_view();
-        esp_println::println!(
-            "s3-sleep: gen={} cancelled after wake-pin handoff (touch contact)",
-            generation
-        );
-        signal_sleep_cancelled(generation, SleepResume::Activity(view));
-        input::return_wake_pins(wake).await;
-        return (lpwr, idle_timeout(view));
+        match key.sample(wake.power_is_pressed()) {
+            WakeKeyStep::Released => break,
+            WakeKeyStep::Cancel => return cancel_for_wake_key(lpwr, generation, wake).await,
+            // The key went down again during the fence. Input stays parked until it
+            // has the pins back, so return them and start the wait over.
+            WakeKeyStep::Wait => {
+                input::return_wake_pins(wake).await;
+                wake = input::take_wake_pins().await;
+            }
+        }
     }
 
     // Configure the wake source before shutting down rails or holding pads;
@@ -325,4 +372,18 @@ async fn deep_sleep(
             + esp_hal::time::Duration::from_secs(crate::bench_selftest::SLEEP_WAKE_AFTER.as_secs()),
     );
     low_power.sleep_deep(RtcSleepConfig::deep());
+}
+
+/// The input task starts over with the key when it gets the pins back, so the
+/// press that ends up here does nothing else.
+async fn cancel_for_wake_key(
+    lpwr: LPWR<'static>,
+    generation: u32,
+    wake: crate::board::WakePins,
+) -> (LPWR<'static>, Duration) {
+    esp_println::println!("s3-sleep: gen={} cancelled by Power", generation);
+    let view = power_activity_snapshot().ui_view();
+    signal_sleep_cancelled(generation, SleepResume::PowerButton);
+    input::return_wake_pins(wake).await;
+    (lpwr, idle_timeout(view))
 }

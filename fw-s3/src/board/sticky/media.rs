@@ -89,8 +89,9 @@ impl SharedSpi for StickyBus {
     #[allow(unsafe_code)] // The card driver marks this call unsafe.
     fn mark_identified(card: &SdCard<CardSpi<'_, Self>, Delay>, card_type: CardType) {
         // SAFETY: an earlier session identified the card as `card_type`, and
-        // the card rail stays on. If the card was swapped between sessions,
-        // the new one refuses to mount and the session starts over.
+        // the card rail stays on until deep sleep, which ends in a reset. If the
+        // card was swapped between sessions, the new one refuses to mount and
+        // the session starts over.
         unsafe { card.mark_card_as_init(card_type) };
     }
 }
@@ -117,6 +118,9 @@ pub struct StickyMedia {
     /// Whether [`card_bench`](super::card_bench) still has to run.
     #[cfg(feature = "bench-selftest")]
     card_bench_due: bool,
+    /// Whether PSRAM started, until [`sleep_bench`](super::sleep_bench) has run.
+    #[cfg(feature = "bench-selftest")]
+    sleep_bench_due: Option<bool>,
 }
 
 impl StickyMedia {
@@ -135,11 +139,14 @@ impl StickyMedia {
             bench_frames: None,
             #[cfg(feature = "bench-selftest")]
             card_bench_due: super::card_bench::selected(),
+            #[cfg(feature = "bench-selftest")]
+            sleep_bench_due: None,
         }
     }
 
     #[cfg(feature = "bench-selftest")]
     pub fn lend_bench_frames(&mut self, frames: Option<[&'static mut Framebuffer; 2]>) {
+        self.sleep_bench_due = super::sleep_bench::selected().then_some(frames.is_some());
         self.bench_frames = frames.filter(|_| super::panel_bench::selected());
     }
 
@@ -180,7 +187,14 @@ impl StickyMedia {
         let ran = self
             .panel()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
-            .await?;
+            .await;
+        #[cfg(feature = "bench-selftest")]
+        if let Some(psram_ready) = self.sleep_bench_due.take() {
+            // A plate can have refreshed the panel before this.
+            let (first, first_ms) = self.panel().first_flush().unwrap_or((None, 0));
+            super::sleep_bench::report(first, first_ms, psram_ready);
+        }
+        let ran = ran?;
         #[cfg(feature = "bench-selftest")]
         if let Some(frames) = self.bench_frames.take() {
             let timed = super::panel_bench::time_refreshes(self.panel(), fb, frames).await;
@@ -207,8 +221,11 @@ impl StickyMedia {
         self.panel().sleep().await
     }
 
+    /// Nothing happens here, because a sleep can still be canceled after this.
+    /// `prepare_deep_sleep` cuts the rails and sets the holds once it cannot.
     pub fn arm_sleep_holds(&mut self) {}
 
+    /// See [`Self::arm_sleep_holds`].
     pub fn release_sleep_holds(&mut self) {}
 
     pub fn card(&mut self) -> StickyCard<'_, NoProgress> {

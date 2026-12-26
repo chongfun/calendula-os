@@ -279,6 +279,8 @@ pub async fn run(hw: InputHardware) {
     static TOUCH_CONTROLLER: ConstStaticCell<TouchPollController> =
         ConstStaticCell::new(TouchPollController::new());
     let touch_ctrl = TOUCH_CONTROLLER.take();
+    // Set from the answer to a sleep fence until the wake pins come back.
+    let mut fenced = false;
 
     loop {
         let mut fence_requested = false;
@@ -295,6 +297,13 @@ pub async fn run(hw: InputHardware) {
                 WAKE_PIN_HANDOFF.send(runtime.take_wake_pins()).await;
                 continue;
             }
+        } else if fenced {
+            // Deep sleep can start at any moment and would cut a transfer short,
+            // which can leave a bus line low until the next boot. So use no bus
+            // until the power task calls the sleep off.
+            runtime.return_wake_pins(WAKE_PIN_RETURN.receive().await);
+            fenced = false;
+            continue;
         } else {
             match select3(
                 WAKE_PIN_RETURN.receive(),
@@ -536,6 +545,7 @@ pub async fn run(hw: InputHardware) {
                 fw_common::note_physical_input_activity(phys_ctx.view);
             }
             SLEEP_INPUT_FENCE_ACKS.send(()).await;
+            fenced = true;
         }
     }
 }

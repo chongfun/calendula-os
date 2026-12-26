@@ -107,6 +107,8 @@ if [[ "$CHIP" == "esp32s3" ]]; then
   else
     tools/cargo-s3.sh build --release
   fi
+  # Stop before packaging an image that could hang on its way into deep sleep.
+  tools/check.sh s3-sleep-entry
 else
   echo "==> building fw-c3 ($DEVICE, release)"
   if ((${#FEATURES[@]})); then

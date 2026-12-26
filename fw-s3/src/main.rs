@@ -157,6 +157,7 @@ async fn main(spawner: Spawner) {
 
     let (media, probe_diag) = boot.init_display_storage();
     let frontlight = boot.init_frontlight();
+    ota_update::check_running_slot();
     if probe_diag.may_mark_slot_valid() {
         ota_update::mark_running_slot_valid();
     } else {

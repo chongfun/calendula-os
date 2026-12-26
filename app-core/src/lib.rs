@@ -4587,6 +4587,58 @@ pub const fn sleep_settle_decision(
     }
 }
 
+/// What to do after one sample of the key that wakes the chip, taken while the
+/// device goes to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeKeyStep {
+    /// Sample again after [`WakeKeyGate::POLL_MS`].
+    Wait,
+    /// The key has settled in its released state.
+    Released,
+    /// The press asks for the device back.
+    Cancel,
+}
+
+/// Decides when the wake key lets deep sleep start. The key wakes the chip by its
+/// level, so a contact that bounces as the key is let go would wake it at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeKeyGate {
+    trigger: SleepTrigger,
+    released_polls: u8,
+}
+
+impl WakeKeyGate {
+    pub const POLL_MS: u64 = 10;
+    /// Released samples in a row. The first and the last are 60 ms apart.
+    pub const RELEASED_POLLS: u8 = 7;
+
+    pub const fn new(trigger: SleepTrigger) -> Self {
+        Self {
+            trigger,
+            released_polls: 0,
+        }
+    }
+
+    /// Take one sample. A press after an idle timeout is somebody who wants the
+    /// device, and the input task cannot see it while the key is on loan. After an
+    /// explicit request the press is the request itself.
+    pub fn sample(&mut self, pressed: bool) -> WakeKeyStep {
+        if pressed {
+            self.released_polls = 0;
+            return match self.trigger {
+                SleepTrigger::Idle => WakeKeyStep::Cancel,
+                SleepTrigger::Explicit => WakeKeyStep::Wait,
+            };
+        }
+        self.released_polls = self.released_polls.saturating_add(1);
+        if self.released_polls < Self::RELEASED_POLLS {
+            WakeKeyStep::Wait
+        } else {
+            WakeKeyStep::Released
+        }
+    }
+}
+
 /// Determines what render action, if any, the display task should take when sleep is cancelled
 /// after the panel has already drawn the sleep image.
 ///
@@ -14852,6 +14904,56 @@ mod tests {
         assert!(sleep_fence_page_pressed(true, false));
         assert!(sleep_fence_page_pressed(false, true));
         assert!(sleep_fence_page_pressed(true, true));
+    }
+
+    #[test]
+    fn a_sleep_waits_until_the_wake_key_has_stopped_bouncing() {
+        let mut gate = WakeKeyGate::new(SleepTrigger::Explicit);
+        // The hold that asked for the sleep, however long it lasts.
+        for _ in 0..1000 {
+            assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        }
+        // The contact bounces on its way up, once on the last sample.
+        for _ in 0..2 {
+            for _ in 1..WakeKeyGate::RELEASED_POLLS {
+                assert_eq!(gate.sample(false), WakeKeyStep::Wait);
+            }
+            assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        }
+        let polls = (1..100)
+            .find(|_| gate.sample(false) == WakeKeyStep::Released)
+            .expect("a released key lets the sleep start");
+        assert_eq!((polls - 1) * WakeKeyGate::POLL_MS, 60);
+    }
+
+    #[test]
+    fn a_press_of_the_wake_key_cancels_only_an_idle_sleep() {
+        let mut idle = WakeKeyGate::new(SleepTrigger::Idle);
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+
+        // A press that begins while the released key is being counted, and one
+        // that begins after the count.
+        let mut idle = WakeKeyGate::new(SleepTrigger::Idle);
+        assert_eq!(idle.sample(false), WakeKeyStep::Wait);
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+        while idle.sample(false) != WakeKeyStep::Released {}
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+
+        let mut explicit = WakeKeyGate::new(SleepTrigger::Explicit);
+        assert_eq!(explicit.sample(false), WakeKeyStep::Wait);
+        assert_eq!(explicit.sample(true), WakeKeyStep::Wait);
+    }
+
+    #[test]
+    fn an_explicit_sleep_waits_out_a_press_that_follows_the_release() {
+        let mut gate = WakeKeyGate::new(SleepTrigger::Explicit);
+        while gate.sample(false) != WakeKeyStep::Released {}
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
+        assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        for _ in 1..WakeKeyGate::RELEASED_POLLS {
+            assert_eq!(gate.sample(false), WakeKeyStep::Wait);
+        }
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
     }
 
     #[test]

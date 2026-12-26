@@ -212,6 +212,14 @@ directly as TCP socket and HTTP buffers. Once loaned, the reader pipeline cannot
 the Wireless screen after the radio ran maps to `SyncCommand::Exit`, which is
 a software reset; boot restore then reloads the saved position.
 
+A board can cap the radio's transmit power through
+`BoardCapabilities::wifi_max_tx_power`. The reTerminal Sticky asks for 17 dBm,
+as Seeed's firmware does, to limit heat near its card slot. The X4 Pro keeps the
+radio's default. The cap needs a running radio, so `cap_tx_power` in the S3
+`tasks/wifi.rs` applies it after `WifiController::new` and again after every
+`set_config`, and logs what the driver reports back. A driver that reports more than
+the cap gets its own log line.
+
 Before the loan the display task flushes any coalesced reading position
 to durable state, because the session's only exit is the reset; a failed
 flush refuses the loan rather than dismantling the scratch over an unsaved
@@ -829,9 +837,17 @@ Addressing handles the hardware specifics of each controller:
 ### The Sticky's power latch and pads
 
 The reTerminal Sticky (`--no-default-features --features sticky`) keeps its
-own power on through GPIO45 and GPIO46. `board::early_boot` drives them first, then
-sets every rail, the charger enable, and the unused microphone, buzzer and touch
-pads to a fixed level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`).
+own power on through a D flip-flop. GPIO45 (hold) is its data and GPIO46 (lock) its
+clock. A rise of the lock copies the hold to the output, which keeps the board on
+while it is high, and otherwise the output does not change. So the hold has to be
+high before the lock rises, and the lock must not rise while the hold is low. A
+software reset drops both pads and is still safe, because a low lock keeps the
+output as it is. This comes from Seeed's schematic. Nobody has run the board on
+battery with this firmware yet.
+
+`board::early_boot` drives the hold, then the lock. After them it sets every rail,
+the charger enable, and the unused microphone, buzzer and touch pads to a fixed
+level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`).
 
 An earlier run can leave those pads held, and a held pad ignores its driver.
 `Output::new` in esp-hal lifts a hold while the driver is still off, so
@@ -842,7 +858,65 @@ next boot inherited.
 
 This board builds with `display/one-bit`, which drops the gray layer and the gray
 faces, and logs over UART0 because its USB port is a UART bridge. There is no
-touch, and the board refuses deep sleep.
+touch.
+
+### How the S3 boards enter deep sleep
+
+`fw_s3::tasks::power` runs the same steps on the X4 Pro and the Sticky once the
+panel is asleep. It borrows the wake key from the input task and waits until the
+key has read released for 60 ms (`app_core::WakeKeyGate`), because the key wakes
+the chip by its level and a bouncing contact would do so at once. A press during
+that wait cancels a sleep that the idle timeout started. After an explicit request
+the press is the request, so the sleep goes on when it ends. The input task then
+answers a fence with one last poll and uses no bus until it gets the key back, so
+the sleep cannot cut an I2C transfer short. The key is read once more after that. If
+it is down again, an idle sleep is canceled, and an explicit one gives the key back
+and starts over from the loan.
+
+A wake is a reset, and the bootloader starts the other slot if the running one was
+not marked valid. The other slot can hold stock firmware, which does not lift the
+pad holds that a sleep leaves. So the reader stays awake, and logs that once, while
+the running slot is still on trial in `otadata`, or if the boot could not read
+`otadata`. Erased `otadata`, as after a flash over USB, has no trial.
+
+### The Sticky's deep sleep
+
+The idle timeout and a hold of the OK key both end in deep sleep, and the OK key
+wakes the chip through ext1. `prepare_deep_sleep` asks for that wake first, since
+the request is the only step that can fail and return. esp-hal arms the key later,
+inside `sleep_deep`, when the rails are off already. From there it sleeps or
+panics, and the panic handler resets into `pads::reconcile`, which turns the rails
+on again. After the request, `sticky::pads` walks
+`fw_common::sticky_sleep::SLEEP_PADS`, which lists what every pad does during
+sleep and why. The two latch pads stay high and held. The panel and card rails go
+off, and every line to a part without power is low or not driven. The card detect
+pad is off too, because a card holds it at ground and the only pull-up is the
+chip's own. The charger stays enabled.
+
+The X4 Pro sets its panel holds in `arm_sleep_holds`, when a sleep can still be
+canceled. Nothing happens there on the Sticky, so a canceled sleep finds both
+rails on and the card still identified.
+
+The digital pads (GPIO22 and up) only keep their holds through deep sleep with
+`dg_pad_autohold_en` set. With it, esp-hal also turns off the digital pads that
+have no hold as the chip goes to sleep. That takes the flash pads away while a
+helper of its loop still runs from flash. The helper is in the instruction cache
+by then, because the loop has already called it for GPIO22. The loop is in RAM only
+because the compiler inlines it. `tools/sleep_entry.py` checks both in every image
+that `tools/check.sh s3-stack-frames` builds or `tools/build-release.sh` packages.
+
+A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
+card is identified again, and the panel starts with an init and a full waveform.
+
+Stock firmware cannot use the card or the panel while their pads are held. Only
+the last step before sleep sets those holds, and a wake boots Calendula, which
+lifts them. The check of the running slot above ensures that. A reset through EN, which `esptool` also uses, clears them as well.
+Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
+are read, `reconcile` has already run, so stock firmware starts with nothing held.
+
+The timer wake and one wake with the key were tested on USB power, before the
+release wait, the slot check and the card detect change. Sleeping on battery has
+not been tested.
 
 ### The Sticky's panel and the bus it shares
 
@@ -910,7 +984,7 @@ have not been tested either.
 - GPIO8, the chip select, only ever has its level changed, because `Output::new`
   would let the pad float.
 
-The card's rail stays on for the whole run.
+The card's rail stays on until deep sleep.
 
 `Ssd1677Refresh::steps` and `ssd2677::FlushPlan::steps` list what each refresh
 sends, and host tests check that order. A refresh that did not settle leaves the
@@ -3053,6 +3127,8 @@ storage::book_build     book open, cache build and replay, saved state (host-tes
 storage::book_images    the book's image index on the card, probing, the chapter lookup
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
+fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
+fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)
 storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats
@@ -3066,7 +3142,7 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::board::sticky       reTerminal Sticky pin map, power latch and pad holds, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch, pad holds and deep sleep, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it
 fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
 fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
 fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)

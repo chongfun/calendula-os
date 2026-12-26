@@ -270,7 +270,7 @@ log says `s3-ota: slot 0 holds another firmware identity`. Write this build to
 The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
 and `EN`. A serial monitor that sets one of them without the other resets the
 board or leaves it in the bootloader. Hold **Down + OK** (`GPIO6 + GPIO4`) at
-reset to go back from `app1` to `app0`.
+reset, or while waking the board from sleep, to go back from `app1` to `app0`.
 
 ## Flashing an unlocked unit
 
