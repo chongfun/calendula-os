@@ -416,8 +416,15 @@ impl TouchPollController {
         M: FnOnce(DisplayOrientation, TouchPoint) -> TouchPoint,
     {
         let Some(raw) = raw_point else {
-            self.contact = None;
             self.retry_origin = None;
+            // The time can run out between the last report and the lift. This is
+            // then the clean lift, so nothing stays suppressed after it.
+            if let Some(outcome) = self.expire_contact(now_ms) {
+                self.stale_until_lift = false;
+                let _ = self.recognizer.up(None, now_ms);
+                return outcome;
+            }
+            self.contact = None;
             if self.stale_until_lift {
                 self.stale_until_lift = false;
                 let _ = self.recognizer.up(None, now_ms);
@@ -1267,6 +1274,66 @@ mod tests {
             .all(|(_, out)| !out.record_physical_activity));
         assert!(outcomes.iter().all(|(_, out)| out.action.is_none()));
         assert!(!ctrl.is_stale());
+    }
+
+    /// Reports `raw_at` on every poll before `lift_ms`, lifts there, and then
+    /// taps. Returns the outcomes of the lift and of the tap.
+    fn hold_then_tap(
+        lift_ms: u32,
+        raw_at: impl Fn(u32) -> TouchPoint,
+    ) -> (TouchPollOutcome, TouchPollOutcome) {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        let mut sample = |raw, now| {
+            ctrl.on_sample(
+                raw,
+                now,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+        };
+        for now in (0..lift_ms).step_by(POLL_MS as usize) {
+            assert_eq!(sample(Some(raw_at(now)), now).action, None, "at {now}");
+        }
+        let lift = sample(None, lift_ms);
+        sample(Some(TouchPoint::new(50, 50)), lift_ms + 100);
+        let tap = sample(None, lift_ms + 150);
+        assert!(!ctrl.contact_veto());
+        (lift, tap)
+    }
+
+    #[test]
+    fn a_lift_that_is_the_first_sample_after_the_limit_is_not_a_tap() {
+        let still = |_| TouchPoint::new(50, 50);
+        // The last report before each lift is under the limit. 7,999 is in time.
+        let (lift, _) = hold_then_tap(7_999, still);
+        assert!(lift.action.is_some());
+        for lift_ms in [8_000, 8_009] {
+            let (lift, tap) = hold_then_tap(lift_ms, still);
+            assert_eq!(lift.action, None, "at {lift_ms}");
+            assert_eq!(lift.gesture, stationary_timeout(1, 1));
+            assert!(tap.action.is_some(), "the next tap has to work");
+        }
+    }
+
+    #[test]
+    fn a_moving_contact_that_lifts_just_past_a_minute_does_nothing() {
+        // Out past the tap drift and back again, so that only the minute ends it.
+        let wander = |now| TouchPoint::new(50 + (now / 3_000 % 2) as u16 * 20, 50);
+        let (lift, tap) = hold_then_tap(60_000, wander);
+        assert_eq!(lift.action, None);
+        assert!(matches!(
+            lift.gesture,
+            Some(GestureEvent::Canceled {
+                reason: CancelReason::Canceled,
+                ..
+            })
+        ));
+        assert!(tap.action.is_some(), "the next tap has to work");
     }
 
     #[test]
