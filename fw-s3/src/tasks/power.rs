@@ -271,20 +271,55 @@ async fn deep_sleep(
 ) -> (LPWR<'static>, Duration) {
     let mut wake = input::take_wake_pins().await;
 
-    // Keep input_task polling other buttons and touch throughout this interval;
-    // only the wake/power-rail GPIO handles are loaned.
     let mut key = WakeKeyGate::new(trigger);
     loop {
-        match key.sample(wake.power_is_pressed()) {
-            WakeKeyStep::Released => break,
-            WakeKeyStep::Cancel => return cancel_for_wake_key(lpwr, generation, wake).await,
-            WakeKeyStep::Wait => {}
+        // Keep input_task polling other buttons and touch throughout this interval;
+        // only the wake/power-rail GPIO handles are loaned.
+        loop {
+            match key.sample(wake.power_is_pressed()) {
+                WakeKeyStep::Released => break,
+                WakeKeyStep::Cancel => return cancel_for_wake_key(lpwr, generation, wake).await,
+                WakeKeyStep::Wait => {}
+            }
+            if let Some(reason) =
+                activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
+            {
+                esp_println::println!(
+                    "s3-sleep: gen={} cancelled while waiting for Power ({:?})",
+                    generation,
+                    reason
+                );
+                signal_sleep_cancelled(generation, reason);
+                input::return_wake_pins(wake).await;
+                let idle = match reason {
+                    SleepResume::Activity(view) => idle_timeout(view),
+                    _ => idle_timeout(AppView::Wireless),
+                };
+                return (lpwr, idle);
+            }
+            if fw_common::sleep_vetoed_by_touch(trigger) {
+                let view = power_activity_snapshot().ui_view();
+                esp_println::println!(
+                    "s3-sleep: gen={} cancelled while waiting for Power (touch contact)",
+                    generation
+                );
+                signal_sleep_cancelled(generation, SleepResume::Activity(view));
+                input::return_wake_pins(wake).await;
+                return (lpwr, idle_timeout(view));
+            }
+            Timer::after_millis(WakeKeyGate::POLL_MS).await;
         }
+
+        // Wait for the input task to poll touch/buttons and sample raw nav-button
+        // levels. Two 15ms debounce samples are not guaranteed by a fixed 20ms
+        // grace period; the acknowledgement fences the producer before the final
+        // snapshot. Nothing may await between that check and sleep_deep().
+        input::fence_input_before_sleep().await;
         if let Some(reason) =
             activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
         {
             esp_println::println!(
-                "s3-sleep: gen={} cancelled while waiting for Power ({:?})",
+                "s3-sleep: gen={} cancelled after wake-pin handoff ({:?})",
                 generation,
                 reason
             );
@@ -299,50 +334,24 @@ async fn deep_sleep(
         if fw_common::sleep_vetoed_by_touch(trigger) {
             let view = power_activity_snapshot().ui_view();
             esp_println::println!(
-                "s3-sleep: gen={} cancelled while waiting for Power (touch contact)",
+                "s3-sleep: gen={} cancelled after wake-pin handoff (touch contact)",
                 generation
             );
             signal_sleep_cancelled(generation, SleepResume::Activity(view));
             input::return_wake_pins(wake).await;
             return (lpwr, idle_timeout(view));
         }
-        Timer::after_millis(WakeKeyGate::POLL_MS).await;
-    }
 
-    // Wait for the input task to poll touch/buttons and sample raw nav-button
-    // levels. Two 15ms debounce samples are not guaranteed by a fixed 20ms
-    // grace period; the acknowledgement fences the producer before the final
-    // snapshot. Nothing may await between that check and sleep_deep().
-    input::fence_input_before_sleep().await;
-    if let Some(reason) =
-        activity_before_sleep.cancellation_since(power_activity_snapshot(), trigger)
-    {
-        esp_println::println!(
-            "s3-sleep: gen={} cancelled after wake-pin handoff ({:?})",
-            generation,
-            reason
-        );
-        signal_sleep_cancelled(generation, reason);
-        input::return_wake_pins(wake).await;
-        let idle = match reason {
-            SleepResume::Activity(view) => idle_timeout(view),
-            _ => idle_timeout(AppView::Wireless),
-        };
-        return (lpwr, idle);
-    }
-    if fw_common::sleep_vetoed_by_touch(trigger) {
-        let view = power_activity_snapshot().ui_view();
-        esp_println::println!(
-            "s3-sleep: gen={} cancelled after wake-pin handoff (touch contact)",
-            generation
-        );
-        signal_sleep_cancelled(generation, SleepResume::Activity(view));
-        input::return_wake_pins(wake).await;
-        return (lpwr, idle_timeout(view));
-    }
-
-    if key.sample(wake.power_is_pressed()) == WakeKeyStep::Cancel {
-        return cancel_for_wake_key(lpwr, generation, wake).await;
+        match key.sample(wake.power_is_pressed()) {
+            WakeKeyStep::Released => break,
+            WakeKeyStep::Cancel => return cancel_for_wake_key(lpwr, generation, wake).await,
+            // The key went down again during the fence. Input stays parked until it
+            // has the pins back, so return them and start the wait over.
+            WakeKeyStep::Wait => {
+                input::return_wake_pins(wake).await;
+                wake = input::take_wake_pins().await;
+            }
+        }
     }
 
     // Configure the wake source before shutting down rails or holding pads;

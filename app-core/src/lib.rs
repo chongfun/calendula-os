@@ -14945,6 +14945,18 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_sleep_waits_out_a_press_that_follows_the_release() {
+        let mut gate = WakeKeyGate::new(SleepTrigger::Explicit);
+        while gate.sample(false) != WakeKeyStep::Released {}
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
+        assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        for _ in 1..WakeKeyGate::RELEASED_POLLS {
+            assert_eq!(gate.sample(false), WakeKeyStep::Wait);
+        }
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
+    }
+
+    #[test]
     fn sleep_settle_decision_cancels_on_activity_and_power_button() {
         // Navigation / view activity aborts sleep and adopts that view's idle timeout.
         assert_eq!(
