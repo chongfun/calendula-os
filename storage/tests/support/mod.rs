@@ -2128,7 +2128,15 @@ impl Device {
                 LibraryEvent::RowIsBook { catalog_epoch, .. } => Some(catalog_epoch),
                 _ => None,
             };
-            self.dispatch_transition(&before, command, request_id, fence);
+            #[cfg(feature = "touch-ui")]
+            let origin = if matches!(event, LibraryEvent::CustomFont { .. }) {
+                self.app.font_rescan_origin(&before)
+            } else {
+                before
+            };
+            #[cfg(not(feature = "touch-ui"))]
+            let origin = before;
+            self.dispatch_transition(&origin, command, request_id, fence);
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }

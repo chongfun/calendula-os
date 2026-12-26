@@ -6220,23 +6220,33 @@ impl ReaderState {
                     .page_layout
                     .map(|stamp| stamp_after_font_rescan(stamp, kept));
                 // The place the reader chose may now name another pack.
-                let moved = !font_pack_kept(kept, self.font_pack);
-                if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
+                let gone = |family, pack| {
+                    family == FontFamily::Custom && (pack >= count || !font_pack_kept(kept, pack))
+                };
+                let page_font_gone = gone(self.font_family, self.font_pack);
+                if page_font_gone {
                     self.set_typeface(FontFamily::Literata, 0);
-                    // The page has to be laid out again in Literata, and
-                    // no sheet is open during a relayout.
-                    #[cfg(feature = "touch-ui")]
-                    if self.drafts_type_settings() {
-                        self.reading_overlay = ReadingOverlay::None;
-                        self.type_draft = None;
-                    }
                 }
                 #[cfg(feature = "touch-ui")]
-                if self.type_draft.is_some_and(|draft| {
-                    draft.family == FontFamily::Custom
-                        && (draft.pack >= count || !font_pack_kept(kept, draft.pack))
-                }) {
-                    self.type_draft = None;
+                {
+                    // A picked pack that is gone gives way to the page's own
+                    // typeface. The other choices stay.
+                    let current = self.type_settings();
+                    self.type_draft = self
+                        .type_draft
+                        .map(|mut draft| {
+                            if gone(draft.family, draft.pack) {
+                                (draft.family, draft.pack) = (current.family, current.pack);
+                            }
+                            draft
+                        })
+                        .filter(|draft| *draft != current);
+                    // The page has to be laid out again, and no sheet is open
+                    // during a relayout, so the choices are taken now.
+                    if page_font_gone && self.drafts_type_settings() {
+                        self.reading_overlay = ReadingOverlay::None;
+                        self.settle_type_draft();
+                    }
                 }
             }
             LibraryEvent::CacheCleared { request_id, ok } => {
@@ -7068,8 +7078,16 @@ impl ReaderState {
             self.alignment = rollback.alignment;
             self.margins = rollback.margins;
             self.image_mode = rollback.image_mode;
-            if rollback.font_family == FontFamily::Custom
-                && self.font_family != FontFamily::Custom
+            let layout_lost = rollback.page_layout.is_some_and(|stamp| {
+                stamped_typeface(stamp)
+                    == display::font::typeface_to_u8(
+                        FontFamily::Custom,
+                        display::font::LOST_FONT_PACK,
+                    )
+            });
+            if (layout_lost
+                || rollback.font_family == FontFamily::Custom
+                    && self.font_family != FontFamily::Custom)
                 && self.view == AppView::Reading
                 && ReaderSource::from_book_id(self.book_id).is_sd()
             {
@@ -7082,6 +7100,21 @@ impl ReaderState {
             }
         }
         self
+    }
+
+    /// Where a refused open goes back to when `self` is a font pack rescan
+    /// folded over `before`. The typeface it took away cannot come back, so
+    /// the type settings and the lost layout are the ones in hand.
+    #[cfg(feature = "touch-ui")]
+    pub fn font_rescan_origin(&self, before: &Self) -> Self {
+        let mut origin = *before;
+        origin.custom_font_available = self.custom_font_available;
+        origin.font_pack_count = self.font_pack_count;
+        origin.font_list = self.font_list;
+        origin.set_type_settings(self.type_settings());
+        origin.page_layout = self.page_layout;
+        origin.type_draft = None;
+        origin
     }
 
     /// Restore a refused same-layout chapter step without losing offsets
@@ -19350,6 +19383,72 @@ mod tests {
         assert_eq!(rescan(2, 0b01).type_draft, None);
         assert_eq!(rescan(1, 0b11).type_draft, None);
         assert_eq!(rescan(0, 0).type_settings(), sheet.type_settings());
+    }
+
+    /// A rescan can take away the pack the page is set in, or the one picked.
+    /// Whatever else the reader picked is kept.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_rescan_keeps_the_rest_of_a_type_choice() {
+        let larger = touch::UiAction::SetSetting {
+            key: SettingKey::FontSize,
+            value: SettingValue::FontSize(FontSize::Large),
+        };
+        let rescan = |state: ReaderState| {
+            state.apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count: 2,
+                    kept: 0b01,
+                    list: 0,
+                },
+            )
+        };
+        let mut on_lost_pack = type_sheet_over_card_book();
+        on_lost_pack.set_typeface(FontFamily::Custom, 1);
+        on_lost_pack.stamp_page_layout();
+        let lost = SettingValue::FontPack(1);
+        for (value, family, pack) in [
+            (
+                SettingValue::FontFamily(FontFamily::Merriweather),
+                FontFamily::Merriweather,
+                0,
+            ),
+            (SettingValue::FontPack(0), FontFamily::Custom, 0),
+            (lost, FontFamily::Literata, 0),
+        ] {
+            let chosen = touch_action(step_typeface(on_lost_pack, value), larger);
+            let next = rescan(chosen);
+            assert_eq!(next.reading_overlay, ReadingOverlay::None);
+            assert_eq!(next.type_draft, None);
+            assert_eq!((next.font_family, next.font_pack), (family, pack));
+            assert_eq!(next.font_size, FontSize::Large);
+        }
+
+        // A refused open keeps the choices. The old page cannot be drawn in
+        // them, so the book has to be opened again.
+        let before = step_typeface(
+            on_lost_pack,
+            SettingValue::FontFamily(FontFamily::Merriweather),
+        );
+        let after = rescan(before);
+        let command = storage_command_for_transition(&before, &after, 5).expect("OpenBook");
+        let origin = after.font_rescan_origin(&before);
+        let hold = open_hold(&command, &origin);
+        assert_eq!(hold.kind, Some(OpenHoldKind::TypeRelayout));
+        let refused = after.restore_after_failed_open(hold.rollback.unwrap());
+        assert_eq!(refused.font_family, FontFamily::Merriweather);
+        assert_eq!(refused.reading_overlay, ReadingOverlay::None);
+        assert!(refused.book_unreadable());
+
+        // The page's own typeface is still there, so the sheet stays open.
+        let chosen = touch_action(step_typeface(type_sheet_over_card_book(), lost), larger);
+        let next = rescan(chosen);
+        assert_eq!(next.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(next.type_settings(), chosen.type_settings());
+        let draft = next.type_draft.expect("the size is still picked");
+        assert_eq!(draft.family, chosen.font_family);
+        assert_eq!(draft.size, FontSize::Large);
     }
 
     #[cfg(feature = "touch-ui")]

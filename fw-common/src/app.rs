@@ -2043,6 +2043,16 @@ async fn handle_library_event(
     } else {
         storage_command_for_transition(&transition_before, state, request_id)
     };
+    // Only where a refused open goes back to. What the fold owes the card is
+    // still told from the state before it.
+    #[cfg(feature = "touch-ui")]
+    let refused_to = if matches!(event, crate::LibraryEvent::CustomFont { .. }) {
+        state.font_rescan_origin(&transition_before)
+    } else {
+        transition_before
+    };
+    #[cfg(not(feature = "touch-ui"))]
+    let refused_to = transition_before;
     // The one event whose index came from a row the storage task just looked
     // up. The open it owes is fenced to the catalog that lookup ran against.
     let catalog_fence = match event {
@@ -2052,7 +2062,7 @@ async fn handle_library_event(
     let dispatched = dispatch_transition_storage(
         parked,
         state,
-        &transition_before,
+        &refused_to,
         command,
         request_id,
         opening_book,

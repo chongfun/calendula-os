@@ -1417,7 +1417,12 @@ fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
         DisplayOrientation::LandscapeButtonsBottom,
     ] {
         device.app.orientation = orientation;
+        // Lay the book out for this orientation. A choice that goes back to
+        // the page's own type shows the page.
+        device.choose_type(family(FontFamily::Merriweather));
+        device.choose_type(family(FontFamily::Literata));
         let mut metrics = MetricCache::new();
+        assert!(!sample_pixels(&device, &Framebuffer::new()).contains(&false));
         let mut last = Vec::new();
         for choice in [
             family(FontFamily::Merriweather),
@@ -1439,6 +1444,8 @@ fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
                 request.font_family == FontFamily::Custom
             );
             let sample = sample_pixels(&device, &draw_sample(&device, &card, &mut metrics));
+            // A clear pixel is ink.
+            assert!(sample.contains(&false), "{choice:?} drew no ink");
             assert!(sample != last, "{choice:?} changed nothing");
             last = sample;
         }

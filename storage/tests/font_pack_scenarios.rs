@@ -1344,6 +1344,37 @@ mod type_sheet {
         }
     }
 
+    /// The page's pack goes while another typeface is picked. The rescan also
+    /// numbers the books again, so the reader lands in the Library, and the
+    /// book opens there in the typeface they picked.
+    #[test]
+    fn a_rescan_that_drops_the_pages_pack_keeps_the_picked_typeface() {
+        let card = two_packs();
+        let mut device = on_the_type_sheet(&card);
+        device.choose_type(typeface(SettingValue::FontPack(0)));
+        assert_eq!(device.store.type_settings().family, FontFamily::Custom);
+        device.sample_type(typeface(SettingValue::FontFamily(FontFamily::Merriweather)));
+        assert_eq!(device.app.font_family, FontFamily::Custom);
+
+        card.put_short("READER/FONTS/AARDVARK.FNT", &tiny_pack("Aardvark", 77));
+        device.send(app_core::StorageCommand::RefreshCatalog);
+        device.settle();
+        assert_eq!(device.app.view, AppView::Library);
+        assert_eq!(device.app.font_family, FontFamily::Merriweather);
+
+        device.touch(UiAction::ListRow {
+            view: AppView::Library,
+            row: 0,
+            toggle_expand: false,
+        });
+        assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+        assert_eq!(device.store.type_settings(), device.app.type_settings());
+        assert_eq!(
+            device.store.type_settings().family,
+            FontFamily::Merriweather
+        );
+    }
+
     /// The store is in the typeface the app shows, with that pack's faces.
     fn assert_settled(device: &Device, family: FontFamily, pack: u8, file: Option<&str>) {
         assert!(!device.app.touch_relayout_pending, "{:?}", device.log);
