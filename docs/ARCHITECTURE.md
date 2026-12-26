@@ -946,7 +946,9 @@ the chip by its level and a bouncing contact would do so at once. A press during
 that wait cancels a sleep that the idle timeout started. After an explicit request
 the press is the request, so the sleep goes on when it ends. The input task then
 answers a fence with one last poll and uses no bus until it gets the key back, so
-the sleep cannot cut an I2C transfer short.
+the sleep cannot cut an I2C transfer short. The key is read once more after that. If
+it is down again, an idle sleep is canceled, and an explicit one gives the key back
+and starts over from the loan.
 
 A wake is a reset, and the bootloader starts the other slot if the running one was
 not marked valid. The other slot can hold stock firmware, which does not lift the
@@ -980,7 +982,7 @@ have no hold as the chip goes to sleep. That takes the flash pads away while a
 helper of its loop still runs from flash. The helper is in the instruction cache
 by then, because the loop has already called it for GPIO22. The loop is in RAM only
 because the compiler inlines it. `tools/sleep_entry.py` checks both in every image
-that `tools/check.sh s3-stack-frames` builds.
+that `tools/check.sh s3-stack-frames` builds or `tools/build-release.sh` packages.
 
 A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
 card is identified again, the panel starts with an init and a full waveform, and

@@ -18,15 +18,20 @@ It follows the control flow from the loop to the endless jump that waits for the
 chip to go down, and fails when
 
 - the loop is not inside the RAM function, or its end cannot be found,
+- any way out of that code comes before the chip has answered the sleep request, or
+  goes to another function,
 - a call in between goes to flash, other than to `lp_number`, or cannot be resolved,
 - that code reads data from flash, or `lp_number` runs anything for a flash pad or a
   later one that it did not already run for GPIO22.
+
+It finds a read from flash when it can work out the address from constants. It says
+nothing about a read through a pointer that the code gets from memory.
 
 Usage:
     tools/sleep_entry.py <fw.elf | disassembly.txt>
 
 Set LLVM_OBJDUMP to the GNU objdump of the pinned S3 toolchain, as
-`tools/check.sh s3-stack-frames` does. It resolves literal loads and skips the
+`tools/check.sh s3-sleep-entry` does. It resolves literal loads and skips the
 literal pools, and LLVM's does neither.
 """
 
@@ -60,9 +65,12 @@ FIRST_FLASH_PAD = 26
 PAD_COUNT = 49
 # RTC_CNTL_STATE0, where the sleep request goes.
 SLEEP_REQUEST_REG = 0x6000_8018
+# RTC_CNTL_INT_RAW, which says that the chip woke or refused the request.
+SLEEP_ANSWER_REG = 0x6000_8044
 
 FUNC_RE = re.compile(r"^(?P<addr>[0-9a-f]+) <(?P<name>.+)>:\s*$")
-INSN_RE = re.compile(r"^\s*(?P<addr>[0-9a-f]+):\s+(?:[0-9a-f]{2,8}\s+)+(?P<text>[a-z].*)$")
+# The columns are split by tabs. `add` is made of hex digits too.
+INSN_RE = re.compile(r"^\s*(?P<addr>[0-9a-f]+):\t[0-9a-f ]+\t(?P<text>[a-z].*)$")
 TARGET_RE = re.compile(r"^(?:0x)?(?P<addr>[0-9a-f]+)$")
 # `l32r a8, <address of the literal> <symbol> (<its value> <symbol>)`
 LITERAL_RE = re.compile(r"> \((?P<value>[0-9a-f]+)(?: <|\))")
@@ -70,6 +78,7 @@ SYM_RE = re.compile(r"^(?P<addr>[0-9a-f]{8}) .{7} \S+\s+(?P<size>[0-9a-f]{8}) (?
 REG_RE = re.compile(r"^a(?:1[0-5]|[0-9])$")
 
 NO_FALLTHROUGH = {"j", "jx", "ret", "ret.n", "retw", "retw.n", "ill", "ill.n"}
+LOADS = {"l8ui", "l16ui", "l16si", "l32i", "l32i.n", "l32ai", "l32ex", "l32e", "lsi", "lsip"}
 STORES = {"s8i", "s16i", "s32i", "s32i.n", "s32c1i", "s32e", "s32nb", "ssi", "ssip"}
 # Neither writes an address register.
 NO_RESULT = STORES | NO_FALLTHROUGH | {"memw", "extw", "isync", "dsync", "esync", "rsync", "nop"}
@@ -203,6 +212,21 @@ class Elf:
 
 Values = dict[str, int]
 
+ARITHMETIC = {
+    "movi": lambda value: value,
+    "mov": lambda value: value,
+    "and": lambda left, right: left & right,
+    "add": lambda left, right: left + right,
+    "addi": lambda left, right: left + right,
+    "addmi": lambda left, right: left + right,
+    "extui": lambda value, shift, bits: value >> shift & ((1 << bits) - 1),
+}
+
+
+def operand(op: str, values: Values) -> int | None:
+    """The value of a register, where that is known, or of an immediate."""
+    return values.get(op) if REG_RE.match(op) else int(op, 0)
+
 
 def step(insn: Insn, values: Values) -> Values:
     """What the registers and the stack slots hold after `insn`, where that is known."""
@@ -226,10 +250,12 @@ def step(insn: Insn, values: Values) -> Values:
         return out
     if insn.mnem in NO_RESULT or insn.is_branch or not ops:
         return out
+    mnem = insn.mnem.removesuffix(".n")
     if insn.mnem == "l32r":
         value = insn.literal
-    elif insn.mnem in ("mov", "mov.n"):
-        value = values.get(ops[1])
+    elif mnem in ARITHMETIC:
+        inputs = [operand(op, values) for op in ops[1:]]
+        value = None if None in inputs else ARITHMETIC[mnem](*inputs) & 0xFFFF_FFFF
     elif insn.mnem in ("l32i", "l32i.n") and ops[1] == "a1":
         value = values.get(f"slot {int(ops[2], 0)}")
     else:
@@ -245,14 +271,19 @@ def step(insn: Insn, values: Values) -> Values:
     return out
 
 
-def known_values(function: Function) -> dict[int, Values]:
-    """What is known before each instruction, on every path that reaches it."""
-    known: dict[int, Values] = {0: {}}
-    work = [0]
+def known_values(
+    function: Function, region: set[int], start: int, values: Values
+) -> dict[int, Values]:
+    """What is known before each instruction of `region`, on every path to it that
+    begins at `start` with `values` and stays in the region."""
+    known = {start: values}
+    work = [start]
     while work:
         i = work.pop()
         after = step(function.insns[i], known[i])
         for succ in function.successors(i):
+            if succ not in region:
+                continue
             if succ in known:
                 joined = {k: v for k, v in known[succ].items() if after.get(k) == v}
                 if joined == known[succ]:
@@ -262,6 +293,21 @@ def known_values(function: Function) -> dict[int, Values]:
                 known[succ] = after
             work.append(succ)
     return known
+
+
+def region_values(function: Function, start: int, region: set[int]) -> dict[int, Values]:
+    """What is known in `region`, on the paths that go through `start`. One that skips
+    the pad loop leaves the flash on, so what it puts in the registers is no matter."""
+    everything = set(range(len(function.insns)))
+    before = known_values(function, everything, 0, {})[start]
+    return known_values(function, region, start, before)
+
+
+def read_address(insn: Insn, values: Values) -> int | None:
+    """The address that a load reads, where that is known."""
+    if insn.mnem not in LOADS or insn.ops[1] not in values:
+        return None
+    return values[insn.ops[1]] + int(insn.ops[2], 0)
 
 
 Edges = dict[int, list[int]]
@@ -283,8 +329,9 @@ def always_before(start: int, forward: Edges) -> set[int]:
     return {i for i in forward if i != start and start not in reach({0}, forward, {i})}
 
 
-def sleep_region(function: Function) -> set[int]:
-    """Every instruction on a way from the pad loop to the final endless jump."""
+def sleep_region(function: Function) -> tuple[int, set[int]]:
+    """The start of the pad loop, and every instruction on a way from there to the
+    final endless jump."""
 
     def loads(registers: range) -> set[int]:
         # `None in range` compares every number of the range.
@@ -317,17 +364,24 @@ def sleep_region(function: Function) -> set[int]:
         raise CheckFailed("no endless jump follows the pad loop, so its end is unknown")
     if not any(function.insns[i].literal == SLEEP_REQUEST_REG for i in region):
         raise CheckFailed("no sleep request follows the pad loop")
-    return region
-
-
-ARITHMETIC = {
-    "movi": lambda value: value,
-    "mov": lambda value: value,
-    "and": lambda left, right: left & right,
-    "add": lambda left, right: left + right,
-    "addi": lambda left, right: left + right,
-    "extui": lambda value, shift, bits: value >> shift & ((1 << bits) - 1),
-}
+    # The only way out is the one that a light sleep takes when it is over. Any other,
+    # or code that ends in a jump to a computed address, would go unchecked.
+    # A single look at the register is no wait, so only a loop around it counts.
+    known = region_values(function, start, region)
+    waits = {
+        i
+        for i in region
+        if read_address(function.insns[i], known.get(i, {})) == SLEEP_ANSWER_REG
+        and i in reach(set(forward[i]), forward, before)
+    }
+    unanswered = reach({start}, forward, before | waits) | reach(waits, backward, before)
+    for i in sorted(unanswered & region):
+        if set(forward[i]) - region:
+            raise CheckFailed(
+                f"{function.insns[i].addr:#x} in {function.name} can leave the way to the "
+                "endless jump before the chip has answered the sleep request"
+            )
+    return start, region
 
 
 def run_helper(function: Function, gpio: int) -> set[int]:
@@ -354,7 +408,7 @@ def run_helper(function: Function, gpio: int) -> set[int]:
         if mnem == "retw":
             return ran
         if mnem in ARITHMETIC:
-            regs[insn.ops[0]] = ARITHMETIC[mnem](*map(value, insn.ops[1:]))
+            regs[insn.ops[0]] = ARITHMETIC[mnem](*map(value, insn.ops[1:])) & 0xFFFF_FFFF
         elif mnem in ("bltu", "bltui", "bgeu", "bgeui"):
             below = value(insn.ops[0]) < value(insn.ops[1])
             taken = below == mnem.startswith("bltu")
@@ -380,9 +434,11 @@ def check_helper(function: Function) -> None:
             )
 
 
-def check_region(image: Listing | Elf, function: Function, region: set[int]) -> list[str]:
+def check_region(
+    image: Listing | Elf, function: Function, start: int, region: set[int]
+) -> list[str]:
     """Check the calls and the flash reads of `region`, and return its callees."""
-    known = known_values(function)
+    known = region_values(function, start, region)
     callees: list[str] = []
     for i in sorted(region):
         insn = function.insns[i]
@@ -390,9 +446,14 @@ def check_region(image: Listing | Elf, function: Function, region: set[int]) -> 
             raise CheckFailed(f"{insn.addr:#x} in {function.name} reads flash at {insn.literal:#x}")
         if insn.mnem == "jx":
             raise CheckFailed(f"{insn.addr:#x} in {function.name} jumps to a computed address")
+        if (insn.is_branch or insn.mnem == "j") and insn.target not in function.index:
+            raise CheckFailed(f"{insn.addr:#x} in {function.name} goes to another function")
+        values = known.get(i, {})
+        addr = read_address(insn, values)
+        if addr is not None and (addr in FLASH_DATA or addr in FLASH_CODE):
+            raise CheckFailed(f"{insn.addr:#x} in {function.name} reads flash at {addr:#x}")
         if not insn.is_call:
             continue
-        values = known.get(i, {})
         target = values.get(insn.ops[0]) if "x" in insn.mnem else insn.target
         if target is None:
             raise CheckFailed(f"the call at {insn.addr:#x} in {function.name} cannot be resolved")
@@ -411,7 +472,7 @@ def check_region(image: Listing | Elf, function: Function, region: set[int]) -> 
         if HELPER in name:
             check_helper(callee)
         elif callee.name != function.name:
-            check_region(image, callee, set(range(len(callee.insns))))
+            check_region(image, callee, 0, set(range(len(callee.insns))))
     return callees
 
 
@@ -425,11 +486,11 @@ def check(image: Listing | Elf) -> str:
         raise CheckFailed(f"no code was found for {SLEEP_FUNCTION}")
     if found[0] not in RAM_CODE:
         raise CheckFailed(f"{SLEEP_FUNCTION} is at {found[0]:#x}, which is not in RAM")
-    region = sleep_region(function)
-    callees = check_region(image, function, region)
-    start = function.insns[min(region)].addr
+    start, region = sleep_region(function)
+    callees = check_region(image, function, start, region)
     return (
-        f"  deep sleep turns the pads off from {start:#x} in RAM, {len(region)} instructions, "
+        f"  deep sleep turns the pads off from {function.insns[start].addr:#x} in RAM, "
+        f"{len(region)} instructions, "
         f"calls: {', '.join(callees) or 'none'}"
     )
 
@@ -599,6 +660,64 @@ class SleepEntryTests(unittest.TestCase):
             ("l32i	a8, a1, 68", "l32r	a8, 40378a70 <x+0x1> (3c0a0000 <LP_NUMBERS>)"),
         )
 
+    def test_a_flash_read_through_a_register_fails(self):
+        # The address is ready before the loop, and only the read is in the region.
+        before = "4037b1bc:\tb60c      \tmovi.n\ta6, 11"
+        flash = "4037b1b6:\t000000        \tl32r\ta3, 40378a70 <x+0x1> (3c0a0000 <LP_NUMBERS>)\n"
+        read = "l32i.n\ta8, a1, 44"
+        self.assert_fails(
+            "4037b22a in .* reads flash at 0x3c0a0000",
+            (before, flash + before),
+            (read, "l32i\ta8, a3, 0"),
+        )
+        offset = "4037b1b9:\t000000        \taddmi\ta3, a3, 0x100\n"
+        self.assert_fails(
+            "4037b22a in .* reads flash at 0x3c0a0104",
+            (before, flash + offset + before),
+            (read, "l8ui\ta8, a3, 4"),
+        )
+        # Every letter of `add` is a hex digit, like the instruction bytes before it.
+        parts = (
+            "4037b1b6:\t000000        \tl32r\ta3, 40378a70 <x+0x1> (3c000000 <X>)\n"
+            "4037b1b9:\t000000        \tl32r\ta4, 40378a74 <x+0x5> (000a0000 <Y>)\n"
+        )
+        self.assert_fails(
+            "4037b22a in .* reads flash at 0x3c0a0000",
+            (before, parts + before),
+            ("4037b1bc:", "4037b1bb:\t000000        \tadd\ta3, a3, a4\n4037b1bc:"),
+            (read, "l32i\ta8, a3, 0"),
+        )
+
+    def test_the_wait_may_load_the_address_once(self):
+        # The loop goes back to the read, and a8 keeps the address.
+        text = SAMPLE.replace("l32r\ta9, 40378a6c", "l32r\ta8, 40378a6c")
+        text = text.replace("l32i.n\ta10, a9, 0", "l32i.n\ta9, a8, 0")
+        text = text.replace("beqz\ta9, 4037b246 <", "beqz\ta9, 4037b24c <")
+        self.assertNotEqual(text, SAMPLE)
+        check(Listing(text))
+
+    def test_a_way_out_before_the_answer_fails(self):
+        # The branch at 4037b1da still leads to the endless jump.
+        for way_out in ("jx\ta8", "retw.n", "j\t4037b26c <x+0x6ac>"):
+            self.assert_fails(
+                "4037b1da in .* can leave .* before the chip has answered",
+                ("l32i\ta8, a1, 68", way_out),
+            )
+        # This branch leaves the wait before the chip answers.
+        self.assert_fails(
+            "4037b24e in .* can leave .* before the chip has answered",
+            ("4037b251:", "4037b24e:\t000000        \tbnez\ta10, 4037b26c <x+0x6ac>\n4037b251:"),
+        )
+        # This code reads the answer once and does not loop.
+        self.assert_fails(
+            "4037b25e in .* can leave .* before the chip has answered",
+            ("beqz\ta9, 4037b246 <", "beqz\ta9, 4037b25e <"),
+        )
+        self.assert_fails(
+            "4037b1da in .* goes to another function",
+            ("bnez\ta9, 4037b21f <", "bnez\ta9, 4037c000 <"),
+        )
+
     def test_a_helper_that_leaves_its_cache_line_fails(self):
         self.assert_fails(
             "runs `call8` at 0x42347512 for GPIO22",
@@ -613,6 +732,15 @@ class SleepEntryTests(unittest.TestCase):
         self.assert_fails(
             "runs 0x42347516 for GPIO26",
             ("033a87        	bltu	a10, a8", "033a87        	bgeui	a10, 26"),
+        )
+
+    def test_the_helper_subtracts_in_32_bits(self):
+        # The pad less 60 wraps to a large number, so this goes on to the flash call.
+        self.assert_fails(
+            "runs `call8` at 0x42347512 for GPIO22",
+            ("movi.n\ta8, 48", "addi\ta10, a10, -60"),
+            ("bltu\ta8, a10, 4234751a", "bltui\ta10, 2, 42347516"),
+            ("movi.n\ta2, 0", "call8\t42347298 <sleep_impl::rtc_sleep_pu>"),
         )
 
     def test_a_ram_callee_is_followed(self):

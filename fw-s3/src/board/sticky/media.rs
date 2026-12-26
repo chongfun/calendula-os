@@ -184,16 +184,15 @@ impl StickyMedia {
         // A card put in since the last session is still in SD mode, where it can
         // take panel traffic for commands.
         self.bus.identify_new_card();
-        #[cfg(feature = "bench-selftest")]
-        let started = Instant::now();
         let ran = self
             .panel()
             .flush(fb, prev_fb, mode, dark_background, turn_off)
             .await;
         #[cfg(feature = "bench-selftest")]
         if let Some(psram_ready) = self.sleep_bench_due.take() {
-            let first = ran.as_ref().ok().copied();
-            super::sleep_bench::report(first, started.elapsed().as_millis(), psram_ready).await;
+            // A plate can have refreshed the panel before this.
+            let (first, first_ms) = self.panel().first_flush().unwrap_or((None, 0));
+            super::sleep_bench::report(first, first_ms, psram_ready).await;
         }
         let ran = ran?;
         #[cfg(feature = "bench-selftest")]
