@@ -1280,6 +1280,17 @@ fn draw_sample(device: &Device, card: &Card, metrics: &mut MetricCache) -> Frame
     fb
 }
 
+/// The sample's own pixels. The sheet below it names the choice, so it
+/// changes with every tap.
+#[cfg(feature = "touch-ui")]
+fn sample_pixels(device: &Device, fb: &Framebuffer) -> Vec<bool> {
+    let bounds = ui::app_render::type_sample_bounds(device.app.render_request(RenderKind::Page));
+    (bounds.top.max(0) as usize..bounds.bottom as usize)
+        .flat_map(|y| (0..fb.frame_width()).map(move |x| (x, y)))
+        .map(|(x, y)| fb.pixel(x, y))
+        .collect()
+}
+
 #[cfg(feature = "touch-ui")]
 fn text_reloads(device: &Device) -> usize {
     let replaced = |event: &&app_core::LibraryEvent| {
@@ -1367,6 +1378,10 @@ fn leaving_the_type_sheet_by_settings_keeps_the_choice_and_the_place() {
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Large),
         ));
+        assert!(
+            device.task.pending_progress.is_some(),
+            "the page must still be unsaved"
+        );
         device.touch(UiAction::OpenView(AppView::Settings));
         assert_eq!(device.app.view, AppView::Settings);
         assert_eq!(device.app.font_size, FontSize::Large);
@@ -1403,7 +1418,7 @@ fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
     ] {
         device.app.orientation = orientation;
         let mut metrics = MetricCache::new();
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut last = Vec::new();
         for choice in [
             family(FontFamily::Merriweather),
             family(FontFamily::Literata),
@@ -1423,9 +1438,9 @@ fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
                 storage::views::settings_custom_preview_on_card(request, &device.store),
                 request.font_family == FontFamily::Custom
             );
-            let frame = draw_sample(&device, &card, &mut metrics).bytes().to_vec();
-            assert!(frames.last() != Some(&frame), "{choice:?} changed nothing");
-            frames.push(frame);
+            let sample = sample_pixels(&device, &draw_sample(&device, &card, &mut metrics));
+            assert!(sample != last, "{choice:?} changed nothing");
+            last = sample;
         }
 
         // The card face stays above the sheet, and a refused read leaves the
@@ -1493,16 +1508,12 @@ fn a_card_faces_type_sample_is_kerned_like_the_page() {
             request,
             &device.store
         ));
-        let bounds = ui::app_render::type_sample_bounds(request);
         let custom = draw_sample(&device, &card, &mut metrics);
-        // Only the text is compared. The sheet names the typeface.
-        let mut differing = 0;
-        for y in bounds.top.max(0) as usize..bounds.bottom as usize {
-            for x in 0..custom.frame_width() {
-                differing += usize::from(custom.pixel(x, y) != built_in.pixel(x, y));
-            }
-        }
-        differing
+        let (custom, built_in) = (
+            sample_pixels(&device, &custom),
+            sample_pixels(&device, &built_in),
+        );
+        custom.iter().zip(&built_in).filter(|(a, b)| a != b).count()
     };
     assert_eq!(sample(true), 0);
     assert!(sample(false) > 0);
