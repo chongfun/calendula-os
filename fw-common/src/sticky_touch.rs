@@ -659,7 +659,7 @@ mod tests {
         let (mut running, _) = RunningTouch::start(TouchTransform::STICKY_EXTENT);
         // The extent is legal, and a little more is still a finger at the edge.
         for (x, y) in [(480, 800), (540, 900)] {
-            assert_eq!(running.result(report(1, 0, x, y)), contact(1, x, y));
+            assert_eq!(running.result(report(1, 0, x, y)), contact(1, 479, 799));
         }
         assert_eq!(running.result(report(5, 0, 1, 2)), contact(5, 1, 2));
         for (failures, wild) in (1..).zip([

@@ -235,9 +235,6 @@ const fn rescale_axis(value: u16, from: u16, to: u16) -> u16 {
     if from < 2 || to < 2 {
         return 0;
     }
-    if from == to {
-        return value;
-    }
     let (from_max, to_max) = (from as u32 - 1, to as u32 - 1);
     let value = if value as u32 > from_max {
         from_max
@@ -736,6 +733,15 @@ mod tests {
         let sensor = TouchTransform::STICKY_EXTENT;
         let point = TouchPoint { x: 123, y: 456 };
         assert_eq!(sensor.rescale(point, sensor), point);
+        for (raw, kept) in [((479, 799), (479, 799)), ((480, 800), (479, 799))] {
+            assert_eq!(
+                sensor.rescale(TouchPoint { x: raw.0, y: raw.1 }, sensor),
+                TouchPoint {
+                    x: kept.0,
+                    y: kept.1
+                }
+            );
+        }
 
         // An axis too short to have two ends has nothing to scale.
         for short in [0, 1] {
