@@ -7093,8 +7093,11 @@ impl ReaderState {
             {
                 // The resident SD section was built for Custom and cannot be
                 // drawn under Literata without a reload; latch terminal retry
-                // so usability guards and the renderer do not trust it.
-                self.page_layout = None;
+                // so usability guards and the renderer do not trust it. A lost
+                // stamp stays, to turn away pages still built in that pack.
+                if !layout_lost {
+                    self.page_layout = None;
+                }
                 self.unreadable_book = Some(self.book_id);
                 self.reading_overlay = ReadingOverlay::None;
             }
@@ -19440,6 +19443,35 @@ mod tests {
         assert_eq!(refused.font_family, FontFamily::Merriweather);
         assert_eq!(refused.reading_overlay, ReadingOverlay::None);
         assert!(refused.book_unreadable());
+
+        // Pages the storage task was still building in the lost pack do not
+        // make the book readable again.
+        let late = refused.apply_library_event(
+            CTX,
+            LibraryEvent::Loaded {
+                book_id: before.book_id,
+                pages: 300,
+                complete: true,
+                chapters: 5,
+                current_chapter: 2,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: false,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+                layout_stamp: Some(LayoutStamp::for_settings(
+                    before.type_settings(),
+                    is_portrait(before.orientation),
+                )),
+            },
+        );
+        assert!(late.book_unreadable());
+        assert_eq!(
+            (late.page, late.sd_page_count),
+            (refused.page, refused.sd_page_count)
+        );
 
         // The page's own typeface is still there, so the sheet stays open.
         let chosen = touch_action(step_typeface(type_sheet_over_card_book(), lost), larger);
