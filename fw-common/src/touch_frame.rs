@@ -265,13 +265,14 @@ pub fn set_type_draft_open(open: bool) {
 
 /// When the idle time runs out over a waiting type choice, have the app close
 /// the sheet and lay the book out before sleep. The power task sleeps once the
-/// new pages are up, unless a touch or press comes first. False when no choice
-/// is waiting.
-pub fn sleep_through_type_sheet() -> bool {
+/// new pages are up, unless a touch or press comes first. `seen` is the
+/// activity it went by. False when no choice is waiting.
+pub fn sleep_through_type_sheet(seen: crate::PowerActivitySnapshot) -> bool {
     if !TYPE_DRAFT_OPEN.load(portable_atomic::Ordering::Acquire) {
         return false;
     }
-    let _ = crate::INPUT_EVENTS.try_send(app_core::InputEvent::IdleTimeout);
+    let (activity, _) = seen.sequences();
+    let _ = crate::INPUT_EVENTS.try_send(app_core::InputEvent::IdleTimeout { activity });
     true
 }
 

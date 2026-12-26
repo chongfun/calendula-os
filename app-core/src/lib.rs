@@ -403,10 +403,10 @@ pub enum InputEvent {
     #[cfg(feature = "touch-ui")]
     HomeTap { battery_percent: u8 },
     /// The idle time ran out over a type choice that waits in the Type sheet.
-    /// The app task closes the sheet for it. It is not a press, so it does not
-    /// count as activity.
+    /// The app task closes the sheet for it, unless there is activity newer
+    /// than `activity`. It is not a press, so it does not count as activity.
     #[cfg(feature = "touch-ui")]
-    IdleTimeout,
+    IdleTimeout { activity: u32 },
 }
 
 impl InputEvent {
@@ -5166,7 +5166,7 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             InputEvent::HomeTap { battery_percent } => self.apply_home_tap(ctx, battery_percent),
             #[cfg(feature = "touch-ui")]
-            InputEvent::IdleTimeout => self,
+            InputEvent::IdleTimeout { .. } => self,
         };
         #[cfg(feature = "touch-ui")]
         {

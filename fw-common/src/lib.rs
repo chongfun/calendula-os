@@ -1866,9 +1866,9 @@ mod tests {
         };
 
         // 1. Two choices and Close cost one open.
-        assert!(!sleep_through_type_sheet());
+        assert!(!sleep_through_type_sheet(power_activity_snapshot()));
         let ep_sheet = open_type_sheet(&mut task, &mut cx, &mut map, orientation, ep_read, true);
-        assert!(!sleep_through_type_sheet());
+        assert!(!sleep_through_type_sheet(power_activity_snapshot()));
         let ep_sheet = sample_size(&mut task, &mut cx, &map, ep_sheet);
         let ep_sheet = sample_size(&mut task, &mut cx, &map, ep_sheet);
         INPUT_EVENTS
@@ -1945,9 +1945,22 @@ mod tests {
             );
             sample_size(&mut task, &mut cx, &map, ep_sheet);
             while POWER_EVENTS.try_receive().is_ok() {}
-            let activity = power_activity_snapshot();
+            let mut activity = power_activity_snapshot();
             if idle {
-                assert!(sleep_through_type_sheet());
+                // A finger down, or a press since the power task looked, means
+                // the reader is back, so the sheet stays.
+                set_touch_contact_veto(true);
+                assert!(sleep_through_type_sheet(activity));
+                assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(STORAGE_COMMANDS.try_receive().is_err());
+                set_touch_contact_veto(false);
+                assert!(sleep_through_type_sheet(activity));
+                note_physical_input_activity(AppView::Reading);
+                assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(STORAGE_COMMANDS.try_receive().is_err());
+
+                activity = power_activity_snapshot();
+                assert!(sleep_through_type_sheet(activity));
             } else {
                 INPUT_EVENTS.try_send(power).unwrap();
             }

@@ -594,7 +594,7 @@ async fn run_inner(
                     }
                 );
                 #[cfg(feature = "touch-ui")]
-                let idle_timeout = matches!(event, InputEvent::IdleTimeout);
+                let idle_timeout = matches!(event, InputEvent::IdleTimeout { .. });
                 #[cfg(not(feature = "touch-ui"))]
                 let idle_timeout = false;
                 // Power with a type choice waiting closes the Type sheet
@@ -610,6 +610,15 @@ async fn run_inner(
                 let closes_type_sheet = false;
                 if idle_timeout && !closes_type_sheet {
                     continue;
+                }
+                // The reader came back after the power task last looked.
+                #[cfg(feature = "touch-ui")]
+                if let InputEvent::IdleTimeout { activity } = event {
+                    if crate::power_activity_snapshot().sequences().0 != activity
+                        || crate::background_work_deferred_by_contact()
+                    {
+                        continue;
+                    }
                 }
                 #[cfg(feature = "touch-ui")]
                 let event = if closes_type_sheet {

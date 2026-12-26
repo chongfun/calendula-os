@@ -126,7 +126,7 @@ pub async fn run(mut lpwr: LPWR<'static>) {
                     deadline = Instant::now() + idle;
                     continue;
                 }
-                if fw_common::sleep_through_type_sheet() {
+                if fw_common::sleep_through_type_sheet(seen_activity) {
                     esp_println::println!("s3-power: idle timeout closes the type sheet");
                     deadline = Instant::now() + Duration::from_secs(1);
                     continue;
