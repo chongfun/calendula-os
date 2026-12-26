@@ -1305,6 +1305,9 @@ pub const READER_PAGE_BOTTOM: i16 = display::HEIGHT as i16 - 23;
 /// lines while it is up. Shallow because the portrait key strip names keys
 /// with single 24px icons centered 24 rows up.
 pub const PORTRAIT_READING_SHEET_HEIGHT: i16 = 48;
+/// Rows the sheet's status line adds above its keys: the chapter, how far
+/// through the book the page is, and the battery.
+pub const PORTRAIT_READING_SHEET_STATUS_HEIGHT: i16 = 28;
 /// Extra bottom inset in portrait so the page counter and last body line
 /// clear the physical bezel shadow at the bottom short edge of the panel.
 pub const PORTRAIT_FOOTER_LIFT: i16 = 8;
