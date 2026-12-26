@@ -903,7 +903,7 @@ have no hold as the chip goes to sleep. That takes the flash pads away while a
 helper of its loop still runs from flash. The helper is in the instruction cache
 by then, because the loop has already called it for GPIO22. The loop is in RAM only
 because the compiler inlines it. `tools/sleep_entry.py` checks both in every image
-that `tools/check.sh s3-stack-frames` builds.
+that `tools/check.sh s3-stack-frames` builds or `tools/build-release.sh` packages.
 
 A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
 card is identified again, and the panel starts with an init and a full waveform.

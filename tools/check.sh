@@ -45,6 +45,21 @@ require_python() {
     PYTHON_CHECKED=1
 }
 
+# Find the GNU objdump of the pinned S3 toolchain. It consults .xt.prop to skip the
+# literal pools mixed into executable sections. LLVM objdump treats those bytes as
+# instructions and reports thousands of bogus a1 writes.
+require_s3_objdump() {
+    # shellcheck source=tools/s3-toolchain.env
+    source "$(dirname "$0")/s3-toolchain.env"
+    S3_SYSROOT="$(rustup run "$S3_TOOLCHAIN" rustc --print sysroot)"
+    S3_OBJDUMP="$(find "$S3_SYSROOT/xtensa-esp-elf" -type f \
+        \( -name 'xtensa-esp-elf-objdump' -o -name 'objdump' \) -print -quit)"
+    if [ -z "$S3_OBJDUMP" ] || [ ! -x "$S3_OBJDUMP" ]; then
+        echo "error: pinned S3 GNU objdump not found in $S3_SYSROOT" >&2
+        exit 1
+    fi
+}
+
 # Run checks in parallel, printing each one's output whole and in order, so
 # a failure shows under its check's name. Each argument is a check name and
 # its options, as in "test-host touch-ui". Checks sharing a build directory
@@ -378,33 +393,28 @@ case "$COMMAND" in
             echo "Building S3 $S3_BOARD release firmware and checking Rust stack frames..."
             tools/cargo-s3.sh build --release --locked --no-default-features \
                 --features "$S3_FEATURES"
-            # The GNU Xtensa disassembler consults .xt.prop to skip literal
-            # pools mixed into executable sections. LLVM objdump treats those
-            # bytes as instructions and reports thousands of bogus a1 writes.
-            # Select GNU binutils only from the pinned S3 toolchain.
-            # shellcheck source=tools/s3-toolchain.env
-            source "$(dirname "$0")/s3-toolchain.env"
+            require_s3_objdump
             # shellcheck source=target/toolchains/export-esp.sh
             source "$(dirname "$0")/../target/toolchains/export-esp.sh"
-            S3_SYSROOT="$(rustup run "$S3_TOOLCHAIN" rustc --print sysroot)"
-            S3_OBJDUMP="$(find "$S3_SYSROOT/xtensa-esp-elf" -type f \
-                \( -name 'xtensa-esp-elf-objdump' -o -name 'objdump' \) -print -quit)"
-            if [ -z "$S3_OBJDUMP" ] || [ ! -x "$S3_OBJDUMP" ]; then
-                echo "error: pinned S3 GNU objdump not found in $S3_SYSROOT" >&2
-                exit 1
-            fi
             "$S3_OBJDUMP" --version | head -n 1
             LLVM_DIR="$(dirname "$CLANG_PATH")"
             "$PYTHON" -m unittest tools/stack_frames.py
             LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$LLVM_DIR/llvm-nm" \
                 "$PYTHON" tools/stack_frames.py --arch xtensa --budget 24576 \
                 fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
-            # Both boards enter deep sleep through the same esp-hal code.
-            echo "Checking that deep sleep stays out of flash once its pads are off..."
             "$PYTHON" -m unittest tools/sleep_entry.py
-            LLVM_OBJDUMP="$S3_OBJDUMP" "$PYTHON" tools/sleep_entry.py \
-                fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
+            "$0" s3-sleep-entry
         fi
+        ;;
+    s3-sleep-entry)
+        # Both boards enter deep sleep through the same esp-hal code. This checks
+        # the last S3 release build, and tools/build-release.sh runs it before
+        # it packages one.
+        require_python
+        require_s3_objdump
+        echo "Checking that deep sleep stays out of flash once its pads are off..."
+        LLVM_OBJDUMP="$S3_OBJDUMP" "$PYTHON" tools/sleep_entry.py \
+            fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
         ;;
     s3)
         S3_BOARD="${1:-x4-pro}"
@@ -467,7 +477,7 @@ case "$COMMAND" in
         run_parallel "${ALL_CHECKS[@]}"
         ;;
     *)
-        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
+        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3-sleep-entry|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
         echo "  'all' runs all required C3/root checks, plus S3 when tools/setup-s3.sh is installed."
         exit 1
         ;;
