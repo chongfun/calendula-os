@@ -746,6 +746,10 @@ impl TouchPollController {
         if !self.stale_until_lift {
             self.contact.get_or_insert(ContactTimer::new(None, now_ms));
         }
+        // The next single report can be of the other finger, so it sets a new anchor.
+        if let Some(contact) = &mut self.contact {
+            contact.anchor = None;
+        }
         self.retry_origin = None;
         let edge_slide = self.enter_inactive_hold();
         TouchPollOutcome {
@@ -1358,6 +1362,34 @@ mod tests {
                 ctrl.on_multi_contact(now)
             };
             assert_eq!(out, TouchPollOutcome::NONE);
+            assert_eq!(ctrl.contact_veto(), now < 8_000, "at {now}");
+        }
+    }
+
+    #[test]
+    fn the_finger_that_stays_after_two_contacts_has_not_moved() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        for now in (0..12_000).step_by(POLL_MS as usize) {
+            // The second finger is far from the first, which lifts at 3 seconds.
+            let raw = match now {
+                0..2_000 => TouchPoint::new(50, 50),
+                2_000..3_000 => {
+                    ctrl.on_multi_contact(now);
+                    continue;
+                }
+                _ => TouchPoint::new(400, 700),
+            };
+            ctrl.on_sample(
+                Some(raw),
+                now,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
             assert_eq!(ctrl.contact_veto(), now < 8_000, "at {now}");
         }
     }
