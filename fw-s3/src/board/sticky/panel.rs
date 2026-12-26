@@ -78,6 +78,10 @@ pub struct Settled {
 pub struct StickyPanel {
     bus: Bus,
     backend: Backend,
+    /// The first [`Self::flush`] of this boot for `sleep_bench`. It has the
+    /// refresh that ran, or `None` if it failed, and the milliseconds it took.
+    #[cfg(feature = "bench-selftest")]
+    first_flush: Option<(Option<RefreshMode>, u64)>,
 }
 
 impl StickyPanel {
@@ -100,7 +104,14 @@ impl StickyPanel {
                 },
                 Err(refusal) => Backend::Refused(refusal),
             },
+            #[cfg(feature = "bench-selftest")]
+            first_flush: None,
         }
+    }
+
+    #[cfg(feature = "bench-selftest")]
+    pub fn first_flush(&self) -> Option<(Option<RefreshMode>, u64)> {
+        self.first_flush
     }
 
     /// The bus the card shares. The caller deselects the panel first, and puts
@@ -167,8 +178,15 @@ impl StickyPanel {
         _dark_background: bool,
         turn_off: bool,
     ) -> Result<RefreshMode, PanelError> {
-        let settled = self.refresh(fb, prev_fb, mode, turn_off).await?;
-        Ok(settled.mode)
+        #[cfg(feature = "bench-selftest")]
+        let started = Instant::now();
+        let ran = self.refresh(fb, prev_fb, mode, turn_off).await;
+        #[cfg(feature = "bench-selftest")]
+        self.first_flush.get_or_insert_with(|| {
+            let ran = ran.as_ref().ok().map(|settled| settled.mode);
+            (ran, started.elapsed().as_millis())
+        });
+        Ok(ran?.mode)
     }
 
     pub async fn refresh(
