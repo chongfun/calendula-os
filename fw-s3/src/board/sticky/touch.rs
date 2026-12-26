@@ -287,24 +287,35 @@ fn now_ms() -> u32 {
 #[cfg(feature = "bench-selftest")]
 static ADDRESS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// When the controller last answered or stopped, in milliseconds since boot.
+#[cfg(feature = "bench-selftest")]
+static ADDRESS_AT_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 #[cfg(feature = "bench-selftest")]
 fn note_address(addr: u8) {
-    ADDRESS.store(addr, core::sync::atomic::Ordering::Relaxed);
+    ADDRESS_AT_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
+    ADDRESS.store(addr, core::sync::atomic::Ordering::Release);
 }
 
 #[cfg(feature = "bench-selftest")]
 pub fn address() -> u8 {
-    ADDRESS.load(core::sync::atomic::Ordering::Relaxed)
+    ADDRESS.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Waits for the controller to answer, and returns 0 if it has not after `limit`.
+/// Waits for the controller to answer. Returns 0 if it had not by `deadline`, even
+/// if the deadline had passed before this call.
 #[cfg(feature = "bench-selftest")]
-pub async fn wait_for_address(limit: Duration) -> u8 {
-    let started = Instant::now();
-    while address() == 0 && started.elapsed() < limit {
+pub async fn address_by(deadline: Instant) -> u8 {
+    while address() == 0 && Instant::now() < deadline {
         embassy_time::Timer::after_millis(10).await;
     }
-    address()
+    let addr = address();
+    let at_ms = u64::from(ADDRESS_AT_MS.load(core::sync::atomic::Ordering::Relaxed));
+    if at_ms <= deadline.as_millis() {
+        addr
+    } else {
+        0
+    }
 }
 
 /// The contact on the glass, for the line that its lift gets.

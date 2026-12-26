@@ -75,13 +75,22 @@ pub struct Settled {
     pub busy_ms: u64,
 }
 
+/// The first refresh that a boot tried, for `sleep_bench`.
+#[cfg(feature = "bench-selftest")]
+#[derive(Clone, Copy)]
+pub struct FirstFlush {
+    /// The refresh that ran, or `None` if it failed.
+    pub ran: Option<RefreshMode>,
+    pub took_ms: u64,
+    pub ended: Instant,
+}
+
 pub struct StickyPanel {
     bus: Bus,
     backend: Backend,
-    /// The first [`Self::flush`] of this boot for `sleep_bench`. It has the
-    /// refresh that ran, or `None` if it failed, and the milliseconds it took.
+    /// The first [`Self::flush`] of this boot.
     #[cfg(feature = "bench-selftest")]
-    first_flush: Option<(Option<RefreshMode>, u64)>,
+    first_flush: Option<FirstFlush>,
 }
 
 impl StickyPanel {
@@ -110,7 +119,7 @@ impl StickyPanel {
     }
 
     #[cfg(feature = "bench-selftest")]
-    pub fn first_flush(&self) -> Option<(Option<RefreshMode>, u64)> {
+    pub fn first_flush(&self) -> Option<FirstFlush> {
         self.first_flush
     }
 
@@ -182,9 +191,10 @@ impl StickyPanel {
         let started = Instant::now();
         let ran = self.refresh(fb, prev_fb, mode, turn_off).await;
         #[cfg(feature = "bench-selftest")]
-        self.first_flush.get_or_insert_with(|| {
-            let ran = ran.as_ref().ok().map(|settled| settled.mode);
-            (ran, started.elapsed().as_millis())
+        self.first_flush.get_or_insert_with(|| FirstFlush {
+            ran: ran.as_ref().ok().map(|settled| settled.mode),
+            took_ms: started.elapsed().as_millis(),
+            ended: Instant::now(),
         });
         Ok(ran?.mode)
     }

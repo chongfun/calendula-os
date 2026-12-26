@@ -249,11 +249,11 @@ A wake passes if the timer caused it after 15 to 30 s on the RTC, every held pad
 read its level as the sleep began (`wrong_level`), and the boot found the holds
 that sleep sets and nothing else (`holds_ok`). PSRAM has to start, with no
 unfinished start before it, and the first refresh has to be a full one that
-worked. The touch controller has to answer within 3 s of that refresh, and
-`touch_addr` is 0x00 if it did not. `held_reads_wrong` is only logged. It lists
-the held pads that read another level before the boot lifted the holds, and nobody
-knows yet whether a held pad can be read at all. The first boot after a power-on
-has no `sticky slept` line.
+worked. The touch controller has to answer within 3 s of the end of that
+refresh, however late the check itself runs, and `touch_addr` is 0x00 if it did
+not. `held_reads_wrong` is only logged. It lists the held pads that read another
+level before the boot lifted the holds, and nobody knows yet whether a held pad
+can be read at all. The first boot after a power-on has no `sticky slept` line.
 
 `verdict` is the state of the run. The first bad boot fails it with the reason,
 and any reset that is not a wake also counts as one, as `Reset(code)`. The run

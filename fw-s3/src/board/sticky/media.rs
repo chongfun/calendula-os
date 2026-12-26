@@ -191,8 +191,9 @@ impl StickyMedia {
         #[cfg(feature = "bench-selftest")]
         if let Some(psram_ready) = self.sleep_bench_due.take() {
             // A plate can have refreshed the panel before this.
-            let (first, first_ms) = self.panel().first_flush().unwrap_or((None, 0));
-            super::sleep_bench::report(first, first_ms, psram_ready).await;
+            if let Some(first) = self.panel().first_flush() {
+                super::sleep_bench::report(first, psram_ready).await;
+            }
         }
         let ran = ran?;
         #[cfg(feature = "bench-selftest")]
