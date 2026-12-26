@@ -1761,8 +1761,9 @@ async fn scenario_deep_sleep() -> Result_ {
 /// How long `touch-report` keeps the reader awake for somebody to touch it.
 const TOUCH_REPORT_MS: u64 = 600_000;
 
-/// `touch-report`: the board cycles its touch rail and then logs every report.
-/// This only keeps the reader awake, so every touch in the log is a real one.
+/// `touch-report`: the board cycles its touch rail and then logs every report,
+/// even once this has ended. This only keeps the reader awake, so every touch in
+/// the log is a real one.
 async fn scenario_touch_report() -> Result_ {
     match TOUCH_RAIL
         .wait()
@@ -1774,7 +1775,7 @@ async fn scenario_touch_report() -> Result_ {
         Err(_) => return "touch-rail-timeout",
     }
     runtime_log!(
-        "bench-selftest: logging every touch report for {} ms",
+        "bench-selftest: logging every touch report, awake for {} ms",
         TOUCH_REPORT_MS
     );
     let until = Instant::now() + Duration::from_millis(TOUCH_REPORT_MS);

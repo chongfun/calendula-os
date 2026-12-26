@@ -220,7 +220,7 @@ does nothing, rather than quietly running the default under the wrong name.
 | `sleep-sync` | Six fast turns, then sleep | Nothing particular |
 | `panel-refresh` | reTerminal Sticky only. After the first frame settles, and inside its flush, draws and removes a square in 11 fast and 5 full refreshes (see below). `bench.py` has no suite for it | Nothing |
 | `deep-sleep` | reTerminal Sticky only. Sleeps ten times, woken by the RTC timer, and checks every boot (see below). `bench.py` has no suite for it | Nothing |
-| `touch-report` | reTerminal Sticky only. Cuts the touch rail ten times, then logs every touch report for ten minutes (see below). `bench.py` has no suite for it | Nothing, but somebody has to touch the screen |
+| `touch-report` | reTerminal Sticky only. Cuts the touch rail ten times, then keeps the reader awake for ten minutes and logs every touch report until another image is flashed (see below). `bench.py` has no suite for it | Nothing, but somebody has to touch the screen |
 
 A `panel-refresh` build logs one `bench: sticky refresh` line, unless an SPI or
 `BUSY` error stops it first. Its `result=` judges how long `BUSY` was held. It says
@@ -251,7 +251,8 @@ that sleep sets and nothing else (`holds_ok`). PSRAM has to start, with no
 unfinished start before it, and the first refresh has to be a full one that
 worked. The touch controller has to answer within 3 s of the end of that
 refresh, however late the check itself runs, and `touch_addr` is 0x00 if it did
-not. The first answer of the boot counts, even if the controller stops later.
+not. An answer counts once the controller has both named itself and let its status
+be cleared. The first one of the boot counts, even if the controller stops later.
 `held_reads_wrong` is only logged. It lists the held pads that read another
 level before the boot lifted the holds, and nobody knows yet whether a held pad
 can be read at all. The first boot after a power-on has no `sticky slept` line.
@@ -271,9 +272,11 @@ A `touch-report` build first cuts the touch rail and starts the controller again
 ten times. Each cycle logs one `bench: sticky touch rail` line with the address,
 the time it took, and how many reads of the gauge, the SHT40 and the clock failed
 meanwhile.
-After that the reader stays awake and draws nothing by itself. Every report gets a
-line with its raw, panel and logical points, the orientation, the gesture and the
-action:
+After that the reader stays awake for ten minutes and draws nothing by itself.
+Every report gets a line with its raw, panel and logical points, the orientation,
+the gesture and the action. The lines do not stop after the ten minutes or the
+`result=done` record, so flash another image before anybody uses the reader. For
+example:
 
 ```
 bench: touch report=contact n=1 raw=240,400 panel=400,239 logical=240,399 orient=PortraitButtonsLeft gesture=none action=None
@@ -281,8 +284,11 @@ bench: touch report=lift gesture=tap action=Some(OpenView(Library))
 ```
 
 Every Sticky bench build also logs a `bench: sticky touch polls=` line about once
-a minute with its counts of contacts, lifts and errors. `contacts=0` after a long
-run that nobody touched means that the panel's refreshes did not cause any.
+a minute with its counts of contacts, lifts and errors. `polls=` counts every read
+of a running controller, and the reads that failed are also in `errors=`. After a
+long run that nobody touched, `contacts=0` means that the panel's refreshes caused
+no contact in the reads that worked, so check that `errors=` is a small part of
+`polls=`. A run without this line says nothing about contacts.
 
 On the reTerminal Sticky, a `storage-cache` build also times the card itself
 while the first frame is drawn. It logs one `bench: sticky card` line for each
