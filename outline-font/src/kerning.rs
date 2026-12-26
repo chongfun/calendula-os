@@ -90,19 +90,22 @@ impl Kerning {
             if adjust.abs() < MIN_ADJUST {
                 continue;
             }
-            let adjust = adjust.clamp(-i32::from(i16::MAX), i32::from(i16::MAX)) as i16;
             for &left in &self.glyphs[left] {
                 for &right in &self.glyphs[right] {
-                    pairs.push(Pair {
-                        left,
-                        right,
-                        adjust,
-                    });
+                    pairs.push((adjust, left, right));
                 }
             }
         }
-        pairs.sort_by_key(|pair| (-i32::from(pair.adjust).abs(), pair.left, pair.right));
+        pairs.sort_by_key(|&(adjust, left, right)| (-adjust.abs(), left, right));
         pairs.truncate(MAX_PAIRS);
+        // Held to what a pair can store only now, so that the largest stay.
+        let limit = i32::from(i16::MAX);
+        let pairs = pairs.into_iter().map(|(adjust, left, right)| Pair {
+            left,
+            right,
+            adjust: adjust.clamp(-limit, limit) as i16,
+        });
+        let mut pairs = pairs.collect::<Vec<_>>();
         pairs.sort();
         pairs
     }
@@ -400,6 +403,34 @@ mod tests {
                 assert_eq!(got, want.map(|adjust: i16| adjust * sign), "{units}");
             }
         }
+    }
+
+    /// At 16 units and 255 pixels, both values are past what a pair can hold.
+    #[test]
+    fn the_largest_adjustment_stays_when_it_is_past_the_limit() {
+        let letters = 0x41..=0x61;
+        let pairs = letters.clone().flat_map(|left| {
+            let rights = letters.clone();
+            rights.map(move |right| ((left, right), -129))
+        });
+        let mut adjustments = pairs.collect::<BTreeMap<_, _>>();
+        assert!(adjustments.len() > MAX_PAIRS);
+        adjustments.insert((0x61, 0x61), -256);
+        let kerning = Kerning {
+            glyphs: letters
+                .map(|letter| (letter, Vec::from([letter])))
+                .collect(),
+            adjustments,
+            units_per_em: 16,
+        };
+        let pairs = kerning.pairs(255);
+        assert_eq!(pairs.len(), MAX_PAIRS);
+        let strongest = Pair {
+            left: 0x61,
+            right: 0x61,
+            adjust: -i16::MAX,
+        };
+        assert_eq!(pairs.last(), Some(&strongest));
     }
 
     #[test]
