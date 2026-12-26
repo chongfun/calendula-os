@@ -5,8 +5,13 @@
 //! The addresses, times and order of the start are from `sticky_touch.cpp` and
 //! `gt911.cpp` in Seeed's OSHW-reTerminal-Sticky (MIT, 7b47ebec).
 
+#[cfg(feature = "bench-selftest")]
+use core::cell::Cell;
+
 use app_core::touch::{EdgeSlideEndReason, GestureEvent, UiAction};
 use app_core::{AppView, DisplayOrientation};
+#[cfg(feature = "bench-selftest")]
+use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
 use embassy_time::{with_timeout, Duration, Instant};
 use esp_hal::efuse::{read_bit, STRAP_JTAG_SEL};
 use esp_hal::gpio::{Flex, InputConfig, Level, OutputConfig, Pin as _, Pull};
@@ -225,6 +230,9 @@ impl Touch {
     }
 
     fn ready(&mut self, addr: u8, id: Identity, reset_int_high: bool) -> TouchPollResult {
+        // This comes before the prints, which can block.
+        #[cfg(feature = "bench-selftest")]
+        note_address(addr);
         esp_println::println!(
             "s3-touch: gt911 addr=0x{:02X} id={} fw=0x{:04X} extent={}x{} reset_int_high={} int_high={} t_ms={}",
             addr,
@@ -241,8 +249,6 @@ impl Touch {
                 "s3-touch: extent is not 480x800; scaling each axis, so taps can land in the wrong place"
             );
         }
-        #[cfg(feature = "bench-selftest")]
-        note_address(addr);
         let (running, first) = RunningTouch::start(id.extent);
         self.state = State::Ready { addr, running };
         first
@@ -287,13 +293,18 @@ fn now_ms() -> u32 {
 #[cfg(feature = "bench-selftest")]
 static ADDRESS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// When the controller last answered or stopped, in milliseconds since boot.
+/// The first answer of this boot and its address. A later restart does not clear it.
 #[cfg(feature = "bench-selftest")]
-static ADDRESS_AT_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FIRST_ANSWER: Mutex<CriticalSectionRawMutex, Cell<Option<(Instant, u8)>>> =
+    Mutex::new(Cell::new(None));
 
 #[cfg(feature = "bench-selftest")]
 fn note_address(addr: u8) {
-    ADDRESS_AT_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
+    if addr != 0 {
+        FIRST_ANSWER.lock(|first| {
+            first.set(first.get().or_else(|| Some((Instant::now(), addr))));
+        });
+    }
     ADDRESS.store(addr, core::sync::atomic::Ordering::Release);
 }
 
@@ -302,19 +313,19 @@ pub fn address() -> u8 {
     ADDRESS.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Waits for the controller to answer. Returns 0 if it had not by `deadline`, even
-/// if the deadline had passed before this call.
+/// Waits for the first answer of this boot. Returns 0 if it had not come by
+/// `deadline`, even if the deadline had passed before this call.
 #[cfg(feature = "bench-selftest")]
 pub async fn address_by(deadline: Instant) -> u8 {
-    while address() == 0 && Instant::now() < deadline {
-        embassy_time::Timer::after_millis(10).await;
-    }
-    let addr = address();
-    let at_ms = u64::from(ADDRESS_AT_MS.load(core::sync::atomic::Ordering::Relaxed));
-    if at_ms <= deadline.as_millis() {
-        addr
-    } else {
-        0
+    loop {
+        // An answer that this look misses is later than `looked_at`.
+        let looked_at = Instant::now();
+        match FIRST_ANSWER.lock(Cell::get) {
+            Some((at, addr)) if at <= deadline => return addr,
+            Some(_) => return 0,
+            None if looked_at >= deadline => return 0,
+            None => embassy_time::Timer::after_millis(10).await,
+        }
     }
 }
 
