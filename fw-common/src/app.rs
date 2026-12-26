@@ -593,16 +593,24 @@ async fn run_inner(
                         ..
                     }
                 );
+                #[cfg(feature = "touch-ui")]
+                let idle_timeout = matches!(event, InputEvent::IdleTimeout);
+                #[cfg(not(feature = "touch-ui"))]
+                let idle_timeout = false;
                 // Power with a type choice waiting closes the Type sheet
                 // first. The sleep then waits for the book's new pages like
-                // a press made while a book opens.
+                // a press made while a book opens. The idle timeout closes
+                // the sheet too, and leaves the sleep to the power task.
                 #[cfg(feature = "touch-ui")]
-                let closes_type_sheet = power_press
+                let closes_type_sheet = (power_press || idle_timeout)
                     && state.type_draft.is_some()
                     && opening_book.is_none()
                     && !suppress_input_until_open_settled;
                 #[cfg(not(feature = "touch-ui"))]
                 let closes_type_sheet = false;
+                if idle_timeout && !closes_type_sheet {
+                    continue;
+                }
                 #[cfg(feature = "touch-ui")]
                 let event = if closes_type_sheet {
                     InputEvent::Touch {
@@ -681,8 +689,10 @@ async fn run_inner(
                 // Activity carries the post-input view so entering a view
                 // immediately gets that view's idle leash (e.g. opening a
                 // book starts the long Reading timeout right away).
-                let seq = crate::note_power_activity(state.view);
-                let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+                if !idle_timeout {
+                    let seq = crate::note_power_activity(state.view);
+                    let _ = POWER_EVENTS.try_send(PowerEvent::Activity(state.view, seq));
+                }
                 if previous.type_settings() != state.type_settings()
                     || app_core::is_portrait(previous.orientation)
                         != app_core::is_portrait(state.orientation)
@@ -855,7 +865,7 @@ async fn run_inner(
                     render_pending = false;
                 }
                 #[cfg(feature = "touch-ui")]
-                if closes_type_sheet {
+                if closes_type_sheet && power_press {
                     let blockers = sleep_blockers(
                         opening_book,
                         &pending_storage,

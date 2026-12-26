@@ -40,6 +40,10 @@ impl InputSequence {
 
     fn enqueue(&mut self, event: InputEvent) {
         self.enqueued = self.enqueued.wrapping_add(1);
+        #[cfg(feature = "touch-ui")]
+        if matches!(event, InputEvent::IdleTimeout) {
+            return;
+        }
         if !matches!(
             event,
             InputEvent::Sample {

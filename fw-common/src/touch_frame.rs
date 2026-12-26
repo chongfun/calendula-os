@@ -263,17 +263,15 @@ pub fn set_type_draft_open(open: bool) {
     TYPE_DRAFT_OPEN.store(open, portable_atomic::Ordering::Release);
 }
 
-/// When the idle time runs out over a waiting type choice, press Power for
-/// the reader, so the app closes the sheet and lays the book out before
-/// sleep. False when no choice is waiting.
+/// When the idle time runs out over a waiting type choice, have the app close
+/// the sheet and lay the book out before sleep. The power task sleeps once the
+/// new pages are up, unless a touch or press comes first. False when no choice
+/// is waiting.
 pub fn sleep_through_type_sheet() -> bool {
     if !TYPE_DRAFT_OPEN.load(portable_atomic::Ordering::Acquire) {
         return false;
     }
-    let _ = crate::INPUT_EVENTS.try_send(app_core::InputEvent::Sample {
-        button: Some(app_core::Button::Power),
-        battery_percent: 0,
-    });
+    let _ = crate::INPUT_EVENTS.try_send(app_core::InputEvent::IdleTimeout);
     true
 }
 

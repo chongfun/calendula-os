@@ -1119,7 +1119,7 @@ where
             }
             let word_end = scan;
             for ch in text[measured_to..word_end].chars() {
-                ink.push(self.metric_for_char(face, ch)?);
+                self.push_preview_ink(&mut ink, face, ch)?;
             }
             measured_to = word_end;
             if ink.width() + i32::from(ui::reading::READER_WRAP_SAFETY) > i32::from(max_x - x) {
@@ -1142,9 +1142,24 @@ where
     fn preview_line_metrics(&mut self, line: &str, face: FontPackFaceRecord) -> Option<PreviewInk> {
         let mut ink = PreviewInk::default();
         for ch in line.chars() {
-            ink.push(self.metric_for_char(face, ch)?);
+            self.push_preview_ink(&mut ink, face, ch)?;
         }
         Some(ink)
+    }
+
+    fn push_preview_ink(
+        &mut self,
+        ink: &mut PreviewInk,
+        face: FontPackFaceRecord,
+        ch: char,
+    ) -> Option<()> {
+        let metric = self.metric_for_char(face, ch)?;
+        let drawn = drawn_codepoint(face, ch);
+        if let Some(left) = ink.previous.replace(drawn) {
+            ink.advance_fp += self.kerning(face, left, drawn)?;
+        }
+        ink.push(metric);
+        Some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1183,8 +1198,13 @@ where
         // Preserve the fractional pen across words: rounding each word and
         // space independently can overrun the measured right edge.
         let mut cursor_fp = (i32::from(bounds.left) - ink.left) << 4;
+        let mut previous = None;
         for (index, ch) in line.char_indices() {
             let metric = self.metric_for_char(face, ch)?;
+            let drawn = drawn_codepoint(face, ch);
+            if let Some(left) = previous.replace(drawn) {
+                cursor_fp += self.kerning(face, left, drawn)?;
+            }
             let x = i16::try_from((cursor_fp + 8) >> 4).ok()?;
             if metric.width > 0 && metric.height > 0 {
                 let left = i32::from(x) + i32::from(metric.x_offset);
@@ -1207,6 +1227,8 @@ where
 /// until the line has been checked against the preview rectangle.
 #[derive(Default)]
 struct PreviewInk {
+    /// The last codepoint drawn, which the next one kerns against.
+    previous: Option<u16>,
     advance_fp: i32,
     left: i32,
     right: i32,

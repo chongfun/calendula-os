@@ -1585,15 +1585,25 @@ mod type_sheet {
     }
 
     #[test]
-    fn a_pack_chosen_while_another_is_being_set_is_refused() {
+    fn the_type_sheet_stays_shut_while_a_pack_is_being_set() {
+        use app_core::ReadingOverlay;
+
         let mut device = on_the_type_sheet(&two_packs());
-        // Nothing runs between the two choices: the first is still owed.
         device.choose_type_only(typeface(SettingValue::FontFamily(FontFamily::Custom)));
-        device.choose_type_only(typeface(SettingValue::FontPack(1)));
+        // Storage runs nothing here, so the relayout is owed throughout.
+        for action in [
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
+            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+            typeface(SettingValue::FontPack(1)),
+        ] {
+            assert!(device.app.touch_relayout_pending);
+            device.touch_only(action);
+            assert!(device.app.touch_relayout_pending, "{action:?}");
+            assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
+            assert_eq!(device.app.type_draft, None);
+        }
         device.run_queued();
         device.settle();
-        // The Type sheet takes no change while a relayout is owed, so the
-        // second choice is refused and the first is the one that lands.
         let pack = device.app.font_pack;
         assert_eq!(pack, 0, "one relayout at a time");
         assert_settled(

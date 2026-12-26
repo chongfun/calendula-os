@@ -662,8 +662,8 @@ impl Emulator {
                         action: UiAction::DismissReadingOverlay,
                         frame_epoch: self.frame_epoch,
                     });
-                    self.complete_emulated_type_relayout();
                 }
+                self.complete_emulated_type_relayout();
                 self.sleeping = true;
                 self.cancel_pending_sd_open();
                 self.cancel_touch_jump();
@@ -8512,7 +8512,7 @@ mod tests {
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
         assert!(!emu.state().touch_relayout_pending);
 
-        // Reopen cleanly -> start relayout -> Power sleep & wake clears pending relayout cleanly.
+        // Power after Close has started a relayout sleeps once it is done.
         emu.home_tap();
         let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
         tap_center(&mut emu, cont, &mut clock);
@@ -8555,7 +8555,7 @@ mod tests {
         assert!(!emu.sleeping());
         assert!(!emu.state().touch_relayout_pending);
         assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
-        assert_eq!(emu.state().font_size, FontSize::Large);
+        assert_eq!(emu.state().font_size, FontSize::Medium);
 
         // Power over a choice still waiting takes it to sleep.
         let cont = find_target_rect(&emu, UiAction::OpenView(AppView::Reading));
@@ -8583,7 +8583,7 @@ mod tests {
             SettingValue::FontSize(FontSize::Small),
         );
         tap_center(&mut emu, small_rect, &mut clock);
-        assert_eq!(emu.state().font_size, FontSize::Large);
+        assert_eq!(emu.state().font_size, FontSize::Medium);
         emu.input(Button::Power);
         assert!(emu.sleeping());
         assert_eq!(emu.state().font_size, FontSize::Small);

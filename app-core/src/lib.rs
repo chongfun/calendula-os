@@ -402,6 +402,11 @@ pub enum InputEvent {
     /// Single capacitive Home tap in `TouchFirst` mode, routed by screen context.
     #[cfg(feature = "touch-ui")]
     HomeTap { battery_percent: u8 },
+    /// The idle time ran out over a type choice that waits in the Type sheet.
+    /// The app task closes the sheet for it. It is not a press, so it does not
+    /// count as activity.
+    #[cfg(feature = "touch-ui")]
+    IdleTimeout,
 }
 
 impl InputEvent {
@@ -5160,6 +5165,8 @@ impl ReaderState {
             }
             #[cfg(feature = "touch-ui")]
             InputEvent::HomeTap { battery_percent } => self.apply_home_tap(ctx, battery_percent),
+            #[cfg(feature = "touch-ui")]
+            InputEvent::IdleTimeout => self,
         };
         #[cfg(feature = "touch-ui")]
         {
@@ -5269,7 +5276,13 @@ impl ReaderState {
                             }
                             next
                         }
-                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
+                        // The page is about to be laid out again, so the
+                        // key closes the sheet and turns nothing.
+                        ReadingOverlay::TouchTypeSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
+                        ReadingOverlay::BezelSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -5298,7 +5311,13 @@ impl ReaderState {
                             }
                             next
                         }
-                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
+                        // The page is about to be laid out again, so the
+                        // key closes the sheet and turns nothing.
+                        ReadingOverlay::TouchTypeSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
+                        ReadingOverlay::BezelSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -18929,7 +18948,7 @@ mod tests {
         // LandscapeButtonsTop rotates PagePrevious -> PageNext.
         let turned = bare.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(turned.page, 11);
-        // The hub dismisses and turns; the Type sheet consumes either key.
+        // The hub dismisses and turns. The Type sheet closes and stays put.
         let hub_next = hub.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(hub_next.page, 11);
         assert_eq!(hub_next.reading_overlay, ReadingOverlay::None);
@@ -18937,9 +18956,9 @@ mod tests {
         assert_eq!(hub_prev.page, 9);
         assert_eq!(hub_prev.reading_overlay, ReadingOverlay::None);
         for button in [Button::PagePrevious, Button::PageNext] {
-            let blocked = sheet.apply_input(CTX, InputEvent::button(button));
-            assert_eq!(blocked.page, 10);
-            assert_eq!(blocked.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            let closed = sheet.apply_input(CTX, InputEvent::button(button));
+            assert_eq!(closed.page, 10);
+            assert_eq!(closed.reading_overlay, ReadingOverlay::None);
         }
         // Legacy bezel buttons are ignored in TouchFirst Sample path.
         assert_eq!(
@@ -19244,9 +19263,12 @@ mod tests {
                 battery_percent: 80,
             },
             InputEvent::button(Button::Back),
+            InputEvent::button(Button::PageNext),
+            InputEvent::button(Button::PagePrevious),
         ] {
             let left = chosen.apply_input(CTX, event);
             assert_eq!(left.view, AppView::Reading, "{event:?}");
+            assert_eq!(left.page, chosen.page, "{event:?}");
             assert_eq!(left.reading_overlay, ReadingOverlay::None, "{event:?}");
             assert_eq!(left.type_draft, None, "{event:?}");
             assert!(
@@ -19269,8 +19291,23 @@ mod tests {
         assert_eq!(storage_command_for_transition(&chosen, &settings, 17), None);
         let back = touch_action(settings, touch::UiAction::Back);
         assert_eq!(back.view, AppView::Reading);
+        let command = storage_command_for_transition(&settings, &back, 18);
         assert!(matches!(
-            storage_command_for_transition(&settings, &back, 18),
+            command,
+            Some(StorageCommand::OpenBook { type_settings, .. })
+                if type_settings == settings.type_settings()
+        ));
+
+        // A refused open goes back to Settings with the choice still set, not
+        // to the page, and leaving Settings asks for the new type again.
+        let rollback = open_hold(&command.unwrap(), &settings).rollback.unwrap();
+        let refused = back.restore_after_failed_open(rollback);
+        assert_eq!(refused.view, AppView::Settings);
+        assert_eq!(refused.type_settings(), settings.type_settings());
+        assert_eq!(refused.page_layout, chosen.page_layout);
+        let again = touch_action(refused, touch::UiAction::Back);
+        assert!(matches!(
+            storage_command_for_transition(&refused, &again, 19),
             Some(StorageCommand::OpenBook { type_settings, .. })
                 if type_settings == settings.type_settings()
         ));

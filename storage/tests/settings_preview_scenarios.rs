@@ -14,6 +14,8 @@ use proto::font_pack::{
 use storage::custom_font::{
     draw_settings_preview, CustomPreviewOutcome, DrawOutcome, GlyphCache, MetricCache,
 };
+#[cfg(feature = "touch-ui")]
+use support::literata_pack;
 use support::{epub, Card, Device};
 use ui::app_render::ui_orientation;
 use ui::render::{
@@ -1231,14 +1233,17 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
 /// and the reader some pages in.
 #[cfg(feature = "touch-ui")]
 fn touch_reader(card: &Card) -> Device {
+    let pack = build_synthetic_font_pack("Sampled", 0x5A3B_1E00, SyntheticGlyphs::Normal);
+    touch_reader_with_pack(card, &pack)
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_reader_with_pack(card: &Card, pack: &[u8]) -> Device {
     use app_core::touch::UiAction;
     card.put("BOOKS/Novel.epub", &epub("Novel", 3, 7));
     card.make_short_folder("READER");
     card.make_short_folder("READER/FONTS");
-    card.put_short(
-        "READER/FONTS/CUSTOM.FNT",
-        &build_synthetic_font_pack("Sampled", 0x5A3B_1E00, SyntheticGlyphs::Normal),
-    );
+    card.put_short("READER/FONTS/CUSTOM.FNT", pack);
     let mut device = Device::wake(card);
     device.app = device
         .app
@@ -1463,4 +1468,42 @@ fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
         device.sample_type(family(FontFamily::Literata));
         device.touch(app_core::touch::UiAction::DismissReadingOverlay);
     }
+}
+
+/// The sample must look like the page that follows it, so a card face is
+/// kerned in it. The pack holds the built-in Literata, which the built-in
+/// sample draws with the page's own code.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn a_card_faces_type_sample_is_kerned_like_the_page() {
+    use app_core::{SettingKey, SettingValue};
+
+    let sample = |kerned| {
+        let card = Card::blank();
+        let pack = literata_pack("Literata Pack", 0x5A3B_1E01, kerned);
+        let mut device = touch_reader_with_pack(&card, &pack);
+        let family = |family| pick(SettingKey::FontFamily, SettingValue::FontFamily(family));
+        let left = SettingValue::Alignment(display::font::Alignment::Left);
+        device.sample_type(pick(SettingKey::Alignment, left));
+        let mut metrics = MetricCache::new();
+        let built_in = draw_sample(&device, &card, &mut metrics);
+        device.sample_type(family(FontFamily::Custom));
+        let request = device.app.render_request(RenderKind::Page);
+        assert!(storage::views::settings_custom_preview_on_card(
+            request,
+            &device.store
+        ));
+        let bounds = ui::app_render::type_sample_bounds(request);
+        let custom = draw_sample(&device, &card, &mut metrics);
+        // Only the text is compared. The sheet names the typeface.
+        let mut differing = 0;
+        for y in bounds.top.max(0) as usize..bounds.bottom as usize {
+            for x in 0..custom.frame_width() {
+                differing += usize::from(custom.pixel(x, y) != built_in.pixel(x, y));
+            }
+        }
+        differing
+    };
+    assert_eq!(sample(true), 0);
+    assert!(sample(false) > 0);
 }

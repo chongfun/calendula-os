@@ -1932,7 +1932,8 @@ mod tests {
 
         // 2. Power, or the idle timeout, with a choice waiting closes the
         //    sheet and sleeps once the new page, or the old one after a
-        //    refused open, is on the panel.
+        //    refused open, is on the panel. An idle sleep stays the power
+        //    task's own, so a finger or the browser can still stop it.
         for (idle, refused) in [(false, false), (false, true), (true, false)] {
             let ep_sheet = open_type_sheet(
                 &mut task,
@@ -1944,6 +1945,7 @@ mod tests {
             );
             sample_size(&mut task, &mut cx, &map, ep_sheet);
             while POWER_EVENTS.try_receive().is_ok() {}
+            let activity = power_activity_snapshot();
             if idle {
                 assert!(sleep_through_type_sheet());
             } else {
@@ -1977,10 +1979,20 @@ mod tests {
                 .unwrap();
             assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
             assert!(!type_relayout_work_pending());
-            assert!(matches!(
-                POWER_EVENTS.try_receive(),
-                Ok(PowerEvent::SleepNow { .. })
-            ));
+            if idle {
+                assert!(POWER_EVENTS.try_receive().is_err());
+                assert!(!sleep_vetoed_by_touch(SleepTrigger::Idle));
+                let latest = power_activity_snapshot();
+                assert_eq!(
+                    activity.cancellation_since(latest, SleepTrigger::Idle),
+                    None
+                );
+            } else {
+                assert!(matches!(
+                    POWER_EVENTS.try_receive(),
+                    Ok(PowerEvent::SleepNow { .. })
+                ));
+            }
         }
 
         clear_type_relayout_request(None);

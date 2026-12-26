@@ -703,19 +703,19 @@ impl WebEmulator {
     }
 
     /// A type choice still waiting on the sheet goes to sleep with the
-    /// reader: the sheet closes and the sleep waits for the new pages.
+    /// reader: the sheet closes and the sleep waits for the new pages, as it
+    /// does when the sheet was already closed.
     fn settle_type_choice(&mut self, now: f64) {
-        if self.state.type_draft.is_none() {
-            return;
+        if self.state.type_draft.is_some() {
+            self.apply_input_event(
+                InputEvent::Touch {
+                    action: UiAction::DismissReadingOverlay,
+                    frame_epoch: self.frame_seq,
+                },
+                false,
+                now,
+            );
         }
-        self.apply_input_event(
-            InputEvent::Touch {
-                action: UiAction::DismissReadingOverlay,
-                frame_epoch: self.frame_seq,
-            },
-            false,
-            now,
-        );
         let owed = self.ops.iter().position(|(_, op)| {
             matches!(op, Op::FinishOpen { .. }) && self.type_relayout_pending.is_some()
         });
@@ -1330,7 +1330,9 @@ impl WebEmulator {
                         &hub,
                         &mut self.displayed_hit_map,
                     );
-                } else {
+                }
+                // The page under the repagination note takes no taps.
+                if !ready || request.touch_reading_hub.relayout_pending() {
                     self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
                 }
             } else {
@@ -4232,7 +4234,7 @@ mod tests {
         assert_eq!(emu.state.view, AppView::Reading);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
 
-        // Sleep during pending relayout rolls back unapplied edit and wakes cleanly on Home.
+        // Power after Close has started a relayout sleeps once it is done.
         for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
             tap_target(&mut emu, &mut now, UiAction::OpenReadingOverlay(overlay));
         }
@@ -4244,12 +4246,17 @@ mod tests {
         );
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert!(emu.state.touch_relayout_pending);
+        // The old page is up under the note, and nothing on it can be tapped.
+        assert_eq!(
+            emu.displayed_hit_map,
+            HitMap::empty_plate(emu.state.orientation, AppView::Reading)
+        );
         emu.input(Button::Power, now);
         assert!(emu.sleeping);
         emu.input(Button::Power, now + 100.0);
         assert!(!emu.sleeping);
         assert!(!emu.state.touch_relayout_pending);
-        assert_eq!(emu.state.font_size, FontSize::Medium);
+        assert_eq!(emu.state.font_size, FontSize::Large);
 
         // Power over a choice still waiting takes it to sleep.
         now += 200.0;
@@ -4262,12 +4269,12 @@ mod tests {
             &mut emu,
             &mut now,
             SettingKey::FontSize,
-            SettingValue::FontSize(FontSize::Large),
+            SettingValue::FontSize(FontSize::Small),
         );
-        assert_eq!(emu.state.font_size, FontSize::Medium);
+        assert_eq!(emu.state.font_size, FontSize::Large);
         emu.input(Button::Power, now);
         assert!(emu.sleeping);
-        assert_eq!(emu.state.font_size, FontSize::Large);
+        assert_eq!(emu.state.font_size, FontSize::Small);
         assert_eq!(emu.state.type_draft, None);
     }
 
