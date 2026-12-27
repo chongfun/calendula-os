@@ -11,6 +11,14 @@ use crate::{Face, FontFile, Hints, Letter, Pair, Tones, Width, Workspace};
 /// The letters kept for each style and size, in bytes. A page starts with at
 /// most half of it, so there is room for the letters it adds.
 const CUT_BYTES: usize = 256 * 1024;
+/// The most bytes [`Shelf::save`] writes for a style. English in one style takes
+/// about a tenth of it.
+const SAVED_BYTES: usize = 64 * 1024;
+const _: () = assert!(SAVED_BYTES < CUT_BYTES / 2);
+/// The length saved for a character the font lacks.
+const LACKED: u16 = u16::MAX;
+/// The character, the length of its bits and its shape.
+const SAVED_LETTER_BYTES: usize = 4 + 2 + 5;
 /// Regular, italic, bold and bold italic at one size.
 const MAX_CUTS: usize = 4;
 
@@ -33,6 +41,24 @@ pub trait Files {
     /// again later.
     fn go_on(&mut self) -> bool {
         true
+    }
+}
+
+struct LoadedOnly<'a> {
+    go_on: &'a mut dyn FnMut() -> bool,
+}
+
+impl Files for LoadedOnly<'_> {
+    fn size(&mut self, _: u64) -> Option<usize> {
+        None
+    }
+
+    fn read(&mut self, _: u64, _: &mut dyn FnMut(&[u8])) -> bool {
+        false
+    }
+
+    fn go_on(&mut self) -> bool {
+        (self.go_on)()
     }
 }
 
@@ -68,13 +94,38 @@ struct Cut {
     /// `None` for a character the font cannot draw.
     letters: BTreeMap<char, Option<Letter>>,
     bytes: usize,
+    /// A bit for each copy that has all the letters here, as told to
+    /// [`Shelf::mark_saved`].
+    saved: u8,
 }
 
 impl Cut {
     fn insert(&mut self, ch: char, letter: Option<Letter>) {
-        let bits = letter.as_ref().map_or(0, |letter| letter.bits.capacity());
-        self.bytes += bits + size_of::<(char, Option<Letter>)>();
+        self.bytes += Self::bytes_of(&letter);
         self.letters.insert(ch, letter);
+    }
+
+    fn bytes_of(letter: &Option<Letter>) -> usize {
+        let bits = letter.as_ref().map_or(0, |letter| letter.bits.capacity());
+        bits + size_of::<(char, Option<Letter>)>()
+    }
+
+    /// Leaves room for a page of letters. Those most pages use stay, so that
+    /// they need no drawing again and are there to save.
+    fn make_room(&mut self) {
+        if self.bytes <= CUT_BYTES / 2 {
+            return;
+        }
+        // A full cut says of letters the font has that it lacks them.
+        if self.bytes < CUT_BYTES {
+            let common = |ch: char| matches!(ch, ' '..='~' | '\u{2010}'..='\u{2044}');
+            self.letters.retain(|ch, _| common(*ch));
+            self.bytes = self.letters.values().map(Self::bytes_of).sum();
+        }
+        if self.bytes > CUT_BYTES / 2 {
+            self.letters.clear();
+            self.bytes = 0;
+        }
     }
 }
 
@@ -144,9 +195,28 @@ impl Shelf {
                     .then(|| face.letter(ch, tones, &mut work))
                     .flatten();
                 cut.insert(ch, letter);
+                cut.saved = 0;
             }
             Ok(())
         })?
+    }
+
+    /// [`Self::prepare`] for text that no page needs yet. It does not load the
+    /// file or drop letters to make room, and is [`Refused::Unread`] instead.
+    pub fn prepare_ahead(
+        &mut self,
+        style: Style,
+        px: u8,
+        text: impl Iterator<Item = char>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Refused> {
+        let full = self
+            .cut(style, px)
+            .is_some_and(|cut| cut.bytes > CUT_BYTES / 2);
+        if full || !self.is_loaded(style.file) {
+            return Err(Refused::Unread);
+        }
+        self.prepare(style, px, text, &mut LoadedOnly { go_on })
     }
 
     /// Measures `text` in a style, loading its file.
@@ -174,19 +244,127 @@ impl Shelf {
     /// A letter [`Self::prepare`] has drawn. `None` when the font lacks it, or
     /// when it is not drawn yet.
     pub fn letter(&self, style: Style, px: u8, ch: char) -> Option<&Letter> {
-        let cut = self
-            .cuts
-            .iter()
-            .find(|cut| cut.style == style && cut.px == px)?;
-        cut.letters.get(&ch)?.as_ref()
+        self.cut(style, px)?.letters.get(&ch)?.as_ref()
     }
 
     /// Whether [`Self::prepare`] has found that the font lacks a letter. False
     /// for a letter it has not drawn yet.
     pub fn lacks(&self, style: Style, px: u8, ch: char) -> bool {
+        self.cut(style, px)
+            .is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+    }
+
+    fn cut(&self, style: Style, px: u8) -> Option<&Cut> {
         let mut cuts = self.cuts.iter();
-        let cut = cuts.find(|cut| cut.style == style && cut.px == px);
-        cut.is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+        cuts.find(|cut| cut.style == style && cut.px == px)
+    }
+
+    /// Whether a style has letters that a copy lacks. `copy` is below 8, for a
+    /// caller that saves the same letters in more than one place.
+    pub fn has_unsaved(&self, style: Style, px: u8, copy: u8) -> bool {
+        self.cut(style, px)
+            .is_some_and(|cut| !cut.letters.is_empty() && cut.saved & 1 << copy == 0)
+    }
+
+    pub fn mark_saved(&mut self, style: Style, px: u8, copy: u8) {
+        let mut cuts = self.cuts.iter_mut();
+        if let Some(cut) = cuts.find(|cut| cut.style == style && cut.px == px) {
+            cut.saved |= 1 << copy;
+        }
+    }
+
+    /// Has every letter count as unsaved, for when the copies are other ones.
+    pub fn forget_saved(&mut self) {
+        self.cuts.iter_mut().for_each(|cut| cut.saved = 0);
+    }
+
+    /// Writes a style's letters to the end of `out`, for [`Self::restore`].
+    pub fn save(&self, style: Style, px: u8, out: &mut Vec<u8>) {
+        let Some(cut) = self.cut(style, px) else {
+            return;
+        };
+        let end = out.len() + SAVED_BYTES;
+        for (ch, letter) in &cut.letters {
+            let bits = letter.as_ref().map_or(&[][..], |letter| &letter.bits);
+            let length = u16::try_from(bits.len()).unwrap_or(LACKED);
+            if (length == LACKED) || out.len() + SAVED_LETTER_BYTES + bits.len() > end {
+                continue;
+            }
+            // A full cut says that of letters the font has.
+            if letter.is_none() && cut.bytes >= CUT_BYTES {
+                continue;
+            }
+            out.extend_from_slice(&u32::from(*ch).to_le_bytes());
+            let length = if letter.is_some() { length } else { LACKED };
+            out.extend_from_slice(&length.to_le_bytes());
+            let blank = Letter::default();
+            let shape = letter.as_ref().unwrap_or(&blank);
+            let [x_offset, y_offset, shift_fp] =
+                [shape.x_offset, shape.y_offset, shape.shift_fp].map(|value| value as u8);
+            out.extend_from_slice(&[shape.width, shape.height, x_offset, y_offset, shift_fp]);
+            out.extend_from_slice(bits);
+        }
+    }
+
+    /// Takes back what [`Self::save`] wrote to `copy`, beside the letters
+    /// already here, as many as leave room for a page. False when `saved` ends
+    /// in the middle of a letter.
+    pub fn restore(&mut self, style: Style, px: u8, copy: u8, mut saved: &[u8]) -> bool {
+        self.use_cut(style, px);
+        let Some(cut) = self.cuts.last_mut() else {
+            return false;
+        };
+        let mut only_here = cut.letters.len();
+        while !saved.is_empty() {
+            let Some((head, rest)) = saved.split_first_chunk::<SAVED_LETTER_BYTES>() else {
+                return false;
+            };
+            let [c0, c1, c2, c3, l0, l1, width, height, x_offset, y_offset, shift_fp] = *head;
+            let length = u16::from_le_bytes([l0, l1]);
+            let lacked = length == LACKED;
+            let length = if lacked { 0 } else { usize::from(length) };
+            let Some((bits, rest)) = rest.split_at_checked(length) else {
+                return false;
+            };
+            let Some(ch) = char::from_u32(u32::from_le_bytes([c0, c1, c2, c3])) else {
+                return false;
+            };
+            saved = rest;
+            if cut.letters.contains_key(&ch) {
+                only_here = only_here.saturating_sub(1);
+                continue;
+            }
+            let letter = Letter {
+                width,
+                height,
+                x_offset: x_offset as i8,
+                y_offset: y_offset as i8,
+                shift_fp: shift_fp as i8,
+                bits: bits.to_vec(),
+            };
+            let letter = (!lacked).then_some(letter);
+            if cut.bytes + Cut::bytes_of(&letter) > CUT_BYTES / 2 {
+                continue;
+            }
+            cut.insert(ch, letter);
+            // The other copies may lack this one.
+            cut.saved = 0;
+        }
+        if only_here == 0 {
+            cut.saved |= 1 << copy;
+        }
+        true
+    }
+
+    /// Has a file refused as one that is not a font.
+    pub fn refuse(&mut self, file: u64) {
+        if !self.unusable.contains(&file) {
+            self.unusable.push(file);
+        }
+    }
+
+    pub fn tones(&self) -> Tones {
+        self.tones
     }
 
     /// The most bytes of font files it holds, and so the largest file.
@@ -197,6 +375,10 @@ impl Shelf {
     /// Whether the file was found not to be a font it can draw.
     pub fn is_unusable(&self, file: u64) -> bool {
         self.unusable.contains(&file)
+    }
+
+    pub fn is_loaded(&self, file: u64) -> bool {
+        self.files.iter().any(|held| held.file == file)
     }
 
     /// The bytes of font files held.
@@ -223,13 +405,11 @@ impl Shelf {
                     hints: None,
                     letters: BTreeMap::new(),
                     bytes: 0,
+                    saved: 0,
                 }
             }
         };
-        if cut.bytes > CUT_BYTES / 2 {
-            cut.letters.clear();
-            cut.bytes = 0;
-        }
+        cut.make_room();
         self.cuts.push(cut);
     }
 

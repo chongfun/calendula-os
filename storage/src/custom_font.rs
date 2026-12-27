@@ -26,6 +26,11 @@ use proto::text::{TextAlign, TextRole};
 use reader_cache::store::ReaderStore;
 use ui::custom_font::{drawn_codepoint, MetricRecord, PackReader, PackSource, RunGlyph};
 
+/// How long one slice of letters drawn ahead may hold up a page turn, give or
+/// take a letter.
+#[cfg(feature = "outline-fonts")]
+const LETTERS_SLICE_MS: u64 = 50;
+
 /// The metrics and kerning of the faces in use, and the card's TTF and OTF
 /// families on a board that has the memory for them. The metric cache is pure
 /// RAM bookkeeping, so it lives with the measurement logic in `ui`.
@@ -63,6 +68,43 @@ impl MetricCache {
     #[cfg(feature = "outline-fonts")]
     pub(crate) fn outline_off(&self) -> bool {
         self.outline_off
+    }
+
+    /// Saves the letters drawn in a family for the next wake. Call it before
+    /// memory is lost, outside a wireless session.
+    #[cfg(feature = "outline-fonts")]
+    pub fn save_letters(&mut self, card: &mut impl crate::card::Card) {
+        if let Some(fonts) = &mut self.outline {
+            fonts.save_letters(card);
+        }
+    }
+
+    /// Whether a family has common letters left to draw ahead of its pages.
+    #[cfg(feature = "outline-fonts")]
+    pub fn letters_owed(&self) -> bool {
+        let fonts = self.outline.as_ref();
+        fonts.is_some_and(|fonts| fonts.letters_owed())
+    }
+
+    /// Draws some of the letters owed, for when the reader is idle. Gives way
+    /// when `presses` changes. Call it as [`Self::save_letters`], outside a
+    /// wireless session.
+    #[cfg(feature = "outline-fonts")]
+    pub fn draw_letters_ahead(&mut self, presses: impl Fn() -> u32) {
+        let Some(fonts) = &mut self.outline else {
+            return;
+        };
+        let started = embassy_time::Instant::now();
+        let before = presses();
+        fonts.draw_ahead(&mut || {
+            presses() == before && started.elapsed().as_millis() < LETTERS_SLICE_MS
+        });
+        bench_log!(
+            "bench: letters_ahead left={} ms={} t_ms={}",
+            fonts.letters_owed(),
+            started.elapsed().as_millis(),
+            embassy_time::Instant::now().as_millis()
+        );
     }
 
     #[cfg(feature = "outline-fonts")]

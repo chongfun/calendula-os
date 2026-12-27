@@ -107,6 +107,16 @@ fn card_font_work_asks_for_memory_only_while_watched() {
         fonts.measure(&mut device.card, 0, settings.size, settings.weight)
     })
     .expect("a usable font");
+    check("drawing ahead", || fonts.draw_ahead(&mut || true));
+    check("saving letters", || fonts.save_letters(&mut device.card));
+    let mut woken = OutlineFonts::new(LOADED_BYTES, Tones::WithGray);
+    woken = woken.watched_by(|busy| WATCHED.set(busy));
+    let scanned = device.card.with_root(|root| woken.scan(root));
+    assert_eq!(scanned, Ok(Ok(())));
+    check("reading what is saved", || {
+        woken.measure(&mut device.card, 0, settings.size, settings.weight)
+    })
+    .expect("a usable font");
 
     let request = device.frame().expect("a frame is up");
     check("drawing letters", || {

@@ -32,6 +32,7 @@ use ui::custom_font::{MetricRecord, PackReader, PackSource};
 
 use crate::card::Card;
 use crate::custom_font::{FaceFile, MetricCache};
+use crate::saved_fonts::{self, Fields, Kind};
 
 /// The most bytes of font files loaded at once. PSRAM has 7.9 MB for card
 /// fonts. Drawn letters take up to 1 MB, and drawing one from a damaged file
@@ -58,6 +59,20 @@ const _: () = {
 };
 /// Read from the card at once, on the stack, as PSRAM cannot take it straight.
 const PIECE_BYTES: usize = 4096;
+
+const STYLES: [FontStyle; 4] = [
+    FontStyle::Regular,
+    FontStyle::Italic,
+    FontStyle::Bold,
+    FontStyle::BoldItalic,
+];
+/// The characters beyond ASCII that most English pages use: dashes, curly
+/// quotes and an ellipsis.
+const PUNCTUATION: [char; 7] = [
+    '\u{2013}', '\u{2014}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2026}',
+];
+/// The advance saved for a character with an empty record.
+const NO_RECORD: u16 = u16::MAX;
 
 /// How the reader asks for a font.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +201,56 @@ impl Tables {
         }
     }
 
+    fn save(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.drawn.file.to_le_bytes());
+        out.extend_from_slice(&self.drawn.weight.to_le_bytes());
+        for count in [self.widths.len(), self.kerning.len()] {
+            out.extend_from_slice(&(count as u16).to_le_bytes());
+        }
+        for record in &self.widths {
+            let [.., width, height, x_offset, _, low, high] = *record;
+            let empty = height == 0;
+            let [low, high] = if empty {
+                NO_RECORD.to_le_bytes()
+            } else {
+                [low, high]
+            };
+            out.extend_from_slice(&[width, x_offset, low, high]);
+        }
+        out.extend_from_slice(&self.kerning);
+    }
+
+    /// Reads what [`Self::save`] wrote.
+    fn restore(family: u64, want: Want, saved: &mut Fields<'_>) -> Option<Self> {
+        let drawn = Style {
+            file: saved.u64()?,
+            weight: saved.u16()?,
+        };
+        let (widths, kerning) = (usize::from(saved.u16()?), usize::from(saved.u16()?));
+        if widths != font_pack_codepoints().count() {
+            return None;
+        }
+        let (records, _) = saved.bytes(widths * 4)?.as_chunks::<4>();
+        let widths = records.iter().map(|&[width, x_offset, low, high]| {
+            let advance_fp = u16::from_le_bytes([low, high]);
+            if advance_fp == NO_RECORD {
+                return [0; FONT_PACK_METRIC_BYTES];
+            }
+            width_record(Width {
+                advance_fp,
+                x_offset: x_offset as i8,
+                width,
+            })
+        });
+        Some(Self {
+            family,
+            want,
+            drawn,
+            widths: widths.collect(),
+            kerning: saved.bytes(kerning)?.to_vec(),
+        })
+    }
+
     fn face(&self) -> FontPackFaceRecord {
         let (px, at) = (self.want.px(), self.want.table_offset());
         FontPackFaceRecord {
@@ -204,7 +269,8 @@ impl Tables {
 }
 
 fn width_record(width: Width) -> MetricRecord {
-    let [low, high] = width.advance_fp.to_le_bytes();
+    // Only a broken font has a letter wide enough to be taken for `NO_RECORD`.
+    let [low, high] = width.advance_fp.min(NO_RECORD - 1).to_le_bytes();
     // The length is not zero, which would say the character is missing.
     let x_offset = width.x_offset as u8;
     [0, 0, 0, 0, 1, 0, width.width, 1, x_offset, 0, low, high]
@@ -244,12 +310,42 @@ fn mix(value: u64) -> u64 {
     value ^ value >> 31
 }
 
+/// What text is measured in: a family at one size and weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    family: u64,
+    size: FontSize,
+    weight: FontWeight,
+}
+
+impl Layout {
+    /// Which file has the letters of a size. Each weight has its own, though
+    /// both can be drawn from the same letters.
+    fn copy(self) -> u8 {
+        self.weight as u8
+    }
+
+    fn wants(self) -> [Want; 4] {
+        STYLES.map(|style| Want {
+            size: self.size,
+            weight: self.weight,
+            style,
+        })
+    }
+}
+
 /// The card's families, and what is loaded of them.
 pub struct OutlineFonts {
     families: Vec<Family>,
+    /// Whether those are all the families on the card.
+    whole: bool,
     shelf: Shelf,
     /// Least recently used first.
     tables: Vec<Tables>,
+    /// The last one measured, whose letters are the ones to save.
+    layout: Option<Layout>,
+    /// How many of [`STYLES`] have had their common letters drawn ahead.
+    drawn_ahead: usize,
     /// Told when work on a file from the card starts and ends.
     watch: fn(bool),
 }
@@ -258,6 +354,8 @@ pub struct OutlineFonts {
 pub(crate) struct ScannedFamilies {
     families: Vec<Family>,
     unread: bool,
+    /// Whether these are all the families on the card.
+    whole: bool,
 }
 
 impl ScannedFamilies {
@@ -303,8 +401,11 @@ impl OutlineFonts {
     pub fn new(limit: usize, tones: Tones) -> Self {
         Self {
             families: Vec::new(),
+            whole: false,
             shelf: Shelf::new(limit, tones),
             tables: Vec::new(),
+            layout: None,
+            drawn_ahead: 0,
             watch: |_| {},
         }
     }
@@ -343,9 +444,11 @@ impl OutlineFonts {
             return Ok(ScannedFamilies {
                 families: Vec::new(),
                 unread: false,
+                whole: true,
             });
         };
         let mut families = family_folders(&folder)?;
+        let all_listed = families.len() < MAX_FAMILIES;
         let mut unread = false;
         for family in &mut families {
             let fonts = family_fonts(&folder, &family.folder);
@@ -362,12 +465,17 @@ impl OutlineFonts {
         }
         families.retain(|family| !family.fonts.is_empty());
         families.sort_by_cached_key(|family| family.name.to_lowercase());
-        Ok(ScannedFamilies { families, unread })
+        Ok(ScannedFamilies {
+            families,
+            unread,
+            whole: all_listed && !unread,
+        })
     }
 
     /// Publishes families read by [`Self::scan_families`].
     pub(crate) fn commit_scan(&mut self, scanned: ScannedFamilies) {
         self.families = scanned.families;
+        self.whole = scanned.whole;
     }
 
     /// Lists the families again, by name. On a fault the old list stays. If
@@ -410,7 +518,8 @@ impl OutlineFonts {
 
     /// Measures the four styles of a family at one size and weight, so
     /// text can be measured in them. Needs as much stack as
-    /// [`Self::prepare`], and can take a second or two.
+    /// [`Self::prepare`], and can take a second or two the first time. After
+    /// that the measures and letters saved on the card are used.
     #[inline(never)]
     pub fn measure(
         &mut self,
@@ -432,20 +541,29 @@ impl OutlineFonts {
         size: FontSize,
         weight: FontWeight,
     ) -> Result<[FontPackFaceRecord; 4], Refused> {
-        let styles = [
-            FontStyle::Regular,
-            FontStyle::Italic,
-            FontStyle::Bold,
-            FontStyle::BoldItalic,
-        ];
+        let identity = self.families.get(family).ok_or(Refused::Unusable)?.identity;
+        let layout = Layout {
+            family: identity,
+            size,
+            weight,
+        };
+        let mut unsaved = false;
+        if self.layout != Some(layout) {
+            // The letters of the last one make room for this one's.
+            self.write_letters(card);
+            // Another family can use the same font, and has files of its own.
+            if self.layout.is_none_or(|last| last.family != identity) {
+                self.shelf.forget_saved();
+            }
+            self.layout = None;
+            self.drawn_ahead = 0;
+            // Another weight can have the same tables, and a file of its own.
+            unsaved = !self.restore(card, family, layout);
+        }
         let mut faces = [FontPackFaceRecord::EMPTY; 4];
-        for (face, style) in faces.iter_mut().zip(styles) {
-            let want = Want {
-                size,
-                weight,
-                style,
-            };
+        for (face, want) in faces.iter_mut().zip(layout.wants()) {
             let tables = loop {
+                unsaved |= self.held_tables(family, want).is_none();
                 match self.tables_for(card, family, want) {
                     // The shelf knows the file now, so another one is next.
                     Err(Refused::Unusable) if self.stand_in(family, want).is_some() => {}
@@ -453,14 +571,198 @@ impl OutlineFonts {
                 }
             };
             *face = tables.face();
-            self.tables
-                .retain(|held| (held.family, held.want) != (tables.family, want));
-            if self.tables.len() == MAX_TABLES {
-                self.tables.remove(0);
-            }
-            self.tables.push(tables);
+            self.keep(tables);
+        }
+        self.layout = Some(layout);
+        if unsaved {
+            self.save_measures(card, family, layout);
         }
         Ok(faces)
+    }
+
+    fn keep(&mut self, tables: Tables) {
+        self.tables
+            .retain(|held| (held.family, held.want) != (tables.family, tables.want));
+        if self.tables.len() == MAX_TABLES {
+            self.tables.remove(0);
+        }
+        self.tables.push(tables);
+    }
+
+    fn key(&self, layout: Layout) -> saved_fonts::Key {
+        saved_fonts::Key {
+            identity: layout.family,
+            size: layout.size as u8,
+            weight: layout.weight as u8,
+            gray: self.shelf.tones() == Tones::WithGray,
+        }
+    }
+
+    /// Takes what is saved for a layout, as far as it can be used. Returns
+    /// whether that includes the measures.
+    #[inline(never)]
+    fn restore(&mut self, card: &mut impl Card, family: usize, layout: Layout) -> bool {
+        let key = self.key(layout);
+        let mut has_measures = false;
+        if let Some(saved) = saved_fonts::load(card, key, Kind::Measures) {
+            has_measures = self.restore_measures(family, layout, &saved).is_some();
+            if !has_measures {
+                slog!("font: saved measures do not fit");
+            }
+        }
+        if let Some(saved) = saved_fonts::load(card, key, Kind::Letters) {
+            if self.restore_letters(family, layout, &saved).is_none() {
+                slog!("font: saved letters do not fit");
+            }
+        }
+        has_measures
+    }
+
+    /// The files that turned out not to be fonts, then for each style the place
+    /// of its tables, then the tables.
+    fn save_measures(&mut self, card: &mut impl Card, family: usize, layout: Layout) {
+        let mut body = Vec::new();
+        let Some(fonts) = self.families.get(family).map(|family| &family.fonts) else {
+            return;
+        };
+        let files = fonts.iter().map(|font| font.header.identity);
+        let refused: Vec<u64> = files.filter(|file| self.shelf.is_unusable(*file)).collect();
+        body.push(refused.len() as u8);
+        for file in refused {
+            body.extend_from_slice(&file.to_le_bytes());
+        }
+        let mut distinct: Vec<&Tables> = Vec::new();
+        for want in layout.wants() {
+            let Some(held) = self.held_tables(family, want) else {
+                return;
+            };
+            let at = distinct
+                .iter()
+                .position(|tables| tables.drawn == held.drawn);
+            body.push(at.unwrap_or(distinct.len()) as u8);
+            if at.is_none() {
+                distinct.push(held);
+            }
+        }
+        for tables in distinct {
+            tables.save(&mut body);
+        }
+        let current: Vec<u64> = self.families.iter().map(|family| family.identity).collect();
+        let current = self.whole.then_some(&current[..]);
+        if !saved_fonts::save(card, self.key(layout), Kind::Measures, &body, current) {
+            slog!("font: measures not saved");
+        }
+    }
+
+    fn restore_measures(&mut self, family: usize, layout: Layout, saved: &[u8]) -> Option<()> {
+        let mut saved = Fields(saved);
+        for _ in 0..saved.u8()? {
+            let file = saved.u64()?;
+            self.shelf.refuse(file);
+        }
+        let places: [u8; 4] = saved.bytes(4)?.try_into().ok()?;
+        let mut distinct = Vec::new();
+        while !saved.0.is_empty() {
+            let want = *layout.wants().first()?;
+            distinct.push(Tables::restore(layout.family, want, &mut saved)?);
+        }
+        let mut found = Vec::new();
+        for (want, at) in layout.wants().into_iter().zip(places) {
+            let tables: &Tables = distinct.get(usize::from(at))?;
+            let (_, drawn) = self.stand_in(family, want)?;
+            if drawn != tables.drawn {
+                return None;
+            }
+            found.push(Tables {
+                want,
+                ..tables.clone()
+            });
+        }
+        found.into_iter().for_each(|tables| self.keep(tables));
+        Some(())
+    }
+
+    /// Saves the letters drawn since the last time, for the next wake. Call it
+    /// before memory is lost, outside a wireless session.
+    pub fn save_letters(&mut self, card: &mut impl Card) {
+        (self.watch)(true);
+        self.write_letters(card);
+        (self.watch)(false);
+    }
+
+    #[inline(never)]
+    fn write_letters(&mut self, card: &mut impl Card) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let Some(family) = self.family(layout.family) else {
+            return;
+        };
+        let (px, styles) = self.drawn_styles(family, layout);
+        if !styles
+            .iter()
+            .any(|style| self.shelf.has_unsaved(*style, px, layout.copy()))
+        {
+            return;
+        }
+        let mut body = Vec::new();
+        for style in &styles {
+            body.extend_from_slice(&style.file.to_le_bytes());
+            body.extend_from_slice(&style.weight.to_le_bytes());
+            let at = body.len();
+            body.extend_from_slice(&[0; 4]);
+            self.shelf.save(*style, px, &mut body);
+            let length = (body.len() - at - 4) as u32;
+            body[at..at + 4].copy_from_slice(&length.to_le_bytes());
+        }
+        if !saved_fonts::save(card, self.key(layout), Kind::Letters, &body, None) {
+            slog!("font: letters not saved");
+            return;
+        }
+        for style in styles {
+            self.shelf.mark_saved(style, px, layout.copy());
+        }
+    }
+
+    fn restore_letters(&mut self, family: usize, layout: Layout, saved: &[u8]) -> Option<()> {
+        let (px, styles) = self.drawn_styles(family, layout);
+        let mut saved = Fields(saved);
+        while !saved.0.is_empty() {
+            let style = Style {
+                file: saved.u64()?,
+                weight: saved.u16()?,
+            };
+            let length = usize::try_from(saved.u32()?).ok()?;
+            let letters = saved.bytes(length)?;
+            // A file that turned out not to be a font can have changed this.
+            if styles.contains(&style) && !self.shelf.restore(style, px, layout.copy(), letters) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The size and the styles that a layout's four are drawn in, each once.
+    fn drawn_styles(&self, family: usize, layout: Layout) -> (u8, Vec<Style>) {
+        let mut styles = Vec::new();
+        for want in layout.wants() {
+            if let Some((_, drawn)) = self.stand_in(family, want) {
+                if !styles.contains(&drawn) {
+                    styles.push(drawn);
+                }
+            }
+        }
+        let px = layout.wants().first().map_or(0, |want| want.px());
+        (px, styles)
+    }
+
+    /// The tables of a style, or of another style drawn the same.
+    fn held_tables(&self, family: usize, want: Want) -> Option<&Tables> {
+        let identity = self.families.get(family)?.identity;
+        let (_, drawn) = self.stand_in(family, want)?;
+        self.tables
+            .iter()
+            .find(|held| (held.family, held.want.size, held.drawn) == (identity, want.size, drawn))
     }
 
     fn stand_in(&self, family: usize, want: Want) -> Option<(&FontOnCard, Style)> {
@@ -473,18 +775,15 @@ impl OutlineFonts {
         family: usize,
         want: Want,
     ) -> Result<Tables, Refused> {
-        let family = self.families.get(family).ok_or(Refused::Unusable)?;
-        let (font, drawn) = family.closest(&self.shelf, want).ok_or(Refused::Unusable)?;
         // A style the family lacks is often one that is measured already.
-        let held = self.tables.iter().find(|held| {
-            (held.family, held.want.size, held.drawn) == (family.identity, want.size, drawn)
-        });
-        if let Some(held) = held {
+        if let Some(held) = self.held_tables(family, want) {
             return Ok(Tables {
                 want,
                 ..held.clone()
             });
         }
+        let family = self.families.get(family).ok_or(Refused::Unusable)?;
+        let (font, drawn) = family.closest(&self.shelf, want).ok_or(Refused::Unusable)?;
         let mut source = OneFile {
             card,
             folder: family.folder,
@@ -518,10 +817,45 @@ impl OutlineFonts {
             font,
             go_on,
         };
+        let was_loaded = self.shelf.is_loaded(style.file);
         (self.watch)(true);
         let drawn = self.shelf.prepare(style, want.px(), text, &mut source);
         (self.watch)(false);
+        if !was_loaded && self.shelf.is_loaded(style.file) {
+            // Letters that were passed over for want of the file can be drawn.
+            self.drawn_ahead = 0;
+        }
         drawn
+    }
+
+    /// Whether [`Self::draw_ahead`] has work to do.
+    pub fn letters_owed(&self) -> bool {
+        self.layout.is_some() && self.drawn_ahead < STYLES.len()
+    }
+
+    /// Draws the letters most pages use, before a page needs them, until
+    /// `go_on` says no. Styles whose file is not loaded are passed over, since
+    /// loading one takes most of a second. Needs as much stack as
+    /// [`Self::prepare`].
+    #[inline(never)]
+    pub fn draw_ahead(&mut self, go_on: &mut dyn FnMut() -> bool) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let family = self.family(layout.family);
+        (self.watch)(true);
+        while let Some(want) = layout.wants().get(self.drawn_ahead).copied() {
+            let style = family.and_then(|family| self.stand_in(family, want));
+            if let Some((_, style)) = style {
+                let text = (' '..='~').chain(PUNCTUATION);
+                let drawn = self.shelf.prepare_ahead(style, want.px(), text, go_on);
+                if drawn == Err(Refused::Stopped) {
+                    break;
+                }
+            }
+            self.drawn_ahead += 1;
+        }
+        (self.watch)(false);
     }
 
     /// Whether the font is known to lack a letter.
@@ -745,13 +1079,7 @@ pub fn prepare_page(
     }
     (fonts.watch)(false);
     let settings = source.type_settings();
-    let styles = [
-        FontStyle::Regular,
-        FontStyle::Italic,
-        FontStyle::Bold,
-        FontStyle::BoldItalic,
-    ];
-    for style in styles {
+    for style in STYLES {
         let text = core::mem::take(&mut letters[style as usize]);
         if text.is_empty() {
             continue;
