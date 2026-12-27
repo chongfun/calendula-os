@@ -90,10 +90,13 @@ size_of::<Framebuffer>() when sizing the previous-frame linker slot),
 invariants; a change that compiles, passes tests, and still violates one of
 these is wrong:
 
-- No heap outside the wireless session. The only allocator is the Wi-Fi
-  session's one-way memory loan (`fw_c3::sync_mem`), which ends in a software
-  reset. Do not introduce `alloc`, `Vec`, `String`, or `Box` anywhere else in
-  firmware; the reading path stays allocation-free.
+- No heap in internal RAM outside the wireless session. That one is the Wi-Fi
+  session's one-way memory loan (`fw_c3::sync_mem`, `fw_s3::sync_mem`), which
+  ends in a software reset. The X3 and X4 have no other heap.
+- A board with PSRAM also has a heap there while reading (`fw_s3::heap`), for
+  TTF and OTF fonts from the card and nothing else. PSRAM may be missing or
+  switched off, so the reader must work without it. Do not introduce `alloc`,
+  `Vec`, `String`, or `Box` anywhere else in firmware.
 - Memory is budgeted, not grown. Use bounded collections (`heapless`, fixed
   arrays) and caller-owned buffers. Raising a capacity constant, widening a
   struct used in caches, messages, or parser state, adding a large stack

@@ -27,7 +27,7 @@ pub struct GrayFont {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GrayGlyph {
+pub struct GrayGlyph<'a> {
     pub width: u8,
     pub height: u8,
     pub x_offset: i8,
@@ -35,17 +35,18 @@ pub struct GrayGlyph {
     /// How far right of the pen this must move, in 12.4 fixed-point pixels, to
     /// sit where the letter's outline does. Hinting moves the ink off it.
     pub shift_fp: i8,
-    bits: &'static [u8],
+    /// The pixels, packed as [`Tones`] reads them.
+    pub bits: &'a [u8],
 }
 
 impl GrayFont {
     /// The gray shape of `codepoint`. `None` when `font` lacks it, as it does
     /// the superscript digits it borrows from the small face.
-    pub fn glyph(&self, font: &BitmapFont, codepoint: u16) -> Option<GrayGlyph> {
+    pub fn glyph(&self, font: &BitmapFont, codepoint: u16) -> Option<GrayGlyph<'static>> {
         self.glyph_at(font, font.index_of(codepoint)?)
     }
 
-    fn glyph_at(&self, font: &BitmapFont, index: usize) -> Option<GrayGlyph> {
+    fn glyph_at(&self, font: &BitmapFont, index: usize) -> Option<GrayGlyph<'static>> {
         let start = index * RECORD_BYTES;
         let record = self.data.get(start..start + RECORD_BYTES)?;
         let offset = u32::from_le_bytes([record[0], record[1], record[2], 0]) as usize;
@@ -111,7 +112,7 @@ static STEPS: [Step; 256] = {
     steps
 };
 
-impl GrayGlyph {
+impl<'a> GrayGlyph<'a> {
     /// The black and the gray pixels. `None` for a box with no pixels or over
     /// [`MAX_SIDE`].
     fn masks(&self) -> Option<(Mask, Mask)> {
@@ -179,7 +180,7 @@ impl GrayGlyph {
     }
 
     /// Every pixel of the box, row by row from the top left.
-    pub fn tones(&self) -> Tones {
+    pub fn tones(&self) -> Tones<'a> {
         Tones {
             bits: self.bits,
             at: 0,
@@ -189,13 +190,13 @@ impl GrayGlyph {
 }
 
 /// Unpacks a glyph: white is `0`, black `10` and gray `11`, high bit first.
-pub struct Tones {
-    bits: &'static [u8],
+pub struct Tones<'a> {
+    bits: &'a [u8],
     at: usize,
     left: usize,
 }
 
-impl Tones {
+impl Tones<'_> {
     fn bit(&mut self) -> Option<bool> {
         let byte = self.bits.get(self.at / 8)?;
         let bit = byte & (0x80 >> (self.at % 8)) != 0;
@@ -204,7 +205,7 @@ impl Tones {
     }
 }
 
-impl Iterator for Tones {
+impl Iterator for Tones<'_> {
     type Item = Tone;
 
     fn next(&mut self) -> Option<Tone> {
@@ -232,7 +233,7 @@ pub struct EvenSpacing {
 impl EvenSpacing {
     /// The whole pixel to draw `glyph` from, for a pen at `pen_fp` in 12.4
     /// fixed-point pixels. The pen itself must not move.
-    pub fn place(&mut self, pen_fp: i32, glyph: &GrayGlyph) -> i32 {
+    pub fn place(&mut self, pen_fp: i32, glyph: &GrayGlyph<'_>) -> i32 {
         if !glyph.has_ink() {
             self.error_fp = 0;
             return (pen_fp + 8) >> 4;
