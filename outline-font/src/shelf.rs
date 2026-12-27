@@ -101,9 +101,31 @@ struct Cut {
 
 impl Cut {
     fn insert(&mut self, ch: char, letter: Option<Letter>) {
-        let bits = letter.as_ref().map_or(0, |letter| letter.bits.capacity());
-        self.bytes += bits + size_of::<(char, Option<Letter>)>();
+        self.bytes += Self::bytes_of(&letter);
         self.letters.insert(ch, letter);
+    }
+
+    fn bytes_of(letter: &Option<Letter>) -> usize {
+        let bits = letter.as_ref().map_or(0, |letter| letter.bits.capacity());
+        bits + size_of::<(char, Option<Letter>)>()
+    }
+
+    /// Leaves room for a page of letters. Those most pages use stay, so that
+    /// they need no drawing again and are there to save.
+    fn make_room(&mut self) {
+        if self.bytes <= CUT_BYTES / 2 {
+            return;
+        }
+        // A full cut says of letters the font has that it lacks them.
+        if self.bytes < CUT_BYTES {
+            let common = |ch: char| matches!(ch, ' '..='~' | '\u{2010}'..='\u{2044}');
+            self.letters.retain(|ch, _| common(*ch));
+            self.bytes = self.letters.values().map(Self::bytes_of).sum();
+        }
+        if self.bytes > CUT_BYTES / 2 {
+            self.letters.clear();
+            self.bytes = 0;
+        }
     }
 }
 
@@ -285,7 +307,8 @@ impl Shelf {
     }
 
     /// Takes back what [`Self::save`] wrote to `copy`, beside the letters
-    /// already here. False when `saved` ends in the middle of a letter.
+    /// already here, as many as leave room for a page. False when `saved` ends
+    /// in the middle of a letter.
     pub fn restore(&mut self, style: Style, px: u8, copy: u8, mut saved: &[u8]) -> bool {
         self.use_cut(style, px);
         let Some(cut) = self.cuts.last_mut() else {
@@ -319,7 +342,11 @@ impl Shelf {
                 shift_fp: shift_fp as i8,
                 bits: bits.to_vec(),
             };
-            cut.insert(ch, (!lacked).then_some(letter));
+            let letter = (!lacked).then_some(letter);
+            if cut.bytes + Cut::bytes_of(&letter) > CUT_BYTES / 2 {
+                continue;
+            }
+            cut.insert(ch, letter);
             // The other copies may lack this one.
             cut.saved = 0;
         }
@@ -382,10 +409,7 @@ impl Shelf {
                 }
             }
         };
-        if cut.bytes > CUT_BYTES / 2 {
-            cut.letters.clear();
-            cut.bytes = 0;
-        }
+        cut.make_room();
         self.cuts.push(cut);
     }
 

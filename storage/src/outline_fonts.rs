@@ -337,6 +337,8 @@ impl Layout {
 /// The card's families, and what is loaded of them.
 pub struct OutlineFonts {
     families: Vec<Family>,
+    /// Whether those are all the families on the card.
+    whole: bool,
     shelf: Shelf,
     /// Least recently used first.
     tables: Vec<Tables>,
@@ -352,6 +354,8 @@ pub struct OutlineFonts {
 pub(crate) struct ScannedFamilies {
     families: Vec<Family>,
     unread: bool,
+    /// Whether these are all the families on the card.
+    whole: bool,
 }
 
 impl ScannedFamilies {
@@ -397,6 +401,7 @@ impl OutlineFonts {
     pub fn new(limit: usize, tones: Tones) -> Self {
         Self {
             families: Vec::new(),
+            whole: false,
             shelf: Shelf::new(limit, tones),
             tables: Vec::new(),
             layout: None,
@@ -439,9 +444,11 @@ impl OutlineFonts {
             return Ok(ScannedFamilies {
                 families: Vec::new(),
                 unread: false,
+                whole: true,
             });
         };
         let mut families = family_folders(&folder)?;
+        let all_listed = families.len() < MAX_FAMILIES;
         let mut unread = false;
         for family in &mut families {
             let fonts = family_fonts(&folder, &family.folder);
@@ -458,12 +465,17 @@ impl OutlineFonts {
         }
         families.retain(|family| !family.fonts.is_empty());
         families.sort_by_cached_key(|family| family.name.to_lowercase());
-        Ok(ScannedFamilies { families, unread })
+        Ok(ScannedFamilies {
+            families,
+            unread,
+            whole: all_listed && !unread,
+        })
     }
 
     /// Publishes families read by [`Self::scan_families`].
     pub(crate) fn commit_scan(&mut self, scanned: ScannedFamilies) {
         self.families = scanned.families;
+        self.whole = scanned.whole;
     }
 
     /// Lists the families again, by name. On a fault the old list stays. If
@@ -636,7 +648,8 @@ impl OutlineFonts {
             tables.save(&mut body);
         }
         let current: Vec<u64> = self.families.iter().map(|family| family.identity).collect();
-        if !saved_fonts::save(card, self.key(layout), Kind::Measures, &body, &current) {
+        let current = self.whole.then_some(&current[..]);
+        if !saved_fonts::save(card, self.key(layout), Kind::Measures, &body, current) {
             slog!("font: measures not saved");
         }
     }
@@ -702,7 +715,7 @@ impl OutlineFonts {
             let length = (body.len() - at - 4) as u32;
             body[at..at + 4].copy_from_slice(&length.to_le_bytes());
         }
-        if !saved_fonts::save(card, self.key(layout), Kind::Letters, &body, &[]) {
+        if !saved_fonts::save(card, self.key(layout), Kind::Letters, &body, None) {
             slog!("font: letters not saved");
             return;
         }

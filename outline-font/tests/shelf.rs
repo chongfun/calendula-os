@@ -335,3 +335,61 @@ fn letters_drawn_ahead_do_not_load_a_file() {
     assert!(shelf.letter(style(0), PX, 'c').is_some());
     assert_eq!(card.reads, [1]);
 }
+
+/// So large that ASCII takes over half of the room a style starts a page with.
+const HUGE_PX: u8 = 120;
+
+/// Letters as [`Shelf::save`] writes them, of 1000 bytes each.
+fn saved_letters(letters: core::ops::Range<u32>) -> Vec<u8> {
+    let letters = letters.flat_map(|ch| {
+        let mut letter = ch.to_le_bytes().to_vec();
+        letter.extend_from_slice(&1000u16.to_le_bytes());
+        letter.extend_from_slice(&[80, 80, 0, 0, 0]);
+        letter.resize(letter.len() + 1000, 0x55);
+        letter
+    });
+    letters.collect()
+}
+
+fn holds(shelf: &Shelf, ch: u32) -> bool {
+    let ch = char::from_u32(ch).unwrap();
+    shelf.letter(style(0), HUGE_PX, ch).is_some()
+}
+
+#[test]
+fn common_letters_stay_when_the_room_runs_out() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    assert!(shelf.restore(style(0), HUGE_PX, 0, &saved_letters(0x400..0x46e)));
+    let mut page = |shelf: &mut Shelf, text: &str| {
+        let drawn = shelf.prepare(style(0), HUGE_PX, text.chars(), &mut card);
+        drawn.unwrap();
+    };
+    let ascii: String = (' '..='~').collect();
+    page(&mut shelf, &ascii);
+    page(&mut shelf, "\u{2019}");
+    assert!(!holds(&shelf, 0x400), "there was room for everything");
+    page(&mut shelf, "a");
+    let common = (0x20..0x7f).chain([0x2019]);
+    // `W` is too wide to draw at this size, which has to be remembered as well.
+    let lacks = |ch: u32| shelf.lacks(style(0), HUGE_PX, char::from_u32(ch).unwrap());
+    let lost: Vec<u32> = common
+        .filter(|ch| !holds(&shelf, *ch) && !lacks(*ch))
+        .collect();
+    assert_eq!(lost, []);
+}
+
+#[test]
+fn restored_letters_leave_room_for_a_page() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let (held, more) = (0x400..0x464, 0x464..0x4a0);
+    assert!(shelf.restore(style(0), HUGE_PX, 0, &saved_letters(held.clone())));
+    assert!(shelf.restore(style(0), HUGE_PX, 1, &saved_letters(more.clone())));
+    shelf
+        .prepare(style(0), HUGE_PX, "a".chars(), &mut card)
+        .unwrap();
+    assert!(held.clone().all(|ch| holds(&shelf, ch)));
+    assert!(holds(&shelf, more.start), "as many as fit are taken");
+    assert!(!holds(&shelf, more.end - 1));
+}

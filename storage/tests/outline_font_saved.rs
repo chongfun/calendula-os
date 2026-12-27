@@ -358,6 +358,15 @@ fn damaged_files_are_passed_over() {
         open_book(&mut woken);
         assert!(glass(&mut woken) == page, "{name}");
         assert_eq!(copy.disk.watched_reads(), 0, "{name}");
+        // Nor does a file that is longer than any save.
+        let copy = card.duplicate();
+        copy.delete(&path);
+        copy.put_short(&path, &[&sound[..], &vec![7; 1 << 20]].concat());
+        watch_loads(&copy, FONT);
+        let mut woken = Device::wake(&copy);
+        open_book(&mut woken);
+        assert!(glass(&mut woken) == page, "{name}");
+        assert_eq!(copy.disk.watched_reads(), 0, "{name}");
     }
 }
 
@@ -415,6 +424,31 @@ fn files_of_a_family_that_is_gone_are_deleted() {
     assert_eq!(after.len(), 3, "{after:?}");
     assert!(before.iter().all(|file| !after.contains(file)), "{after:?}");
     assert!(after.contains(&"NOTES.TXT".to_string()));
+}
+
+#[test]
+fn files_of_a_family_that_could_not_be_read_stay() {
+    let card = card_with(&[(FONT, TTF), ("READER/FONTS/Other/Font.otf", OTF)]);
+    let mut device = reading(&card);
+    glass(&mut device);
+    device.sleep();
+    let before = saved_files(&card);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    // The next start cannot read this family, and measures the other one.
+    card.disk
+        .refuse_reads_with_magic(TTF.first_chunk().copied());
+    let mut device = Device::wake(&card);
+    card.disk.refuse_reads_with_magic(None);
+    assert_eq!(device.metrics.outline_family_count(), 1);
+    device.app.font_family = FontFamily::Custom;
+    device.app.font_pack = 0;
+    open_book(&mut device);
+    glass(&mut device);
+    device.sleep();
+    let after = saved_files(&card);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert!(before.iter().all(|file| after.contains(file)), "{after:?}");
 }
 
 /// The wake has to know that a file is no font without loading it again.

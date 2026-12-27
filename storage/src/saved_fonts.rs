@@ -82,48 +82,48 @@ fn checksum(header: &[u8], body: &[u8]) -> u64 {
 pub(crate) fn load(card: &mut impl Card, key: Key, kind: Kind) -> Option<Vec<u8>> {
     let name = key.file(kind);
     let mut piece = [0; PIECE_BYTES];
-    let bytes = card.with_root(|root| {
+    let read = card.with_root(|root| {
         let reader = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok()?;
         let folder = reader.open_dir(SAVED_DIR).ok()?;
         let file = folder
             .open_file_in_dir(name.as_str(), Mode::ReadOnly)
             .ok()?;
-        let length = usize::try_from(file.length()).ok()?;
-        let mut bytes = Vec::new();
-        if length > MAX_BYTES || bytes.try_reserve_exact(length).is_err() {
+        let count = file.read(&mut piece).ok()?;
+        let (header, mut read) = piece[..count].split_first_chunk::<HEADER_BYTES>()?;
+        let header = *header;
+        // Not the file's own length, since a shorter save leaves the end of a
+        // longer one behind it.
+        let length = u32::from_le_bytes(*header[16..].first_chunk()?);
+        let length = usize::try_from(length).ok()?;
+        let mut body = Vec::new();
+        if length > MAX_BYTES || body.try_reserve_exact(length).is_err() {
             return None;
         }
-        while bytes.len() < length {
-            match file.read(&mut piece).ok()? {
-                0 => return None,
-                count => bytes.extend_from_slice(&piece[..count.min(length - bytes.len())]),
+        loop {
+            body.extend_from_slice(&read[..read.len().min(length - body.len())]);
+            if body.len() == length {
+                return Some((header, body));
             }
+            let count = file.read(&mut piece).ok()?;
+            if count == 0 {
+                return None;
+            }
+            read = &piece[..count];
         }
-        Some(bytes)
     });
-    let mut bytes = bytes.ok()??;
-    let header: [u8; HEADER_BYTES] = *bytes.first_chunk()?;
-    let length = u32::from_le_bytes(*header[16..].first_chunk()?);
-    // A shorter save leaves the end of a longer one behind it.
-    let end = HEADER_BYTES.checked_add(usize::try_from(length).ok()?)?;
-    if end > bytes.len() {
-        return None;
-    }
-    bytes.truncate(end);
-    bytes.drain(..HEADER_BYTES);
-    (key.header(kind, &bytes) == header).then_some(bytes)
+    let (header, body) = read.ok()??;
+    (key.header(kind, &body) == header).then_some(body)
 }
 
 /// Writes a file over the last one, in place. A cut leaves a checksum that does
-/// not match. With the measures, the files of families that are not in `current`
-/// are deleted.
+/// not match. The files of families that are not in `current` are deleted.
 #[inline(never)]
 pub(crate) fn save(
     card: &mut impl Card,
     key: Key,
     kind: Kind,
     body: &[u8],
-    current: &[u64],
+    current: Option<&[u64]>,
 ) -> bool {
     if HEADER_BYTES + body.len() > MAX_BYTES {
         return false;
@@ -134,7 +134,7 @@ pub(crate) fn save(
     let saved = card.with_root(|root| {
         let reader = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok()?;
         let folder = open_or_make_dir(&reader, SAVED_DIR).ok()?;
-        if kind == Kind::Measures {
+        if let Some(current) = current {
             prune(&folder, current);
         }
         let file = folder
