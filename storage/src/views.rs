@@ -361,7 +361,7 @@ pub fn prepare_letters(
 /// falling back to the built-in one when the face cannot draw a line.
 // One argument over the limit: caller-supplied framebuffer, store, font caches,
 // open SD root, scratch band, and clock belong to distinct owners in display_task.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, request, store, fonts, root dir, band buffer, custom flag, and clock.
 pub fn render_reader_from_root<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     request: RenderRequest,
@@ -394,7 +394,7 @@ pub fn render_reader_from_root<D, T, const ND: usize, const NF: usize, const NV:
 /// is asked before each line and each glyph read. False when it said no or
 /// the SD face could not draw the page, leaving the frame incomplete. A
 /// frame it finishes is the one the press's own render draws.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Same borrow set as render_reader_from_root plus cooperative cancellation predicate.
 pub fn render_reader_from_root_while<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     request: RenderRequest,
@@ -417,7 +417,7 @@ where
 
 /// Variant of [`render_reader_from_root`] that populates `hit_map`.
 #[cfg(feature = "touch-ui")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Same borrow set as render_reader_from_root plus touch hit-map sink.
 pub fn render_reader_from_root_with_hit_map<
     D,
     T,
@@ -456,7 +456,7 @@ pub fn render_reader_from_root_with_hit_map<
 /// False when `go_on` stopped the page body part way, or when `ahead` is
 /// set and the SD face failed. A page drawn ahead is not worth keeping in
 /// the fallback face, which the press's render may have no need of.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Shared internal renderer carrying all entry points' borrow set and optional hit map.
 fn render_reader_from_root_inner<D, T, const ND: usize, const NF: usize, const NV: usize>(
     fb: &mut Framebuffer,
     request: RenderRequest,

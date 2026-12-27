@@ -296,7 +296,7 @@ pub fn decode_catalog_header(header: &[u8; CATALOG_HEADER_BYTES]) -> Option<u16>
     classify_catalog_header(header).ok()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // One argument per encoded catalog record field.
 pub fn encode_catalog_record(
     out: &mut [u8; CATALOG_RECORD_BYTES],
     display_name: &str,

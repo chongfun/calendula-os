@@ -1101,7 +1101,7 @@ impl<'a, 'b> ScanCursor<'a, 'b> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Progressive scan coordinates, caller-owned block buffer, and reader callback.
 fn advance_scan_block(
     scan: &mut ProgScan,
     bx: u32,
@@ -1234,7 +1234,6 @@ fn advance_scan_block(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_interleaved_mcu(
     scan: &mut ProgScan,
     bx: u32,
@@ -1314,7 +1313,7 @@ fn consume_dc_unit(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Scan cursor, Huffman table, spectral selection bounds, and block buffer.
 fn decode_ac_scan_block(
     cursor: &mut ScanCursor<'_, '_>,
     huff: &Huffman<'_>,

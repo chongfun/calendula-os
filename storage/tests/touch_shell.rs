@@ -4,7 +4,7 @@ mod support;
 
 use app_core::touch::{UiAction, MAX_HIT_TARGETS};
 use app_core::{
-    AppView, Button, DisplayOrientation, InputEvent, LibraryEvent, ReaderSource, ReadingOverlay,
+    AppView, DisplayOrientation, InputEvent, LibraryEvent, ReaderSource, ReadingOverlay,
     RenderKind, SettingKey, SettingValue, TouchHomeContinue, UiInputModel,
 };
 use display::fb::Framebuffer;
@@ -429,11 +429,6 @@ fn touch_rescan_progress_redraw_matches_full_render() {
 
     assert_eq!(fb_full.bytes(), fb_step.bytes());
     assert_eq!(map_full, map_step);
-}
-
-#[allow(dead_code)]
-fn _unused_button_witness() -> Button {
-    Button::Power
 }
 
 fn epub_with_subsection_and_count(

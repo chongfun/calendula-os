@@ -1044,7 +1044,7 @@ pub fn inline_line_ink_width(text: &str, settings: TypeSettings, default_style: 
 /// [`draw_styled_line`] draws one without: its runs of text on the
 /// baseline, the style carrying on past each image, and each image handed
 /// to `draw_image` where it stands. Returns the pen's column after it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, settings, images, text run, baseline coordinates, style, and image callback.
 pub fn draw_inline_styled_line(
     fb: &mut Framebuffer,
     settings: TypeSettings,
@@ -1087,7 +1087,7 @@ pub fn draw_inline_styled_line(
 /// [`draw_justified_styled_line`] for a line holding inline images: the
 /// leftover width spreads over its inter-word spaces, an image counting as
 /// a word, unless [`justify_inline_extra`] declines.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, settings, images, text run, justified baseline span, style, and image callback.
 pub fn draw_justified_inline_line(
     fb: &mut Framebuffer,
     settings: TypeSettings,
@@ -2135,7 +2135,6 @@ pub fn wrapped_line_count(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn wrapped_block_height(
     font: &'static BitmapFont,
     text: &str,
@@ -2477,7 +2476,7 @@ fn rounded_styled_ink_right(
 /// the pair reset at style changes/images. With nonnegative slack, every
 /// glyph moves at most the total extra, so the natural ink bound plus
 /// that extra bounds the final ink too.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, text run, face lookup, style, baseline, slack distribution, and optional images.
 fn draw_fractional_justified_line(
     fb: &mut Framebuffer,
     text: &str,
@@ -2619,7 +2618,7 @@ pub fn draw_centered_wrapped_literata(
     baseline_y
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, font, text, wrapping geometry, line advance, and first-line indent.
 pub fn draw_wrapped_literata(
     fb: &mut Framebuffer,
     font: &'static BitmapFont,
@@ -2655,7 +2654,7 @@ pub fn draw_wrapped_literata(
     baseline_y
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, font, text, justified wrapping geometry, line advance, and first-line indent.
 pub fn draw_justified_wrapped_literata(
     fb: &mut Framebuffer,
     font: &'static BitmapFont,
@@ -2838,7 +2837,7 @@ fn draw_justified_preview_line(
 
 /// Draw a short bounded preview paragraph using `settings` inside
 /// `left..right` and `clip_top..=bottom`, returning the number of lines drawn.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, sample text, settings, and clipped preview box bounds.
 pub fn draw_preview_paragraph(
     fb: &mut Framebuffer,
     text: &str,

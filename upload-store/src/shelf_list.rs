@@ -79,14 +79,14 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    #[allow(clippy::result_unit_err)]
+    #[allow(clippy::result_unit_err)] // Nothing to report but failure: callers only branch on write success.
     pub fn book(&mut self, at: Listed<'_>, label: &str, byte_size: u32) -> Result<(), ()> {
         let line = book_line(at, label, byte_size)?;
         self.push(line.as_bytes())
     }
 
     /// Say that the list stops short of the books it should hold.
-    #[allow(clippy::result_unit_err)]
+    #[allow(clippy::result_unit_err)] // Nothing to report but failure: callers only branch on write success.
     pub fn cut_short(&mut self, listed: u16, books: u16) -> Result<(), ()> {
         let mut line = String::<32>::new();
         writeln!(line, "!TRUNCATED|{listed}|{books}").map_err(|_| ())?;

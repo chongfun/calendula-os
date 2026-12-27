@@ -798,7 +798,7 @@ where
     /// `cap` (read or inflated) before the visitor has what it needs. A
     /// stored entry that reaches `cap` first just ends, and the visitor
     /// judges what it has.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Trait signature: entry metadata, name predicate, caller-owned buffers, cap, and visitor.
     pub fn visit_entry_start(
         &mut self,
         entry: OwnedZipEntry,
@@ -1273,7 +1273,7 @@ pub trait EpubZipOps {
     /// Reads the start of an entry by its stored offset; see
     /// [`ZipStream::visit_entry_start`]. A forward-only reader cannot go
     /// back, and finds nothing there.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Trait signature matching EpubZipOps::visit_entry_start.
     fn visit_entry_start(
         &mut self,
         entry: OwnedZipEntry,
@@ -2218,7 +2218,7 @@ pub trait XhtmlBlockSink {
 
     /// A text run with its paragraph's layout mode. Sinks that neither
     /// indent nor rewrite prose can consume it as an ordinary block.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Sink trait method carrying one text run's style and anchor offset.
     fn push_text_run(
         &mut self,
         text: &str,
@@ -2397,7 +2397,7 @@ pub trait XhtmlBlockSink {
     /// Called as [`XhtmlBlockSink::push_image_block`] is. The image takes
     /// one byte of the stream. The default drops it: a sink that does not
     /// lay images out inside lines has nothing to put there.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Sink trait method carrying one inline image token and surrounding run state.
     fn push_inline_image(
         &mut self,
         image: crate::image::token::ContentImage,
