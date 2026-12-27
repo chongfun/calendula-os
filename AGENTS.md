@@ -56,7 +56,8 @@ Use the repository verification entry points:
   rather than skipping when ruff is absent.
 - `tools/check.sh fast` for normal Rust changes.
 - `tools/check.sh emulator` for UI, layout, rendering, typography, reader-state, or golden-frame changes.
-  It includes `tools/check.sh web-emulator`, which checks the browser build on both boards.
+  It includes `tools/check.sh web-emulator`, which checks the browser build on both boards,
+  and `tools/check.sh preview`, which formats and lints `tools/preview`.
 - `tools/check.sh firmware` for firmware, HAL, board-specific, or release-sensitive changes.
 - `tools/check.sh all` before a pull request is considered ready.
 
@@ -68,7 +69,7 @@ optional feature (such as `builtin-custom-font` or `light-sleep-trial-*`).
 When changing feature-gated code, additionally compile or lint every affected
 valid feature combination. For example:
 
-    tools/cargo-c3.sh clippy -p fw-c3 --features light-sleep-trial-ck8m-pd -- -D warnings
+    tools/cargo-c3.sh clippy -p fw-c3 --features device-x3,light-sleep-trial-ck8m-pd -- -D warnings
 
 Do not use `--all-features` as a substitute for the repository's defined
 matrix. The `builtin-custom-font` case needs special handling: the checked-in
