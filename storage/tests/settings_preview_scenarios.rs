@@ -14,9 +14,13 @@ use proto::font_pack::{
 use storage::custom_font::{
     draw_settings_preview, CustomPreviewOutcome, DrawOutcome, GlyphCache, MetricCache,
 };
+#[cfg(feature = "touch-ui")]
+use support::literata_pack;
 use support::{epub, Card, Device};
 use ui::app_render::ui_orientation;
-use ui::render::{settings_preview_bounds, settings_preview_type, SettingsPreviewBounds};
+use ui::render::{
+    settings_preview_bounds, settings_preview_type, SettingsPreviewBounds, SETTINGS_PREVIEW_TEXT,
+};
 
 #[derive(Clone, Copy)]
 enum SyntheticGlyphs {
@@ -421,6 +425,7 @@ fn portrait_settings_custom_font_preview_draws_sd_pack_and_falls_back_cleanly() 
                     &mut glyphs,
                     settings_preview_type(req),
                     bounds,
+                    SETTINGS_PREVIEW_TEXT,
                 )
             });
             let consumed = !card.disk.read_refusal_armed();
@@ -587,6 +592,7 @@ fn overwide_custom_preview_falls_back_without_leaking_ink() {
             &mut glyphs,
             settings_preview_type(req),
             bounds,
+            SETTINGS_PREVIEW_TEXT,
         )
     });
     assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear);
@@ -635,6 +641,7 @@ fn overlapping_or_blank_custom_preview_restores_fallback() {
                 &mut glyphs,
                 settings_preview_type(req),
                 bounds,
+                SETTINGS_PREVIEW_TEXT,
             )
         });
         assert_eq!(outcome, CustomPreviewOutcome::FailedAfterClear, "{name}");
@@ -662,6 +669,7 @@ fn overlapping_or_blank_custom_preview_restores_fallback() {
                     &mut glyphs,
                     settings_preview_type(req),
                     bounds,
+                    SETTINGS_PREVIEW_TEXT,
                 )
             });
             assert_eq!(outcome, CustomPreviewOutcome::Drawn);
@@ -1219,4 +1227,301 @@ fn right_aligned_custom_font_inline_image_mixed_styles_stay_within_page_right() 
         bold_bitmap_differs,
         "bold runs next to inline image must draw bold bitmaps rather than regular"
     );
+}
+
+/// A touch device reading a three-chapter book, with a font pack on the card
+/// and the reader some pages in.
+#[cfg(feature = "touch-ui")]
+fn touch_reader(card: &Card) -> Device {
+    let pack = build_synthetic_font_pack("Sampled", 0x5A3B_1E00, SyntheticGlyphs::Normal);
+    touch_reader_with_pack(card, &pack)
+}
+
+#[cfg(feature = "touch-ui")]
+fn touch_reader_with_pack(card: &Card, pack: &[u8]) -> Device {
+    use app_core::touch::UiAction;
+    card.put("BOOKS/Novel.epub", &epub("Novel", 3, 7));
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short("READER/FONTS/CUSTOM.FNT", pack);
+    let mut device = Device::wake(card);
+    device.app = device
+        .app
+        .with_input_model(app_core::UiInputModel::TouchFirst);
+    device.touch(UiAction::OpenView(AppView::Reading));
+    for _ in 0..4 {
+        device.touch(UiAction::PageNext);
+    }
+    assert_eq!(device.app.page, 4);
+    device
+}
+
+#[cfg(feature = "touch-ui")]
+fn pick(key: app_core::SettingKey, value: app_core::SettingValue) -> app_core::touch::UiAction {
+    app_core::touch::UiAction::SetSetting { key, value }
+}
+
+/// The frame on screen, with a card face drawn as the firmware draws it.
+#[cfg(feature = "touch-ui")]
+fn draw_sample(device: &Device, card: &Card, metrics: &mut MetricCache) -> Framebuffer {
+    let request = device.app.render_request(RenderKind::Page);
+    let mut fb = Framebuffer::new();
+    storage::views::render(&mut fb, request, &device.store);
+    card.session(|root| {
+        storage::views::overlay_settings_custom_preview_from_root(
+            &mut fb,
+            request,
+            &device.store,
+            metrics,
+            &mut GlyphCache::new(),
+            root,
+        );
+    });
+    fb
+}
+
+/// The sample's own pixels. The sheet below it names the choice, so it
+/// changes with every tap.
+#[cfg(feature = "touch-ui")]
+fn sample_pixels(device: &Device, fb: &Framebuffer) -> Vec<bool> {
+    let bounds = ui::app_render::type_sample_bounds(device.app.render_request(RenderKind::Page));
+    (bounds.top.max(0) as usize..bounds.bottom as usize)
+        .flat_map(|y| (0..fb.frame_width()).map(move |x| (x, y)))
+        .map(|(x, y)| fb.pixel(x, y))
+        .collect()
+}
+
+#[cfg(feature = "touch-ui")]
+fn text_reloads(device: &Device) -> usize {
+    let replaced = |event: &&app_core::LibraryEvent| {
+        matches!(
+            event,
+            app_core::LibraryEvent::Loaded {
+                text_replaced: true,
+                ..
+            }
+        )
+    };
+    device.log.iter().filter(replaced).count()
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn type_samples_leave_the_book_alone_until_the_sheet_closes() {
+    use app_core::{touch::UiAction, SettingKey, SettingValue};
+
+    let card = Card::blank();
+    let mut device = touch_reader(&card);
+    let anchor = device.store.anchor_for_global_page(4).unwrap();
+    let opened_with = device.app.type_settings();
+    let (writes, reloads) = (card.disk.writes(), text_reloads(&device));
+
+    // Passing over fonts and sizes writes nothing and keeps the book as it is.
+    let family = |family| pick(SettingKey::FontFamily, SettingValue::FontFamily(family));
+    let size = |size| pick(SettingKey::FontSize, SettingValue::FontSize(size));
+    for choice in [
+        family(FontFamily::Merriweather),
+        family(FontFamily::Custom),
+        size(FontSize::Large),
+        size(FontSize::Medium),
+        family(FontFamily::Literata),
+    ] {
+        device.sample_type(choice);
+        assert_eq!(device.app.type_settings(), opened_with);
+        assert_eq!(device.store.type_settings(), opened_with);
+    }
+    // Back at the type the sheet opened with, closing it costs nothing.
+    device.touch(UiAction::DismissReadingOverlay);
+    assert_eq!(device.app.page, 4);
+    assert_eq!(card.disk.writes(), writes);
+    assert_eq!(text_reloads(&device), reloads);
+
+    // Several choices make one new layout, at the place the reader was.
+    device.sample_type(family(FontFamily::Merriweather));
+    device.sample_type(family(FontFamily::Custom));
+    device.sample_type(size(FontSize::Large));
+    assert_eq!(card.disk.writes(), writes);
+    device.touch(UiAction::DismissReadingOverlay);
+    assert_eq!(text_reloads(&device), reloads + 1);
+    assert_eq!(device.store.type_settings(), device.app.type_settings());
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+    assert_eq!(device.app.font_size, FontSize::Large);
+    assert!(device.app.reading_overlay.is_none());
+    let page = device.app.page;
+    assert!(device.store.anchor_for_global_page(page).unwrap() <= anchor);
+    assert!(device.store.anchor_for_global_page(page + 1).unwrap() > anchor);
+
+    // The choice and the place outlive the power-on.
+    device.sleep();
+    let mut rebooted = Device::wake(&card);
+    rebooted.app = rebooted
+        .app
+        .with_input_model(app_core::UiInputModel::TouchFirst);
+    assert_eq!(rebooted.app.font_family, FontFamily::Custom);
+    assert_eq!(rebooted.app.font_size, FontSize::Large);
+    rebooted.touch(UiAction::OpenView(AppView::Reading));
+    assert_eq!(rebooted.app.page, page);
+}
+
+/// The Settings link takes the choice along, and the book opens in it at the
+/// place the reader left, also after a sleep in between.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn leaving_the_type_sheet_by_settings_keeps_the_choice_and_the_place() {
+    use app_core::{touch::UiAction, SettingKey, SettingValue};
+
+    for sleeps in [false, true] {
+        let card = Card::blank();
+        let mut device = touch_reader(&card);
+        let anchor = device.store.anchor_for_global_page(4).unwrap();
+        device.sample_type(pick(
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
+        ));
+        assert!(
+            device.task.pending_progress.is_some(),
+            "the page must still be unsaved"
+        );
+        device.touch(UiAction::OpenView(AppView::Settings));
+        assert_eq!(device.app.view, AppView::Settings);
+        assert_eq!(device.app.font_size, FontSize::Large);
+        if sleeps {
+            device.sleep();
+            device = Device::wake(&card);
+            device.app = device
+                .app
+                .with_input_model(app_core::UiInputModel::TouchFirst);
+            assert_eq!(device.app.font_size, FontSize::Large);
+            device.touch(UiAction::OpenView(AppView::Reading));
+        } else {
+            device.touch(UiAction::Back);
+        }
+        assert_eq!(device.app.view, AppView::Reading);
+        assert_eq!(device.store.type_settings().size, FontSize::Large);
+        let page = device.app.page;
+        assert!(device.store.anchor_for_global_page(page).unwrap() <= anchor);
+        assert!(device.store.anchor_for_global_page(page + 1).unwrap() > anchor);
+    }
+}
+
+#[cfg(feature = "touch-ui")]
+#[test]
+fn type_sample_draws_each_choice_and_falls_back_when_the_card_fails() {
+    use app_core::{DisplayOrientation, SettingKey, SettingValue};
+
+    let card = Card::blank();
+    let mut device = touch_reader(&card);
+    let family = |family| pick(SettingKey::FontFamily, SettingValue::FontFamily(family));
+    for orientation in [
+        DisplayOrientation::PortraitButtonsLeft,
+        DisplayOrientation::LandscapeButtonsBottom,
+    ] {
+        device.app.orientation = orientation;
+        // Lay the book out for this orientation. A choice that goes back to
+        // the page's own type shows the page.
+        device.choose_type(family(FontFamily::Merriweather));
+        device.choose_type(family(FontFamily::Literata));
+        let mut metrics = MetricCache::new();
+        assert!(!sample_pixels(&device, &Framebuffer::new()).contains(&false));
+        let mut last = Vec::new();
+        for choice in [
+            family(FontFamily::Merriweather),
+            family(FontFamily::Literata),
+            pick(
+                SettingKey::LineSpacing,
+                SettingValue::LineSpacing(LineSpacing::Relaxed),
+            ),
+            pick(
+                SettingKey::LineSpacing,
+                SettingValue::LineSpacing(LineSpacing::Normal),
+            ),
+            family(FontFamily::Custom),
+        ] {
+            device.sample_type(choice);
+            let request = device.app.render_request(RenderKind::Page);
+            assert_eq!(
+                storage::views::settings_custom_preview_on_card(request, &device.store),
+                request.font_family == FontFamily::Custom
+            );
+            let sample = sample_pixels(&device, &draw_sample(&device, &card, &mut metrics));
+            // A clear pixel is ink.
+            assert!(sample.contains(&false), "{choice:?} drew no ink");
+            assert!(sample != last, "{choice:?} changed nothing");
+            last = sample;
+        }
+
+        // The card face stays above the sheet, and a refused read leaves the
+        // built-in stand-in with no partial ink.
+        let request = device.app.render_request(RenderKind::Page);
+        let bounds = ui::app_render::type_sample_bounds(request);
+        let mut stand_in = Framebuffer::new();
+        storage::views::render(&mut stand_in, request, &device.store);
+        let sampled = draw_sample(&device, &card, &mut metrics);
+        assert_ne!(sampled.bytes(), stand_in.bytes());
+        for y in bounds.bottom as usize + 1..sampled.frame_height() {
+            for x in 0..sampled.frame_width() {
+                assert_eq!(sampled.pixel(x, y), stand_in.pixel(x, y));
+            }
+        }
+        let mut refused = 0;
+        for reads in 0..64 {
+            let mut fb = Framebuffer::new();
+            storage::views::render(&mut fb, request, &device.store);
+            card.session(|root| {
+                card.disk.refuse_read_in(Some(reads));
+                storage::views::overlay_settings_custom_preview_from_root(
+                    &mut fb,
+                    request,
+                    &device.store,
+                    &mut metrics,
+                    &mut GlyphCache::new(),
+                    root,
+                );
+            });
+            let armed = card.disk.read_refusal_armed();
+            card.disk.refuse_read_in(None);
+            if !armed {
+                refused += 1;
+                assert_eq!(fb.bytes(), stand_in.bytes(), "read {reads}");
+            }
+        }
+        assert!(refused > 1);
+        device.touch(app_core::touch::UiAction::DismissReadingOverlay);
+        device.sample_type(family(FontFamily::Literata));
+        device.touch(app_core::touch::UiAction::DismissReadingOverlay);
+    }
+}
+
+/// The sample must look like the page that follows it, so a card face is
+/// kerned in it. The pack holds the built-in Literata, which the built-in
+/// sample draws with the page's own code.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn a_card_faces_type_sample_is_kerned_like_the_page() {
+    use app_core::{SettingKey, SettingValue};
+
+    let sample = |kerned| {
+        let card = Card::blank();
+        let pack = literata_pack("Literata Pack", 0x5A3B_1E01, kerned);
+        let mut device = touch_reader_with_pack(&card, &pack);
+        let family = |family| pick(SettingKey::FontFamily, SettingValue::FontFamily(family));
+        let left = SettingValue::Alignment(display::font::Alignment::Left);
+        device.sample_type(pick(SettingKey::Alignment, left));
+        let mut metrics = MetricCache::new();
+        let built_in = draw_sample(&device, &card, &mut metrics);
+        device.sample_type(family(FontFamily::Custom));
+        let request = device.app.render_request(RenderKind::Page);
+        assert!(storage::views::settings_custom_preview_on_card(
+            request,
+            &device.store
+        ));
+        let custom = draw_sample(&device, &card, &mut metrics);
+        let (custom, built_in) = (
+            sample_pixels(&device, &custom),
+            sample_pixels(&device, &built_in),
+        );
+        custom.iter().zip(&built_in).filter(|(a, b)| a != b).count()
+    };
+    assert_eq!(sample(true), 0);
+    assert!(sample(false) > 0);
 }

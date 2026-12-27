@@ -2189,7 +2189,7 @@ fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
     let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
     card.delete(&format!("{cache}/CONT.BIN"));
     let log_start = device.log.len();
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2221,7 +2221,7 @@ fn type_sheet_deferred_anchor_keeps_the_original_request_until_landing() {
         } if *request_tag == tag
     )));
     assert_eq!(device.app.font_size, FontSize::Large);
-    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
     let remapped = device
         .store
         .anchor_for_global_page(device.app.page)
@@ -2314,7 +2314,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card.delete(&format!("{cache}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2371,7 +2371,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_retry.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_retry.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_retry.delete(&format!("{cache_retry}/CONT.BIN"));
-    dev_retry.touch_only(UiAction::SetSetting {
+    dev_retry.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2461,7 +2461,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_ctrl.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_ctrl.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_ctrl.delete(&format!("{cache_ctrl}/CONT.BIN"));
-    dev_ctrl.touch_only(UiAction::SetSetting {
+    dev_ctrl.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2523,7 +2523,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_cancel.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_cancel.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_cancel.delete(&format!("{cache_cancel}/CONT.BIN"));
-    dev_cancel.touch_only(UiAction::SetSetting {
+    dev_cancel.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2591,7 +2591,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     card_keep
         .disk
         .refuse_reads_with_magic_after_write(Some(*b"X4PL"), 1);
-    dev_keep.touch_only(UiAction::SetSetting {
+    dev_keep.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -2764,7 +2764,7 @@ fn type_sheet_deferred_unreadable_preserves_saved_disk_state_and_canceled_walk_i
     dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_scan.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_scan.delete(&format!("{cache_scan}/CONT.BIN"));
-    dev_scan.touch_only(UiAction::SetSetting {
+    dev_scan.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3055,7 +3055,7 @@ fn type_sheet_cache_probe_rejects_invalid_utf8_labels_and_bad_toc_offsets() {
     ));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -3093,7 +3093,7 @@ fn type_sheet_cache_probe_rejects_invalid_utf8_labels_and_bad_toc_offsets() {
     // section files must report false instead of skipping the open loading plate.
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(display::font::FontSize::Medium),
     });
@@ -3145,7 +3145,7 @@ fn type_sheet_aborts_on_anchor_or_build_retry_exhaustion_and_toc_text_read_fault
     card_anchor
         .disk
         .refuse_reads_with_magic_after_write(Some(*b"X4PL"), 1);
-    dev_anchor.touch_only(UiAction::SetSetting {
+    dev_anchor.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3217,7 +3217,7 @@ fn type_sheet_aborts_on_anchor_or_build_retry_exhaustion_and_toc_text_read_fault
     dev_build.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_build.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_build.delete(&format!("{cache_build}/CONT.BIN"));
-    dev_build.touch_only(UiAction::SetSetting {
+    dev_build.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3385,7 +3385,7 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     // Refused close-out preserves pre-edit settings without mutating disk pointer.
     let pre_fail_size = device.app.font_size;
     card.disk.refuse_next_writes(u32::MAX);
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::LineSpacing,
         value: SettingValue::LineSpacing(LineSpacing::Relaxed),
     });
@@ -3393,7 +3393,9 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     assert_eq!(device.app.font_size, pre_fail_size);
     assert_eq!(device.app.line_spacing, LineSpacing::Normal);
     assert!(!device.app.touch_relayout_pending);
-    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
 
     let portrait = app_core::is_portrait(device.app.orientation);
     let medium_settings = device.app.type_settings();
@@ -3407,20 +3409,29 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     let sheet_req = device.app.render_request(RenderKind::Page);
     planner.record_render(sheet_req, display::epd::RefreshMode::Fast);
 
-    let mut large_app = device.app.apply_input(
-        app_core::ReducerContext::new(1, 3),
-        InputEvent::Touch {
-            action: UiAction::SetSetting {
-                key: SettingKey::FontSize,
-                value: SettingValue::FontSize(FontSize::Large),
+    let tap = |app: app_core::ReaderState, action| {
+        app.apply_input(
+            app_core::ReducerContext::new(1, 3),
+            InputEvent::Touch {
+                action,
+                frame_epoch: 1,
             },
-            frame_epoch: 1,
+        )
+    };
+    let sampled_app = tap(
+        device.app,
+        UiAction::SetSetting {
+            key: SettingKey::FontSize,
+            value: SettingValue::FontSize(FontSize::Large),
         },
     );
+    let sample_req = sampled_app.render_request(RenderKind::Page);
+    planner.record_render(sample_req, display::epd::RefreshMode::Fast);
+    let mut large_app = tap(sampled_app, UiAction::DismissReadingOverlay);
     large_app.set_touch_relayout_pending(true);
     let large_settings = large_app.type_settings();
 
-    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout produces pending plate + Close-only HitMap.
+    // Target Large layout is NOT cached yet -> OpenPlate::TypeRelayout draws the page it leaves, with no targets.
     assert!(storage::book_build::target_layout_cached(
         &mut device.card,
         index,
@@ -3435,86 +3446,54 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
         large_settings,
         portrait,
     ));
-    let large_cmd = app_core::storage_command_for_transition(&device.app, &large_app, 901).unwrap();
+    let large_cmd =
+        app_core::storage_command_for_transition(&sampled_app, &large_app, 901).unwrap();
     let plate = storage::views::open_loading_plate_request_for_touch_display(
         &large_cmd,
         &mut device.card,
         &device.store,
         &planner,
-        false,
     );
     let plate_req = match plate {
-        storage::views::OpenPlate::TypeRelayout {
-            request,
-            request_id: 901,
-        } => request,
+        storage::views::OpenPlate::TypeRelayout(request) => request,
         other => panic!("expected OpenPlate::TypeRelayout, got {other:?}"),
     };
-    assert!(plate_req.reading_overlay.is_touch_type_sheet());
+    assert!(plate_req.reading_overlay.is_none());
     assert!(plate_req.touch_reading_hub.relayout_pending());
+    assert!(!plate_req.touch_reading_hub.type_sample());
+    assert_eq!(plate_req.type_settings(), large_settings);
 
-    // Render pending plate and verify Close-only HitMap.
-    let mut fb = Framebuffer::new();
-    let mut map = HitMap::EMPTY;
-    assert!(storage::views::render_sd_reading_while_with_hit_map(
-        &mut fb,
-        plate_req,
-        &device.store,
-        || true,
-        &mut map,
-    ));
-    assert_eq!(map.modal, TouchModal::TypeSheet);
-    assert_eq!(map.swipe, SwipePolicy::NONE);
-    assert_eq!(map.len(), 1);
-    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
-
-    // The old page may no longer be resident. The pending transaction must
-    // still expose Close, but an ordinary loading plate must stay fail-closed.
-    let missing_page = app_core::RenderRequest {
+    // The plate is the page the reader left under a note, or the ordinary
+    // loading plate once that page is not resident. Neither takes a touch.
+    let draw = |request| {
+        let mut fb = Framebuffer::new();
+        let mut map = HitMap::EMPTY;
+        assert!(storage::views::render_sd_reading_while_with_hit_map(
+            &mut fb,
+            request,
+            &device.store,
+            || true,
+            &mut map,
+        ));
+        assert_eq!(map.modal, TouchModal::Plate);
+        assert_eq!(map.swipe, SwipePolicy::NONE);
+        assert_eq!(map.len(), 0);
+        fb.bytes().to_vec()
+    };
+    let departed = draw(plate_req);
+    let loading = draw(app_core::RenderRequest {
         page: u32::MAX,
         ..plate_req
-    };
-    assert!(storage::views::render_sd_reading_while_with_hit_map(
-        &mut fb,
-        missing_page,
-        &device.store,
-        || true,
-        &mut map,
-    ));
-    assert_eq!(map.modal, TouchModal::TypeSheet);
-    assert_eq!(map.len(), 1);
-    assert_eq!(map.targets()[0].tap, Some(UiAction::DismissReadingOverlay));
-    assert!(storage::views::render_sd_reading_while_with_hit_map(
-        &mut fb,
-        app_core::RenderRequest {
-            reading_overlay: ReadingOverlay::None,
-            ..missing_page
-        },
-        &device.store,
-        || true,
-        &mut map,
-    ));
-    assert_eq!(map.len(), 0);
-
-    // If dismissed before display flushes the plate, OpenPlate::None skips the plate!
-    assert_eq!(
-        storage::views::open_loading_plate_request_for_touch_display(
-            &large_cmd,
-            &mut device.card,
-            &device.store,
-            &planner,
-            true,
-        ),
-        storage::views::OpenPlate::None
-    );
+    });
+    assert_ne!(departed, loading);
 
     // 1. Perform the real relayout (FontSize::Large -> LineSpacing::Relaxed) on FAT disk and verify anchor preservation.
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(display::font::FontSize::Large),
     });
     assert_eq!(device.app.font_size, FontSize::Large);
-    assert_eq!(device.app.reading_overlay, ReadingOverlay::TouchTypeSheet);
+    assert_eq!(device.app.reading_overlay, ReadingOverlay::None);
     assert!(!device.app.touch_relayout_pending);
     assert!(device.app.sd_total_pages > total_medium);
     let large_page = device.app.page;
@@ -3538,6 +3517,10 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
         medium_settings,
         portrait,
     ));
+    device.sample_type(UiAction::SetSetting {
+        key: SettingKey::FontSize,
+        value: SettingValue::FontSize(FontSize::Medium),
+    });
     let mut back_planner = RefreshPlanner::new();
     back_planner.record_render(
         device.app.render_request(RenderKind::Page),
@@ -3566,14 +3549,13 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
             &mut device.card,
             &device.store,
             &back_planner,
-            false,
         ),
         storage::views::OpenPlate::None
     );
 
     // Valid edit + reboot persistence: remapped position and type settings persist cleanly
     // with no persisted modal/pending flags.
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Small),
     });
@@ -3598,7 +3580,7 @@ fn type_sheet_cache_probe_anchor_remapping_reboot_persistence_and_failure_recove
     card.delete("BOOKS/Alpha.epub");
     card.put("BOOKS/Alpha.epub", &vec![0u8; epub_len]);
     card.delete(&format!("{cache}/CONT.BIN"));
-    faulty.touch(UiAction::SetSetting {
+    faulty.choose_type(UiAction::SetSetting {
         key: SettingKey::LineSpacing,
         value: SettingValue::LineSpacing(LineSpacing::Compact),
     });
@@ -3654,7 +3636,7 @@ fn type_relayout_post_stage_abort_restores_layout_and_handles_unreadable_rollbac
     dev_ok.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_ok.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_ok.delete(&format!("{cache_ok}/CONT.BIN"));
-    dev_ok.touch_only(UiAction::SetSetting {
+    dev_ok.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3718,7 +3700,7 @@ fn type_relayout_post_stage_abort_restores_layout_and_handles_unreadable_rollbac
     dev_bad.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     dev_bad.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card_bad.delete(&format!("{cache_bad}/CONT.BIN"));
-    dev_bad.touch_only(UiAction::SetSetting {
+    dev_bad.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3783,7 +3765,7 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card.delete(&format!("{cache}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3814,7 +3796,7 @@ fn abandoned_build_step_with_moved_place_emits_loaded_before_unreadable_check() 
     probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     probe.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     probe_card.delete(&format!("{probe_cache}/CONT.BIN"));
-    probe.touch_only(UiAction::SetSetting {
+    probe.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -3919,7 +3901,7 @@ fn relayout_unreadable_place_outcome_tries_outgoing_layout_before_error() {
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card.delete(&format!("{cache}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -4017,13 +3999,13 @@ fn flush_refusal_retires_lost_custom_font_relayout(global_only: bool) {
     device.app.custom_font_available = true;
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontFamily,
         value: SettingValue::FontFamily(FontFamily::Custom),
     });
     let cache = format!("READER/CACHE2/{}", card.list("READER/CACHE2")[0]);
     card.delete(&format!("{cache}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -4116,13 +4098,13 @@ fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_r
     }
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
     device.settle();
     assert_eq!(device.app.font_size, FontSize::Large);
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Medium),
     });
@@ -4131,7 +4113,7 @@ fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_r
 
     // Fail the global state write (MGST) on a synchronous cached Medium -> Large relayout.
     card.disk.refuse_writes_with_magic(Some(*b"MGST"));
-    device.touch(UiAction::SetSetting {
+    device.choose_type(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
@@ -4153,7 +4135,7 @@ fn sync_type_relayout_failed_pointer_write_uses_global_only_retry_and_survives_r
         })
         .expect("Alpha cache directory");
     card.delete(&format!("{alpha_dir}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Small),
     });
@@ -4286,7 +4268,7 @@ fn removing_last_book_during_pending_type_relayout_routes_to_home() {
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
     device.touch(UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet));
     card.delete(&format!("{cache_dir}/CONT.BIN"));
-    device.touch_only(UiAction::SetSetting {
+    device.choose_type_only(UiAction::SetSetting {
         key: SettingKey::FontSize,
         value: SettingValue::FontSize(FontSize::Large),
     });
