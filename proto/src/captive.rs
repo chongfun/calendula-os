@@ -234,12 +234,16 @@ pub const APPLE_ONLINE_PAGE: &str =
 /// check passes once the sheet has loaded the reader's note.
 #[derive(Default)]
 pub struct SignInCheck {
+    probed: bool,
     note_shown: bool,
 }
 
 impl SignInCheck {
     pub const fn new() -> Self {
-        Self { note_shown: false }
+        Self {
+            probed: false,
+            note_shown: false,
+        }
     }
 
     /// Whether to answer this request with [`APPLE_ONLINE_PAGE`] rather than
@@ -250,11 +254,30 @@ impl SignInCheck {
             .windows(APPLE_CHECK.len())
             .any(|window| window == APPLE_CHECK)
         {
+            self.probed = true;
             return self.note_shown;
         }
-        self.note_shown = true;
+        if self.probed && is_apple_captive_request(head) {
+            self.note_shown = true;
+        }
         false
     }
+}
+
+fn is_apple_captive_request(head: &[u8]) -> bool {
+    let is_probe_path = request_line_path(head).is_some_and(|path| {
+        path.starts_with(b"/hotspot-detect.html") || path.starts_with(b"/library/test/success.html")
+    });
+    is_probe_path || contains_ascii_ignore_case(head, b"captive.apple.com")
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
 }
 
 pub struct HttpRequest<'a> {
@@ -412,6 +435,37 @@ mod tests {
         assert!(!sign_in.passes(sheet));
         assert!(sign_in.passes(check));
         assert!(!sign_in.passes(sheet), "the note stays readable");
+    }
+
+    #[test]
+    fn background_http_traffic_does_not_pass_the_iphone_check() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let example = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let ocsp = b"GET / HTTP/1.1\r\nHost: ocsp.apple.com\r\n\r\n";
+        let android = b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n";
+        let early_sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let legacy_sheet =
+            b"GET /library/test/success.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let host_sheet =
+            b"GET / HTTP/1.1\r\nHost: Captive.Apple.Com\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+
+        let mut sign_in = SignInCheck::new();
+        for req in [example.as_slice(), ocsp, android, early_sheet] {
+            assert!(!sign_in.passes(req));
+        }
+        assert!(!sign_in.passes(check));
+        for req in [example.as_slice(), ocsp, android] {
+            assert!(!sign_in.passes(req));
+            assert!(!sign_in.passes(check));
+        }
+        assert!(!sign_in.passes(legacy_sheet));
+        assert!(sign_in.passes(check));
+
+        let mut by_host = SignInCheck::new();
+        assert!(!by_host.passes(check));
+        assert!(!by_host.passes(host_sheet));
+        assert!(by_host.passes(check));
     }
 
     #[test]

@@ -29,6 +29,13 @@ pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const UPLOAD_STAGING_BUF_LEN: usize = 4096;
 pub const DHCP_UDP_BUF_LEN: usize = 1536;
 pub const DNS_UDP_BUF_LEN: usize = 1024;
+pub const DNS_ANSWER_LEN: usize = 360;
+const HOTSPOT_DHCP_UDP_BUF_LEN: usize = 1024;
+const HOTSPOT_DNS_MIN_UDP_BUF_LEN: usize = 512;
+pub const HOTSPOT_UDP_BUFFER_BYTES: usize = 2 * HOTSPOT_DHCP_UDP_BUF_LEN
+    + captive::DHCP_REPLY_LEN
+    + DNS_ANSWER_LEN
+    + 2 * HOTSPOT_DNS_MIN_UDP_BUF_LEN;
 
 /// Alphabet for the per-session portal PSK; lives in app-core next to
 /// `PortalPsk` so the emulators' fixed demo value is host-tested against
@@ -40,12 +47,41 @@ const PSK_ALPHABET: &[u8] = app_core::PSK_ALPHABET;
 const _: () = assert!(PSK_ALPHABET.len() <= 64);
 const _: () = assert!(app_core::SHELF_TOKEN_ALPHABET.len() <= 64);
 
-/// Caller-supplied RX/TX byte buffers for a captive-portal UDP socket.
-/// Allocated from the Wi-Fi session's loaned heap by the chip crate so
-/// `fw-common` stays allocation-free.
+/// Caller-supplied RX/TX/reply byte buffers for a captive-portal UDP socket.
+/// Allocated from the Wi-Fi session's loaned heap or scratch by the chip crate
+/// so `fw-common` stays allocation-free and keeps large arrays out of the async
+/// state machine.
 pub struct SyncUdpBuffers {
     pub rx: &'static mut [u8],
     pub tx: &'static mut [u8],
+    pub reply: &'static mut [u8],
+}
+
+/// Split the 4 KB `http_b` scratch buffer into captive DHCP and DNS socket and
+/// reply buffers for the book hotspot.
+pub fn split_hotspot_udp_buffers(
+    scratch: &'static mut [u8],
+) -> Option<(SyncUdpBuffers, SyncUdpBuffers)> {
+    let (dhcp_rx, rest) = scratch.split_at_mut_checked(HOTSPOT_DHCP_UDP_BUF_LEN)?;
+    let (dhcp_tx, rest) = rest.split_at_mut_checked(HOTSPOT_DHCP_UDP_BUF_LEN)?;
+    let (dhcp_reply, rest) = rest.split_at_mut_checked(captive::DHCP_REPLY_LEN)?;
+    let (dns_reply, rest) = rest.split_at_mut_checked(DNS_ANSWER_LEN)?;
+    if rest.len() < 2 * HOTSPOT_DNS_MIN_UDP_BUF_LEN {
+        return None;
+    }
+    let (dns_rx, dns_tx) = rest.split_at_mut(rest.len() / 2);
+    Some((
+        SyncUdpBuffers {
+            rx: dhcp_rx,
+            tx: dhcp_tx,
+            reply: dhcp_reply,
+        },
+        SyncUdpBuffers {
+            rx: dns_rx,
+            tx: dns_tx,
+            reply: dns_reply,
+        },
+    ))
 }
 
 /// Caller-supplied static/loaned buffers for the shelf HTTP upload server.
@@ -471,7 +507,7 @@ pub async fn serve_hotspot(
     hooks: WifiServerHooks,
 ) -> ! {
     let mut waiting = true;
-    let joined = || {
+    let joined = async || {
         if waiting {
             note_browser_activity(&mut None);
             let address = app_core::ShelfAddress {
@@ -479,9 +515,9 @@ pub async fn serve_hotspot(
                 token,
                 name: None,
             };
-            // Tried again at the next lease if the queue is full: no later
-            // event carries the token.
-            waiting = SYNC_EVENTS.try_send(SyncEvent::Serving(address)).is_err();
+            // Waits for room: no later event carries the token.
+            SYNC_EVENTS.send(SyncEvent::Serving(address)).await;
+            waiting = false;
         }
     };
     let shelf = serve_uploads_with_routes(
@@ -1091,11 +1127,11 @@ const SAVED_PAGE: &str = concat!(
 );
 
 /// Serve the captive DHCP responder on UDP port 67.
-/// `on_lease` runs each time a device is given its address.
+/// `on_lease` runs each time a device is successfully sent its address.
 pub async fn serve_captive_dhcp(
     stack: Stack<'static>,
     udp_buffers: SyncUdpBuffers,
-    mut on_lease: impl FnMut(),
+    mut on_lease: impl AsyncFnMut(),
 ) -> ! {
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
@@ -1113,20 +1149,20 @@ pub async fn serve_captive_dhcp(
         }
     }
     let mut server = captive::DhcpServer::new(PORTAL_IP);
-    let mut reply = [0u8; captive::DHCP_REPLY_LEN];
     loop {
         let reply_len = socket
-            .recv_from_with(|packet, _meta| server.handle(packet, &mut reply))
+            .recv_from_with(|packet, _meta| server.handle(packet, udp_buffers.reply))
             .await;
         if let Some(reply_len) = reply_len {
-            let _ = socket
+            let sent = socket
                 .send_to(
-                    &reply[..reply_len],
+                    &udp_buffers.reply[..reply_len],
                     (IpAddress::v4(255, 255, 255, 255), DHCP_CLIENT_PORT),
                 )
-                .await;
-            if captive::DhcpServer::grants_lease(&reply[..reply_len]) {
-                on_lease();
+                .await
+                .is_ok();
+            if sent && captive::DhcpServer::grants_lease(&udp_buffers.reply[..reply_len]) {
+                on_lease().await;
             }
         }
     }
@@ -1149,15 +1185,14 @@ pub async fn serve_captive_dns(stack: Stack<'static>, udp_buffers: SyncUdpBuffer
             core::future::pending::<()>().await;
         }
     }
-    let mut answer = [0u8; 360];
     loop {
         let reply = socket
             .recv_from_with(|query, meta| {
-                captive::dns_answer(query, PORTAL_IP, &mut answer).map(|len| (len, meta))
+                captive::dns_answer(query, PORTAL_IP, udp_buffers.reply).map(|len| (len, meta))
             })
             .await;
         if let Some((answer_len, meta)) = reply {
-            let _ = socket.send_to(&answer[..answer_len], meta).await;
+            let _ = socket.send_to(&udp_buffers.reply[..answer_len], meta).await;
         }
     }
 }
@@ -1379,6 +1414,23 @@ async fn write_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_hotspot_udp_buffers_sizes_slices_and_rejects_short_scratch() {
+        let short: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; HOTSPOT_UDP_BUFFER_BYTES - 1].into_boxed_slice());
+        assert!(split_hotspot_udp_buffers(short).is_none());
+
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 4096].into_boxed_slice());
+        let (dhcp, dns) = split_hotspot_udp_buffers(scratch).expect("4096 B holds hotspot UDP");
+        assert_eq!(dhcp.rx.len(), HOTSPOT_DHCP_UDP_BUF_LEN);
+        assert_eq!(dhcp.tx.len(), HOTSPOT_DHCP_UDP_BUF_LEN);
+        assert_eq!(dhcp.reply.len(), captive::DHCP_REPLY_LEN);
+        assert_eq!(dns.reply.len(), DNS_ANSWER_LEN);
+        assert_eq!(dns.rx.len(), 694);
+        assert_eq!(dns.tx.len(), 694);
+    }
 
     #[test]
     fn an_interrupted_list_gives_its_buffer_back() {

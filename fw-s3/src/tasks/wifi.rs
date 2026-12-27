@@ -33,8 +33,9 @@ use fw_common::wifi_server::{
     exit_after_uploads, mint_portal_psk, mint_shelf_token, park_until_exit,
     persist_frontlight_before_exit, push_network_option, record_ap_hint, send_event,
     serve_captive_dhcp, serve_captive_dns, serve_hotspot, serve_onboarding_http, serve_uploads,
-    PortalHttpBuffers, SyncUdpBuffers, UploadServerBuffers, WifiServerHooks, DHCP_UDP_BUF_LEN,
-    DNS_UDP_BUF_LEN, PORTAL_IP, PORTAL_SUBNET_PREFIX, UPLOAD_STAGING_BUF_LEN,
+    split_hotspot_udp_buffers, PortalHttpBuffers, SyncUdpBuffers, UploadServerBuffers,
+    WifiServerHooks, DHCP_UDP_BUF_LEN, DNS_ANSWER_LEN, DNS_UDP_BUF_LEN, HOTSPOT_UDP_BUFFER_BYTES,
+    PORTAL_IP, PORTAL_SUBNET_PREFIX, UPLOAD_STAGING_BUF_LEN,
 };
 use fw_common::{
     StorageCommand, SyncCommand, SyncEvent, STORAGE_COMMANDS, SYNC_COMMANDS, SYNC_EVENTS,
@@ -136,26 +137,20 @@ pub async fn run(spawner: Spawner, wifi: WIFI<'static>) {
     // the Wireless screen in Error, where Confirm arms another Start, so
     // this loops rather than stranding the screen on a loan that will
     // never arrive.
-    let mut hotspot = false;
-    let loan = loop {
-        loop {
+    let (loan, hotspot) = loop {
+        let hotspot = loop {
             match SYNC_COMMANDS.receive().await {
-                // Start also retries a refused loan, so it keeps the kind of
-                // session that was refused.
-                SyncCommand::Start => break,
-                SyncCommand::StartHotspot => {
-                    hotspot = true;
-                    break;
-                }
-                SyncCommand::Exit => hotspot = false,
+                SyncCommand::Start => break false,
+                SyncCommand::StartHotspot => break true,
+                SyncCommand::Exit => {}
             }
-        }
+        };
 
         // The loan request runs through the storage queue so it serializes
         // behind any in-flight SD work, then the memory comes back to us.
         STORAGE_COMMANDS.send(StorageCommand::LoanSyncMemory).await;
         match SYNC_LOANS.receive().await {
-            Ok(loan) => break loan,
+            Ok(loan) => break (loan, hotspot),
             Err(error) => send_event(SyncEvent::Failed(error)),
         }
     };
@@ -382,7 +377,7 @@ async fn raise_hotspot(
 
 // `http_b` is this scratch, and has to hold what each session puts in it.
 const _: () = assert!(
-    reader_cache::READER_TAIL_SCRATCH >= 2 * DHCP_UDP_BUF_LEN + 1024
+    reader_cache::READER_TAIL_SCRATCH >= HOTSPOT_UDP_BUFFER_BYTES
         && reader_cache::READER_TAIL_SCRATCH >= fw_common::mdns::MDNS_BUFFER_BYTES
 );
 
@@ -404,9 +399,8 @@ async fn run_hotspot(
 
     // The address servers fit in the buffer the setup page keeps its
     // network list in, so the heap holds only what a station session does.
-    let (dhcp_rx, rest) = http_b.split_at_mut(DHCP_UDP_BUF_LEN);
-    let (dhcp_tx, rest) = rest.split_at_mut(DHCP_UDP_BUF_LEN);
-    let (dns_rx, dns_tx) = rest.split_at_mut(rest.len() / 2);
+    let (dhcp, dns) =
+        split_hotspot_udp_buffers(http_b).expect("READER_TAIL_SCRATCH holds hotspot UDP buffers");
     let buffers = UploadServerBuffers {
         tcp_rx,
         tcp_tx,
@@ -421,20 +415,7 @@ async fn run_hotspot(
     };
     select(
         exit_after_uploads(reset_now),
-        serve_hotspot(
-            stack,
-            SyncUdpBuffers {
-                rx: dhcp_rx,
-                tx: dhcp_tx,
-            },
-            SyncUdpBuffers {
-                rx: dns_rx,
-                tx: dns_tx,
-            },
-            buffers,
-            token,
-            hooks,
-        ),
+        serve_hotspot(stack, dhcp, dns, buffers, token, hooks),
     )
     .await;
     unreachable!()
@@ -463,10 +444,12 @@ async fn run_portal(
     let dhcp_buffers = SyncUdpBuffers {
         rx: alloc::vec![0u8; DHCP_UDP_BUF_LEN].leak(),
         tx: alloc::vec![0u8; DHCP_UDP_BUF_LEN].leak(),
+        reply: alloc::vec![0u8; proto::captive::DHCP_REPLY_LEN].leak(),
     };
     let dns_buffers = SyncUdpBuffers {
         rx: alloc::vec![0u8; DNS_UDP_BUF_LEN].leak(),
         tx: alloc::vec![0u8; DNS_UDP_BUF_LEN].leak(),
+        reply: alloc::vec![0u8; DNS_ANSWER_LEN].leak(),
     };
     let http_buffers = PortalHttpBuffers {
         tcp_rx,
@@ -480,7 +463,7 @@ async fn run_portal(
     select(
         park_until_exit(reset_now),
         join3(
-            serve_captive_dhcp(stack, dhcp_buffers, || {}),
+            serve_captive_dhcp(stack, dhcp_buffers, async || {}),
             serve_captive_dns(stack, dns_buffers),
             serve_onboarding_http(stack, http_buffers),
         ),
