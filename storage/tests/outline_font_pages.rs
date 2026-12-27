@@ -370,6 +370,31 @@ fn a_letter_that_could_not_be_loaded_is_not_a_question_mark() {
     assert_eq!(draw(&mut device).0, DrawOutcome::Complete);
 }
 
+/// The old list stays when a pack cannot be read, and its families with it.
+#[test]
+fn a_scan_that_is_not_taken_leaves_the_families_alone() {
+    let pack = literata_pack("Pack", PACK, true);
+    let card = card_with("<p>Read on.</p>", &[("Family/One.ttf", TTF)]);
+    card.put_short("READER/FONTS/PACK.FNT", &pack);
+    let mut device = reading_in(&card, 1);
+    let before = glass(&mut device);
+
+    // Another font makes it another family.
+    card.put("READER/FONTS/Family/Two.otf", OTF);
+    card.disk
+        .refuse_reads_with_magic(pack.first_chunk().copied());
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.settle();
+    card.disk.refuse_reads_with_magic(None);
+    assert_eq!(device.app.font_family, FontFamily::Custom);
+    assert_eq!(device.store.font_pack_count(), 2);
+    assert!(glass(&mut device).bytes() == before.bytes());
+
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.settle();
+    assert_eq!(device.app.font_family, FontFamily::Literata);
+}
+
 #[test]
 fn a_font_that_cannot_be_used_is_replaced_by_another() {
     let body = "<p>Plain <b>bold</b></p>";

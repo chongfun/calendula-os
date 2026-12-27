@@ -3017,8 +3017,10 @@ drawn at the weight itself.
 A family sits in the reader's list of font packs, after the packs, and the eight
 places cover both. Its identity comes from the fonts in it, in any order, so
 renaming the folder keeps the choice, and adding or removing a font makes it
-another family. Everything under "SD font packs" that goes by identity and place
-holds for families too.
+another family. A font is known by its size and table list, which has a checksum
+of each table, so an edit that leaves the old checksums in place goes unnoticed.
+Everything under "SD font packs" that goes by identity and place holds for
+families too.
 
 - **Measuring.** When a layout is adopted, `OutlineFonts::measure` works out the
   widths and kerning of the four styles at its size and weight. It keeps them in
