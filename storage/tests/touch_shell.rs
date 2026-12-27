@@ -4415,3 +4415,101 @@ fn clock_format_survives_sleep_through_settings_saves_opens_and_page_turns() {
     device.sleep();
     assert_eq!(wake(&card).app.clock_format, ClockFormat::TwentyFourHour);
 }
+
+fn hub_ticks(device: &Device) -> ui::chapter_ticks::ChapterTicks {
+    storage::views::reading_hub_chapter_ticks(
+        device.app.render_request(RenderKind::Page),
+        &device.store,
+    )
+}
+
+fn open_first_book_only(device: &mut Device) {
+    device.touch(UiAction::OpenView(AppView::Library));
+    device.touch_only(UiAction::ListRow {
+        view: AppView::Library,
+        row: 0,
+        toggle_expand: false,
+    });
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading);
+}
+
+/// The hub's ticks through real storage: none while the book is building,
+/// then one where each chapter after the first opens.
+#[test]
+fn touch_hub_chapter_ticks_wait_for_the_whole_index() {
+    const CHAPTERS: usize = 6;
+    let card = Card::blank();
+    card.put("BOOKS/Ticks.epub", &epub("Ticks", CHAPTERS, 562));
+    let mut device = touch_device(&card);
+    open_first_book_only(&mut device);
+    device.touch_only(UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+    device.run_queued();
+
+    assert!(
+        device.store.book_index_is_partial(),
+        "the walk is suspended"
+    );
+    assert_eq!(device.app.sd_total_pages, 0);
+    assert!(hub_ticks(&device).is_empty());
+
+    device.settle();
+    assert!(!device.store.book_index_is_partial(), "the build finished");
+    let total = device.app.sd_total_pages;
+    let starts: Vec<u32> = (1..CHAPTERS)
+        .map(|chapter| u32::from(device.app.sd_chapter_pages[chapter]))
+        .collect();
+    let expected: Vec<u16> = starts
+        .iter()
+        .map(|start| (start * 1000 / total) as u16)
+        .collect();
+    assert_eq!(hub_ticks(&device).as_slice(), expected.as_slice());
+
+    // Each tick is the page where the hub's chapter label changes.
+    for (index, &start) in starts.iter().enumerate() {
+        let chapter = index as u16 + 1;
+        assert_eq!(device.store.current_chapter_for_page(start), chapter);
+        assert_eq!(
+            device.store.current_chapter_for_page(start - 1),
+            chapter - 1
+        );
+    }
+
+    // A place still resolving has no page to measure from.
+    let mut pending = device.app;
+    pending.touch_place_pending = true;
+    let pending_request = pending.render_request(RenderKind::Page);
+    assert!(storage::views::reading_hub_chapter_ticks(pending_request, &device.store).is_empty());
+
+    // The store's pages are portrait pages, so a landscape request has none.
+    let mut turned = device.app;
+    turned.orientation = DisplayOrientation::LandscapeButtonsBottom;
+    let turned_request = turned.render_request(RenderKind::Page);
+    assert!(storage::views::reading_hub_chapter_ticks(turned_request, &device.store).is_empty());
+
+    // A page total alone is not proof. The same index marked partial, as a
+    // book over the spine cap stays, gets no ticks under the same request.
+    device.store.commit_book_index(total, true);
+    assert!(device.store.chapter_break_pages().count() > 1);
+    assert!(hub_ticks(&device).is_empty());
+    device.store.commit_book_index(total, false);
+    assert_eq!(hub_ticks(&device).as_slice(), expected.as_slice());
+
+    // A total from another layout does not match the index.
+    let mut other_total = device.app;
+    other_total.sd_total_pages = total + 1;
+    let other_request = other_total.render_request(RenderKind::Page);
+    assert!(storage::views::reading_hub_chapter_ticks(other_request, &device.store).is_empty());
+}
+
+#[test]
+fn touch_hub_single_chapter_book_has_no_chapter_ticks() {
+    let card = Card::blank();
+    card.put("BOOKS/One.epub", &epub("One", 1, 563));
+    let mut device = touch_device(&card);
+    open_first_book_only(&mut device);
+    device.settle();
+    assert!(!device.store.book_index_is_partial());
+    assert!(device.app.sd_total_pages > 1);
+    assert!(hub_ticks(&device).is_empty());
+}

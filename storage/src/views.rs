@@ -1241,7 +1241,31 @@ fn sd_reading_hub_model<'a>(
         can_next_chapter: !place_pending && caps.can_next_chapter(),
         place_pending,
         build_percent: request.footer_percent,
+        chapter_ticks: reading_hub_chapter_ticks(request, sd_library),
     }
+}
+
+/// The chapter breaks the reading hub marks on its progress rule for
+/// `request`. Empty unless the store holds this book's whole index in the
+/// request's layout, because a break's page is exact only then.
+#[cfg(feature = "touch-ui")]
+pub fn reading_hub_chapter_ticks(
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+) -> ui::chapter_ticks::ChapterTicks {
+    use ui::chapter_ticks::ChapterTicks;
+    let measured = !request.touch_reading_hub.place_pending()
+        && request.page_count > 0
+        && request.page < request.page_count;
+    let whole_index = sd_library.book_cache_ready()
+        && !sd_library.book_index_is_partial()
+        && sd_library.chapter_start_ready()
+        && reading_layout_ready(request, sd_library)
+        && sd_library.advertised_page_count() == request.page_count;
+    if !measured || !whole_index {
+        return ChapterTicks::NONE;
+    }
+    ChapterTicks::from_start_pages(sd_library.chapter_break_pages(), request.page_count)
 }
 
 /// The title of the chapter being read, or empty when the store's title

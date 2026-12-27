@@ -1287,6 +1287,17 @@ impl WebEmulator {
             } else {
                 (None, None)
             };
+        // The browser build lays the whole book out at once, so a store whose
+        // page count matches the request's total holds every chapter's page.
+        let chapter_ticks = match (store, page_total) {
+            (Some(store), Some(total)) if store.page_count() == total => {
+                ui::chapter_ticks::ChapterTicks::from_start_pages(
+                    store.chapters.iter().map(|c| u32::from(c.start_page)),
+                    total,
+                )
+            }
+            _ => ui::chapter_ticks::ChapterTicks::NONE,
+        };
         ui::app_render::ReadingHubModel {
             book_title: source.title,
             chapter_title,
@@ -1303,6 +1314,7 @@ impl WebEmulator {
             can_next_chapter: !place_pending && caps.can_next_chapter(),
             place_pending,
             build_percent: request.footer_percent,
+            chapter_ticks,
         }
     }
 

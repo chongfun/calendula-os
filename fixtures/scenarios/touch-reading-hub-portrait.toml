@@ -36,6 +36,7 @@ library = "Loaded"
 book_id = 2
 pages = 12
 chapters = 4
+chapter_pages = [0, 3, 6, 9]
 chapter = 1
 page = 3
 

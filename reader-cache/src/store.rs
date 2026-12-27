@@ -3622,6 +3622,21 @@ impl ReaderStore {
         )
     }
 
+    /// The first page of each section that opens a chapter, counted from 0
+    /// and ascending. Empty while the marks belong to another section table.
+    pub fn chapter_break_pages(&self) -> impl Iterator<Item = u32> + '_ {
+        let count = if self.chapter_start_ready() {
+            self.book_sections.len().min(MAX_BOOK_SECTIONS)
+        } else {
+            0
+        };
+        self.chapter_start[..count]
+            .iter()
+            .zip(self.book_sections.iter())
+            .filter(|(mark, _)| **mark != 0)
+            .map(|(_, section)| section.start_page)
+    }
+
     pub fn set_current_chapter(&mut self, chapter: u16, title: &str, source: (u32, u32)) {
         self.current_chapter = chapter;
         self.current_chapter_source = source;
@@ -5803,6 +5818,43 @@ mod tests {
         assert!(!store.layout_pack_lost(), "the layout was adopted again");
         store.set_font_packs(&[]);
         assert_eq!(store.font_pack_count(), 0);
+    }
+
+    #[test]
+    fn chapter_break_pages_follow_the_marked_sections() {
+        let mut store = Box::new(ReaderStore::new());
+        let section = |section: u16, start_page: u32, page_count: u16| BookV2SectionRecord {
+            logical_offset: 0,
+            section,
+            spine: section,
+            start_page,
+            page_count,
+            partial: false,
+        };
+        // Spine 1 runs over two sections, so only its first one is marked.
+        for record in [
+            section(0, 0, 3),
+            section(1, 3, 9),
+            section(2, 12, 6),
+            section(3, 18, 2),
+        ] {
+            assert!(store.book_sections.push(record));
+        }
+        store.chapter_start[..4].copy_from_slice(&[1, 2, 0, 3]);
+        assert_eq!(
+            store.chapter_break_pages().count(),
+            0,
+            "marks not loaded yet"
+        );
+
+        store.chapter_start_ready = true;
+        store.chapter_start_section_count = 4;
+        let pages: std::vec::Vec<u32> = store.chapter_break_pages().collect();
+        assert_eq!(pages, [0, 3, 18]);
+
+        // A section added after the marks were read leaves them stale.
+        assert!(store.book_sections.push(section(4, 20, 5)));
+        assert_eq!(store.chapter_break_pages().count(), 0);
     }
 
     /// What a background build of later chapters changes leaves the digest

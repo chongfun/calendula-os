@@ -1267,6 +1267,20 @@ partitions its card body with swallow targets, sets `outside_tap = Some(DismissR
 sets `SwipePolicy::DISMISS_READING_OVERLAY` so tapping the exposed reading page or swiping downward
 dismisses the sheet (while horizontal swipes stay inert).
 
+The hub's progress rule marks chapter breaks with short ticks
+(`ui::chapter_ticks::ChapterTicks`, drawn by `draw_chapter_ticks`). A tick sits
+at `start_page * 1000 / page_total` for each section that opens a chapter after
+the first, so the fill ends against a tick on a chapter's last page.
+`storage::views::reading_hub_chapter_ticks` fills them from the resident section
+table and `chapter_start` marks without a card read, and only when the book
+index is ready and not partial, the marks match the section table, the store
+holds the request's layout, and its page total equals the request's. A building
+book, a pending place, the chapter-count rule and the indeterminate track get no
+ticks. The model holds at most `MAX_CHAPTER_TICKS` (64) breaks in 130 bytes, and
+a book with more shows none. The renderer leaves out a tick within 4 px of the
+one before it or of either end of the rule. The emulators fill the same field
+from their own chapter pages.
+
 A choice on the sheet does not lay the book out. For a card book the app holds
 the choice in `ReaderState::type_draft`, and the request carries the drafted settings with
 `TouchReadingHubCaps::TYPE_SAMPLE`, so the sheet shows the choice at once over a
