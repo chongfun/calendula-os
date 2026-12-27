@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use display::fb::Framebuffer;
 use display::font::{
     draw_text, literata, measure_text, style_from_marker_code, style_marker_code, BitmapFont,
@@ -2111,6 +2113,18 @@ fn write_shell_preview(
         library_rescan_percent: None,
         #[cfg(feature = "touch-ui")]
         input_model: ui::UiInputModel::BezelKeys,
+        #[cfg(feature = "touch-ui")]
+        touch_return_origin: Default::default(),
+        #[cfg(feature = "touch-ui")]
+        touch_home_continue: Default::default(),
+        #[cfg(feature = "touch-ui")]
+        custom_font_available: false,
+        #[cfg(feature = "touch-ui")]
+        font_pack: 0,
+        #[cfg(feature = "touch-ui")]
+        font_pack_count: 0,
+        #[cfg(feature = "touch-ui")]
+        touch_library_in_folder: false,
         #[cfg(feature = "touch-ui")]
         touch_viewport_start: 0,
         #[cfg(feature = "touch-ui")]

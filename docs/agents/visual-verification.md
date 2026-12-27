@@ -36,9 +36,9 @@ their own `[workspace]`. `tools/web-emulator` is fmt-clean and has its own targe
 `tools/check.sh web-emulator` (fmt, clippy, and host tests on both boards), which
 `tools/check.sh emulator` and CI run. `tools/emulator` is fmt- and clippy-clean,
 and `tools/check.sh test-emulator` checks both on both boards before its tests.
-`tools/preview` sits outside every check and is not fmt-clean today. Match local
-style when editing it; do not run `cargo fmt` across it or you will bury the
-real change in reformatting noise.
+`tools/preview` is fmt- and clippy-clean too, and `tools/check.sh preview` checks
+both, with and without `touch-ui` on both boards. `tools/check.sh emulator` and CI
+run it.
 
 ## Golden frames
 
