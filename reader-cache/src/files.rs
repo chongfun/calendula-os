@@ -5579,7 +5579,7 @@ where
 
 // The section's identity is spread across its arguments: which book, which
 // layout, which bytes, which section, and where to put it.
-#[expect(clippy::too_many_arguments)] // Load context, target buffers, and resume metadata for one v2 section.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn load_v2_section_cache<
     D,
     T,

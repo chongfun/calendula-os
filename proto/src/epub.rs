@@ -798,7 +798,7 @@ where
     /// `cap` (read or inflated) before the visitor has what it needs. A
     /// stored entry that reaches `cap` first just ends, and the visitor
     /// judges what it has.
-    #[expect(clippy::too_many_arguments)] // Trait signature: entry metadata, name predicate, caller-owned buffers, cap, and visitor.
+    #[expect(clippy::too_many_arguments)] // Entry metadata, name predicate, caller-owned buffers, cap, and visitor.
     pub fn visit_entry_start(
         &mut self,
         entry: OwnedZipEntry,
@@ -1273,7 +1273,7 @@ pub trait EpubZipOps {
     /// Reads the start of an entry by its stored offset; see
     /// [`ZipStream::visit_entry_start`]. A forward-only reader cannot go
     /// back, and finds nothing there.
-    #[expect(clippy::too_many_arguments)] // Trait signature matching EpubZipOps::visit_entry_start.
+    #[expect(clippy::too_many_arguments)] // Trait method matching ZipStream::visit_entry_start.
     fn visit_entry_start(
         &mut self,
         entry: OwnedZipEntry,
