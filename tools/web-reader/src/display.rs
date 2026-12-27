@@ -108,7 +108,7 @@ impl Screen {
     }
 
     /// Paint a plate that stands in for the view while the card is read.
-    async fn plate(&mut self, request: RenderRequest, relayout: Option<u32>) {
+    async fn plate(&mut self, request: RenderRequest) {
         let mode = self.planner.mode_for_frame(request, false);
         if !self.unchanged(mode) {
             fw_common::invalidate_touch_frame();
@@ -122,10 +122,7 @@ impl Screen {
             panel.shown = Some(request);
             panel.shows_page = false;
         }
-        match relayout {
-            Some(id) => fw_common::publish_touch_frame_for_type_relayout(&self.hit_map, id),
-            None => fw_common::publish_touch_frame(&self.hit_map),
-        }
+        fw_common::publish_touch_frame(&self.hit_map);
     }
 
     fn portrait(&self) -> bool {
@@ -248,7 +245,18 @@ impl Books {
                 let (fb, hit_map) = (&mut *screen.fb, &mut screen.hit_map);
                 let drawn = self.card.with_root(|root| {
                     views::render_reader_from_root_with_hit_map(
-                        fb, request, store, metrics, root, band, false, clock_us, hit_map,
+                        fb,
+                        request,
+                        store,
+                        storage::custom_font::FontCaches {
+                            metrics,
+                            glyphs: None,
+                        },
+                        root,
+                        band,
+                        false,
+                        clock_us,
+                        hit_map,
                     );
                 });
                 if drawn.is_ok() {
@@ -493,31 +501,20 @@ async fn open_plate(screen: &mut Screen, books: &mut Books, command: &StorageCom
     if !opens {
         return;
     }
-    let dismissed = matches!(
-        command,
-        StorageCommand::OpenBook { request_id, .. }
-            if fw_common::is_type_relayout_dismissed(*request_id)
-    );
     match views::open_loading_plate_request_for_touch_display(
         command,
         &mut books.card,
         &books.store,
         &screen.planner,
-        dismissed,
     ) {
         OpenPlate::BookOpen(request) => {
             views::render_with_hit_map(&mut screen.fb, request, &books.store, &mut screen.hit_map);
-            screen.plate(request, None).await;
+            screen.plate(request).await;
         }
-        OpenPlate::TypeRelayout {
-            request,
-            request_id,
-        } => {
+        OpenPlate::TypeRelayout(request) => {
             let (_, shows_images) = views::pending_type_plate_reads_card(request, &books.store);
             books.draw(screen, request, shows_images);
-            if !fw_common::is_type_relayout_dismissed(request_id) {
-                screen.plate(request, Some(request_id)).await;
-            }
+            screen.plate(request).await;
         }
         OpenPlate::None => {}
     }

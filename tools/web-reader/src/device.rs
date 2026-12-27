@@ -171,19 +171,7 @@ impl Device {
         self.cancel_touch(false);
         fw_common::note_button_press();
         fw_common::note_physical_input_activity(self.view());
-        // Home during a type change puts the sheet away and stays on the page.
-        if let Some(request) = fw_common::active_type_relayout_request_id() {
-            let _ = fw_common::latch_type_relayout_dismissal(request);
-            let meta = fw_common::published_touch_frame_meta();
-            if meta.active && meta.type_relayout_request_id == Some(request) {
-                self.send(InputEvent::Touch {
-                    action: UiAction::DismissReadingOverlay,
-                    frame_epoch: meta.action_epoch,
-                });
-            }
-        } else {
-            self.send(InputEvent::home_tap(BATTERY_PERCENT));
-        }
+        self.send(InputEvent::home_tap(BATTERY_PERCENT));
         self.advance(0);
     }
 

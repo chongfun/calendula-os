@@ -1163,7 +1163,7 @@
       // A book that stops its reader must not stop the page.
       if (wasm === samples) throw err;
       console.error("reader stopped", err);
-      closeOwnBook("The reader stopped on this book. The sample books are back.");
+      closeOwnBook("The reader stopped on this book. The sample books are back.", true);
     }
     requestAnimationFrame(pump);
   }
@@ -1336,6 +1336,7 @@
     18: "This book's format isn't supported.",
     19: "This book is too large to open.",
     20: "This book has no text to show.",
+    21: "The reader could not read this book from memory.",
   };
   const bookPick = document.getElementById("book-pick");
   const bookClose = document.getElementById("book-close");
@@ -1344,8 +1345,12 @@
   let readerModule = null;
   let opening = false;
 
-  function changeModule(module) {
-    cancelActiveTouch(performance.now());
+  function changeModule(module, notify = true) {
+    if (notify) {
+      cancelActiveTouch(performance.now());
+    } else if (activePointerId !== null) {
+      clearActivePointer();
+    }
     queued = null;
     wasm = module;
     // Not a frame number, so the next pass paints whatever is showing.
@@ -1353,12 +1358,16 @@
     bookClose.hidden = module === samples;
   }
 
-  function closeOwnBook(message) {
-    try {
-      changeModule(samples);
-    } catch (_) {
-      // Lifting the finger can throw too in a reader that has stopped.
-      changeModule(samples);
+  function closeOwnBook(message, trapped = false) {
+    if (trapped) {
+      changeModule(samples, false);
+    } else {
+      try {
+        changeModule(samples, true);
+      } catch (err) {
+        console.error("reader touch cancel failed", err);
+        changeModule(samples, false);
+      }
     }
     bookStatus.textContent = message;
   }
