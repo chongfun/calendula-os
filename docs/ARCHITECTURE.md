@@ -3353,7 +3353,7 @@ fw_s3::bench_selftest      thin S3 wrapper over fw_common::bench_selftest (`benc
 fw_s3::sd_session          native 1-bit SDMMC bus (GPIO41/42/40, GPIO5 power) + storage::card::Card + uploads
 fw_s3::views               thin S3 wrapper over storage::views (`HitMap`-populated renders and SD reader frames)
 fw_s3::heap                the PSRAM heap for card fonts, and the switch to the session's
-fw_s3::font_selftest       loads every card font at boot (`font-selftest` feature)
+fw_s3::font_selftest       draws letters in four styles of each card font family at boot (`font-selftest` feature)
 fw_s3::sync_mem            one-way Wi-Fi heap loan and .dram2_prev_fb slot
 fw_s3::mmu                 ESP32-S3 MMU lookup for validating mapped OTA slots
 fw_s3::ota_update          FWUPDX4P.BIN / FWUPDSTK.BIN SD updater using slot-0 anchor / slot-1 update policy
