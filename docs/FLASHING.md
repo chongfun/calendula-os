@@ -351,7 +351,7 @@ with no computer — this is what keeps a locked unit from being a one-way trip:
 
 To update over Wi-Fi, open **Wireless** on the reader, open its page in a
 browser, and drop the update file for your board on it (`FWUPDATE.BIN`,
-`FWUPDX3.BIN` or `FWUPDX4P.BIN`). The reader checks the file and asks on its
+`FWUPDX3.BIN`, `FWUPDX4P.BIN` or `FWUPDSTK.BIN`). The reader checks the file and asks on its
 own screen before it installs anything. Choose **Install** there, and it
 restarts and updates itself the way step 2 describes. The reader refuses a
 file for another board, and the browser shows why.

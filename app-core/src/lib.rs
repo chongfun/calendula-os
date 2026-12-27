@@ -5695,6 +5695,8 @@ impl ReaderState {
                     self.sync_status = SyncStatus::Idle;
                 } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
                     self.sync_status = SyncStatus::Serving(address);
+                } else if self.sync_status == SyncStatus::InstallingFirmware {
+                    // Wait for the staged image to be armed before resetting.
                 } else {
                     self.view = AppView::Home;
                     self.selection = 0;
@@ -6044,6 +6046,8 @@ impl ReaderState {
                     next.sync_status = SyncStatus::Idle;
                 } else if let SyncStatus::FirmwareReady(address, _) = self.sync_status {
                     next.sync_status = SyncStatus::Serving(address);
+                } else if self.sync_status == SyncStatus::InstallingFirmware {
+                    // Wait for the staged image to be armed before resetting.
                 } else {
                     // Leaving after the radio started maps to
                     // SyncCommand::Exit in the app shell, which resets the
@@ -9779,6 +9783,11 @@ mod tests {
             install.sync_command_since(&asked),
             Some(SyncCommand::InstallFirmware)
         );
+        // Back while arming must not leave Wireless and race the reset.
+        let held = install.apply_input(ctx, press(Button::Back));
+        assert_eq!(held.view, AppView::Wireless);
+        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware);
+        assert_eq!(held.sync_command_since(&install), None);
         let declined = asked.apply_input(ctx, press(Button::Back));
         assert_eq!(declined.view, AppView::Wireless);
         assert_eq!(declined.sync_status, SyncStatus::Serving(address));
@@ -9818,6 +9827,15 @@ mod tests {
             install.sync_command_since(&asked),
             Some(SyncCommand::InstallFirmware)
         );
+        let held = install.apply_input(
+            ReducerContext::new(1, 3),
+            InputEvent::Touch {
+                action: touch::UiAction::Back,
+                frame_epoch: 0,
+            },
+        );
+        assert_eq!(held.view, AppView::Wireless);
+        assert_eq!(held.sync_status, SyncStatus::InstallingFirmware);
     }
 
     #[test]
