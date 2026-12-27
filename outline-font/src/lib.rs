@@ -252,7 +252,11 @@ impl Face<'_> {
             want += i32::from(coverage) * (2 * x + 1);
             total += i32::from(coverage);
         });
-        let want = (total > 0).then(|| want as f32 / total as f32);
+        let want = if total > 0 {
+            Some(want as f32 / total as f32)
+        } else {
+            None
+        };
 
         let bounds = self.cover(&outline, Hinting::Embedded, work)?;
         let mut letter = trace(bounds, tones, &mut work.raster, &mut work.tones)?;
