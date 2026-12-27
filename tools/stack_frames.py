@@ -530,22 +530,42 @@ def parse(disassembly: str, *, arch: str = "riscv") -> dict[str, int | None]:
     return frames
 
 
+# Unmangled Xtensa symbols belonging to Rust/runtime entry and trap handlers
+# that must fail closed just like Rust-mangled (`_R*`, `_ZN*`) functions.
+XTENSA_FAIL_CLOSED_UNMANGLED: frozenset[str] = frozenset(
+    {
+        "DefaultHandler",
+        "DoubleException",
+        "ExceptionHandler",
+        "UserException",
+        "main",
+        "rust_begin_unwind",
+        "rust_panic",
+    }
+)
+
+
 def classify_unresolved(frames: dict[str, int | None], arch: str) -> tuple[list[str], list[str]]:
     """Return (blocking, warned) unknown frames.
 
     RISC-V retains its historical per-symbol vendor exemptions. Xtensa
     precompiled Wi-Fi/PHY libraries include symbols whose assembly cannot be
     safely decoded with the Rust frame model. Check all resolved functions,
-    fail closed for *every* Rust-mangled function and report unresolved
-    non-Rust symbols without silently treating them as zero-byte frames.
+    fail closed for Rust-mangled and known Rust/runtime unmangled symbols, and
+    report unresolved vendor/SDK symbols without silently treating them as
+    zero-byte frames.
     """
     unknown = [
         name for name, size in frames.items() if size is None and name not in EXEMPT_UNRESOLVED
     ]
     if arch == "xtensa":
+
+        def is_rust_or_runtime(name: str) -> bool:
+            return name.startswith(("_R", "_ZN")) or name in XTENSA_FAIL_CLOSED_UNMANGLED
+
         return (
-            [name for name in unknown if name.startswith("_R")],
-            [name for name in unknown if not name.startswith("_R")],
+            [name for name in unknown if is_rust_or_runtime(name)],
+            [name for name in unknown if not is_rust_or_runtime(name)],
         )
     return unknown, []
 
@@ -1169,6 +1189,28 @@ SYMBOL TABLE:
     def test_riscv_default_is_unchanged(self) -> None:
         listing = "40380190 <riscv_fn>:\n40380190: 94410113     \taddi\tsp, sp, -0x6bc\n"
         self.assertEqual(parse(listing), {"riscv_fn": 0x6BC})
+
+    def test_xtensa_classify_unresolved_fails_closed_for_rust_and_runtime(self) -> None:
+        frames: dict[str, int | None] = {
+            "_RNvCs1234_3foo3bar": None,
+            "_ZN3foo3bar17h1234567890abcdefE": None,
+            "main": None,
+            "rust_begin_unwind": None,
+            "ppTask": None,
+            "ppCalTkipMic": None,
+            "resolved_fn": 64,
+        }
+        blocking, warned = classify_unresolved(frames, "xtensa")
+        self.assertEqual(
+            blocking,
+            [
+                "_RNvCs1234_3foo3bar",
+                "_ZN3foo3bar17h1234567890abcdefE",
+                "main",
+                "rust_begin_unwind",
+            ],
+        )
+        self.assertEqual(warned, ["ppTask"])
 
 
 if __name__ == "__main__":

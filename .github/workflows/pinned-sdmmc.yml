@@ -5,6 +5,8 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - fw-s3/Cargo.toml
+      - fw-s3/Cargo.lock
       - .github/workflows/pinned-sdmmc.yml
 
 permissions:
@@ -29,7 +31,9 @@ jobs:
         run: |
           set -euo pipefail
           rev="$(sed -n 's/^embedded-sdmmc = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"
+          s3_rev="$(sed -n 's/^embedded-sdmmc = .*rev = "\([0-9a-f]*\)".*/\1/p' fw-s3/Cargo.toml)"
           test "${#rev}" -eq 40
+          test "${rev}" = "${s3_rev}"
           git clone --filter=blob:none https://github.com/chongfun/embedded-sdmmc-rs.git "${RUNNER_TEMP}/sdmmc"
           git -C "${RUNNER_TEMP}/sdmmc" checkout --detach "${rev}"
           test "$(git -C "${RUNNER_TEMP}/sdmmc" rev-parse HEAD)" = "${rev}"
