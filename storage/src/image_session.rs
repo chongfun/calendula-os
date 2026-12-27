@@ -23,7 +23,7 @@ use crate::image_decode::{
 use embassy_time::Instant;
 use embedded_sdmmc::Mode;
 use proto::image::cover::CoverFile;
-use reader_cache::files::open_v2_book_dir_checked;
+use reader_cache::files::open_v2_book_dir_for_writer_checked;
 use reader_cache::store::ReaderStore;
 
 /// The most one idle pass spends in its session, so a page turn waits for
@@ -236,7 +236,9 @@ pub fn make_cover_while_idle(
                 root: at,
                 locator: path.as_str(),
             };
-            let dir = match open_v2_book_dir_checked(root, &owner) {
+            // The pass truncates or removes the cover file, so a carry left cut
+            // is settled first.
+            let dir = match open_v2_book_dir_for_writer_checked(root, &owner) {
                 Ok(Some(dir)) => dir,
                 Ok(None) => return Some(CoverOutcome::Unknown),
                 Err(()) => return Some(CoverOutcome::Retry),
@@ -255,7 +257,7 @@ pub fn make_cover_while_idle(
                     CoverOutcome::Retry
                 });
             }
-            let images = open_existing_book_images(&dir, source, Mode::ReadWriteAppend)?;
+            let images = open_existing_book_images(&dir, source, Mode::ReadOnly)?;
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                 let cover = match package_cover(file, scratch, gives_way) {

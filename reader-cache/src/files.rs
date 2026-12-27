@@ -6064,8 +6064,7 @@ where
 /// [`open_v2_book_dir`] for a caller that acts on a miss: `Ok(None)` is a
 /// directory that is not there or not this book's, and `Err` a card that
 /// would not say.
-#[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.
-pub fn open_v2_book_dir_checked<
+fn open_v2_book_dir_checked<
     'v,
     D,
     T,
@@ -6098,8 +6097,8 @@ where
 
 /// [`open_v2_book_dir`] for a caller that truncates or reclaims, after
 /// settling any unsettled carry. Every delete or truncate under a claimed
-/// directory goes through here or [`claim_v2_book_dir`]. `None` for a miss
-/// or a card that would not settle.
+/// directory goes through here, [`open_v2_book_dir_for_writer_checked`] or
+/// [`claim_v2_book_dir`]. `None` for a miss or a card that would not settle.
 pub fn open_v2_book_dir_for_writer<
     'v,
     D,
@@ -6115,9 +6114,35 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let dir = open_v2_book_dir(root, owner)?;
-    settle_markers_for_writer(root, &dir, owner.key).ok()?;
-    Some(dir)
+    open_v2_book_dir_for_writer_checked(root, owner)
+        .ok()
+        .flatten()
+}
+
+/// [`open_v2_book_dir_for_writer`] for a caller that acts on a miss:
+/// `Ok(None)` is a directory that is not there or not this book's, and `Err`
+/// a card that would not say or would not settle.
+#[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.
+pub fn open_v2_book_dir_for_writer_checked<
+    'v,
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
+    root: &'v Directory<'v, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
+    owner: &proto::cache::CacheOwner<'_>,
+) -> Result<Option<Directory<'v, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>>, ()>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let Some(dir) = open_v2_book_dir_checked(root, owner)? else {
+        return Ok(None);
+    };
+    settle_markers_for_writer(root, &dir, owner.key)?;
+    Ok(Some(dir))
 }
 
 /// Open, creating if needed, the book's cache directory as a writer: verify

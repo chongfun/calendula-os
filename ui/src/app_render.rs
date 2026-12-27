@@ -1071,8 +1071,8 @@ mod tests {
         }
     }
 
-    /// 450 pixels as caps: wider than the column a cover leaves it.
-    const LONG_AUTHOR: &str = "Arthur Conan Doyle and Jules Verne";
+    /// Wider as caps than any column a cover leaves it, on both panels.
+    const LONG_AUTHOR: &str = "Arthur Conan Doyle, Jules Verne and H. G. Wells";
 
     /// The first and last columns the author's caps ink, found by drawing
     /// the frame with the author and without one.
@@ -1140,12 +1140,13 @@ mod tests {
                 assert!(last - first > (right - left) * 3 / 4, "{what}");
 
                 // Without a cover the author is drawn whole, to the frame's
-                // edge when it runs that far.
+                // edge when it runs that far. The last column inked can stop a
+                // letter gap short of the edge.
                 let (first, last) =
                     author_ink(request, sleep, LONG_AUTHOR, None).expect("an author");
                 let edge = fb_frame(orientation).width() as i16 - 1;
                 assert!(
-                    last - first > whole - 8 || last == edge,
+                    last - first > whole - 8 || last > edge - 8,
                     "{what}: {first}..={last}"
                 );
             }

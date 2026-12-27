@@ -6837,6 +6837,46 @@ fn finishing_an_older_cut_carry_unlinks_the_cover_it_shared() {
     }
 }
 
+/// A writer that acts on a miss settles that carry before it gets the
+/// directory. The cover is then the writer's alone, so truncating or removing
+/// it frees no chain the other side names.
+#[test]
+fn the_checked_writer_open_settles_an_older_cut_carry() {
+    for (context, owner, other) in [("departed", &OWNER, NOW.key), ("destination", &NOW, KEY)] {
+        let (disk, cover) = older_cut_carry_sharing_a_cover(&|_| true);
+        let mgr = open_mgr(&disk);
+        let root = open_root(&mgr);
+
+        let dir = files::open_v2_book_dir_for_writer_checked(&root, owner)
+            .unwrap_or_else(|()| panic!("{context}: the card would not settle"))
+            .unwrap_or_else(|| panic!("{context}: the directory is this book's"));
+
+        assert!(
+            !marker_present(&root, KEY, FORWARD_MARKER)
+                && !marker_present(&root, NOW.key, BACK_MARKER),
+            "{context}: the markers stand"
+        );
+        assert_eq!(cover_cluster(&root, owner.key), Some(cover), "{context}");
+        assert_eq!(
+            cover_cluster(&root, other),
+            None,
+            "{context}: the other side still names the shared cover"
+        );
+
+        assert!(chain_is_allocated(&root, cover), "{context}");
+        drop(dir);
+    }
+
+    // A directory that is not there is a miss, and not a fault.
+    let disk = new_card();
+    let mgr = open_mgr(&disk);
+    let root = open_root(&mgr);
+    assert!(matches!(
+        files::open_v2_book_dir_for_writer_checked(&root, &OWNER),
+        Ok(None)
+    ));
+}
+
 /// Clearing either side of that carry before anything finishes it follows the
 /// marker and unlinks the shared cover, leaving the other side its chain.
 #[test]

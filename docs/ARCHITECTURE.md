@@ -2988,8 +2988,11 @@ The storage task makes the file once per book, in an idle image pass of its
 own (`image_session::make_cover_while_idle`, `IdleImageStep::Cover`): after
 the window pass and once the text is laid out, before the rest of the book's
 pictures. The pass opens the cache directory only when its claim names the
-book (`reader_cache::files::open_v2_book_dir_checked`), so a book that shares
-a directory's name with the book that holds it writes nothing there. It reads
+book (`reader_cache::files::open_v2_book_dir_for_writer_checked`), so a book
+that shares a directory's name with the book that holds it writes nothing
+there. That open also settles a carry left cut, as every writer in a claimed
+directory must, because the pass truncates or removes `COVER.BIN` and older
+firmware's cut carry can leave that file under two keys on one chain. It reads
 the container and the package through the EPUB scratch to learn which image
 the package names (`cover_href`: the `cover-image` item, else an image whose
 id or path says cover), finds it in the image index by path hash, and decodes
