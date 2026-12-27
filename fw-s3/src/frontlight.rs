@@ -5,6 +5,7 @@ use esp_hal::ledc::timer::{self, Timer, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::peripherals::LEDC;
 use esp_hal::time::Rate;
+use fw_common::board::FrontlightControl;
 use static_cell::StaticCell;
 
 static FRONTLIGHT_TIMER: StaticCell<Timer<'static, LowSpeed>> = StaticCell::new();
@@ -68,20 +69,12 @@ impl Frontlight {
         );
         frontlight
     }
+}
 
-    pub fn set(&mut self, brightness_pct: u8, warmth_pct: u8) {
+impl FrontlightControl for Frontlight {
+    fn set(&mut self, brightness_pct: u8, warmth_pct: u8) {
         let (cool_duty, warm_duty) = (self.duties)(brightness_pct, warmth_pct);
         self.cool.set_duty_hw(u32::from(cool_duty));
         self.warm.set_duty_hw(u32::from(warm_duty));
-    }
-
-    pub fn off(&mut self) {
-        self.set(0, 0);
-    }
-}
-
-impl fw_common::board::FrontlightControl for Frontlight {
-    fn set(&mut self, brightness_pct: u8, warmth_pct: u8) {
-        Frontlight::set(self, brightness_pct, warmth_pct);
     }
 }

@@ -315,7 +315,8 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "device-x3"))]
+    // X4 geometry, on frames with a gray layer.
+    #[cfg(not(any(feature = "device-x3", feature = "one-bit")))]
     mod frames {
         extern crate std;
         use super::super::super::uc8279_x4::{fill_gate_row_from_framebuffer, TRES_HEIGHT};

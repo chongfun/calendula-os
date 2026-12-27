@@ -45,6 +45,21 @@ require_python() {
     PYTHON_CHECKED=1
 }
 
+# Find the GNU objdump of the pinned S3 toolchain. It consults .xt.prop to skip the
+# literal pools mixed into executable sections. LLVM objdump treats those bytes as
+# instructions and reports thousands of bogus a1 writes.
+require_s3_objdump() {
+    # shellcheck source=tools/s3-toolchain.env
+    source "$(dirname "$0")/s3-toolchain.env"
+    S3_SYSROOT="$(rustup run "$S3_TOOLCHAIN" rustc --print sysroot)"
+    S3_OBJDUMP="$(find "$S3_SYSROOT/xtensa-esp-elf" -type f \
+        \( -name 'xtensa-esp-elf-objdump' -o -name 'objdump' \) -print -quit)"
+    if [ -z "$S3_OBJDUMP" ] || [ ! -x "$S3_OBJDUMP" ]; then
+        echo "error: pinned S3 GNU objdump not found in $S3_SYSROOT" >&2
+        exit 1
+    fi
+}
+
 # Run checks in parallel, printing each one's output whole and in order, so
 # a failure shows under its check's name. Each argument is a check name and
 # its options, as in "test-host touch-ui". Checks sharing a build directory
@@ -188,6 +203,8 @@ case "$COMMAND" in
         if [ "$FEATURE_SET" != touch-ui ]; then
             echo "Running host tests..."
             cargo test --target "$HOST_TARGET"
+            echo "Running host tests (one-bit display)..."
+            cargo test -p display --features one-bit --target "$HOST_TARGET"
         fi
         if [ "$FEATURE_SET" != default ]; then
             echo "Running host tests (touch-ui)..."
@@ -203,11 +220,12 @@ case "$COMMAND" in
         echo "Running X3 host tests..."
         cargo test -p display --features device-x3 --target "$HOST_TARGET"
         # Run only the preview-specific tests in the other crates: their
-        # unrelated fixtures may assume X4 geometry.
+        # unrelated fixtures may assume X4 geometry. `shared_spi` draws nothing,
+        # and the C3 boards compile it too.
         cargo test -p ui --features display/device-x3 --target "$HOST_TARGET" \
             settings_preview_updates_with_typography_and_stays_bounded
         cargo test -p storage --features device-x3 --target "$HOST_TARGET" \
-            --test settings_preview_scenarios
+            --test settings_preview_scenarios --test shared_spi_scenarios
         ;;
     golden-frames)
         echo "Checking emulator golden frames for X4..."
@@ -347,12 +365,12 @@ case "$COMMAND" in
         "$PYTHON" tools/check_dep_boundaries.py "$@"
         ;;
     s3-lint|s3-stack-frames)
-        # Match the C3 board selection: future S3 boards (e.g. Sticky) add
-        # a Cargo feature and a matrix entry without duplicating a toolchain job.
+        # Match the C3 board selection: an S3 board is a Cargo feature and a
+        # matrix entry, not another toolchain job.
         S3_BOARD="${1:-x4-pro}"
         case "$S3_BOARD" in
-            x4-pro) ;;
-            *) echo "usage: $0 {s3-lint|s3-stack-frames} [x4-pro]" >&2; exit 2 ;;
+            x4-pro|sticky) ;;
+            *) echo "usage: $0 {s3-lint|s3-stack-frames} [x4-pro|sticky]" >&2; exit 2 ;;
         esac
         require_python
         tools/cargo-s3.sh --version
@@ -375,35 +393,35 @@ case "$COMMAND" in
             echo "Building S3 $S3_BOARD release firmware and checking Rust stack frames..."
             tools/cargo-s3.sh build --release --locked --no-default-features \
                 --features "$S3_FEATURES"
-            # The GNU Xtensa disassembler consults .xt.prop to skip literal
-            # pools mixed into executable sections. LLVM objdump treats those
-            # bytes as instructions and reports thousands of bogus a1 writes.
-            # Select GNU binutils only from the pinned S3 toolchain.
-            # shellcheck source=tools/s3-toolchain.env
-            source "$(dirname "$0")/s3-toolchain.env"
+            require_s3_objdump
             # shellcheck source=target/toolchains/export-esp.sh
             source "$(dirname "$0")/../target/toolchains/export-esp.sh"
-            S3_SYSROOT="$(rustup run "$S3_TOOLCHAIN" rustc --print sysroot)"
-            S3_OBJDUMP="$(find "$S3_SYSROOT/xtensa-esp-elf" -type f \
-                \( -name 'xtensa-esp-elf-objdump' -o -name 'objdump' \) -print -quit)"
-            if [ -z "$S3_OBJDUMP" ] || [ ! -x "$S3_OBJDUMP" ]; then
-                echo "error: pinned S3 GNU objdump not found in $S3_SYSROOT" >&2
-                exit 1
-            fi
             "$S3_OBJDUMP" --version | head -n 1
             LLVM_DIR="$(dirname "$CLANG_PATH")"
             "$PYTHON" -m unittest tools/stack_frames.py
             LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$LLVM_DIR/llvm-nm" \
                 "$PYTHON" tools/stack_frames.py --arch xtensa --budget 24576 \
                 fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
+            "$PYTHON" -m unittest tools/sleep_entry.py
+            "$0" s3-sleep-entry
         fi
+        ;;
+    s3-sleep-entry)
+        # Both boards enter deep sleep through the same esp-hal code. This checks
+        # the last S3 release build, and tools/build-release.sh runs it before
+        # it packages one.
+        require_python
+        require_s3_objdump
+        echo "Checking that deep sleep stays out of flash once its pads are off..."
+        LLVM_OBJDUMP="$S3_OBJDUMP" "$PYTHON" tools/sleep_entry.py \
+            fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
         ;;
     s3)
         S3_BOARD="${1:-x4-pro}"
         # run_parallel splits a check on spaces, so refuse a board holding one
         # here. The checks then judge the board as one word.
         if [[ "$S3_BOARD" =~ [[:space:]] ]]; then
-            echo "usage: $0 s3 [x4-pro]" >&2
+            echo "usage: $0 s3 [x4-pro|sticky]" >&2
             exit 2
         fi
         run_parallel "s3-lint $S3_BOARD" "s3-stack-frames $S3_BOARD"
@@ -443,18 +461,23 @@ case "$COMMAND" in
         # stack-frames stays one check, since both boards build to one ELF path.
         run_parallel clippy-firmware stack-frames
         ;;
+    s3-stack-frames-all)
+        # One check for both boards, since they build to one ELF path.
+        "$0" s3-stack-frames x4-pro
+        "$0" s3-stack-frames sticky
+        ;;
     all)
         ALL_CHECKS=("${FAST_CHECKS[@]}" golden-frames test-emulator web-emulator
             clippy-firmware stack-frames)
         if [ -f "target/toolchains/export-esp.sh" ]; then
-            ALL_CHECKS+=(s3-lint s3-stack-frames)
+            ALL_CHECKS+=("s3-lint x4-pro" "s3-lint sticky" s3-stack-frames-all)
         else
-            echo "Skipping S3 checks (target/toolchains/export-esp.sh missing; run tools/setup-s3.sh for X4 Pro)."
+            echo "Skipping S3 checks (target/toolchains/export-esp.sh missing; run tools/setup-s3.sh for X4 Pro and Sticky)."
         fi
         run_parallel "${ALL_CHECKS[@]}"
         ;;
     *)
-        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
+        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3-sleep-entry|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
         echo "  'all' runs all required C3/root checks, plus S3 when tools/setup-s3.sh is installed."
         exit 1
         ;;
