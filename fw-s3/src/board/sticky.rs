@@ -27,6 +27,7 @@ use fw_common::board::{
 pub use fw_common::sticky_touch::map_touch_point;
 use fw_common::TouchPollOutcome;
 use hal_ext::bq27220::Bq27220;
+use hal_ext::lsm6ds3;
 use static_cell::{ConstStaticCell, StaticCell};
 use storage::shared_spi::SlotWatch;
 
@@ -132,7 +133,7 @@ fn spi_config(hz: u32) -> SpiConfig {
         .with_mode(spi::Mode::_0)
 }
 
-// --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51, SHT40 0x44) ---
+// --- Sensor bus on I2C1 (BQ27220 gauge 0x55, PCF8563 clock 0x51, SHT40 0x44, LSM6DS3TR-C 0x6A) ---
 
 /// GPIO0 is also the boot strap, which the USB bridge can pull low.
 const I2C_SCL_PIN: u8 = 0;
@@ -498,6 +499,14 @@ impl InputHardware {
             temperature::panel_at_boot_c(),
         );
         let clock = BoardClock::init(&mut i2c).await;
+        // Its supply stays on in deep sleep, and other firmware can have left it
+        // running.
+        let motion = lsm6ds3::power_down(&mut i2c, lsm6ds3::DEFAULT_ADDR).await;
+        esp_println::println!(
+            "s3-imu: lsm6ds3 was_running={:?} found={:x?}",
+            motion.map(lsm6ds3::Found::was_running).ok(),
+            motion,
+        );
 
         let gauge = Bq27220::new(&mut i2c).read().await;
         esp_println::println!("s3-gauge: bq27220 mv_soc={:?}", gauge);

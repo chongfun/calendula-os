@@ -8,6 +8,7 @@ pub mod bq27220;
 pub mod cw2017;
 pub mod flash_quad;
 pub mod gt911;
+pub mod lsm6ds3;
 pub mod sht40;
 pub mod spi_dma;
 
