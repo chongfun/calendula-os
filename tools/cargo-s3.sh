@@ -10,7 +10,9 @@ source "$exports"
 if ! compiler="$(rustup run "$S3_TOOLCHAIN" rustc -vV)"; then
   echo "S3 compiler missing; run tools/setup-s3.sh." >&2; exit 1
 fi
-if ! printf '%s\n' "$compiler" | grep -qx "commit-hash: $S3_RUST_COMMIT"; then
+# Read from a here-string. In a pipe, `grep -q` exits at the match and `pipefail`
+# reports the writer's broken pipe as a failure.
+if ! grep -qx "commit-hash: $S3_RUST_COMMIT" <<<"$compiler"; then
   echo "S3 compiler does not match tools/s3-toolchain.env; run tools/setup-s3.sh." >&2; exit 1
 fi
 if [ ! -x "$(dirname "$CLANG_PATH")/llvm-objdump" ]; then
