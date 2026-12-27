@@ -39,6 +39,10 @@ elif ! verify_sha256 "$installer"; then
 fi
 chmod +x "$installer"
 "$installer" install --name "$S3_TOOLCHAIN" --toolchain-version "$S3_RUST_VERSION" \
-  --targets esp32s3 --extended-llvm \
+  --targets esp32s3 \
   --export-file "$ROOT/target/toolchains/export-esp.sh"
+# Cargo judges `core` and `alloc` stale by file time. A fixed one lets a reinstall
+# of the same pinned sources keep the builds made with the last install.
+std_src="$(rustup run "$S3_TOOLCHAIN" rustc --print sysroot)/lib/rustlib/src"
+find "$std_src" -type f -exec touch -t 200001010000 {} +
 "$ROOT/tools/cargo-s3.sh" --version

@@ -45,9 +45,9 @@ require_python() {
     PYTHON_CHECKED=1
 }
 
-# Find the GNU objdump of the pinned S3 toolchain. It consults .xt.prop to skip the
-# literal pools mixed into executable sections. LLVM objdump treats those bytes as
-# instructions and reports thousands of bogus a1 writes.
+# Find the GNU objdump and nm of the pinned S3 toolchain. This objdump consults
+# .xt.prop to skip the literal pools mixed into executable sections. LLVM objdump
+# treats those bytes as instructions and reports thousands of bogus a1 writes.
 require_s3_objdump() {
     # shellcheck source=tools/s3-toolchain.env
     source "$(dirname "$0")/s3-toolchain.env"
@@ -56,6 +56,11 @@ require_s3_objdump() {
         \( -name 'xtensa-esp-elf-objdump' -o -name 'objdump' \) -print -quit)"
     if [ -z "$S3_OBJDUMP" ] || [ ! -x "$S3_OBJDUMP" ]; then
         echo "error: pinned S3 GNU objdump not found in $S3_SYSROOT" >&2
+        exit 1
+    fi
+    S3_NM="${S3_OBJDUMP%objdump}nm"
+    if [ ! -x "$S3_NM" ]; then
+        echo "error: pinned S3 GNU nm not found at $S3_NM" >&2
         exit 1
     fi
 }
@@ -422,12 +427,9 @@ case "$COMMAND" in
             tools/cargo-s3.sh build --release --locked --no-default-features \
                 --features "$S3_FEATURES"
             require_s3_objdump
-            # shellcheck source=target/toolchains/export-esp.sh
-            source "$(dirname "$0")/../target/toolchains/export-esp.sh"
             "$S3_OBJDUMP" --version | head -n 1
-            LLVM_DIR="$(dirname "$CLANG_PATH")"
             "$PYTHON" -m unittest tools/stack_frames.py
-            LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$LLVM_DIR/llvm-nm" \
+            LLVM_OBJDUMP="$S3_OBJDUMP" LLVM_NM="$S3_NM" \
                 "$PYTHON" tools/stack_frames.py --arch xtensa --budget 24576 \
                 fw-s3/target/xtensa-esp32s3-none-elf/release/fw-s3
             "$PYTHON" -m unittest tools/sleep_entry.py
