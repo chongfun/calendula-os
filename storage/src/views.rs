@@ -1,6 +1,7 @@
 //! Shared view-model construction, SD reading page rendering, and display-task
 //! plate/sleep request builders.
 
+use crate::card::Card;
 use app_core::{
     display_orientation_from_u8, refresh_policy_from_u8, AppView, DisplayOrientation, ReaderSource,
     RefreshPlanner, RenderKind, RenderRequest, StorageCommand, SyncStatus,
@@ -52,6 +53,110 @@ fn render_inner(
     sd_library: &ReaderStore,
     hit_map: HitMapOpt<'_>,
 ) {
+    render_inner_with_cover(fb, request, sd_library, hit_map, None);
+}
+
+/// The source hash of the card book whose cover `request`'s Home shows, or
+/// its sleep plate when `sleep`. `None` for any other frame, a book the
+/// store cannot name, and while the Images setting hides pictures.
+fn cover_book(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> Option<u32> {
+    if request.image_mode != app_core::ImageMode::Display
+        || !ReaderSource::from_book_id(request.book_id).is_sd()
+    {
+        return None;
+    }
+    app_render::cover_rect(request, sleep, proto::image::cover::COVER_BOX)?;
+    let (source_hash, source_len) = sd_library.persisted_identity(request.book_id);
+    ((source_hash, source_len) != (0, 0)).then_some(source_hash)
+}
+
+/// Whether `request`'s Home, or its sleep plate when `sleep`, shows a cover
+/// when the card has the book's thumbnail. Reads nothing from the card.
+pub fn frame_may_show_cover(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> bool {
+    cover_book(request, sleep, sd_library).is_some()
+}
+
+/// The rows a cover streams through between the card and the frame: sixteen
+/// at the cover box's width, on the stack.
+const COVER_BAND_BYTES: usize = proto::image::cover::COVER_BOX.0.div_ceil(8) as usize * 16;
+
+/// Draws `request`'s frame with the book's cover thumbnail from the card.
+/// False when the frame shows no cover, the card has no thumbnail, or a read
+/// failed part way: the caller then draws the frame from RAM.
+fn render_cover_frame(
+    card: &mut impl Card,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    sleep: bool,
+    mut hit_map: HitMapOpt<'_>,
+) -> bool {
+    let Some(source_hash) = cover_book(request, sleep, sd_library) else {
+        return false;
+    };
+    card.with_root(|root| {
+        crate::cover::with_cover(root, source_hash, |file, record| {
+            let size = (record.width, record.height);
+            let Some(rect) = app_render::cover_rect(request, sleep, size) else {
+                return false;
+            };
+            if sleep {
+                render_sleep_with_cover(fb, request, sd_library, Some(size));
+            } else {
+                render_inner_with_cover(fb, request, sd_library, hit_map.take(), Some(size));
+            }
+            let mut band = [0u8; COVER_BAND_BYTES];
+            crate::cover::blit_cover(file, record, fb, (rect.x, rect.y), &mut band)
+        })
+        .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+/// Draws Home with the book's cover thumbnail from the card, in an SD
+/// session of its own. False when it drew no cover, and [`render`] is owed.
+pub fn render_home_with_cover(
+    card: &mut impl Card,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+) -> bool {
+    render_cover_frame(card, fb, request, sd_library, false, None)
+}
+
+/// [`render_home_with_cover`], filling `hit_map` for the frame it draws.
+/// The map is untouched when it returns false without drawing.
+#[cfg(feature = "touch-ui")]
+pub fn render_home_with_cover_and_hit_map(
+    card: &mut impl Card,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    hit_map: &mut ui::hit_map::HitMap,
+) -> bool {
+    render_cover_frame(card, fb, request, sd_library, false, Some(hit_map))
+}
+
+/// Draws the sleep plate, with the book's cover thumbnail when the card has
+/// one, read in an SD session of its own.
+pub fn render_sleep_from_card(
+    card: &mut impl Card,
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+) {
+    if !render_cover_frame(card, fb, request, sd_library, true, None) {
+        render_sleep(fb, request, sd_library);
+    }
+}
+
+fn render_inner_with_cover(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    hit_map: HitMapOpt<'_>,
+    cover: Option<(u16, u16)>,
+) {
     if request.view == AppView::Reading && ReaderSource::from_book_id(request.book_id).is_sd() {
         #[cfg(feature = "touch-ui")]
         if let Some(hit_map) = hit_map {
@@ -83,7 +188,8 @@ fn render_inner(
         is_subsection: false,
         chapter: 0,
     }; MAX_UI_CHAPTERS];
-    let model = ui_model(request, sd_library, &mut library_entries, &mut chapters);
+    let mut model = ui_model(request, sd_library, &mut library_entries, &mut chapters);
+    model.active_book.cover = cover;
     #[cfg(feature = "touch-ui")]
     if let Some(hit_map) = hit_map {
         app_render::render_request_with_hit_map(fb, request, &model, hit_map);
@@ -594,6 +700,15 @@ pub fn overlay_settings_custom_preview_from_root<
 }
 
 pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &ReaderStore) {
+    render_sleep_with_cover(fb, request, sd_library, None);
+}
+
+fn render_sleep_with_cover(
+    fb: &mut Framebuffer,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    cover: Option<(u16, u16)>,
+) {
     let mut library_entries = [UiLibraryRow {
         name: "",
         is_folder: false,
@@ -613,7 +728,8 @@ pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, sd_library: &R
         is_subsection: false,
         chapter: 0,
     }; MAX_UI_CHAPTERS];
-    let model = ui_model(request, sd_library, &mut library_entries, &mut chapters);
+    let mut model = ui_model(request, sd_library, &mut library_entries, &mut chapters);
+    model.active_book.cover = cover;
     app_render::render_sleep(fb, request, &model);
 }
 
@@ -680,6 +796,7 @@ pub fn ui_model<'a>(
             title,
             author,
             progress_permille: book_progress_permille(request),
+            cover: None,
         },
         library_status: ui_library_status(sd_library.status)
             .while_relisting(sd_library.title_fallback_pending()),

@@ -1,0 +1,220 @@
+//! A book's cover thumbnail on the card (`proto::image::cover`): finding
+//! which image the package names as the cover, and drawing the thumbnail on
+//! Home and the sleep screen.
+//!
+//! The thumbnail is made once per book by an idle pass
+//! (`image_session::make_cover_while_idle`), which decodes the cover with
+//! the decoders a page's pictures use. Home and the sleep screen then read
+//! finished rows and decode nothing.
+
+use crate::book_build::{ReaderCacheScratch, SdFileReadAt};
+use crate::book_images::book_cache_dir;
+use core::cell::Cell;
+use display::fb::{Framebuffer, ImageRows};
+use embedded_sdmmc::{Directory, File, Mode, TimeSource};
+use heapless::String;
+use proto::book::BookId;
+use proto::epub::{EpubError, ZipError, ZipStream};
+use proto::image::cover::{CoverFile, COVER_FILE, NO_COVER};
+use proto::image::pack::{PackRecord, PACK_RECORD_HEADER_BYTES};
+use reader_cache::files::read_exact_file;
+
+/// Why the package could not be asked for its cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverStop {
+    /// A press came first.
+    Pressed,
+    /// The card failed a read.
+    Card,
+}
+
+/// What the cover file in the cache directory `dir` holds. `Ok(None)` when
+/// it is absent or not whole, and `Err` when the card fails a read.
+pub fn cover_on_card<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    dir: &Directory<'_, D, T, ND, NF, NV>,
+) -> Result<Option<CoverFile>, CoverStop>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let file = match dir.open_file_in_dir(COVER_FILE, Mode::ReadOnly) {
+        Ok(file) => file,
+        Err(embedded_sdmmc::Error::DeviceError(_)) => return Err(CoverStop::Card),
+        Err(_) => return Ok(None),
+    };
+    let len = file.length();
+    if (len as usize) < PACK_RECORD_HEADER_BYTES {
+        return Ok(None);
+    }
+    let mut head = [0u8; PACK_RECORD_HEADER_BYTES];
+    read_exact_file(&file, &mut head).map_err(|_| CoverStop::Card)?;
+    Ok(CoverFile::read(&head, len))
+}
+
+/// The path hash of the image the book's package names as its cover, as the
+/// image index files it. `Ok(None)` when the package names none, or the
+/// archive is too damaged to say. Reads the container and the package
+/// through the EPUB scratch, idle while no spine is being laid out.
+#[inline(never)]
+pub(crate) fn package_cover<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: File<'_, D, T, ND, NF, NV>,
+    scratch: &mut ReaderCacheScratch<'_>,
+    gives_way: &dyn Fn() -> bool,
+) -> Result<Option<u64>, CoverStop>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    // A failed read is a card fault. Any other error comes from the book.
+    fn sort<V>(result: Result<V, EpubError>) -> Result<Option<V>, CoverStop> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(EpubError::Zip(ZipError::Io)) => Err(CoverStop::Card),
+            Err(_) => Ok(None),
+        }
+    }
+    let Some(mut zip) = sort(
+        ZipStream::new(SdFileReadAt::new(file), &mut scratch.tail[..]).map_err(EpubError::from),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut opf_path = String::<256>::new();
+    let found = proto::epub::load_container_xml_and_find_opf_path(
+        &mut zip,
+        scratch.header,
+        &mut scratch.name[..],
+        &mut scratch.compressed[..],
+        &mut scratch.container[..],
+        scratch.zip_inflate,
+        &mut opf_path,
+    );
+    if sort(found)?.is_none() {
+        return Ok(None);
+    }
+    let entry = zip.find_entry(opf_path.as_str(), scratch.header, &mut scratch.name[..]);
+    let Some(entry) = sort(entry.map_err(EpubError::from))? else {
+        return Ok(None);
+    };
+    let pressed = Cell::new(false);
+    let package = {
+        let zip = &mut zip;
+        let compressed = &mut scratch.compressed[..];
+        let window = &mut scratch.xhtml[..];
+        let inflate = &mut *scratch.zip_inflate;
+        proto::epub::parse_opf_streamed(
+            |feed| {
+                zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk: &[u8]| {
+                    if gives_way() {
+                        pressed.set(true);
+                        return Err(ZipError::Inflate);
+                    }
+                    feed(chunk).map_err(|_| ZipError::Inflate)
+                })
+                .map_err(EpubError::from)
+            },
+            &mut scratch.opf[..],
+            BookId(0),
+            "",
+            0,
+            opf_path.as_str(),
+        )
+    };
+    if pressed.get() {
+        return Err(CoverStop::Pressed);
+    }
+    let Some(package) = sort(package)? else {
+        return Ok(None);
+    };
+    let Some(href) = package.cover_href else {
+        return Ok(None);
+    };
+    let path =
+        proto::image::path::resolve_image_path(opf_path.as_str(), href, &mut scratch.name[..]);
+    Ok(path.ok().map(proto::image::path::path_hash))
+}
+
+/// Writes the mark that the book has no cover to show as the whole cover
+/// file in `dir`. False when the card refuses it.
+pub fn mark_no_cover<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    dir: &Directory<'_, D, T, ND, NF, NV>,
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    dir.open_file_in_dir(COVER_FILE, Mode::ReadWriteCreateOrTruncate)
+        .and_then(|file| {
+            file.write(&NO_COVER)?;
+            file.flush()
+        })
+        .is_ok()
+}
+
+/// Runs `draw` with the cover thumbnail of the book whose source hash is
+/// `source_hash`, its file read just past the header. `None` when the book
+/// has no whole thumbnail on the card.
+pub fn with_cover<D, T, R, const ND: usize, const NF: usize, const NV: usize>(
+    root: &Directory<'_, D, T, ND, NF, NV>,
+    source_hash: u32,
+    draw: impl FnOnce(&File<'_, D, T, ND, NF, NV>, PackRecord) -> R,
+) -> Option<R>
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let key = proto::cache::cache_key_from(source_hash);
+    let dir = book_cache_dir(root, key.as_str())?;
+    let file = dir.open_file_in_dir(COVER_FILE, Mode::ReadOnly).ok()?;
+    let len = file.length();
+    let mut head = [0u8; PACK_RECORD_HEADER_BYTES];
+    if (len as usize) < head.len() || read_exact_file(&file, &mut head).is_err() {
+        return None;
+    }
+    match CoverFile::read(&head, len)? {
+        CoverFile::Picture(record) => Some(draw(&file, record)),
+        CoverFile::None => None,
+    }
+}
+
+/// Streams the thumbnail's rows from `file`, read just past its header, into
+/// the frame at `(x, y)`, through `band`. False when a read fails, which may
+/// leave some rows drawn.
+pub fn blit_cover<D, T, const ND: usize, const NF: usize, const NV: usize>(
+    file: &File<'_, D, T, ND, NF, NV>,
+    record: PackRecord,
+    fb: &mut Framebuffer,
+    (x, y): (u16, u16),
+    band: &mut [u8],
+) -> bool
+where
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let stride = usize::from(record.stride);
+    let rows_per_band = band.len() / stride;
+    if rows_per_band == 0 {
+        return false;
+    }
+    let height = usize::from(record.height);
+    let mut row = 0;
+    while row < height {
+        let rows = rows_per_band.min(height - row);
+        let bits = &mut band[..rows * stride];
+        if read_exact_file(file, bits).is_err() {
+            return false;
+        }
+        fb.blit(
+            i32::from(x),
+            i32::from(y),
+            ImageRows {
+                width: usize::from(record.width),
+                stride,
+                first_row: row,
+                bits,
+            },
+        );
+        row += rows;
+    }
+    true
+}

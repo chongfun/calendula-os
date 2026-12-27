@@ -721,6 +721,9 @@ pub struct ReaderStore {
     /// What the loaded book's image decoding is known to have settled in
     /// this layout's orientation (see [`ImageNote`]).
     image_note: ImageNote,
+    /// The loaded book's cover file is known to hold its thumbnail or the
+    /// mark that it has none, so the idle cover pass has nothing to do.
+    cover_settled: bool,
     pub(crate) layout_bound_unmet: bool,
     pub(crate) kerning_degraded: bool,
     pub book_sections: SectionTable,
@@ -924,6 +927,7 @@ impl ReaderStore {
             book_cache_ready: false,
             book_cache_partial: false,
             book_has_images: false,
+            cover_settled: false,
             image_note: ImageNote::NOTHING,
             layout_bound_unmet: false,
             kerning_degraded: false,
@@ -2470,6 +2474,7 @@ impl ReaderStore {
         self.book_cache_partial = false;
         self.book_has_images = false;
         self.image_note = ImageNote::NOTHING;
+        self.cover_settled = false;
         self.book_sections.clear();
         // `chapter_start` runs parallel to `book_sections`; marks derived from
         // the old section table must not pair with a new one.
@@ -2661,6 +2666,7 @@ impl ReaderStore {
         if self.cache_key.as_str() != key {
             // Another book.
             self.forget_settled_images();
+            self.cover_settled = false;
         }
         self.cache_key.clear();
         let _ = self.cache_key.push_str(key);
@@ -2725,6 +2731,18 @@ impl ReaderStore {
     /// changed.
     pub fn forget_settled_images(&mut self) {
         self.image_note = ImageNote::NOTHING;
+    }
+
+    /// Whether the loaded book's cover file needs nothing more: it holds the
+    /// thumbnail, or the mark that the book has none.
+    pub fn cover_settled(&self) -> bool {
+        self.cover_settled
+    }
+
+    /// Notes that the loaded book's cover file is settled, until the book's
+    /// index is cleared or another book loads.
+    pub fn note_cover_settled(&mut self) {
+        self.cover_settled = true;
     }
 
     pub fn set_book_labels(&mut self, title: &str, author: &str) {

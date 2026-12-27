@@ -289,6 +289,8 @@ pub struct Emulator {
     chapter_titles: Vec<String>,
     /// The display names of the scenario's SD font packs, in card order.
     font_packs: Vec<String>,
+    /// The labels and cover a scenario gives its card books.
+    card_book: crate::render::CardBook,
     /// The folder being shown, empty at the library root.
     library_folder: String,
     /// The listing a folder was entered from, and the row it was entered on,
@@ -405,6 +407,7 @@ impl Emulator {
             library_entries: Vec::new(),
             chapter_titles: Vec::new(),
             font_packs: Vec::new(),
+            card_book: crate::render::CardBook::default(),
             library_folder: String::new(),
             library_parent: Vec::new(),
             open_book_listing: (0, Vec::new()),
@@ -474,6 +477,12 @@ impl Emulator {
 
     pub fn set_chapter_titles(&mut self, titles: Vec<String>) {
         self.chapter_titles = titles;
+    }
+
+    /// Give every card book these labels and this cover thumbnail, for Home
+    /// and the sleep screen to show.
+    pub fn set_card_book(&mut self, book: crate::render::CardBook) {
+        self.card_book = book;
     }
 
     pub fn set_frontlight_available(&mut self, available: bool) {
@@ -2245,6 +2254,7 @@ impl Emulator {
                 &self.library_folder,
                 &self.chapter_titles,
                 &self.font_packs,
+                &self.card_book,
                 &mut self.displayed_hit_map,
             );
         }
@@ -2288,6 +2298,7 @@ impl Emulator {
             &self.library_entries,
             open_row,
             &self.library_folder,
+            &self.card_book,
         );
         #[cfg(feature = "device-x3")]
         let sleep_mode = display::epd::RefreshMode::PowerDown;
@@ -11099,6 +11110,7 @@ mod tests {
                 &emu.library_folder,
                 &emu.chapter_titles,
                 &emu.font_packs,
+                &crate::render::CardBook::default(),
                 &mut hit_map,
             );
             assert_eq!(

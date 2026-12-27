@@ -353,6 +353,47 @@ pub fn render_shell_overlay(fb: &mut Framebuffer, shell: &UiShell<'_>) {
     render_shell(fb, shell);
 }
 
+/// Space between a cover and the title column beside it.
+pub(crate) const COVER_GUTTER: i16 = 36;
+/// From a cover's foot to the first baseline of the title under it.
+pub(crate) const COVER_TITLE_DROP: i16 = 56;
+/// The height of the title's capitals, for centering a block beside a cover.
+const COVER_TITLE_CAPS: i16 = 36;
+/// Where a cover's top stands in a portrait leaf, under the corner readouts.
+pub(crate) const COVER_PORTRAIT_TOP: u16 = 64;
+
+/// The top of the cover box when it stands in the middle of a frame
+/// `frame_height` rows tall.
+pub(crate) const fn cover_slot_top(frame_height: i16) -> i16 {
+    (frame_height - proto::image::cover::COVER_BOX.1 as i16) / 2
+}
+
+/// Where the key boards' Home draws a cover of `size`: at the head of the
+/// content column in portrait, at its left and mid height in landscape.
+pub(crate) fn home_cover_rect(layout: ShellLayout, (width, height): (u16, u16)) -> Rect {
+    let box_h = proto::image::cover::COVER_BOX.1;
+    let y = if layout.portrait {
+        COVER_PORTRAIT_TOP
+    } else {
+        cover_slot_top(layout.frame_height) as u16 + box_h.saturating_sub(height) / 2
+    };
+    Rect::new(layout.content_x as u16, y, width, height)
+}
+
+/// The hairline around a cover, one pixel outside its picture.
+pub(crate) fn cover_frame(fb: &mut Framebuffer, rect: Rect) {
+    let (x, y) = (rect.x as i16 - 1, rect.y as i16 - 1);
+    let (w, h) = (rect.w as i16 + 2, rect.h as i16 + 2);
+    hline(fb, x, y, w);
+    hline(fb, x, y + h - 1, w);
+    fill_rect(fb, Rect::new(x as u16, y as u16, 1, h as u16), false);
+    fill_rect(
+        fb,
+        Rect::new((x + w - 1) as u16, y as u16, 1, h as u16),
+        false,
+    );
+}
+
 /// Home is a title page: big title, the author in letterspaced caps,
 /// the progress rule, and a colophon in chapter-and-pages terms.
 fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<HitMapSink<'_>>) {
@@ -390,28 +431,62 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         sink.map.set_swipe(SwipePolicy::LEGACY_NAV);
     }
 
+    // A cover stands at the head of the leaf in portrait and beside the
+    // title in landscape. The caller draws its pixels inside the frame.
+    let cover = shell
+        .active_book
+        .cover
+        .map(|size| home_cover_rect(layout, size));
+    if let Some(rect) = cover {
+        cover_frame(fb, rect);
+    }
+    let text_x = match cover {
+        Some(rect) if !layout.portrait => (rect.x + rect.w) as i16 + COVER_GUTTER,
+        _ => layout.content_x,
+    };
+    let text_w = layout.content_right - text_x;
+
     // Long titles wrap to further lines that grow upward, keeping the
     // author/rule/colophon furniture (and one-line titles) fixed. The
     // portrait title page drops its block deeper into the taller leaf
     // (the same three-eighths position), keeping the block's own leading —
     // and its narrower measure gets a third line, since titles that fill
     // two landscape lines need three upright ones.
-    let title_y = if layout.portrait {
-        layout.frame_height * 3 / 8
+    // The column beside a cover is narrow too, and takes three.
+    let max_lines = if layout.portrait || cover.is_some() {
+        3
     } else {
-        180
+        2
     };
-    let max_lines = if layout.portrait { 3 } else { 2 };
     let title_font = literata_display();
     let (lines, count, overflow) = wrap_title_lines(
         title_font,
         shell.active_book.title,
-        layout.content_width() as u16,
+        text_w as u16,
         max_lines,
     );
+    let title_y = match cover {
+        // Under a cover the title's first line keeps its place, and the
+        // furniture moves down with each further line.
+        Some(rect) if layout.portrait => {
+            (rect.y + rect.h) as i16
+                + COVER_TITLE_DROP
+                + TITLE_LEADING * count.saturating_sub(1) as i16
+        }
+        // Beside a cover the block, from the title's caps to the colophon,
+        // stands in the middle of the cover box's height.
+        Some(_) => {
+            let lines_h = TITLE_LEADING * count.saturating_sub(1) as i16;
+            let block_h = COVER_TITLE_CAPS + lines_h + 132;
+            let box_h = proto::image::cover::COVER_BOX.1 as i16;
+            cover_slot_top(layout.frame_height) + (box_h - block_h) / 2 + COVER_TITLE_CAPS + lines_h
+        }
+        None if layout.portrait => layout.frame_height * 3 / 8,
+        None => 180,
+    };
     for (index, line) in lines[..count].iter().enumerate() {
         let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
-        let end = draw_text(fb, title_font, line, layout.content_x, y, false);
+        let end = draw_text(fb, title_font, line, text_x, y, false);
         if overflow && index == count - 1 {
             draw_text(fb, title_font, "...", end, y, false);
         }
@@ -421,7 +496,7 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
             fb,
             literata_small(FontStyle::Regular),
             shell.active_book.author,
-            layout.content_x,
+            text_x,
             title_y + 42,
             3,
         );
@@ -432,7 +507,9 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         shell.page_count,
         shell.active_book.progress_permille,
     );
-    progress_rule(fb, layout.content_x, title_y + 100, 240, permille);
+    // The column beside a cover is narrower than the rule and its label.
+    let rule_w = (text_w - 60).min(240);
+    progress_rule(fb, text_x, title_y + 100, rule_w, permille);
     // Write the percentage beside the rule once the book has a position
     // to report. An unmeasured book draws the bare rule.
     if shell.page_count > 0 || permille > 0 {
@@ -441,7 +518,7 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
             fb,
             literata_small(FontStyle::Regular),
             percent_label(usize::from(permille.min(1000) / 10), &mut buf),
-            layout.content_x + 240 + 12,
+            text_x + rule_w + 12,
             title_y + 105,
             false,
         );
@@ -454,9 +531,9 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         shell.chapters,
         shell.chapter,
         shell.chapter_title,
-        layout.content_x,
+        text_x,
         title_y + 132,
-        layout.colophon_right - layout.content_x,
+        layout.colophon_right - text_x,
     );
 
     draw_battery_percent(fb, layout, shell.battery_percent);
@@ -4880,6 +4957,7 @@ mod tests {
                 title: "",
                 author: "",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &ROWS,
@@ -5005,6 +5083,7 @@ mod tests {
                         title: "Short",
                         author: "",
                         progress_permille: 0,
+                        cover: None,
                     },
                     ..rescan_shell(orientation, None)
                 };

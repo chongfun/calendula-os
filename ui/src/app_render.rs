@@ -10,6 +10,7 @@ use app_core::{
 use display::fb::{FbFrame, Framebuffer};
 use display::font::{draw_text, literata_display, literata_small, measure_text, FontStyle};
 use display::render::draw_ascii;
+use display::Rect;
 
 #[derive(Clone, Copy, Debug)]
 pub struct UiRenderModel<'a> {
@@ -549,6 +550,59 @@ fn sync_error_label(error: SyncError) -> &'static str {
     }
 }
 
+/// Where a cover's top stands on the portrait sleep plate.
+const SLEEP_COVER_TOP: u16 = 96;
+/// From a cover's foot to the first baseline of the title under it.
+const SLEEP_COVER_TITLE_DROP: i16 = 60;
+/// The landscape sleep plate beside a cover: the space between the two, and
+/// the width of the column the title block is centered in.
+const SLEEP_COVER_GUTTER: i16 = 40;
+const SLEEP_COVER_COLUMN: i16 = 360;
+
+/// Where the sleep plate draws a cover of `size`: centered above the title in
+/// portrait, at the left of a centered cover and title group in landscape.
+fn sleep_cover_rect(frame_width: usize, frame_height: usize, (width, height): (u16, u16)) -> Rect {
+    if frame_width < frame_height {
+        let x = (frame_width as u16).saturating_sub(width) / 2;
+        return Rect::new(x, SLEEP_COVER_TOP, width, height);
+    }
+    let group = width as i16 + SLEEP_COVER_GUTTER + SLEEP_COVER_COLUMN;
+    let box_h = proto::image::cover::COVER_BOX.1;
+    let y = crate::render::cover_slot_top(frame_height as i16) as u16
+        + box_h.saturating_sub(height) / 2;
+    Rect::new(((800 - group) / 2).max(0) as u16, y, width, height)
+}
+
+/// Where `request`'s Home, or its sleep plate when `sleep`, draws a cover of
+/// `size`. `None` for a frame with no cover, or a size past the cover box.
+pub fn cover_rect(request: RenderRequest, sleep: bool, size: (u16, u16)) -> Option<Rect> {
+    let (box_w, box_h) = proto::image::cover::COVER_BOX;
+    if size.0 == 0 || size.1 == 0 || size.0 > box_w || size.1 > box_h {
+        return None;
+    }
+    let orientation = ui_orientation(request.orientation);
+    if sleep {
+        let frame = fb_frame(request.orientation);
+        return Some(sleep_cover_rect(frame.width(), frame.height(), size));
+    }
+    if request.view != AppView::Home {
+        return None;
+    }
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst {
+        return crate::touch_render::home_shows_book(request.touch_home_continue).then(|| {
+            crate::touch_render::home_cover_rect(
+                crate::touch_render::TouchLayout::for_orientation(orientation),
+                size,
+            )
+        });
+    }
+    Some(crate::render::home_cover_rect(
+        crate::render::ShellLayout::for_orientation(orientation),
+        size,
+    ))
+}
+
 /// The sleep bookplate: no key is listening, so there is no margin
 /// rail — the one ceremonial centered screen. Same furniture as home
 /// (caps author, progress rule, italic chapter name), centered. No
@@ -576,6 +630,35 @@ pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, model: &UiRend
         fb.frame_height() as i16 * 3 / 7
     } else {
         204
+    };
+    // A cover stands above the title in portrait and beside the block in
+    // landscape. The caller draws its pixels inside the frame.
+    let cover = model
+        .active_book
+        .cover
+        .map(|size| sleep_cover_rect(fb.frame_width(), fb.frame_height(), size));
+    let (cx, max_w, title_y) = match cover {
+        Some(rect) => {
+            crate::render::cover_frame(fb, rect);
+            if portrait {
+                let (_, lines, _) = crate::render::wrap_title_lines(
+                    literata_display(),
+                    model.active_book.title,
+                    max_w as u16,
+                    2,
+                );
+                let first = (rect.y + rect.h) as i16 + SLEEP_COVER_TITLE_DROP;
+                (cx, max_w, first + 54 * lines.saturating_sub(1) as i16)
+            } else {
+                let column = (rect.x + rect.w) as i16 + SLEEP_COVER_GUTTER;
+                (
+                    column + SLEEP_COVER_COLUMN / 2,
+                    SLEEP_COVER_COLUMN,
+                    crate::render::cover_slot_top(fb.frame_height() as i16) + 120,
+                )
+            }
+        }
+        None => (cx, max_w, title_y),
     };
 
     draw_sleep_title(fb, model.active_book.title, cx, title_y, max_w as u16);
@@ -798,6 +881,7 @@ mod tests {
                 title: "",
                 author: "",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &[],
@@ -869,6 +953,181 @@ mod tests {
             assert_eq!(map.swipe.action_for(SwipeDirection::Right), None);
             assert_eq!(map.swipe.action_for(SwipeDirection::Up), back);
             assert_eq!(map.swipe.action_for(SwipeDirection::Down), back);
+        }
+    }
+
+    fn book_model(title: &'static str, cover: Option<(u16, u16)>) -> UiRenderModel<'static> {
+        UiRenderModel {
+            active_book: UiBook {
+                title,
+                author: "An Author With a Long Name",
+                progress_permille: 420,
+                cover,
+            },
+            library_status: UiLibraryStatus::Ready,
+            library_entries: &[],
+            library_folder: "",
+            library_window_start: 0,
+            chapters: &[],
+            chapters_window_start: 0,
+            chapters_total: 0,
+            chapter_subsections: &[],
+            chapter_title: "A Chapter",
+            custom_font_name: "",
+        }
+    }
+
+    const ORIENTATIONS: [DisplayOrientation; 4] = [
+        DisplayOrientation::LandscapeButtonsBottom,
+        DisplayOrientation::LandscapeButtonsTop,
+        DisplayOrientation::PortraitButtonsLeft,
+        DisplayOrientation::PortraitButtonsRight,
+    ];
+    /// The whole cover box, a wide cover, a narrow one, and the smallest.
+    const COVER_SIZES: [(u16, u16); 4] = [(208, 312), (208, 120), (90, 312), (48, 48)];
+    const TITLES: [&str; 2] = [
+        "Short",
+        "A Title Long Enough to Wrap Onto Every Line the Page Will Give It and Then Be Cut",
+    ];
+
+    /// Draws the frame with a cover of `size` and checks that it has room:
+    /// inside the frame, nothing drawn where its pixels go, and a hairline
+    /// around it.
+    fn assert_cover_has_room(
+        request: RenderRequest,
+        sleep: bool,
+        title: &'static str,
+        size: (u16, u16),
+        what: &str,
+    ) -> Rect {
+        let rect = cover_rect(request, sleep, size).unwrap_or_else(|| panic!("{what}: a cover"));
+        assert_eq!((rect.w, rect.h), size, "{what}");
+        let model = book_model(title, Some(size));
+        let mut fb = Framebuffer::new();
+        if sleep {
+            render_sleep(&mut fb, request, &model);
+        } else {
+            render_request(&mut fb, request, &model);
+        }
+        let (x0, y0) = (usize::from(rect.x), usize::from(rect.y));
+        let (x1, y1) = (x0 + usize::from(rect.w), y0 + usize::from(rect.h));
+        assert!(x0 >= 1 && y0 >= 1, "{what}: {rect:?}");
+        assert!(
+            x1 < fb.frame_width() && y1 < fb.frame_height(),
+            "{what}: {rect:?} in {}x{}",
+            fb.frame_width(),
+            fb.frame_height()
+        );
+        for y in y0..y1 {
+            for x in x0..x1 {
+                assert!(fb.pixel(x, y), "{what}: ink at ({x}, {y}) under the cover");
+            }
+        }
+        for x in x0 - 1..=x1 {
+            assert!(
+                !fb.pixel(x, y0 - 1) && !fb.pixel(x, y1),
+                "{what}: frame at x {x}"
+            );
+        }
+        for y in y0 - 1..=y1 {
+            assert!(
+                !fb.pixel(x0 - 1, y) && !fb.pixel(x1, y),
+                "{what}: frame at y {y}"
+            );
+        }
+        // The title block still stands on the frame, clear of the cover.
+        let plain = book_model(title, None);
+        let mut without = Framebuffer::new();
+        if sleep {
+            render_sleep(&mut without, request, &plain);
+        } else {
+            render_request(&mut without, request, &plain);
+        }
+        assert!(fb.bytes() != without.bytes(), "{what}");
+        rect
+    }
+
+    #[test]
+    fn a_cover_has_room_on_home_and_the_sleep_plate_in_every_hold() {
+        for orientation in ORIENTATIONS {
+            let mut state = app_core::ReaderState::boot();
+            state.orientation = orientation;
+            state.page = 37;
+            state.sd_page_count = 90;
+            state.sd_total_pages = 90;
+            let request = state.render_request(app_core::RenderKind::Page);
+            assert_eq!(request.view, AppView::Home);
+            for size in COVER_SIZES {
+                for title in TITLES {
+                    for sleep in [false, true] {
+                        let what = format!("{orientation:?} sleep={sleep} {size:?} {title:.5}");
+                        assert_cover_has_room(request, sleep, title, size, &what);
+                    }
+                }
+            }
+            // A size the cover file cannot hold, and a frame that is not Home.
+            let (box_w, box_h) = proto::image::cover::COVER_BOX;
+            assert_eq!(cover_rect(request, false, (box_w + 1, box_h)), None);
+            assert_eq!(cover_rect(request, true, (box_w, box_h + 1)), None);
+            assert_eq!(cover_rect(request, false, (0, box_h)), None);
+            state.view = AppView::Library;
+            let library = state.render_request(app_core::RenderKind::Page);
+            assert_eq!(cover_rect(library, false, (box_w, box_h)), None);
+            assert!(cover_rect(library, true, (box_w, box_h)).is_some());
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn touch_home_shows_a_cover_for_a_book_and_opens_it_from_the_cover() {
+        use crate::hit_map::{HitMap, HitResult, UiAction};
+        use app_core::touch::TouchPoint;
+        use app_core::TouchHomeContinue;
+
+        for orientation in ORIENTATIONS {
+            let mut state = app_core::ReaderState::boot();
+            state.orientation = orientation;
+            state.page = 3;
+            state.sd_page_count = 12;
+            state.sd_total_pages = 12;
+            let mut request = state.render_request(app_core::RenderKind::Page);
+            request.input_model = app_core::UiInputModel::TouchFirst;
+            for home in [TouchHomeContinue::ResumeBook, TouchHomeContinue::RetryBook] {
+                request.touch_home_continue = home;
+                for size in COVER_SIZES {
+                    for title in TITLES {
+                        let what = format!("{orientation:?} {home:?} {size:?} {title:.5}");
+                        let rect = assert_cover_has_room(request, false, title, size, &what);
+                        let model = book_model(title, Some(size));
+                        let mut fb = Framebuffer::new();
+                        let mut map = HitMap::EMPTY;
+                        render_request_with_hit_map(&mut fb, request, &model, &mut map);
+                        let middle = TouchPoint::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
+                        assert!(
+                            matches!(
+                                map.hit_test(middle),
+                                HitResult::Target(target)
+                                    if target.tap == Some(UiAction::OpenView(AppView::Reading))
+                            ),
+                            "{what}: a tap on the cover continues"
+                        );
+                    }
+                }
+            }
+            // Home's other cards are not a book's, and show no cover.
+            for home in [
+                TouchHomeContinue::OpenGuide,
+                TouchHomeContinue::ChooseFromLibrary,
+                TouchHomeContinue::Unavailable,
+            ] {
+                request.touch_home_continue = home;
+                assert_eq!(cover_rect(request, false, (208, 312)), None, "{home:?}");
+                let mut with = Framebuffer::new();
+                render_request(&mut with, request, &book_model("Short", Some((208, 312))));
+                let mut without = Framebuffer::new();
+                render_request(&mut without, request, &book_model("Short", None));
+                assert!(with.bytes() == without.bytes(), "{orientation:?} {home:?}");
+            }
         }
     }
 

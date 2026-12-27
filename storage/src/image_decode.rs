@@ -45,6 +45,7 @@ use proto::epub::{
     entry_payload_at, inflate_to_sink, read_payload_at, OwnedZipEntry, ReadAt, ZipError,
     ZipInflateScratch,
 };
+use proto::image::cover::{fit_cover, COVER_FILE};
 use proto::image::dither::Ditherer;
 use proto::image::index::{
     DecodeState, DecodeStatus, ImageEntry, ImageFormat, ImagePlace, ProbeStatus,
@@ -152,6 +153,35 @@ impl SessionStats {
     }
 }
 
+/// How a cover pass ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CoverOutcome {
+    /// The thumbnail is in the cover file.
+    Made,
+    /// The book has no cover the decoders take, and the file says so.
+    NoCover,
+    /// A press stopped it, and nothing is kept.
+    Cancelled,
+    /// A card fault. Nothing is kept, and it is tried again later.
+    Retry,
+}
+
+impl CoverOutcome {
+    /// Its name in bench lines, cut out of one string as
+    /// [`DecodeOutcome::label`] is.
+    pub fn label(self) -> &'static str {
+        const NAMES: &str = "made      none      cancelled retry     ";
+        let at = self as usize * 10;
+        NAMES.get(at..at + 10).map_or("", str::trim_end)
+    }
+
+    /// Whether the cover file now needs nothing more.
+    pub fn settled(self) -> bool {
+        matches!(self, Self::Made | Self::NoCover)
+    }
+}
+
 /// Why a decode stopped short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -243,6 +273,8 @@ pub enum IdleImageStep {
     Window,
     /// The rest of the book, once its text is laid out.
     Rest,
+    /// The book's cover thumbnail, made once.
+    Cover,
     /// Nothing.
     Nothing,
 }
@@ -256,19 +288,27 @@ pub enum IdleImageStep {
 pub struct IdleImageWork {
     pub window_tried: bool,
     pub rest_stuck: bool,
+    /// The cover pass last stopped on a card fault.
+    pub cover_stuck: bool,
 }
 
 impl IdleImageWork {
-    /// What an idle step on `page` does about images first. A book without
-    /// images, or whose images are all settled, does nothing, so it opens no
-    /// image session after a page turn; nor does a window the note already
-    /// covers. The rest pass waits for the text layout.
+    /// What an idle step on `page` does about images first: the window
+    /// unless the note covers it, then, once the text is laid out, the cover,
+    /// once per loaded book, and the rest. A book with all of it settled
+    /// opens no image session after a page turn.
     pub fn next(self, store: &ReaderStore, page: u32, layout_pending: bool) -> IdleImageStep {
-        if store.image_mode() != 0 || !store.book_has_images() || store.book_images_settled() {
-            IdleImageStep::Nothing
-        } else if !self.window_tried && !window_settled(store, page) {
+        if store.image_mode() != 0 {
+            return IdleImageStep::Nothing;
+        }
+        let images_left = store.book_has_images() && !store.book_images_settled();
+        if images_left && !self.window_tried && !window_settled(store, page) {
             IdleImageStep::Window
-        } else if !layout_pending && !self.rest_stuck {
+        } else if layout_pending {
+            IdleImageStep::Nothing
+        } else if !store.cover_settled() && !self.cover_stuck {
+            IdleImageStep::Cover
+        } else if images_left && !self.rest_stuck {
             IdleImageStep::Rest
         } else {
             IdleImageStep::Nothing
@@ -721,6 +761,104 @@ where
         }
     }
 
+    /// Makes the cover file from the image filed under `cover`: its thumbnail,
+    /// or the no-cover mark when the index or the decoders do not have it.
+    /// A press or a card fault leaves no file.
+    pub fn make_cover(
+        &mut self,
+        cover: Option<u64>,
+        scratch: &mut ImageScratch<'_>,
+        gives_way: &dyn Fn() -> bool,
+    ) -> CoverOutcome {
+        let started = (self.now_ms)();
+        let found = match cover.map(|hash| self.images.find(hash)) {
+            Some(Ok(found)) => found,
+            Some(Err(CardFault)) => return CoverOutcome::Retry,
+            None => None,
+        };
+        let target = found.and_then(|(_, entry)| {
+            let (width, height) = (entry.probe == ProbeStatus::Supported)
+                .then(|| fit_cover(entry.width, entry.height))
+                .flatten()?;
+            Some((entry, PackRecord::new(entry.path_hash, width, height)?))
+        });
+        let mut times = DecodeTimes::default();
+        let outcome = match target {
+            None => self.mark_no_cover(),
+            Some((entry, record)) => {
+                match self.write_cover(&entry, record, scratch, gives_way, &mut times) {
+                    Ok(()) => CoverOutcome::Made,
+                    Err(Fault::Content) => self.mark_no_cover(),
+                    Err(fault) => {
+                        // What was written is not a whole thumbnail.
+                        let _ = upload_store::remove_file_reclaiming_clusters(self.dir, COVER_FILE);
+                        if fault == Fault::Cancelled {
+                            CoverOutcome::Cancelled
+                        } else {
+                            CoverOutcome::Retry
+                        }
+                    }
+                }
+            }
+        };
+        let (src_bytes, width, height) = target.map_or((0, 0, 0), |(entry, record)| {
+            (entry.compressed_size, record.width, record.height)
+        });
+        bench_log!(
+            "bench: cover_decode src_bytes={} out={}x{} ms={} spool_ms={} read_ms={} feed_ms={} sink_ms={} outcome={}",
+            src_bytes,
+            width,
+            height,
+            (self.now_ms)().saturating_sub(started),
+            times.spool_ms,
+            times.read_ms,
+            times.feed_ms,
+            times.sink_ms,
+            outcome.label()
+        );
+        outcome
+    }
+
+    /// Decodes `entry` at `record`'s size into a cover file begun afresh.
+    #[inline(never)]
+    fn write_cover(
+        &mut self,
+        entry: &ImageEntry,
+        record: PackRecord,
+        scratch: &mut ImageScratch<'_>,
+        gives_way: &dyn Fn() -> bool,
+        times: &mut DecodeTimes,
+    ) -> Result<(), Fault> {
+        if self.archive.is_none() {
+            self.archive = (self.open_archive)();
+        }
+        let archive = self.archive.as_mut().ok_or(Fault::Io)?;
+        let file = self
+            .dir
+            .open_file_in_dir(COVER_FILE, Mode::ReadWriteCreateOrTruncate)
+            .map_err(|_| Fault::Io)?;
+        decode_entry(
+            archive,
+            self.dir,
+            self.now_ms,
+            entry,
+            record,
+            &file,
+            scratch,
+            gives_way,
+            times,
+        )?;
+        file.flush().map_err(|_| Fault::Io)
+    }
+
+    fn mark_no_cover(&self) -> CoverOutcome {
+        if crate::cover::mark_no_cover(self.dir) {
+            CoverOutcome::NoCover
+        } else {
+            CoverOutcome::Retry
+        }
+    }
+
     /// Decodes one image at `size` into the pack and records the outcome in
     /// its entry, logging a `bench: image_decode` line.
     fn decode(
@@ -815,76 +953,17 @@ where
         };
         let offset = pack.length();
         pack.seek_from_end(0).map_err(|_| Fault::Io)?;
-        let zip = OwnedZipEntry {
-            compression_method: entry.method,
-            compressed_size: entry.compressed_size,
-            uncompressed_size: entry.uncompressed_size,
-            local_header_offset: entry.local_header_offset,
-        };
-        let path_hash = entry.path_hash;
-        let payload = entry_payload_at(archive, zip, scratch.name, &mut |name| {
-            core::str::from_utf8(name)
-                .is_ok_and(|name| proto::image::path::path_hash(name) == path_hash)
-        })
-        .map_err(zip_fault)?;
-        let status = match entry.method {
-            0 => {
-                let read = &mut |at, buf: &mut [u8]| {
-                    read_payload_at(archive, payload + at, buf).map_err(zip_fault)
-                };
-                if entry.format == ImageFormat::Jpeg {
-                    decode_jpeg_reader(
-                        record,
-                        entry.compressed_size,
-                        read,
-                        pack,
-                        scratch,
-                        gives_way,
-                        (self.now_ms, times),
-                    )?
-                } else {
-                    decode_stream(
-                        record,
-                        entry.compressed_size,
-                        read,
-                        pack,
-                        scratch,
-                        gives_way,
-                    )?;
-                    DecodeStatus::Decoded
-                }
-            }
-            8 => {
-                if entry.uncompressed_size > DEFLATED_MAX_BYTES {
-                    return Err(Fault::Content);
-                }
-                let started = (self.now_ms)();
-                let spooled = spool(archive, zip, payload, self.dir, scratch, gives_way);
-                times.spool_ms = (self.now_ms)().saturating_sub(started);
-                let now_ms = self.now_ms;
-                let decoded = spooled.and_then(|(spool, len)| {
-                    let read = &mut |at, buf: &mut [u8]| read_spool(&spool, at, buf);
-                    if entry.format == ImageFormat::Jpeg {
-                        decode_jpeg_reader(
-                            record,
-                            len,
-                            read,
-                            pack,
-                            scratch,
-                            gives_way,
-                            (now_ms, times),
-                        )
-                    } else {
-                        decode_stream(record, len, read, pack, scratch, gives_way)?;
-                        Ok(DecodeStatus::Decoded)
-                    }
-                });
-                // The spool's handle is closed by now: delete it.
-                let _ = upload_store::remove_file_reclaiming_clusters(self.dir, SPOOL_FILE);
-                decoded?
-            }
-            _ => return Err(Fault::Content),
-        };
+        let status = decode_entry(
+            archive,
+            self.dir,
+            self.now_ms,
+            entry,
+            record,
+            pack,
+            scratch,
+            gives_way,
+            times,
+        )?;
         // The index may point at the record only once the pack's directory
         // entry covers it.
         pack.flush().map_err(|_| Fault::Io)?;
@@ -927,6 +1006,90 @@ where
         slog!("images: pack started afresh; {} bytes were in use", live);
         self.pack.as_ref().map(|_| ()).ok_or(Fault::Io)
     }
+}
+
+/// Decodes the image `entry` names out of `archive` into `record`'s header
+/// and rows, written to `out` from where it stands. A deflated image goes
+/// through the spool in `dir`.
+#[allow(clippy::too_many_arguments)]
+fn decode_entry<R, D, T, const ND: usize, const NF: usize, const NV: usize>(
+    archive: &mut R,
+    dir: &Directory<'_, D, T, ND, NF, NV>,
+    now_ms: fn() -> u64,
+    entry: &ImageEntry,
+    record: PackRecord,
+    pack: &File<'_, D, T, ND, NF, NV>,
+    scratch: &mut ImageScratch<'_>,
+    gives_way: &dyn Fn() -> bool,
+    times: &mut DecodeTimes,
+) -> Result<DecodeStatus, Fault>
+where
+    R: ReadAt,
+    D: embedded_sdmmc::BlockDevice,
+    T: TimeSource,
+{
+    let zip = OwnedZipEntry {
+        compression_method: entry.method,
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        local_header_offset: entry.local_header_offset,
+    };
+    let path_hash = entry.path_hash;
+    let payload = entry_payload_at(archive, zip, scratch.name, &mut |name| {
+        core::str::from_utf8(name)
+            .is_ok_and(|name| proto::image::path::path_hash(name) == path_hash)
+    })
+    .map_err(zip_fault)?;
+    let status = match entry.method {
+        0 => {
+            let read = &mut |at, buf: &mut [u8]| {
+                read_payload_at(archive, payload + at, buf).map_err(zip_fault)
+            };
+            if entry.format == ImageFormat::Jpeg {
+                decode_jpeg_reader(
+                    record,
+                    entry.compressed_size,
+                    read,
+                    pack,
+                    scratch,
+                    gives_way,
+                    (now_ms, times),
+                )?
+            } else {
+                decode_stream(
+                    record,
+                    entry.compressed_size,
+                    read,
+                    pack,
+                    scratch,
+                    gives_way,
+                )?;
+                DecodeStatus::Decoded
+            }
+        }
+        8 => {
+            if entry.uncompressed_size > DEFLATED_MAX_BYTES {
+                return Err(Fault::Content);
+            }
+            let started = now_ms();
+            let spooled = spool(archive, zip, payload, dir, scratch, gives_way);
+            times.spool_ms = now_ms().saturating_sub(started);
+            let decoded = spooled.and_then(|(spool, len)| {
+                let read = &mut |at, buf: &mut [u8]| read_spool(&spool, at, buf);
+                if entry.format == ImageFormat::Jpeg {
+                    decode_jpeg_reader(record, len, read, pack, scratch, gives_way, (now_ms, times))
+                } else {
+                    decode_stream(record, len, read, pack, scratch, gives_way)?;
+                    Ok(DecodeStatus::Decoded)
+                }
+            });
+            // The spool's handle is closed by now: delete it.
+            let _ = upload_store::remove_file_reclaiming_clusters(dir, SPOOL_FILE);
+            decoded?
+        }
+        _ => return Err(Fault::Content),
+    };
+    Ok(status)
 }
 
 /// Inflates a deflated image to the spool, through `scratch.input` and the

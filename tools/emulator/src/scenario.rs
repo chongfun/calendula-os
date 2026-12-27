@@ -48,6 +48,16 @@ pub struct Scenario {
     /// Optional display names of SD font packs on the card, in card order.
     #[serde(default)]
     font_packs: Vec<String>,
+    /// Optional cover thumbnail for the card's books: the path, from the
+    /// repo root, of an 8-bit gray PNG no larger than the cover box.
+    #[serde(default)]
+    cover: Option<String>,
+    /// Optional title and author for the card's books. Without them a card
+    /// book shows its row's name and no author.
+    #[serde(default)]
+    book_title: Option<String>,
+    #[serde(default)]
+    book_author: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,6 +192,20 @@ impl Scenario {
         if !self.font_packs.is_empty() {
             emu.set_font_packs(self.font_packs.clone());
         }
+        let cover = match &self.cover {
+            Some(cover) => {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(cover);
+                Some(crate::render::Cover::load(&path)?)
+            }
+            None => None,
+        };
+        emu.set_card_book(crate::render::CardBook {
+            title: self.book_title.clone(),
+            author: self.book_author.clone(),
+            cover,
+        });
         if let Some(enabled) = self.edge_slide {
             let mut cfg = emu.touch_config();
             cfg.edge_slide_enabled = enabled;

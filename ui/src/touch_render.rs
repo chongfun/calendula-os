@@ -471,6 +471,118 @@ fn format_home_progress(page: u32, page_count: u32, permille: u16, out: &mut [u8
     text_in(out, c)
 }
 
+/// The top of Home's body, under the eyebrow line.
+const HOME_BODY_TOP: i16 = 64;
+const HOME_ACTION_H: i16 = 60;
+
+/// Where the touch Home draws a cover of `size`: at the head of the content
+/// column in portrait, at its left and mid body in landscape.
+pub(crate) fn home_cover_rect(layout: TouchLayout, (width, height): (u16, u16)) -> Rect {
+    let box_h = proto::image::cover::COVER_BOX.1;
+    let y = if layout.portrait {
+        crate::render::COVER_PORTRAIT_TOP
+    } else {
+        let body = layout.frame_height - DOCK_H - HOME_BODY_TOP;
+        (HOME_BODY_TOP + (body - box_h as i16) / 2) as u16 + box_h.saturating_sub(height) / 2
+    };
+    Rect::new(layout.content_x as u16, y, width, height)
+}
+
+/// Whether Home's title block is the book's, which is when its cover shows.
+pub(crate) const fn home_shows_book(home: TouchHomeContinue) -> bool {
+    matches!(
+        home,
+        TouchHomeContinue::ResumeBook | TouchHomeContinue::RetryBook
+    )
+}
+
+/// Landscape Home for a book with a cover: the cover at the left, and one
+/// column beside it for the title, the progress and the Continue bar.
+fn render_home_landscape_cover(
+    fb: &mut Framebuffer,
+    shell: &UiShell<'_>,
+    layout: TouchLayout,
+    cover: Rect,
+    hit_map: &mut Option<&mut HitMap>,
+) {
+    let small = literata_small(FontStyle::Regular);
+    let title_font = literata_display();
+    let (box_w, box_h) = proto::image::cover::COVER_BOX;
+    let slot_top = home_cover_rect(layout, (box_w, box_h)).y as i16;
+    let slot_bottom = slot_top + box_h as i16;
+    crate::render::cover_frame(fb, cover);
+
+    let x = (cover.x + cover.w) as i16 + crate::render::COVER_GUTTER;
+    let w = (layout.content_right - x).max(80);
+    let (lines, count, overflow) =
+        wrap_title_lines(title_font, shell.active_book.title, w as u16, 2);
+    let title_y = slot_top + 44 + TITLE_LEADING * count.saturating_sub(1) as i16;
+    for (index, line) in lines[..count].iter().enumerate() {
+        let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
+        let end = draw_text(fb, title_font, line, x, y, false);
+        if overflow && index == count - 1 {
+            draw_text(fb, title_font, "...", end, y, false);
+        }
+    }
+    if !shell.active_book.author.is_empty() {
+        draw_ls_caps_fitted(fb, small, shell.active_book.author, x, title_y + 38, w, 3);
+    }
+    let permille = book_progress_permille(
+        shell.page,
+        shell.page_count,
+        shell.active_book.progress_permille,
+    );
+    progress_rule(fb, x, title_y + 78, w, permille);
+    let mut prog_buf = [0u8; 40];
+    let prog_label = format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
+    let prog_w = if prog_label.is_empty() {
+        0
+    } else {
+        let label_w = measure_text(small, prog_label) as i16;
+        draw_text(fb, small, prog_label, x + w - label_w, title_y + 108, false);
+        label_w + 16
+    };
+    draw_chapter_colophon(
+        fb,
+        shell.chapters,
+        shell.chapter,
+        shell.chapter_title,
+        x,
+        title_y + 108,
+        (w - prog_w).max(40),
+    );
+    let btn_label = match shell.touch_home_continue {
+        TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+        _ => "CONTINUE \u{2192}",
+    };
+    draw_box_button(
+        fb,
+        Rect::new(
+            x as u16,
+            (slot_bottom - HOME_ACTION_H) as u16,
+            w as u16,
+            HOME_ACTION_H as u16,
+        ),
+        small,
+        btn_label,
+        true,
+        false,
+    );
+    // The cover, the title and the bar are one target.
+    push_target(
+        hit_map,
+        HitTarget::tap_only(
+            Rect::new(
+                layout.content_x as u16,
+                slot_top as u16,
+                layout.content_width() as u16,
+                box_h,
+            ),
+            UiAction::OpenView(AppView::Reading),
+        ),
+    );
+}
+
 fn render_home(
     fb: &mut Framebuffer,
     shell: &UiShell<'_>,
@@ -520,8 +632,14 @@ fn render_home(
 
     let title_font = literata_display();
     let max_lines = 3;
-    let body_top = 64i16;
-    let action_btn_h: i16 = 60;
+    let body_top = HOME_BODY_TOP;
+    let action_btn_h: i16 = HOME_ACTION_H;
+    // The caller draws the cover's pixels inside the frame drawn here.
+    let cover = shell
+        .active_book
+        .cover
+        .filter(|_| home_shows_book(shell.touch_home_continue))
+        .map(|size| home_cover_rect(layout, size));
 
     if layout.portrait {
         let title_y = layout.frame_height * 3 / 8;
@@ -533,14 +651,30 @@ fn render_home(
             TouchHomeContinue::ResumeBook
             | TouchHomeContinue::RetryBook
             | TouchHomeContinue::OpenGuide => {
+                if let Some(rect) = cover {
+                    crate::render::cover_frame(fb, rect);
+                }
+                // Under a cover there is room for two lines of title above
+                // the Continue bar.
                 let (lines, count, overflow) = wrap_title_lines(
                     title_font,
                     shell.active_book.title,
                     layout.content_width() as u16,
-                    max_lines,
+                    if cover.is_some() { 2 } else { max_lines },
                 );
+                let title_y = match cover {
+                    Some(rect) => {
+                        (rect.y + rect.h) as i16
+                            + crate::render::COVER_TITLE_DROP
+                            + TITLE_LEADING * count.saturating_sub(1) as i16
+                    }
+                    None => title_y,
+                };
                 let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
-                block_top = (top_line_y - i16::from(title_font.baseline)).max(56) as u16;
+                block_top = match cover {
+                    Some(rect) => rect.y,
+                    None => (top_line_y - i16::from(title_font.baseline)).max(56) as u16,
+                };
                 for (index, line) in lines[..count].iter().enumerate() {
                     let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
                     let end = draw_text(fb, title_font, line, layout.content_x, y, false);
@@ -695,6 +829,8 @@ fn render_home(
                 );
             }
         }
+    } else if let Some(rect) = cover {
+        render_home_landscape_cover(fb, shell, layout, rect, hit_map);
     } else {
         // Balanced two-column spread across landscape measure.
         let left_w = (i32::from(layout.content_width()) * 58 / 100) as i16;
@@ -4251,6 +4387,7 @@ mod tests {
                 title: "A Very Long Victorian Naturalist Title Spanning Multiple Lines",
                 author: "Charles Darwin",
                 progress_permille: 420,
+                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &[],
@@ -5411,6 +5548,7 @@ mod tests {
                     title: "Book",
                     author: "",
                     progress_permille: 0,
+                    cover: None,
                 },
                 library_status: UiLibraryStatus::Ready,
                 library_entries: &rows,
@@ -5772,6 +5910,7 @@ mod tests {
                 title: "About This Reader",
                 author: "CalendulaOS",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::Empty,
             library_entries: &[],
@@ -5890,6 +6029,7 @@ mod tests {
                 title: "Book",
                 author: "Author",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::Empty,
             library_entries: &[],
@@ -6945,6 +7085,7 @@ mod tests {
                     title: "Agpy Book",
                     author: "",
                     progress_permille: 0,
+                    cover: None,
                 },
                 library_status: UiLibraryStatus::Ready,
                 library_entries: &rows,
@@ -7037,6 +7178,7 @@ mod tests {
                 title: "Book",
                 author: "Author",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &[],

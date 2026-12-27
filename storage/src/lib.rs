@@ -17,6 +17,7 @@ mod log;
 pub mod book_build;
 pub mod book_images;
 pub mod card;
+pub mod cover;
 pub mod custom_font;
 pub mod image_decode;
 pub mod image_session;

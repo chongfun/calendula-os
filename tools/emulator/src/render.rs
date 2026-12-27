@@ -1,8 +1,9 @@
-use display::fb::Framebuffer;
+use display::fb::{Framebuffer, ImageRows};
 #[cfg(feature = "gui")]
 use display::{HEIGHT, WIDTH};
 #[cfg(feature = "gui")]
 use egui::{Color32, ColorImage};
+use proto::image::dither::Ditherer;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -56,7 +57,115 @@ const DEMO_CHAPTERS: [UiTocItem<'static>; 4] = [
     },
 ];
 
-#[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, and hit-map sink.
+/// A scenario's stand-in for the cover thumbnail the firmware keeps on the
+/// card: 1 bpp rows, white as 1, as `proto::image::pack` stores them.
+pub struct Cover {
+    size: (u16, u16),
+    stride: usize,
+    bits: Vec<u8>,
+}
+
+impl Cover {
+    /// Reads an 8-bit gray PNG no larger than the cover box and dithers it
+    /// with the firmware's ditherer. Nothing is scaled.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut luma = vec![0u8; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut luma)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let (box_w, box_h) = proto::image::cover::COVER_BOX;
+        if info.color_type != png::ColorType::Grayscale
+            || info.bit_depth != png::BitDepth::Eight
+            || info.width == 0
+            || info.height == 0
+            || info.width > u32::from(box_w)
+            || info.height > u32::from(box_h)
+        {
+            return Err(format!(
+                "{}: a cover is an 8-bit gray PNG of at most {box_w}x{box_h}",
+                path.display()
+            ));
+        }
+        let width = info.width as usize;
+        let stride = width.div_ceil(8);
+        let mut scratch = vec![0u8; Ditherer::scratch_bytes(info.width)];
+        let mut ditherer =
+            Ditherer::new(&mut scratch, info.width).map_err(|err| format!("{err:?}"))?;
+        let mut bits = vec![0u8; stride * info.height as usize];
+        for (row, packed) in luma.chunks_exact(width).zip(bits.chunks_exact_mut(stride)) {
+            ditherer
+                .row(row, packed)
+                .map_err(|err| format!("{err:?}"))?;
+        }
+        Ok(Self {
+            size: (info.width as u16, info.height as u16),
+            stride,
+            bits,
+        })
+    }
+
+    /// Where a card book's frame shows the cover, by the firmware's rule:
+    /// Home or the sleep plate, while the Images setting shows pictures.
+    fn place(&self, request: app_core::RenderRequest, sleep: bool) -> Option<display::Rect> {
+        if request.image_mode != app_core::ImageMode::Display {
+            return None;
+        }
+        ui::app_render::cover_rect(request, sleep, self.size)
+    }
+
+    fn draw(&self, fb: &mut Framebuffer, at: display::Rect) {
+        fb.blit(
+            i32::from(at.x),
+            i32::from(at.y),
+            ImageRows {
+                width: usize::from(self.size.0),
+                stride: self.stride,
+                first_row: 0,
+                bits: &self.bits,
+            },
+        );
+    }
+}
+
+/// What a scenario says of the card's books beyond their rows: the labels
+/// and the cover the firmware would read from the card.
+#[derive(Default)]
+pub struct CardBook {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub cover: Option<Cover>,
+}
+
+impl CardBook {
+    /// Puts the scenario's labels and cover size into `model` when the frame
+    /// is a card book's, and returns the cover with where the frame shows it.
+    fn dress<'a>(
+        &'a self,
+        model: &mut UiRenderModel<'a>,
+        request: app_core::RenderRequest,
+        sleep: bool,
+    ) -> Option<(&'a Cover, display::Rect)> {
+        if !app_core::ReaderSource::from_book_id(request.book_id).is_sd() {
+            return None;
+        }
+        if let Some(title) = &self.title {
+            model.active_book.title = title;
+        }
+        if let Some(author) = &self.author {
+            model.active_book.author = author;
+        }
+        let cover = self.cover.as_ref()?;
+        let at = cover.place(request, sleep)?;
+        model.active_book.cover = Some(cover.size);
+        Some((cover, at))
+    }
+}
+
+#[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, card book, and hit-map sink.
 pub fn render_request_with_hit_map(
     fb: &mut Framebuffer,
     state: &app_core::ReaderState,
@@ -66,6 +175,7 @@ pub fn render_request_with_hit_map(
     library_folder: &str,
     chapter_titles: &[String],
     font_packs: &[String],
+    book: &CardBook,
     hit_map: &mut HitMap,
 ) {
     let rows = library_rows(library_entries, open_row);
@@ -86,7 +196,11 @@ pub fn render_request_with_hit_map(
     if let Some(name) = font_packs.get(usize::from(request.font_pack)) {
         model.custom_font_name = name;
     }
+    let cover = book.dress(&mut model, request, false);
     render_shared_request(fb, request, &model, hit_map);
+    if let Some((cover, at)) = cover {
+        cover.draw(fb, at);
+    }
     if request.view == app_core::AppView::Reading {
         if request.touch_reading_hub.type_sample() {
             // The stand-in page is already under the sheet, so the sample is
@@ -130,10 +244,15 @@ pub fn render_sleep(
     library_entries: &[(String, bool)],
     open_row: Option<usize>,
     library_folder: &str,
+    book: &CardBook,
 ) {
     let rows = library_rows(library_entries, open_row);
-    let model = demo_model(state, request, &rows, library_folder, &None);
+    let mut model = demo_model(state, request, &rows, library_folder, &None);
+    let cover = book.dress(&mut model, request, true);
     render_shared_sleep(fb, request, &model);
+    if let Some((cover, at)) = cover {
+        cover.draw(fb, at);
+    }
 }
 
 struct SdTocStorage<'a> {
@@ -308,6 +427,7 @@ fn demo_model<'a>(
             title,
             author,
             progress_permille: progress_permille(request),
+            cover: None,
         },
         library_status: if library_entries.is_empty() {
             UiLibraryStatus::Empty
@@ -386,6 +506,7 @@ mod tests {
             "",
             &[],
             &[],
+            &CardBook::default(),
             &mut hit_map,
         );
         assert_eq!(

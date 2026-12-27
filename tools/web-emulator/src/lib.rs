@@ -1574,6 +1574,7 @@ impl WebEmulator {
                 title: source.title,
                 author: source.author,
                 progress_permille: progress,
+                cover: None,
             },
             library_status: UiLibraryStatus::Ready,
             library_entries: &titles,

@@ -101,6 +101,9 @@ pub struct UiBook<'a> {
     pub title: &'a str,
     pub author: &'a str,
     pub progress_permille: u16,
+    /// Width and height of the book's cover thumbnail, when Home and the
+    /// sleep screen leave a frame for one. The caller draws its pixels.
+    pub cover: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +290,7 @@ mod tests {
                 title: "",
                 author: "",
                 progress_permille: 0,
+                cover: None,
             },
             library_status: UiLibraryStatus::NotScanned,
             library_entries: &[],

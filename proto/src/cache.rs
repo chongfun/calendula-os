@@ -107,7 +107,8 @@ pub const CACHE_DIR: &str = "CACHE";
 pub const CACHE_V2_DIR: &str = "CACHE2";
 pub const CACHE_SECTIONS_DIR: &str = "SECTIONS";
 pub const CACHE_BOOK_FILE: &str = "BOOK.BIN";
-pub const CACHE_COVER_FILE: &str = "COVER.BIN";
+/// The cover thumbnail: see [`crate::image::cover`].
+pub const CACHE_COVER_FILE: &str = crate::image::cover::COVER_FILE;
 pub const CACHE_STATE_FILE: &str = "STATE.BIN";
 pub const CACHE_KEY_BYTES: usize = 8;
 /// Room for any 8.3 section name, `S2A65535.BIN` included.
@@ -134,13 +135,6 @@ pub const BLOCK_ANCHOR_BYTES: usize = 4;
 pub const LINE_RECORD_BYTES: usize = 12;
 pub const WORD_RECORD_BYTES: usize = 12;
 pub const BLOCK_RECORD_BYTES: usize = 12;
-pub const COVER_MAGIC: &[u8; 4] = b"X4CV";
-pub const COVER_VERSION: u8 = 1;
-pub const COVER_HEADER_BYTES: usize = 12;
-pub const COVER_WIDTH: usize = 202;
-pub const COVER_HEIGHT: usize = 303;
-pub const COVER_STRIDE: usize = COVER_WIDTH.div_ceil(8);
-pub const COVER_BYTES: usize = COVER_STRIDE * COVER_HEIGHT;
 /// Chapter list (TOC) cache, kept on disk so the full table of contents
 /// never has to be resident -- a long book's TOC (HPMOR's runs to a couple
 /// hundred entries) would otherwise blow the tight reader RAM budget. Fixed
@@ -839,23 +833,6 @@ impl BlockRecord {
 // Firmware keeps hundreds of these resident: the image height must live in
 // what used to be padding, never grow the record.
 const _: () = assert!(core::mem::size_of::<BlockRecord>() == BLOCK_RECORD_BYTES);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoverCacheHeader {
-    pub width: u16,
-    pub height: u16,
-    pub stride: u16,
-}
-
-impl CoverCacheHeader {
-    pub const fn x4_dock_clean() -> Self {
-        Self {
-            width: COVER_WIDTH as u16,
-            height: COVER_HEIGHT as u16,
-            stride: COVER_STRIDE as u16,
-        }
-    }
-}
 
 pub fn section_cache_size(header: SectionHeader) -> usize {
     SECTION_HEADER_BYTES
@@ -1741,39 +1718,6 @@ pub fn decode_block(input: &[u8]) -> Result<BlockRecord, CacheError> {
         align: align_from_byte(input[9])?,
         image_height: read_u16(input, 10)?,
     })
-}
-
-pub fn encode_cover_header(header: CoverCacheHeader, out: &mut [u8]) -> Result<usize, CacheError> {
-    require(out, COVER_HEADER_BYTES)?;
-    out[..4].copy_from_slice(COVER_MAGIC);
-    out[4] = COVER_VERSION;
-    write_u16(out, 5, header.width);
-    write_u16(out, 7, header.height);
-    write_u16(out, 9, header.stride);
-    out[11] = 0;
-    Ok(COVER_HEADER_BYTES)
-}
-
-pub fn decode_cover_header(input: &[u8]) -> Result<CoverCacheHeader, CacheError> {
-    require(input, COVER_HEADER_BYTES)?;
-    if &input[..4] != COVER_MAGIC {
-        return Err(CacheError::BadMagic);
-    }
-    if input[4] != COVER_VERSION {
-        return Err(CacheError::BadVersion);
-    }
-    if input[11] != 0 {
-        return Err(CacheError::BadLength);
-    }
-    let header = CoverCacheHeader {
-        width: read_u16(input, 5)?,
-        height: read_u16(input, 7)?,
-        stride: read_u16(input, 9)?,
-    };
-    if header != CoverCacheHeader::x4_dock_clean() {
-        return Err(CacheError::BadLength);
-    }
-    Ok(header)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3603,22 +3547,6 @@ mod tests {
         assert!(legacy_position_cache_key("Dune.epub", 9).is_none());
         assert!(legacy_position_cache_key("/books/", 9).is_none());
         assert!(legacy_position_cache_key("/", 9).is_none());
-    }
-
-    #[test]
-    fn cover_cache_header_round_trips_and_validates_shape() {
-        let header = CoverCacheHeader::x4_dock_clean();
-        let mut bytes = [0u8; COVER_HEADER_BYTES];
-        encode_cover_header(header, &mut bytes).expect("cover header encodes");
-
-        assert_eq!(decode_cover_header(&bytes).unwrap(), header);
-        assert_eq!(COVER_BYTES, 7878);
-
-        bytes[0] = b'?';
-        assert_eq!(decode_cover_header(&bytes), Err(CacheError::BadMagic));
-        bytes[0] = b'X';
-        bytes[9] = 1;
-        assert_eq!(decode_cover_header(&bytes), Err(CacheError::BadLength));
     }
 
     #[test]

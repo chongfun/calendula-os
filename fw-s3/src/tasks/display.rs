@@ -462,7 +462,19 @@ pub async fn run(
                     shows_images,
                     hit_map,
                 ) {
-                    crate::views::render_with_hit_map(fb, request, sd_library, hit_map);
+                    // Home with the book's cover reads its thumbnail from
+                    // the card, which a wireless session has to itself.
+                    if sync_session.active()
+                        || !storage::views::render_home_with_cover_and_hit_map(
+                            &mut media.card(),
+                            fb,
+                            request,
+                            sd_library,
+                            hit_map,
+                        )
+                    {
+                        crate::views::render_with_hit_map(fb, request, sd_library, hit_map);
+                    }
                     if !sync_session.active()
                         && crate::views::settings_custom_preview_on_card(request, sd_library)
                     {
@@ -500,6 +512,7 @@ pub async fn run(
                     if waking {
                         hold_woken_sleep_frame(
                             screen,
+                            &mut media,
                             prev_fb,
                             request,
                             sd_library,
@@ -775,7 +788,16 @@ pub async fn run(
                 frontlight.off();
 
                 if let Some(request) = request {
-                    crate::views::render_sleep(fb, request, sd_library);
+                    if sync_session.active() {
+                        crate::views::render_sleep(fb, request, sd_library);
+                    } else {
+                        storage::views::render_sleep_from_card(
+                            &mut media.card(),
+                            fb,
+                            request,
+                            sd_library,
+                        );
+                    }
                     bench_log!(
                         "bench: sleep_frame view={:?} page={} page_count={} chapter={}",
                         request.view,
@@ -1522,13 +1544,15 @@ fn ensure_epub_scratch<'a>(
 
 fn hold_woken_sleep_frame(
     screen: crate::sleep_marker::SleepScreen,
+    media: &mut BoardMedia,
     prev_fb: &mut Framebuffer,
     request: RenderRequest,
     library: &ReaderStore,
     refresh_planner: &mut RefreshPlanner,
 ) {
     let start = Instant::now();
-    crate::views::render_sleep(prev_fb, request, library);
+    // With the cover, as the sleep path drew it.
+    storage::views::render_sleep_from_card(&mut media.card(), prev_fb, request, library);
     let held = crate::sleep_marker::matches(screen, prev_fb);
     if held {
         refresh_planner.hold_sleep_frame();

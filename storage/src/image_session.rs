@@ -15,12 +15,14 @@
 use crate::book_build::{book_locator, ReaderCacheScratch, SdFileReadAt};
 use crate::book_images::{book_cache_dir, open_existing_book_images};
 use crate::card::Card;
+use crate::cover::{cover_on_card, mark_no_cover, package_cover, CoverStop};
 use crate::image_decode::{
-    list_window_images, reader_place, resident_page_images, DecodeOutcome, ImageSession,
-    PageImages, SessionStats,
+    list_window_images, reader_place, resident_page_images, CoverOutcome, DecodeOutcome,
+    ImageSession, PageImages, SessionStats,
 };
 use embassy_time::Instant;
 use embedded_sdmmc::Mode;
+use proto::image::cover::CoverFile;
 use reader_cache::store::ReaderStore;
 
 /// The most one idle pass spends in its session, so a page turn waits for
@@ -201,6 +203,78 @@ pub fn decode_images_while_idle(
         worked: stats.decoded > 0 || stats.failed > 0,
         screen_decoded,
     }
+}
+
+/// Makes the loaded book's cover file while the reader is idle, in an SD
+/// session of its own: the thumbnail of the image the package names as the
+/// cover, or the mark that the book has none. `None` when there was nothing
+/// to make or the book could not be reached. Gives way to a press.
+#[inline(never)]
+pub fn make_cover_while_idle(
+    card: &mut impl Card,
+    library: &mut ReaderStore,
+    index: usize,
+    scratch: &mut ReaderCacheScratch<'_>,
+    gives_way: &dyn Fn() -> bool,
+) -> Option<CoverOutcome> {
+    let started = Instant::now();
+    let store: &ReaderStore = library;
+    if store.image_mode() != 0 {
+        return None;
+    }
+    let outcome = card
+        .with_root(|root| {
+            let entry = store.catalog_entry(index)?;
+            let source = (entry.source_hash, entry.byte_size);
+            let (at, path) = book_locator(store, index)?;
+            let dir = book_cache_dir(root, store.cache_key())?;
+            match cover_on_card(&dir) {
+                // Made in an earlier session.
+                Ok(Some(CoverFile::Picture(_))) => return Some(CoverOutcome::Made),
+                Ok(Some(CoverFile::None)) => return Some(CoverOutcome::NoCover),
+                Ok(None) => {}
+                Err(_) => return Some(CoverOutcome::Retry),
+            }
+            if !store.book_has_images() {
+                return Some(if mark_no_cover(&dir) {
+                    CoverOutcome::NoCover
+                } else {
+                    CoverOutcome::Retry
+                });
+            }
+            let images = open_existing_book_images(&dir, source, Mode::ReadWriteAppend)?;
+            upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
+                let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
+                let cover = match package_cover(file, scratch, gives_way) {
+                    Ok(cover) => cover,
+                    Err(CoverStop::Pressed) => return Some(CoverOutcome::Cancelled),
+                    Err(CoverStop::Card) => return Some(CoverOutcome::Retry),
+                };
+                let open_archive = || {
+                    let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
+                    Some(SdFileReadAt::new(file))
+                };
+                let (mut parts, _) = scratch.image_parts();
+                let mut session =
+                    ImageSession::new(&dir, images, open_archive, store.portrait(), now_ms);
+                Some(session.make_cover(cover, &mut parts, gives_way))
+            })
+            .ok()
+            .flatten()
+            .flatten()
+        })
+        .ok()
+        .flatten();
+    if outcome.is_some_and(CoverOutcome::settled) {
+        library.note_cover_settled();
+    }
+    bench_log!(
+        "bench: cover_session outcome={} elapsed_ms={} t_ms={}",
+        outcome.map_or("unreached", CoverOutcome::label),
+        started.elapsed().as_millis(),
+        Instant::now().as_millis(),
+    );
+    outcome
 }
 
 /// Decodes the images the page about to be shown draws, for its

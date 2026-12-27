@@ -1,0 +1,72 @@
+# Home for a card book with a cover thumbnail, in landscape: the cover
+# stands at the left of the content column and the title page beside it.
+cover = "fixtures/images/cover.png"
+book_title = "The Left Hand of Darkness"
+book_author = "Ursula K. Le Guin"
+
+[[steps]]
+library = "Scanned"
+count = 1
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The landing on a scripted page asks for that page, and this answers it.
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 90
+chapters = 3
+chapter = 2
+page = 37
+chapter_pages = [0, 11, 30]
+
+# The first Back raises the key sheet, the second goes Home.
+[[steps]]
+button = "Back"
+
+[[steps]]
+button = "Back"
+
+# Settings from Home, the Orientation row, and one Change for buttons-below
+# landscape. Back returns Home.
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Next"
+
+[[steps]]
+button = "Confirm"
+
+[[steps]]
+button = "Back"
+
+[expect]
+view = "Home"
+orientation = "landscape-bottom"
+book_id = 2

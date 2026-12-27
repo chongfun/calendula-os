@@ -8,16 +8,11 @@ use display::font::{
 use display::render::{draw_ascii, fill_rect};
 use display::{Rect, HEIGHT, WIDTH};
 use proto::book::BookId;
-use proto::cache::{
-    cache_key_from, encode_cover_header, source_hash_at, CoverCacheHeader, CACHE_COVER_FILE,
-    CACHE_DIR, CACHE_ROOT_DIR, COVER_BYTES, COVER_HEIGHT, COVER_STRIDE, COVER_WIDTH,
-};
 use proto::epub::{
     load_epub_package, xhtml_blocks_to_sink_at, CssRules, EpubPackage, SpineItem, XhtmlBlockSink,
     XhtmlError, ZipArchive, ZipEntry, MAX_ENTRY_NAME_BYTES, MAX_STYLESHEET_BYTES,
     MAX_STYLESHEET_LINKS,
 };
-use proto::library_path::BookRoot;
 use proto::text::{TextAlign, TextMode, TextRole};
 use std::env;
 use std::fs::{create_dir_all, read, File};
@@ -48,14 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(epub) = args.epub {
-        preview_epub(
-            &epub,
-            &args.out_dir,
-            args.pages,
-            args.cover_bin.as_deref(),
-            args.sd_root.as_deref(),
-            args.source_path.as_deref(),
-        )?;
+        preview_epub(&epub, &args.out_dir, args.pages)?;
     } else {
         write_static_previews(&args.out_dir)?;
     }
@@ -66,9 +54,6 @@ struct Args {
     epub: Option<PathBuf>,
     out_dir: PathBuf,
     pages: usize,
-    cover_bin: Option<PathBuf>,
-    sd_root: Option<PathBuf>,
-    source_path: Option<String>,
     design_mockups: bool,
 }
 
@@ -77,9 +62,6 @@ impl Args {
         let mut epub = None;
         let mut out_dir = PathBuf::from("target/previews");
         let mut pages = 5usize;
-        let mut cover_bin = None;
-        let mut sd_root = None;
-        let mut source_path = None;
         let mut design_mockups = false;
         let mut iter = env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -90,21 +72,9 @@ impl Args {
                     let value = iter.next().ok_or("--pages needs a count")?;
                     pages = value.parse().map_err(|_| "--pages needs a number")?;
                 }
-                "--cover-bin" => {
-                    cover_bin = Some(PathBuf::from(
-                        iter.next().ok_or("--cover-bin needs a path")?,
-                    ))
-                }
-                "--sd-root" => {
-                    sd_root = Some(PathBuf::from(iter.next().ok_or("--sd-root needs a path")?))
-                }
-                "--source-path" => {
-                    source_path = Some(iter.next().ok_or("--source-path needs a path")?)
-                }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: cargo run -- <book.epub> [--out target/previews] [--pages 5] [--cover-bin COVER.BIN] [--sd-root /Volumes/CARD] [--source-path /books/Book.epub]"
-                            .into(),
+                        "usage: cargo run -- <book.epub> [--out target/previews] [--pages 5]".into(),
                     );
                 }
                 value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
@@ -115,9 +85,6 @@ impl Args {
             epub,
             out_dir,
             pages,
-            cover_bin,
-            sd_root,
-            source_path,
             design_mockups,
         })
     }
@@ -127,9 +94,6 @@ fn preview_epub(
     epub_path: &Path,
     out_dir: &Path,
     page_limit: usize,
-    cover_bin: Option<&Path>,
-    sd_root: Option<&Path>,
-    source_path: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = read(epub_path)?;
     let zip = ZipArchive::new(&bytes).map_err(|err| format!("zip: {err:?}"))?;
@@ -148,27 +112,6 @@ fn preview_epub(
 
     let mut css_table = vec![0u8; CSS_TABLE_BYTES];
     let mut css_rules = CssRules::new(&mut css_table);
-
-    if let Some(path) = cover_bin {
-        write_cover_cache_file(&zip, &package, path)?;
-    }
-    if let Some(sd_root) = sd_root {
-        let default_source_path;
-        let source_path = if let Some(source_path) = source_path {
-            source_path
-        } else {
-            default_source_path = default_device_source_path(epub_path);
-            default_source_path.as_str()
-        };
-        let (root_kind, locator) = device_locator(source_path);
-        let key = cache_key_from(source_hash_at(root_kind, locator, bytes.len() as u32));
-        let path = sd_root
-            .join(CACHE_ROOT_DIR)
-            .join(CACHE_DIR)
-            .join(key.as_str())
-            .join(CACHE_COVER_FILE);
-        write_cover_cache_file(&zip, &package, &path)?;
-    }
 
     // Front matter included, as the device builds it.
     let mut lines = PreviewLines::new();
@@ -216,95 +159,6 @@ fn preview_epub(
         package.meta.title,
         out_dir.display()
     );
-    Ok(())
-}
-
-/// Map the `--source-path` spelling onto the device's identity input. The
-/// device hashes a root discriminant and a root-relative locator, so
-/// `/books/<name>` is a Library book and anything else sits at the card
-/// root. This must mirror what the firmware scan derives, or the seeded
-/// cover lands in a directory the device does not look in.
-fn device_locator(source_path: &str) -> (BookRoot, &str) {
-    // The shelf name is matched without case, the way the device discovers
-    // it: a card may legally spell the directory `BOOKS` or `Books`, and a
-    // cover seeded under the wrong root lands where the device does not look.
-    // Compared as bytes: a byte length says nothing about where a character
-    // starts, and slicing a path whose seventh byte sits inside a multi-byte
-    // character would panic. Past the ASCII prefix the boundary is known.
-    if source_path
-        .as_bytes()
-        .get(.."/books/".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"/books/"))
-    {
-        (BookRoot::Library, &source_path["/books/".len()..])
-    } else {
-        (
-            BookRoot::CardRoot,
-            source_path.strip_prefix('/').unwrap_or(source_path),
-        )
-    }
-}
-
-fn default_device_source_path(epub_path: &Path) -> String {
-    epub_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| {
-            let mut path = String::from("/books/");
-            path.push_str(name);
-            path
-        })
-        .unwrap_or_else(|| String::from("/books/book.epub"))
-}
-
-fn write_cover_cache_file(
-    zip: &ZipArchive<'_>,
-    package: &EpubPackage<'_>,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let cover = package
-        .cover_href
-        .ok_or("no cover image found in manifest")?;
-    let cover_path = resolve_epub_href(package.opf_path, cover);
-    let entry = zip
-        .entries()
-        .flatten()
-        .find(|entry| entry.name == cover_path)
-        .ok_or_else(|| format!("cover entry not found: {cover_path}"))?;
-    let bytes = read_zip_entry(zip, entry)?;
-    let image = image::load_from_memory(&bytes)?;
-    let gray = image
-        .resize_to_fill(
-            COVER_WIDTH as u32,
-            COVER_HEIGHT as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .to_luma8();
-    let mut bits = [0u8; COVER_BYTES];
-    for y in 0..COVER_HEIGHT {
-        for x in 0..COVER_WIDTH {
-            let luma = gray.get_pixel(x as u32, y as u32)[0];
-            if luma < 180 {
-                let index = y * COVER_STRIDE + x / 8;
-                bits[index] |= 0x80 >> (x & 7);
-            }
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-    let mut file = File::create(path)?;
-    let mut header = [0u8; proto::cache::COVER_HEADER_BYTES];
-    encode_cover_header(CoverCacheHeader::x4_dock_clean(), &mut header).map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("cover header: {err:?}"),
-        )
-    })?;
-    file.write_all(&header)?;
-    file.write_all(&bits)?;
-    println!("Wrote cover cache to {}", path.display());
     Ok(())
 }
 
@@ -2103,6 +1957,7 @@ fn write_shell_preview(
             title: "Flowers for Algernon",
             author: "Daniel Keyes",
             progress_permille: 420,
+            cover: None,
         },
         library_status: UiLibraryStatus::Ready,
         library_entries: &entries,

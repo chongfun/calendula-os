@@ -120,6 +120,16 @@ where
         }
     }
 
+    /// The image filed under `path_hash`, with its slot. `None` when the
+    /// book has no such image. Err only when the card fails.
+    pub fn find(&self, path_hash: u64) -> Result<Option<(u16, ImageEntry)>, CardFault> {
+        match find_image(&mut IndexFile(&self.file), &self.header, path_hash) {
+            Ok(found) => Ok(found),
+            Err(IndexError::Io) => Err(CardFault),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Stores an entry's state in one write.
     pub fn write_state(&self, slot: u16, entry: &ImageEntry) -> Result<(), CardFault> {
         write_image_state(&mut IndexFile(&self.file), &self.header, slot, entry)

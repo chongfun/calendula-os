@@ -26,10 +26,7 @@ use embedded_sdmmc::{
     Block, BlockCount, BlockDevice, BlockIdx, Directory, Mode, TimeSource, Timestamp, VolumeIdx,
     VolumeManager,
 };
-use proto::cache::{
-    BookV2SectionRecord, CoverCacheHeader, CACHE_COVER_FILE, COVER_BYTES, COVER_HEIGHT,
-    COVER_STRIDE, COVER_WIDTH,
-};
+use proto::cache::{BookV2SectionRecord, CACHE_COVER_FILE};
 use proto::source::CachedSourceDigest;
 use proto::text::{TextAlign, TextRole};
 use reader_cache::files::CacheLoadResult;
@@ -638,8 +635,8 @@ fn write_stray_file(root: &Dir<'_>, name: &str) {
     });
 }
 
-/// Lay down a valid COVER.BIN for the book, as the host preview tool does.
-/// The firmware neither writes nor reads one. It only clears it with the book.
+/// Lay down a whole COVER.BIN for the book, as the idle cover pass does. A
+/// carry does not move one, and the book's cache clears it with the rest.
 fn write_cover(root: &Dir<'_>) {
     let dir = files::open_v2_book_dir(root, &OWNER).expect("book cache dir");
     let file = dir
@@ -648,18 +645,10 @@ fn write_cover(root: &Dir<'_>) {
             embedded_sdmmc::Mode::ReadWriteCreateOrTruncate,
         )
         .expect("create COVER.BIN");
-    let mut header = [0u8; proto::cache::COVER_HEADER_BYTES];
-    proto::cache::encode_cover_header(
-        CoverCacheHeader {
-            width: COVER_WIDTH as u16,
-            height: COVER_HEIGHT as u16,
-            stride: COVER_STRIDE as u16,
-        },
-        &mut header,
-    )
-    .expect("encode cover header");
-    file.write(&header).expect("write cover header");
-    file.write(&[0xA5u8; COVER_BYTES])
+    let (width, height) = proto::image::cover::COVER_BOX;
+    let record = proto::image::pack::PackRecord::new(7, width, height).expect("a cover size");
+    file.write(&record.encode()).expect("write cover header");
+    file.write(&vec![0xA5u8; record.rows_len() as usize])
         .expect("write cover bits");
     file.flush().expect("flush cover");
 }

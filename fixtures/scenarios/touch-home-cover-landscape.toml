@@ -1,0 +1,86 @@
+# Touch Home in landscape for a card book with a cover thumbnail: the cover
+# at the left and one column beside it for the title, progress and Continue.
+cover = "fixtures/images/cover.png"
+book_title = "The Left Hand of Darkness"
+book_author = "Ursula K. Le Guin"
+input_model = "touch-first"
+frontlight = true
+
+[[steps]]
+library = "Scanned"
+count = 3
+
+[[steps]]
+touch = "down"
+x = 80
+y = 768
+at_ms = 10
+
+[[steps]]
+touch = "up"
+x = 80
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 240
+y = 92
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 240
+y = 92
+advance_ms = 40
+
+[[steps]]
+library = "Loaded"
+book_id = 2
+pages = 12
+chapters = 4
+
+[[steps]]
+home_tap = true
+
+# Open Settings (400, 768) -> pick Landscape (row 6: 320, 492) -> footer Home.
+[[steps]]
+touch = "down"
+x = 400
+y = 768
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 768
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 320
+y = 492
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 320
+y = 492
+advance_ms = 40
+
+[[steps]]
+touch = "down"
+x = 400
+y = 476
+advance_ms = 60
+
+[[steps]]
+touch = "up"
+x = 400
+y = 476
+advance_ms = 40
+
+[expect]
+view = "Home"
+orientation = "landscape-bottom"
+book_id = 2
