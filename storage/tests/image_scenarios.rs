@@ -282,7 +282,7 @@ fn twin_name(target: u32, size: u32) -> String {
 fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
     // The two books have one size, and the second's name hashes as the first
     // will once it has moved. They then share the source hash and the byte
-    // size, which is all an index or a pack is checked by.
+    // size, the only two values the store checks on an index or a pack.
     let book = picture_book();
     let twin = picture_book_with_prefixes(
         PLATE_PNG,
