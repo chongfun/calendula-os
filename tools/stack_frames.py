@@ -24,16 +24,19 @@ Usage:
 
 A pre-dumped `objdump -d -t` listing is accepted in place of an ELF so an
 already-built binary can be checked without a toolchain. For Xtensa, the
-fail-closed unresolved-instruction gate covers Rust-mangled functions;
-unresolved unmangled vendor/SDK functions are reported separately because
-their binary/assembly prologues are not fully modelled. Resolved function
-frames from both groups are still checked against the same budget.
+fail-closed unresolved-instruction gate covers Rust-mangled functions, the
+unmangled entry point and the trap handlers; unresolved unmangled vendor/SDK
+functions are reported separately because their binary/assembly prologues are
+not fully modelled. Resolved function frames from both groups are still
+checked against the same budget.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
+import io
 import os
 import re
 import subprocess
@@ -530,17 +533,26 @@ def parse(disassembly: str, *, arch: str = "riscv") -> dict[str, int | None]:
     return frames
 
 
-# Unmangled Xtensa symbols belonging to Rust/runtime entry and trap handlers
-# that must fail closed just like Rust-mangled (`_R*`, `_ZN*`) functions.
+# The entry point and trap handlers that xtensa-lx-rt, esp-hal and esp-rtos export
+# without mangling. They fail closed like Rust-mangled (`_R*`, `_ZN*`) functions.
+# `main` checks that the ELF still has each one, so a rename upstream fails the
+# gate until this list follows it.
 XTENSA_FAIL_CLOSED_UNMANGLED: frozenset[str] = frozenset(
     {
-        "DefaultHandler",
-        "DoubleException",
-        "ExceptionHandler",
-        "UserException",
+        "EspDefaultHandler",
+        "__default_double_exception",
+        "__default_exception",
+        "__default_interrupt",
+        "__default_user_exception",
+        "__level_1_interrupt",
+        "__level_2_interrupt",
+        "__level_3_interrupt",
+        "__level_4_interrupt",
+        "__level_5_interrupt",
+        "__level_6_interrupt",
+        "__level_7_interrupt",
+        "__user_exception",
         "main",
-        "rust_begin_unwind",
-        "rust_panic",
     }
 )
 
@@ -653,13 +665,22 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
+        missing = sorted(XTENSA_FAIL_CLOSED_UNMANGLED - frames.keys())
+        if missing:
+            print(
+                f"error: not in the ELF as sized functions: {', '.join(missing)}\n"
+                "Update XTENSA_FAIL_CLOSED_UNMANGLED to the names the runtime uses now.",
+                file=sys.stderr,
+            )
+            return 2
 
     unresolved, warned = classify_unresolved(frames, args.arch)
     if warned:
         print(
             f"warning: {len(warned)} unmangled Xtensa functions have unresolvable stack "
             "adjustments (e.g. precompiled SDK); these are not fail-closed. "
-            "The gate remains strict for Rust-mangled functions.",
+            "The gate remains strict for Rust-mangled functions, the entry point "
+            "and trap handlers.",
             file=sys.stderr,
         )
         for name in warned[:5]:
@@ -1195,7 +1216,8 @@ SYMBOL TABLE:
             "_RNvCs1234_3foo3bar": None,
             "_ZN3foo3bar17h1234567890abcdefE": None,
             "main": None,
-            "rust_begin_unwind": None,
+            "__user_exception": None,
+            "__level_1_interrupt": None,
             "ppTask": None,
             "ppCalTkipMic": None,
             "resolved_fn": 64,
@@ -1207,10 +1229,38 @@ SYMBOL TABLE:
                 "_RNvCs1234_3foo3bar",
                 "_ZN3foo3bar17h1234567890abcdefE",
                 "main",
-                "rust_begin_unwind",
+                "__user_exception",
+                "__level_1_interrupt",
             ],
         )
         self.assertEqual(warned, ["ppTask"])
+
+    # A handler that upstream renames must fail the gate, not leave it.
+    def test_xtensa_main_requires_every_fail_closed_symbol(self) -> None:
+        def run_gate(names: list[str]) -> tuple[int, str]:
+            table, code = ["SYMBOL TABLE:"], []
+            for i, name in enumerate(names):
+                addr = 0x42000000 + 0x10 * i
+                table.append(f"{addr:08x} g     F .text\t00000003 {name}")
+                code.append(f"{addr:08x} <{name}>:\n{addr:08x}:\t004136 \tentry\ta1, 32\n")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "listing.txt")
+                with open(path, "w") as handle:
+                    handle.write("\n".join(table + code))
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["stack_frames.py", path, "--arch", "xtensa"]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    return main(), stderr.getvalue()
+
+        rust = [f"_RNvCs1234_3foo{i}" for i in range(100)]
+        handlers = sorted(XTENSA_FAIL_CLOSED_UNMANGLED)
+        self.assertEqual(run_gate(rust + handlers), (0, ""))
+        status, message = run_gate(rust + [n for n in handlers if n != "__user_exception"])
+        self.assertEqual(status, 2)
+        self.assertIn("not in the ELF as sized functions: __user_exception\n", message)
 
 
 if __name__ == "__main__":
