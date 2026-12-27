@@ -307,6 +307,85 @@ fn home_shows_the_cover_after_a_wake_before_the_book_is_opened() {
 }
 
 #[test]
+fn a_scan_that_moves_the_saved_books_row_keeps_its_cover() {
+    let card = Card::blank();
+    card.put("BOOKS/Shelf/Covered.epub", &book(Some(COVER_PNG)));
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Shelf");
+    device.choose(BOOK);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+    assert!(device.store.cover_settled(), "{:?}", device.log);
+    go_home(&mut device);
+    device.sleep();
+
+    let mut device = Device::wake(&card);
+    go_home(&mut device);
+    let row = device.store.active_index().expect("the saved book's row");
+
+    // A book in the folder above takes the row. The app still holds the
+    // saved book by the number it woke with.
+    card.put("BOOKS/Aardvark.epub", &support::epub("Aardvark", 2, 3));
+    device.send(app_core::StorageCommand::RefreshCatalog);
+    device.run_queued();
+    assert_ne!(device.store.active_index(), Some(row), "the row moved");
+
+    let request = go_home(&mut device);
+    let mut home = Framebuffer::new();
+    assert!(storage::views::render_home_with_cover(
+        &mut card.for_storage(),
+        &mut home,
+        request,
+        &device.store
+    ));
+    let mut plain_sleep = Framebuffer::new();
+    storage::views::render_sleep(&mut plain_sleep, request, &device.store);
+    let mut sleep = Framebuffer::new();
+    storage::views::render_sleep_from_card(
+        &mut card.for_storage(),
+        &mut sleep,
+        request,
+        &device.store,
+    );
+    assert_ne!(sleep.bytes(), plain_sleep.bytes(), "the sleep screen");
+}
+
+#[test]
+fn a_book_the_store_does_not_hold_is_placed_by_its_catalog_record() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    card.put("BOOKS/Other.epub", &support::epub("Other", 2, 7));
+    let mut device = read_until_idle(&card);
+    assert!(device.store.cover_settled(), "{:?}", device.log);
+    let covered = device.app.book_id;
+
+    // Open the other book, so the store holds that one and not the first.
+    go_home(&mut device);
+    device.open_library();
+    device.point_at("Other.epub");
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+    assert_ne!(device.app.book_id, covered);
+    let handle = app_core::ReaderSource::from_book_id(covered)
+        .sd_index()
+        .expect("a card book") as usize;
+    assert!(device.store.retained_reader_snapshot(handle).is_none());
+
+    let mut request = go_home(&mut device);
+    request.book_id = covered;
+    let mut home = Framebuffer::new();
+    assert!(storage::views::render_home_with_cover(
+        &mut card.for_storage(),
+        &mut home,
+        request,
+        &device.store
+    ));
+}
+
+#[test]
 fn a_book_without_a_cover_is_marked_once_and_shows_the_plain_frames() {
     for (name, bytes) in [
         ("no cover named", book(None)),
@@ -547,10 +626,10 @@ fn a_cover_whose_directory_another_book_holds_is_not_drawn() {
         storage::views::render_sleep_from_card(&mut card.for_storage(), &mut sleep, request, store);
         assert_eq!(sleep.bytes(), plain_sleep.bytes(), "{what}");
     };
-    // With the book loaded, its place comes from the store.
+    // The store holds the loaded book's place.
     draws_no_cover(&device, request, "loaded");
     device.sleep();
-    // After a wake, its place comes from the catalog record on the card.
+    // After a wake, the store holds the place of the book it restored.
     let mut device = Device::wake(&card);
     let request = go_home(&mut device);
     draws_no_cover(&device, request, "after a wake");

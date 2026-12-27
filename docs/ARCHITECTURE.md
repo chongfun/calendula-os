@@ -3023,8 +3023,10 @@ its header against the file's length, draws the frame with room for a cover of
 that size (`ui::app_render::cover_rect` is the one
 answer for where), and streams the rows through a 416-byte stack buffer into
 `Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM. The
-claim check needs the book's place: the loaded book's is in the store, and any
-other book's comes from its catalog record, one more read. When there is no
+claim check needs the book's place. The store keeps it for the book the app
+holds, loaded or restored at boot (`ReaderStore::retained_reader_snapshot`),
+and follows that book when a scan moves its row. Any other book's comes from
+its catalog record, one more read. When there is no
 thumbnail, the directory is another book's, a read fails, the Images setting hides pictures, or a
 wireless session has the card, the firmware draws the frame from RAM without a
 cover. Beside or under a cover, an author too long for the title's column ends

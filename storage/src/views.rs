@@ -95,14 +95,17 @@ where
             },
         )
     };
-    // The loaded book's place is in RAM. Any other book's is in its catalog
-    // record on the card.
-    if sd_library.loaded_book_identity(book_id) == Some(source) {
-        let book = sd_library.loaded_book_snapshot()?;
+    // The store keeps the place of the book the app holds, whatever row a
+    // scan has moved it to. A book it does not hold is read from its catalog
+    // record.
+    let handle = ReaderStore::selected_book_index(book_id)?;
+    let held = sd_library
+        .retained_reader_snapshot(handle)
+        .filter(|book| book.identity == source);
+    if let Some(book) = held {
         return open(book.root, book.path);
     }
-    let index = ReaderStore::selected_book_index(book_id)?;
-    let (at, path, _, _) = crate::book_build::record_location(root, index, source)?;
+    let (at, path, _, _) = crate::book_build::record_location(root, handle, source)?;
     open(at, path.as_str())
 }
 
