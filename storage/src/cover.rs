@@ -66,6 +66,28 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    // The reader refuses every read once a press is waiting, so the pass
+    // stops between card reads and not only when the inflater has output.
+    let pressed = Cell::new(false);
+    let stop = || {
+        if gives_way() {
+            pressed.set(true);
+        }
+        pressed.get()
+    };
+    let cover = cover_in_package(SdFileReadAt::new(file).stopping_when(&stop), scratch);
+    // A read the press refused looks like a card fault below this.
+    if pressed.get() {
+        return Err(CoverStop::Pressed);
+    }
+    cover
+}
+
+/// [`package_cover`] over an open archive.
+fn cover_in_package(
+    archive: impl proto::epub::ReadAt<Error = ()>,
+    scratch: &mut ReaderCacheScratch<'_>,
+) -> Result<Option<u64>, CoverStop> {
     // A failed read is a card fault. Any other error comes from the book.
     fn sort<V>(result: Result<V, EpubError>) -> Result<Option<V>, CoverStop> {
         match result {
@@ -74,9 +96,8 @@ where
             Err(_) => Ok(None),
         }
     }
-    let Some(mut zip) = sort(
-        ZipStream::new(SdFileReadAt::new(file), &mut scratch.tail[..]).map_err(EpubError::from),
-    )?
+    let Some(mut zip) =
+        sort(ZipStream::new(archive, &mut scratch.tail[..]).map_err(EpubError::from))?
     else {
         return Ok(None);
     };
@@ -97,7 +118,6 @@ where
     let Some(entry) = sort(entry.map_err(EpubError::from))? else {
         return Ok(None);
     };
-    let pressed = Cell::new(false);
     let package = {
         let zip = &mut zip;
         let compressed = &mut scratch.compressed[..];
@@ -106,10 +126,6 @@ where
         proto::epub::parse_opf_streamed(
             |feed| {
                 zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk: &[u8]| {
-                    if gives_way() {
-                        pressed.set(true);
-                        return Err(ZipError::Inflate);
-                    }
                     feed(chunk).map_err(|_| ZipError::Inflate)
                 })
                 .map_err(EpubError::from)
@@ -121,9 +137,6 @@ where
             opf_path.as_str(),
         )
     };
-    if pressed.get() {
-        return Err(CoverStop::Pressed);
-    }
     let Some(package) = sort(package)? else {
         return Ok(None);
     };

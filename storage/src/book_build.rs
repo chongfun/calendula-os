@@ -3121,6 +3121,7 @@ where
         stylesheet_read_ops: 0,
         stylesheet_read_bytes: 0,
         read_budget_exceeded: false,
+        stop: None,
     };
     let zip = ZipStream::new(reader, scratch.tail)?;
     slog!(
@@ -5038,6 +5039,9 @@ pub(crate) struct SdFileReadAt<
     stylesheet_read_ops: u32,
     stylesheet_read_bytes: u32,
     read_budget_exceeded: bool,
+    /// Asked before each read. True refuses the read, for a caller that
+    /// gives way to a press.
+    stop: Option<&'a dyn Fn() -> bool>,
 }
 
 struct ReadBudgetSnapshot {
@@ -5066,7 +5070,16 @@ where
             stylesheet_read_ops: 0,
             stylesheet_read_bytes: 0,
             read_budget_exceeded: false,
+            stop: None,
         }
+    }
+
+    /// This reader, refusing every read once `stop` answers true. The
+    /// refusal reads as a failed read, so the caller keeps its own note of
+    /// why it stopped.
+    pub(crate) fn stopping_when(mut self, stop: &'a dyn Fn() -> bool) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     fn snapshot_read_budget(&self) -> ReadBudgetSnapshot {
@@ -5171,6 +5184,9 @@ where
     }
 
     fn read_at(&mut self, offset: u32, out: &mut [u8]) -> Result<usize, Self::Error> {
+        if self.stop.is_some_and(|stop| stop()) {
+            return Err(());
+        }
         if self.read_ops >= self.max_read_ops || self.read_bytes >= self.max_read_bytes {
             self.read_budget_exceeded = true;
             slog!(

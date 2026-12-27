@@ -450,6 +450,7 @@ fn a_press_during_the_decode_leaves_no_file_and_the_next_pass_makes_it() {
     let made = card.read(&path).expect("the cover file");
 
     let mut cancelled = 0;
+    let mut finished = false;
     for presses_after in 0..2000u32 {
         drop_cover(&card, &path);
         let asked = Cell::new(0u32);
@@ -464,6 +465,7 @@ fn a_press_during_the_decode_leaves_no_file_and_the_next_pass_makes_it() {
                 Some(&made),
                 "after {presses_after}"
             );
+            finished = true;
             break;
         }
         assert_eq!(
@@ -477,8 +479,21 @@ fn a_press_during_the_decode_leaves_no_file_and_the_next_pass_makes_it() {
             "after {presses_after}: nothing kept"
         );
         cancelled += 1;
+
+        // The next pass, with nobody pressing, makes the whole file.
+        assert_eq!(
+            cover_pass(&mut device, &|| false),
+            Some(CoverOutcome::Made),
+            "after {presses_after}"
+        );
+        assert_eq!(
+            card.read(&path).as_ref(),
+            Some(&made),
+            "after {presses_after}"
+        );
     }
     assert!(cancelled > 0, "some press landed inside the pass");
+    assert!(finished, "the sweep ran out before a pass went unpressed");
     let spool = path.replace(COVER_FILE, proto::image::pack::SPOOL_FILE);
     assert_eq!(card.read(&spool), None, "no spool left behind");
 }
@@ -524,6 +539,7 @@ fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
     let made = card.read(&path).expect("the cover file");
 
     let mut faults = 0;
+    let mut finished = false;
     for refusal in 0..2000 {
         drop_cover(&card, &path);
         card.disk.refuse_read_in(Some(refusal));
@@ -532,6 +548,8 @@ fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
         card.disk.refuse_read_in(None);
         if !fired {
             assert_eq!(outcome, Some(CoverOutcome::Made));
+            assert_eq!(card.read(&path).as_ref(), Some(&made));
+            finished = true;
             break;
         }
         match card.read(&path) {
@@ -543,6 +561,10 @@ fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
         faults += 1;
     }
     assert!(faults > 0, "some refused read landed inside the pass");
+    assert!(
+        finished,
+        "the sweep ran out before a pass read without a fault"
+    );
 }
 
 #[test]
