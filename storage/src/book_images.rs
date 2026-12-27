@@ -14,9 +14,10 @@
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use proto::epub::{EpubZipOps, OwnedZipEntry, ZipError, ZipInflateScratch};
 use proto::image::index::{
-    find_image, open_image_index, read_image, scan_images, write_image_state, BuildStep,
-    DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader, ImagePlace, ImageProbe,
-    ImageProber, IndexError, ProbeStatus, IMAGE_ENTRIES_AT, IMAGE_INDEX_FILE,
+    find_image, open_image_index, read_image, scan_images, search_image, write_image_state,
+    BuildStep, DecodeState, ImageEntry, ImageIndexBuilder, ImageIndexHeader, ImagePlace,
+    ImageProbe, ImageProber, ImageSearch, IndexError, ProbeStatus, IMAGE_ENTRIES_AT,
+    IMAGE_INDEX_FILE,
 };
 use proto::image::pack::{pack_file, SPOOL_FILE};
 use proto::image::paragraph::{ImageLookup, Lookup};
@@ -127,6 +128,17 @@ where
             Ok(found) => Ok(found),
             Err(IndexError::Io) => Err(CardFault),
             Err(_) => Ok(None),
+        }
+    }
+
+    /// Searches for the image filed under `path_hash`, saying when the
+    /// index cannot answer: a damaged entry cut the search short, or the
+    /// fan-out does not hold together. Err only when the card fails.
+    pub fn search(&self, path_hash: u64) -> Result<ImageSearch, CardFault> {
+        match search_image(&mut IndexFile(&self.file), &self.header, path_hash) {
+            Ok(found) => Ok(found),
+            Err(IndexError::Io) => Err(CardFault),
+            Err(_) => Ok(ImageSearch::Damaged),
         }
     }
 

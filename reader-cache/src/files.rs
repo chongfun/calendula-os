@@ -6064,7 +6064,8 @@ where
 /// [`open_v2_book_dir`] for a caller that acts on a miss: `Ok(None)` is a
 /// directory that is not there or not this book's, and `Err` a card that
 /// would not say.
-fn open_v2_book_dir_checked<
+#[allow(clippy::result_unit_err)] // Nothing to report but failure: the card gives no distinguishable reason and every caller only branches on success.
+pub fn open_v2_book_dir_checked<
     'v,
     D,
     T,

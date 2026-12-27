@@ -45,10 +45,10 @@ use proto::epub::{
     entry_payload_at, inflate_to_sink, read_payload_at, OwnedZipEntry, ReadAt, ZipError,
     ZipInflateScratch,
 };
-use proto::image::cover::{fit_cover, COVER_FILE};
+use proto::image::cover::{cover_identity, fit_cover, COVER_FILE};
 use proto::image::dither::Ditherer;
 use proto::image::index::{
-    DecodeState, DecodeStatus, ImageEntry, ImageFormat, ImagePlace, ProbeStatus,
+    DecodeState, DecodeStatus, ImageEntry, ImageFormat, ImagePlace, ImageSearch, ProbeStatus,
 };
 use proto::image::jpeg::{decode_from_reader, JpegDecodeQuality, JpegError};
 pub use proto::image::pack::SPOOL_FILE;
@@ -165,20 +165,24 @@ pub enum CoverOutcome {
     Cancelled,
     /// A card fault. Nothing is kept, and it is tried again later.
     Retry,
+    /// Nothing says whether the book has a cover: its cache directory is
+    /// another book's, or its image index cannot answer. Nothing is kept,
+    /// and the next time the book is loaded asks again.
+    Unknown,
 }
 
 impl CoverOutcome {
     /// Its name in bench lines, cut out of one string as
     /// [`DecodeOutcome::label`] is.
     pub fn label(self) -> &'static str {
-        const NAMES: &str = "made      none      cancelled retry     ";
+        const NAMES: &str = "made      none      cancelled retry     unknown   ";
         let at = self as usize * 10;
         NAMES.get(at..at + 10).map_or("", str::trim_end)
     }
 
-    /// Whether the cover file now needs nothing more.
+    /// Whether the pass has nothing more to do while this book is loaded.
     pub fn settled(self) -> bool {
-        matches!(self, Self::Made | Self::NoCover)
+        matches!(self, Self::Made | Self::NoCover | Self::Unknown)
     }
 }
 
@@ -761,22 +765,28 @@ where
         }
     }
 
-    /// Makes the cover file from the image filed under `cover`: its thumbnail,
-    /// or the no-cover mark when the index or the decoders do not have it.
-    /// A press or a card fault leaves no file.
+    /// Makes the cover file of the book `source` from the image filed under
+    /// `cover`: its thumbnail, or the no-cover mark when the book has no such
+    /// image or the decoders do not take it. An index that cannot answer and
+    /// an image not probed yet prove neither, and write nothing.
     pub fn make_cover(
         &mut self,
         cover: Option<u64>,
+        source: (u32, u32),
         scratch: &mut ImageScratch<'_>,
         gives_way: &dyn Fn() -> bool,
     ) -> CoverOutcome {
         let started = (self.now_ms)();
-        let found = match cover.map(|hash| self.images.find(hash)) {
-            Some(Ok(found)) => found,
+        let found = match cover.map(|hash| self.images.search(hash)) {
+            Some(Ok(ImageSearch::Found(_, entry))) => Some(entry),
+            Some(Ok(ImageSearch::Absent)) | None => None,
+            Some(Ok(ImageSearch::Damaged)) => return CoverOutcome::Unknown,
             Some(Err(CardFault)) => return CoverOutcome::Retry,
-            None => None,
         };
-        let target = found.and_then(|(_, entry)| {
+        if found.is_some_and(|entry| entry.probe == ProbeStatus::Unprobed) {
+            return CoverOutcome::Unknown;
+        }
+        let target = found.and_then(|entry| {
             let (width, height) = (entry.probe == ProbeStatus::Supported)
                 .then(|| fit_cover(entry.width, entry.height))
                 .flatten()?;
@@ -784,13 +794,14 @@ where
         });
         let mut times = DecodeTimes::default();
         let outcome = match target {
-            None => self.mark_no_cover(),
+            None => self.mark_no_cover(source),
             Some((entry, record)) => {
-                match self.write_cover(&entry, record, scratch, gives_way, &mut times) {
+                match self.write_cover(&entry, record, source, scratch, gives_way, &mut times) {
                     Ok(()) => CoverOutcome::Made,
-                    Err(Fault::Content) => self.mark_no_cover(),
+                    Err(Fault::Content) => self.mark_no_cover(source),
                     Err(fault) => {
-                        // What was written is not a whole thumbnail.
+                        // What was written is not a whole thumbnail. A file
+                        // the card will not remove reads as not made.
                         let _ = upload_store::remove_file_reclaiming_clusters(self.dir, COVER_FILE);
                         if fault == Fault::Cancelled {
                             CoverOutcome::Cancelled
@@ -819,12 +830,14 @@ where
         outcome
     }
 
-    /// Decodes `entry` at `record`'s size into a cover file begun afresh.
+    /// Decodes `entry` at `record`'s size into a cover file begun afresh for
+    /// the book `source`.
     #[inline(never)]
     fn write_cover(
         &mut self,
         entry: &ImageEntry,
         record: PackRecord,
+        source: (u32, u32),
         scratch: &mut ImageScratch<'_>,
         gives_way: &dyn Fn() -> bool,
         times: &mut DecodeTimes,
@@ -837,6 +850,7 @@ where
             .dir
             .open_file_in_dir(COVER_FILE, Mode::ReadWriteCreateOrTruncate)
             .map_err(|_| Fault::Io)?;
+        file.write(&cover_identity(source)).map_err(|_| Fault::Io)?;
         decode_entry(
             archive,
             self.dir,
@@ -851,8 +865,8 @@ where
         file.flush().map_err(|_| Fault::Io)
     }
 
-    fn mark_no_cover(&self) -> CoverOutcome {
-        if crate::cover::mark_no_cover(self.dir) {
+    fn mark_no_cover(&self, source: (u32, u32)) -> CoverOutcome {
+        if crate::cover::mark_no_cover(self.dir, source) {
             CoverOutcome::NoCover
         } else {
             CoverOutcome::Retry

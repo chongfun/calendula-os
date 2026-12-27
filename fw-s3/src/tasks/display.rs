@@ -449,6 +449,7 @@ pub async fn run(
                     && refresh_planner.last_request().is_some();
 
                 let layout_start = Instant::now();
+                let mut shows_cover = false;
                 if !render_reader_from_card(
                     &mut media,
                     fb,
@@ -464,15 +465,15 @@ pub async fn run(
                 ) {
                     // Home with the book's cover reads its thumbnail from
                     // the card, which a wireless session has to itself.
-                    if sync_session.active()
-                        || !storage::views::render_home_with_cover_and_hit_map(
+                    shows_cover = !sync_session.active()
+                        && storage::views::render_home_with_cover_and_hit_map(
                             &mut media.card(),
                             fb,
                             request,
                             sd_library,
                             hit_map,
-                        )
-                    {
+                        );
+                    if !shows_cover {
                         crate::views::render_with_hit_map(fb, request, sd_library, hit_map);
                     }
                     if !sync_session.active()
@@ -489,6 +490,9 @@ pub async fn run(
                     }
                 }
                 let layout_ms = layout_start.elapsed().as_millis();
+                // A cover is a picture too, drawn from the card.
+                let shows_images = shows_images || shows_cover;
+                let shows_pictures = shows_pictures || shows_cover;
 
                 if !refresh_planner.screen_on() && refresh_planner.last_request().is_none() {
                     esp_println::println!("s3-display: wake init start");
@@ -522,7 +526,11 @@ pub async fn run(
                 }
                 // Wake now takes FastClean or Full, neither of which needs
                 // the old frame prestaged in controller RAM.
-                let mode = refresh_planner.mode_for_frame(request, shows_pictures);
+                let mode = if shows_cover {
+                    refresh_planner.mode_for_cover_frame(request)
+                } else {
+                    refresh_planner.mode_for_frame(request, shows_pictures)
+                };
                 let mode = if fb.gray_plane().is_some() {
                     refresh_planner.mode_for_gray(mode)
                 } else {
@@ -1551,7 +1559,8 @@ fn hold_woken_sleep_frame(
     refresh_planner: &mut RefreshPlanner,
 ) {
     let start = Instant::now();
-    // With the cover, as the sleep path drew it.
+    // Redraw the sleep screen with its cover, to match the frame the sleep
+    // path drew.
     storage::views::render_sleep_from_card(&mut media.card(), prev_fb, request, library);
     let held = crate::sleep_marker::matches(screen, prev_fb);
     if held {

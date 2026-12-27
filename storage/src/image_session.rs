@@ -23,6 +23,7 @@ use crate::image_decode::{
 use embassy_time::Instant;
 use embedded_sdmmc::Mode;
 use proto::image::cover::CoverFile;
+use reader_cache::files::open_v2_book_dir_checked;
 use reader_cache::store::ReaderStore;
 
 /// The most one idle pass spends in its session, so a page turn waits for
@@ -206,9 +207,9 @@ pub fn decode_images_while_idle(
 }
 
 /// Makes the loaded book's cover file while the reader is idle, in an SD
-/// session of its own: the thumbnail of the image the package names as the
-/// cover, or the mark that the book has none. `None` when there was nothing
-/// to make or the book could not be reached. Gives way to a press.
+/// session of its own: the thumbnail of the image its package names, or the
+/// mark that it has none. Writes only in a cache directory whose claim names
+/// the book. `None` when the book could not be reached. Gives way to a press.
 #[inline(never)]
 pub fn make_cover_while_idle(
     card: &mut impl Card,
@@ -227,8 +228,19 @@ pub fn make_cover_while_idle(
             let entry = store.catalog_entry(index)?;
             let source = (entry.source_hash, entry.byte_size);
             let (at, path) = book_locator(store, index)?;
-            let dir = book_cache_dir(root, store.cache_key())?;
-            match cover_on_card(&dir) {
+            // Named after the identity, as the frame that draws it names it.
+            let key = proto::cache::cache_key_from(source.0);
+            let owner = proto::cache::CacheOwner {
+                key: key.as_str(),
+                root: at,
+                locator: path.as_str(),
+            };
+            let dir = match open_v2_book_dir_checked(root, &owner) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => return Some(CoverOutcome::Unknown),
+                Err(()) => return Some(CoverOutcome::Retry),
+            };
+            match cover_on_card(&dir, source) {
                 // Made in an earlier session.
                 Ok(Some(CoverFile::Picture(_))) => return Some(CoverOutcome::Made),
                 Ok(Some(CoverFile::None)) => return Some(CoverOutcome::NoCover),
@@ -236,7 +248,7 @@ pub fn make_cover_while_idle(
                 Err(_) => return Some(CoverOutcome::Retry),
             }
             if !store.book_has_images() {
-                return Some(if mark_no_cover(&dir) {
+                return Some(if mark_no_cover(&dir, source) {
                     CoverOutcome::NoCover
                 } else {
                     CoverOutcome::Retry
@@ -257,7 +269,7 @@ pub fn make_cover_while_idle(
                 let (mut parts, _) = scratch.image_parts();
                 let mut session =
                     ImageSession::new(&dir, images, open_archive, store.portrait(), now_ms);
-                Some(session.make_cover(cover, &mut parts, gives_way))
+                Some(session.make_cover(cover, source, &mut parts, gives_way))
             })
             .ok()
             .flatten()

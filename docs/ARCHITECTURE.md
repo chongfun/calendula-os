@@ -2968,41 +2968,68 @@ the goldens and `display/tests/glyph_tables.rs` in the same commit.
 
 Home and the sleep screen show the book's cover beside or above its title, on
 every board. The cover is a thumbnail in the book's cache directory,
-`COVER.BIN` (`proto::image::cover`), in one of three states. A file that is
-exactly one pack record (the 16-byte `X4PK` header and 1 bpp rows, as in the
-image packs) is the thumbnail, fitted inside a 208x312 box and never enlarged.
-One size serves every board and hold, since `Framebuffer::blit` turns the rows.
-A file that is exactly the 16-byte `NO_COVER` mark says the book has no cover
-to show: the package names none, the index does not hold it, the decoders do
+`COVER.BIN` (`proto::image::cover`). The file opens with its book's identity,
+the source hash and the byte size, in 8 bytes. A cache directory's name is 28
+bits of the source hash, so two books can share one, and the identity says
+whose cover a file is. What follows the identity puts the file in one of three
+states. Exactly one pack record (the 16-byte `X4PK` header and 1 bpp rows, as
+in the image packs) is the thumbnail, fitted inside a 208x312 box and never
+enlarged. One size serves every board and hold, since `Framebuffer::blit`
+turns the rows. Exactly the 16-byte `NO_COVER` mark says the book has no cover
+to show: the package names none, the book has no such image, the decoders do
 not take it, or it is under 48 pixels on a side. Any other file, or none, means
-the cover has not been made, so a file an older tool wrote is made again.
+the cover has not been made. That includes another book's file and a file an
+older tool wrote, and the cover pass makes both again.
 
 The storage task makes the file once per book, in an idle image pass of its
 own (`image_session::make_cover_while_idle`, `IdleImageStep::Cover`): after
 the window pass and once the text is laid out, before the rest of the book's
-pictures. The pass reads the container and the package through the EPUB
-scratch to learn which image the package names (`cover_href`: the
-`cover-image` item, else an image whose id or path says cover), finds it in
-the image index by path hash, and decodes it with the code the packs use
-(`image_decode::decode_entry`) straight into `COVER.BIN`. A press cancels it
-and a card fault stops it; both leave no file, and the pass runs again at the
-next idle moment or the next thing the reader does. Because the pass needs
-only the index, it works for a book whose cache an earlier build made, and
-making covers needed no cache version change. It runs only while the Images
-setting shows pictures. The store's `cover_settled` flag keeps a settled book
-from opening the session again until another book loads.
+pictures. The pass opens the cache directory only when its claim names the
+book (`reader_cache::files::open_v2_book_dir_checked`), so a book that shares
+a directory's name with the book that holds it writes nothing there. It reads
+the container and the package through the EPUB scratch to learn which image
+the package names (`cover_href`: the `cover-image` item, else an image whose
+id or path says cover), finds it in the image index by path hash, and decodes
+it with the code the packs use (`image_decode::decode_entry`) straight into
+`COVER.BIN`. Because the pass needs only the index, it works for a book whose
+cache an earlier build made. It runs only while the Images setting shows
+pictures.
+
+A press cancels the pass, and it runs again in the next idle slice. A card
+fault stops it, and it waits for the next storage command, which clears
+`IdleImageWork::cover_stuck`. Both remove what they wrote. If the card refuses
+the removal too, a file cut short stays: it reads as not made, and the next
+pass writes over it. The pass writes the `NO_COVER` mark only on proof. An
+index search that a damaged entry cut short proves nothing, and neither does
+an image not probed yet, so the pass writes nothing then
+(`CoverOutcome::Unknown`) and asks again the next time the book is loaded. It
+does the same for a directory another book holds. The store's `cover_settled`
+flag keeps a settled book from opening the session again until another book
+loads, or a scan finds the open book moved (`ReaderStore::follow_move`, which
+also points the store's cache key at the directory the move carried the
+image index and packs to).
 
 Home and the sleep screen read the thumbnail from the card each time they are
 drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`): one
-SD session opens the file by the book's source hash, checks its header against
-the file's length, draws the frame with room for a cover of that size
-(`ui::app_render::cover_rect` is the one answer for where), and streams the
-rows through a 416-byte stack buffer into `Framebuffer::blit`. Nothing is
-decoded and no cover pixels stay in RAM. When there is no thumbnail, a read
-fails, the Images setting hides pictures, or a wireless session has the card,
-the frame is drawn from RAM as before. The wake path draws the sleep plate the
-same way before it compares the frame with the sleep marker's digest, so a
-plate with a cover is still recognized.
+SD session opens the file by the book's source hash, checks its identity
+against the book and its header against the file's length, draws the frame
+with room for a cover of that size (`ui::app_render::cover_rect` is the one
+answer for where), and streams the rows through a 416-byte stack buffer into
+`Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM. When
+there is no thumbnail, a read fails, the Images setting hides pictures, or a
+wireless session has the card, the firmware draws the frame from RAM without a
+cover. Beside or under a cover, an author too long for the title's column ends
+in an ellipsis. The wake path draws the sleep screen the same way before it
+compares the frame with the sleep marker's digest, so a sleep screen with a
+cover is still recognized.
+
+A dithered cover is a picture to the refresh planner, as an image block on a
+page is (see Pictures). The frame that brings the cover onto the glass takes
+the full refresh (`RefreshPlanner::mode_for_cover_frame`), and the display
+tasks count it as a frame that shows images, which keeps the X4's quick turn
+away from it. A Home that repaints over the cover it already shows, as when
+the selection moves, changes none of the cover's pixels and keeps the mode it
+would take without one.
 
 ### Gray faces
 

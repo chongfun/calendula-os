@@ -109,7 +109,7 @@ impl Cover {
     }
 
     /// Where a card book's frame shows the cover, by the firmware's rule:
-    /// Home or the sleep plate, while the Images setting shows pictures.
+    /// Home or the sleep screen, while the Images setting shows pictures.
     fn place(&self, request: app_core::RenderRequest, sleep: bool) -> Option<display::Rect> {
         if request.image_mode != app_core::ImageMode::Display {
             return None;

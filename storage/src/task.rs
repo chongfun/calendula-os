@@ -728,8 +728,9 @@ impl StorageTask {
                 let made = image_session::make_cover_while_idle(
                     card, sd_library, index, scratch, &gives_way,
                 );
-                // Unreached, or a card fault: not again until the reader
-                // does something. A press tries again by itself.
+                // After a card fault or a book it could not reach, the cover
+                // pass waits for the reader's next action. A pass a press
+                // stopped runs again by itself.
                 if !matches!(made, Some(outcome) if outcome.settled())
                     && made != Some(CoverOutcome::Cancelled)
                 {

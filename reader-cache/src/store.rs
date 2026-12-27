@@ -2349,6 +2349,10 @@ impl ReaderStore {
             self.loaded_root = Some(root);
             self.loaded_path.clear();
             let _ = self.loaded_path.push_str(locator);
+            // The cache directory is named after the identity. The move
+            // carries the image index and packs there, and not the cover.
+            self.cache_key = proto::cache::cache_key_from(now.0);
+            self.cover_settled = false;
         }
     }
 
@@ -4476,6 +4480,46 @@ mod tests {
         assert_eq!(snapshot.identity, (0x0bad_cafe, loaded.1));
         assert_eq!(snapshot.path, "Moved Again.epub");
         assert_eq!(snapshot.root, proto::library_path::BookRoot::CardRoot);
+    }
+
+    #[test]
+    fn a_loaded_books_move_renames_its_cache_and_owes_a_cover() {
+        let mut store = ReaderStore::new();
+        store.set_active_entry(
+            0,
+            "Dune.epub",
+            Some(proto::library_path::BookRoot::Library),
+            "Dune.epub",
+            734_003,
+            0x0123_4567,
+            None,
+            None,
+        );
+        store.set_cache_key(proto::cache::cache_key_from(0x0123_4567).as_str());
+        store.begin_book_load();
+        store.finish_book_load(0, 0, BookLoadStatus::Ready);
+        store.note_cover_settled();
+        let loaded = store.loaded_book_snapshot().expect("loaded").identity;
+
+        // Another book's move changes nothing here.
+        store.follow_move(
+            (0x1234_5678, 99),
+            (0x8765_4321, 99),
+            proto::library_path::BookRoot::Library,
+            "Elsewhere.epub",
+        );
+        assert_eq!(store.cache_key(), "E1234567");
+        assert!(store.cover_settled());
+
+        // The cover is not carried, so the new directory has none yet.
+        store.follow_move(
+            loaded,
+            (0x0bad_cafe, loaded.1),
+            proto::library_path::BookRoot::Library,
+            "Shelf/Dune.epub",
+        );
+        assert_eq!(store.cache_key(), "EBADCAFE");
+        assert!(!store.cover_settled());
     }
 
     #[test]

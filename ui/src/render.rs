@@ -81,8 +81,8 @@ pub(crate) struct ShellLayout {
     /// portrait, so vertical furniture (footer, key rail) hangs off this
     /// rather than the panel HEIGHT constant.
     pub(crate) frame_height: i16,
-    content_x: i16,
-    content_right: i16,
+    pub(crate) content_x: i16,
+    pub(crate) content_right: i16,
     colophon_right: i16,
     heading_cx: i16,
 }
@@ -491,16 +491,17 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
             draw_text(fb, title_font, "...", end, y, false);
         }
     }
-    if !shell.active_book.author.is_empty() {
-        ls_caps(
-            fb,
-            literata_small(FontStyle::Regular),
-            shell.active_book.author,
-            text_x,
-            title_y + 42,
-            3,
-        );
-    }
+    // With a cover, a long author ends inside the column.
+    let author_w = if cover.is_some() { text_w } else { i16::MAX };
+    ls_caps_fitted(
+        fb,
+        literata_small(FontStyle::Regular),
+        shell.active_book.author,
+        text_x,
+        title_y + 42,
+        author_w,
+        3,
+    );
 
     let permille = book_progress_permille(
         shell.page,
@@ -3351,6 +3352,62 @@ pub(crate) fn ls_width(font: &BitmapFont, text: &str, extra: i16) -> i16 {
         count += 1;
     }
     width + (count - 1).max(0) * extra
+}
+
+/// What [`ls_caps_fitted`] draws of `text` inside `max_w`: a prefix, whether
+/// an ellipsis follows it, and the width of the two together.
+fn ls_fit<'a>(font: &BitmapFont, text: &'a str, max_w: i16, extra: i16) -> (&'a str, bool, i16) {
+    if max_w <= 0 || text.is_empty() {
+        return ("", false, 0);
+    }
+    let whole = ls_width(font, text, extra);
+    if whole <= max_w {
+        return (text, false, whole);
+    }
+    let ellipsis_w = ls_width(font, "...", extra);
+    let mut end = text.len();
+    while end > 0 {
+        if text.is_char_boundary(end) {
+            let width = ls_width(font, &text[..end], extra) + extra + ellipsis_w;
+            if width <= max_w {
+                return (&text[..end], true, width);
+            }
+        }
+        end -= 1;
+    }
+    if ellipsis_w <= max_w {
+        ("", true, ellipsis_w)
+    } else {
+        ("", false, 0)
+    }
+}
+
+/// [`ls_caps`] kept inside `max_w`: a label too long for it ends in an
+/// ellipsis.
+pub(crate) fn ls_caps_fitted(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    text: &str,
+    x: i16,
+    baseline: i16,
+    max_w: i16,
+    extra: i16,
+) {
+    let (shown, cut, _) = ls_fit(font, text, max_w, extra);
+    ls_caps(fb, font, shown, x, baseline, extra);
+    if cut {
+        let at = if shown.is_empty() {
+            x
+        } else {
+            x + ls_width(font, shown, extra) + extra
+        };
+        ls_caps(fb, font, "...", at, baseline, extra);
+    }
+}
+
+/// The width [`ls_caps_fitted`] draws `text` at inside `max_w`.
+pub(crate) fn ls_fitted_width(font: &BitmapFont, text: &str, max_w: i16, extra: i16) -> i16 {
+    ls_fit(font, text, max_w, extra).2
 }
 
 /// Name, dot leaders, italic value right-aligned: the index pattern

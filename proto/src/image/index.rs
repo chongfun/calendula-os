@@ -664,17 +664,27 @@ pub fn restamp_image_index(io: &mut impl IndexIo, key: &ImageIndexKey) -> Result
     Ok(true)
 }
 
-/// Finds the image filed under `path_hash`: its slot (what an image token
-/// names) and its entry, or `None` when the book has no such image, or when
-/// an entry the search reads fails its check, since the search cannot be
-/// trusted past it.
-pub fn find_image(
+/// What a search for an image's entry found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSearch {
+    /// The image's slot (what an image token names) and its entry.
+    Found(u16, ImageEntry),
+    /// The book has no such image.
+    Absent,
+    /// An entry the search read fails its check, so the search cannot be
+    /// trusted past it and says nothing about the image.
+    Damaged,
+}
+
+/// Searches for the image filed under `path_hash`, telling an image the
+/// book does not have from a search a damaged entry cut short.
+pub fn search_image(
     io: &mut impl IndexIo,
     header: &ImageIndexHeader,
     path_hash: u64,
-) -> Result<Option<(u16, ImageEntry)>, IndexError> {
+) -> Result<ImageSearch, IndexError> {
     if header.entry_count == 0 {
-        return Ok(None);
+        return Ok(ImageSearch::Absent);
     }
     let bucket = (path_hash >> 56) as u32;
     let mut entry = [0u8; IMAGE_ENTRY_BYTES];
@@ -688,18 +698,33 @@ pub fn find_image(
         let middle = low + (high - low) / 2;
         read(io, entry_at(middle), &mut entry)?;
         let Some(found) = decode_entry(&entry) else {
-            return Ok(None);
+            return Ok(ImageSearch::Damaged);
         };
         if found.path_hash >> 56 != u64::from(bucket) {
-            return Ok(None);
+            return Ok(ImageSearch::Damaged);
         }
         match found.path_hash.cmp(&path_hash) {
             core::cmp::Ordering::Less => low = middle + 1,
             core::cmp::Ordering::Greater => high = middle,
-            core::cmp::Ordering::Equal => return Ok(Some((middle, found))),
+            core::cmp::Ordering::Equal => return Ok(ImageSearch::Found(middle, found)),
         }
     }
-    Ok(None)
+    Ok(ImageSearch::Absent)
+}
+
+/// Finds the image filed under `path_hash`: its slot (what an image token
+/// names) and its entry, or `None` when the book has no such image, or when
+/// an entry the search reads fails its check, since the search cannot be
+/// trusted past it.
+pub fn find_image(
+    io: &mut impl IndexIo,
+    header: &ImageIndexHeader,
+    path_hash: u64,
+) -> Result<Option<(u16, ImageEntry)>, IndexError> {
+    Ok(match search_image(io, header, path_hash)? {
+        ImageSearch::Found(slot, entry) => Some((slot, entry)),
+        ImageSearch::Absent | ImageSearch::Damaged => None,
+    })
 }
 
 /// The entry in `slot`, as an image token names it, or `None` when the
@@ -1576,6 +1601,13 @@ mod tests {
                 };
                 file.bytes[at + byte] ^= flip;
                 assert_eq!(slot_of(&mut file, target), None, "byte {byte}");
+                // The search says it was cut short, not that the book has
+                // no such image.
+                assert_eq!(
+                    search_image(&mut file, &header, path_hash(target)),
+                    Ok(ImageSearch::Damaged),
+                    "byte {byte}"
+                );
                 assert_eq!(
                     read_image(&mut file, &header, slot),
                     Ok(None),
@@ -1610,6 +1642,14 @@ mod tests {
             .copy_within(other_at..other_at + IMAGE_ENTRY_BYTES, at);
         assert_eq!(read_image(&mut moved, &header, slot), Ok(None));
         assert_eq!(slot_of(&mut moved, target), None);
+        assert_eq!(
+            search_image(&mut moved, &header, path_hash(target)),
+            Ok(ImageSearch::Damaged)
+        );
+        assert_eq!(
+            search_image(&mut good, &header, path_hash("OEBPS/missing.png")),
+            Ok(ImageSearch::Absent)
+        );
 
         // Out-of-range state: the entry is found, unprobed and undecoded.
         let mut entry = read_image(&mut good, &header, slot).unwrap().unwrap();

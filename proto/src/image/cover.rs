@@ -1,15 +1,19 @@
 //! A book's cover thumbnail on the card: `COVER.BIN` in its cache directory.
 //!
-//! The file holds one of two things. A book with a cover the decoders take
-//! has one pack record ([`super::pack`]): the 16-byte header, then the
-//! thumbnail's rows, 1 bit per pixel. A book with no such cover has the
-//! 16-byte [`NO_COVER`] mark, so nobody looks for one again.
+//! The file opens with its book's identity, the source hash and the byte
+//! size, 4 bytes each. One of two things follows. A book with a cover the
+//! decoders take has one pack record ([`super::pack`]): the 16-byte header,
+//! then the thumbnail's rows, 1 bit per pixel. A book with no such cover has
+//! the 16-byte [`NO_COVER`] mark, so nobody looks for one again.
 //!
 //! | File | Meaning |
 //! |---|---|
-//! | absent, or anything else | not made yet: made the next time the book is read |
-//! | [`NO_COVER`] and nothing more | the book has no cover to show |
-//! | one pack record, exactly | the thumbnail |
+//! | absent, another book's, or anything else | not made yet: made the next time the book is read |
+//! | the identity and [`NO_COVER`] | the book has no cover to show |
+//! | the identity and one pack record, exactly | the thumbnail |
+//!
+//! Two books can share a cache directory's name, which is 28 bits of the
+//! source hash, so the identity is what says whose cover a file is.
 //!
 //! The thumbnail is fitted inside [`COVER_BOX`] and never enlarged. One size
 //! serves every board and every hold: Home and the sleep screen draw it as
@@ -30,8 +34,32 @@ pub const COVER_BOX: (u16, u16) = (208, 312);
 /// its book counts as having no cover.
 pub const COVER_MIN_SIDE: u16 = 48;
 
-/// The whole file of a book with no cover to show.
+/// What follows the identity in the file of a book with no cover to show.
 pub const NO_COVER: [u8; PACK_RECORD_HEADER_BYTES] = *b"X4CV\x02none\0\0\0\0\0\0\0";
+
+/// Bytes of the identity a cover file opens with.
+pub const COVER_IDENTITY_BYTES: usize = 8;
+
+/// The bytes that say what a cover file holds: the identity, then the mark
+/// or a pack record's header.
+pub const COVER_HEAD_BYTES: usize = COVER_IDENTITY_BYTES + PACK_RECORD_HEADER_BYTES;
+
+/// The identity a cover file opens with, for the book whose source hash and
+/// byte size are `source`.
+pub fn cover_identity(source: (u32, u32)) -> [u8; COVER_IDENTITY_BYTES] {
+    let mut out = [0u8; COVER_IDENTITY_BYTES];
+    out[..4].copy_from_slice(&source.0.to_le_bytes());
+    out[4..].copy_from_slice(&source.1.to_le_bytes());
+    out
+}
+
+/// The whole file of the book `source` when it has no cover to show.
+pub fn no_cover_file(source: (u32, u32)) -> [u8; COVER_HEAD_BYTES] {
+    let mut out = [0u8; COVER_HEAD_BYTES];
+    out[..COVER_IDENTITY_BYTES].copy_from_slice(&cover_identity(source));
+    out[COVER_IDENTITY_BYTES..].copy_from_slice(&NO_COVER);
+    out
+}
 
 /// What a cover file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,16 +71,23 @@ pub enum CoverFile {
 }
 
 impl CoverFile {
-    /// Reads the file's first 16 bytes, given its length. `None` for a file
-    /// that is neither form whole: one cut short, one from older firmware,
-    /// or a thumbnail that does not fit [`COVER_BOX`].
-    pub fn read(head: &[u8; PACK_RECORD_HEADER_BYTES], file_len: u32) -> Option<Self> {
-        if *head == NO_COVER {
-            return (file_len as usize == NO_COVER.len()).then_some(Self::None);
+    /// Reads the file's first [`COVER_HEAD_BYTES`], given its length, for the
+    /// book `source`. `None` for a file that is neither form whole: another
+    /// book's, one cut short, one from older firmware, or a thumbnail that
+    /// does not fit [`COVER_BOX`].
+    pub fn read(head: &[u8; COVER_HEAD_BYTES], file_len: u32, source: (u32, u32)) -> Option<Self> {
+        let (identity, rest) = head.split_at(COVER_IDENTITY_BYTES);
+        if identity != cover_identity(source) {
+            return None;
         }
-        let record = PackRecord::decode(head)?;
+        let rest: &[u8; PACK_RECORD_HEADER_BYTES] = rest.try_into().ok()?;
+        let body_len = file_len.checked_sub(COVER_IDENTITY_BYTES as u32)?;
+        if *rest == NO_COVER {
+            return (body_len as usize == NO_COVER.len()).then_some(Self::None);
+        }
+        let record = PackRecord::decode(rest)?;
         let fits = record.width <= COVER_BOX.0 && record.height <= COVER_BOX.1;
-        (fits && record.record_len() == file_len).then_some(Self::Picture(record))
+        (fits && record.record_len() == body_len).then_some(Self::Picture(record))
     }
 
     /// The thumbnail's width and height.
@@ -103,40 +138,76 @@ mod tests {
         assert_eq!(fit_cover(48, 48), Some((48, 48)));
     }
 
+    const BOOK: (u32, u32) = (0x0bad_cafe, 734_003);
+
+    /// A cover file's head for `BOOK`: its identity, then `rest`.
+    fn head(rest: [u8; PACK_RECORD_HEADER_BYTES]) -> [u8; COVER_HEAD_BYTES] {
+        let mut out = [0u8; COVER_HEAD_BYTES];
+        out[..COVER_IDENTITY_BYTES].copy_from_slice(&cover_identity(BOOK));
+        out[COVER_IDENTITY_BYTES..].copy_from_slice(&rest);
+        out
+    }
+
     #[test]
     fn the_file_reads_as_a_thumbnail_only_when_whole() {
         let record = PackRecord::new(0xfeed_beef, 208, 312).expect("a size");
-        let head = record.encode();
+        let head = head(record.encode());
+        let whole = COVER_IDENTITY_BYTES as u32 + record.record_len();
         assert_eq!(
-            CoverFile::read(&head, record.record_len()),
+            CoverFile::read(&head, whole, BOOK),
             Some(CoverFile::Picture(record))
         );
         assert_eq!(
-            CoverFile::read(&head, record.record_len()).and_then(CoverFile::size),
+            CoverFile::read(&head, whole, BOOK).and_then(CoverFile::size),
             Some((208, 312))
         );
         // Cut short, or with something after it.
-        assert_eq!(CoverFile::read(&head, record.record_len() - 1), None);
-        assert_eq!(CoverFile::read(&head, record.record_len() + 1), None);
-        assert_eq!(CoverFile::read(&head, 16), None);
+        assert_eq!(CoverFile::read(&head, whole - 1, BOOK), None);
+        assert_eq!(CoverFile::read(&head, whole + 1, BOOK), None);
+        assert_eq!(CoverFile::read(&head, 24, BOOK), None);
+        assert_eq!(CoverFile::read(&head, 7, BOOK), None);
+    }
+
+    #[test]
+    fn another_books_file_is_not_read() {
+        let record = PackRecord::new(0xfeed_beef, 208, 312).expect("a size");
+        let whole = COVER_IDENTITY_BYTES as u32 + record.record_len();
+        // The same directory name, from the hash's low 28 bits, and the
+        // same hash at another size.
+        for other in [(BOOK.0 ^ 0x1000_0000, BOOK.1), (BOOK.0, BOOK.1 + 1)] {
+            assert_eq!(
+                proto_key(other.0),
+                proto_key(BOOK.0),
+                "the two share a directory"
+            );
+            assert_eq!(CoverFile::read(&head(record.encode()), whole, other), None);
+            assert_eq!(CoverFile::read(&no_cover_file(BOOK), 24, other), None);
+        }
+    }
+
+    fn proto_key(source_hash: u32) -> heapless::String<{ crate::cache::CACHE_KEY_BYTES }> {
+        crate::cache::cache_key_from(source_hash)
     }
 
     #[test]
     fn a_thumbnail_past_the_box_is_not_read() {
         for (width, height) in [(209, 312), (208, 313), (480, 800)] {
             let record = PackRecord::new(1, width, height).expect("a size");
-            assert_eq!(CoverFile::read(&record.encode(), record.record_len()), None);
+            let whole = COVER_IDENTITY_BYTES as u32 + record.record_len();
+            assert_eq!(CoverFile::read(&head(record.encode()), whole, BOOK), None);
         }
     }
 
     #[test]
     fn the_no_cover_mark_is_the_whole_file() {
-        assert_eq!(CoverFile::read(&NO_COVER, 16), Some(CoverFile::None));
+        let file = no_cover_file(BOOK);
+        assert_eq!(file, head(NO_COVER));
+        assert_eq!(CoverFile::read(&file, 24, BOOK), Some(CoverFile::None));
         assert_eq!(
-            CoverFile::read(&NO_COVER, 16).and_then(CoverFile::size),
+            CoverFile::read(&file, 24, BOOK).and_then(CoverFile::size),
             None
         );
-        assert_eq!(CoverFile::read(&NO_COVER, 17), None);
+        assert_eq!(CoverFile::read(&file, 25, BOOK), None);
         // The mark is not a pack record, and a record is not the mark.
         assert_eq!(PackRecord::decode(&NO_COVER), None);
     }
@@ -145,12 +216,18 @@ mod tests {
     fn the_old_sidecar_is_not_read() {
         // What the host preview tool once wrote: 12 header bytes, then
         // 202 x 303 rows with black as 1.
-        let mut head = [0u8; 16];
-        head[..5].copy_from_slice(b"X4CV\x01");
-        head[5..7].copy_from_slice(&202u16.to_le_bytes());
-        head[7..9].copy_from_slice(&303u16.to_le_bytes());
-        head[9..11].copy_from_slice(&26u16.to_le_bytes());
-        assert_eq!(CoverFile::read(&head, 12 + 7878), None);
-        assert_eq!(CoverFile::read(&[0; 16], 16), None);
+        let mut old = [0u8; COVER_HEAD_BYTES];
+        old[..5].copy_from_slice(b"X4CV\x01");
+        old[5..7].copy_from_slice(&202u16.to_le_bytes());
+        old[7..9].copy_from_slice(&303u16.to_le_bytes());
+        old[9..11].copy_from_slice(&26u16.to_le_bytes());
+        assert_eq!(CoverFile::read(&old, 12 + 7878, BOOK), None);
+        // Even for the book whose identity those bytes spell.
+        let spelled = (
+            u32::from_le_bytes([old[0], old[1], old[2], old[3]]),
+            u32::from_le_bytes([old[4], old[5], old[6], old[7]]),
+        );
+        assert_eq!(CoverFile::read(&old, 12 + 7878, spelled), None);
+        assert_eq!(CoverFile::read(&[0; COVER_HEAD_BYTES], 24, (0, 0)), None);
     }
 }

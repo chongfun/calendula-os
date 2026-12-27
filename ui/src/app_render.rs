@@ -550,16 +550,16 @@ fn sync_error_label(error: SyncError) -> &'static str {
     }
 }
 
-/// Where a cover's top stands on the portrait sleep plate.
+/// Where a cover's top stands on the portrait sleep screen.
 const SLEEP_COVER_TOP: u16 = 96;
 /// From a cover's foot to the first baseline of the title under it.
 const SLEEP_COVER_TITLE_DROP: i16 = 60;
-/// The landscape sleep plate beside a cover: the space between the two, and
+/// The landscape sleep screen beside a cover: the space between the two, and
 /// the width of the column the title block is centered in.
 const SLEEP_COVER_GUTTER: i16 = 40;
 const SLEEP_COVER_COLUMN: i16 = 360;
 
-/// Where the sleep plate draws a cover of `size`: centered above the title in
+/// Where the sleep screen draws a cover of `size`: centered above the title in
 /// portrait, at the left of a centered cover and title group in landscape.
 fn sleep_cover_rect(frame_width: usize, frame_height: usize, (width, height): (u16, u16)) -> Rect {
     if frame_width < frame_height {
@@ -573,7 +573,7 @@ fn sleep_cover_rect(frame_width: usize, frame_height: usize, (width, height): (u
     Rect::new(((800 - group) / 2).max(0) as u16, y, width, height)
 }
 
-/// Where `request`'s Home, or its sleep plate when `sleep`, draws a cover of
+/// Where `request`'s Home, or its sleep screen when `sleep`, draws a cover of
 /// `size`. `None` for a frame with no cover, or a size past the cover box.
 pub fn cover_rect(request: RenderRequest, sleep: bool, size: (u16, u16)) -> Option<Rect> {
     let (box_w, box_h) = proto::image::cover::COVER_BOX;
@@ -662,18 +662,12 @@ pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, model: &UiRend
     };
 
     draw_sleep_title(fb, model.active_book.title, cx, title_y, max_w as u16);
-    if !model.active_book.author.is_empty() {
-        let caps = literata_small(FontStyle::Regular);
-        let width = crate::render::ls_width(caps, model.active_book.author, 3);
-        crate::render::ls_caps(
-            fb,
-            caps,
-            model.active_book.author,
-            cx - width / 2,
-            title_y + 42,
-            3,
-        );
-    }
+    // With a cover, a long author ends inside the measure.
+    let caps = literata_small(FontStyle::Regular);
+    let author = model.active_book.author;
+    let author_w = if cover.is_some() { max_w } else { i16::MAX };
+    let width = crate::render::ls_fitted_width(caps, author, author_w, 3);
+    crate::render::ls_caps_fitted(fb, caps, author, cx - width / 2, title_y + 42, author_w, 3);
 
     let permille = crate::render::book_progress_permille(
         request.page,
@@ -1048,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_has_room_on_home_and_the_sleep_plate_in_every_hold() {
+    fn a_cover_has_room_on_home_and_the_sleep_screen_in_every_hold() {
         for orientation in ORIENTATIONS {
             let mut state = app_core::ReaderState::boot();
             state.orientation = orientation;
@@ -1074,6 +1068,87 @@ mod tests {
             let library = state.render_request(app_core::RenderKind::Page);
             assert_eq!(cover_rect(library, false, (box_w, box_h)), None);
             assert!(cover_rect(library, true, (box_w, box_h)).is_some());
+        }
+    }
+
+    /// 450 pixels as caps: wider than the column a cover leaves it.
+    const LONG_AUTHOR: &str = "Arthur Conan Doyle and Jules Verne";
+
+    /// The first and last columns the author's caps ink, found by drawing
+    /// the frame with the author and without one.
+    fn author_ink(
+        request: RenderRequest,
+        sleep: bool,
+        author: &'static str,
+        cover: Option<(u16, u16)>,
+    ) -> Option<(i16, i16)> {
+        let draw = |author| {
+            let mut model = book_model("Short", cover);
+            model.active_book.author = author;
+            let mut fb = Framebuffer::new();
+            if sleep {
+                render_sleep(&mut fb, request, &model);
+            } else {
+                render_request(&mut fb, request, &model);
+            }
+            fb
+        };
+        let (with, without) = (draw(author), draw(""));
+        let mut columns = (0..with.frame_width())
+            .filter(|&x| (0..with.frame_height()).any(|y| with.pixel(x, y) != without.pixel(x, y)));
+        let first = columns.next()?;
+        Some((first as i16, columns.next_back().unwrap_or(first) as i16))
+    }
+
+    #[test]
+    fn a_long_author_ends_inside_the_column_a_cover_leaves() {
+        let size = proto::image::cover::COVER_BOX;
+        let whole = crate::render::ls_width(literata_small(FontStyle::Regular), LONG_AUTHOR, 3);
+        for orientation in ORIENTATIONS {
+            let mut state = app_core::ReaderState::boot();
+            state.orientation = orientation;
+            let request = state.render_request(app_core::RenderKind::Page);
+            let portrait = app_core::is_portrait(orientation);
+            for sleep in [false, true] {
+                let what = format!("{orientation:?} sleep={sleep}");
+                let rect = cover_rect(request, sleep, size).expect("a cover");
+                let beside = (rect.x + rect.w) as i16;
+                let (left, right) = if sleep && portrait {
+                    let width = fb_frame(orientation).width() as i16;
+                    (30, width - 30)
+                } else if sleep {
+                    let column = beside + SLEEP_COVER_GUTTER;
+                    (column, column + SLEEP_COVER_COLUMN)
+                } else {
+                    let layout =
+                        crate::render::ShellLayout::for_orientation(ui_orientation(orientation));
+                    let left = if portrait {
+                        layout.content_x
+                    } else {
+                        beside + crate::render::COVER_GUTTER
+                    };
+                    (left, layout.content_right)
+                };
+                assert!(whole > right - left, "{what}: the author is too long");
+                let (first, last) =
+                    author_ink(request, sleep, LONG_AUTHOR, Some(size)).expect("an author");
+                assert!(
+                    first >= left && last < right,
+                    "{what}: ink {first}..={last} outside {left}..{right}"
+                );
+                // It is cut, and by no more than it has to be.
+                assert!(last - first > (right - left) * 3 / 4, "{what}");
+
+                // Without a cover the author is drawn whole, to the frame's
+                // edge when it runs that far.
+                let (first, last) =
+                    author_ink(request, sleep, LONG_AUTHOR, None).expect("an author");
+                let edge = fb_frame(orientation).width() as i16 - 1;
+                assert!(
+                    last - first > whole - 8 || last == edge,
+                    "{what}: {first}..={last}"
+                );
+            }
         }
     }
 

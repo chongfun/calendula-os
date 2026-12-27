@@ -470,6 +470,7 @@ pub async fn run(
                     && refresh_planner.screen_on()
                     && refresh_planner.last_request().is_some();
                 let layout_start = Instant::now();
+                let mut shows_cover = false;
                 if !staged
                     && !render_reader_from_card(
                         &mut epd,
@@ -487,14 +488,14 @@ pub async fn run(
                 {
                     // Home with the book's cover reads its thumbnail from
                     // the card, which a wireless session has to itself.
-                    if sync_session.active()
-                        || !storage::views::render_home_with_cover(
+                    shows_cover = !sync_session.active()
+                        && storage::views::render_home_with_cover(
                             &mut crate::sd_session::card(&mut epd, &mut sd_cs),
                             fb,
                             request,
                             sd_library,
-                        )
-                    {
+                        );
+                    if !shows_cover {
                         crate::views::render(fb, request, sd_library);
                     }
                     if !sync_session.active()
@@ -514,6 +515,9 @@ pub async fn run(
                     }
                 }
                 let layout_ms = layout_start.elapsed().as_millis();
+                // A cover is a picture too, drawn from the card.
+                let shows_images = shows_images || shows_cover;
+                let shows_pictures = shows_pictures || shows_cover;
 
                 // Panel init: true for a boot's first render (fresh planner)
                 // and again after any display sleep — record_sleep clears
@@ -560,7 +564,11 @@ pub async fn run(
                         );
                     }
                 }
-                let mode = refresh_planner.mode_for_frame(request, shows_pictures);
+                let mode = if shows_cover {
+                    refresh_planner.mode_for_cover_frame(request)
+                } else {
+                    refresh_planner.mode_for_frame(request, shows_pictures)
+                };
                 // On X3 the UC8253 cannot run a differential Fast waveform
                 // from the powered-down state. Its flush driver promotes it
                 // to FastClean; use that effective mode for the planner too,
@@ -1824,7 +1832,8 @@ fn hold_woken_sleep_frame(
     refresh_planner: &mut RefreshPlanner,
 ) {
     let start = Instant::now();
-    // With the cover, as the sleep path drew it.
+    // Redraw the sleep screen with its cover, to match the frame the sleep
+    // path drew.
     storage::views::render_sleep_from_card(card, prev_fb, request, library);
     let held = crate::sleep_marker::matches(screen, prev_fb);
     if held {

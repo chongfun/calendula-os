@@ -1,4 +1,4 @@
-# The sleep plate for a card book with a cover thumbnail, in landscape: the
+# The sleep screen for a card book with a cover thumbnail, in landscape: the
 # cover and the title block side by side, centered together.
 cover = "fixtures/images/cover.png"
 book_title = "The Left Hand of Darkness"

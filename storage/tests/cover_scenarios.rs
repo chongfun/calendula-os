@@ -6,8 +6,11 @@ mod support;
 
 use app_core::{AppView, Button, ImageMode, RenderRequest};
 use display::fb::Framebuffer;
-use proto::image::cover::{fit_cover, CoverFile, COVER_FILE, NO_COVER};
-use proto::image::pack::PACK_RECORD_HEADER_BYTES;
+use proto::image::cover::{
+    cover_identity, fit_cover, no_cover_file, CoverFile, COVER_FILE, COVER_HEAD_BYTES,
+    COVER_IDENTITY_BYTES,
+};
+use proto::image::index::{IMAGE_ENTRIES_AT, IMAGE_ENTRY_BYTES, IMAGE_INDEX_FILE};
 use std::cell::Cell;
 use storage::image_decode::CoverOutcome;
 use storage::task::Host;
@@ -15,9 +18,9 @@ use support::{zip, Card, Device};
 
 const BOOK: &str = "Covered.epub";
 const HOME: &str = "BOOKS/Covered.epub";
-/// 213 x 300 greyscale, a little wider than the cover box.
+/// 213 x 300 grayscale, a little wider than the cover box.
 const COVER_PNG: &[u8] = include_bytes!("../../fixtures/images/orientation-small.png");
-/// 17 x 12 greyscale: under the smallest cover worth showing.
+/// 17 x 12 grayscale: under the smallest cover worth showing.
 const MARK_PNG: &[u8] = include_bytes!("../../fixtures/images/inline-symbol.png");
 
 /// A two-chapter EPUB with a mark inside its second chapter. `cover` is the
@@ -118,11 +121,39 @@ fn drop_cover(card: &Card, path: &str) {
     }
 }
 
-/// What a cover file's bytes hold, when they are a whole cover file.
-fn parse(bytes: &[u8]) -> Option<CoverFile> {
-    let head: &[u8; PACK_RECORD_HEADER_BYTES] =
-        bytes.get(..PACK_RECORD_HEADER_BYTES)?.try_into().ok()?;
-    CoverFile::read(head, bytes.len() as u32)
+/// Replace the bytes of the cache file at `path`.
+fn rewrite(card: &Card, path: &str, bytes: &[u8]) {
+    drop_cover(card, path);
+    card.put_short(path, bytes);
+}
+
+/// The source hash and byte size of the book on screen.
+fn source(device: &Device) -> (u32, u32) {
+    device.store.persisted_identity(device.app.book_id)
+}
+
+/// A book whose source hash names the same cache directory as `own`.
+fn twin_of(own: (u32, u32)) -> (u32, u32) {
+    let twin = (own.0 ^ 0x1000_0000, own.1);
+    assert_eq!(
+        proto::cache::cache_key_from(twin.0),
+        proto::cache::cache_key_from(own.0)
+    );
+    twin
+}
+
+/// `file`, a whole cover file, as the book `source` would have written it.
+fn stamped_for(file: &[u8], source: (u32, u32)) -> Vec<u8> {
+    let mut out = file.to_vec();
+    out[..COVER_IDENTITY_BYTES].copy_from_slice(&cover_identity(source));
+    out
+}
+
+/// What a cover file's bytes hold for the book `source`, when they are its
+/// whole cover file.
+fn parse(bytes: &[u8], source: (u32, u32)) -> Option<CoverFile> {
+    let head: &[u8; COVER_HEAD_BYTES] = bytes.get(..COVER_HEAD_BYTES)?.try_into().ok()?;
+    CoverFile::read(head, bytes.len() as u32, source)
 }
 
 /// Leave the book for Home, and return Home's frame.
@@ -167,7 +198,7 @@ fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
     );
 
     let file = card.read(&cover_path(&card)).expect("the cover file");
-    let Some(CoverFile::Picture(record)) = parse(&file) else {
+    let Some(CoverFile::Picture(record)) = parse(&file, source(&device)) else {
         panic!("a whole thumbnail: {} bytes", file.len());
     };
     assert_eq!(
@@ -175,7 +206,7 @@ fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
         fit_cover(213, 300),
         "fitted inside the cover box"
     );
-    let rows = &file[PACK_RECORD_HEADER_BYTES..];
+    let rows = &file[COVER_HEAD_BYTES..];
     let stride = usize::from(record.stride);
 
     // Home reads the thumbnail from the card and draws it where the layout
@@ -204,7 +235,7 @@ fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
         }
     }
 
-    // The sleep plate shows it too.
+    // The sleep screen shows it too.
     let mut plain_sleep = Framebuffer::new();
     storage::views::render_sleep(&mut plain_sleep, request, &device.store);
     let mut sleep = Framebuffer::new();
@@ -217,7 +248,7 @@ fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
     assert_ne!(
         sleep.bytes(),
         plain_sleep.bytes(),
-        "the cover changes the sleep plate"
+        "the cover changes the sleep screen"
     );
 
     // With pictures turned off, both frames are the plain ones.
@@ -272,9 +303,10 @@ fn a_book_without_a_cover_is_marked_once_and_shows_the_plain_frames() {
         let mut device = read_until_idle(&card);
         assert!(device.store.cover_settled(), "{name}: {:?}", device.log);
         let path = cover_path(&card);
+        let mark = no_cover_file(source(&device));
         assert_eq!(
             card.read(&path).as_deref(),
-            Some(&NO_COVER[..]),
+            Some(&mark[..]),
             "{name}: the mark is the whole file"
         );
 
@@ -303,14 +335,14 @@ fn a_book_without_a_cover_is_marked_once_and_shows_the_plain_frames() {
         assert_eq!(
             sleep.bytes(),
             plain_sleep.bytes(),
-            "{name}: the plain sleep plate"
+            "{name}: the plain sleep screen"
         );
 
         // The next time the book is read, the mark answers without a decode.
         device.sleep();
         let device = read_until_idle(&card);
         assert!(device.store.cover_settled(), "{name}");
-        assert_eq!(card.read(&path).as_deref(), Some(&NO_COVER[..]), "{name}");
+        assert_eq!(card.read(&path).as_deref(), Some(&mark[..]), "{name}");
     }
 }
 
@@ -364,13 +396,18 @@ fn a_file_that_is_not_a_whole_cover_is_made_again() {
     let path = cover_path(&card);
     let made = card.read(&path).expect("the cover file");
 
-    // The format before this one, a cut record, and a mark with a tail.
+    // The format before this one, a cut record, a mark with a tail, and the
+    // thumbnail and the mark of another book under the same name.
+    let own = source(&device);
     let mut old = b"X4CV\x01\0\0\0".to_vec();
     old.resize(40, 0xA5);
     let cut = made[..made.len() - 1].to_vec();
-    let mut long_mark = NO_COVER.to_vec();
+    let mut long_mark = no_cover_file(own).to_vec();
     long_mark.push(0);
-    for stale in [old, cut, long_mark] {
+    let twin = twin_of(own);
+    let theirs = stamped_for(&made, twin);
+    let their_mark = no_cover_file(twin).to_vec();
+    for stale in [old, cut, long_mark, theirs, their_mark] {
         drop_cover(&card, &path);
         card.put_short(&path, &stale);
         assert_eq!(
@@ -411,4 +448,179 @@ fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
         faults += 1;
     }
     assert!(faults > 0, "some refused read landed inside the pass");
+}
+
+#[test]
+fn another_books_cover_under_the_same_name_is_not_drawn() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    let path = cover_path(&card);
+    let made = card.read(&path).expect("the cover file");
+    let twin = twin_of(source(&device));
+
+    let request = go_home(&mut device);
+    let mut plain = Framebuffer::new();
+    storage::views::render(&mut plain, request, &device.store);
+    let mut plain_sleep = Framebuffer::new();
+    storage::views::render_sleep(&mut plain_sleep, request, &device.store);
+    for (name, theirs) in [
+        ("thumbnail", stamped_for(&made, twin)),
+        ("mark", no_cover_file(twin).to_vec()),
+    ] {
+        rewrite(&card, &path, &theirs);
+        let mut home = Framebuffer::new();
+        assert!(
+            !storage::views::render_home_with_cover(
+                &mut card.for_storage(),
+                &mut home,
+                request,
+                &device.store
+            ),
+            "{name}"
+        );
+        let mut sleep = Framebuffer::new();
+        storage::views::render_sleep_from_card(
+            &mut card.for_storage(),
+            &mut sleep,
+            request,
+            &device.store,
+        );
+        assert_eq!(sleep.bytes(), plain_sleep.bytes(), "{name}");
+    }
+
+    // Its own again, and Home draws it.
+    rewrite(&card, &path, &made);
+    let mut home = Framebuffer::new();
+    assert!(storage::views::render_home_with_cover(
+        &mut card.for_storage(),
+        &mut home,
+        request,
+        &device.store
+    ));
+    assert_ne!(home.bytes(), plain.bytes());
+}
+
+#[test]
+fn a_cache_directory_another_book_holds_gets_no_cover_written() {
+    for (name, bytes) in [
+        ("a cover", book(Some(COVER_PNG))),
+        ("no pictures at all", support::epub("Plain", 2, 7)),
+    ] {
+        let card = Card::blank();
+        card.put(HOME, &bytes);
+        let mut device = read_until_idle(&card);
+        let path = cover_path(&card);
+        let made = card.read(&path).expect("the cover file");
+        let twin = twin_of(source(&device));
+
+        // The directory's claim now names a book at another place.
+        let mut claim = [0u8; proto::cache::CACHE_CLAIM_MAX_BYTES];
+        let len = proto::cache::encode_cache_claim(
+            proto::library_path::BookRoot::Library,
+            "Twin.epub",
+            false,
+            &proto::cache::CacheEvidence::default(),
+            &mut claim,
+        )
+        .expect("a claim");
+        let claim_path = path.replace(COVER_FILE, proto::cache::CACHE_CLAIM_FILE);
+        rewrite(&card, &claim_path, &claim[..len]);
+
+        for theirs in [None, Some(stamped_for(&made, twin))] {
+            drop_cover(&card, &path);
+            if let Some(theirs) = &theirs {
+                card.put_short(&path, theirs);
+            }
+            assert_eq!(
+                cover_pass(&mut device, &|| false),
+                Some(CoverOutcome::Unknown),
+                "{name}"
+            );
+            assert_eq!(card.read(&path), theirs, "{name}: the holder's file");
+        }
+    }
+}
+
+#[test]
+fn an_index_that_cannot_answer_leaves_no_mark() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    let path = cover_path(&card);
+    let made = card.read(&path).expect("the cover file");
+    let index_path = path.replace(COVER_FILE, IMAGE_INDEX_FILE);
+    let sound = card.read(&index_path).expect("the image index");
+    let entries = IMAGE_ENTRIES_AT as usize;
+    let count = (sound.len() - entries) / IMAGE_ENTRY_BYTES;
+    assert!(count >= 2, "the mark and the cover: {count}");
+
+    // Every entry's hash fails its check, so no search can be trusted. Then
+    // every entry's probe byte is out of range, which reads as not probed.
+    let mut damaged = sound.clone();
+    let mut unprobed = sound.clone();
+    for slot in 0..count {
+        let at = entries + slot * IMAGE_ENTRY_BYTES;
+        damaged[at] ^= 0x01;
+        unprobed[at + 25] = 4;
+    }
+    for (name, index) in [("damaged", damaged), ("unprobed", unprobed)] {
+        drop_cover(&card, &path);
+        rewrite(&card, &index_path, &index);
+        assert_eq!(
+            cover_pass(&mut device, &|| false),
+            Some(CoverOutcome::Unknown),
+            "{name}"
+        );
+        assert_eq!(card.read(&path), None, "{name}: nothing is kept");
+    }
+
+    // With the index sound again the cover is made.
+    rewrite(&card, &index_path, &sound);
+    assert_eq!(cover_pass(&mut device, &|| false), Some(CoverOutcome::Made));
+    assert_eq!(card.read(&path).as_ref(), Some(&made));
+}
+
+#[test]
+fn a_moved_books_cover_is_made_again_under_its_new_name() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    let device = read_until_idle(&card);
+    let path_before = cover_path(&card);
+    let before = card.read(&path_before).expect("the cover file");
+    let source_before = source(&device);
+    device.sleep();
+
+    card.rename(HOME, "BOOKS/Shelf/Covered.epub");
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose("Shelf");
+    device.choose(BOOK);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+
+    // The move carries the rest of the cache and not the cover. The idle
+    // pass makes it again, for the book's new identity.
+    assert!(device.store.cover_settled(), "{:?}", device.log);
+    let path = cover_path(&card);
+    assert_ne!(path, path_before, "one cache, under the new name");
+    let after = card.read(&path).expect("the cover file");
+    let now = source(&device);
+    assert_ne!(now, source_before);
+    assert!(matches!(parse(&after, now), Some(CoverFile::Picture(_))));
+    assert_eq!(parse(&after, source_before), None);
+    assert_eq!(
+        after[COVER_IDENTITY_BYTES..],
+        before[COVER_IDENTITY_BYTES..],
+        "the same thumbnail"
+    );
+
+    let request = go_home(&mut device);
+    let mut home = Framebuffer::new();
+    assert!(storage::views::render_home_with_cover(
+        &mut card.for_storage(),
+        &mut home,
+        request,
+        &device.store
+    ));
 }

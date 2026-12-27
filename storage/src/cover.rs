@@ -15,8 +15,8 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::book::BookId;
 use proto::epub::{EpubError, ZipError, ZipStream};
-use proto::image::cover::{CoverFile, COVER_FILE, NO_COVER};
-use proto::image::pack::{PackRecord, PACK_RECORD_HEADER_BYTES};
+use proto::image::cover::{no_cover_file, CoverFile, COVER_FILE, COVER_HEAD_BYTES};
+use proto::image::pack::PackRecord;
 use reader_cache::files::read_exact_file;
 
 /// Why the package could not be asked for its cover.
@@ -28,10 +28,12 @@ pub enum CoverStop {
     Card,
 }
 
-/// What the cover file in the cache directory `dir` holds. `Ok(None)` when
-/// it is absent or not whole, and `Err` when the card fails a read.
+/// What the cover file in the cache directory `dir` holds for the book
+/// whose source hash and byte size are `source`. `Ok(None)` when it is
+/// absent, another book's or not whole, and `Err` when the card fails a read.
 pub fn cover_on_card<D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &Directory<'_, D, T, ND, NF, NV>,
+    source: (u32, u32),
 ) -> Result<Option<CoverFile>, CoverStop>
 where
     D: embedded_sdmmc::BlockDevice,
@@ -43,12 +45,12 @@ where
         Err(_) => return Ok(None),
     };
     let len = file.length();
-    if (len as usize) < PACK_RECORD_HEADER_BYTES {
+    if (len as usize) < COVER_HEAD_BYTES {
         return Ok(None);
     }
-    let mut head = [0u8; PACK_RECORD_HEADER_BYTES];
+    let mut head = [0u8; COVER_HEAD_BYTES];
     read_exact_file(&file, &mut head).map_err(|_| CoverStop::Card)?;
-    Ok(CoverFile::read(&head, len))
+    Ok(CoverFile::read(&head, len, source))
 }
 
 /// The path hash of the image the book's package names as its cover, as the
@@ -134,10 +136,11 @@ where
     Ok(path.ok().map(proto::image::path::path_hash))
 }
 
-/// Writes the mark that the book has no cover to show as the whole cover
-/// file in `dir`. False when the card refuses it.
+/// Writes the whole cover file of a book with no cover to show in `dir`,
+/// for the book `source`. False when the card refuses it.
 pub fn mark_no_cover<D, T, const ND: usize, const NF: usize, const NV: usize>(
     dir: &Directory<'_, D, T, ND, NF, NV>,
+    source: (u32, u32),
 ) -> bool
 where
     D: embedded_sdmmc::BlockDevice,
@@ -145,33 +148,34 @@ where
 {
     dir.open_file_in_dir(COVER_FILE, Mode::ReadWriteCreateOrTruncate)
         .and_then(|file| {
-            file.write(&NO_COVER)?;
+            file.write(&no_cover_file(source))?;
             file.flush()
         })
         .is_ok()
 }
 
-/// Runs `draw` with the cover thumbnail of the book whose source hash is
-/// `source_hash`, its file read just past the header. `None` when the book
-/// has no whole thumbnail on the card.
+/// Runs `draw` with the cover thumbnail of the book whose source hash and
+/// byte size are `source`, its file read just past the header. `None` when
+/// the card has no whole thumbnail that names the book: the directory name
+/// is 28 bits of the hash, and another book's can share it.
 pub fn with_cover<D, T, R, const ND: usize, const NF: usize, const NV: usize>(
     root: &Directory<'_, D, T, ND, NF, NV>,
-    source_hash: u32,
+    source: (u32, u32),
     draw: impl FnOnce(&File<'_, D, T, ND, NF, NV>, PackRecord) -> R,
 ) -> Option<R>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let key = proto::cache::cache_key_from(source_hash);
+    let key = proto::cache::cache_key_from(source.0);
     let dir = book_cache_dir(root, key.as_str())?;
     let file = dir.open_file_in_dir(COVER_FILE, Mode::ReadOnly).ok()?;
     let len = file.length();
-    let mut head = [0u8; PACK_RECORD_HEADER_BYTES];
+    let mut head = [0u8; COVER_HEAD_BYTES];
     if (len as usize) < head.len() || read_exact_file(&file, &mut head).is_err() {
         return None;
     }
-    match CoverFile::read(&head, len)? {
+    match CoverFile::read(&head, len, source)? {
         CoverFile::Picture(record) => Some(draw(&file, record)),
         CoverFile::None => None,
     }

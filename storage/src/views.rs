@@ -56,21 +56,21 @@ fn render_inner(
     render_inner_with_cover(fb, request, sd_library, hit_map, None);
 }
 
-/// The source hash of the card book whose cover `request`'s Home shows, or
-/// its sleep plate when `sleep`. `None` for any other frame, a book the
-/// store cannot name, and while the Images setting hides pictures.
-fn cover_book(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> Option<u32> {
+/// The source hash and byte size of the card book whose cover `request`'s
+/// Home shows, or its sleep screen when `sleep`. `None` for any other frame,
+/// a book the store cannot name, and while the Images setting hides pictures.
+fn cover_book(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> Option<(u32, u32)> {
     if request.image_mode != app_core::ImageMode::Display
         || !ReaderSource::from_book_id(request.book_id).is_sd()
     {
         return None;
     }
     app_render::cover_rect(request, sleep, proto::image::cover::COVER_BOX)?;
-    let (source_hash, source_len) = sd_library.persisted_identity(request.book_id);
-    ((source_hash, source_len) != (0, 0)).then_some(source_hash)
+    let source = sd_library.persisted_identity(request.book_id);
+    (source != (0, 0)).then_some(source)
 }
 
-/// Whether `request`'s Home, or its sleep plate when `sleep`, shows a cover
+/// Whether `request`'s Home, or its sleep screen when `sleep`, shows a cover
 /// when the card has the book's thumbnail. Reads nothing from the card.
 pub fn frame_may_show_cover(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> bool {
     cover_book(request, sleep, sd_library).is_some()
@@ -91,11 +91,11 @@ fn render_cover_frame(
     sleep: bool,
     mut hit_map: HitMapOpt<'_>,
 ) -> bool {
-    let Some(source_hash) = cover_book(request, sleep, sd_library) else {
+    let Some(source) = cover_book(request, sleep, sd_library) else {
         return false;
     };
     card.with_root(|root| {
-        crate::cover::with_cover(root, source_hash, |file, record| {
+        crate::cover::with_cover(root, source, |file, record| {
             let size = (record.width, record.height);
             let Some(rect) = app_render::cover_rect(request, sleep, size) else {
                 return false;
@@ -137,7 +137,7 @@ pub fn render_home_with_cover_and_hit_map(
     render_cover_frame(card, fb, request, sd_library, false, Some(hit_map))
 }
 
-/// Draws the sleep plate, with the book's cover thumbnail when the card has
+/// Draws the sleep screen, with the book's cover thumbnail when the card has
 /// one, read in an SD session of its own.
 pub fn render_sleep_from_card(
     card: &mut impl Card,

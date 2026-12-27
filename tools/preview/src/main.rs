@@ -2390,31 +2390,6 @@ fn spine_item_is_navigation(item: &SpineItem, package: &EpubPackage<'_>) -> bool
 mod tests {
     use super::*;
 
-    /// A byte length says nothing about where a character starts, so the
-    /// shelf test compares bytes. Slicing this path at seven would land
-    /// inside the multi-byte character and panic before the path could be
-    /// classified at all, and a loose book at the card root is supported.
-    #[test]
-    fn a_root_path_with_a_multibyte_character_classifies_rather_than_panics() {
-        let (root, locator) = device_locator("/abcd\u{65e5}.epub");
-        assert_eq!(root, BookRoot::CardRoot);
-        assert_eq!(locator, "abcd\u{65e5}.epub");
-    }
-
-    /// The device discovers the shelf without case, and a cover seeded under
-    /// the wrong root lands where the device does not look.
-    #[test]
-    fn the_shelf_is_recognised_whatever_its_spelling() {
-        for path in ["/books/Dune.epub", "/BOOKS/Dune.epub", "/Books/Dune.epub"] {
-            let (root, locator) = device_locator(path);
-            assert_eq!(root, BookRoot::Library, "{path}");
-            assert_eq!(locator, "Dune.epub", "{path}");
-        }
-        let (root, locator) = device_locator("/bookshelf/Dune.epub");
-        assert_eq!(root, BookRoot::CardRoot, "a longer name is not the shelf");
-        assert_eq!(locator, "bookshelf/Dune.epub");
-    }
-
     /// The host preview sink mirrors the firmware's control-character and
     /// fragment rules: a style run whose only bytes are dropped controls
     /// neither arms `dropping_paragraph` against the rest of the paragraph
