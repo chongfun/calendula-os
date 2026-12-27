@@ -74,7 +74,8 @@ impl Args {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: cargo run -- <book.epub> [--out target/previews] [--pages 5]".into(),
+                        "usage: cargo run -- <book.epub> [--out target/previews] [--pages 5]"
+                            .into(),
                     );
                 }
                 value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
