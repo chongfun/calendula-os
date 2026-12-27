@@ -64,7 +64,6 @@ enum Op {
 
 struct WebTypeRelayout {
     rollback: app_core::BookOpenRollback,
-    dismissed_while_pending: bool,
     layout_key: (u16, TypeSettings, bool),
 }
 
@@ -371,6 +370,7 @@ impl WebEmulator {
             if self.sleeping {
                 self.wake();
             } else {
+                self.settle_type_choice(now);
                 self.sleeping = true;
                 self.cancel_touch_jump();
                 self.cancel_type_relayout();
@@ -404,23 +404,9 @@ impl WebEmulator {
 
     fn apply_input_event(&mut self, event: InputEvent, chapter_jump: bool, now: f64) {
         self.latest_now = self.latest_now.max(now);
-        if let Some(pending) = self.type_relayout_pending.as_mut() {
-            let dismiss_requested = matches!(
-                event,
-                InputEvent::Sample {
-                    button: Some(Button::Back),
-                    ..
-                } | InputEvent::HomeTap { .. }
-            ) || matches!(
-                event,
-                InputEvent::Touch {
-                    action: UiAction::DismissReadingOverlay,
-                    frame_epoch,
-                } if frame_epoch == self.frame_seq
-            );
-            if dismiss_requested {
-                pending.dismissed_while_pending = true;
-            }
+        // The Type sheet closed before the relayout began, so nothing on the
+        // page answers until the new pages land.
+        if self.type_relayout_pending.is_some() {
             return;
         }
         if self.touch_jump_pending.is_some()
@@ -542,13 +528,12 @@ impl WebEmulator {
                                 .as_ref()
                                 .and_then(|h| h.rollback)
                                 .expect("TypeRelayout rollback"),
-                            dismissed_while_pending: false,
                             layout_key,
                         });
                         if cached {
                             awaiting_relayout_result = true;
                             self.frame_seq = self.frame_seq.wrapping_add(1);
-                            self.displayed_hit_map.retain_type_close();
+                            self.displayed_hit_map = HitMap::EMPTY;
                             REOPEN_BOOK_MS
                         } else {
                             OPEN_BOOK_MS
@@ -714,6 +699,36 @@ impl WebEmulator {
             self.state.reading_overlay = app_core::ReadingOverlay::None;
             self.ops
                 .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
+        }
+    }
+
+    /// A type choice still waiting on the sheet goes to sleep with the
+    /// reader: the sheet closes and the sleep waits for the new pages, as it
+    /// does when the sheet was already closed.
+    fn settle_type_choice(&mut self, now: f64) {
+        if self.state.type_draft.is_some() {
+            self.apply_input_event(
+                InputEvent::Touch {
+                    action: UiAction::DismissReadingOverlay,
+                    frame_epoch: self.frame_seq,
+                },
+                false,
+                now,
+            );
+        }
+        let owed = self.ops.iter().position(|(_, op)| {
+            matches!(op, Op::FinishOpen { .. }) && self.type_relayout_pending.is_some()
+        });
+        if let Some((
+            _,
+            Op::FinishOpen {
+                book_index,
+                resume,
+                chapter,
+            },
+        )) = owed.map(|index| self.ops.remove(index))
+        {
+            self.finish_open(book_index, resume, chapter);
         }
     }
 
@@ -953,9 +968,6 @@ impl WebEmulator {
         if let Some(relayout) = self.type_relayout_pending.take() {
             self.state.set_touch_relayout_pending(false);
             self.cached_layouts.insert(relayout.layout_key);
-            if relayout.dismissed_while_pending {
-                self.state.reading_overlay = app_core::ReadingOverlay::None;
-            }
         }
         self.render(RenderKind::Page);
     }
@@ -1225,6 +1237,23 @@ impl WebEmulator {
             .min(self.state.sd_chapter_count.saturating_sub(1));
     }
 
+    /// The title of the chapter `request` is reading, or empty while the
+    /// store still holds another book: a pick keeps the old book's store
+    /// until the new body arrives, and the key sheet can rise before then.
+    fn sd_chapter_title(
+        store: Option<&BookStore>,
+        store_book: Option<u16>,
+        request: app_core::RenderRequest,
+    ) -> &str {
+        let book = ReaderSource::from_book_id(request.book_id).sd_index();
+        if book.is_none() || book != store_book {
+            return "";
+        }
+        store
+            .and_then(|s| s.chapters.get(usize::from(request.chapter)))
+            .map_or("", |c| c.title.as_str())
+    }
+
     fn sd_reading_hub_model<'a>(
         state: &app_core::ReaderState,
         store: Option<&'a BookStore>,
@@ -1301,18 +1330,29 @@ impl WebEmulator {
                         &hub,
                         &mut self.displayed_hit_map,
                     );
-                } else {
+                }
+                // The page under the repagination note takes no taps.
+                if !ready || request.touch_reading_hub.relayout_pending() {
                     self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
                 }
-            } else if ready {
-                ui::app_render::render_reading_sheet_overlay_with_hit_map(
-                    &mut self.fb,
-                    request,
-                    &mut self.displayed_hit_map,
-                );
             } else {
-                ui::app_render::render_reading_sheet_overlay(&mut self.fb, request);
-                self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
+                let chapter_title =
+                    Self::sd_chapter_title(self.store.as_ref(), self.store_book, request);
+                if ready {
+                    ui::app_render::render_reading_sheet_overlay_with_hit_map(
+                        &mut self.fb,
+                        request,
+                        chapter_title,
+                        &mut self.displayed_hit_map,
+                    );
+                } else {
+                    ui::app_render::render_reading_sheet_overlay(
+                        &mut self.fb,
+                        request,
+                        chapter_title,
+                    );
+                    self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
+                }
             }
         } else {
             self.draw_shell(request, false);
@@ -1557,9 +1597,7 @@ impl WebEmulator {
         let book_index = ReaderSource::from_book_id(request.book_id)
             .sd_index()
             .unwrap_or(0);
-        if request.reading_overlay.is_touch_type_sheet()
-            && request.touch_reading_hub.relayout_pending()
-        {
+        if request.touch_reading_hub.relayout_pending() || request.touch_reading_hub.type_sample() {
             return self.store_book == Some(book_index) && self.load_status == LoadStatus::Ready;
         }
         !self.awaiting_resume(book_index)
@@ -1571,6 +1609,10 @@ impl WebEmulator {
     /// the page-in-chapter counter in the footer, or the loading book plate
     /// while the pretend card is busy.
     fn draw_reader_page(&mut self, request: app_core::RenderRequest) {
+        if request.touch_reading_hub.type_sample() {
+            ui::app_render::draw_type_sample(&mut self.fb, request);
+            return;
+        }
         let book_index = ReaderSource::from_book_id(request.book_id)
             .sd_index()
             .unwrap_or(0);
@@ -1613,10 +1655,8 @@ impl WebEmulator {
             &label,
             request.orientation == DisplayOrientation::LandscapeButtonsTop,
         );
-        if request.reading_overlay.is_touch_type_sheet()
-            && request.touch_reading_hub.relayout_pending()
-        {
-            ui::app_render::draw_type_relayout_notice(&mut self.fb, request.orientation);
+        if request.touch_reading_hub.relayout_pending() {
+            ui::app_render::draw_type_relayout_notice(&mut self.fb);
         }
     }
 
@@ -2961,6 +3001,47 @@ mod tests {
         assert!(emu.state.reading_overlay.is_none());
     }
 
+    /// A pick keeps the last book's store until the new body arrives. The
+    /// key sheet raised in that gap names no chapter, and once the book
+    /// has loaded it names the new book's own.
+    #[test]
+    fn the_key_sheet_does_not_name_the_last_books_chapter_while_a_pick_loads() {
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        let mut now = 3000.0;
+        let title = |emu: &WebEmulator| {
+            let request = emu.state.render_request(RenderKind::Page);
+            WebEmulator::sd_chapter_title(emu.store.as_ref(), emu.store_book, request).to_string()
+        };
+        press(&mut emu, &mut now, &[Button::Confirm]);
+        let alice = reading_shelf_index(&emu);
+        let alice_title = title(&emu);
+        assert!(!alice_title.is_empty(), "the open book names its chapter");
+
+        // Pick another book and raise the sheet before its body arrives.
+        go_home(&mut emu, &mut now);
+        press(&mut emu, &mut now, &[Button::Back]);
+        assert_eq!(emu.state.view, AppView::Library);
+        while usize::from(emu.state.selection) > CAROL_ROW {
+            press(&mut emu, &mut now, &[Button::Previous]);
+        }
+        emu.input(Button::Confirm, now + 100.0);
+        emu.input(Button::Confirm, now + 200.0);
+        assert_eq!(emu.state.view, AppView::Reading);
+        assert!(emu.state.reading_overlay.is_bezel_sheet());
+        assert_ne!(reading_shelf_index(&emu), alice, "the pick is another book");
+        assert_eq!(emu.store_book, Some(alice), "whose body has not arrived");
+        assert_eq!(title(&emu), "");
+
+        settle(&mut emu, now + 200.0);
+        assert_ne!(emu.store_book, Some(alice));
+        assert_ne!(title(&emu), alice_title);
+        assert!(
+            !title(&emu).is_empty(),
+            "the loaded book names its own chapter"
+        );
+    }
+
     /// A Wi-Fi session does not survive a sleep either: the wake shows the
     /// connect offer, and the old session's queued steps do not play out on
     /// a Wireless screen nobody started a session from.
@@ -3971,7 +4052,8 @@ mod tests {
         );
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::TouchTypeSheet);
 
-        // Uncached FontSize::Large takes 2 refreshes (pending plate + settled), preserves anchor, keeps sheet open.
+        // Picking uncached FontSize::Large costs a sample. Closing the sheet costs the
+        // note over the departed page and the page in its new type, at the same place.
         let r_large = emu.refresh_count;
         tap_setting_target(
             &mut emu,
@@ -3980,26 +4062,28 @@ mod tests {
             SettingValue::FontSize(FontSize::Large),
         );
         assert_eq!(emu.refresh_count, r_large + 1);
+        assert_eq!(emu.state.font_size, FontSize::Medium);
+        assert!(!emu.state.touch_relayout_pending);
+        tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
+        assert_eq!(emu.refresh_count, r_large + 2);
         assert!(emu.state.touch_relayout_pending);
-        assert_eq!(emu.displayed_hit_map.targets().len(), 1);
-        assert_eq!(
-            emu.displayed_hit_map.targets()[0].tap,
-            Some(UiAction::DismissReadingOverlay)
-        );
         // Snapshot during pending relayout reflects pre-edit rollback state safely.
         emu.refresh_snapshot();
         assert_eq!(emu.snapshot[5], FontSize::Medium as u32);
         now = settle(&mut emu, now);
-        assert_eq!(emu.refresh_count, r_large + 2);
+        assert_eq!(emu.refresh_count, r_large + 3);
         assert_eq!(emu.state.font_size, FontSize::Large);
         assert!(!emu.state.touch_relayout_pending);
-        assert_eq!(emu.state.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
         assert_eq!(
             emu.store.as_ref().unwrap().page_for_anchor(original_anchor),
             emu.state.page
         );
 
-        // Flipping back to cached Medium takes 1 refresh.
+        // Flipping back to cached Medium takes the sample and 1 more refresh.
+        for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            tap_target(&mut emu, &mut now, UiAction::OpenReadingOverlay(overlay));
+        }
         let r_med = emu.refresh_count;
         tap_setting_target(
             &mut emu,
@@ -4007,12 +4091,12 @@ mod tests {
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Medium),
         );
-        assert_eq!(emu.refresh_count, r_med);
-        assert_eq!(emu.displayed_hit_map.len(), 1);
+        assert!(!emu.state.touch_relayout_pending);
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
-        assert_eq!(emu.refresh_count, r_med);
-        now = settle(&mut emu, now);
         assert_eq!(emu.refresh_count, r_med + 1);
+        assert_eq!(emu.displayed_hit_map.len(), 0);
+        now = settle(&mut emu, now);
+        assert_eq!(emu.refresh_count, r_med + 2);
         assert_eq!(emu.state.font_size, FontSize::Medium);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
         assert_eq!(
@@ -4089,16 +4173,17 @@ mod tests {
             UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
         );
 
-        // Pending dismissal via Close while LineSpacing relayout runs settles directly into bare Reading.
+        // Close lays the book out in the new spacing.
         tap_setting_target(
             &mut emu,
             &mut now,
             SettingKey::LineSpacing,
             SettingValue::LineSpacing(LineSpacing::Relaxed),
         );
-        assert!(emu.state.touch_relayout_pending);
+        assert!(!emu.state.touch_relayout_pending);
         tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert_eq!(emu.state.view, AppView::Reading);
+        assert!(emu.state.touch_relayout_pending);
         now = settle(&mut emu, now);
         assert_eq!(emu.state.line_spacing, LineSpacing::Relaxed);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
@@ -4123,9 +4208,7 @@ mod tests {
                 SettingKey::FontFamily,
                 SettingValue::FontFamily(fam),
             );
-            now = settle(&mut emu, now);
         }
-        assert_eq!(emu.state.font_family, FontFamily::Custom);
 
         tap_setting_target(
             &mut emu,
@@ -4133,49 +4216,66 @@ mod tests {
             SettingKey::FontWeight,
             SettingValue::FontWeight(FontWeight::Heavy),
         );
-        now = settle(&mut emu, now);
-        assert_eq!(emu.state.font_weight, FontWeight::Heavy);
-
         tap_setting_target(
             &mut emu,
             &mut now,
             SettingKey::Alignment,
             SettingValue::Alignment(Alignment::Left),
         );
-        now = settle(&mut emu, now);
-        assert_eq!(emu.state.alignment, Alignment::Left);
+        assert_ne!(emu.state.alignment, Alignment::Left);
 
         tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Settings));
         assert_eq!(emu.state.view, AppView::Settings);
+        assert_eq!(emu.state.font_family, FontFamily::Custom);
+        assert_eq!(emu.state.font_weight, FontWeight::Heavy);
+        assert_eq!(emu.state.alignment, Alignment::Left);
         tap_target(&mut emu, &mut now, UiAction::Back);
         now = settle(&mut emu, now);
         assert_eq!(emu.state.view, AppView::Reading);
         assert_eq!(emu.state.reading_overlay, ReadingOverlay::None);
 
-        // Sleep during pending relayout rolls back unapplied edit and wakes cleanly on Home.
-        tap_target(
-            &mut emu,
-            &mut now,
-            UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub),
-        );
-        tap_target(
-            &mut emu,
-            &mut now,
-            UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
-        );
+        // Power after Close has started a relayout sleeps once it is done.
+        for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            tap_target(&mut emu, &mut now, UiAction::OpenReadingOverlay(overlay));
+        }
         tap_setting_target(
             &mut emu,
             &mut now,
             SettingKey::FontSize,
             SettingValue::FontSize(FontSize::Large),
         );
+        tap_target(&mut emu, &mut now, UiAction::DismissReadingOverlay);
         assert!(emu.state.touch_relayout_pending);
+        // The old page is up under the note, and nothing on it can be tapped.
+        assert_eq!(
+            emu.displayed_hit_map,
+            HitMap::empty_plate(emu.state.orientation, AppView::Reading)
+        );
         emu.input(Button::Power, now);
         assert!(emu.sleeping);
         emu.input(Button::Power, now + 100.0);
         assert!(!emu.sleeping);
         assert!(!emu.state.touch_relayout_pending);
-        assert_eq!(emu.state.font_size, FontSize::Medium);
+        assert_eq!(emu.state.font_size, FontSize::Large);
+
+        // Power over a choice still waiting takes it to sleep.
+        now += 200.0;
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        now = settle(&mut emu, now);
+        for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            tap_target(&mut emu, &mut now, UiAction::OpenReadingOverlay(overlay));
+        }
+        tap_setting_target(
+            &mut emu,
+            &mut now,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Small),
+        );
+        assert_eq!(emu.state.font_size, FontSize::Large);
+        emu.input(Button::Power, now);
+        assert!(emu.sleeping);
+        assert_eq!(emu.state.font_size, FontSize::Small);
+        assert_eq!(emu.state.type_draft, None);
     }
 
     #[test]

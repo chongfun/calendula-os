@@ -505,7 +505,7 @@ fn touch_type_sheet_font_change_preserves_reading_position() {
         .expect("current page anchor");
 
     device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -565,7 +565,7 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
 
     let before_events = device.log.len();
     card.disk.fail_after_writes(0);
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -581,13 +581,10 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
         &device.log[before_events..]
     );
 
-    // Production rollback path in `Device::deliver` restores Medium, page, and overlay automatically.
+    // Production rollback path in `Device::deliver` restores Medium and the page automatically.
     assert_eq!(device.app.font_size, display::font::FontSize::Medium);
     assert_eq!(device.app.page, page_at_medium);
-    assert_eq!(
-        device.app.reading_overlay,
-        app_core::ReadingOverlay::TouchTypeSheet
-    );
+    assert!(device.app.reading_overlay.is_none());
 
     // Lift the fault: flushing the pending save and sleeping keeps the
     // rolled-back Medium layout rather than leaking Large.
@@ -603,7 +600,7 @@ fn touch_type_sheet_refused_closeout_preserves_old_layout_and_retries() {
     assert_eq!(woken.app.view, AppView::Reading);
     assert_eq!(woken.app.page, page_at_medium);
     woken.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
-    woken.touch(app_core::touch::UiAction::SetSetting {
+    woken.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -745,7 +742,7 @@ fn touch_first_delivered_scanned_invalidates_session_and_recovers_after_fresh_se
     assert_eq!(device.app.active_book_epoch, Some(device.app.catalog_epoch));
 
     device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -967,7 +964,7 @@ fn touch_first_dropped_scanned_fences_extend_chapters_jump_and_type_sheet() {
         device.settle();
         let writes_before = device.card.disk.writes();
         let log_before = device.log.len();
-        device.touch(app_core::touch::UiAction::SetSetting {
+        device.choose_type(app_core::touch::UiAction::SetSetting {
             key: app_core::SettingKey::FontSize,
             value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
         });
@@ -1410,7 +1407,7 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
     device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     let log_before = device.log.len();
     card.disk.refuse_read_in(Some(0));
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -1432,7 +1429,7 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
     assert_eq!(device.app.font_size, display::font::FontSize::Medium);
 
     // Retrying once the card answers succeeds in the preserved session.
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Large),
     });
@@ -1447,7 +1444,7 @@ fn touch_first_transient_probe_fault_during_relayout_preserves_session() {
     device.app.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
     let mismatch_log_before = device.log.len();
     card.disk.refuse_read_in(Some(0));
-    device.touch(app_core::touch::UiAction::SetSetting {
+    device.choose_type(app_core::touch::UiAction::SetSetting {
         key: app_core::SettingKey::FontSize,
         value: app_core::SettingValue::FontSize(display::font::FontSize::Small),
     });

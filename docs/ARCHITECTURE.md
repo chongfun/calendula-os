@@ -41,7 +41,7 @@ flowchart TD
     fw_common["fw-common<br/>shared app::run, channels, log,<br/>app_desc, bench_selftest, pad, upload, catalog, wifi_server"]
     display_crate["display<br/>1 bpp framebuffer<br/>drawing + fonts<br/>EPD transforms"]
     proto["proto<br/>bounded book/storage/text/cache models<br/>ZIP/EPUB/XHTML parser pieces"]
-    hal_ext["hal-ext<br/>MCU-neutral drivers: bq27220,<br/>cw2017, bm8563, gt911, spi_dma"]
+    hal_ext["hal-ext<br/>MCU-neutral drivers: bq27220,<br/>cw2017, bm8563, sht40, gt911, spi_dma"]
     ui["ui<br/>bounded layout/render helpers"]
 
     epd["EPD panel (X4: SSD1677/UC8179, X3: UC8253/UC8279d)<br/>framebuffer / previous-frame RAM"]
@@ -65,6 +65,7 @@ flowchart TD
 
     app_task -.-> fw_common
     fw_common -.-> app_core
+    fw_common -.-> hal_ext
     display_task -.-> app_core
     display_task -.-> fw_common
     display_task -.-> display_crate
@@ -99,9 +100,10 @@ flowchart TD
 - Reader state ownership is single-writer: only `app_task` mutates page/menu state.
 - Messages are small `Copy` values. Bulk bytes stay in caller-owned buffers.
 - Power requests display sleep through `display_task`; it never touches SPI.
-- Hardware assumptions live in one of two places:
-  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) for S3 boards.
+- Hardware assumptions live in one of three places:
+  - Board wiring in `fw-c3/src/main.rs` and `fw-c3/src/tasks/input.rs` (for C3 X3/X4), and `fw-s3/src/board/{mod,x4_pro}.rs` (with `fw-s3/src/sdmmc.rs` for X4 Pro's SDMMC transport) and `fw-s3/src/board/sticky.rs` for S3 boards.
   - Controller protocol in `display/src/epd/` (`ssd1677`, `uc8253`, `uc8179`, `uc8279_x4`, `uc8279_text`, `ssd2677`, `sticky`, `probe`).
+  - How a card on a shared SPI bus is identified in `storage/src/shared_spi.rs`: the 400 kHz clock, the wake and idle byte counts, the wait limits and the card-switch timing. Only the Sticky uses it. `fw-c3/src/sd_session.rs` has its own copy of the clock and the byte counts for the X3 and X4.
 
 ## Workspace
 
@@ -109,7 +111,7 @@ flowchart TD
 app-core/  app state reducer and Copy message contracts shared by firmware/tools
 display/   framebuffer, drawing primitives, EPD controller constants and address math
 hal-ext/   MCU-neutral embedded-hal / embedded-hal-async drivers
-           (bq27220, cw2017, bm8563, gt911, spi_dma including EpdBus::rst_mut
+           (bq27220, cw2017, bm8563, sht40, gt911, spi_dma including EpdBus::rst_mut
            and EpdBus::wait_uc_idle_high); no ESP dependency
 fw-common/ shared #![no_std] firmware seams (app::run, channels/holders, app_desc,
            log, bench, bench_selftest, pad, upload, catalog, wifi_server,
@@ -214,6 +216,14 @@ that budget stays observable. The smaller scratch buffers are reused
 directly as TCP socket and HTTP buffers. Once loaned, the reader pipeline cannot come back: leaving
 the Wireless screen after the radio ran maps to `SyncCommand::Exit`, which is
 a software reset; boot restore then reloads the saved position.
+
+A board can cap the radio's transmit power through
+`BoardCapabilities::wifi_max_tx_power`. The reTerminal Sticky asks for 17 dBm,
+as Seeed's firmware does, to limit heat near its card slot. The X4 Pro keeps the
+radio's default. The cap needs a running radio, so `cap_tx_power` in the S3
+`tasks/wifi.rs` applies it after `WifiController::new` and again after every
+`set_config`, and logs what the driver reports back. A driver that reports more than
+the cap gets its own log line.
 
 Before the loan the display task flushes any coalesced reading position
 to durable state, because the session's only exit is the reset; a failed
@@ -646,17 +656,20 @@ gates and then scans forward, the UC8179 scans rows in reverse and pads after.
 On the UC8179, `FastClean` is a clearing refresh from the target's complement,
 where the UC8279 runs it as a fast update. The UC8179 sequence matches the
 reference driver's recorded trace and has not run on a UC8179 unit.
-`fw_s3::probe_report::active_driver_token` logs the matching driver token to
+`fw_s3::epd_probe::active_driver_token` logs the matching driver token to
 `READER/PROBE.TXT`.
 
 The reTerminal Sticky has a question of its own, SSD1677 or SSD2677, and
 `display::epd::sticky` answers it apart from the probe above. An SSD2677 has to
 answer `0x70` with `0x07` and idle with `BUSY` high. An SSD1677 has to hold
 `BUSY` low and return chip ID `01` in its status byte (`0x2F`). Two passes must
-agree. Anything else names no controller, and the panel must stay untouched.
+agree. If they name no controller, boot tries two more. After that the panel gets
+no commands beyond the probe's reads.
 `display::epd::ssd2677` holds that controller's protocol, whose `PanelState`
-decides when a refresh needs a new init or has to be a full one. No firmware uses
-either module yet, and neither has run on a Sticky.
+decides when a refresh needs a new init or has to be a full one. `Ssd1677State`
+in `display::epd::sticky` does the same for that controller. One unit read
+`FF FF FF`, `BUSY` low and `01`, and has drawn as an SSD1677. The `ssd2677`
+module has not run on a Sticky.
 
 A live probe costs ~70 ms on the X4 and ~200 ms on the X3, whose UC8279d is not
 bench-proven to answer the short reset pulse and so retries a missed screening
@@ -825,6 +838,254 @@ Addressing handles the hardware specifics of each controller:
   - BUSY is active low.
   - Streams 792×528 visible pixels in direct row order; the controller is
     configured for 792×600 gates (extra gates fall outside the panel).
+
+### The Sticky's power latch and pads
+
+The reTerminal Sticky (`--no-default-features --features sticky`) keeps its
+own power on through a D flip-flop. GPIO45 (hold) is its data and GPIO46 (lock) its
+clock. A rise of the lock copies the hold to the output, which keeps the board on
+while it is high, and otherwise the output does not change. So the hold has to be
+high before the lock rises, and the lock must not rise while the hold is low. A
+software reset drops both pads and is still safe, because a low lock keeps the
+output as it is. This comes from Seeed's schematic. Nobody has run the board on
+battery with this firmware yet.
+
+`board::early_boot` drives the hold, then the lock. After them it sets every rail,
+the charger enable, the touch reset, and the unused microphone and buzzer pads to a
+level (`BOOT_PADS` in `fw-s3/src/board/sticky/pads.rs`). The touch rail starts off,
+and the input task turns it on later.
+
+An earlier run can leave those pads held, and a held pad ignores its driver.
+`Output::new` in esp-hal lifts a hold while the driver is still off, so
+`sticky::pads` works on the registers. It puts the level behind the hold and
+turns the driver on, and only then lifts the hold. A `bench-selftest` build
+checks this on every power-on. It holds the pads, resets once, and logs what the
+next boot inherited.
+
+This board builds with `display/one-bit`, which drops the gray layer and the gray
+faces, and logs over UART0 because its USB port is a UART bridge.
+
+### The Sticky's touch controller
+
+The GT911 has I2C0 to itself (GPIO2, GPIO3), away from the gauge, clock and
+SHT40 on I2C1. It also has its own rail (GPIO42), reset (GPIO41) and interrupt
+line (GPIO21). `sticky::touch` owns all of it inside the input task.
+
+The controller needs about half a second of waits to start.
+`fw_common::sticky_touch::TouchBringUp` hands out those steps one at a time as
+the input task polls, so the keys work meanwhile. The interrupt line's level as
+reset rises picks the I2C address, 0x5D or 0x14. The firmware then looks at both.
+It logs the address, the product ID, the firmware version and the coordinate
+range from the chip. If three resets find no controller, the board cuts the rail,
+logs that only the keys work, and tries again every 30 seconds. A chip with
+another product ID than "911", which Seeed's firmware also requires, counts as no
+controller. The firmware clears the status register of the chip that it found,
+because a frame from before the reset would read as a finger.
+
+`RunningTouch` in the same module decides what each read of a running controller
+means. The input task restarts the controller from a cold rail after ten failed
+reads in a row, or at once when a line of the idle bus is low. The bus pull-ups
+are on the touch rail, so a low line means that the rail is off, and each read on
+such a bus could block the processor for 50 ms while esp-hal tries to free it. A
+restarted controller never reports the lift of a finger that was down before, so
+the first result after a start is a lift, which frees the recognizer for the next
+tap.
+
+`poll_touch` keeps the four results of the shared `TouchPollResult` apart. A poll
+with no new report is `NoReport`, an explicit report of zero contacts is a
+`Sample` without a point. A bus error, an impossible contact count or a point far
+outside the coordinate range is `TransportError`, which cancels the contact. A
+report with a new track ID but no lift between counts as two contacts, because one
+finger left and another landed between two reads. While the controller starts, the
+result is `Unavailable`. Gestures, hit maps and the sleep veto are the shared
+ones that the X4 Pro uses.
+
+A contact on the glass vetoes the idle sleep, on this board and on the X4 Pro.
+`TouchPollController` ends that veto after 8 seconds without a move of more than
+the tap drift, and after a minute even if the contact keeps moving. Reports of
+several contacts never count as moves. The finger then stays suppressed until it
+lifts. A reader face down in a bag therefore still goes to sleep.
+
+`fw_common::sticky_touch::map_touch_point` turns a raw point into what the reader
+sees, and its host tests compare that with the display's own `FbFrame` maps for
+every point in all four orientations. On this board raw X runs along the short
+side and raw Y along the long side:
+
+| | From raw (480 x 800) |
+|---|---|
+| Panel buffer | `x = raw_y`, `y = 479 - raw_x` |
+| `LandscapeButtonsBottom` | `x = raw_y`, `y = raw_x` |
+| `LandscapeButtonsTop` | `x = 799 - raw_y`, `y = 479 - raw_x` |
+| Both portrait holds | `x = raw_x`, `y = 799 - raw_y` |
+
+Settings cannot select `PortraitButtonsRight`, which draws through the same frame
+as `PortraitButtonsLeft`. On a unit with the SSD2677 panel the table is right only
+if `ssd2677::fill_chunk` puts the buffer the same way up as the SSD1677 path does,
+and no such unit has run this firmware.
+
+A controller that reports another range has its points scaled to 480 x 800 first,
+and the log warns about the range. The mapping comes from two other Sticky drivers
+and from this board's own write direction. The owner checked it by hand on a
+release build of b674ec26, in `PortraitButtonsLeft` on USB power. The four corners,
+the edge midpoints, four swipes, the footer, Back, a list row, page turns by tap
+and swipe, and a center tap all did the right thing, without an error or a contact
+that nobody made. Both landscape holds rest on host tests, and nobody has tried
+touch on battery.
+
+A `serial-log` build writes `s3-touch:` lines after it has sent the action, since
+a print blocks. A contact gets one line when it starts and one for its gesture
+with the action. It gets a last line when the controller reports the lift, or when
+a failed read cancels it. A second finger also gets a line. The X4 Pro only logs
+the actions.
+
+GPIO3 is also a strap. The chip reads it at a reset only when the
+`STRAP_JTAG_SEL` fuse is set. The boot log prints the fuse and the level it read.
+
+### How the S3 boards enter deep sleep
+
+`fw_s3::tasks::power` runs the same steps on the X4 Pro and the Sticky once the
+panel is asleep. It borrows the wake key from the input task and waits until the
+key has read released for 60 ms (`app_core::WakeKeyGate`), because the key wakes
+the chip by its level and a bouncing contact would do so at once. A press during
+that wait cancels a sleep that the idle timeout started. After an explicit request
+the press is the request, so the sleep goes on when it ends. The input task then
+answers a fence with one last poll and uses no bus until it gets the key back, so
+the sleep cannot cut an I2C transfer short. The key is read once more after that. If
+it is down again, an idle sleep is canceled, and an explicit one gives the key back
+and starts over from the loan.
+
+A wake is a reset, and the bootloader starts the other slot if the running one was
+not marked valid. The other slot can hold stock firmware, which does not lift the
+pad holds that a sleep leaves. So the reader stays awake, and logs that once, while
+the running slot is still on trial in `otadata`, or if the boot could not read
+`otadata`. Erased `otadata`, as after a flash over USB, has no trial.
+
+### The Sticky's deep sleep
+
+The idle timeout and a hold of the OK key both end in deep sleep, and the OK key
+wakes the chip through ext1. `prepare_deep_sleep` asks for that wake first, since
+the request is the only step that can fail and return. esp-hal arms the key later,
+inside `sleep_deep`, when the rails are off already. From there it sleeps or
+panics, and the panic handler resets into `pads::reconcile`, which turns the rails
+on again. After the request, `sticky::pads` walks
+`fw_common::sticky_sleep::SLEEP_PADS`, which lists what every pad does during
+sleep and why. The two latch pads stay high and held. The panel, card and touch
+rails go off, and every line to a part without power is low or not driven. The card
+detect pad is off too, because a card holds it at ground and the only pull-up is the
+chip's own. The charger stays enabled.
+
+The X4 Pro sets its panel holds in `arm_sleep_holds`, when a sleep can still be
+canceled. Nothing happens there on the Sticky, so a canceled sleep finds its
+rails on and the card still identified. The input task stops using the touch bus
+as it answers the last fence before sleep (`pause_touch`), and carries on when it
+gets the wake key back.
+
+The digital pads (GPIO22 and up) only keep their holds through deep sleep with
+`dg_pad_autohold_en` set. With it, esp-hal also turns off the digital pads that
+have no hold as the chip goes to sleep. That takes the flash pads away while a
+helper of its loop still runs from flash. The helper is in the instruction cache
+by then, because the loop has already called it for GPIO22. The loop is in RAM only
+because the compiler inlines it. `tools/sleep_entry.py` checks both in every image
+that `tools/check.sh s3-stack-frames` builds or `tools/build-release.sh` packages.
+
+A wake is a fresh boot. `pads::reconcile` lifts the holds as after any reset, the
+card is identified again, the panel starts with an init and a full waveform, and
+the touch controller starts from a cold rail.
+
+Stock firmware cannot use the card or the panel while their pads are held. Only
+the last step before sleep sets those holds, and a wake boots Calendula, which
+lifts them. The check of the running slot above ensures that. A reset through EN, which `esptool` also uses, clears them as well.
+Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
+are read, `reconcile` has already run, so stock firmware starts with nothing held.
+
+The timer wake and one wake with the key were tested on USB power, before the
+release wait, the slot check and the card detect change. Sleeping on battery has
+not been tested.
+
+### The Sticky's panel and the bus it shares
+
+The panel and the microSD card are both on SPI2. An unpowered card pulls the
+lines down, so the boot pads turn both rails on and deselect the card before
+anything uses the bus. `sticky::panel_id` then identifies the controller by hand,
+and `StickyPanel` (`sticky::panel`) takes SPI2 with DMA at 10 MHz. If the probe
+names no controller, the panel gets no commands beyond the probe's reads. Frames
+are dropped and the rest of the firmware runs.
+
+Such a boot also leaves its slot unmarked (`PanelId::may_mark_slot_valid`), since
+nobody can see what the image does. If the image came from a card update, the stock
+bootloader returns to the other slot at the next reset. An image that was marked
+valid on an earlier boot stays valid.
+
+`storage::shared_spi::SharedBus` owns the panel and implements
+`StorageTransport`, so a card session borrows the bus and the panel together. It
+is generic over the board's pins (`sticky::media::StickyBus`), so host tests run
+it and the SD driver against a model of the card
+(`storage/tests/shared_spi_scenarios.rs`).
+
+On a Sticky, an earlier build of this code identified two cards, read raw blocks,
+refreshed the panel four times inside one session, and wrote and read back a
+file. Later builds scanned a library and turned pages. The wait limit, the
+refusal and the switch handling below have not run on one yet. Pulling a card
+while idle or during a scan, an upload over Wi-Fi, and an update from the card
+have not been tested either.
+
+- The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
+  session deselects the card and puts the panel's 10 MHz back.
+- A progress repaint goes through the session's block device, as on the C3
+  boards. The card is deselected and the clock is the panel's until it settles.
+- An identified card is not identified again in later sessions. An operation that
+  fails, or an empty slot, ends that. A card swapped unseen fails to mount, and
+  the session starts over.
+- An identification sends at most 75,000 bytes, which take 1.5 s at 400 kHz. A
+  card that never answers gets three CMD0 and about 31,000 bytes, which take 0.6 s
+  plus 0.3 s of the driver's delays. The time between transfers comes on top and
+  has not been measured. If the first try fails, the second one starts by ending a
+  multi-block write, because a card left in one takes CMD0 for data.
+- A card that fails both tries gets no more traffic until the slot has been empty
+  or the board restarts, so it costs one wait and not one for each session. A
+  failure of the SPI peripheral does not count, and neither does one while the
+  card is still being pushed in.
+- The slot's switch (GPIO11, low with a card in) is read before every SPI
+  transaction. It has no filter, so the slot counts as empty only after five
+  samples over 1 ms. An empty slot gets no traffic, and the session fails with
+  `CardInit`, as a missing card does on the X4 Pro.
+- The input task polls the same switch through one shared `Input`, and a
+  `SlotWatch` tells the bus when two polls in a row found the slot empty. That
+  catches a card pulled or swapped while the panel has the bus or an upload
+  session waits.
+- Once the slot has been empty, the rest of that session fails without traffic,
+  even if a card comes back. The next session identifies the card.
+- A refresh first identifies a card that no session has met, because a card in SD
+  mode can take panel traffic for commands. That does not rescan the library, so
+  the books of a card put in at run time appear with the next scan. A progress
+  repaint does the same for a card swapped in during its session, and that
+  session stays over. The panel's init and sleep commands go out without it,
+  as the boot probe of the panel does before any session can run. They are a
+  few fixed bytes, and both cards tested were identified after that probe.
+- A card that is going in counts as seated after twenty polls in a row with the
+  switch closed, which take 300 ms. One empty poll starts that count again. A
+  seated card stays seated through a bounce, until two polls in a row are empty.
+- GPIO8, the chip select, only ever has its level changed, because `Output::new`
+  would let the pad float.
+
+The card's rail stays on until deep sleep.
+
+`Ssd1677Refresh::steps` and `ssd2677::FlushPlan::steps` list what each refresh
+sends, and host tests check that order. A refresh that did not settle leaves the
+state unknown, and the next one starts with an init and a full waveform. A sleep
+from that state resets an SSD1677 to stop its booster, and then sends deep sleep.
+
+`FastClean` runs as a full refresh on both controllers. On this board the planner
+counts the refresh that ran, not the one it asked for. On the SSD1677, a full refresh holds `BUSY` for 1,505 ms and a fast
+one for 469 ms at a panel reading of 26 C. Changing between them needs no new
+init. Every refresh sends the border setting (`0x3C`) and Display Update Control 1
+(`0x21`) that go with its kind.
+
+The SSD1677 picks its waveform from its own temperature sensor, as in Seeed's
+firmware. The SHT40 on the sensor bus (`sticky::temperature`) picks the SSD2677's.
+It read 23.5 C when the SSD1677 read 26 C. It is polled about once a minute, and
+its last good reading outlives three failed polls in a row. Without a reading, the
+refresh takes the code for 21 to 30 C.
 
 ### Staging the next page
 
@@ -1000,37 +1261,52 @@ re-anchoring `touch_viewport_start` so `Orientation` stays visible across rotati
 `settings_return_origin = ReturnOrigin::Reading` and opening on the page containing
 `SettingKey::RefreshPolicy` via `touch_settings_page_start_for_key` so landscape skips the
 already-visible typography page while keeping page 1 reachable via `Prev`, and `TO BOOK` returns to
-bare Reading without resurrecting `TouchTypeSheet`, disabled while relayout work is pending), while active, unavailable,
-or boundary options emit no actionable tap (0-refresh no-ops). When settled, `TouchTypeSheet`
+bare Reading without resurrecting `TouchTypeSheet`), while active, unavailable,
+or boundary options emit no actionable tap (0-refresh no-ops). `TouchTypeSheet`
 partitions its card body with swallow targets, sets `outside_tap = Some(DismissReadingOverlay)`, and
 sets `SwipePolicy::DISMISS_READING_OVERLAY` so tapping the exposed reading page or swiping downward
-dismisses the sheet (while horizontal swipes stay inert), whereas pending relayout clears both
-`outside_tap` and `swipe` (`SwipePolicy::NONE`) and leaves only `CLOSE` active (also retained via
-`HitMap::retain_type_close()`). `app_core::storage_command_for_transition` constructs `OpenBook { previous: Some(old_state),
-pointer: Some(new_settings), resolve_place: true }`, saving the departing anchor under the old
-layout before rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
-When `fw-common`'s `app_task` (`dispatch_transition_storage` / `apply_storage_dispatch_outcome`) accepts
-that command for sending or parking, it sets `ReaderState::touch_relayout_pending`
-(`TouchReadingHubCaps::RELAYOUT_PENDING`) and arms the hold and input fence (`TypeRelayoutState`,
-`arm_type_relayout_request`, gated via `type_relayout_work_pending()` / `app_input_lock()`), owning
-rollback on `StorageDispatch::Rejected`, `BookOpenFailed`, `BookOpenUnreadable`, or catalog-invalidating
-`Scanned`. Built-in guide edits update `ReaderState` and render directly without an SD reopen. Before starting an uncached relayout, `fw-s3`'s display task probes
-`storage::book_build::target_layout_cached` read-only as an advisory check (validating section
-metadata and file lengths, not every page anchor inside section bodies): when no dismissal
-intervenes and the subsequent cache load succeeds, cached flips skip the pending plate and settle
-directly in one refresh, whereas uncached rebuilds (or probes whose actual load falls back to
-rebuilding) draw a Close-only pending plate (`"Repaginating book…"` via
-`ui::app_render::draw_type_relayout_notice` above the disabled sheet over the live reading page) as
-refresh 1 and settle in refresh 2 (keeping synchronous SD-card text/image renders honest without
-publishing partial plates). Dismissing the sheet
-before an uncached plate is drawn skips that plate, while dismissing after a cache-hit result frame
-has been queued with the sheet open queues another frame to remove the sheet. During a pending uncached rebuild,
-interrupt-side dismissal latching (`TypeRelayoutTracker`, recording `Close`, physical `Back`, or a
-first capacitive `HomeTap`, swallowing duplicates and ignoring stale `frame_epoch` taps) defers the
-dismissal to completion, and active relayout work adds a `SleepTrigger::Idle` veto in
-`background_work_deferred_by_touch()` alongside active touch contact and pending edge-slide work
-(explicit `Power` sleep is not vetoed by the touch rule and passes through `AppSleepGate`, which delays
-`SleepNow` until the relayout open answers and the final display cycle completes). Hub-origin `ChapterPrev`/`ChapterNext` emits
+dismisses the sheet (while horizontal swipes stay inert).
+
+A choice on the sheet does not lay the book out. For a card book the app holds
+the choice in `ReaderState::type_draft`, and the request carries the drafted settings with
+`TouchReadingHubCaps::TYPE_SAMPLE`, so the sheet shows the choice at once over a
+short sample drawn in place of the page (`ui::app_render::draw_type_sample`, the
+page's own body code with the built-in faces). The storage crate draws a font
+pack's face over that stand-in, as it does for the portrait Settings preview,
+and a failed read puts the stand-in back. A draft that comes back to the type
+the sheet opened with is dropped, and the page returns.
+
+Every way out of the sheet (`CLOSE`, a tap or swipe down on the page, a page
+key, Home, `SETTINGS ->`) applies the draft in one step, so the book is laid out
+once for the last choice and not at all when nothing changed. Power closes the
+sheet the same way and the sleep waits for the new pages. An idle timeout with a
+draft waiting takes the path of a Power press. The built-in guide has no card
+layout to rebuild, so each choice applies to it directly.
+
+On a close that changes the type, `app_core::storage_command_for_transition`
+constructs `OpenBook { previous: Some(old_state), pointer: Some(new_settings),
+resolve_place: true }`, saving the departing anchor under the old layout before
+rebuilding, and `app_core::open_hold` classifies it as `OpenHoldKind::TypeRelayout`.
+When `fw-common`'s `app_task` (`dispatch_transition_storage` /
+`apply_storage_dispatch_outcome`) accepts that command for sending or parking, it
+sets `ReaderState::touch_relayout_pending`
+(`TouchReadingHubCaps::RELAYOUT_PENDING`) and arms the hold and input fence,
+owning rollback on `StorageDispatch::Rejected`, `BookOpenFailed`,
+`BookOpenUnreadable`, or a catalog-invalidating `Scanned`. A rollback lands on the
+page in its old type with no sheet over it. Before the relayout, `fw-s3`'s display
+task probes `storage::book_build::target_layout_cached` read-only as an advisory
+check (validating section metadata and file lengths, not every page anchor inside
+section bodies). A layout already on the card settles in one refresh. Any other
+draws the departed page under a centered note (`"Repaginating book…"` via
+`ui::app_render::draw_type_relayout_notice`) with no touch targets
+(`HitMap::empty_plate`), or the ordinary loading plate once that page is no longer
+resident, and settles in a second refresh. Active relayout work adds a
+`SleepTrigger::Idle` veto in `background_work_deferred_by_touch()` alongside active
+touch contact and pending edge-slide work (explicit `Power` sleep is not vetoed by
+the touch rule and passes through `AppSleepGate`, which delays `SleepNow` until the
+relayout open answers and the final display cycle completes).
+
+Hub-origin `ChapterPrev`/`ChapterNext` emits
 `StorageCommand::JumpChapter` directly (never `ExtendSection`) armed with
 `OpenHoldKind::JumpChapter`, holds the pre-jump hub frame until `Loaded` /
 `BookOpenFailed` / `BookOpenUnreadable` lands (suppressing stale replies and
@@ -2941,6 +3217,14 @@ The firmware now has the e-reader surfaces as explicit app state:
   preserve space for this preview with the additional Margins row.
   The orientation row offers three of the four holds; the buttons-above
   portrait variant stays in the enum for the persistence format only.
+  Under `BezelKeys` the front Previous and Next keys move between rows and
+  Confirm steps the selected value forward. The side pair steps that value
+  back (`PagePrevious`) and forward (`PageNext`), both wrapping, so a value
+  one step behind is one press away. A held side key does not repeat there.
+  The screen says so in `"page keys step the value"`, under the heading in
+  portrait and in the footer corner in landscape. The side pair follows the
+  hold like every other key, so after a step on the Orientation row the
+  key that now sits in the page-forward position is the one that steps on.
 
 In BezelKeys Library and Contents, each screen normally starts at an
 aligned visible-row boundary. Expanding a parent chapter in Contents
@@ -2963,7 +3247,10 @@ moves, scrolls off screen, or collapses its parent), shows
 `"page-back expands sections"` / `"page-back collapses sections"` in the
 footer only when `PagePrevious` can expand or collapse the selected
 branch, and waits for the list load before accepting a navigation or
-chapter choice.
+chapter choice. A Contents title too long for its row ends in an ellipsis
+before the dot leader. The Library sets the book the reader has open in bold
+on every board, with the selection arrow free to sit on another row; the
+touch Library adds a bar in the margin.
 
 Every surface renders in one hold, so `Home`, `Library`, and `Settings` share
 the reading posture rather than rotating independently. Calendula boots into
@@ -2973,9 +3260,22 @@ The shared orientation enum, its persisted byte values, and the cycle order
 remain preserved for saved-state compatibility. Home leads with the current
 book: its title is the visual anchor, with a restrained menu down the side for Continue,
 Library, Sync, and Settings.
-Reading mode keeps the page quiet: tiny book title, rendered-screen count within
-the chapter, symbolic battery, and a thin whole-book progress bar. Home shows a
-small battery percentage because it is a status surface. On the X4, GPIO0 is
+Reading mode keeps the page quiet. Its only furniture is the rendered-screen
+count within the chapter. Under `BezelKeys` the rest is on the portrait key
+sheet, which a named key raises over the bottom of the page. Above its four
+key icons the sheet carries one status line: the whole-book progress rule with
+its percentage, the chapter title (cut with an ellipsis before it reaches the
+battery), and the battery percentage in the corner. The progress is the one
+Home draws, and a book whose page count is not known yet shows no rule. Home
+shows a small battery percentage and, once the book is measured, writes the
+progress as a percentage beside its rule.
+
+Portrait `BezelKeys` screens name each key with an icon over its button. A
+short rule above an icon marks the primary key, the one Confirm presses,
+where landscape sets that key's label in bold. Home's four keys are its whole
+menu, so portrait Home also writes each key's name above its icon.
+
+On the X4, GPIO0 is
 the rough battery source, read through a 2:1 divider assumption. Each sample is
 the median of five conversions, smoothed against the earlier samples (three
 parts old to one part new) and mapped to a percentage through a 14-point Li-Po
@@ -3031,9 +3331,13 @@ storage::book_build     book open, cache build and replay, saved state (host-tes
 storage::book_images    the book's image index on the card, probing, the chapter lookup
 storage::image_decode   decoding images into the orientation packs, nearest the reader first
 storage::image_session  the request and idle image passes, one SD session each
+fw_common::sticky_sleep    what each reTerminal Sticky pad does in deep sleep, and why (host-tested)
+fw_common::sticky_touch    the reTerminal Sticky's touch mapping and the start steps of its GT911 (host-tested)
+fw_common::sleep_run       the verdict of the Sticky's `deep-sleep` bench run, kept in RTC memory (host-tested)
+storage::shared_spi     card sessions on a bus shared with the panel (reTerminal Sticky, host-tested)
 storage::page_images    a reading page's pictures, streamed from the pack into the frame
 proto::image            PNG, baseline/sequential, and single-pass DC or multi-scan AC progressive JPEG decoders, ditherer, fitting, index/pack/token formats
-proto::ota              chip-aware image validation (CHIP_ID_ESP32C3/S3, IDENTITY_X4_PRO)
+proto::ota              chip-aware image validation (CHIP_ID_ESP32C3/S3, IDENTITY_X4_PRO, IDENTITY_STICKY)
 fw_c3::sd_session          SD session open/close, the storage::card::Card impl, uploads
 fw_c3::reader_cache        EPUB-to-cache loading into bounded proto::cache records
 fw_c3::reader_cache_files  cache/state/credential/label file records on the card
@@ -3043,8 +3347,10 @@ fw_c3::sync_mem            the one-way memory loan for the Wi-Fi session
 fw_c3::views               thin C3 wrapper over storage::views (optional input debug overlay)
 fw_c3::tasks::display      task loop, refresh policy, and event publishing (using fw_common::channels + storage::views plates)
 fw_s3::board               X4 Pro pin map, `INPUT_MODEL` (`TouchFirst`), frontlight curve, and deep-sleep pad contract
-fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput
-fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT, active_driver_token)
+fw_s3::board::sticky       reTerminal Sticky pin map, power latch, pad holds and deep sleep, panel ID read, SSD1677 and SSD2677 panel, the bus the card shares with it, GT911 touch on I2C0
+fw_s3::board::clock        the BM8563 (or PCF8563) clock both S3 boards poll from the input task
+fw_s3::epd_probe           X4 Pro bit-banged panel probe using ReconciledOutput (active_driver_token)
+fw_s3::probe_report        boot controller probe report writer (READER/PROBE.TXT)
 fw_s3::display_flush       runtime X4ControllerVariant SPI DMA init, flush, prestage, and sleep (ssd1677 / uc8179 / uc8279-x4)
 fw_s3::frontlight          10 kHz 10-bit LEDC cool/warm frontlight (GPIO8/GPIO9)
 fw_s3::hw_sha              hardware SHA-256 adapter for storage
@@ -3057,7 +3363,7 @@ fw_s3::heap                the PSRAM heap for card fonts, and the switch to the 
 fw_s3::font_selftest       loads every card font at boot (`font-selftest` feature)
 fw_s3::sync_mem            one-way Wi-Fi heap loan and .dram2_prev_fb slot
 fw_s3::mmu                 ESP32-S3 MMU lookup for validating mapped OTA slots
-fw_s3::ota_update          FWUPDX4P.BIN SD updater using slot-0 anchor / slot-1 update policy
+fw_s3::ota_update          FWUPDX4P.BIN / FWUPDSTK.BIN SD updater using slot-0 anchor / slot-1 update policy
 fw_s3::sleep_marker        RTC sleep-wake confirmation stamp
 fw_s3::tasks::*            display/storage loop (`bench: render`/`sleep`), Wi-Fi portal/STA session, GPIO3 deep sleep
 ```

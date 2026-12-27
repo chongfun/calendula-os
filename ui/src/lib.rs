@@ -21,6 +21,8 @@ pub mod reading;
 pub mod render;
 #[cfg(feature = "touch-ui")]
 pub mod touch_render;
+#[cfg(feature = "touch-ui")]
+pub mod type_sample;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiView {
@@ -143,8 +145,8 @@ pub struct UiLibraryRow<'a> {
     /// The book's file name on the card, for Book details; empty when the
     /// row has none to show.
     pub file_name: &'a str,
-    /// The book the reader has open, which the touch Library marks so the
-    /// way back to it is findable in a long list. Always false for a folder.
+    /// The book the reader has open, which the Library marks so the way
+    /// back to it is findable in a long list. Always false for a folder.
     pub open: bool,
 }
 

@@ -1632,6 +1632,33 @@ impl Device {
         self.settle();
     }
 
+    /// Pick `choice` on the Type sheet, opening the sheet over the page when
+    /// it is closed, and close it, which lays the book out again.
+    #[cfg(feature = "touch-ui")]
+    pub fn choose_type(&mut self, choice: app_core::touch::UiAction) {
+        self.sample_type(choice);
+        self.touch(app_core::touch::UiAction::DismissReadingOverlay);
+    }
+
+    /// [`Device::choose_type`], leaving the storage task's work queued.
+    #[cfg(feature = "touch-ui")]
+    pub fn choose_type_only(&mut self, choice: app_core::touch::UiAction) {
+        self.sample_type(choice);
+        self.touch_only(app_core::touch::UiAction::DismissReadingOverlay);
+    }
+
+    /// Pick `choice` on the Type sheet and leave the sheet open.
+    #[cfg(feature = "touch-ui")]
+    pub fn sample_type(&mut self, choice: app_core::touch::UiAction) {
+        use app_core::{touch::UiAction, ReadingOverlay};
+        for overlay in [ReadingOverlay::TouchHub, ReadingOverlay::TouchTypeSheet] {
+            if self.app.reading_overlay != ReadingOverlay::TouchTypeSheet {
+                self.touch(UiAction::OpenReadingOverlay(overlay));
+            }
+        }
+        self.touch(choice);
+    }
+
     /// Dispatch a touch UI action and queue what it owes, running nothing.
     #[cfg(feature = "touch-ui")]
     pub fn touch_only(&mut self, action: app_core::touch::UiAction) {
@@ -2141,7 +2168,15 @@ impl Device {
                 LibraryEvent::RowIsBook { catalog_epoch, .. } => Some(catalog_epoch),
                 _ => None,
             };
-            self.dispatch_transition(&before, command, request_id, fence);
+            #[cfg(feature = "touch-ui")]
+            let origin = if matches!(event, LibraryEvent::CustomFont { .. }) {
+                self.app.font_rescan_origin(&before)
+            } else {
+                before
+            };
+            #[cfg(not(feature = "touch-ui"))]
+            let origin = before;
+            self.dispatch_transition(&origin, command, request_id, fence);
             if let Some(command) = library_browse_command_for_transition(&before, &self.app) {
                 self.queue.push_back(command);
             }

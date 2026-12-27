@@ -310,6 +310,20 @@ fn next_step(current: u8, steps: &[u8]) -> u8 {
     }
     steps[0]
 }
+
+/// The step below `current`, wrapping from the lowest to the highest. A
+/// value between two steps moves down to the lower one.
+fn previous_step(current: u8, steps: &[u8]) -> u8 {
+    let mut i = steps.len();
+    while i > 0 {
+        i -= 1;
+        if current > steps[i] {
+            return steps[i];
+        }
+    }
+    steps[steps.len() - 1]
+}
+
 pub const MAX_SD_CHAPTERS: usize = 128;
 pub const MAX_SD_CHAPTER_SUBSECTIONS: usize = 1024;
 pub const FIRST_SD_BOOK_ID: u32 = 2;
@@ -388,6 +402,11 @@ pub enum InputEvent {
     /// Single capacitive Home tap in `TouchFirst` mode, routed by screen context.
     #[cfg(feature = "touch-ui")]
     HomeTap { battery_percent: u8 },
+    /// The idle time ran out over a type choice that waits in the Type sheet.
+    /// The app task closes the sheet for it, unless there is activity newer
+    /// than `activity`. It is not a press, so it does not count as activity.
+    #[cfg(feature = "touch-ui")]
+    IdleTimeout { activity: u32 },
 }
 
 impl InputEvent {
@@ -835,7 +854,11 @@ impl RefreshPlanner {
             margins: type_settings.margins,
             footer_percent,
             #[cfg(feature = "touch-ui")]
-            touch_reading_hub: last.touch_reading_hub.with_book_unreadable(false),
+            touch_reading_hub: last
+                .touch_reading_hub
+                .with_type_sample(false)
+                .with_relayout_pending(false)
+                .with_book_unreadable(false),
             ..last
         })
     }
@@ -1233,6 +1256,9 @@ impl TouchReadingHubCaps {
     pub const RELAYOUT_PENDING: u8 = 1 << 5;
     /// Terminal unreadable failure latched on the current reading book.
     pub const BOOK_UNREADABLE: u8 = 1 << 6;
+    /// The request's type settings are choices the book is not laid out in
+    /// yet, so the frame shows a sample passage in place of the page.
+    pub const TYPE_SAMPLE: u8 = 1 << 7;
 
     pub const EMPTY: Self = Self(0);
 
@@ -1274,6 +1300,19 @@ impl TouchReadingHubCaps {
             self.0 &= !Self::RELAYOUT_PENDING;
         }
         self
+    }
+
+    pub const fn with_type_sample(mut self, sample: bool) -> Self {
+        if sample {
+            self.0 |= Self::TYPE_SAMPLE;
+        } else {
+            self.0 &= !Self::TYPE_SAMPLE;
+        }
+        self
+    }
+
+    pub const fn type_sample(self) -> bool {
+        (self.0 & Self::TYPE_SAMPLE) != 0
     }
 
     pub const fn relayout_pending(self) -> bool {
@@ -4587,6 +4626,58 @@ pub const fn sleep_settle_decision(
     }
 }
 
+/// What to do after one sample of the key that wakes the chip, taken while the
+/// device goes to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeKeyStep {
+    /// Sample again after [`WakeKeyGate::POLL_MS`].
+    Wait,
+    /// The key has settled in its released state.
+    Released,
+    /// The press asks for the device back.
+    Cancel,
+}
+
+/// Decides when the wake key lets deep sleep start. The key wakes the chip by its
+/// level, so a contact that bounces as the key is let go would wake it at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeKeyGate {
+    trigger: SleepTrigger,
+    released_polls: u8,
+}
+
+impl WakeKeyGate {
+    pub const POLL_MS: u64 = 10;
+    /// Released samples in a row. The first and the last are 60 ms apart.
+    pub const RELEASED_POLLS: u8 = 7;
+
+    pub const fn new(trigger: SleepTrigger) -> Self {
+        Self {
+            trigger,
+            released_polls: 0,
+        }
+    }
+
+    /// Take one sample. A press after an idle timeout is somebody who wants the
+    /// device, and the input task cannot see it while the key is on loan. After an
+    /// explicit request the press is the request itself.
+    pub fn sample(&mut self, pressed: bool) -> WakeKeyStep {
+        if pressed {
+            self.released_polls = 0;
+            return match self.trigger {
+                SleepTrigger::Idle => WakeKeyStep::Cancel,
+                SleepTrigger::Explicit => WakeKeyStep::Wait,
+            };
+        }
+        self.released_polls = self.released_polls.saturating_add(1);
+        if self.released_polls < Self::RELEASED_POLLS {
+            WakeKeyStep::Wait
+        } else {
+            WakeKeyStep::Released
+        }
+    }
+}
+
 /// Determines what render action, if any, the display task should take when sleep is cancelled
 /// after the panel has already drawn the sleep image.
 ///
@@ -4813,6 +4904,10 @@ pub struct ReaderState {
     pub touch_place_pending: bool,
     #[cfg(feature = "touch-ui")]
     pub touch_relayout_pending: bool,
+    /// The type choices made in `TouchTypeSheet` for a card book, held until
+    /// the sheet closes. `None` while they match the page's own settings.
+    #[cfg(feature = "touch-ui")]
+    pub type_draft: Option<TypeSettings>,
     #[cfg(feature = "touch-ui")]
     pub touch_chapter_jump_seq: u16,
     #[cfg(feature = "touch-ui")]
@@ -4957,6 +5052,8 @@ impl ReaderState {
             #[cfg(feature = "touch-ui")]
             touch_relayout_pending: false,
             #[cfg(feature = "touch-ui")]
+            type_draft: None,
+            #[cfg(feature = "touch-ui")]
             touch_chapter_jump_seq: 0,
             #[cfg(feature = "touch-ui")]
             builtin_chapter_count: 0,
@@ -4997,6 +5094,7 @@ impl ReaderState {
         self.reading_overlay = self.reading_overlay.for_input_model(input_model);
         if !matches!(input_model, UiInputModel::TouchFirst) {
             self.touch_relayout_pending = false;
+            self.type_draft = None;
         }
         self
     }
@@ -5067,6 +5165,8 @@ impl ReaderState {
             }
             #[cfg(feature = "touch-ui")]
             InputEvent::HomeTap { battery_percent } => self.apply_home_tap(ctx, battery_percent),
+            #[cfg(feature = "touch-ui")]
+            InputEvent::IdleTimeout { .. } => self,
         };
         #[cfg(feature = "touch-ui")]
         {
@@ -5078,6 +5178,7 @@ impl ReaderState {
             if self.view != AppView::Settings || next.view != AppView::Settings {
                 next.clock_draft = None;
             }
+            next.settle_type_draft();
             if !ReaderSource::from_book_id(next.book_id).is_sd() {
                 next.touch_place_pending = false;
             }
@@ -5175,7 +5276,13 @@ impl ReaderState {
                             }
                             next
                         }
-                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
+                        // The page is about to be laid out again, so the
+                        // key closes the sheet and turns nothing.
+                        ReadingOverlay::TouchTypeSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
+                        ReadingOverlay::BezelSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -5204,7 +5311,13 @@ impl ReaderState {
                             }
                             next
                         }
-                        ReadingOverlay::BezelSheet | ReadingOverlay::TouchTypeSheet => next,
+                        // The page is about to be laid out again, so the
+                        // key closes the sheet and turns nothing.
+                        ReadingOverlay::TouchTypeSheet => {
+                            next.reading_overlay = ReadingOverlay::None;
+                            next
+                        }
+                        ReadingOverlay::BezelSheet => next,
                     }
                 }
                 AppView::Library | AppView::Chapters | AppView::Settings => {
@@ -5400,6 +5513,13 @@ impl ReaderState {
             swap_front_pairs(self.front_buttons, Some(raw)),
         );
         if !matches!(self.view, AppView::Library | AppView::Chapters) {
+            // Step a value only on a press. Each step repaints the screen,
+            // so a held side key does not repeat.
+            if self.view == AppView::Settings
+                && matches!(button, Some(Button::PagePrevious | Button::PageNext))
+            {
+                return self;
+            }
             // Preserve the original physical repeat keys outside the two lists.
             if matches!(
                 raw,
@@ -5719,17 +5839,26 @@ impl ReaderState {
                 }
             }
             (AppView::Wireless, Some(Button::Next | Button::PageNext)) => {}
-            (AppView::Settings, Some(Button::Next | Button::PageNext)) => {
+            (AppView::Settings, Some(Button::Next)) => {
                 next.selection = wrap_next(
                     self.selection,
                     settings_item_count(self.frontlight_available) as u16,
                 );
             }
-            (AppView::Settings, Some(Button::Previous | Button::PagePrevious)) => {
+            (AppView::Settings, Some(Button::Previous)) => {
                 next.selection = wrap_prev(
                     self.selection,
                     settings_item_count(self.frontlight_available) as u16,
                 );
+            }
+            // The side pair steps the selected value, back and forward, so
+            // a value one step behind is one press away. The front pair
+            // keeps moving between rows.
+            (AppView::Settings, Some(Button::PageNext)) => {
+                next = step_setting_by_row(next, self.selection, true);
+            }
+            (AppView::Settings, Some(Button::PagePrevious)) => {
+                next = step_setting_by_row(next, self.selection, false);
             }
             (AppView::Settings, Some(Button::Confirm)) => {
                 next = apply_setting(next);
@@ -6066,6 +6195,7 @@ impl ReaderState {
                     self.reading_overlay = ReadingOverlay::None;
                     #[cfg(feature = "touch-ui")]
                     {
+                        self.type_draft = None;
                         self.touch_place_pending = false;
                         self.touch_relayout_pending = false;
                     }
@@ -6090,9 +6220,33 @@ impl ReaderState {
                     .page_layout
                     .map(|stamp| stamp_after_font_rescan(stamp, kept));
                 // The place the reader chose may now name another pack.
-                let moved = !font_pack_kept(kept, self.font_pack);
-                if self.font_family == FontFamily::Custom && (moved || self.font_pack >= count) {
+                let gone = |family, pack| {
+                    family == FontFamily::Custom && (pack >= count || !font_pack_kept(kept, pack))
+                };
+                let page_font_gone = gone(self.font_family, self.font_pack);
+                if page_font_gone {
                     self.set_typeface(FontFamily::Literata, 0);
+                }
+                #[cfg(feature = "touch-ui")]
+                {
+                    // A picked pack that is gone gives way to the page's own
+                    // typeface. The other choices stay.
+                    let current = self.type_settings();
+                    self.type_draft = self
+                        .type_draft
+                        .map(|mut draft| {
+                            if gone(draft.family, draft.pack) {
+                                (draft.family, draft.pack) = (current.family, current.pack);
+                            }
+                            draft
+                        })
+                        .filter(|draft| *draft != current);
+                    // The page has to be laid out again, and no sheet is open
+                    // during a relayout, so the choices are taken now.
+                    if page_font_gone && self.drafts_type_settings() {
+                        self.reading_overlay = ReadingOverlay::None;
+                        self.settle_type_draft();
+                    }
                 }
             }
             LibraryEvent::CacheCleared { request_id, ok } => {
@@ -6583,6 +6737,7 @@ impl ReaderState {
     /// Snapshot the current view, reading settings, and Library waits for a
     /// render. `requested_at_ms` is zero until the sender stamps the request.
     pub fn render_request(self, kind: RenderKind) -> RenderRequest {
+        let type_settings = self.shown_type_settings();
         RenderRequest {
             kind,
             view: self.view,
@@ -6599,13 +6754,13 @@ impl ReaderState {
             library_rescanning: self.library_browse.rescanning(),
             footer_percent: None,
             refresh_policy: self.refresh_policy,
-            font_size: self.font_size,
-            line_spacing: self.line_spacing,
-            font_weight: self.font_weight,
-            font_family: self.font_family,
-            font_pack: self.font_pack,
-            alignment: self.alignment,
-            margins: self.margins,
+            font_size: type_settings.size,
+            line_spacing: type_settings.spacing,
+            font_weight: type_settings.weight,
+            font_family: type_settings.family,
+            font_pack: type_settings.pack,
+            alignment: type_settings.alignment,
+            margins: type_settings.margins,
             image_mode: self.image_mode,
             frontlight_available: self.frontlight_available,
             frontlight_brightness: self.frontlight_brightness,
@@ -6638,6 +6793,7 @@ impl ReaderState {
                     TouchReadingHubCaps::EMPTY
                 };
                 caps.with_book_unreadable(self.book_unreadable())
+                    .with_type_sample(self.type_draft.is_some())
             },
             #[cfg(feature = "touch-ui")]
             touch_viewport_start: self.touch_viewport_start,
@@ -6680,6 +6836,62 @@ impl ReaderState {
             frontlight_warmth: self.frontlight_warmth,
             source_hash: 0,
             source_size: 0,
+        }
+    }
+
+    /// The type settings to show: the choices waiting in the Type sheet, or
+    /// else the ones the page is set in.
+    fn shown_type_settings(self) -> TypeSettings {
+        #[cfg(feature = "touch-ui")]
+        if let Some(draft) = self.type_draft {
+            return draft;
+        }
+        self.type_settings()
+    }
+
+    /// Take `settings` as the reader's own. Images are not a type choice, so
+    /// `suppress_images` is left alone.
+    #[cfg(feature = "touch-ui")]
+    fn set_type_settings(&mut self, settings: TypeSettings) {
+        self.font_size = settings.size;
+        self.line_spacing = settings.spacing;
+        self.font_weight = settings.weight;
+        self.set_typeface(settings.family, settings.pack);
+        self.alignment = settings.alignment;
+        self.margins = settings.margins;
+    }
+
+    /// Apply a change made in the Type sheet over a card book to the draft.
+    /// The book keeps its layout until the sheet closes.
+    #[cfg(feature = "touch-ui")]
+    fn draft_type_setting(mut self, change: impl FnOnce(Self) -> Self) -> Self {
+        let mut shown = self;
+        shown.set_type_settings(self.shown_type_settings());
+        let chosen = change(shown).type_settings();
+        self.type_draft = (chosen != self.type_settings()).then_some(chosen);
+        self
+    }
+
+    /// Whether a type change now belongs in the draft. The built-in guide is
+    /// laid out in memory, so it follows each tap itself.
+    #[cfg(feature = "touch-ui")]
+    fn drafts_type_settings(&self) -> bool {
+        self.view == AppView::Reading
+            && self.reading_overlay.is_touch_type_sheet()
+            && ReaderSource::from_book_id(self.book_id).is_sd()
+    }
+
+    /// Once the sheet is gone, take its draft as the reader's settings. A
+    /// reading session that ended under the sheet drops the draft instead.
+    #[cfg(feature = "touch-ui")]
+    fn settle_type_draft(&mut self) {
+        if self.type_draft.is_none() || self.drafts_type_settings() {
+            return;
+        }
+        if let Some(draft) = self.type_draft.take() {
+            if self.active_book_epoch.is_some() && !self.book_unreadable() {
+                self.set_type_settings(draft);
+            }
         }
     }
 
@@ -6762,8 +6974,14 @@ impl ReaderState {
             library_return_origin: self.library_return_origin,
             #[cfg(feature = "touch-ui")]
             settings_return_origin: self.settings_return_origin,
+            // Closing the Type sheet starts a relayout, so a refused one goes
+            // back to the page.
             #[cfg(feature = "touch-ui")]
-            reading_overlay: self.reading_overlay,
+            reading_overlay: if self.reading_overlay.is_touch_type_sheet() {
+                ReadingOverlay::None
+            } else {
+                self.reading_overlay
+            },
             #[cfg(feature = "touch-ui")]
             touch_place_pending: self.touch_place_pending,
             #[cfg(feature = "touch-ui")]
@@ -6860,20 +7078,46 @@ impl ReaderState {
             self.alignment = rollback.alignment;
             self.margins = rollback.margins;
             self.image_mode = rollback.image_mode;
-            if rollback.font_family == FontFamily::Custom
-                && self.font_family != FontFamily::Custom
+            let layout_lost = rollback.page_layout.is_some_and(|stamp| {
+                stamped_typeface(stamp)
+                    == display::font::typeface_to_u8(
+                        FontFamily::Custom,
+                        display::font::LOST_FONT_PACK,
+                    )
+            });
+            if (layout_lost
+                || rollback.font_family == FontFamily::Custom
+                    && self.font_family != FontFamily::Custom)
                 && self.view == AppView::Reading
                 && ReaderSource::from_book_id(self.book_id).is_sd()
             {
                 // The resident SD section was built for Custom and cannot be
                 // drawn under Literata without a reload; latch terminal retry
-                // so usability guards and the renderer do not trust it.
-                self.page_layout = None;
+                // so usability guards and the renderer do not trust it. A lost
+                // stamp stays, to turn away pages still built in that pack.
+                if !layout_lost {
+                    self.page_layout = None;
+                }
                 self.unreadable_book = Some(self.book_id);
                 self.reading_overlay = ReadingOverlay::None;
             }
         }
         self
+    }
+
+    /// Where a refused open goes back to when `self` is a font pack rescan
+    /// folded over `before`. The typeface it took away cannot come back, so
+    /// the type settings and the lost layout are the ones in hand.
+    #[cfg(feature = "touch-ui")]
+    pub fn font_rescan_origin(&self, before: &Self) -> Self {
+        let mut origin = *before;
+        origin.custom_font_available = self.custom_font_available;
+        origin.font_pack_count = self.font_pack_count;
+        origin.font_list = self.font_list;
+        origin.set_type_settings(self.type_settings());
+        origin.page_layout = self.page_layout;
+        origin.type_draft = None;
+        origin
     }
 
     /// Restore a refused same-layout chapter step without losing offsets
@@ -7125,6 +7369,7 @@ impl ReaderState {
         self.library_return_origin = ReturnOrigin::Home;
         self.settings_return_origin = ReturnOrigin::Home;
         self.reading_overlay = ReadingOverlay::None;
+        self.type_draft = None;
         self.touch_place_pending = false;
         self.touch_relayout_pending = false;
         self.read_request_pending = false;
@@ -8098,7 +8343,11 @@ impl ReaderState {
                 }
                 if next.can_adjust_touch_setting(key) {
                     let prev_orientation = next.orientation;
-                    next = apply_setting_key(next, key);
+                    next = if next.drafts_type_settings() {
+                        next.draft_type_setting(|state| apply_setting_key(state, key))
+                    } else {
+                        apply_setting_key(next, key)
+                    };
                     next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
@@ -8111,7 +8360,11 @@ impl ReaderState {
                 }
                 if next.can_adjust_touch_setting(key) {
                     let prev_orientation = next.orientation;
-                    next = apply_setting_value(next, key, value);
+                    next = if next.drafts_type_settings() {
+                        next.draft_type_setting(|state| apply_setting_value(state, key, value))
+                    } else {
+                        apply_setting_value(next, key, value)
+                    };
                     next.reanchor_after_touch_setting(ctx, key, prev_orientation);
                 }
                 next
@@ -8789,20 +9042,28 @@ pub fn orient_button(orientation: DisplayOrientation, button: Option<Button>) ->
     })
 }
 
-/// Settings rows, top to bottom: the type block first (typeface, then its
-/// size, weight, and spacing — broadest choice to finest adjustment), then
-/// the set-and-forget display rows.
-fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
+fn apply_setting_by_row(state: ReaderState, row: u16) -> ReaderState {
+    step_setting_by_row(state, row, true)
+}
+
+/// Move the setting on `row` one value along its cycle, forward or back,
+/// wrapping at both ends. Rows run top to bottom: the type block from
+/// broadest choice to finest (typeface, size, weight, spacing), then the
+/// set-and-forget display rows.
+fn step_setting_by_row(mut state: ReaderState, row: u16, forward: bool) -> ReaderState {
     match row {
         0 => {
-            (state.font_family, state.font_pack) =
-                next_typeface(state.font_family, state.font_pack, state.font_packs());
+            (state.font_family, state.font_pack) = if forward {
+                next_typeface(state.font_family, state.font_pack, state.font_packs())
+            } else {
+                previous_typeface(state.font_family, state.font_pack, state.font_packs())
+            };
         }
         1 => {
-            state.font_size = match state.font_size {
-                FontSize::Small => FontSize::Medium,
-                FontSize::Medium => FontSize::Large,
-                FontSize::Large => FontSize::Small,
+            state.font_size = match (state.font_size, forward) {
+                (FontSize::Small, true) | (FontSize::Large, false) => FontSize::Medium,
+                (FontSize::Medium, true) | (FontSize::Small, false) => FontSize::Large,
+                (FontSize::Large, true) | (FontSize::Medium, false) => FontSize::Small,
             };
         }
         2 => {
@@ -8812,10 +9073,10 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         3 => {
-            state.line_spacing = match state.line_spacing {
-                LineSpacing::Compact => LineSpacing::Normal,
-                LineSpacing::Normal => LineSpacing::Relaxed,
-                LineSpacing::Relaxed => LineSpacing::Compact,
+            state.line_spacing = match (state.line_spacing, forward) {
+                (LineSpacing::Compact, true) | (LineSpacing::Relaxed, false) => LineSpacing::Normal,
+                (LineSpacing::Normal, true) | (LineSpacing::Compact, false) => LineSpacing::Relaxed,
+                (LineSpacing::Relaxed, true) | (LineSpacing::Normal, false) => LineSpacing::Compact,
             };
         }
         4 => {
@@ -8825,10 +9086,16 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         5 => {
-            state.refresh_policy = match state.refresh_policy {
-                RefreshPolicy::FastOnly => RefreshPolicy::FullOnWake,
-                RefreshPolicy::FullOnWake => RefreshPolicy::FullEveryTen,
-                RefreshPolicy::FullEveryTen => RefreshPolicy::FastOnly,
+            state.refresh_policy = match (state.refresh_policy, forward) {
+                (RefreshPolicy::FastOnly, true) | (RefreshPolicy::FullEveryTen, false) => {
+                    RefreshPolicy::FullOnWake
+                }
+                (RefreshPolicy::FullOnWake, true) | (RefreshPolicy::FastOnly, false) => {
+                    RefreshPolicy::FullEveryTen
+                }
+                (RefreshPolicy::FullEveryTen, true) | (RefreshPolicy::FullOnWake, false) => {
+                    RefreshPolicy::FastOnly
+                }
             };
         }
         6 => {
@@ -8836,11 +9103,15 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             // portrait (front buttons below the screen). The buttons-above
             // portrait variant stays in the enum for the persistence format
             // but has no use case, so the cycle skips it.
-            state.orientation = match state.orientation {
-                DisplayOrientation::LandscapeButtonsBottom => {
+            state.orientation = match (state.orientation, forward) {
+                (DisplayOrientation::LandscapeButtonsBottom, true)
+                | (DisplayOrientation::PortraitButtonsLeft, false) => {
                     DisplayOrientation::LandscapeButtonsTop
                 }
-                DisplayOrientation::LandscapeButtonsTop => DisplayOrientation::PortraitButtonsLeft,
+                (DisplayOrientation::LandscapeButtonsTop, true)
+                | (DisplayOrientation::LandscapeButtonsBottom, false) => {
+                    DisplayOrientation::PortraitButtonsLeft
+                }
                 _ => DisplayOrientation::LandscapeButtonsBottom,
             };
         }
@@ -8851,26 +9122,34 @@ fn apply_setting_by_row(mut state: ReaderState, row: u16) -> ReaderState {
             };
         }
         8 => {
-            state.image_mode = match state.image_mode {
-                ImageMode::Display => ImageMode::Placeholder,
-                ImageMode::Placeholder => ImageMode::Suppress,
-                ImageMode::Suppress => ImageMode::Display,
+            state.image_mode = match (state.image_mode, forward) {
+                (ImageMode::Display, true) | (ImageMode::Suppress, false) => ImageMode::Placeholder,
+                (ImageMode::Placeholder, true) | (ImageMode::Display, false) => ImageMode::Suppress,
+                (ImageMode::Suppress, true) | (ImageMode::Placeholder, false) => ImageMode::Display,
             };
         }
         9 => {
-            state.margins = match state.margins {
-                Margins::Narrow => Margins::Book,
-                Margins::Book => Margins::Wide,
-                Margins::Wide => Margins::Narrow,
+            state.margins = match (state.margins, forward) {
+                (Margins::Narrow, true) | (Margins::Wide, false) => Margins::Book,
+                (Margins::Book, true) | (Margins::Narrow, false) => Margins::Wide,
+                (Margins::Wide, true) | (Margins::Book, false) => Margins::Narrow,
             };
         }
         10 if state.frontlight_available => {
-            let next_brightness = next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS);
-            state = state.set_frontlight_brightness(next_brightness);
+            let brightness = if forward {
+                next_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS)
+            } else {
+                previous_step(state.frontlight_brightness, &FRONTLIGHT_LEVELS)
+            };
+            state = state.set_frontlight_brightness(brightness);
         }
         11 if state.frontlight_available => {
-            let next_warmth = next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS);
-            state = state.set_frontlight_warmth(next_warmth);
+            let warmth = if forward {
+                next_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+            } else {
+                previous_step(state.frontlight_warmth, &FRONTLIGHT_WARMTHS)
+            };
+            state = state.set_frontlight_warmth(warmth);
         }
         _ => {}
     }
@@ -8957,6 +9236,18 @@ fn next_typeface(family: FontFamily, pack: u8, packs: u8) -> (FontFamily, u8) {
         FontFamily::Merriweather if packs > 0 => (FontFamily::Custom, 0),
         FontFamily::Custom if pack.saturating_add(1) < packs => (FontFamily::Custom, pack + 1),
         FontFamily::Merriweather | FontFamily::Custom => (FontFamily::Literata, 0),
+    }
+}
+
+/// The typeface before this one in the Settings cycle: the reverse of
+/// [`next_typeface`].
+fn previous_typeface(family: FontFamily, pack: u8, packs: u8) -> (FontFamily, u8) {
+    match family {
+        FontFamily::Literata if packs > 0 => (FontFamily::Custom, packs - 1),
+        FontFamily::Literata => (FontFamily::Merriweather, 0),
+        FontFamily::Merriweather => (FontFamily::Literata, 0),
+        FontFamily::Custom if pack > 0 && packs > 0 => (FontFamily::Custom, pack.min(packs) - 1),
+        FontFamily::Custom => (FontFamily::Merriweather, 0),
     }
 }
 
@@ -12333,6 +12624,148 @@ mod tests {
         )));
     }
 
+    /// A Settings screen with the cursor on `row`, three font packs on the
+    /// card and a frontlight, so every row has its full cycle.
+    fn settings_on_row(row: u16) -> ReaderState {
+        let mut state = ReaderState::boot().with_frontlight_available(true);
+        state.view = AppView::Settings;
+        state.selection = row;
+        state.custom_font_available = true;
+        state.font_pack_count = 3;
+        state.battery_percent = CTX_BATTERY;
+        state
+    }
+
+    /// The battery reading a test press carries.
+    const CTX_BATTERY: u8 = 77;
+
+    /// A press of the key that sits where `button` does in the state's
+    /// hold, with the record of which key it was cleared, so two states
+    /// reached by different keys compare by what they hold.
+    fn stepped(state: ReaderState, button: Button) -> ReaderState {
+        let key = orient_button(state.orientation, Some(button)).unwrap_or(button);
+        let mut next = press(state, key);
+        next.last_button = None;
+        next
+    }
+
+    /// The side pair steps the selected value both ways and leaves the
+    /// cursor alone. The front pair keeps moving between rows.
+    #[test]
+    fn the_side_keys_step_a_setting_back_and_forward() {
+        let state = settings_on_row(1);
+        assert_eq!(state.font_size, FontSize::Medium);
+
+        let forward = stepped(state, Button::PageNext);
+        assert_eq!(forward.font_size, FontSize::Large);
+        assert_eq!(forward.selection, 1);
+        assert_eq!(forward.view, AppView::Settings);
+
+        let back = stepped(state, Button::PagePrevious);
+        assert_eq!(back.font_size, FontSize::Small);
+        assert_eq!(back.selection, 1);
+
+        assert_eq!(stepped(state, Button::Confirm), forward, "Confirm steps on");
+        assert_eq!(press(state, Button::Next).selection, 2);
+        assert_eq!(press(state, Button::Previous).selection, 0);
+        assert_eq!(press(state, Button::Next).font_size, state.font_size);
+    }
+
+    /// On every row a step back undoes a step forward, and stepping back
+    /// goes round the same cycle the other way and comes home.
+    #[test]
+    fn a_step_back_undoes_a_step_forward_on_every_settings_row() {
+        // Every value a Settings row holds. The level the light's toggle
+        // remembers follows the last lit level, so it is not one of them.
+        let value = |state: ReaderState| {
+            (
+                (state.font_family, state.font_pack, state.font_size),
+                (state.font_weight, state.line_spacing, state.alignment),
+                (state.refresh_policy, state.orientation, state.front_buttons),
+                (state.image_mode, state.margins),
+                (state.frontlight_brightness, state.frontlight_warmth),
+            )
+        };
+        let rows = u16::from(settings_item_count(true));
+        for row in 0..rows {
+            let start = settings_on_row(row);
+            let mut forward = [start; 16];
+            let mut len = 0;
+            let mut state = start;
+            loop {
+                let next = stepped(state, Button::PageNext);
+                assert_ne!(value(next), value(state), "row {row}: a step must move");
+                assert_eq!(
+                    value(stepped(next, Button::PagePrevious)),
+                    value(state),
+                    "row {row}: a step back must undo the step forward"
+                );
+                state = next;
+                if value(state) == value(start) {
+                    break;
+                }
+                assert!(len < forward.len(), "row {row}: the cycle must close");
+                forward[len] = state;
+                len += 1;
+            }
+
+            let mut state = start;
+            for expected in forward[..len].iter().rev() {
+                state = stepped(state, Button::PagePrevious);
+                assert_eq!(
+                    value(state),
+                    value(*expected),
+                    "row {row}: back runs the cycle in reverse"
+                );
+            }
+            assert_eq!(
+                value(stepped(state, Button::PagePrevious)),
+                value(start),
+                "row {row}"
+            );
+        }
+    }
+
+    /// A typeface from a pack the card no longer has steps back without
+    /// reaching below the first pack.
+    #[test]
+    fn a_step_back_from_a_missing_font_pack_stays_in_range() {
+        assert_eq!(
+            previous_typeface(FontFamily::Custom, 5, 2),
+            (FontFamily::Custom, 1)
+        );
+        assert_eq!(
+            previous_typeface(FontFamily::Custom, 2, 0),
+            (FontFamily::Merriweather, 0)
+        );
+        assert_eq!(
+            previous_typeface(FontFamily::Literata, 0, 0),
+            (FontFamily::Merriweather, 0)
+        );
+    }
+
+    /// A light level between two steps moves down to the lower one, and the
+    /// lowest wraps to the highest.
+    #[test]
+    fn a_step_down_lands_on_the_level_below() {
+        assert_eq!(previous_step(60, &FRONTLIGHT_LEVELS), 50);
+        assert_eq!(previous_step(50, &FRONTLIGHT_LEVELS), 25);
+        assert_eq!(previous_step(0, &FRONTLIGHT_LEVELS), 100);
+        assert_eq!(previous_step(100, &FRONTLIGHT_WARMTHS), 75);
+    }
+
+    /// Holding a side key in Settings does not run through the values. A
+    /// held front key still walks the rows.
+    #[test]
+    fn a_held_side_key_does_not_spin_a_setting() {
+        let state = settings_on_row(1);
+        for button in [Button::PageNext, Button::PagePrevious] {
+            assert_eq!(repeat(state, button), state);
+        }
+        assert_eq!(repeat(state, Button::Next).selection, 2);
+        assert_eq!(repeat(state, Button::Previous).selection, 0);
+    }
+
     /// Cycling a setting back to where it started leaves the page valid, so
     /// the open keeps it. The stamp compares layouts, not edits.
     #[test]
@@ -14855,6 +15288,56 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_waits_until_the_wake_key_has_stopped_bouncing() {
+        let mut gate = WakeKeyGate::new(SleepTrigger::Explicit);
+        // The hold that asked for the sleep, however long it lasts.
+        for _ in 0..1000 {
+            assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        }
+        // The contact bounces on its way up, once on the last sample.
+        for _ in 0..2 {
+            for _ in 1..WakeKeyGate::RELEASED_POLLS {
+                assert_eq!(gate.sample(false), WakeKeyStep::Wait);
+            }
+            assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        }
+        let polls = (1..100)
+            .find(|_| gate.sample(false) == WakeKeyStep::Released)
+            .expect("a released key lets the sleep start");
+        assert_eq!((polls - 1) * WakeKeyGate::POLL_MS, 60);
+    }
+
+    #[test]
+    fn a_press_of_the_wake_key_cancels_only_an_idle_sleep() {
+        let mut idle = WakeKeyGate::new(SleepTrigger::Idle);
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+
+        // A press that begins while the released key is being counted, and one
+        // that begins after the count.
+        let mut idle = WakeKeyGate::new(SleepTrigger::Idle);
+        assert_eq!(idle.sample(false), WakeKeyStep::Wait);
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+        while idle.sample(false) != WakeKeyStep::Released {}
+        assert_eq!(idle.sample(true), WakeKeyStep::Cancel);
+
+        let mut explicit = WakeKeyGate::new(SleepTrigger::Explicit);
+        assert_eq!(explicit.sample(false), WakeKeyStep::Wait);
+        assert_eq!(explicit.sample(true), WakeKeyStep::Wait);
+    }
+
+    #[test]
+    fn an_explicit_sleep_waits_out_a_press_that_follows_the_release() {
+        let mut gate = WakeKeyGate::new(SleepTrigger::Explicit);
+        while gate.sample(false) != WakeKeyStep::Released {}
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
+        assert_eq!(gate.sample(true), WakeKeyStep::Wait);
+        for _ in 1..WakeKeyGate::RELEASED_POLLS {
+            assert_eq!(gate.sample(false), WakeKeyStep::Wait);
+        }
+        assert_eq!(gate.sample(false), WakeKeyStep::Released);
+    }
+
+    #[test]
     fn sleep_settle_decision_cancels_on_activity_and_power_button() {
         // Navigation / view activity aborts sleep and adopts that view's idle timeout.
         assert_eq!(
@@ -17082,16 +17565,7 @@ mod tests {
         assert!(state.can_adjust_touch_setting(SettingKey::Margins));
 
         let set = |state: ReaderState, margins| {
-            state.apply_input(
-                CTX,
-                InputEvent::Touch {
-                    action: touch::UiAction::SetSetting {
-                        key: SettingKey::Margins,
-                        value: SettingValue::Margins(margins),
-                    },
-                    frame_epoch: 0,
-                },
-            )
+            choose_type(state, SettingKey::Margins, SettingValue::Margins(margins))
         };
         let wide = set(state, Margins::Wide);
         assert_eq!(wide.view, AppView::Reading);
@@ -18035,6 +18509,13 @@ mod tests {
         )
     }
 
+    /// Make one choice in the Type sheet, then close it.
+    #[cfg(feature = "touch-ui")]
+    fn choose_type(sheet: ReaderState, key: SettingKey, value: SettingValue) -> ReaderState {
+        let chosen = touch_action(sheet, touch::UiAction::SetSetting { key, value });
+        touch_action(chosen, touch::UiAction::DismissReadingOverlay)
+    }
+
     #[cfg(feature = "touch-ui")]
     fn touch_settings_with_clock(clock: WallClock) -> ReaderState {
         let mut state = ReaderState::boot()
@@ -18490,15 +18971,10 @@ mod tests {
             },
         );
         let set_pack = |pack| {
-            let next = two_packs.apply_input(
-                CTX,
-                InputEvent::Touch {
-                    action: touch::UiAction::SetSetting {
-                        key: SettingKey::FontFamily,
-                        value: SettingValue::FontPack(pack),
-                    },
-                    frame_epoch: 0,
-                },
+            let next = choose_type(
+                two_packs,
+                SettingKey::FontFamily,
+                SettingValue::FontPack(pack),
             );
             (next.font_family, next.font_pack)
         };
@@ -18508,7 +18984,7 @@ mod tests {
         // LandscapeButtonsTop rotates PagePrevious -> PageNext.
         let turned = bare.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(turned.page, 11);
-        // The hub dismisses and turns; the Type sheet consumes either key.
+        // The hub dismisses and turns. The Type sheet closes and stays put.
         let hub_next = hub.apply_input(CTX, InputEvent::button(Button::PagePrevious));
         assert_eq!(hub_next.page, 11);
         assert_eq!(hub_next.reading_overlay, ReadingOverlay::None);
@@ -18516,9 +18992,9 @@ mod tests {
         assert_eq!(hub_prev.page, 9);
         assert_eq!(hub_prev.reading_overlay, ReadingOverlay::None);
         for button in [Button::PagePrevious, Button::PageNext] {
-            let blocked = sheet.apply_input(CTX, InputEvent::button(button));
-            assert_eq!(blocked.page, 10);
-            assert_eq!(blocked.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            let closed = sheet.apply_input(CTX, InputEvent::button(button));
+            assert_eq!(closed.page, 10);
+            assert_eq!(closed.reading_overlay, ReadingOverlay::None);
         }
         // Legacy bezel buttons are ignored in TouchFirst Sample path.
         assert_eq!(
@@ -18710,6 +19186,303 @@ mod tests {
         assert_eq!(restored_settings.font_size, FontSize::Large);
     }
 
+    /// A card book open in the Type sheet, with two font packs on the card.
+    #[cfg(feature = "touch-ui")]
+    fn type_sheet_over_card_book() -> ReaderState {
+        let mut state = reading(0, 3, 120);
+        state.input_model = UiInputModel::TouchFirst;
+        state.reading_overlay = ReadingOverlay::TouchTypeSheet;
+        state.custom_font_available = true;
+        state.font_pack_count = 2;
+        state.stamp_page_layout();
+        state
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn step_typeface(state: ReaderState, value: SettingValue) -> ReaderState {
+        touch_action(
+            state,
+            touch::UiAction::SetSetting {
+                key: SettingKey::FontFamily,
+                value,
+            },
+        )
+    }
+
+    /// Passing a typeface on the way to another one costs nothing. The book
+    /// is laid out once, for the choice the sheet closes with.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn type_choices_wait_for_the_sheet_to_close() {
+        let sheet = type_sheet_over_card_book();
+        let mut state = sheet;
+        for value in [
+            SettingValue::FontFamily(FontFamily::Merriweather),
+            SettingValue::FontPack(0),
+            SettingValue::FontPack(1),
+        ] {
+            let next = step_typeface(state, value);
+            assert_eq!(storage_command_for_transition(&state, &next, 17), None);
+            assert!(!progress_owed(&state, &next, None));
+            assert_eq!(next.type_settings(), sheet.type_settings());
+            assert_eq!(next.reading_overlay, ReadingOverlay::TouchTypeSheet);
+            assert!(touch_first_input_owes_render(&state, &next, false, true));
+            assert!(next
+                .render_request(RenderKind::Page)
+                .touch_reading_hub
+                .type_sample());
+            state = next;
+        }
+        let shown = state.render_request(RenderKind::Page);
+        assert_eq!(
+            (shown.font_family, shown.font_pack),
+            (FontFamily::Custom, 1)
+        );
+
+        let closed = touch_action(state, touch::UiAction::DismissReadingOverlay);
+        assert_eq!(
+            (closed.font_family, closed.font_pack),
+            (FontFamily::Custom, 1)
+        );
+        assert!(!closed
+            .render_request(RenderKind::Page)
+            .touch_reading_hub
+            .type_sample());
+        let command = storage_command_for_transition(&state, &closed, 18);
+        match command {
+            Some(StorageCommand::OpenBook {
+                previous: Some(departing),
+                type_settings,
+                resolve_place: true,
+                ..
+            }) => {
+                assert_eq!(departing, sheet.persisted());
+                assert_eq!(type_settings, closed.type_settings());
+            }
+            other => panic!("expected one resolve_place OpenBook, got {other:?}"),
+        }
+        let hold = open_hold(&command.unwrap(), &state);
+        assert_eq!(hold.kind, Some(OpenHoldKind::TypeRelayout));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn type_choices_that_end_where_they_began_cost_nothing() {
+        let sheet = type_sheet_over_card_book();
+        let away = step_typeface(sheet, SettingValue::FontPack(1));
+        let back = step_typeface(away, SettingValue::FontFamily(FontFamily::Literata));
+        assert_eq!(back.type_draft, None);
+        assert!(!back
+            .render_request(RenderKind::Page)
+            .touch_reading_hub
+            .type_sample());
+        let closed = touch_action(back, touch::UiAction::DismissReadingOverlay);
+        assert_eq!(closed.type_settings(), sheet.type_settings());
+        assert_eq!(storage_command_for_transition(&back, &closed, 17), None);
+        assert!(!progress_owed(&back, &closed, None));
+    }
+
+    /// Every way out of the sheet keeps the choice.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn leaving_the_type_sheet_any_way_applies_the_choice() {
+        let chosen = step_typeface(type_sheet_over_card_book(), SettingValue::FontPack(1));
+        let touch = |action| InputEvent::Touch {
+            action,
+            frame_epoch: 0,
+        };
+        for event in [
+            touch(touch::UiAction::DismissReadingOverlay),
+            touch(touch::UiAction::Back),
+            touch(touch::UiAction::Home),
+            InputEvent::HomeTap {
+                battery_percent: 80,
+            },
+            InputEvent::button(Button::Back),
+            InputEvent::button(Button::PageNext),
+            InputEvent::button(Button::PagePrevious),
+        ] {
+            let left = chosen.apply_input(CTX, event);
+            assert_eq!(left.view, AppView::Reading, "{event:?}");
+            assert_eq!(left.page, chosen.page, "{event:?}");
+            assert_eq!(left.reading_overlay, ReadingOverlay::None, "{event:?}");
+            assert_eq!(left.type_draft, None, "{event:?}");
+            assert!(
+                matches!(
+                    storage_command_for_transition(&chosen, &left, 17),
+                    Some(StorageCommand::OpenBook { type_settings, .. })
+                        if (type_settings.family, type_settings.pack) == (FontFamily::Custom, 1)
+                ),
+                "{event:?}"
+            );
+        }
+
+        // Settings shows the choice, and the book is laid out on the way back.
+        let settings = touch_action(chosen, touch::UiAction::OpenView(AppView::Settings));
+        assert_eq!(settings.view, AppView::Settings);
+        assert_eq!(
+            (settings.font_family, settings.font_pack),
+            (FontFamily::Custom, 1)
+        );
+        assert_eq!(storage_command_for_transition(&chosen, &settings, 17), None);
+        let back = touch_action(settings, touch::UiAction::Back);
+        assert_eq!(back.view, AppView::Reading);
+        let command = storage_command_for_transition(&settings, &back, 18);
+        assert!(matches!(
+            command,
+            Some(StorageCommand::OpenBook { type_settings, .. })
+                if type_settings == settings.type_settings()
+        ));
+
+        // A refused open goes back to Settings with the choice still set, not
+        // to the page, and leaving Settings asks for the new type again.
+        let rollback = open_hold(&command.unwrap(), &settings).rollback.unwrap();
+        let refused = back.restore_after_failed_open(rollback);
+        assert_eq!(refused.view, AppView::Settings);
+        assert_eq!(refused.type_settings(), settings.type_settings());
+        assert_eq!(refused.page_layout, chosen.page_layout);
+        let again = touch_action(refused, touch::UiAction::Back);
+        assert!(matches!(
+            storage_command_for_transition(&refused, &again, 19),
+            Some(StorageCommand::OpenBook { type_settings, .. })
+                if type_settings == settings.type_settings()
+        ));
+    }
+
+    /// Only an emulator changes models with a book open. The sheet goes, and
+    /// no storage request would follow a choice it left behind.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn leaving_the_touch_model_drops_the_type_choice() {
+        let sheet = type_sheet_over_card_book();
+        let chosen = step_typeface(sheet, SettingValue::FontPack(1));
+        assert_eq!(chosen.with_input_model(UiInputModel::TouchFirst), chosen);
+
+        let bezel = chosen.with_input_model(UiInputModel::BezelKeys);
+        assert_eq!(bezel.reading_overlay, ReadingOverlay::None);
+        assert_eq!(bezel.type_draft, None);
+        let shown = bezel.render_request(RenderKind::Page);
+        assert_eq!(shown.type_settings(), sheet.type_settings());
+        assert!(!shown.touch_reading_hub.type_sample());
+    }
+
+    /// A rescan that takes the chosen pack away leaves the page's own type.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_rescan_drops_a_choice_whose_pack_is_gone() {
+        let sheet = type_sheet_over_card_book();
+        let chosen = step_typeface(sheet, SettingValue::FontPack(1));
+        let rescan = |count, kept| {
+            chosen.apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count,
+                    kept,
+                    list: 0,
+                },
+            )
+        };
+        assert!(rescan(2, 0b11).type_draft.is_some());
+        assert_eq!(rescan(2, 0b01).type_draft, None);
+        assert_eq!(rescan(1, 0b11).type_draft, None);
+        assert_eq!(rescan(0, 0).type_settings(), sheet.type_settings());
+    }
+
+    /// A rescan can take away the pack the page is set in, or the one picked.
+    /// Whatever else the reader picked is kept.
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_rescan_keeps_the_rest_of_a_type_choice() {
+        let larger = touch::UiAction::SetSetting {
+            key: SettingKey::FontSize,
+            value: SettingValue::FontSize(FontSize::Large),
+        };
+        let rescan = |state: ReaderState| {
+            state.apply_library_event(
+                CTX,
+                LibraryEvent::CustomFont {
+                    count: 2,
+                    kept: 0b01,
+                    list: 0,
+                },
+            )
+        };
+        let mut on_lost_pack = type_sheet_over_card_book();
+        on_lost_pack.set_typeface(FontFamily::Custom, 1);
+        on_lost_pack.stamp_page_layout();
+        let lost = SettingValue::FontPack(1);
+        for (value, family, pack) in [
+            (
+                SettingValue::FontFamily(FontFamily::Merriweather),
+                FontFamily::Merriweather,
+                0,
+            ),
+            (SettingValue::FontPack(0), FontFamily::Custom, 0),
+            (lost, FontFamily::Literata, 0),
+        ] {
+            let chosen = touch_action(step_typeface(on_lost_pack, value), larger);
+            let next = rescan(chosen);
+            assert_eq!(next.reading_overlay, ReadingOverlay::None);
+            assert_eq!(next.type_draft, None);
+            assert_eq!((next.font_family, next.font_pack), (family, pack));
+            assert_eq!(next.font_size, FontSize::Large);
+        }
+
+        // A refused open keeps the choices. The old page cannot be drawn in
+        // them, so the book has to be opened again.
+        let before = step_typeface(
+            on_lost_pack,
+            SettingValue::FontFamily(FontFamily::Merriweather),
+        );
+        let after = rescan(before);
+        let command = storage_command_for_transition(&before, &after, 5).expect("OpenBook");
+        let origin = after.font_rescan_origin(&before);
+        let hold = open_hold(&command, &origin);
+        assert_eq!(hold.kind, Some(OpenHoldKind::TypeRelayout));
+        let refused = after.restore_after_failed_open(hold.rollback.unwrap());
+        assert_eq!(refused.font_family, FontFamily::Merriweather);
+        assert_eq!(refused.reading_overlay, ReadingOverlay::None);
+        assert!(refused.book_unreadable());
+
+        // Pages the storage task was still building in the lost pack do not
+        // make the book readable again.
+        let late = refused.apply_library_event(
+            CTX,
+            LibraryEvent::Loaded {
+                book_id: before.book_id,
+                pages: 300,
+                complete: true,
+                chapters: 5,
+                current_chapter: 2,
+                chapter_pages: [0; MAX_SD_CHAPTERS],
+                chapter_subsections: [0; MAX_SD_CHAPTER_SUBSECTIONS / 8],
+                position: Some(9),
+                text_replaced: false,
+                request_tag: 0,
+                place_pending: false,
+                jump_landing: JumpLanding::Chosen,
+                layout_stamp: Some(LayoutStamp::for_settings(
+                    before.type_settings(),
+                    is_portrait(before.orientation),
+                )),
+            },
+        );
+        assert!(late.book_unreadable());
+        assert_eq!(
+            (late.page, late.sd_page_count),
+            (refused.page, refused.sd_page_count)
+        );
+
+        // The page's own typeface is still there, so the sheet stays open.
+        let chosen = touch_action(step_typeface(type_sheet_over_card_book(), lost), larger);
+        let next = rescan(chosen);
+        assert_eq!(next.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(next.type_settings(), chosen.type_settings());
+        let draft = next.type_draft.expect("the size is still picked");
+        assert_eq!(draft.family, chosen.font_family);
+        assert_eq!(draft.size, FontSize::Large);
+    }
+
     #[cfg(feature = "touch-ui")]
     #[test]
     fn touch_first_in_place_type_sheet_relayout_emits_resolve_place_open() {
@@ -18718,15 +19491,10 @@ mod tests {
         state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         state.stamp_page_layout();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         assert_eq!(resized.view, AppView::Reading);
         assert_eq!(resized.font_size, FontSize::Large);
@@ -18753,10 +19521,10 @@ mod tests {
             "must not write stale page 120 under new layout"
         );
 
-        // Failed reopen restores previous font_size and TouchTypeSheet overlay.
+        // A failed reopen restores the font size and leaves the sheet closed.
         let rolled_back = resized.restore_after_failed_open(state.open_rollback());
         assert_eq!(rolled_back.font_size, FontSize::Medium);
-        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(rolled_back.reading_overlay, ReadingOverlay::None);
 
         // A load failure is not a clean refusal: the prior buffer may be gone.
         let mut failed = resized;
@@ -19230,15 +19998,10 @@ mod tests {
         state.reading_overlay = ReadingOverlay::TouchTypeSheet;
         state.stamp_page_layout();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         let cmd = storage_command_for_transition(&state, &resized, 42).expect("OpenBook command");
         let hold = open_hold(&cmd, &state);
@@ -19339,15 +20102,10 @@ mod tests {
         // JumpChapter, and Chapters -> Back ExtendSection.
         let mut sheet_state = state;
         sheet_state.reading_overlay = ReadingOverlay::TouchTypeSheet;
-        let resized = sheet_state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            sheet_state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         assert!(matches!(
             storage_command_for_transition(&sheet_state, &resized, 77),
@@ -19678,15 +20436,10 @@ mod tests {
         state.stamp_page_layout();
         let rollback = state.open_rollback();
 
-        let resized = state.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 0,
-            },
+        let resized = choose_type(
+            state,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         // Custom font becomes unavailable while the failed open is in flight.
         let unavailable = resized.apply_library_event(
@@ -20793,15 +21546,10 @@ mod tests {
         let closed = sheet.apply_input(CTX, InputEvent::button(Button::Back));
         assert_eq!(closed.view, AppView::Reading);
         assert_eq!(closed.reading_overlay, ReadingOverlay::None);
-        let resized = sheet.apply_input(
-            CTX,
-            InputEvent::Touch {
-                action: touch::UiAction::SetSetting {
-                    key: SettingKey::FontSize,
-                    value: SettingValue::FontSize(FontSize::Large),
-                },
-                frame_epoch: 1,
-            },
+        let resized = choose_type(
+            sheet,
+            SettingKey::FontSize,
+            SettingValue::FontSize(FontSize::Large),
         );
         let relayout_cmd = storage_command_for_transition(&sheet, &resized, 33).unwrap();
         let relayout_hold = open_hold(&relayout_cmd, &sheet);
@@ -20819,8 +21567,7 @@ mod tests {
 
         // touch_relayout_pending sets RELAYOUT_PENDING bit 5 without changing RenderRequest size,
         // blocks edits/Settings/turns/edge slides/staging even when each action's hosting surface
-        // would normally accept it, allows dismissal to None, and blocks a second HomeTap/Back
-        // from navigating to Home while still pending.
+        // would normally accept it, and keeps HomeTap/Back from leaving the page while pending.
         let mut bare_light = resized.apply_input(
             CTX,
             InputEvent::Touch {
@@ -20922,7 +21669,7 @@ mod tests {
                 frame_epoch: 1,
             },
         );
-        assert_eq!(no_hub.reading_overlay, ReadingOverlay::TouchTypeSheet);
+        assert_eq!(no_hub.reading_overlay, ReadingOverlay::None);
 
         for action in [
             InputEvent::Touch {
@@ -20939,28 +21686,11 @@ mod tests {
                 frame_epoch: 1,
             },
         ] {
-            let dismissed = pending.apply_input(CTX, action);
-            assert_eq!(dismissed.view, AppView::Reading);
-            assert_eq!(dismissed.reading_overlay, ReadingOverlay::None);
-            assert!(dismissed.touch_relayout_pending);
-            // Second Back/HomeTap/Home does NOT leave Reading while pending.
-            assert_eq!(
-                dismissed.apply_input(CTX, InputEvent::home_tap(50)).view,
-                AppView::Reading
-            );
-            assert_eq!(
-                dismissed
-                    .apply_input(
-                        CTX,
-                        InputEvent::Touch {
-                            action: touch::UiAction::Back,
-                            frame_epoch: 1,
-                        },
-                    )
-                    .view,
-                AppView::Reading
-            );
-            assert_eq!(dismissed.next_page_request(CTX), None);
+            let after = pending.apply_input(CTX, action);
+            assert_eq!(after.view, AppView::Reading);
+            assert_eq!(after.reading_overlay, ReadingOverlay::None);
+            assert!(after.touch_relayout_pending);
+            assert_eq!(after.next_page_request(CTX), None);
         }
 
         // Settings opened from TouchTypeSheet sets settings_return_origin = Reading and returns to bare Reading.

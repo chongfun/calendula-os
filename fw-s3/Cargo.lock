@@ -747,7 +747,7 @@ dependencies = [
 [[package]]
 name = "embedded-sdmmc"
 version = "0.10.0"
-source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=430c69e3ed2172a17122037f05c4bfdf22a8c2ae#430c69e3ed2172a17122037f05c4bfdf22a8c2ae"
+source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=5c25837703c9342b6013e24f34310da5d386b6f1#5c25837703c9342b6013e24f34310da5d386b6f1"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
@@ -764,7 +764,7 @@ dependencies = [
 [[package]]
 name = "embedded-sdmmc-types"
 version = "0.1.0"
-source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=430c69e3ed2172a17122037f05c4bfdf22a8c2ae#430c69e3ed2172a17122037f05c4bfdf22a8c2ae"
+source = "git+https://github.com/chongfun/embedded-sdmmc-rs.git?rev=5c25837703c9342b6013e24f34310da5d386b6f1#5c25837703c9342b6013e24f34310da5d386b6f1"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
@@ -1303,6 +1303,7 @@ dependencies = [
  "embassy-sync 0.8.0",
  "embassy-time",
  "embedded-hal 1.0.0",
+ "hal-ext",
  "heapless 0.9.3",
  "portable-atomic",
  "proto",
@@ -2087,6 +2088,7 @@ dependencies = [
  "critical-section",
  "display",
  "embassy-time",
+ "embedded-hal 1.0.0",
  "embedded-sdmmc",
  "fw-common",
  "heapless 0.9.3",

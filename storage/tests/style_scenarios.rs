@@ -640,45 +640,53 @@ fn preformatted_spaces_survive_inline_style_boundaries() {
     check(&resized, "resized replay");
 }
 
+/// A first open walks on until it has a page to show, whatever the clock says,
+/// so the blank chapters and the text after them share one stylesheet budget.
+/// A background step ends on time instead, and the next one starts afresh.
 #[test]
 fn stylesheet_read_budget_exhaustion_does_not_fail_book_open() {
     let pad = " ".repeat(160 * 1024);
     let css = format!(".late {{ font-style: italic }}\n{pad}");
     let head_a = r#"<link rel="stylesheet" href="../css/a.css"/>"#;
     let head_b = r#"<link rel="stylesheet" href="../css/b.css"/>"#;
-    let chapters: Vec<(&str, &str)> = (0..15)
-        .map(|i| {
-            let head = if i % 2 == 0 { head_a } else { head_b };
-            (head, r#"<p class="late">Late.</p>"#)
-        })
-        .collect();
-    let card = Card::blank();
-    card.put(
-        &format!("BOOKS/{BOOK}"),
-        &epub_with_files(
-            "BudgetedCss",
-            &chapters,
-            &[("css/a.css", &css), ("css/b.css", &css)],
-            46,
+    for (blank_chapters, expected, when) in [
+        (
+            1,
+            ("\x1b1Late.".to_string(), FontStyle::Italic),
+            "a chapter within the budget should apply its stylesheet",
         ),
-    );
+        (
+            14,
+            ("Late.".to_string(), FontStyle::Regular),
+            "a chapter past the budget must stay readable without its stylesheet",
+        ),
+    ] {
+        let chapters: Vec<(&str, &str)> = (0..=blank_chapters)
+            .map(|i| {
+                let head = if i % 2 == 0 { head_a } else { head_b };
+                let body = if i < blank_chapters {
+                    r#"<p class="late"></p>"#
+                } else {
+                    r#"<p class="late">Late.</p>"#
+                };
+                (head, body)
+            })
+            .collect();
+        let card = Card::blank();
+        card.put(
+            &format!("BOOKS/{BOOK}"),
+            &epub_with_files(
+                "BudgetedCss",
+                &chapters,
+                &[("css/a.css", &css), ("css/b.css", &css)],
+                46,
+            ),
+        );
 
-    let mut device = Device::wake(&card);
-    open_book(&mut device);
-    assert_eq!(
-        lines(&device),
-        vec![("\x1b1Late.".to_string(), FontStyle::Italic)],
-        "chapter 1 should apply its stylesheet before budget exhaustion"
-    );
-
-    for _ in 0..14 {
-        device.turn(1);
+        let mut device = Device::wake(&card);
+        open_book(&mut device);
+        assert_eq!(lines(&device), vec![expected], "{when}");
     }
-    assert_eq!(
-        lines(&device),
-        vec![("Late.".to_string(), FontStyle::Regular)],
-        "chapter 15 must remain readable even after the stylesheet read budget expires"
-    );
 }
 
 #[test]

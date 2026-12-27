@@ -31,6 +31,7 @@ pub mod progress;
 #[cfg(feature = "outline-fonts")]
 mod saved_fonts;
 pub mod sd_stats;
+pub mod shared_spi;
 pub mod task;
 pub mod views;
 pub use reader_cache::{title_browse, title_index, title_index_disk};
