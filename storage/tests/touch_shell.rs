@@ -4487,8 +4487,8 @@ fn touch_hub_chapter_ticks_wait_for_the_whole_index() {
     let turned_request = turned.render_request(RenderKind::Page);
     assert!(storage::views::reading_hub_chapter_ticks(turned_request, &device.store).is_empty());
 
-    // A page total alone is not proof. The same index marked partial, as a
-    // book over the spine cap stays, gets no ticks under the same request.
+    // The same index marked partial, as a book over the spine cap stays,
+    // gets no ticks even when the page total matches.
     device.store.commit_book_index(total, true);
     assert!(device.store.chapter_break_pages().count() > 1);
     assert!(hub_ticks(&device).is_empty());

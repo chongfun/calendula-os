@@ -37,7 +37,7 @@ impl ChapterTicks {
             if start == 0 || start >= page_total {
                 continue;
             }
-            // The fill's own rounding, so a tick and the fill on the page
+            // Round as the fill does, so a tick and the fill on the page
             // before the break end on the same pixel.
             let permille = ((u64::from(start) * 1000) / u64::from(page_total)) as u16;
             if !ticks.insert(permille) {
