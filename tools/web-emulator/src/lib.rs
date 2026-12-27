@@ -3929,7 +3929,7 @@ mod tests {
     }
 
     /// The hub's light rows on the web: a drag moves the light with no
-    /// refresh until the lift, a tap sets the value, and a sign steps it.
+    /// refresh until the lift, a tap sets the value, and plus steps it.
     #[test]
     fn web_touch_hub_light_tracks_drag_tap_and_step() {
         use app_core::touch::{light_track_level, light_track_permille};

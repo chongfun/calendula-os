@@ -18653,8 +18653,8 @@ mod tests {
             &cooler
         ));
 
-        // A value between steps, as the Settings rows cannot leave but a
-        // saved one can hold, steps to the nearest track step.
+        // A saved value can sit between steps. Minus and plus move it to
+        // the nearest track step.
         let odd = hub.set_frontlight(37, 98);
         assert_eq!(
             touch_action(odd, step(false, true)).frontlight_brightness,

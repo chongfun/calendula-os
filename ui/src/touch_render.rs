@@ -6943,7 +6943,7 @@ mod tests {
                         Some(UiAction::StepFrontlight { warmth, up: true })
                     );
 
-                    // The track gives no action of its own. The recognizer
+                    // A tap on the track does not return an action. The recognizer
                     // reads a contact there as a slide, and no swipe starts.
                     for px in [
                         row.track.x,

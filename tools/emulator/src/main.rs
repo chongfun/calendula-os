@@ -5827,7 +5827,7 @@ mod tests {
         assert_touch_hit_map_invariants(&emu, "Built-in TouchHub portrait");
 
         // The swallow targets inside the card (header info, progress band,
-        // disabled ChapterPrev at chapter 0, and both minus signs with the
+        // disabled ChapterPrev at chapter 0, and the minus of each row with the
         // light off and cool) take a tap with no refresh and keep the hub
         // open. The two tracks answer a tap, so they are left out here.
         let tracks = emu.displayed_hit_map.light_tracks();
@@ -5842,7 +5842,7 @@ mod tests {
         assert_eq!(
             swallow_points.len(),
             5,
-            "header + progress + disabled Prev + two disabled minus signs"
+            "header + progress + disabled Prev + the disabled minus of each row"
         );
         let r_swallow = emu.refresh_count();
         for (x, y) in swallow_points {
@@ -10206,7 +10206,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_track_tap_and_the_signs_set_the_light() {
+    fn a_hub_track_tap_and_minus_and_plus_set_the_light() {
         use app_core::ReadingOverlay;
 
         let step = |warmth, up| UiAction::StepFrontlight { warmth, up };

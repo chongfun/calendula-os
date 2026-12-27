@@ -1436,8 +1436,8 @@ refresh would drop the tap in progress. Any other render draws the current
 label and cancels the held one. Both emulators hold the repaint the same way.
 The hub's minus and plus send the same action. With the hub open it moves one
 `LIGHT_TRACK_STEP` (`light_track_neighbor`), and the hub holds the repaint as
-Settings does (`ReaderState::touch_step_repaint_surface`). A sign at the end of
-its range is drawn dimmed and swallows the tap.
+Settings does (`ReaderState::touch_step_repaint_surface`). At the end of its
+range, a minus or plus is dimmed and swallows the tap.
 
 On a board with a clock, Settings ends with a `Clock` row showing the time,
 or `not set`, and a `Set` button (`UiAction::OpenClock`). It is not a
