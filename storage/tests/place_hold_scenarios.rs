@@ -14,7 +14,7 @@ use display::font::FontSize;
 use proto::anchor::ContentAnchor;
 use proto::identity::BookId;
 use reader_cache::files::{read_place, read_position_file, read_state_file, PlaceRead};
-use support::{epub, Card, Device};
+use support::{epub, first_probe, Card, Device};
 
 const FIRST: &str = "Alpha.epub";
 const SECOND: &str = "Beta.epub";
@@ -680,6 +680,99 @@ fn a_moved_copy_keeps_its_saved_place_hold() {
     assert_eq!(after.anchor, before.anchor);
 }
 
+/// Every book's cache files deleted behind the device's back.
+fn clear_all_books_caches(card: &Card) {
+    for key in card.list("READER/CACHE2") {
+        let dir = format!("READER/CACHE2/{key}");
+        for name in card.list(&dir) {
+            if name == "SECTIONS" {
+                let sections = format!("{dir}/SECTIONS");
+                for sec in card.list(&sections) {
+                    card.delete(&format!("{sections}/{sec}"));
+                }
+            } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
+                card.delete(&format!("{dir}/{name}"));
+            }
+        }
+    }
+}
+
+/// [`waiting_in_one_session`], then a catalog refresh that finds a new book
+/// while the card refuses one read.
+struct RefusedRefresh {
+    card: Card,
+    device: Device,
+    deep: u32,
+    landed: u32,
+    position: PositionFile,
+    id: BookId,
+    /// The place and page on the card before the refresh.
+    saved: ContentAnchor,
+    saved_page: Option<u32>,
+    book_id: u32,
+    old_row: usize,
+    epoch_before: u32,
+    fired: bool,
+}
+
+impl RefusedRefresh {
+    const PROBES: u32 = 200;
+
+    fn at(probe: u32, prepare: fn(&Card)) -> Self {
+        let card = shelf();
+        let (mut device, deep, position, id) = waiting_in_one_session(&card);
+        let PlaceRead::Found(before) = stored_place(&card, id) else {
+            panic!("the saved place must exist");
+        };
+        let saved_page = position.page(&card);
+        let book_id = device.app.book_id;
+        let old_row = device.store.loaded_index.expect("loaded book row");
+        let epoch_before = device.store.catalog_epoch();
+        let landed = device.app.page;
+        assert_ne!(landed, deep);
+
+        prepare(&card);
+        card.put("BOOKS/A.epub", &epub("A", 2, 3));
+        device.log.clear();
+        card.disk.refuse_read_in(Some(probe));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !card.disk.read_refusal_armed();
+        card.disk.refuse_read_in(None);
+        Self {
+            card,
+            device,
+            deep,
+            landed,
+            position,
+            id,
+            saved: before.anchor,
+            saved_page,
+            book_id,
+            old_row,
+            epoch_before,
+            fired,
+        }
+    }
+
+    /// The scan finished and renumbered the shelf.
+    fn scanned(&self) -> bool {
+        self.device.store.status == reader_cache::store::LibraryScanStatus::Ready
+            && self.device.store.catalog_count_u16() == 3
+            && self.device.store.catalog_epoch() > self.epoch_before
+    }
+
+    /// The scan finished, but the refusal left the open book without a row.
+    fn unbound(&self) -> bool {
+        self.scanned() && self.device.store.loaded_reader_row(self.book_id).is_none()
+    }
+
+    /// The reads worth refusing: those from the end of the scan on.
+    fn probes(prepare: fn(&Card)) -> std::ops::Range<u32> {
+        first_probe(Self::PROBES, |probe| Self::at(probe, prepare).scanned())..Self::PROBES
+    }
+}
+
 /// If a post-scan catalog lookup suffers a transient read failure after the
 /// catalog renumbered the book, a subsequent Chapters retry rebinds the loaded
 /// row; returning from Chapters must rebind `pending_place.index` too instead
@@ -687,34 +780,26 @@ fn a_moved_copy_keeps_its_saved_place_hold() {
 #[test]
 fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return() {
     let mut exercised = false;
-    for probe in 0..200 {
-        let card = shelf();
-        let (mut device, deep, position, id) = waiting_in_one_session(&card);
-        let PlaceRead::Found(before) = stored_place(&card, id) else {
-            panic!("the saved place must exist");
-        };
-        let book_id = device.app.book_id;
-        let old_row = device.store.loaded_index.expect("loaded book row");
-        let epoch_before = device.store.catalog_epoch();
-        let landed = device.app.page;
-        assert_ne!(landed, deep);
-
-        card.put("BOOKS/A.epub", &epub("A", 2, 3));
-        card.disk.refuse_read_in(Some(probe));
-        device.send(StorageCommand::RefreshCatalog);
-        device.run_queued();
-        let fired = !card.disk.read_refusal_armed();
-        card.disk.refuse_read_in(None);
-        if !fired {
+    for probe in RefusedRefresh::probes(|_| {}) {
+        let refresh = RefusedRefresh::at(probe, |_| {});
+        if !refresh.fired {
             break;
         }
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 3
-            || device.store.catalog_epoch() <= epoch_before
-            || device.store.loaded_reader_row(book_id).is_some()
-        {
+        if !refresh.unbound() {
             continue;
         }
+        let RefusedRefresh {
+            card,
+            mut device,
+            deep,
+            landed,
+            position,
+            id,
+            saved,
+            book_id,
+            old_row,
+            ..
+        } = refresh;
 
         // Portrait: first Confirm opens the key sheet, second enters Chapters.
         device.press_only(Button::Confirm);
@@ -760,7 +845,7 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
         let PlaceRead::Found(after) = stored_place(&card, id) else {
             panic!("probe {probe}: saved place vanished");
         };
-        assert_eq!(after.anchor, before.anchor, "probe {probe}");
+        assert_eq!(after.anchor, saved, "probe {probe}");
         assert_eq!(position.page(&card), Some(deep), "probe {probe}");
         break;
     }
@@ -777,31 +862,21 @@ fn transient_post_scan_read_failure_keeps_saved_place_hold_after_chapters_return
 #[test]
 fn refused_post_scan_rebind_still_reaches_the_place() {
     let mut exercised = false;
-    for probe in 0..200 {
-        let card = shelf();
-        let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
-        let book_id = device.app.book_id;
-        let epoch_before = device.store.catalog_epoch();
-
-        card.put("BOOKS/A.epub", &epub("A", 2, 3));
-        device.log.clear();
-        card.disk.refuse_read_in(Some(probe));
-        device.send(StorageCommand::RefreshCatalog);
-        device.run_queued();
-        let fired = !card.disk.read_refusal_armed();
-        card.disk.refuse_read_in(None);
-        if !fired {
+    for probe in RefusedRefresh::probes(|_| {}) {
+        let refresh = RefusedRefresh::at(probe, |_| {});
+        if !refresh.fired {
             break;
         }
-        // Only the probe whose refusal lands on the rebind itself: the scan
-        // finished, renumbered the shelf, and left the book unbound.
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 3
-            || device.store.catalog_epoch() <= epoch_before
-            || device.store.loaded_reader_row(book_id).is_some()
-        {
+        // Only the probe whose refusal lands on the rebind itself.
+        if !refresh.unbound() {
             continue;
         }
+        let RefusedRefresh {
+            mut device,
+            deep,
+            book_id,
+            ..
+        } = refresh;
         exercised = true;
         assert!(
             !device.log.iter().any(|event| matches!(
@@ -837,33 +912,24 @@ fn refused_post_scan_rebind_still_reaches_the_place() {
 #[test]
 fn a_card_that_keeps_refusing_the_rebind_reports_unreadable_and_keeps_the_place() {
     let mut exercised = false;
-    for probe in 0..200 {
-        let card = shelf();
-        let (mut device, _deep, position, id) = waiting_in_one_session(&card);
-        let PlaceRead::Found(before) = stored_place(&card, id) else {
-            panic!("the saved place must exist");
-        };
-        let saved_page = position.page(&card);
-        let book_id = device.app.book_id;
-        let epoch_before = device.store.catalog_epoch();
-
-        card.put("BOOKS/A.epub", &epub("A", 2, 3));
-        device.log.clear();
-        card.disk.refuse_read_in(Some(probe));
-        device.send(StorageCommand::RefreshCatalog);
-        device.run_queued();
-        let fired = !card.disk.read_refusal_armed();
-        card.disk.refuse_read_in(None);
-        if !fired {
+    for probe in RefusedRefresh::probes(|_| {}) {
+        let refresh = RefusedRefresh::at(probe, |_| {});
+        if !refresh.fired {
             break;
         }
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 3
-            || device.store.catalog_epoch() <= epoch_before
-            || device.store.loaded_reader_row(book_id).is_some()
-        {
+        if !refresh.unbound() {
             continue;
         }
+        let RefusedRefresh {
+            card,
+            mut device,
+            position,
+            id,
+            saved,
+            saved_page,
+            book_id,
+            ..
+        } = refresh;
         exercised = true;
 
         // Slices one at a time: with the catalog refused, other background
@@ -904,7 +970,7 @@ fn a_card_that_keeps_refusing_the_rebind_reports_unreadable_and_keeps_the_place(
         let PlaceRead::Found(after) = stored_place(&card, id) else {
             panic!("probe {probe}: the saved place vanished");
         };
-        assert_eq!(after.anchor, before.anchor, "probe {probe}");
+        assert_eq!(after.anchor, saved, "probe {probe}");
         assert_eq!(position.page(&card), saved_page, "probe {probe}");
         break;
     }
@@ -1186,43 +1252,21 @@ fn reading_reload_fallback_keeps_active_place_restore_live() {
 #[test]
 fn refused_post_scan_lookup_and_empty_arena_keeps_pending_place_retry_budget() {
     let mut exercised = false;
-    for probe in 0..200 {
-        let card = shelf();
-        let (mut device, deep, _position, _id) = waiting_in_one_session(&card);
-        let book_id = device.app.book_id;
-        let epoch_before = device.store.catalog_epoch();
-
-        for key in card.list("READER/CACHE2") {
-            let dir = format!("READER/CACHE2/{key}");
-            for name in card.list(&dir) {
-                if name == "SECTIONS" {
-                    let sections = format!("{dir}/SECTIONS");
-                    for sec in card.list(&sections) {
-                        card.delete(&format!("{sections}/{sec}"));
-                    }
-                } else if name == "BOOK.BIN" || name == "CONT.BIN" || name == "TOC.BIN" {
-                    card.delete(&format!("{dir}/{name}"));
-                }
-            }
-        }
-        card.put("BOOKS/A.epub", &epub("A", 2, 3));
-        device.log.clear();
-        card.disk.refuse_read_in(Some(probe));
-        device.send(StorageCommand::RefreshCatalog);
-        device.run_queued();
-        let fired = !card.disk.read_refusal_armed();
-        card.disk.refuse_read_in(None);
-        if !fired {
+    for probe in RefusedRefresh::probes(clear_all_books_caches) {
+        let refresh = RefusedRefresh::at(probe, clear_all_books_caches);
+        if !refresh.fired {
             break;
         }
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 3
-            || device.store.catalog_epoch() <= epoch_before
-            || device.store.loaded_reader_row(book_id).is_some()
-            || device.store.page_count() != 0
-        {
+        if !refresh.unbound() || refresh.device.store.page_count() != 0 {
             continue;
         }
+        let RefusedRefresh {
+            card,
+            mut device,
+            deep,
+            book_id,
+            ..
+        } = refresh;
         exercised = true;
 
         card.disk

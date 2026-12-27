@@ -102,8 +102,12 @@ jobs:
         run: tools/check.sh clippy-host
 
   test:
-    name: Test Host Code
+    name: Test Host Code (${{ matrix.features }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [default, touch-ui]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
@@ -113,10 +117,12 @@ jobs:
       # Cache Rust dependencies; the action automatically keys by job and toolchain.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: ${{ matrix.features }}
           cache-bin: "false"
       - name: Test host
-        run: tools/check.sh test-host
+        run: tools/check.sh test-host "${{ matrix.features }}"
       - name: Test X3 display code
+        if: matrix.features == 'default'
         run: tools/check.sh test-host-x3
 
   golden-frames:
