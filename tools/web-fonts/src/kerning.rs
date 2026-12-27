@@ -141,7 +141,11 @@ fn read_kern(kern: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()> 
                 insert(glyphs, out, key, table.i16(at + 4)?);
             }
         }
-        table = table.from(table.size(2)?)?;
+        let length = table.size(2)?;
+        if length < 6 {
+            return None;
+        }
+        table = table.from(length)?;
     }
     Some(())
 }
@@ -234,8 +238,11 @@ fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()
                         continue;
                     };
                     if class1 < count1 && class2 < count2 {
-                        let cell = (class1 * count2 + class2) * (first_len + second_len);
-                        let value = table.i16(16 + cell + advance)?;
+                        let cell = class1
+                            .checked_mul(count2)?
+                            .checked_add(class2)?
+                            .checked_mul(first_len + second_len)?;
+                        let value = table.i16(16usize.checked_add(cell)?.checked_add(advance)?)?;
                         insert(glyphs, out, (first, second), value);
                     }
                 }
@@ -247,9 +254,13 @@ fn read_pairs(table: Table, glyphs: &Glyphs, out: &mut Adjustments) -> Option<()
 }
 
 fn coverage_index(coverage: Table, glyph: u16) -> Option<usize> {
+    let format = coverage.u16(0)?;
     let count = coverage.size(2)?;
-    if coverage.u16(0)? == 1 {
+    if format == 1 {
         return (0..count).find(|i| coverage.u16(4 + i * 2) == Some(glyph));
+    }
+    if format != 2 {
+        return None;
     }
     let mut before = 0;
     for i in 0..count {
@@ -264,11 +275,15 @@ fn coverage_index(coverage: Table, glyph: u16) -> Option<usize> {
 
 /// The class the table gives a glyph, or `None` when it does not name it.
 fn class_of(classes: Table, glyph: u16) -> Option<usize> {
-    if classes.u16(0)? == 1 {
+    let format = classes.u16(0)?;
+    if format == 1 {
         let index = usize::from(glyph.checked_sub(classes.u16(2)?)?);
         return (index < classes.size(4)?)
             .then(|| classes.size(6 + index * 2))
             .flatten();
+    }
+    if format != 2 {
+        return None;
     }
     (0..classes.size(2)?).find_map(|i| {
         let at = 4 + i * 6;
@@ -277,4 +292,46 @@ fn class_of(classes: Table, glyph: u16) -> Option<usize> {
             .then(|| classes.size(at + 4))
             .flatten()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_kern_and_gpos_tables_do_not_spin_or_overflow() {
+        let mut glyphs = Glyphs::new();
+        glyphs.insert(1, vec![b'A' as u16]);
+        glyphs.insert(2, vec![b'V' as u16]);
+        let mut out = Adjustments::new();
+
+        // Format 0 kern table with 100 subtables claiming length 0.
+        let kern_bytes = [0, 0, 0, 100, 0, 0, 0, 0, 0, 0];
+        assert_eq!(read_kern(Table(&kern_bytes), &glyphs, &mut out), None);
+        assert!(out.is_empty());
+
+        // Unknown coverage/class format 3 must return None.
+        let bad_fmt = [0, 3, 0, 1, 0, 1, 0, 2, 0, 0];
+        assert_eq!(coverage_index(Table(&bad_fmt), 1), None);
+        assert_eq!(class_of(Table(&bad_fmt), 1), None);
+
+        // Format 2 PairPos whose (class1 * count2 + class2) * record_len overflows u32.
+        let mut pos = Vec::new();
+        pos.extend_from_slice(&2u16.to_be_bytes()); // format 2
+        pos.extend_from_slice(&16u16.to_be_bytes()); // coverage offset
+        pos.extend_from_slice(&0x00FFu16.to_be_bytes()); // valueFormat1 (16 bytes)
+        pos.extend_from_slice(&0x00FFu16.to_be_bytes()); // valueFormat2 (16 bytes)
+        pos.extend_from_slice(&24u16.to_be_bytes()); // classDef1 offset
+        pos.extend_from_slice(&32u16.to_be_bytes()); // classDef2 offset
+        pos.extend_from_slice(&0xFFFFu16.to_be_bytes()); // count1
+        pos.extend_from_slice(&0xFFFFu16.to_be_bytes()); // count2
+                                                         // coverage at 16: format 1, glyph 1
+        pos.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0, 0]);
+        // classDef1 at 24: format 1, start=1, count=1, class=0xFFFE
+        pos.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0xFF, 0xFE]);
+        // classDef2 at 32: format 1, start=2, count=1, class=0xFFFE
+        pos.extend_from_slice(&[0, 1, 0, 2, 0, 1, 0xFF, 0xFE]);
+        assert_eq!(read_pairs(Table(&pos), &glyphs, &mut out), None);
+        assert!(out.is_empty());
+    }
 }

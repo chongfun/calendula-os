@@ -149,7 +149,7 @@ impl Raster {
 /// FreeType's outlines are in 1/64ths of a pixel, and its rasterizer counts
 /// in quarters of those.
 fn spot(x: f32, y: f32) -> Spot {
-    let fixed = |v: f32| (v * 64.0).round() as i64 * 4;
+    let fixed = |v: f32| ((v * 64.0).round() as i64).saturating_mul(4);
     Spot {
         x: fixed(x),
         y: fixed(y),
