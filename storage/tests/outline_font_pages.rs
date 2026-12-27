@@ -405,3 +405,108 @@ fn a_font_that_cannot_be_used_is_replaced_by_another() {
     let alone = card_with(body, &[("One/Regular.otf", OTF)]);
     assert!(page.bytes() == glass(&mut reading_in(&alone, 0)).bytes());
 }
+
+#[test]
+fn prepare_letters_skips_toc_buffer_and_loading_plates() {
+    // This page has a letter that is not drawn ahead.
+    let card = card_with("<p>\u{c9}</p>", &[("Literata/Literata.ttf", TTF)]);
+    let mut device = reading_in(&card, 0);
+    assert_eq!(draw(&mut device).0, DrawOutcome::Failed);
+    let request = device.frame().expect("a frame is up");
+
+    // While the shared text arena holds TOC records, prepare_letters must not
+    // read bogus block offsets from it.
+    device.store.set_text_holds_toc(true);
+    storage::views::prepare_letters(
+        &mut device.card,
+        request,
+        &device.store,
+        &mut device.metrics,
+    );
+    device.store.set_text_holds_toc(false);
+    assert_eq!(draw(&mut device).0, DrawOutcome::Failed);
+
+    // When a loading plate is due (here because the requested orientation does
+    // not match the resident layout), prepare_letters must skip the page.
+    let mut plate_req = request;
+    plate_req.orientation = if app_core::is_portrait(request.orientation) {
+        app_core::DisplayOrientation::LandscapeButtonsBottom
+    } else {
+        app_core::DisplayOrientation::PortraitButtonsRight
+    };
+    storage::views::prepare_letters(
+        &mut device.card,
+        plate_req,
+        &device.store,
+        &mut device.metrics,
+    );
+    assert_eq!(draw(&mut device).0, DrawOutcome::Failed);
+
+    // Under a pending touch type relayout, the departed page is still drawn
+    // behind the notice and needs its letters prepared.
+    #[cfg(feature = "touch-ui")]
+    {
+        let mut relayout_req = request;
+        relayout_req.input_model = app_core::UiInputModel::TouchFirst;
+        relayout_req.font_size = match request.font_size {
+            FontSize::Large => FontSize::Small,
+            _ => FontSize::Large,
+        };
+        relayout_req.touch_reading_hub = relayout_req.touch_reading_hub.with_relayout_pending(true);
+        storage::views::prepare_letters(
+            &mut device.card,
+            relayout_req,
+            &device.store,
+            &mut device.metrics,
+        );
+        assert_eq!(draw(&mut device).0, DrawOutcome::Complete);
+    }
+
+    #[cfg(not(feature = "touch-ui"))]
+    {
+        storage::views::prepare_letters(
+            &mut device.card,
+            request,
+            &device.store,
+            &mut device.metrics,
+        );
+        assert_eq!(draw(&mut device).0, DrawOutcome::Complete);
+    }
+}
+
+#[test]
+fn a_rejected_rescan_with_only_packs_does_not_commit_outline_families() {
+    let pack = literata_pack("Pack", PACK, true);
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short("READER/FONTS/PACK.FNT", &pack);
+    let mut device = Device::wake(&card);
+    assert_eq!(device.store.font_pack_count(), 1);
+    assert_eq!(device.metrics.outline_family_count(), 0);
+    assert!(device.store.font_list_whole());
+
+    card.put("READER/FONTS/Good/Good.ttf", TTF);
+    card.put("READER/FONTS/Bad/Bad.otf", OTF);
+    card.disk
+        .refuse_reads_with_magic(OTF.first_chunk().copied());
+    storage::book_build::scan_font_packs(&mut device.card, &mut device.store, &mut device.metrics);
+    card.disk.refuse_reads_with_magic(None);
+
+    assert_eq!(device.store.font_pack_count(), 1);
+    assert_eq!(device.metrics.outline_family_count(), 0);
+}
+
+#[test]
+fn outline_fonts_not_configured_keeps_font_list_whole() {
+    let pack = literata_pack("Pack", PACK, true);
+    let card = Card::blank();
+    card.make_short_folder("READER");
+    card.make_short_folder("READER/FONTS");
+    card.put_short("READER/FONTS/PACK.FNT", &pack);
+    let mut device = Device::wake(&card);
+    *device.metrics = storage::custom_font::MetricCache::new();
+    storage::book_build::scan_font_packs(&mut device.card, &mut device.store, &mut device.metrics);
+    assert_eq!(device.store.font_pack_count(), 1);
+    assert!(device.store.font_list_whole());
+}

@@ -3051,7 +3051,7 @@ families too.
 - **Missing characters.** A character that the font or the pack format lacks is
   measured and drawn as a question mark. Only Latin letters and punctuation are
   measured by their outline, and the others by how far they move the pen.
-- **Crashes.** `fw_s3::font_guard` marks RTC memory while a font file is worked on.
+- **Crashes.** `fw_s3::font_guard` marks RTC memory while card font work is under way.
   If the reader starts and finds the mark, it leaves the families out until the
   next start and keeps the saved choice. Otherwise a font that crashes the reader
   would crash it at every wake.

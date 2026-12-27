@@ -29,6 +29,7 @@ use reader_cache::{
 };
 use static_cell::ConstStaticCell;
 use storage::book_build::{self, ReaderCacheScratch};
+#[cfg(feature = "x4-pro")]
 use storage::outline_fonts::{OutlineFonts, Tones, LOADED_BYTES};
 use storage::task::OwedRescan;
 use storage::views::{
@@ -88,6 +89,7 @@ pub async fn run(
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
     // PSRAM holds both the planes and the card's TTF and OTF fonts.
+    #[cfg(any(feature = "x4-pro", feature = "font-selftest"))]
     let has_psram = gray_planes.is_some();
     #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
     let gray_planes: Option<[&'static mut Framebuffer; 2]> = {
@@ -151,6 +153,7 @@ pub async fn run(
     }
 
     // This forgets a crash, so it comes after an update could have reset.
+    #[cfg(feature = "x4-pro")]
     font_metrics.use_outline_fonts(card_fonts(has_psram, fb.can_hold_gray()));
 
     #[cfg(feature = "font-selftest")]
@@ -310,6 +313,7 @@ pub async fn run(
                             refresh_planner.last_request(),
                         );
                     } else {
+                        #[cfg(feature = "x4-pro")]
                         font_metrics.draw_letters_ahead(|| {
                             fw_common::BUTTON_PRESSES.load(Ordering::Relaxed)
                         });
@@ -828,6 +832,7 @@ pub async fn run(
 
                 // PSRAM is lost in deep sleep. A wireless session has the heap
                 // these letters are not in.
+                #[cfg(feature = "x4-pro")]
                 if panel_slept && storage_task.epub_scratch.is_some() {
                     font_metrics.save_letters(&mut media.card());
                     bench_log!(
@@ -1288,7 +1293,13 @@ fn slice_owed(
     refresh_planner: &RefreshPlanner,
     font_metrics: &storage::custom_font::MetricCache,
 ) -> bool {
+    #[cfg(feature = "x4-pro")]
     let letters = storage_task.epub_scratch.is_some() && font_metrics.letters_owed();
+    #[cfg(not(feature = "x4-pro"))]
+    let letters = {
+        let _ = font_metrics;
+        false
+    };
     (letters || storage_task.background_owed(sd_library, refresh_planner.last_request()))
         && !sd_library.text_holds_toc()
 }
@@ -1329,6 +1340,7 @@ async fn park_until_resumed(generation: u32) -> SleepResume {
 }
 
 /// What draws the card's TTF and OTF fonts, when the reader can use them.
+#[cfg(feature = "x4-pro")]
 fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
     let crashed = crate::font_guard::take_crash();
     if crashed {
@@ -1339,9 +1351,7 @@ fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
     } else {
         Tones::BlackOnly
     };
-    // Card fonts have not run on a Sticky.
-    let supported = cfg!(feature = "x4-pro") && has_psram;
-    (supported && !crashed)
+    (has_psram && !crashed)
         .then(|| OutlineFonts::new(LOADED_BYTES, tones).watched_by(crate::font_guard::at_work))
 }
 
@@ -1367,12 +1377,14 @@ fn render_reader_from_card(
         crate::views::custom_face_on_card(request, sd_library)
     } && !display::font::builtin_custom_available();
     // A wireless session has the scratch, and the memory letters would go to.
+    #[cfg(feature = "x4-pro")]
     let may_draw_letters = custom && epub_scratch.is_some();
     let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {
         Some(scratch) => scratch.image_band(),
         None if custom => &mut [][..],
         None => return false,
     };
+    #[cfg(feature = "x4-pro")]
     if may_draw_letters {
         storage::views::prepare_letters(&mut media.card(), request, sd_library, fonts.metrics);
     }

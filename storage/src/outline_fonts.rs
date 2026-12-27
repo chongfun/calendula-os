@@ -13,7 +13,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-use display::font::{FontFamily, FontSize, FontStyle, FontWeight, StyledChars};
+use display::font::{
+    style_from_marker_code, FontFamily, FontSize, FontStyle, FontWeight, StyledChars, STYLE_MARKER,
+};
 use display::gray::GrayGlyph;
 use embedded_sdmmc::{BlockDevice, Directory, LfnBuffer, Mode, ShortFileName, TimeSource};
 pub use outline_font::Tones;
@@ -23,6 +25,7 @@ use proto::font_pack::{
     FONT_PACK_KERNING_BYTES, FONT_PACK_MAX_KERNING_PAIRS, FONT_PACK_MAX_NAME_BYTES,
     FONT_PACK_METRIC_BYTES, FONT_PACK_SIZE_LARGE, FONT_PACK_SIZE_MEDIUM, FONT_PACK_SIZE_SMALL,
 };
+use proto::image::token::{inline_pieces, InlinePiece};
 use reader_cache::store::{FontPackEntry, FontPackFile, ReaderStore};
 use ui::custom_font::{MetricRecord, PackReader, PackSource};
 
@@ -344,6 +347,43 @@ pub struct OutlineFonts {
     watch: fn(bool),
 }
 
+/// Families read from one scan before committing them alongside the font pack list.
+pub(crate) struct ScannedFamilies {
+    families: Vec<Family>,
+    unread: bool,
+}
+
+impl ScannedFamilies {
+    pub(crate) fn unread(&self) -> bool {
+        self.unread
+    }
+
+    /// Puts the families after the first `count` of `packs`, as many as fit, and
+    /// returns how many there are then. A second copy of a family is left out.
+    pub(crate) fn list_after(&self, count: usize, packs: &mut [FontPackEntry]) -> usize {
+        let families = self.families.iter().enumerate();
+        let families = families
+            .filter(|(at, family)| {
+                self.families
+                    .iter()
+                    .position(|other| other.identity == family.identity)
+                    == Some(*at)
+            })
+            .filter_map(|(_, family)| {
+                Some(FontPackEntry {
+                    identity: family.identity,
+                    file: FontPackFile::new(&alloc::format!("{}", family.folder))?,
+                })
+            });
+        let free = packs[count..].iter_mut();
+        count
+            + free
+                .zip(families)
+                .map(|(pack, family)| *pack = family)
+                .count()
+    }
+}
+
 /// The card could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CardFault;
@@ -368,28 +408,29 @@ impl OutlineFonts {
         self
     }
 
-    /// Lists the families again, by name. On a fault the old list stays. If
-    /// there is none, the families that could be read are listed.
-    pub fn scan<D, T, const ND: usize, const NF: usize, const NV: usize>(
-        &mut self,
+    /// Reads the families without replacing the live list.
+    pub(crate) fn scan_families<D, T, const ND: usize, const NF: usize, const NV: usize>(
+        &self,
         root: &Directory<'_, D, T, ND, NF, NV>,
-    ) -> Result<(), CardFault>
+    ) -> Result<ScannedFamilies, CardFault>
     where
         D: BlockDevice,
         T: TimeSource,
     {
         let Some(folder) = fonts_folder(root)? else {
-            self.families.clear();
-            return Ok(());
+            return Ok(ScannedFamilies {
+                families: Vec::new(),
+                unread: false,
+            });
         };
         let mut families = family_folders(&folder)?;
-        let mut scanned = Ok(());
+        let mut unread = false;
         for family in &mut families {
             (self.watch)(true);
             let fonts = family_fonts(&folder, &family.folder);
             (self.watch)(false);
-            family.fonts = fonts.unwrap_or_else(|fault| {
-                scanned = Err(fault);
+            family.fonts = fonts.unwrap_or_else(|_| {
+                unread = true;
                 Vec::new()
             });
             let limit = self.shelf.limit() as u64;
@@ -401,35 +442,39 @@ impl OutlineFonts {
         }
         families.retain(|family| !family.fonts.is_empty());
         families.sort_by_cached_key(|family| family.name.to_lowercase());
-        if scanned.is_ok() || self.families.is_empty() {
-            self.families = families;
+        Ok(ScannedFamilies { families, unread })
+    }
+
+    /// Publishes families read by [`Self::scan_families`].
+    pub(crate) fn commit_scan(&mut self, scanned: ScannedFamilies) {
+        self.families = scanned.families;
+    }
+
+    /// Lists the families again, by name. On a fault the old list stays. If
+    /// there is none, the families that could be read are listed.
+    pub fn scan<D, T, const ND: usize, const NF: usize, const NV: usize>(
+        &mut self,
+        root: &Directory<'_, D, T, ND, NF, NV>,
+    ) -> Result<(), CardFault>
+    where
+        D: BlockDevice,
+        T: TimeSource,
+    {
+        let scanned = self.scan_families(root)?;
+        let unread = scanned.unread;
+        if !unread || self.families.is_empty() {
+            self.commit_scan(scanned);
         }
-        scanned
+        if unread {
+            Err(CardFault)
+        } else {
+            Ok(())
+        }
     }
 
     /// The names of the families, in order.
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.families.iter().map(|family| family.name.as_str())
-    }
-
-    /// Puts the families after the first `count` of `packs`, as many as fit, and
-    /// returns how many there are then. A second copy of a family is left out.
-    pub(crate) fn list_after(&self, count: usize, packs: &mut [FontPackEntry]) -> usize {
-        let families = self.families.iter().enumerate();
-        let families = families
-            .filter(|(at, family)| self.family(family.identity) == Some(*at))
-            .filter_map(|(_, family)| {
-                Some(FontPackEntry {
-                    identity: family.identity,
-                    file: FontPackFile::new(&alloc::format!("{}", family.folder))?,
-                })
-            });
-        let free = packs[count..].iter_mut();
-        count
-            + free
-                .zip(families)
-                .map(|(pack, family)| *pack = family)
-                .count()
     }
 
     /// The name of the family with this identity, cut to what the store keeps.
@@ -951,20 +996,47 @@ pub fn prepare_page(
         return;
     };
     let mut letters = [(); 4].map(|()| BTreeSet::new());
+    // Running out of memory here is a crash too.
+    (fonts.watch)(true);
     ui::reading::for_each_drawable_block(source, page, |block| {
+        if block.image.is_some() {
+            return true;
+        }
+        if block.record.has_inline_images() {
+            let mut style = block.style;
+            for piece in inline_pieces(block.text) {
+                let InlinePiece::Text(run) = piece else {
+                    continue;
+                };
+                let mut chars = run.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == STYLE_MARKER {
+                        if let Some(code) = chars.next() {
+                            style = style_from_marker_code(code).unwrap_or(style);
+                        }
+                        continue;
+                    }
+                    letters[style as usize].insert(drawn_character(ch));
+                }
+            }
+            return true;
+        }
         for (style, ch) in StyledChars::new(block.text, block.style) {
             letters[style as usize].insert(drawn_character(ch));
         }
         true
     });
+    for text in letters.iter_mut().filter(|text| !text.is_empty()) {
+        // It stands in for what the font lacks.
+        text.insert('?');
+    }
+    (fonts.watch)(false);
     let settings = source.type_settings();
     for style in STYLES {
-        let mut text = core::mem::take(&mut letters[style as usize]);
+        let text = core::mem::take(&mut letters[style as usize]);
         if text.is_empty() {
             continue;
         }
-        // It stands in for what the font lacks.
-        text.insert('?');
         let want = Want {
             size: settings.size,
             weight: settings.weight,

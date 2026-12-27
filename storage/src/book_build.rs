@@ -2524,26 +2524,44 @@ pub fn scan_font_packs(
     }
     let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
     let listed = library.font_pack_count() > 0;
-    let mut ask = || {
-        card.with_root(|root| {
-            #[allow(unused_mut)]
-            let mut scan = files::scan_font_packs(root, &mut packs)?;
-            // When the old list is going to stay, so must the families in it.
+    #[cfg(feature = "outline-fonts")]
+    let mut staged_families: Option<crate::outline_fonts::ScannedFamilies> = None;
+    let scan = {
+        let mut ask = || {
             #[cfg(feature = "outline-fonts")]
-            if let Some(fonts) = fonts.outline_fonts().filter(|_| !scan.unread || !listed) {
-                scan.unread |= fonts.scan(root).is_err();
-                scan.count = fonts.list_after(scan.count, &mut packs);
+            {
+                staged_families = None;
             }
-            Ok(scan)
-        })
-        .unwrap_or(Err(()))
-    };
-    let scan = match ask() {
-        Ok(scan) if !scan.unread => Ok(scan),
-        _ => ask(),
+            card.with_root(|root| {
+                #[allow(unused_mut)]
+                let mut scan = files::scan_font_packs(root, &mut packs)?;
+                // When the old list is going to stay, so must the families in it.
+                #[cfg(feature = "outline-fonts")]
+                if let Some(fonts) = fonts.outline_fonts().filter(|_| !scan.unread || !listed) {
+                    match fonts.scan_families(root) {
+                        Ok(families) => {
+                            scan.unread |= families.unread();
+                            scan.count = families.list_after(scan.count, &mut packs);
+                            staged_families = Some(families);
+                        }
+                        Err(_) => scan.unread = true,
+                    }
+                }
+                Ok(scan)
+            })
+            .unwrap_or(Err(()))
+        };
+        match ask() {
+            Ok(scan) if !scan.unread => Ok(scan),
+            _ => ask(),
+        }
     };
     let count = match scan {
         Ok(scan) if !scan.unread || !listed => {
+            #[cfg(feature = "outline-fonts")]
+            if let (Some(fonts), Some(families)) = (fonts.outline_fonts(), staged_families) {
+                fonts.commit_scan(families);
+            }
             #[cfg(feature = "outline-fonts")]
             let left_out = fonts.outline_off();
             #[cfg(not(feature = "outline-fonts"))]
