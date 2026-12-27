@@ -8,7 +8,6 @@
 //! finished rows and decode nothing.
 
 use crate::book_build::{ReaderCacheScratch, SdFileReadAt};
-use crate::book_images::book_cache_dir;
 use core::cell::Cell;
 use display::fb::{Framebuffer, ImageRows};
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
@@ -154,12 +153,12 @@ where
         .is_ok()
 }
 
-/// Runs `draw` with the cover thumbnail of the book whose source hash and
-/// byte size are `source`, its file read just past the header. `None` when
-/// the card has no whole thumbnail that names the book: the directory name
-/// is 28 bits of the hash, and another book's can share it.
+/// Runs `draw` with the cover thumbnail in `dir`, the cache directory of the
+/// book whose source hash and byte size are `source`, its file read just
+/// past the header. `None` when `dir` has no whole thumbnail that names the
+/// book.
 pub fn with_cover<D, T, R, const ND: usize, const NF: usize, const NV: usize>(
-    root: &Directory<'_, D, T, ND, NF, NV>,
+    dir: &Directory<'_, D, T, ND, NF, NV>,
     source: (u32, u32),
     draw: impl FnOnce(&File<'_, D, T, ND, NF, NV>, PackRecord) -> R,
 ) -> Option<R>
@@ -167,8 +166,6 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
-    let key = proto::cache::cache_key_from(source.0);
-    let dir = book_cache_dir(root, key.as_str())?;
     let file = dir.open_file_in_dir(COVER_FILE, Mode::ReadOnly).ok()?;
     let len = file.length();
     let mut head = [0u8; COVER_HEAD_BYTES];

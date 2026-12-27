@@ -2970,9 +2970,12 @@ Home and the sleep screen show the book's cover beside or above its title, on
 every board. The cover is a thumbnail in the book's cache directory,
 `COVER.BIN` (`proto::image::cover`). The file opens with its book's identity,
 the source hash and the byte size, in 8 bytes. A cache directory's name is 28
-bits of the source hash, so two books can share one, and the identity says
-whose cover a file is. What follows the identity puts the file in one of three
-states. Exactly one pack record (the 16-byte `X4PK` header and 1 bpp rows, as
+bits of the source hash, so two books can share one, and the identity refuses
+a file that a book with another hash left there. Two books can share the whole
+hash and the size too, since the hash covers a book's place and size and not
+its content. The directory's claim tells those apart, and both the cover pass
+and the frames that draw a cover check it. What follows the identity puts the
+file in one of three states. Exactly one pack record (the 16-byte `X4PK` header and 1 bpp rows, as
 in the image packs) is the thumbnail, fitted inside a 208x312 box and never
 enlarged. One size serves every board and hold, since `Framebuffer::blit`
 turns the rows. Exactly the 16-byte `NO_COVER` mark says the book has no cover
@@ -3011,12 +3014,15 @@ image index and packs to).
 
 Home and the sleep screen read the thumbnail from the card each time they are
 drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`): one
-SD session opens the file by the book's source hash, checks its identity
-against the book and its header against the file's length, draws the frame
-with room for a cover of that size (`ui::app_render::cover_rect` is the one
+SD session opens the cache directory only when its claim names the book
+(`views::cover_dir`), opens the file, checks its identity against the book and
+its header against the file's length, draws the frame with room for a cover of
+that size (`ui::app_render::cover_rect` is the one
 answer for where), and streams the rows through a 416-byte stack buffer into
-`Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM. When
-there is no thumbnail, a read fails, the Images setting hides pictures, or a
+`Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM. The
+claim check needs the book's place: the loaded book's is in the store, and any
+other book's comes from its catalog record, one more read. When there is no
+thumbnail, the directory is another book's, a read fails, the Images setting hides pictures, or a
 wireless session has the card, the firmware draws the frame from RAM without a
 cover. Beside or under a cover, an author too long for the title's column ends
 in an ellipsis. The wake path draws the sleep screen the same way before it

@@ -142,6 +142,22 @@ fn twin_of(own: (u32, u32)) -> (u32, u32) {
     twin
 }
 
+/// Rewrites the claim beside the cover file at `path` to name a book at
+/// another place, which then holds the cache directory.
+fn claim_for_a_book_elsewhere(card: &Card, path: &str) {
+    let mut claim = [0u8; proto::cache::CACHE_CLAIM_MAX_BYTES];
+    let len = proto::cache::encode_cache_claim(
+        proto::library_path::BookRoot::Library,
+        "Twin.epub",
+        false,
+        &proto::cache::CacheEvidence::default(),
+        &mut claim,
+    )
+    .expect("a claim");
+    let claim_path = path.replace(COVER_FILE, proto::cache::CACHE_CLAIM_FILE);
+    rewrite(card, &claim_path, &claim[..len]);
+}
+
 /// `file`, a whole cover file, as the book `source` would have written it.
 fn stamped_for(file: &[u8], source: (u32, u32)) -> Vec<u8> {
     let mut out = file.to_vec();
@@ -502,6 +518,52 @@ fn another_books_cover_under_the_same_name_is_not_drawn() {
 }
 
 #[test]
+fn a_cover_whose_directory_another_book_holds_is_not_drawn() {
+    // Two books at different places can share the source hash and the byte
+    // size. The cover file then names both, and only the claim tells whose
+    // directory it is.
+    let card = Card::blank();
+    card.put(HOME, &book(Some(COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    let path = cover_path(&card);
+    let request = go_home(&mut device);
+    claim_for_a_book_elsewhere(&card, &path);
+
+    let draws_no_cover = |device: &Device, request: RenderRequest, what: &str| {
+        let store = &device.store;
+        let mut home = Framebuffer::new();
+        assert!(
+            !storage::views::render_home_with_cover(
+                &mut card.for_storage(),
+                &mut home,
+                request,
+                store
+            ),
+            "{what}"
+        );
+        let mut plain_sleep = Framebuffer::new();
+        storage::views::render_sleep(&mut plain_sleep, request, store);
+        let mut sleep = Framebuffer::new();
+        storage::views::render_sleep_from_card(&mut card.for_storage(), &mut sleep, request, store);
+        assert_eq!(sleep.bytes(), plain_sleep.bytes(), "{what}");
+    };
+    // With the book loaded, its place comes from the store.
+    draws_no_cover(&device, request, "loaded");
+    device.sleep();
+    // After a wake, its place comes from the catalog record on the card.
+    let mut device = Device::wake(&card);
+    let request = go_home(&mut device);
+    draws_no_cover(&device, request, "after a wake");
+    assert!(
+        card.read(&path).is_some_and(|file| matches!(
+            parse(&file, source(&device)),
+            Some(CoverFile::Picture(_))
+        )),
+        "the file still names this book's hash and size"
+    );
+}
+
+#[test]
 fn a_cache_directory_another_book_holds_gets_no_cover_written() {
     for (name, bytes) in [
         ("a cover", book(Some(COVER_PNG))),
@@ -514,18 +576,7 @@ fn a_cache_directory_another_book_holds_gets_no_cover_written() {
         let made = card.read(&path).expect("the cover file");
         let twin = twin_of(source(&device));
 
-        // The directory's claim now names a book at another place.
-        let mut claim = [0u8; proto::cache::CACHE_CLAIM_MAX_BYTES];
-        let len = proto::cache::encode_cache_claim(
-            proto::library_path::BookRoot::Library,
-            "Twin.epub",
-            false,
-            &proto::cache::CacheEvidence::default(),
-            &mut claim,
-        )
-        .expect("a claim");
-        let claim_path = path.replace(COVER_FILE, proto::cache::CACHE_CLAIM_FILE);
-        rewrite(&card, &claim_path, &claim[..len]);
+        claim_for_a_book_elsewhere(&card, &path);
 
         for theirs in [None, Some(stamped_for(&made, twin))] {
             drop_cover(&card, &path);

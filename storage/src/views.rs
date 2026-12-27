@@ -70,6 +70,42 @@ fn cover_book(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> 
     (source != (0, 0)).then_some(source)
 }
 
+/// The cache directory of the book `book_id`, whose source hash and byte
+/// size are `source`, when the directory's claim names the book. Two books
+/// can share the hash and the size, and the claim tells them apart.
+#[inline(never)]
+fn cover_dir<'v, D, T, const ND: usize, const NF: usize, const NV: usize>(
+    root: &'v Directory<'v, D, T, ND, NF, NV>,
+    sd_library: &ReaderStore,
+    book_id: u32,
+    source: (u32, u32),
+) -> Option<Directory<'v, D, T, ND, NF, NV>>
+where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    let key = proto::cache::cache_key_from(source.0);
+    let open = |at, locator: &str| {
+        reader_cache::files::open_v2_book_dir(
+            root,
+            &proto::cache::CacheOwner {
+                key: key.as_str(),
+                root: at,
+                locator,
+            },
+        )
+    };
+    // The loaded book's place is in RAM. Any other book's is in its catalog
+    // record on the card.
+    if sd_library.loaded_book_identity(book_id) == Some(source) {
+        let book = sd_library.loaded_book_snapshot()?;
+        return open(book.root, book.path);
+    }
+    let index = ReaderStore::selected_book_index(book_id)?;
+    let (at, path, _, _) = crate::book_build::record_location(root, index, source)?;
+    open(at, path.as_str())
+}
+
 /// Whether `request`'s Home, or its sleep screen when `sleep`, shows a cover
 /// when the card has the book's thumbnail. Reads nothing from the card.
 pub fn frame_may_show_cover(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> bool {
@@ -95,7 +131,8 @@ fn render_cover_frame(
         return false;
     };
     card.with_root(|root| {
-        crate::cover::with_cover(root, source, |file, record| {
+        let dir = cover_dir(root, sd_library, request.book_id, source)?;
+        crate::cover::with_cover(&dir, source, |file, record| {
             let size = (record.width, record.height);
             let Some(rect) = app_render::cover_rect(request, sleep, size) else {
                 return false;
@@ -108,8 +145,9 @@ fn render_cover_frame(
             let mut band = [0u8; COVER_BAND_BYTES];
             crate::cover::blit_cover(file, record, fb, (rect.x, rect.y), &mut band)
         })
-        .unwrap_or(false)
     })
+    .ok()
+    .flatten()
     .unwrap_or(false)
 }
 

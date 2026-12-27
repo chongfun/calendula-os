@@ -13,7 +13,8 @@
 //! | the identity and one pack record, exactly | the thumbnail |
 //!
 //! Two books can share a cache directory's name, which is 28 bits of the
-//! source hash, so the identity is what says whose cover a file is.
+//! source hash, and the identity refuses a file such a book left there. Two
+//! books with the same hash and size are told apart by the directory's claim.
 //!
 //! The thumbnail is fitted inside [`COVER_BOX`] and never enlarged. One size
 //! serves every board and every hold: Home and the sleep screen draw it as

@@ -1178,7 +1178,13 @@ pub(crate) fn book_locator(library: &ReaderStore, index: usize) -> Option<(BookR
 /// the record is unreadable, names a root this build does not know, or no
 /// longer carries this identity, so no keyed cache access can prove ownership.
 #[inline(never)]
-fn record_location<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
+pub(crate) fn record_location<
+    D,
+    T,
+    const MAX_DIRS: usize,
+    const MAX_FILES: usize,
+    const MAX_VOLUMES: usize,
+>(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     index: usize,
     identity: (u32, u32),
