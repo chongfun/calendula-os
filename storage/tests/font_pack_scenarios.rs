@@ -129,7 +129,12 @@ fn pages(device: &mut Device) -> Vec<Vec<String>> {
 }
 
 fn name_of(device: &mut Device, pack: u8) -> String {
-    storage::book_build::load_font_pack_name(&mut device.card, &mut device.store, pack);
+    storage::book_build::load_font_pack_name(
+        &mut device.card,
+        &mut device.store,
+        &mut device.metrics,
+        pack,
+    );
     device.store.font_pack_name(pack).to_string()
 }
 

@@ -6,7 +6,7 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::mem::size_of;
 
-use crate::{FontFile, Hints, Letter, Workspace};
+use crate::{Face, FontFile, Hints, Letter, Pair, Tones, Width, Workspace};
 
 /// The letters kept for each style and size, in bytes. A page starts with at
 /// most half of it, so there is room for the letters it adds.
@@ -47,6 +47,14 @@ pub enum Refused {
     Stopped,
 }
 
+/// What breaking lines in a style takes.
+pub struct Measures {
+    /// In the order asked for. `None` for a character the font lacks.
+    pub widths: Vec<Option<Width>>,
+    /// By left character, then right.
+    pub kerning: Vec<Pair>,
+}
+
 struct Loaded {
     file: u64,
     data: Vec<u8>,
@@ -73,6 +81,7 @@ impl Cut {
 pub struct Shelf {
     /// The most bytes of font files to hold at once.
     limit: usize,
+    tones: Tones,
     /// Least recently used first, as are `cuts`.
     files: Vec<Loaded>,
     cuts: Vec<Cut>,
@@ -80,9 +89,10 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, tones: Tones) -> Self {
         Self {
             limit,
+            tones,
             files: Vec::new(),
             cuts: Vec::new(),
             unusable: Vec::new(),
@@ -91,7 +101,7 @@ impl Shelf {
 
     /// Drops everything. For when the numbers may name other files.
     pub fn clear(&mut self) {
-        *self = Self::new(self.limit);
+        *self = Self::new(self.limit, self.tones);
     }
 
     /// Draws the characters of `text` that are not here yet, loading the file
@@ -119,21 +129,74 @@ impl Shelf {
         }
         let rest = text.collect::<Vec<_>>();
         self.load(style.file, files)?;
-        let drawn = self.draw(core::iter::once(first).chain(rest), files);
-        if drawn == Err(Refused::Unusable) {
-            self.files.retain(|held| held.file != style.file);
-            self.unusable.push(style.file);
-        }
-        drawn
+        let tones = self.tones;
+        self.with_face(|_, face, cut| {
+            let mut work = Workspace::default();
+            for ch in core::iter::once(first).chain(rest) {
+                if cut.letters.contains_key(&ch) {
+                    continue;
+                }
+                if !files.go_on() {
+                    return Err(Refused::Stopped);
+                }
+                // Past this only a damaged font has more, and it shows gaps.
+                let letter = (cut.bytes < CUT_BYTES)
+                    .then(|| face.letter(ch, tones, &mut work))
+                    .flatten();
+                cut.insert(ch, letter);
+            }
+            Ok(())
+        })?
     }
 
-    /// A letter [`Self::prepare`] has drawn. `None` when the font lacks it.
+    /// Measures `text` in a style, loading its file.
+    pub fn measure(
+        &mut self,
+        style: Style,
+        px: u8,
+        text: impl Iterator<Item = char>,
+        files: &mut impl Files,
+    ) -> Result<Measures, Refused> {
+        if self.unusable.contains(&style.file) {
+            return Err(Refused::Unusable);
+        }
+        self.use_cut(style, px);
+        self.load(style.file, files)?;
+        self.with_face(|font, face, _| {
+            let mut work = Workspace::default();
+            Measures {
+                widths: text.map(|ch| face.width(ch, &mut work)).collect(),
+                kerning: font.kerning().pairs(px),
+            }
+        })
+    }
+
+    /// A letter [`Self::prepare`] has drawn. `None` when the font lacks it, or
+    /// when it is not drawn yet.
     pub fn letter(&self, style: Style, px: u8, ch: char) -> Option<&Letter> {
         let cut = self
             .cuts
             .iter()
             .find(|cut| cut.style == style && cut.px == px)?;
         cut.letters.get(&ch)?.as_ref()
+    }
+
+    /// Whether [`Self::prepare`] has found that the font lacks a letter. False
+    /// for a letter it has not drawn yet.
+    pub fn lacks(&self, style: Style, px: u8, ch: char) -> bool {
+        let mut cuts = self.cuts.iter();
+        let cut = cuts.find(|cut| cut.style == style && cut.px == px);
+        cut.is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+    }
+
+    /// The most bytes of font files it holds, and so the largest file.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Whether the file was found not to be a font it can draw.
+    pub fn is_unusable(&self, file: u64) -> bool {
+        self.unusable.contains(&file)
     }
 
     /// The bytes of font files held.
@@ -208,37 +271,29 @@ impl Shelf {
         Ok(())
     }
 
-    /// Draws what the last cut lacks from the last file.
-    fn draw(
+    /// Opens the last file at the size and weight of the last cut.
+    fn with_face<R>(
         &mut self,
-        text: impl Iterator<Item = char>,
-        files: &mut impl Files,
-    ) -> Result<(), Refused> {
+        work: impl FnOnce(&FontFile<'_>, &Face<'_>, &mut Cut) -> R,
+    ) -> Result<R, Refused> {
         let (Some(held), Some(cut)) = (self.files.last(), self.cuts.last_mut()) else {
             return Err(Refused::Unread);
         };
-        let font = FontFile::open(&held.data, cut.style.weight).ok_or(Refused::Unusable)?;
-        let face = match cut.hints.take() {
-            Some(hints) => font.face_with(cut.px, hints),
-            None => font.face(cut.px).ok_or(Refused::Unusable)?,
-        };
-        let mut work = Workspace::default();
-        let mut result = Ok(());
-        for ch in text {
-            if cut.letters.contains_key(&ch) {
-                continue;
-            }
-            if !files.go_on() {
-                result = Err(Refused::Stopped);
-                break;
-            }
-            // Past this only a damaged font has more, and it shows gaps.
-            let letter = (cut.bytes < CUT_BYTES)
-                .then(|| face.letter(ch, &mut work))
-                .flatten();
-            cut.insert(ch, letter);
+        let hints = cut.hints.take();
+        let opened = FontFile::open(&held.data, cut.style.weight).and_then(|font| {
+            let face = match hints {
+                Some(hints) => font.face_with(cut.px, hints),
+                None => font.face(cut.px)?,
+            };
+            let result = work(&font, &face, cut);
+            cut.hints = Some(face.into_hints());
+            Some(result)
+        });
+        if opened.is_none() {
+            let file = held.file;
+            self.files.pop();
+            self.unusable.push(file);
         }
-        cut.hints = Some(face.into_hints());
-        result
+        opened.ok_or(Refused::Unusable)
     }
 }

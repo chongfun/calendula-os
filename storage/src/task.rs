@@ -482,6 +482,8 @@ impl StorageTask {
         card: &mut impl Card,
         host: &mut impl Host,
         sd_library: &mut ReaderStore,
+        #[cfg_attr(not(feature = "touch-ui"), allow(unused_variables))]
+        font_metrics: &mut crate::custom_font::MetricCache,
         portrait: bool,
     ) {
         let Some(PendingRescan {
@@ -533,6 +535,7 @@ impl StorageTask {
             card,
             host,
             sd_library,
+            font_metrics,
             epoch_before,
             &mut self.pending_place,
             &mut self.background_build,
@@ -2191,7 +2194,7 @@ impl StorageTask {
             host,
             sd_library,
             &mut self.epub_scratch,
-            Some(font_metrics),
+            font_metrics,
             &mut self.pending_place,
             &mut self.background_build,
             rollback,
@@ -2305,7 +2308,7 @@ fn recover_relayout_rollback(
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
     epub_scratch: &mut Option<&'static mut ReaderCacheScratch<'static>>,
-    font_metrics: Option<&mut crate::custom_font::MetricCache>,
+    font_metrics: &mut crate::custom_font::MetricCache,
     pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
     rollback: Option<(u16, display::font::TypeSettings, bool, u32)>,
@@ -2321,7 +2324,7 @@ fn recover_relayout_rollback(
         });
         return;
     };
-    book_build::adopt_layout(card, sd_library, old_ts, old_portrait);
+    book_build::adopt_layout(card, sd_library, font_metrics, old_ts, old_portrait);
     if old_ts.family == display::font::FontFamily::Custom && !sd_library.custom_font_available() {
         *background_build = None;
         if sd_library.reader_status() != BookLoadStatus::Error
@@ -2337,21 +2340,17 @@ fn recover_relayout_rollback(
     }
     let mut bg = None;
     let loaded = sd_library.covers_global_page(usize::from(old_index), old_page)
-        || if let Some(metrics) = font_metrics {
-            load_target_page(
-                card,
-                host,
-                sd_library,
-                old_index,
-                old_page,
-                book_id,
-                epub_scratch,
-                metrics,
-                &mut bg,
-            )
-        } else {
-            false
-        };
+        || load_target_page(
+            card,
+            host,
+            sd_library,
+            old_index,
+            old_page,
+            book_id,
+            epub_scratch,
+            font_metrics,
+            &mut bg,
+        );
     if loaded
         && sd_library.covers_global_page(usize::from(old_index), old_page)
         && sd_library.reader_status() == BookLoadStatus::Ready
@@ -2443,13 +2442,14 @@ fn rescan_font_packs(
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
     pending_settings: &mut Option<PersistedAppState>,
     #[cfg(feature = "touch-ui")] pending_place: &mut Option<PendingPlace>,
 ) {
     let owed = pending_settings
         .as_ref()
         .and_then(|settings| named_font_pack(sd_library, settings.font_family));
-    let kept = book_build::scan_font_packs(card, sd_library);
+    let kept = book_build::scan_font_packs(card, sd_library, font_metrics);
     // Settings still owed to the card name their pack by place in the list
     // just replaced. They follow the pack, or drop it when it is gone.
     if let (Some(settings), Some(identity)) = (pending_settings.as_mut(), owed) {
@@ -2479,10 +2479,12 @@ fn rescan_font_packs(
 }
 
 #[cfg(feature = "touch-ui")]
+#[allow(clippy::too_many_arguments)]
 fn retire_relayout_after_scan(
     card: &mut impl Card,
     host: &mut impl Host,
     sd_library: &mut ReaderStore,
+    font_metrics: &mut crate::custom_font::MetricCache,
     epoch_before: u32,
     pending_place: &mut Option<PendingPlace>,
     background_build: &mut Option<BackgroundBuild>,
@@ -2532,13 +2534,12 @@ fn retire_relayout_after_scan(
     *background_build = None;
     if !catalog_changed {
         if let Some(scratch) = epub_scratch {
-            let mut empty_metrics = crate::custom_font::MetricCache::new();
             recover_relayout_rollback(
                 card,
                 host,
                 sd_library,
                 scratch,
-                Some(&mut empty_metrics),
+                font_metrics,
                 pending_place,
                 background_build,
                 rollback,
@@ -3629,6 +3630,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                font_metrics,
                 pending_settings,
                 #[cfg(feature = "touch-ui")]
                 pending_place,
@@ -3643,6 +3645,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                font_metrics,
                 epoch_before,
                 pending_place,
                 background_build,
@@ -3655,6 +3658,7 @@ pub fn handle_storage_command(
                     card,
                     host,
                     sd_library,
+                    font_metrics,
                     epoch_before,
                     pending_place,
                     background_build,
@@ -3706,6 +3710,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                font_metrics,
                 pending_settings,
                 #[cfg(feature = "touch-ui")]
                 pending_place,
@@ -3720,6 +3725,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                font_metrics,
                 epoch_before,
                 pending_place,
                 background_build,
@@ -3774,6 +3780,7 @@ pub fn handle_storage_command(
                 card,
                 host,
                 sd_library,
+                font_metrics,
                 epoch_before,
                 pending_place,
                 background_build,
@@ -4051,7 +4058,13 @@ pub fn handle_storage_command(
                         // so the matching reader error replaces the loading plate.
                         // On success this also invalidates old page coverage
                         // before the RAM fast path.
-                        book_build::adopt_layout(card, sd_library, type_settings, portrait);
+                        book_build::adopt_layout(
+                            card,
+                            sd_library,
+                            font_metrics,
+                            type_settings,
+                            portrait,
+                        );
                         let resolved = match resolved {
                             Ok(row) => row,
                             Err(fault) => {
@@ -4612,7 +4625,7 @@ pub fn handle_storage_command(
             }
             let relaid = sd_library.layout_pack_lost()
                 || (sd_library.type_settings(), sd_library.portrait()) != (type_settings, portrait);
-            book_build::adopt_layout(card, sd_library, type_settings, portrait);
+            book_build::adopt_layout(card, sd_library, font_metrics, type_settings, portrait);
             let row = match crate::library_sd::load_reader_entry_checked(
                 card,
                 sd_library,

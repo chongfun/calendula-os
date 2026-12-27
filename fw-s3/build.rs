@@ -17,9 +17,9 @@ const STICKY_SLOT_BYTES: usize = 0x60_0000;
 /// two mapped segments to 64 KiB, and the checksum.
 const IMAGE_OVERHEAD_BYTES: usize = 0x2_1000;
 
-/// Minimum main-stack headroom (`_stack_start - _stack_end`) above the ~27 KiB
-/// EPUB-open peak.
-const MIN_STACK_BYTES: usize = 28 * 1024;
+/// Minimum main-stack headroom (`_stack_start - _stack_end`). An EPUB open peaks
+/// at about 27 KiB. Measuring an OTF from the card peaks at about 34 KiB.
+const MIN_STACK_BYTES: usize = 36 * 1024;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BENCH_SCENARIO");

@@ -302,6 +302,59 @@ fn resident_image_page(
     .then(|| layout::ReaderPagePlan::new(sd_library, request.page).page())
 }
 
+/// The reading page `draw_sd_reader_page_with` will actually draw from the
+/// store's text buffer for `request`. `None` for non-reading views, type
+/// samples, loading plates, terminal errors, or while `text` holds the TOC.
+#[cfg(feature = "outline-fonts")]
+fn drawable_reading_page(
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+) -> Option<proto::cache::PageRecord> {
+    if request.view != AppView::Reading
+        || !ReaderSource::from_book_id(request.book_id).is_sd()
+        || shows_type_sample(request)
+        || sd_library.text_holds_toc()
+    {
+        return None;
+    }
+    #[cfg(feature = "touch-ui")]
+    if request.input_model == app_core::UiInputModel::TouchFirst
+        && request.touch_reading_hub.relayout_pending()
+    {
+        return (sd_library.loaded_reader_handle()
+            == ReaderStore::selected_book_index(request.book_id)
+            && sd_library.reader_status() == BookLoadStatus::Ready
+            && sd_library.page_count() > 0
+            && sd_library.holds_global_page(request.page))
+        .then(|| layout::ReaderPagePlan::new(sd_library, request.page).page());
+    }
+    if loading_plate_due(request, sd_library) {
+        return None;
+    }
+    #[cfg(feature = "touch-ui")]
+    if reader_shows_terminal_error(request, sd_library) {
+        return None;
+    }
+    if sd_library.reader_status() != BookLoadStatus::Ready {
+        return None;
+    }
+    Some(layout::ReaderPagePlan::new(sd_library, request.page).page())
+}
+
+/// Makes the letters of the page `request` asks for ready, when it is set in a
+/// TTF or OTF family. Call it before the render, outside an SD session.
+#[cfg(feature = "outline-fonts")]
+pub fn prepare_letters(
+    card: &mut impl crate::card::Card,
+    request: RenderRequest,
+    sd_library: &ReaderStore,
+    metrics: &mut crate::custom_font::MetricCache,
+) {
+    if let Some(page) = drawable_reading_page(request, sd_library) {
+        crate::outline_fonts::prepare_page(card, sd_library, metrics, page);
+    }
+}
+
 /// Renders a reading page from inside an SD session: its pictures stream
 /// from the book's pack through `band` (an empty band draws their
 /// placeholders), and with `custom` its text is drawn in the custom face,

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use outline_font::{FontFile, Workspace};
+use outline_font::{FontFile, Tones, Workspace};
 
 const FONTS: [&[u8]; 3] = [
     include_bytes!("../fixtures/literata.ttf"),
@@ -21,7 +21,7 @@ fn use_all_of(data: &[u8], what: &str) {
             let mut work = Workspace::default();
             for ch in "gW&@ e".chars() {
                 let _ = face.advance_fp(ch);
-                let _ = face.letter(ch, &mut work);
+                let _ = face.letter(ch, Tones::WithGray, &mut work);
             }
         }
         let _ = file.kerning().pairs(26);

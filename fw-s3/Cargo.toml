@@ -11,7 +11,7 @@ resolver = "2"
 default = ["x4-pro", "serial-log"]
 # Xteink X4 Pro (ESP32-S3, 800x480 UC8279-x4, native 1-bit SDMMC, LEDC frontlight).
 # Its USB port is the chip's own USB Serial/JTAG.
-x4-pro = ["touch-ui", "esp-println/jtag-serial"]
+x4-pro = ["touch-ui", "storage/outline-fonts", "esp-println/jtag-serial"]
 # Seeed reTerminal Sticky (ESP32-S3, 800x480 SSD1677 or SSD2677, microSD on the
 # panel's SPI bus). Its USB port is a UART bridge on UART0. Build it with
 # --no-default-features.

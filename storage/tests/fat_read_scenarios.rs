@@ -285,6 +285,7 @@ fn measure(one_free_in: u32, filler: usize) -> Reads {
     storage::book_build::adopt_layout(
         &mut device.card,
         &mut device.store,
+        &mut device.metrics,
         TypeSettings {
             family: FontFamily::Custom,
             ..TypeSettings::DEFAULT

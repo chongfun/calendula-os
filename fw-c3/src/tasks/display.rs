@@ -347,6 +347,7 @@ pub async fn run(
                             ),
                             &mut FwHost,
                             sd_library,
+                            font_metrics,
                             portrait,
                         );
                     }
@@ -403,6 +404,7 @@ pub async fn run(
                         book_build::load_font_pack_name(
                             &mut crate::sd_session::card(&mut epd, &mut sd_cs),
                             sd_library,
+                            font_metrics,
                             request.font_pack,
                         );
                     }

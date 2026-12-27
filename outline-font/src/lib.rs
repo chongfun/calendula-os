@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 pub use header::{closest, Header};
 pub use kerning::{Kerning, Pair};
 use raster::{Bounds, Raster};
-pub use shelf::{Files, Refused, Shelf, Style};
+pub use shelf::{Files, Measures, Refused, Shelf, Style};
 use skrifa::{
     charmap::Charmap,
     instance::{Location, LocationRef, Size},
@@ -38,6 +38,8 @@ use skrifa::{
 /// The least coverage, of 255, that is drawn gray and black.
 const GRAY_CUT: u8 = 64;
 const BLACK_CUT: u8 = 192;
+/// The least that is black when there is no gray.
+const MONO_CUT: u8 = 128;
 
 /// The largest letter drawn, in pixels a side.
 const MAX_SIDE: i32 = 128;
@@ -127,6 +129,24 @@ pub struct Letter {
     pub bits: Vec<u8>,
 }
 
+/// How much room a letter takes in a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Width {
+    /// How far the pen moves, in 12.4 fixed-point pixels.
+    pub advance_fp: u16,
+    /// The columns it takes, from the pen.
+    pub x_offset: i8,
+    pub width: u8,
+}
+
+/// The tones a panel can show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tones {
+    #[default]
+    WithGray,
+    BlackOnly,
+}
+
 /// Working memory. Keep one between the letters of a page, so each does not
 /// allocate anew, and drop it after. A damaged letter can leave 850 KB in it.
 #[derive(Default)]
@@ -146,10 +166,10 @@ enum Tone {
 }
 
 impl Tone {
-    fn of(coverage: u8) -> Self {
-        match coverage {
-            BLACK_CUT.. => Self::Black,
-            GRAY_CUT.. => Self::Gray,
+    fn of(coverage: u8, tones: Tones) -> Self {
+        match (tones, coverage) {
+            (Tones::WithGray, BLACK_CUT..) | (Tones::BlackOnly, MONO_CUT..) => Self::Black,
+            (Tones::WithGray, GRAY_CUT..) => Self::Gray,
             _ => Self::White,
         }
     }
@@ -176,9 +196,32 @@ impl Face<'_> {
         Some(((width * 16.0 + 0.5) as u16).max(16))
     }
 
-    /// `None` when the font lacks `ch` or its outline cannot be drawn. A space
-    /// is a letter with no pixels.
-    pub fn letter(&self, ch: char, work: &mut Workspace) -> Option<Letter> {
+    /// `None` when the font lacks `ch` or its outline cannot be drawn. Kerning
+    /// is separate.
+    ///
+    /// Only Latin letters and punctuation give the columns their outline
+    /// touches. Working that out for every letter of a font takes too long, so
+    /// the others give the columns the pen passes.
+    pub fn width(&self, ch: char, work: &mut Workspace) -> Option<Width> {
+        let advance_fp = self.advance_fp(ch)?;
+        if !matches!(ch, '\0'..='\u{17F}' | '\u{2010}'..='\u{2044}') {
+            return Some(Width {
+                advance_fp,
+                x_offset: 0,
+                width: u8::try_from(advance_fp.div_ceil(16)).ok()?,
+            });
+        }
+        let outline = self.outline(ch, work)?;
+        let bounds = self.extent(&outline, Hinting::None, work)?;
+        Some(Width {
+            advance_fp,
+            x_offset: i8::try_from(bounds.x0).ok()?,
+            width: u8::try_from(bounds.width()).ok()?,
+        })
+    }
+
+    /// The outline of `ch`, with `work` made large enough to draw it.
+    fn outline(&self, ch: char, work: &mut Workspace) -> Option<OutlineGlyph<'_>> {
         let outline = self.outlines.get(self.charmap.map(ch)?)?;
         // The library asks for some slack to align what it keeps here.
         let scratch = outline.draw_memory_size(Hinting::None) + 64;
@@ -188,7 +231,13 @@ impl Face<'_> {
         if work.scratch.len() < scratch {
             work.scratch.resize(scratch, 0);
         }
+        Some(outline)
+    }
 
+    /// `None` when the font lacks `ch` or its outline cannot be drawn. A space
+    /// is a letter with no pixels.
+    pub fn letter(&self, ch: char, tones: Tones, work: &mut Workspace) -> Option<Letter> {
+        let outline = self.outline(ch, work)?;
         // Hinting moves the ink sideways, so this finds where it sits without.
         // It also comes first because it takes no memory for the points.
         if self.cover(&outline, Hinting::None, work)?.is_empty() {
@@ -202,7 +251,7 @@ impl Face<'_> {
         let want = (total > 0).then(|| want as f32 / total as f32);
 
         let bounds = self.cover(&outline, Hinting::Embedded, work)?;
-        let mut letter = trace(bounds, &mut work.raster, &mut work.tones)?;
+        let mut letter = trace(bounds, tones, &mut work.raster, &mut work.tones)?;
         if let (Some(want), Some(got)) = (want, letter.center) {
             letter.shape.shift_fp = round(8.0 * (want - got)).clamp(-128, 127) as i8;
         }
@@ -216,14 +265,24 @@ impl Face<'_> {
         hinting: Hinting,
         work: &mut Workspace,
     ) -> Option<Bounds> {
-        let mut extent = Extent::default();
-        let settings = self.settings(hinting, &mut work.scratch);
-        outline.draw(settings, &mut extent).ok()?;
-        let bounds = extent.bounds()?;
+        let bounds = self.extent(outline, hinting, work)?;
         work.raster.reset(bounds);
         let settings = self.settings(hinting, &mut work.scratch);
         outline.draw(settings, &mut work.raster).ok()?;
         Some(bounds)
+    }
+
+    /// The box around the outline.
+    fn extent(
+        &self,
+        outline: &OutlineGlyph,
+        hinting: Hinting,
+        work: &mut Workspace,
+    ) -> Option<Bounds> {
+        let mut extent = Extent::default();
+        let settings = self.settings(hinting, &mut work.scratch);
+        outline.draw(settings, &mut extent).ok()?;
+        extent.bounds()
     }
 
     fn settings<'s>(&'s self, hinting: Hinting, scratch: &'s mut [u8]) -> DrawSettings<'s> {
@@ -241,14 +300,19 @@ struct Traced {
     center: Option<f32>,
 }
 
-/// Cuts the raster to three tones and packs the box that has any.
-fn trace(bounds: Bounds, raster: &mut Raster, tones: &mut Vec<Tone>) -> Option<Traced> {
+/// Cuts the raster to tones and packs the box that has any.
+fn trace(
+    bounds: Bounds,
+    shown: Tones,
+    raster: &mut Raster,
+    tones: &mut Vec<Tone>,
+) -> Option<Traced> {
     let width = bounds.width();
     tones.clear();
     tones.resize(width * bounds.height(), Tone::White);
     let mut ink: Option<Bounds> = None;
     raster.for_each_covered(|x, y, coverage| {
-        let tone = Tone::of(coverage);
+        let tone = Tone::of(coverage, shown);
         if tone == Tone::White {
             return;
         }

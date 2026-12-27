@@ -7,7 +7,7 @@ use display::font::{FontSize, FontStyle, FontWeight};
 use display::gray::GrayGlyph;
 use esp_hal::time::Instant;
 use esp_println::println;
-use storage::outline_fonts::{OutlineFonts, Want, LOADED_BYTES};
+use storage::outline_fonts::{OutlineFonts, Tones, Want, LOADED_BYTES};
 
 use crate::board::BoardMedia;
 use crate::heap;
@@ -19,10 +19,9 @@ const STYLES: [FontStyle; 4] = [
     FontStyle::BoldItalic,
 ];
 
-/// `piece` is a buffer in internal RAM that the card can read into.
 #[inline(never)]
-pub fn run(media: &mut BoardMedia, piece: &mut [u8]) {
-    let mut fonts = OutlineFonts::new(LOADED_BYTES);
+pub fn run(media: &mut BoardMedia) {
+    let mut fonts = OutlineFonts::new(LOADED_BYTES, Tones::WithGray);
     let start = Instant::now();
     let scanned = media.with_root(|root| fonts.scan(root));
     let families = fonts.names().len();
@@ -38,18 +37,29 @@ pub fn run(media: &mut BoardMedia, piece: &mut [u8]) {
             family,
             fonts.names().nth(family)
         );
+        let start = Instant::now();
+        let (measured, stack) = stack_used(|| {
+            let card = &mut media.card();
+            fonts.measure(card, family, FontSize::Medium, FontWeight::Normal)
+        });
+        println!(
+            "font-test: measured={:?} us={} stack={} heap={}",
+            measured.map(|faces| faces.map(|face| face.kerning_count)),
+            start.elapsed().as_micros(),
+            stack,
+            heap::reading_used()
+        );
         for style in STYLES {
             let want = Want {
                 size: FontSize::Medium,
                 weight: FontWeight::Normal,
                 style,
             };
-            // The first loads the file and the second goes on from it.
             for text in ['!'..='O', 'P'..='~'] {
                 let start = Instant::now();
                 let (drawn, stack) = stack_used(|| {
                     let card = &mut media.card();
-                    fonts.prepare(card, family, want, text.clone(), piece, &mut || true)
+                    fonts.prepare(card, family, want, text.clone(), &mut || true)
                 });
                 println!(
                     "font-test: {:?} letters={} drawn={:?} us={} stack={} heap={}",
