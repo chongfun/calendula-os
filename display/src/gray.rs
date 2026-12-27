@@ -168,6 +168,9 @@ impl<'a> GrayGlyph<'a> {
     /// Draw with the top left of the box at frame (`x`, `y`).
     pub fn draw(&self, fb: &mut Framebuffer, x: i32, y: i32) {
         let (width, height) = (usize::from(self.width), usize::from(self.height));
+        if width == 0 || height == 0 {
+            return;
+        }
         let Some((black, gray)) = self.masks() else {
             return self.draw_rows(fb, x, y);
         };

@@ -69,6 +69,12 @@ impl MetricCache {
     pub(crate) fn outline_fonts(&mut self) -> Option<&mut crate::outline_fonts::OutlineFonts> {
         self.outline.as_mut()
     }
+
+    /// Number of outline font families currently published.
+    #[cfg(feature = "outline-fonts")]
+    pub fn outline_family_count(&self) -> usize {
+        self.outline.as_ref().map_or(0, |fonts| fonts.names().len())
+    }
 }
 
 impl core::ops::Deref for MetricCache {

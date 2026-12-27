@@ -29,6 +29,7 @@ use reader_cache::{
 };
 use static_cell::ConstStaticCell;
 use storage::book_build::{self, ReaderCacheScratch};
+#[cfg(feature = "x4-pro")]
 use storage::outline_fonts::{OutlineFonts, Tones, LOADED_BYTES};
 use storage::task::OwedRescan;
 use storage::views::{
@@ -88,6 +89,7 @@ pub async fn run(
     let fb = FB.init(Framebuffer::new());
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
     // PSRAM holds both the planes and the card's TTF and OTF fonts.
+    #[cfg(any(feature = "x4-pro", feature = "font-selftest"))]
     let has_psram = gray_planes.is_some();
     #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
     let gray_planes: Option<[&'static mut Framebuffer; 2]> = {
@@ -151,6 +153,7 @@ pub async fn run(
     }
 
     // This forgets a crash, so it comes after an update could have reset.
+    #[cfg(feature = "x4-pro")]
     font_metrics.use_outline_fonts(card_fonts(has_psram, fb.can_hold_gray()));
 
     #[cfg(feature = "font-selftest")]
@@ -1303,6 +1306,7 @@ async fn park_until_resumed(generation: u32) -> SleepResume {
 }
 
 /// What draws the card's TTF and OTF fonts, when the reader can use them.
+#[cfg(feature = "x4-pro")]
 fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
     let crashed = crate::font_guard::take_crash();
     if crashed {
@@ -1313,9 +1317,7 @@ fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
     } else {
         Tones::BlackOnly
     };
-    // Card fonts have not run on a Sticky.
-    let supported = cfg!(feature = "x4-pro") && has_psram;
-    (supported && !crashed)
+    (has_psram && !crashed)
         .then(|| OutlineFonts::new(LOADED_BYTES, tones).watched_by(crate::font_guard::at_work))
 }
 
@@ -1341,12 +1343,14 @@ fn render_reader_from_card(
         crate::views::custom_face_on_card(request, sd_library)
     } && !display::font::builtin_custom_available();
     // A wireless session has the scratch, and the memory letters would go to.
+    #[cfg(feature = "x4-pro")]
     let may_draw_letters = custom && epub_scratch.is_some();
     let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {
         Some(scratch) => scratch.image_band(),
         None if custom => &mut [][..],
         None => return false,
     };
+    #[cfg(feature = "x4-pro")]
     if may_draw_letters {
         storage::views::prepare_letters(&mut media.card(), request, sd_library, fonts.metrics);
     }
