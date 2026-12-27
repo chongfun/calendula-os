@@ -236,9 +236,29 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
-            fw-s3 -> target
+            .
+            fw-s3
+          cache-targets: "false"
           cache-bin: "false"
+      # rust-cache drops the `core` and `alloc` builds from what it saves, and
+      # everything else depends on them, so the S3 build output is cached here.
+      # Both caches come after rust-cache, whose cleanup then runs last.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: s3-toolchain
+        with:
+          path: |
+            ~/.rustup/toolchains/calendula-esp-*
+            target/toolchains
+          key: s3-toolchain-${{ runner.os }}-${{ hashFiles('tools/s3-toolchain.env', 'tools/setup-s3.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            fw-s3/target
+            target/debug
+            target/x86_64-unknown-linux-gnu
+          key: s3-build-${{ runner.os }}-${{ matrix.board }}-${{ hashFiles('tools/s3-toolchain.env', 'tools/setup-s3.sh', 'fw-s3/cargo-config.toml', '.cargo/config.toml', 'Cargo.lock', 'fw-s3/Cargo.lock', 'Cargo.toml', '*/Cargo.toml') }}
       - name: Install pinned S3 toolchain
+        if: steps.s3-toolchain.outputs.cache-hit != 'true'
         env:
           # espup queries GitHub releases before installing the pinned compiler.
           # Authenticate to avoid the shared unauthenticated runner rate limit.
