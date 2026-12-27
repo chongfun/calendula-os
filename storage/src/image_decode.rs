@@ -1025,7 +1025,7 @@ where
 /// Decodes the image `entry` names out of `archive` into `record`'s header
 /// and rows, written to `out` from where it stands. A deflated image goes
 /// through the spool in `dir`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Archive, cache dir, clock, entry, record, output file, scratch, stop check, and timing counters.
 fn decode_entry<R, D, T, const ND: usize, const NF: usize, const NV: usize>(
     archive: &mut R,
     dir: &Directory<'_, D, T, ND, NF, NV>,
