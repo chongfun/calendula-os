@@ -236,8 +236,8 @@ pub fn make_cover_while_idle(
                 root: at,
                 locator: path.as_str(),
             };
-            // The pass truncates or removes the cover file, so a carry left cut
-            // is settled first.
+            // Settle a carry left cut first, because the pass truncates or
+            // removes the cover file.
             let dir = match open_v2_book_dir_for_writer_checked(root, &owner) {
                 Ok(Some(dir)) => dir,
                 Ok(None) => return Some(CoverOutcome::Unknown),

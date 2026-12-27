@@ -6867,7 +6867,7 @@ fn the_checked_writer_open_settles_an_older_cut_carry() {
         drop(dir);
     }
 
-    // A directory that is not there is a miss, and not a fault.
+    // A missing directory returns `Ok(None)`.
     let disk = new_card();
     let mgr = open_mgr(&disk);
     let root = open_root(&mgr);
