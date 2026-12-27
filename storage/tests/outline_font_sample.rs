@@ -297,6 +297,28 @@ fn closing_the_sheet_uses_the_font_loaded_for_the_sample() {
     assert_eq!(card.disk.watched_reads(), 1);
 }
 
+/// The first page starts from the letters of the sample. They are all it needs
+/// here, and the font would have to be loaded to draw them again.
+#[test]
+fn closing_the_sheet_uses_the_letters_of_the_sample() {
+    let card = card();
+    let mut device = reading(&card, Some(0));
+    glass(&mut device);
+    device.sleep();
+    let saved = card.list("READER/FONTSAVE");
+    let letters: Vec<_> = saved.iter().filter(|name| name.contains(".L")).collect();
+    assert_eq!(letters.len(), 1, "{saved:?}");
+
+    let mut device = reading(&card, Some(SECOND_PLACE));
+    watch_loads(&card, FIRST);
+    device.sample_type(font(0));
+    glass(&mut device);
+    card.delete(&format!("READER/FONTSAVE/{}", letters[0]));
+    device.touch(UiAction::DismissReadingOverlay);
+    glass(&mut device);
+    assert_eq!(card.disk.watched_reads(), 0);
+}
+
 /// An OTF takes the same way.
 #[test]
 fn an_otf_family_has_a_sample() {

@@ -1195,7 +1195,6 @@ pub fn prepare_page(
     let Some(LayoutFace { family, .. }) = layout_face(Some(fonts), source) else {
         return;
     };
-    fonts.shelf.drop_sample();
     let mut letters = [(); 4].map(|()| BTreeSet::new());
     // Running out of memory here is a crash too.
     (fonts.watch)(true);
@@ -1248,6 +1247,8 @@ pub fn prepare_page(
             slog!("font: letters cannot be drawn: {:?}", refused);
         }
     }
+    // A page in the sample's own style has taken it by now.
+    fonts.shelf.drop_sample();
 }
 
 /// `None` when the card has no fonts folder.
