@@ -99,6 +99,7 @@ pub struct Disk {
     last_refused_read: Rc<Cell<Option<(u32, u32)>>>,
     watch_read_range: Rc<Cell<Option<(usize, usize)>>>,
     watched_reads: Rc<Cell<u32>>,
+    reads_before_watched: Rc<Cell<u32>>,
     refuse_write_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic: Rc<Cell<Option<[u8; 4]>>>,
     refuse_read_magic_skip: Rc<Cell<u32>>,
@@ -188,11 +189,18 @@ impl Disk {
     pub fn watch_reads_in(&self, range: Option<(usize, usize)>) {
         self.watch_read_range.set(range);
         self.watched_reads.set(0);
+        self.reads_before_watched.set(0);
     }
 
     /// Reads overlapping the range armed by [`Self::watch_reads_in`].
     pub fn watched_reads(&self) -> u32 {
         self.watched_reads.get()
+    }
+
+    /// Reads let through between [`Self::watch_reads_in`] and the first one
+    /// in its range. [`Self::refuse_read_in`] takes this count to refuse it.
+    pub fn reads_before_watched(&self) -> u32 {
+        self.reads_before_watched.get()
     }
 
     /// Byte offset of the first sector-aligned contiguous occurrence of
@@ -304,6 +312,9 @@ impl BlockDevice for Disk {
             let read_end = read_start + blocks.len() * BLOCK_BYTES;
             if read_start < watch_end && read_end > watch_start {
                 self.watched_reads.set(self.watched_reads.get() + 1);
+            } else if self.watched_reads.get() == 0 {
+                self.reads_before_watched
+                    .set(self.reads_before_watched.get() + 1);
             }
         }
         let mut split = self.reads.get();
@@ -418,6 +429,22 @@ impl BlockDevice for Disk {
     }
 }
 
+/// The first read in `0..limit` whose refusal leaves `reached` true, for a test
+/// that needs a fault past some step. Bisects, since each probe can cost a whole
+/// book build, so `reached` must hold from that read to `limit`.
+pub fn first_probe(limit: u32, mut reached: impl FnMut(u32) -> bool) -> u32 {
+    let (mut low, mut high) = (0, limit);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if reached(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
 /// The card, as both the storage task and a computer reach it.
 pub struct Card {
     pub disk: Disk,
@@ -511,6 +538,7 @@ impl Card {
                 last_refused_read: Rc::new(Cell::new(None)),
                 watch_read_range: Rc::new(Cell::new(None)),
                 watched_reads: Rc::new(Cell::new(0)),
+                reads_before_watched: Rc::new(Cell::new(0)),
                 refuse_write_magic: Rc::new(Cell::new(None)),
                 refuse_read_magic: Rc::new(Cell::new(None)),
                 refuse_read_magic_skip: Rc::new(Cell::new(0)),

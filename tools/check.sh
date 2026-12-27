@@ -209,7 +209,7 @@ case "$COMMAND" in
         fi
         ;;
     test-host)
-        # No argument runs both feature sets, as the CI job does.
+        # No argument runs both feature sets. CI gives each its own job.
         FEATURE_SET="${1:-both}"
         case "$FEATURE_SET" in
             both|default|touch-ui) ;;

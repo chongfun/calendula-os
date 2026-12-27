@@ -8,7 +8,7 @@ mod support;
 
 use app_core::storage_loop::SleepRefusal;
 use app_core::{AppView, Button, LibraryEvent, StorageCommand};
-use support::{epub, Card, Device};
+use support::{epub, first_probe, Card, Device};
 
 const FIRST: &str = "Alpha.epub";
 const SECOND: &str = "Beta.epub";
@@ -1768,18 +1768,26 @@ fn refresh_during_first_build_brings_the_page_back() {
     assert!(device.store.holds_global_page(page), "{:?}", device.log);
 }
 
-#[test]
-fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place() {
-    let mut exercised = false;
-    for probe in 0..200 {
+/// An open book whose caches are gone, then a catalog refresh that finds a new
+/// book while the card refuses one read.
+struct EmptiedRefresh {
+    card: Card,
+    device: Device,
+    fired: bool,
+    /// The scan finished and renumbered the shelf.
+    scanned: bool,
+}
+
+impl EmptiedRefresh {
+    const PROBES: u32 = 200;
+
+    fn at(probe: u32, seed: u32, page: u32) -> Self {
         let card = Card::blank();
-        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 429));
+        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, seed));
         let mut device = open_after_boot(&card, "86", "Beta.epub");
         device.settle();
-        device.turn(2);
-        let page = device.app.page;
-        assert_eq!(page, 2);
-        let book_id = device.app.book_id;
+        device.turn(page);
+        assert_eq!(device.app.page, page);
         assert!(device
             .task
             .flush_pending_progress(&mut device.card, &mut device.store));
@@ -1793,17 +1801,44 @@ fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place(
         device.run_queued();
         let fired = !card.disk.read_refusal_armed();
         card.disk.refuse_read_in(None);
-        if !fired {
+        let scanned = device.store.status == reader_cache::store::LibraryScanStatus::Ready
+            && device.store.catalog_count_u16() == 2
+            && device.store.catalog_epoch() > epoch_before;
+        Self {
+            card,
+            device,
+            fired,
+            scanned,
+        }
+    }
+
+    /// The reads worth refusing: those from the end of the scan on.
+    fn probes(seed: u32, page: u32) -> std::ops::Range<u32> {
+        first_probe(Self::PROBES, |probe| Self::at(probe, seed, page).scanned)..Self::PROBES
+    }
+}
+
+#[test]
+fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place() {
+    let mut exercised = false;
+    for probe in EmptiedRefresh::probes(429, 2) {
+        let refresh = EmptiedRefresh::at(probe, 429, 2);
+        if !refresh.fired {
             break;
         }
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 2
-            || device.store.catalog_epoch() <= epoch_before
+        let EmptiedRefresh {
+            mut device,
+            scanned,
+            ..
+        } = refresh;
+        let book_id = device.app.book_id;
+        if !scanned
             || device.store.loaded_reader_row(book_id).is_some()
             || device.store.page_count() != 0
         {
             continue;
         }
+        let page = 2;
         assert!(device.task.pending_place.is_none(), "probe {probe}");
         exercised = true;
 
@@ -1827,31 +1862,19 @@ fn reading_reload_recovers_after_refused_post_scan_lookup_without_pending_place(
 #[test]
 fn second_refresh_proving_book_missing_clears_reading_reload_rebind_permission() {
     let mut exercised = false;
-    for probe in 0..200 {
-        let card = Card::blank();
-        card.put("BOOKS/86/Beta.epub", &epub("Beta", 6, 430));
-        let mut device = open_after_boot(&card, "86", "Beta.epub");
-        device.settle();
-        let book_id = device.app.book_id;
-        assert!(device
-            .task
-            .flush_pending_progress(&mut device.card, &mut device.store));
-        assert!(device.task.pending_place.is_none());
-
-        clear_book_caches(&card);
-        card.put("BOOKS/A.epub", &epub("A", 2, 3));
-        let epoch_before = device.store.catalog_epoch();
-        card.disk.refuse_read_in(Some(probe));
-        device.send(StorageCommand::RefreshCatalog);
-        device.run_queued();
-        let fired = !card.disk.read_refusal_armed();
-        card.disk.refuse_read_in(None);
-        if !fired {
+    for probe in EmptiedRefresh::probes(430, 0) {
+        let refresh = EmptiedRefresh::at(probe, 430, 0);
+        if !refresh.fired {
             break;
         }
-        if device.store.status != reader_cache::store::LibraryScanStatus::Ready
-            || device.store.catalog_count_u16() != 2
-            || device.store.catalog_epoch() <= epoch_before
+        let EmptiedRefresh {
+            card,
+            mut device,
+            scanned,
+            ..
+        } = refresh;
+        let book_id = device.app.book_id;
+        if !scanned
             || device.store.loaded_reader_row(book_id).is_some()
             || device.store.page_count() != 0
         {
