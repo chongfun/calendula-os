@@ -489,7 +489,7 @@ fn another_books_cover_under_the_same_name_is_not_drawn() {
         assert_eq!(sleep.bytes(), plain_sleep.bytes(), "{name}");
     }
 
-    // Its own again, and Home draws it.
+    // Restore the book's own cover file, and Home draws it.
     rewrite(&card, &path, &made);
     let mut home = Framebuffer::new();
     assert!(storage::views::render_home_with_cover(

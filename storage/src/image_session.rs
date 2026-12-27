@@ -228,7 +228,8 @@ pub fn make_cover_while_idle(
             let entry = store.catalog_entry(index)?;
             let source = (entry.source_hash, entry.byte_size);
             let (at, path) = book_locator(store, index)?;
-            // Named after the identity, as the frame that draws it names it.
+            // Derive the directory name from the source hash, as the Home and
+            // sleep screen draws do.
             let key = proto::cache::cache_key_from(source.0);
             let owner = proto::cache::CacheOwner {
                 key: key.as_str(),

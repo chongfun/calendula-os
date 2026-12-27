@@ -15054,8 +15054,8 @@ mod tests {
         assert_eq!(planner.mode_for_cover_frame(home), RefreshMode::Full);
         planner.record_render_showing(home, RefreshMode::Full, true);
 
-        // Moving the selection repaints Home over the same cover: a fast
-        // diff, where the picture rule alone would clean every time.
+        // Moving the selection repaints Home over the same cover, so it
+        // takes a fast diff.
         state.selection = 1;
         let moved = state.render_request(RenderKind::Page);
         assert_eq!(moved.view, AppView::Home);

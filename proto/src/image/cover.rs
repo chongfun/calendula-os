@@ -222,7 +222,8 @@ mod tests {
         old[7..9].copy_from_slice(&303u16.to_le_bytes());
         old[9..11].copy_from_slice(&26u16.to_le_bytes());
         assert_eq!(CoverFile::read(&old, 12 + 7878, BOOK), None);
-        // Even for the book whose identity those bytes spell.
+        // An older file is refused even when its first bytes match the
+        // book's identity.
         let spelled = (
             u32::from_le_bytes([old[0], old[1], old[2], old[3]]),
             u32::from_le_bytes([old[4], old[5], old[6], old[7]]),
