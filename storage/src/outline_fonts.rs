@@ -683,6 +683,8 @@ pub fn prepare_page(
         return;
     };
     let mut letters = [(); 4].map(|()| BTreeSet::new());
+    // Running out of memory here is a crash too.
+    (fonts.watch)(true);
     ui::reading::for_each_drawable_block(source, page, |block| {
         if block.image.is_some() {
             return true;
@@ -711,6 +713,11 @@ pub fn prepare_page(
         }
         true
     });
+    for text in letters.iter_mut().filter(|text| !text.is_empty()) {
+        // It stands in for what the font lacks.
+        text.insert('?');
+    }
+    (fonts.watch)(false);
     let settings = source.type_settings();
     let styles = [
         FontStyle::Regular,
@@ -719,12 +726,10 @@ pub fn prepare_page(
         FontStyle::BoldItalic,
     ];
     for style in styles {
-        let mut text = core::mem::take(&mut letters[style as usize]);
+        let text = core::mem::take(&mut letters[style as usize]);
         if text.is_empty() {
             continue;
         }
-        // It stands in for what the font lacks.
-        text.insert('?');
         let want = Want {
             size: settings.size,
             weight: settings.weight,
