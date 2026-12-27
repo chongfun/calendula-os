@@ -11,10 +11,11 @@ members = [
     "upload-store",
     "reader-cache",
     "storage",
+    "outline-font",
 ]
 # Bare Cargo commands build/test the MCU-neutral crates on the host.
 # Firmware is selected explicitly through tools/cargo-c3.sh.
-default-members = ["hal-ext", "fw-common", "app-core", "display", "ui", "proto", "upload-store", "reader-cache", "storage"]
+default-members = ["hal-ext", "fw-common", "app-core", "display", "ui", "proto", "upload-store", "reader-cache", "storage", "outline-font"]
 resolver = "2"
 
 # Members opt in with `[lints] workspace = true`; Cargo does not apply this

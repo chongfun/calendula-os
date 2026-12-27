@@ -1,0 +1,15 @@
+[package]
+name = "outline-font"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Rust's port of FreeType. It needs an allocator, so only boards that can spare
+# the memory for one may depend on this crate. `libm` stands in for `std`.
+skrifa = { version = "=0.50.0", default-features = false, features = ["libm"] }
+
+[dev-dependencies]
+display = { path = "../display" }
