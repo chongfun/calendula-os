@@ -12,8 +12,6 @@
 //! while the hold is low. With the lock low or steady the output stays as it is, so
 //! a software reset, which drops both pads, does not switch the board off.
 
-#![allow(unsafe_code)] // Raw GPIO, IO_MUX and RTC register writes.
-
 use core::convert::Infallible;
 
 use embedded_hal::digital::{ErrorType, OutputPin};
@@ -100,9 +98,11 @@ pub fn reconcile() -> HoldReport {
             ReconciledOutput::with_idle(BootPad(gpio), level, || set_hold(gpio, false)).reconcile();
     }
 
+    #[allow(unsafe_code)] // Raw RTC pad hold clear registers.
     // SAFETY: zero is a valid value of both hold registers, and every pad that
     // matters has its driver on by now.
     rtc.pad_hold().write(|w| unsafe { w.bits(0) });
+    #[allow(unsafe_code)] // Raw digital pad hold clear register.
     // SAFETY: as above.
     rtc.dig_pad_hold().write(|w| unsafe { w.bits(0) });
     // With both force bits clear, a pad is held when its own bit says so.
@@ -266,6 +266,7 @@ impl OutputPin for BootPad {
 
 impl BootPad {
     /// Change only the output level.
+    #[allow(unsafe_code)] // Raw GPIO W1TS/W1TC output registers.
     fn set_level(&mut self, high: bool) {
         let gpio = GPIO::regs();
         let (bank1, bit) = (self.0 >= 32, 1u32 << (self.0 % 32));
@@ -281,6 +282,7 @@ impl BootPad {
         }
     }
 
+    #[allow(unsafe_code)] // Raw GPIO/IO_MUX configuration and output-enable registers.
     fn drive(&mut self, high: bool) {
         self.set_level(high);
         let gpio = GPIO::regs();
@@ -308,6 +310,7 @@ impl BootPad {
     /// Turn the driver, the input buffer and the pulls off. An RTC pad is then
     /// held, and esp-hal does the rest for a digital one as it enters deep sleep.
     /// Until then a digital pad keeps its function, so UART0 can still log.
+    #[allow(unsafe_code)] // Raw GPIO/IO_MUX disable registers for deep sleep.
     fn turn_off(&mut self) {
         let gpio = GPIO::regs();
         let bit = 1u32 << (self.0 % 32);
@@ -429,6 +432,7 @@ pub fn touch_bus_is_low() -> bool {
     !pad_reads_high(TOUCH_SCL_PIN) || !pad_reads_high(TOUCH_SDA_PIN)
 }
 
+#[allow(unsafe_code)] // Raw RTC/digital pad hold bitmask registers.
 fn set_hold(gpio: u8, held: bool) {
     let rtc = LPWR::regs();
     let change = |bits: u32, bit: u32| if held { bits | bit } else { bits & !bit };

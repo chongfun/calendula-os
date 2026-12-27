@@ -1581,7 +1581,7 @@ async fn park_until_resumed(generation: u32) -> Option<SleepResume> {
 /// the caller draws it from RAM (a picture as its placeholder). With the
 /// scratch on loan to a sync session, a page draws its placeholders too.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Bus, CS, framebuffer, request, store, fonts, scratch loan, and image toggle; fires in every X4 and X3 build.
 fn render_reader_from_card(
     epd: &mut Epd,
     sd_cs: &mut Output<'static>,
