@@ -3052,7 +3052,8 @@ families too.
   regular style and draws the letters of the sample, from what is saved if it can.
   They are kept apart from those of the open book, whose four tables and letters
   stay, so going back to its page needs no font. A sample saves nothing. If its
-  type is chosen, the font and the letters are there for the new layout.
+  type is chosen, its letters are there for the new layout, and so is the font if
+  the sample had to load it.
 - **Missing characters.** A character that the font or the pack format lacks is
   measured and drawn as a question mark. Only Latin letters and punctuation are
   measured by their outline, and the others by how far they move the pen.
@@ -3064,7 +3065,7 @@ families too.
 `Shelf` holds up to 5 MB of files at once and drops the one used longest ago. A
 larger file is refused. Letters are kept apart from the files, 256 KB for each of
 four styles, so a page whose letters are all there reads nothing. A sample has
-room for one style more, until a page is drawn from a font on the card.
+room for one style more, until a page is drawn in a TTF or OTF font.
 
 PSRAM is 8 MB. The two gray planes take 96 KB, and the rest is a heap that
 `fw_s3::heap` keeps apart from the wireless session's. Once a session starts, Rust
