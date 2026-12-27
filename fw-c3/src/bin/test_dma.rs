@@ -6,7 +6,7 @@ use esp_hal::time::Rate;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    #[allow(clippy::empty_loop)]
+    #[allow(clippy::empty_loop)] // Test binary: nothing left to do.
     loop {}
 }
 
@@ -31,6 +31,6 @@ fn main() -> ! {
     .with_dma(peripherals.DMA_CH0)
     .with_buffers(dma_rx_buf, dma_tx_buf);
 
-    #[allow(clippy::empty_loop)]
+    #[allow(clippy::empty_loop)] // Test binary: nothing left to do.
     loop {}
 }
