@@ -321,7 +321,7 @@ impl WebEmulator {
             self.last_frontlight_pwm = Some(pair);
             self.frontlight_save_count += 1;
             self.last_frontlight_save = Some(pair);
-            if self.state.view == AppView::Settings
+            if self.state.touch_step_repaint_surface()
                 && self.touch_jump_pending.is_none()
                 && self.type_relayout_pending.is_none()
             {
@@ -4018,6 +4018,25 @@ mod tests {
             now = settle(&mut emu, now);
             assert_eq!(emu.refresh_count, r0 + 3);
             assert!(emu.state.reading_overlay.is_touch_hub());
+
+            // Home double-tap toggles brightness to off and back, repainting
+            // the hub so minus and plus stay matched to the light.
+            let brightness = emu.state.frontlight_brightness;
+            let has_step = |emu: &WebEmulator, warmth, up| {
+                emu.displayed_hit_map
+                    .targets()
+                    .iter()
+                    .any(|t| t.tap == Some(UiAction::StepFrontlight { warmth, up }))
+            };
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, 0);
+            assert_eq!(emu.refresh_count, r0 + 4);
+            assert!(!has_step(&emu, false, false));
+            assert!(has_step(&emu, false, true));
+            emu.toggle_frontlight();
+            assert_eq!(emu.state.frontlight_brightness, brightness);
+            assert_eq!(emu.refresh_count, r0 + 5);
+            assert!(has_step(&emu, false, false));
             let _ = now;
         }
     }

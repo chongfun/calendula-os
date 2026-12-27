@@ -212,7 +212,7 @@ async fn run_inner(
                 offer_parked_storage(&pending_storage),
                 select(
                     wait_for_deadline(boot_render_deadline),
-                    wait_for_deadline(step_repaint_deadline),
+                    wait_for_step_repaint_deadline(step_repaint_deadline),
                 ),
                 crate::wait_edge_slide_mailbox(),
             )
@@ -258,6 +258,9 @@ async fn run_inner(
                 }
                 Either4::Third(Either::Second(())) => {
                     step_repaint_deadline = None;
+                    if sleep_gate.is_deferred() {
+                        continue;
+                    }
                     if crate::touch_contact_veto_active() && step_repaint_due(&state, rendering) {
                         // A finger is down, likely the next step. A refresh
                         // now would retire the frame under it.
@@ -565,7 +568,11 @@ async fn run_inner(
                             );
                         }
                         dispatch_frontlight_change(&mut pending_storage, &state);
-                        if state.view == AppView::Settings {
+                        #[cfg(feature = "touch-ui")]
+                        let repaints_light_surface = state.touch_step_repaint_surface();
+                        #[cfg(not(feature = "touch-ui"))]
+                        let repaints_light_surface = state.view == AppView::Settings;
+                        if repaints_light_surface {
                             if rendering {
                                 render_pending = true;
                             } else {
@@ -659,9 +666,17 @@ async fn run_inner(
                     #[cfg(not(feature = "touch-ui"))]
                     let request = sleep_gate.press(blockers).then(explicit_sleep_event);
                     if let Some(request) = request {
+                        #[cfg(feature = "touch-ui")]
+                        {
+                            step_repaint_deadline = None;
+                        }
                         crate::runtime_log!("app: sleep requested");
                         let _ = POWER_EVENTS.send(request).await;
                     } else {
+                        #[cfg(feature = "touch-ui")]
+                        if sleep_gate.is_deferred() {
+                            step_repaint_deadline = None;
+                        }
                         crate::runtime_log!("app: sleep deferred or superseded");
                     }
                     continue;
@@ -1265,6 +1280,22 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
         Some(deadline) => Timer::at(deadline).await,
         None => core::future::pending().await,
     }
+}
+
+// Unit tests manually poll without a firmware timer driver, so immediate
+// step-repaint deadlines (such as track release or deferred restore) resolve
+// on the next poll while future quiet windows stay pending.
+#[cfg(all(test, feature = "touch-ui"))]
+async fn wait_for_step_repaint_deadline(deadline: Option<Instant>) {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return;
+    }
+    core::future::pending().await
+}
+
+#[cfg(all(not(test), feature = "touch-ui"))]
+async fn wait_for_step_repaint_deadline(deadline: Option<Instant>) {
+    wait_for_deadline(deadline).await
 }
 
 /// Whether a page-turn tap may be taken while a render is in flight or owed,
@@ -2246,7 +2277,7 @@ fn library_event_affects_view(
         crate::LibraryEvent::FrontlightRestored { .. } => {
             #[cfg(feature = "touch-ui")]
             {
-                state.frontlight_available && state.view == AppView::Settings
+                state.frontlight_available && state.touch_step_repaint_surface()
             }
             #[cfg(not(feature = "touch-ui"))]
             {
@@ -2443,6 +2474,10 @@ impl AppSleepGate {
             .release(blockers)
             .then(|| sleep_event_from_snapshot(snapshot))
     }
+
+    const fn is_deferred(&self) -> bool {
+        self.gate.is_deferred()
+    }
 }
 
 async fn release_deferred_sleep(
@@ -2524,6 +2559,7 @@ fn apply_deferred_frontlight_restore(
     state: &mut ReaderState,
     frontlight_changed_since_boot: bool,
     deferred_frontlight_restore: &mut Option<(u8, u8)>,
+    step_repaint_deadline: &mut Option<Instant>,
 ) {
     let Some((brightness, warmth)) = deferred_frontlight_restore.take() else {
         return;
@@ -2531,11 +2567,17 @@ fn apply_deferred_frontlight_restore(
     if frontlight_changed_since_boot || !state.frontlight_available {
         return;
     }
+    let before = (state.frontlight_brightness, state.frontlight_warmth);
     *state = state.apply_library_event(
         ctx,
         crate::LibraryEvent::FrontlightRestored { brightness, warmth },
     );
     crate::publish_frontlight_pwm(state.frontlight_brightness, state.frontlight_warmth);
+    if state.touch_step_repaint_surface()
+        && (state.frontlight_brightness, state.frontlight_warmth) != before
+    {
+        *step_repaint_deadline = Some(Instant::now());
+    }
 }
 
 #[cfg(feature = "touch-ui")]
@@ -2629,6 +2671,7 @@ fn drain_edge_slide_mailbox(
                 state,
                 *frontlight_changed_since_boot,
                 deferred_frontlight_restore,
+                step_repaint_deadline,
             );
         }
     }
@@ -2664,6 +2707,7 @@ fn force_finalize_edge_slide(
             state,
             *frontlight_changed_since_boot,
             deferred_frontlight_restore,
+            step_repaint_deadline,
         );
     }
     crate::touch_input::set_app_edge_slide_pending(session.is_active());

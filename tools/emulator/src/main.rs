@@ -639,7 +639,7 @@ impl Emulator {
                 brightness: pair.0,
                 warmth: pair.1,
             });
-            if self.state.view == AppView::Settings
+            if self.state.touch_step_repaint_surface()
                 && self.touch_jump_pending.is_none()
                 && self.type_relayout_pending.is_none()
             {
@@ -10284,6 +10284,20 @@ mod tests {
             emu.advance_clock(clock);
             assert_eq!(light_counts(&emu), (r0, pwm0, save0));
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            // Home double-tap toggles brightness from full to off and back,
+            // repainting the hub so minus and plus stay matched to the light.
+            emu.toggle_frontlight();
+            assert_eq!(emu.state().frontlight_brightness, 0);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            assert!(!has_target(&emu, step(false, false)));
+            assert!(has_target(&emu, step(false, true)));
+            emu.toggle_frontlight();
+            assert_eq!(emu.state().frontlight_brightness, 100);
+            assert_eq!(emu.refresh_count(), r0 + 2);
+            assert!(has_target(&emu, step(false, false)));
+            assert!(!has_target(&emu, step(false, true)));
+
             tap_center(&mut emu, minus, &mut clock);
             assert_eq!(emu.state().frontlight_brightness, 95);
             clock += quiet;
