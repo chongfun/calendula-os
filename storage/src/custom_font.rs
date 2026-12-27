@@ -153,6 +153,10 @@ pub enum DrawOutcome {
 
 /// An open font that pages are drawn from.
 pub(crate) trait FaceFile {
+    /// Whether a sample may show lines that overlap. A pack that has them is
+    /// taken to be damaged.
+    const LINES_MAY_TOUCH: bool = false;
+
     /// The key of the face record for a typeface setting.
     fn key(&self, size: FontSize, weight: FontWeight, style: FontStyle) -> (u8, u8) {
         face_key(size, weight, style)
@@ -629,7 +633,8 @@ pub enum CustomPreviewOutcome {
     FailedAfterClear,
 }
 
-/// Draw `text` in the font pack `settings.pack` inside `bounds`. `NotDrawn`
+/// Draw `text` in the font pack or family `settings.pack` inside `bounds`. A
+/// family's letters have to be ready (`views::prepare_letters`). `NotDrawn`
 /// leaves `fb` untouched, and after `FailedAfterClear` the caller restores
 /// the built-in face.
 // Keep the pack's file state out of the caller's stack frame.
@@ -655,6 +660,23 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    #[cfg(feature = "outline-fonts")]
+    if let Some(file) = crate::outline_fonts::face_in(cache.outline.as_ref(), source, settings) {
+        let Some(face) = file.sample_face(settings) else {
+            return CustomPreviewOutcome::NotDrawn;
+        };
+        let font = CustomFontFile {
+            file: &file,
+            source,
+            identity: source.custom_font_identity_for(settings),
+            cache: &mut cache.metrics,
+            bitmaps: glyphs,
+            go_on: &mut || true,
+            aborted: false,
+            spacing: EvenSpacing::default(),
+        };
+        return draw_preview_in(fb, font, face, settings, bounds, text);
+    }
     let Some(pack) = source.font_pack_entry(settings.pack) else {
         return CustomPreviewOutcome::NotDrawn;
     };
@@ -678,7 +700,7 @@ where
         return CustomPreviewOutcome::NotDrawn;
     };
 
-    let mut font = CustomFontFile {
+    let font = CustomFontFile {
         file: &file,
         source,
         identity: source.custom_font_identity_for(settings),
@@ -688,6 +710,18 @@ where
         aborted: false,
         spacing: EvenSpacing::default(),
     };
+    draw_preview_in(fb, font, face, settings, bounds, text)
+}
+
+/// Draws a preview in the face `face` of an open font.
+fn draw_preview_in<F: FaceFile>(
+    fb: &mut Framebuffer,
+    mut font: CustomFontFile<'_, F>,
+    face: FontPackFaceRecord,
+    settings: TypeSettings,
+    bounds: ui::render::SettingsPreviewBounds,
+    text: &str,
+) -> CustomPreviewOutcome {
     ui::render::clear_settings_preview_area(fb, bounds);
 
     let advance = ui::reading::line_advance(settings, TextRole::Body);
@@ -727,7 +761,9 @@ where
         }
         // The selected baseline advance must also separate adjacent glyph
         // boxes, not just fit each line individually inside the preview.
-        if previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom) {
+        if !F::LINES_MAY_TOUCH
+            && previous_ink_bottom.is_some_and(|bottom| baseline - line_up < bottom)
+        {
             return CustomPreviewOutcome::FailedAfterClear;
         }
         let is_last_line = next_cursor >= text.len();
@@ -1354,7 +1390,11 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
         face: FontPackFaceRecord,
         ch: char,
     ) -> Option<()> {
-        let metric = self.metric_for_char(face, ch)?;
+        let mut metric = self.metric_for_char(face, ch)?;
+        if let Some(letter) = self.file.letter(face, ch) {
+            // Such a font's records have no heights.
+            (metric.y_offset, metric.height) = (letter.y_offset, letter.height);
+        }
         let drawn = drawn_codepoint(face, ch);
         if let Some(left) = ink.previous.replace(drawn) {
             ink.advance_fp += self.kerning(face, left, drawn)?;

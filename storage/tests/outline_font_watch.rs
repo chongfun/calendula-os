@@ -127,4 +127,21 @@ fn card_font_work_asks_for_memory_only_while_watched() {
             &mut device.metrics,
         )
     });
+
+    #[cfg(feature = "touch-ui")]
+    {
+        let mut sample = request;
+        sample.input_model = app_core::UiInputModel::TouchFirst;
+        sample.reading_overlay = app_core::ReadingOverlay::TouchTypeSheet;
+        sample.touch_reading_hub = sample.touch_reading_hub.with_type_sample(true);
+        sample.font_size = FontSize::Large;
+        check("a sample", || {
+            storage::views::prepare_letters(
+                &mut device.card,
+                sample,
+                &device.store,
+                &mut device.metrics,
+            )
+        });
+    }
 }

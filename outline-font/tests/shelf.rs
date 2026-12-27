@@ -167,6 +167,51 @@ fn a_page_in_four_styles_keeps_them_all() {
 }
 
 #[test]
+fn samples_take_no_room_from_pages() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let styles = [300, 400, 500, 600].map(|weight| Style { file: 0, weight });
+    for style in styles {
+        shelf.prepare(style, PX, "ab".chars(), &mut card).unwrap();
+        shelf.mark_saved(style, PX, 0);
+    }
+    let mut sample = |shelf: &mut Shelf, style: Style, px: u8, text: &str| {
+        shelf.begin_sample(style, px);
+        let drawn = shelf.prepare(style, px, text.chars(), &mut card);
+        shelf.end_sample();
+        drawn.unwrap();
+    };
+    for px in 23..29 {
+        sample(&mut shelf, style(0), px, "ab");
+        assert!(shelf.letter(style(0), px, 'a').is_some(), "{px}");
+        assert!(!shelf.has_unsaved(style(0), px, 0), "it is not for a page");
+    }
+    assert!(shelf.letter(style(0), 27, 'a').is_none(), "only the last");
+    for style in styles {
+        assert!(shelf.letter(style, PX, 'b').is_some());
+        assert!(!shelf.has_unsaved(style, PX, 0));
+    }
+
+    // In a style of the pages it adds to their letters.
+    sample(&mut shelf, style(0), PX, "abc");
+    assert!(shelf.letter(style(0), PX, 'c').is_some());
+    assert!(shelf.has_unsaved(style(0), PX, 0));
+    assert!(shelf.letter(style(0), 28, 'a').is_some(), "still here");
+
+    // Once chosen, it is where a page starts.
+    let mut stopped = Card::new(&[TTF]);
+    stopped.steps = 0;
+    shelf
+        .prepare(style(0), 28, "ab".chars(), &mut stopped)
+        .unwrap();
+    assert!(shelf.has_unsaved(style(0), 28, 0));
+
+    sample(&mut shelf, style(0), 30, "a");
+    shelf.drop_sample();
+    assert!(shelf.letter(style(0), 30, 'a').is_none());
+}
+
+#[test]
 fn a_letter_fits_the_width_it_is_measured_at() {
     let mut card = Card::new(&[TTF]);
     let mut shelf = Shelf::new(1 << 20, Tones::WithGray);

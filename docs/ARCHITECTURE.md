@@ -1271,9 +1271,9 @@ A choice on the sheet does not lay the book out. For a card book the app holds
 the choice in `ReaderState::type_draft`, and the request carries the drafted settings with
 `TouchReadingHubCaps::TYPE_SAMPLE`, so the sheet shows the choice at once over a
 short sample drawn in place of the page (`ui::app_render::draw_type_sample`, the
-page's own body code with the built-in faces). The storage crate draws a font
-pack's face over that stand-in, as it does for the portrait Settings preview,
-and a failed read puts the stand-in back. A draft that comes back to the type
+page's own body code with the built-in faces). The storage crate draws the face
+of a font pack or of a TTF or OTF family over that stand-in, as it does for the
+portrait Settings preview, and a failed read leaves the stand-in or puts it back. A draft that comes back to the type
 the sheet opened with is dropped, and the page returns.
 
 Every way out of the sheet (`CLOSE`, a tap or swipe down on the page, a page
@@ -3048,6 +3048,11 @@ families too.
   punctuation in all four styles, in 50 ms slices after all other background work
   (`draw_letters_ahead`). The first page after a wake then rarely needs the font.
   A style whose file is not loaded waits until a page loads it.
+- **Samples.** For a choice on the Type sheet, `prepare_letters` measures the
+  regular style and draws the letters of the sample, from what is saved if it can.
+  They are kept apart from those of the open book, whose four tables and letters
+  stay, so going back to its page needs no font. A sample saves nothing. If its
+  type is chosen, the font and the letters are there for the new layout.
 - **Missing characters.** A character that the font or the pack format lacks is
   measured and drawn as a question mark. Only Latin letters and punctuation are
   measured by their outline, and the others by how far they move the pen.
@@ -3058,15 +3063,17 @@ families too.
 
 `Shelf` holds up to 5 MB of files at once and drops the one used longest ago. A
 larger file is refused. Letters are kept apart from the files, 256 KB for each of
-four styles, so a page whose letters are all there reads nothing.
+four styles, so a page whose letters are all there reads nothing. A sample has
+room for one style more, until a page is drawn from a font on the card.
 
 PSRAM is 8 MB. The two gray planes take 96 KB, and the rest is a heap that
 `fw_s3::heap` keeps apart from the wireless session's. Once a session starts, Rust
 code allocates from the session's heap only. The radio library asks for that heap
 by name. PSRAM loses its contents in deep sleep.
 
-`storage/tests/outline_font_pages.rs` reads a book in a family, on a card image,
-and `outline_font_saved.rs` covers what is saved.
+`storage/tests/outline_font_pages.rs` reads a book in a family, on a card image.
+`outline_font_saved.rs` covers what is saved, and `outline_font_sample.rs` covers
+the Type sheet's sample.
 `outline-font/tests/literata.rs` holds the crate to the built-in Literata, and
 `outline-font/tests/damaged.rs` feeds it broken files. `DAMAGE_RUNS=20000` with a
 release build is a longer search.
