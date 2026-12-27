@@ -539,6 +539,10 @@ impl OutlineFonts {
         if self.layout != Some(layout) {
             // The letters of the last one make room for this one's.
             self.write_letters(card);
+            // Another family can use the same font, and has files of its own.
+            if self.layout.is_none_or(|last| last.family != identity) {
+                self.shelf.forget_saved();
+            }
             self.layout = None;
             self.drawn_ahead = 0;
             // Another weight can have the same tables, and a file of its own.

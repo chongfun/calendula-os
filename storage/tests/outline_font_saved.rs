@@ -284,6 +284,31 @@ fn a_weight_drawn_from_the_same_font_is_saved_too() {
     }
 }
 
+#[test]
+fn a_family_with_a_font_of_another_is_saved_too() {
+    let card = card_with(&[
+        ("READER/FONTS/Alone/Font.ttf", TTF),
+        ("READER/FONTS/Both/Font.ttf", TTF),
+        ("READER/FONTS/Both/Other.otf", OTF),
+    ]);
+    let mut device = reading(&card);
+    glass(&mut device);
+    let first = device.store.type_settings();
+    for pack in [1, 0, 1] {
+        device.app.font_pack = pack;
+        let settings = TypeSettings { pack, ..first };
+        storage::book_build::adopt_layout(
+            &mut device.card,
+            &mut device.store,
+            &mut device.metrics,
+            settings,
+            true,
+        );
+        device.metrics.save_letters(&mut device.card);
+        assert_eq!(saved_files(&card).len(), 4, "{:?}", saved_files(&card));
+    }
+}
+
 /// Each damaged copy has to give the same page as a card with nothing saved.
 #[test]
 fn damaged_files_are_passed_over() {

@@ -251,6 +251,11 @@ impl Shelf {
         }
     }
 
+    /// Has every letter count as unsaved, for when the copies are other ones.
+    pub fn forget_saved(&mut self) {
+        self.cuts.iter_mut().for_each(|cut| cut.saved = 0);
+    }
+
     /// Writes a style's letters to the end of `out`, for [`Self::restore`].
     pub fn save(&self, style: Style, px: u8, out: &mut Vec<u8>) {
         let Some(cut) = self.cut(style, px) else {
