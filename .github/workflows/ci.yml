@@ -241,8 +241,8 @@ jobs:
           cache-targets: "false"
           cache-bin: "false"
       # rust-cache drops the `core` and `alloc` builds from what it saves, and
-      # everything else depends on them, so the S3 build output is cached here.
-      # Both caches come after rust-cache, whose cleanup then runs last.
+      # everything else depends on them, so these steps cache the toolchain and
+      # the S3 build output. They follow rust-cache so its cleanup runs last.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: s3-toolchain
         with:
