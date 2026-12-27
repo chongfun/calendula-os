@@ -192,12 +192,6 @@ fn samples_take_no_room_from_pages() {
         assert!(!shelf.has_unsaved(style, PX, 0));
     }
 
-    // In a style of the pages it adds to their letters.
-    sample(&mut shelf, style(0), PX, "abc");
-    assert!(shelf.letter(style(0), PX, 'c').is_some());
-    assert!(shelf.has_unsaved(style(0), PX, 0));
-    assert!(shelf.letter(style(0), 28, 'a').is_some(), "still here");
-
     // Once chosen, it is where a page starts.
     let mut stopped = Card::new(&[TTF]);
     stopped.steps = 0;
@@ -206,9 +200,48 @@ fn samples_take_no_room_from_pages() {
         .unwrap();
     assert!(shelf.has_unsaved(style(0), 28, 0));
 
+    // In a style of the pages it reuses page letters and keeps new ones apart.
+    shelf.begin_sample(style(0), PX);
+    let reused = shelf.prepare(style(0), PX, "ab".chars(), &mut stopped);
+    shelf.end_sample();
+    reused.unwrap();
+    assert!(!shelf.has_unsaved(style(0), PX, 0));
+
+    sample(&mut shelf, style(0), PX, "abc");
+    assert!(shelf.letter(style(0), PX, 'c').is_some());
+    assert!(!shelf.has_unsaved(style(0), PX, 0));
+    shelf.drop_sample();
+    assert!(shelf.letter(style(0), PX, 'c').is_none());
+    assert!(shelf.letter(style(0), PX, 'a').is_some());
+    assert!(shelf.letter(style(0), PX, 'b').is_some());
+
     sample(&mut shelf, style(0), 30, "a");
     shelf.drop_sample();
     assert!(shelf.letter(style(0), 30, 'a').is_none());
+}
+
+#[test]
+fn begin_sample_drops_another_style_immediately() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+
+    shelf.begin_sample(style(0), 24);
+    shelf.prepare(style(0), 24, "a".chars(), &mut card).unwrap();
+    shelf.end_sample();
+    assert!(shelf.letter(style(0), 24, 'a').is_some());
+
+    // Re-sampling the same style keeps it across begin_sample.
+    shelf.begin_sample(style(0), 24);
+    assert!(shelf.letter(style(0), 24, 'a').is_some());
+    shelf.end_sample();
+
+    // Switching to another style frees the previous sample before preparing.
+    shelf.begin_sample(style(0), 28);
+    assert!(shelf.letter(style(0), 24, 'a').is_none());
+    shelf.prepare(style(0), 28, "b".chars(), &mut card).unwrap();
+    shelf.end_sample();
+    assert!(shelf.letter(style(0), 28, 'b').is_some());
+    assert!(shelf.letter(style(0), 24, 'a').is_none());
 }
 
 #[test]
