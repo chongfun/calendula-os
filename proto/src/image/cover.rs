@@ -124,12 +124,6 @@ pub fn no_cover_file(source: (u32, u32)) -> [u8; COVER_NONE_BYTES] {
     out
 }
 
-/// The size a cover of `src_w x src_h` is made at for `slot`, or `None` when
-/// the source is empty or smaller than [`COVER_MIN_SIDE`] in the primary slot.
-pub fn fit_cover_slot(src_w: u16, src_h: u16, slot: CoverSlot) -> Option<(u16, u16)> {
-    fit_cover_slots(src_w, src_h).map(|sizes| sizes[slot.index()])
-}
-
 /// The four fitted sizes for a cover of `src_w x src_h`, ordered by
 /// [`CoverSlot::ALL`]. Returns `None` if `src_w` or `src_h` is zero, or if
 /// [`CoverSlot::PortraitSleep`] would be smaller than [`COVER_MIN_SIDE`] on

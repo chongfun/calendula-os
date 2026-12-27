@@ -454,15 +454,28 @@ fn a_book_without_a_cover_is_marked_once_and_shows_the_plain_frames() {
 
 #[test]
 fn a_press_during_the_decode_leaves_no_file_and_the_next_pass_makes_it() {
+    press_sweep(COVER_PNG, 1);
+}
+
+/// The four sizes are written to four places in the file by turns, so a press
+/// can land with any of them part written.
+#[test]
+fn a_press_while_four_sizes_are_written_leaves_no_file() {
+    press_sweep(LARGE_COVER_PNG, 23);
+}
+
+/// Presses once the pass has asked `step` times more than in the try before,
+/// until a pass ends with no press.
+fn press_sweep(cover: &[u8], step: usize) {
     let card = Card::blank();
-    card.put(HOME, &book(Some(COVER_PNG)));
+    card.put(HOME, &book(Some(cover)));
     let mut device = read_until_idle(&card);
     let path = cover_path(&card);
     let made = card.read(&path).expect("the cover file");
 
     let mut cancelled = 0;
     let mut finished = false;
-    for presses_after in 0..2000u32 {
+    for presses_after in (0..40_000u32).step_by(step) {
         drop_cover(&card, &path);
         let asked = Cell::new(0u32);
         let gives_way = || {
@@ -563,15 +576,28 @@ fn a_file_that_is_not_a_whole_cover_is_made_again() {
 
 #[test]
 fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
+    fault_sweep(COVER_PNG, 1);
+}
+
+/// A write that starts or ends inside a block reads the block first, so a
+/// refused read can also stop the pass between two sizes' rows.
+#[test]
+fn a_card_fault_while_four_sizes_are_written_leaves_a_whole_file_or_none() {
+    fault_sweep(LARGE_COVER_PNG, 7);
+}
+
+/// Refuses the pass's card read number `step` times further on than in the
+/// try before, until a pass reads without a fault.
+fn fault_sweep(cover: &[u8], step: usize) {
     let card = Card::blank();
-    card.put(HOME, &book(Some(COVER_PNG)));
+    card.put(HOME, &book(Some(cover)));
     let mut device = read_until_idle(&card);
     let path = cover_path(&card);
     let made = card.read(&path).expect("the cover file");
 
     let mut faults = 0;
     let mut finished = false;
-    for refusal in 0..2000 {
+    for refusal in (0..40_000).step_by(step) {
         drop_cover(&card, &path);
         card.disk.refuse_read_in(Some(refusal));
         let outcome = cover_pass(&mut device, &|| false);
@@ -596,6 +622,58 @@ fn a_card_fault_in_the_cover_pass_leaves_a_whole_file_or_none() {
         finished,
         "the sweep ran out before a pass read without a fault"
     );
+}
+
+/// The header is the last thing written, so a card that stops taking writes
+/// partway through leaves a file that reads as not made.
+#[test]
+fn a_card_that_stops_taking_writes_leaves_no_cover_that_reads_as_made() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(LARGE_COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    let path = cover_path(&card);
+    let own = source(&device);
+    let made = card.read(&path).expect("the cover file");
+
+    let mut cut = 0;
+    let mut finished = false;
+    for landed in (0..40_000u32).step_by(13) {
+        drop_cover(&card, &path);
+        card.disk.fail_after_writes(landed);
+        let outcome = cover_pass(&mut device, &|| false);
+        let stopped = card.disk.failed();
+        card.disk.refuse_next_writes(0);
+        if !stopped {
+            assert_eq!(outcome, Some(CoverOutcome::Made));
+            assert_eq!(card.read(&path).as_ref(), Some(&made));
+            finished = true;
+            break;
+        }
+        assert_ne!(outcome, Some(CoverOutcome::NoCover), "after {landed}");
+        let file = card.read(&path);
+        if outcome == Some(CoverOutcome::Made) {
+            // Only a write after the cover's last one was refused.
+            assert_eq!(file.as_ref(), Some(&made), "after {landed}");
+        }
+        if let Some(file) = file {
+            assert!(
+                file == made || parse(&file, own).is_none(),
+                "after {landed}: {} bytes read as a cover",
+                file.len()
+            );
+        }
+        cut += 1;
+
+        // With the card taking writes again, the next pass makes the file.
+        assert_eq!(
+            cover_pass(&mut device, &|| false),
+            Some(CoverOutcome::Made),
+            "after {landed}"
+        );
+        assert_eq!(card.read(&path).as_ref(), Some(&made), "after {landed}");
+    }
+    assert!(cut > 0, "some write was refused inside the pass");
+    assert!(finished, "the sweep ran out before a pass wrote it all");
 }
 
 #[test]

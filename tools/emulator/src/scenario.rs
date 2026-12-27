@@ -48,8 +48,8 @@ pub struct Scenario {
     /// Optional display names of SD font packs on the card, in card order.
     #[serde(default)]
     font_packs: Vec<String>,
-    /// Optional cover thumbnail for the card's books: the path, from the
-    /// repo root, of an 8-bit gray PNG no larger than the cover box.
+    /// Optional cover for the card's books: the path, from the repo root, of
+    /// an 8-bit gray PNG from 48x48 to 448x720.
     #[serde(default)]
     cover: Option<String>,
     /// Optional title and author for the card's books. Without them a card

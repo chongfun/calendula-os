@@ -1450,9 +1450,9 @@ can check `clock_format`. The web emulator starts a touch board at the
 visitor's local time (`x4_set_clock`) and keeps the format in its snapshot.
 
 The desktop emulator has no card, so a scenario stands in for the cover file:
-`cover = "fixtures/images/cover.png"` gives the card's books that thumbnail
-(an 8-bit gray PNG no larger than the cover box, dithered with the firmware's
-ditherer and not scaled), and `book_title` and `book_author` give them labels.
+`cover = "fixtures/images/cover.png"` gives the card's books that cover (an
+8-bit gray PNG from 48x48 to 448x720, made into the four sizes with the
+firmware's scaler and ditherer), and `book_title` and `book_author` give them labels.
 The web emulator shows no covers.
 
 A touch Library row marks the book the reader has open with a bar in the left
@@ -2988,9 +2988,9 @@ hash and the byte size, 8 bytes), followed by an 8-byte format tag:
 - `X4CV\x03NON` (16 bytes total) says the book has no cover to show: the
   package names none, the book has no such image, the decoders do not take it,
   or `PortraitSleep` would be under 48 pixels on a side.
-- Any other file or none — including another book's file, a zeroed header left
-  by an interrupted write, a v1 `X4CV\x01` sidecar, or a v2 `COVER.BIN` — means
-  the cover has not been made yet, and the cover pass remakes it.
+- Any other file, or none, means the cover has not been made yet, and the
+  cover pass makes it. That includes another book's file, a zeroed header left
+  by an interrupted write, a v1 `X4CV\x01` sidecar and a v2 `COVER.BIN`.
 
 A cache directory's name is 28 bits of the source hash, so two books can share
 one, and the identity refuses a file that a book with another hash left there.

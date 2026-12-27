@@ -444,58 +444,22 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
     if let Some(rect) = cover {
         cover_frame(fb, rect);
         if layout.portrait {
-            let rule_y = layout.frame_height - 130;
-            let colophon_y = layout.frame_height - 96;
             let rule_w = (layout.content_width() - 60).min(300);
-            progress_rule(fb, layout.content_x, rule_y, rule_w, permille);
-            if shell.page_count > 0 || permille > 0 {
-                let mut buf = [0u8; 8];
-                draw_text(
-                    fb,
-                    literata_small(FontStyle::Regular),
-                    percent_label(usize::from(permille.min(1000) / 10), &mut buf),
-                    layout.content_x + rule_w + 12,
-                    rule_y + 5,
-                    false,
-                );
-            }
-            draw_chapter_colophon(
+            let rule_y = layout.frame_height - 130;
+            home_progress(
                 fb,
-                shell.chapters,
-                shell.chapter,
-                shell.chapter_title,
-                layout.content_x,
-                colophon_y,
-                layout.colophon_right - layout.content_x,
+                shell,
+                layout,
+                permille,
+                (layout.content_x, rule_y, rule_w),
+                34,
             );
         } else {
             let text_x = (rect.x + rect.w) as i16 + COVER_GUTTER;
-            let text_w = layout.content_right - text_x;
+            let rule_w = (layout.content_right - text_x - 60).min(240);
             let rule_y = layout.frame_height / 2 - 16;
-            let rule_w = (text_w - 60).min(240);
-            progress_rule(fb, text_x, rule_y, rule_w, permille);
-            if shell.page_count > 0 || permille > 0 {
-                let mut buf = [0u8; 8];
-                draw_text(
-                    fb,
-                    literata_small(FontStyle::Regular),
-                    percent_label(usize::from(permille.min(1000) / 10), &mut buf),
-                    text_x + rule_w + 12,
-                    rule_y + 5,
-                    false,
-                );
-            }
-            draw_chapter_colophon(
-                fb,
-                shell.chapters,
-                shell.chapter,
-                shell.chapter_title,
-                text_x,
-                rule_y + 36,
-                layout.colophon_right - text_x,
-            );
+            home_progress(fb, shell, layout, permille, (text_x, rule_y, rule_w), 36);
         }
-        draw_battery_percent(fb, layout, shell.battery_percent);
         return;
     }
 
@@ -528,18 +492,40 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
             draw_text(fb, title_font, "...", end, y, false);
         }
     }
-    ls_caps_fitted(
-        fb,
-        literata_small(FontStyle::Regular),
-        shell.active_book.author,
-        text_x,
-        title_y + 42,
-        i16::MAX,
-        3,
-    );
+    if !shell.active_book.author.is_empty() {
+        ls_caps(
+            fb,
+            literata_small(FontStyle::Regular),
+            shell.active_book.author,
+            text_x,
+            title_y + 42,
+            3,
+        );
+    }
 
     let rule_w = (text_w - 60).min(240);
-    progress_rule(fb, text_x, title_y + 100, rule_w, permille);
+    home_progress(
+        fb,
+        shell,
+        layout,
+        permille,
+        (text_x, title_y + 100, rule_w),
+        32,
+    );
+}
+
+/// The foot of Home's book block: the progress rule at `rule`'s x, y and
+/// width, the percentage beside it, the chapter colophon `colophon_drop` rows
+/// under the rule, and the battery readout.
+fn home_progress(
+    fb: &mut Framebuffer,
+    shell: &UiShell<'_>,
+    layout: ShellLayout,
+    permille: u16,
+    (x, rule_y, rule_w): (i16, i16, i16),
+    colophon_drop: i16,
+) {
+    progress_rule(fb, x, rule_y, rule_w, permille);
     // Write the percentage beside the rule once the book has a position
     // to report. An unmeasured book draws the bare rule.
     if shell.page_count > 0 || permille > 0 {
@@ -548,8 +534,8 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
             fb,
             literata_small(FontStyle::Regular),
             percent_label(usize::from(permille.min(1000) / 10), &mut buf),
-            text_x + rule_w + 12,
-            title_y + 105,
+            x + rule_w + 12,
+            rule_y + 5,
             false,
         );
     }
@@ -561,9 +547,9 @@ fn render_home(fb: &mut Framebuffer, shell: &UiShell<'_>, hit_map: &mut Option<H
         shell.chapters,
         shell.chapter,
         shell.chapter_title,
-        text_x,
-        title_y + 132,
-        layout.colophon_right - text_x,
+        x,
+        rule_y + colophon_drop,
+        layout.colophon_right - x,
     );
 
     draw_battery_percent(fb, layout, shell.battery_percent);
@@ -3381,62 +3367,6 @@ pub(crate) fn ls_width(font: &BitmapFont, text: &str, extra: i16) -> i16 {
         count += 1;
     }
     width + (count - 1).max(0) * extra
-}
-
-/// What [`ls_caps_fitted`] draws of `text` inside `max_w`: a prefix, whether
-/// an ellipsis follows it, and the width of the two together.
-fn ls_fit<'a>(font: &BitmapFont, text: &'a str, max_w: i16, extra: i16) -> (&'a str, bool, i16) {
-    if max_w <= 0 || text.is_empty() {
-        return ("", false, 0);
-    }
-    let whole = ls_width(font, text, extra);
-    if whole <= max_w {
-        return (text, false, whole);
-    }
-    let ellipsis_w = ls_width(font, "...", extra);
-    let mut end = text.len();
-    while end > 0 {
-        if text.is_char_boundary(end) {
-            let width = ls_width(font, &text[..end], extra) + extra + ellipsis_w;
-            if width <= max_w {
-                return (&text[..end], true, width);
-            }
-        }
-        end -= 1;
-    }
-    if ellipsis_w <= max_w {
-        ("", true, ellipsis_w)
-    } else {
-        ("", false, 0)
-    }
-}
-
-/// [`ls_caps`] kept inside `max_w`: a label too long for it ends in an
-/// ellipsis.
-pub(crate) fn ls_caps_fitted(
-    fb: &mut Framebuffer,
-    font: &BitmapFont,
-    text: &str,
-    x: i16,
-    baseline: i16,
-    max_w: i16,
-    extra: i16,
-) {
-    let (shown, cut, _) = ls_fit(font, text, max_w, extra);
-    ls_caps(fb, font, shown, x, baseline, extra);
-    if cut {
-        let at = if shown.is_empty() {
-            x
-        } else {
-            x + ls_width(font, shown, extra) + extra
-        };
-        ls_caps(fb, font, "...", at, baseline, extra);
-    }
-}
-
-/// The width [`ls_caps_fitted`] draws `text` at inside `max_w`.
-pub(crate) fn ls_fitted_width(font: &BitmapFont, text: &str, max_w: i16, extra: i16) -> i16 {
-    ls_fit(font, text, max_w, extra).2
 }
 
 /// Name, dot leaders, italic value right-aligned: the index pattern

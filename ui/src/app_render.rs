@@ -626,10 +626,18 @@ pub fn render_sleep(fb: &mut Framebuffer, request: RenderRequest, model: &UiRend
     };
 
     draw_sleep_title(fb, model.active_book.title, cx, title_y, max_w as u16);
-    let caps = literata_small(FontStyle::Regular);
-    let author = model.active_book.author;
-    let width = crate::render::ls_fitted_width(caps, author, i16::MAX, 3);
-    crate::render::ls_caps_fitted(fb, caps, author, cx - width / 2, title_y + 42, i16::MAX, 3);
+    if !model.active_book.author.is_empty() {
+        let caps = literata_small(FontStyle::Regular);
+        let width = crate::render::ls_width(caps, model.active_book.author, 3);
+        crate::render::ls_caps(
+            fb,
+            caps,
+            model.active_book.author,
+            cx - width / 2,
+            title_y + 42,
+            3,
+        );
+    }
 
     let permille = crate::render::book_progress_permille(
         request.page,
