@@ -1716,8 +1716,8 @@ fn folder_listed(
 // ---------------------------------------------------------------------------
 // Runtime book delivery. Only the shelf metadata is compiled in; the page
 // fetches each body (`_site/books/*.txt`) on demand and hands it over through
-// `x4_book_alloc` + `x4_book_ready`. Same single-threaded static-cell rules
-// as EMULATOR below.
+// `x4_book_alloc` + `x4_book_ready`. Behind mutexes for the same reason as
+// EMULATOR below.
 
 const BOOK_NONE: Option<String> = None;
 static BOOK_TEXTS: Mutex<[Option<String>; SHELF.len()]> = Mutex::new([BOOK_NONE; SHELF.len()]);
