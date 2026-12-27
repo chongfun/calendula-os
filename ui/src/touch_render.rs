@@ -2755,7 +2755,6 @@ fn draw_stepper(
     draw_stepper_impl(Some(fb), rect, value_label, ends, false, false, hit_map);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_stepper_impl(
     mut fb: Option<&mut Framebuffer>,
     rect: Rect,
@@ -3680,7 +3679,6 @@ pub fn draw_type_relayout_notice(fb: &mut Framebuffer) {
     draw_text(fb, font, notice, tx, ty, false);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_or_map_type_sheet_control(
     fb: Option<&mut Framebuffer>,
     request: RenderRequest,

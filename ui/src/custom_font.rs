@@ -580,7 +580,7 @@ fn resolve(
 /// not certify degraded pagination for reuse.
 // One argument over the limit: the caller owns the pair state because it
 // outlives the call.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Pack source, cache, identity, face lookup, text run, previous glyph, and visitor.
 pub fn for_each_metric(
     pack: &impl PackSource,
     cache: &mut MetricCache,

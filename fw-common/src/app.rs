@@ -1619,11 +1619,10 @@ fn first_render_kind(boot_render_pending: &mut bool) -> RenderKind {
     }
 }
 
-/// Folds a library event into reader state and reports whether it owes a
-/// render. Called by [`handle_library_event`], which owns the render-or-gate
-/// decision that follows.
-#[cfg_attr(not(test), allow(dead_code))]
-#[expect(clippy::too_many_arguments)] // Context, state, open-hold sinks, boot gate, and incoming event; fires in every X4, X3, and S3 build
+/// [`fold_library_event_with_relayout`] with no relayout under way, for the
+/// tests that do not involve one.
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)] // Context, state, open-hold sinks, boot gate, and incoming event; fires in every test build.
 fn fold_library_event(
     ctx: ReducerContext,
     state: &mut ReaderState,
@@ -1650,6 +1649,9 @@ fn fold_library_event(
     )
 }
 
+/// Folds a library event into reader state and reports whether it owes a
+/// render. Called by [`handle_library_event`], which owns the render-or-gate
+/// decision that follows.
 #[expect(clippy::too_many_arguments)] // Context, state, open-hold sinks, boot gate, relayout state, and incoming event; fires in every X4, X3, and S3 build
 fn fold_library_event_with_relayout(
     ctx: ReducerContext,
@@ -1894,7 +1896,7 @@ fn fold_library_event_with_relayout(
 /// `continue` to the next loop iteration.
 ///
 /// Handles library events delivered via `LIBRARY_EVENTS`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // App task state, open-hold sinks, render flags, storage slot, and incoming event.
 async fn handle_library_event(
     ctx: ReducerContext,
     state: &mut ReaderState,
@@ -2476,7 +2478,7 @@ fn sleep_blockers(
 }
 
 #[cfg(feature = "touch-ui")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Frame eligibility checks read independent app-task flags directly.
 fn edge_slide_frame_eligible(
     state: &ReaderState,
     meta: crate::PublishedFrameMeta,
@@ -2550,7 +2552,7 @@ fn commit_edge_slide_finalization(
 }
 
 #[cfg(feature = "touch-ui")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Drains coalesced edge-slide events into app-task state and persistence sinks.
 fn drain_edge_slide_mailbox(
     input_order: Option<u32>,
     ctx: ReducerContext,

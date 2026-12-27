@@ -79,7 +79,7 @@ fn position(rng: &mut Rng, size: usize, side: usize) -> i32 {
 
 /// Draws an image a band at a time with `blit` and with the reference, on
 /// copies of `base` in `frame`, and checks they agree byte for byte.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Reference blit test geometry and input buffers.
 fn check(
     base: &Framebuffer,
     frame: FbFrame,

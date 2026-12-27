@@ -856,7 +856,7 @@ fn reclaim_upload_pipeline(pool: &mut heapless::Vec<&'static mut [u8], 2>) {
 
 /// Streams one book body to the display task; `Done(true)` when the card
 /// write succeeded end to end.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Socket, request window, upload metadata, buffer pool, activity stamp, and hooks.
 async fn stream_book(
     socket: &mut TcpSocket<'_>,
     request_buf: &[u8],

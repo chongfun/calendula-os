@@ -317,7 +317,7 @@ impl ReaderCacheScratch<'static> {
 }
 
 impl<'a> ReaderCacheScratch<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Caller-owned scratch buffer references wired into ReaderCacheScratch.
     pub fn new(
         tail: &'a mut [u8; READER_TAIL_SCRATCH],
         header: &'a mut [u8; READER_HEADER_SCRATCH],
@@ -396,7 +396,6 @@ pub enum BookBuildOutcome {
 /// background steps through [`continue_book_build`], until that reports
 /// [`BackgroundStep::Finished`].
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn build_or_load_book_cache(
     card: &mut impl Card,
     library: &mut ReaderStore,
@@ -2130,7 +2129,7 @@ fn is_toc_chapter_visible(
     !is_sub || (chapters_expanded.is_some() && chapters_expanded == *current_parent)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Card, store, book index, viewport range, expansion state, and totals.
 fn ensure_toc_viewport_with_total(
     card: &mut impl Card,
     library: &mut ReaderStore,
@@ -2533,7 +2532,7 @@ pub fn scan_font_packs(
                 staged_families = None;
             }
             card.with_root(|root| {
-                #[allow(unused_mut)]
+                #[cfg_attr(not(feature = "outline-fonts"), allow(unused_mut))]
                 let mut scan = files::scan_font_packs(root, &mut packs)?;
                 // When the old list is going to stay, so must the families in it.
                 #[cfg(feature = "outline-fonts")]
@@ -3059,7 +3058,7 @@ impl From<proto::epub::XhtmlError> for ReaderCacheError {
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // File handle, root, book identity, build target, resume state, and caller-owned scratch.
 fn build_or_load_epub_cache_from_file<
     D,
     T,
@@ -3168,7 +3167,7 @@ struct ZipBuildScratch<'a> {
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // ZIP handle, root, book identity, build target, resume state, store, fonts, and scratch.
 fn build_or_load_epub_cache_from_zip<
     Z,
     D,
@@ -4903,7 +4902,7 @@ fn file_name(value: &str) -> &str {
 /// error is [`XhtmlError::StylesheetsWanted`] when the chapter links sheets
 /// `css` does not hold. Nothing has reached `sink` then. The caller starts
 /// the chapter in the CSS table first.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // ZIP reader, entry, caller-owned buffers, error sink, CSS rules, and block sink.
 fn stream_chapter<Z: EpubZipOps, S: XhtmlBlockSink>(
     zip: &mut Z,
     entry: OwnedZipEntry,
@@ -4946,7 +4945,7 @@ const CSS_PATH_BYTES: usize = 2 * MAX_ENTRY_NAME_BYTES;
 /// stylesheet that is missing, too large or damaged is left out, and only a
 /// storage fault fails the load.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // ZIP reader, chapter path, CSS rules, and caller-owned decompression scratch buffers.
 fn load_stylesheets<Z: EpubZipOps>(
     zip: &mut Z,
     chapter_path: &str,
@@ -6096,7 +6095,6 @@ where
 /// `style` and `align` are its paragraph's. Out of line, like a word's
 /// placement.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn place_inline_image<
     D,
     T,

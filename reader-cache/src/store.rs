@@ -1979,7 +1979,7 @@ impl ReaderStore {
 
     /// Adopt `index` as the active book whose entry the reading path reads
     /// through `catalog_entry`. Read once from CATALOG.BIN at open/restore.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Active catalog row identity, path, label override, and BookId fields.
     pub fn set_active_entry(
         &mut self,
         index: usize,

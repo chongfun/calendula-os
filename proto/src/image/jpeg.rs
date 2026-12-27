@@ -1105,7 +1105,7 @@ pub(super) fn quant_byte_into(
 }
 
 /// Shared box-filter pass across a tile's rows into `means`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Horizontal JPEG region filter inputs passed directly to avoid per-row wrapper structs.
 pub(super) fn filter_across_region(
     tile: &[u8],
     carry: &mut [u32],
@@ -1173,7 +1173,7 @@ pub(super) fn filter_across_region(
 
 /// Shared box-filter pass down an MCU / block row's `means`, emitting completed
 /// output rows to `sink`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Vertical JPEG region filter inputs passed directly to avoid per-row wrapper structs.
 pub(super) fn filter_down_region(
     sums_and_means: &mut [u8],
     tile_h: u32,

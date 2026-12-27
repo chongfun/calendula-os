@@ -283,7 +283,7 @@ impl StorageTask {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Card, host, store, orientation, request identity, and optional selection.
     fn adopt_title_index(
         &mut self,
         card: &mut impl Card,
@@ -397,7 +397,7 @@ impl StorageTask {
     /// to [`Self::abandon_rescan`] when the panel is about to sleep. Finish or
     /// abandon that pick before handling another storage command.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Incoming command plus the storage task's full borrow set.
     #[must_use = "a pick waits on this rescan; run it with StorageTask::rescan or refuse it with abandon_rescan"]
     pub fn handle(
         &mut self,
@@ -699,7 +699,7 @@ impl StorageTask {
     /// decoded an image the page on screen shows announces the page again,
     /// so the picture replaces its placeholder.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Card, host, store, target book/page, and incremental image step.
     fn image_slice(
         &mut self,
         card: &mut impl Card,
@@ -866,7 +866,7 @@ impl StorageTask {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Card, host, store, font metrics, book identity, handle, and target page.
     fn reading_reload_slice(
         &mut self,
         card: &mut impl Card,
@@ -2302,7 +2302,7 @@ impl StorageTask {
 
 #[cfg(feature = "touch-ui")]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Rollback context passed directly across card, host, store, scratch, and pending sinks.
 fn recover_relayout_rollback(
     card: &mut impl Card,
     host: &mut impl Host,
@@ -2479,7 +2479,7 @@ fn rescan_font_packs(
 }
 
 #[cfg(feature = "touch-ui")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Post-scan relayout retirement borrows card, host, store, fonts, epoch, and pending sinks.
 fn retire_relayout_after_scan(
     card: &mut impl Card,
     host: &mut impl Host,
@@ -3494,7 +3494,7 @@ fn emit_chapters_loaded(
 /// Kept out of line so the task loop's poll frame stays small; the storage
 /// arms below carry multi-KB scratch and run near the stack floor.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Storage command dispatch receives each task-owned state field directly.
 pub fn handle_storage_command(
     mut command: StorageCommand,
     card: &mut impl Card,

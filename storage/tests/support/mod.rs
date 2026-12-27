@@ -1537,7 +1537,7 @@ const STORAGE_QUEUE_DEPTH: usize = 4;
 /// The font cache the firmware starts with, which on a touch board can use the
 /// card's TTF and OTF fonts.
 fn font_cache() -> MetricCache {
-    #[allow(unused_mut)]
+    #[cfg_attr(not(feature = "outline-fonts"), allow(unused_mut))]
     let mut cache = MetricCache::new();
     #[cfg(feature = "outline-fonts")]
     {
