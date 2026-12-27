@@ -50,3 +50,5 @@ view = "Home"
 orientation = "portrait-left"
 book_id = 2
 reader_status = "Ready"
+# The cover comes onto the glass as a picture does, on a full refresh.
+last_refresh = "Full"

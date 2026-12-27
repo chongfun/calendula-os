@@ -6481,7 +6481,7 @@ mod tests {
         );
         assert!(sd_library.adopt_active_as_reading_book(0));
         sd_library.finish_book_load(0, 0, BookLoadStatus::Ready);
-        sd_library.follow_move(old_id, new_id, root, "Shelf/Zeta.epub");
+        sd_library.follow_move(old_id, new_id, root, "Shelf/Zeta.epub", true);
         sd_library.set_active_entry(
             2,
             "Zeta",

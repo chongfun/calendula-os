@@ -12,7 +12,6 @@ use core::cell::Cell;
 use display::fb::{Framebuffer, ImageRows};
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
-use proto::book::BookId;
 use proto::epub::{EpubError, ZipError, ZipStream};
 use proto::image::cover::{
     no_cover_file, CoverFile, CoverSlot, COVER_FILE, COVER_HEAD_BYTES, COVER_NONE_BYTES,
@@ -121,34 +120,29 @@ fn cover_in_package(
     let Some(entry) = sort(entry.map_err(EpubError::from))? else {
         return Ok(None);
     };
-    let package = {
+    // The cover-only scan keeps no spine, so the longest package still says
+    // whether it names a cover. A full arena would read as a book with none.
+    let cover = {
         let zip = &mut zip;
         let compressed = &mut scratch.compressed[..];
         let window = &mut scratch.xhtml[..];
         let inflate = &mut *scratch.zip_inflate;
-        proto::epub::parse_opf_streamed(
+        let name = &mut scratch.name[..];
+        proto::epub::find_opf_cover_streamed(
             |feed| {
                 zip.read_entry_to_sink(entry, compressed, window, inflate, &mut |chunk: &[u8]| {
                     feed(chunk).map_err(|_| ZipError::Inflate)
                 })
                 .map_err(EpubError::from)
             },
-            &mut scratch.opf[..],
-            BookId(0),
-            "",
-            0,
-            opf_path.as_str(),
+            |href| {
+                proto::image::path::resolve_image_path(opf_path.as_str(), href, name)
+                    .ok()
+                    .map(proto::image::path::path_hash)
+            },
         )
     };
-    let Some(package) = sort(package)? else {
-        return Ok(None);
-    };
-    let Some(href) = package.cover_href else {
-        return Ok(None);
-    };
-    let path =
-        proto::image::path::resolve_image_path(opf_path.as_str(), href, &mut scratch.name[..]);
-    Ok(path.ok().map(proto::image::path::path_hash))
+    Ok(sort(cover)?.flatten().flatten())
 }
 
 /// Writes the whole cover file of a book with no cover to show in `dir`,

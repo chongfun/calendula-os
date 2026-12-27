@@ -2321,13 +2321,15 @@ impl ReaderStore {
 
     /// Point the reading and loaded books at `locator` under `root`, identity
     /// `now`, after a scan proved the book at `was` moved there. Otherwise a
-    /// departing save would name a place no catalog row has.
+    /// departing save would name a place no catalog row has. `holds_new_cache`
+    /// says the cache directory named after `now` is claimed for the book.
     pub fn follow_move(
         &mut self,
         was: (u32, u32),
         now: (u32, u32),
         root: proto::library_path::BookRoot,
         locator: &str,
+        holds_new_cache: bool,
     ) {
         if was == (0, 0) {
             return;
@@ -2349,9 +2351,13 @@ impl ReaderStore {
             self.loaded_root = Some(root);
             self.loaded_path.clear();
             let _ = self.loaded_path.push_str(locator);
-            // The cache directory is named after the identity. The move
-            // carries the image index and packs there, and not the cover.
-            self.cache_key = proto::cache::cache_key_from(now.0);
+            // The move carries the image index and packs to the directory
+            // named after the new identity, and not the cover. Another book
+            // can share the name and the identity, so the reader follows
+            // only into a directory its own book holds.
+            if holds_new_cache {
+                self.cache_key = proto::cache::cache_key_from(now.0);
+            }
             self.cover_settled = false;
         }
     }
@@ -4444,6 +4450,7 @@ mod tests {
             (0x8765_4321, 99),
             proto::library_path::BookRoot::Library,
             "Elsewhere.epub",
+            true,
         );
         assert_eq!(
             store.reading_book_identity(restored),
@@ -4456,6 +4463,7 @@ mod tests {
             now,
             proto::library_path::BookRoot::Library,
             "86/MOVED/86 - Volume 02.epub",
+            true,
         );
         assert_eq!(store.reading_book_identity(restored), Some(now));
         assert_eq!(store.persisted_identity(restored), now);
@@ -4475,6 +4483,7 @@ mod tests {
             (0x0bad_cafe, loaded.1),
             proto::library_path::BookRoot::CardRoot,
             "Moved Again.epub",
+            true,
         );
         let snapshot = store.loaded_book_snapshot().expect("still loaded");
         assert_eq!(snapshot.identity, (0x0bad_cafe, loaded.1));
@@ -4507,6 +4516,7 @@ mod tests {
             (0x8765_4321, 99),
             proto::library_path::BookRoot::Library,
             "Elsewhere.epub",
+            true,
         );
         assert_eq!(store.cache_key(), "E1234567");
         assert!(store.cover_settled());
@@ -4517,7 +4527,25 @@ mod tests {
             (0x0bad_cafe, loaded.1),
             proto::library_path::BookRoot::Library,
             "Shelf/Dune.epub",
+            true,
         );
+        assert_eq!(store.cache_key(), "EBADCAFE");
+        assert!(!store.cover_settled());
+
+        // A directory another book holds is not followed into, and the
+        // cover is owed all the same.
+        store.note_cover_settled();
+        let loaded = store.loaded_book_snapshot().expect("loaded").identity;
+        store.follow_move(
+            loaded,
+            (0x0fee_d123, loaded.1),
+            proto::library_path::BookRoot::Library,
+            "Attic/Dune.epub",
+            false,
+        );
+        let snapshot = store.loaded_book_snapshot().expect("still loaded");
+        assert_eq!(snapshot.identity, (0x0fee_d123, loaded.1));
+        assert_eq!(snapshot.path, "Attic/Dune.epub");
         assert_eq!(store.cache_key(), "EBADCAFE");
         assert!(!store.cover_settled());
     }

@@ -1453,7 +1453,10 @@ The desktop emulator has no card, so a scenario stands in for the cover file:
 `cover = "fixtures/images/cover.png"` gives the card's books that cover (an
 8-bit gray PNG from 48x48 to 448x720, made into the four sizes with the
 firmware's scaler and ditherer), and `book_title` and `book_author` give them labels.
-The web emulator shows no covers.
+It takes the firmware's refresh for a frame that shows the cover
+(`RefreshPlanner::mode_for_cover_frame`), so the cover scenarios check that
+the cover comes onto the glass on a full refresh. The web emulator shows no
+covers.
 
 A touch Library row marks the book the reader has open with a bar in the left
 margin and a heavier title (`UiLibraryRow::open`). The store answers it by
@@ -3008,9 +3011,14 @@ there. That open also settles a carry left cut, as every writer in a claimed
 directory must, because the pass truncates or removes `COVER.BIN` and older
 firmware's cut carry can leave that file under two keys on one chain. It reads
 the container and the package through the EPUB scratch to learn which image
-the package names (`cover_href`: the `cover-image` item, else an image whose
-id or path says cover), finds it in the image index by path hash, and runs a
-single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
+the package names: the `cover-image` item, else an image whose id or path
+says cover. A scan of its own finds it
+(`proto::epub::find_opf_cover_streamed`), in one pass that keeps nothing but
+the cover. The package parser keeps the spine in a 16 KB arena, and a package
+that fills the arena would lose the cover's path and read as a book with no
+cover. The scan and the parser share one rule for which item is the cover
+(`manifest_cover_item`). The pass finds the image in the image index by path
+hash, and runs a single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
 Inside that single pass, `CoverPackSink` dithers the primary slot directly and
 feeds every distinct secondary slot through a pure-integer exact area-averaging
 grayscale downscaler (`proto::image::cover::CoverScaler`) and its own ditherer,
@@ -3032,8 +3040,11 @@ then (`CoverOutcome::Unknown`) and asks again the next time the book is loaded.
 It does the same for a directory another book holds. The store's
 `cover_settled` flag keeps a settled book from opening the session again until
 another book loads, or a scan finds the open book moved
-(`ReaderStore::follow_move`, which also points the store's cache key at the
-directory the move carried the image index and packs to).
+(`ReaderStore::follow_move`). That call also points the store's cache key at
+the directory the move carried the image index and packs to, when the
+directory's claim names the book there. The index and the packs are checked
+by source hash and byte size alone, which another book can share, so the
+reader does not follow its book into a directory that book holds.
 
 Home and the sleep screen read the matching slot from the card each time they
 are drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`):

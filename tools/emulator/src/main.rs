@@ -2230,6 +2230,7 @@ impl Emulator {
             && ReaderSource::from_book_id(request.book_id).is_sd()
             && self.sd_reader_status != EmulatedReaderStatus::Ready
             && self.type_relayout_pending.is_none();
+        let mut shows_cover = false;
         if loading_plate {
             // This stand-in plate has always been drawn in raw buffer
             // coordinates (the old pipeline never flipped this branch), and
@@ -2245,7 +2246,7 @@ impl Emulator {
             self.displayed_hit_map = HitMap::empty_plate(request.orientation, request.view);
         } else {
             let open_row = self.open_library_row();
-            crate::render::render_request_with_hit_map(
+            shows_cover = crate::render::render_request_with_hit_map(
                 &mut self.fb,
                 &self.state,
                 request,
@@ -2258,7 +2259,14 @@ impl Emulator {
                 &mut self.displayed_hit_map,
             );
         }
-        let mode = self.refresh_planner.mode_for(request);
+        // The firmware's rule (`fw::tasks::display`): a cover coming onto the
+        // glass takes the full refresh a picture does, and a repaint over the
+        // cover already there does not. The cover is the emulator's one picture.
+        let mode = if shows_cover {
+            self.refresh_planner.mode_for_cover_frame(request)
+        } else {
+            self.refresh_planner.mode_for_frame(request, false)
+        };
         let flushed = self
             .panel
             .flush(&self.fb, &self.prev_fb, mode, self.prev_prestaged)
@@ -2269,8 +2277,11 @@ impl Emulator {
             self.refresh_planner
                 .record_loading_plate(request, flushed.effective_mode);
         } else {
-            self.refresh_planner
-                .record_render(request, flushed.effective_mode);
+            self.refresh_planner.record_render_showing(
+                request,
+                flushed.effective_mode,
+                shows_cover,
+            );
         }
         self.prev_fb.copy_from(&self.fb);
         self.fb_revision = self.fb_revision.wrapping_add(1);

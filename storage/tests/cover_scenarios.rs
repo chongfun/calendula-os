@@ -97,6 +97,74 @@ fn book(cover: Option<&[u8]>) -> Vec<u8> {
     zip(&entries)
 }
 
+/// An EPUB of 520 short chapters whose package names its cover last. The
+/// chapters' paths fill the reader's 16 KB package arena before the cover.
+fn long_book() -> Vec<u8> {
+    const CHAPTERS: usize = 520;
+    let cover = format!("Images/{}.png", "front".repeat(13));
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut toc = String::new();
+    for n in 0..CHAPTERS {
+        manifest.push_str(&format!(
+            r#"<item id="ch{n}" href="Text/chapter-{n:04}.xhtml" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="ch{n}"/>"#));
+        toc.push_str(&format!(
+            r#"<li><a href="Text/chapter-{n:04}.xhtml">{n}</a></li>"#
+        ));
+    }
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:long</dc:identifier><dc:title>{title}</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    {manifest}
+    <item id="art" href="{cover}" media-type="image/png" properties="cover-image"/>
+  </manifest>
+  <spine>{spine}</spine>
+</package>"#,
+        title = "Long ".repeat(40),
+    );
+    let nav = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Long</title></head>
+<body><nav epub:type="toc"><ol>{toc}</ol></nav></body></html>"#
+    );
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("mimetype".into(), b"application/epub+zip".to_vec()),
+        (
+            "META-INF/container.xml".into(),
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#
+                .to_vec(),
+        ),
+        ("OEBPS/content.opf".into(), opf.into_bytes()),
+        ("OEBPS/nav.xhtml".into(), nav.into_bytes()),
+        (format!("OEBPS/{cover}"), COVER_PNG.to_vec()),
+    ];
+    for n in 0..CHAPTERS {
+        let chapter = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{n}</title></head><body><p>Chapter {n}.</p></body></html>"#
+        );
+        entries.push((
+            format!("OEBPS/Text/chapter-{n:04}.xhtml"),
+            chapter.into_bytes(),
+        ));
+    }
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    zip(&entries)
+}
+
 /// Open the book and let the reader sit idle until nothing is owed.
 fn read_until_idle(card: &Card) -> Device {
     let mut device = Device::wake(card);
@@ -202,6 +270,20 @@ fn cover_pass(device: &mut Device, gives_way: &dyn Fn() -> bool) -> Option<Cover
         scratch,
         gives_way,
     )
+}
+
+#[test]
+fn a_cover_the_package_names_after_520_chapters_is_made() {
+    let card = Card::blank();
+    card.put(HOME, &long_book());
+    let device = read_until_idle(&card);
+
+    assert!(device.store.cover_settled(), "{:?}", device.log);
+    let file = card.read(&cover_path(&card)).expect("the cover file");
+    assert!(
+        matches!(parse(&file, source(&device)), Some(CoverFile::Picture(_))),
+        "a full package arena must not read as a book with no cover"
+    );
 }
 
 #[test]

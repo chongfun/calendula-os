@@ -5,7 +5,7 @@
 
 mod support;
 
-use app_core::{AppView, Button, DisplayOrientation, LibraryEvent};
+use app_core::{AppView, Button, DisplayOrientation, LibraryEvent, StorageCommand};
 use display::font::{FontSize, LineSpacing};
 use proto::anchor::ContentAnchor;
 use proto::image::pack::{pack_file, SPOOL_FILE};
@@ -223,6 +223,134 @@ fn a_press_leaves_the_open_page_to_the_idle_pass() {
             .any(|event| matches!(event, LibraryEvent::Loaded { .. })),
         "the book was announced"
     );
+}
+
+/// A file name whose place in the library, at `size` bytes, has the source
+/// hash `target`: a full twin of the book that hashes there. The hash is
+/// FNV-1a, which runs backward as well as forward, so seven letters meet in
+/// the middle.
+fn twin_name(target: u32, size: u32) -> String {
+    use proto::library_path::BookRoot::Library;
+    const PRIME: u32 = 0x0100_0193;
+    let mut inverse = PRIME;
+    for _ in 0..5 {
+        inverse = inverse.wrapping_mul(2u32.wrapping_sub(PRIME.wrapping_mul(inverse)));
+    }
+    let back = |hash: u32, byte: u8| hash.wrapping_mul(inverse) ^ u32::from(byte);
+    let letters = || (b'a'..=b'z').chain(b'0'..=b'9');
+    // The hash once the name's first three letters are in: the hash of
+    // the name alone, with the terminator and a zero size taken back out.
+    let mut heads = std::collections::HashMap::new();
+    for a in letters() {
+        for b in letters() {
+            for c in letters() {
+                let head = String::from_utf8(vec![a, b, c]).expect("letters");
+                let hashed = proto::cache::source_hash_at(Library, &head, 0);
+                heads.insert((0..5).fold(hashed, |hash, _| back(hash, 0)), head);
+            }
+        }
+    }
+    let mut end = size
+        .to_le_bytes()
+        .iter()
+        .rev()
+        .fold(target, |hash, byte| back(hash, *byte));
+    end = back(end, 0);
+    end = b".epub"
+        .iter()
+        .rev()
+        .fold(end, |hash, byte| back(hash, *byte));
+    for a in letters() {
+        for b in letters() {
+            for c in letters() {
+                for d in letters() {
+                    let tail = [a, b, c, d];
+                    let met = tail.iter().rev().fold(end, |hash, byte| back(hash, *byte));
+                    if let Some(head) = heads.get(&met) {
+                        let name = format!("{head}{}.epub", String::from_utf8_lossy(&tail));
+                        assert_eq!(proto::cache::source_hash_at(Library, &name, size), target);
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    panic!("no seven-letter twin of {target:08x}");
+}
+
+#[test]
+fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
+    // Two books of one size, and a name for the second that hashes as the
+    // first will once it has moved: the two then share the source hash and
+    // the byte size, which is all an index or a pack is checked by.
+    let book = picture_book();
+    let twin = picture_book_with_prefixes(
+        PLATE_PNG,
+        MARK_PNG,
+        r#"<p><img src="images/plate.png" alt="B plate"/></p>"#,
+        r#"<p>A mark <img src="images/mark.png" alt="*"/> stands inside this line of the second chapter.</p>"#,
+    );
+    assert_eq!(twin.len(), book.len());
+    let size = book.len() as u32;
+    let moved = proto::cache::source_hash_at(
+        proto::library_path::BookRoot::Library,
+        "Art/Pictures.epub",
+        size,
+    );
+    let twin_file = twin_name(moved, size);
+    let card = Card::blank();
+    card.put(HOME, &book);
+    card.put(&format!("BOOKS/{twin_file}"), &twin);
+
+    // The twin is read first, so its claim holds the directory.
+    let mut device = Device::wake(&card);
+    device.open_library();
+    device.choose(&twin_file);
+    assert_eq!(device.app.view, AppView::Reading, "{:?}", device.log);
+    device.settle();
+    assert!(device.store.book_images_settled());
+    let twin_key = proto::cache::cache_key_from(moved);
+    assert_eq!(device.store.cache_key(), twin_key.as_str());
+    let dir = format!("READER/CACHE2/{twin_key}");
+    let held: Vec<(String, Option<Vec<u8>>)> = card
+        .list(&dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = card.read(&format!("{dir}/{name}"));
+            (name, bytes)
+        })
+        .collect();
+    device.sleep();
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    let own_key = device.store.cache_key().to_string();
+    assert_ne!(own_key, twin_key.as_str());
+
+    card.rename(HOME, MOVED);
+    device.send(StorageCommand::RefreshCatalog);
+    device.run_queued();
+    // Still loaded, at its new place, and its pages are gone with the scan.
+    // Nothing may send it to the twin's index and packs for its pictures.
+    let loaded = device.store.loaded_book_snapshot().expect("still loaded");
+    assert_eq!(loaded.path, "Art/Pictures.epub", "{:?}", device.log);
+    assert_eq!(
+        device.store.cache_key(),
+        own_key,
+        "the reader followed its book into the twin's directory"
+    );
+    device.settle();
+
+    // The twin holds the directory, so the moved book cannot open there.
+    assert!(device.store.loaded_book_snapshot().is_none());
+    for (name, bytes) in &held {
+        assert_eq!(
+            &card.read(&format!("{dir}/{name}")),
+            bytes,
+            "the twin's {name}"
+        );
+    }
 }
 
 #[test]

@@ -220,6 +220,8 @@ impl CardBook {
     }
 }
 
+/// Draws the frame, and says whether it shows the card book's cover, which
+/// the firmware's refresh planner treats as a picture.
 #[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, card book, and hit-map sink.
 pub fn render_request_with_hit_map(
     fb: &mut Framebuffer,
@@ -232,7 +234,7 @@ pub fn render_request_with_hit_map(
     font_packs: &[String],
     book: &CardBook,
     hit_map: &mut HitMap,
-) {
+) -> bool {
     let rows = library_rows(library_entries, open_row);
     let sd_toc = (request.view == app_core::AppView::Chapters)
         .then(|| sd_chapter_storage(state, request, chapter_titles))
@@ -253,6 +255,7 @@ pub fn render_request_with_hit_map(
     }
     let cover = book.dress(&mut model, request, false);
     render_shared_request(fb, request, &model, hit_map);
+    let shows_cover = cover.is_some();
     if let Some((cover, bitmap, at)) = cover {
         cover.draw(fb, bitmap, at);
     }
@@ -271,6 +274,7 @@ pub fn render_request_with_hit_map(
             *hit_map = HitMap::empty_plate(request.orientation, request.view);
         }
     }
+    shows_cover
 }
 
 /// The scenario's rows in the shape the shell draws them. `open_row` is the
