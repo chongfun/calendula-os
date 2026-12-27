@@ -56,7 +56,7 @@ const DEMO_CHAPTERS: [UiTocItem<'static>; 4] = [
     },
 ];
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, state, request, library/TOC fixtures, font packs, and hit-map sink.
 pub fn render_request_with_hit_map(
     fb: &mut Framebuffer,
     state: &app_core::ReaderState,
