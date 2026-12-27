@@ -132,19 +132,37 @@ resolver = "2"
 # Move, make_dir and the long-name writer now check the disk before undoing,
 # and truncation no longer undercounts free clusters.
 #
-# Regression coverage for all ten of our changes lives in the fork, not here:
+# The eleventh remembers the two longest runs of clusters found in use since
+# mounting and passes over them when searching for a free cluster (#546).
+# Replacing a small file frees clusters low on the card, and without this the
+# next search read the FAT of every large file after it, once per file.
+#
+# The twelfth gives FAT sectors their own slot in the block cache. With one
+# slot, following a file's cluster chain and reading the file evicted each
+# other, and a custom-font page read its FAT sector 33 times. It costs 520
+# bytes in each VolumeManager. On the C3 boards that is a bigger frame for
+# each card session, and 520 bytes of .bss for the one the display task holds.
+# storage/tests/fat_read_scenarios.rs holds the read counts.
+#
+# The thirteenth remembers 16 places along the chain of the open file followed
+# furthest, so a seek back starts from the nearest one. It costs 80 bytes in
+# each VolumeManager and helps large books and badly fragmented cards.
+#
+# Regression coverage for all thirteen of our changes lives in the fork, not here:
 # tests/fat_chain_errors.rs for the error-propagation fixes, tests/move_file.rs
 # for the move, the link, the recorded cluster, the short-named pair, the
 # batched move and its torn-sector sweep,
 # tests/free_clusters.rs for the reclaim primitives, tests/read_file.rs for
-# read_blocks, and the unit tests in src/sdcard/spi.rs for the CSD read and
+# read_blocks, tests/free_search.rs for the skipped full-cluster runs,
+# tests/cache_slots.rs for the two cache slots, tests/seek_checkpoints.rs for
+# seeks, and the unit tests in src/sdcard/spi.rs for the CSD read and
 # the SPI stop paths. A bump that loses them would still compile here, so run
 # the fork's suite when moving the rev. The fork we branched from is
 # unmaintained, so there is no upstream issue or PR to track.
 # Pinned in one place: three manifests drifting apart is how a rev bump
 # turns into a partial upgrade, with two crates compiled against
 # different definitions of the same types.
-embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "5c25837703c9342b6013e24f34310da5d386b6f1", default-features = false }
+embedded-sdmmc = { git = "https://github.com/chongfun/embedded-sdmmc-rs.git", rev = "a88c4a39fc41df5d5515d798f4598c8a506152e5", default-features = false }
 
 [workspace.lints.rust]
 # Edition 2021 allows unsafe operations bare inside `unsafe fn`; require an
