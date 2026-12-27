@@ -5074,9 +5074,8 @@ where
         }
     }
 
-    /// This reader, refusing every read once `stop` answers true. The
-    /// refusal reads as a failed read, so the caller keeps its own note of
-    /// why it stopped.
+    /// Refuse every read once `stop` answers true. The refusal reads as a
+    /// failed read, so the caller keeps its own note of why it stopped.
     pub(crate) fn stopping_when(mut self, stop: &'a dyn Fn() -> bool) -> Self {
         self.stop = Some(stop);
         self
