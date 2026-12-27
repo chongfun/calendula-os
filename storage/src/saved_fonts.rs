@@ -170,10 +170,14 @@ fn prune<D, T, const ND: usize, const NF: usize, const NV: usize>(
     let mut gone = Vec::new();
     let listed = folder.iterate_dir(|entry| {
         let base = entry.name.base_name();
+        // As [`Key::file`] names them.
         let ours = matches!(
             entry.name.extension(),
             [b'M' | b'L', b'0'..=b'9', b'0'..=b'9']
-        );
+        ) && base.len() == 8
+            && base
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F'));
         if ours && !current.iter().any(|family| family.as_bytes() == base) {
             gone.push(alloc::format!("{}", entry.name));
         }

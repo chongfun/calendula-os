@@ -413,7 +413,10 @@ fn files_of_a_family_that_is_gone_are_deleted() {
     glass(&mut device);
     device.sleep();
     let before = saved_files(&card);
-    card.put_short(&format!("{SAVED}/NOTES.TXT"), b"not ours");
+    let not_ours = ["NOTES.M00", "NOTES.TXT", "NOTEBOOK.L10"];
+    for name in not_ours {
+        card.put_short(&format!("{SAVED}/{name}"), b"not ours");
+    }
 
     card.delete(FONT);
     card.put("READER/FONTS/Family/Other.otf", OTF);
@@ -421,9 +424,11 @@ fn files_of_a_family_that_is_gone_are_deleted() {
     glass(&mut device);
     device.sleep();
     let after = saved_files(&card);
-    assert_eq!(after.len(), 3, "{after:?}");
+    assert_eq!(after.len(), 2 + not_ours.len(), "{after:?}");
     assert!(before.iter().all(|file| !after.contains(file)), "{after:?}");
-    assert!(after.contains(&"NOTES.TXT".to_string()));
+    assert!(not_ours
+        .iter()
+        .all(|name| after.contains(&name.to_string())));
 }
 
 #[test]
