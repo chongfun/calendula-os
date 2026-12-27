@@ -29,7 +29,10 @@ const WRITE_CHUNK_WORDS: usize = WRITE_CHUNK_BYTES / 4;
 
 type S3Flash = Flash<'static, Blocking>;
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Variants and payloads are logged via Debug on failure paths."
+)]
 #[derive(Debug)]
 pub enum UpdateError {
     NoTrigger,

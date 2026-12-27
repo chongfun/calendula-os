@@ -1,7 +1,6 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
-#![allow(clippy::manual_div_ceil)] // False positive inside esp_hal::dma_buffers!.
 #![deny(clippy::large_stack_arrays)]
 #![deny(clippy::large_types_passed_by_value)]
 
@@ -596,6 +595,7 @@ fn main() -> ! {
     // write-only - so it stays at chunk size; every byte saved in .bss
     // is main-stack headroom now (see build.rs).
     const _: () = assert!(display::BAND_BYTES <= 8000);
+    #[allow(clippy::manual_div_ceil)] // False positive inside esp_hal::dma_buffers!.
     let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
         esp_hal::dma_buffers!(sd_session::SD_SPI_CHUNK_BYTES, 8000);
     let dma_rx = esp_hal::dma::DmaRxBuf::new(rx_descriptors, rx_buffer).unwrap();

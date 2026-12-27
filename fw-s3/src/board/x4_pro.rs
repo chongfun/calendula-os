@@ -169,7 +169,6 @@ const fn frontlight_duties(brightness_pct: u8, warmth_pct: u8) -> (u16, u16) {
 /// must stay HIGH to keep the controller in deep sleep; the active-low
 /// `SDMMC_POWER_PIN` (`5`) and `TOUCH_POWER_PIN` (`2`) must stay HIGH so both
 /// switchable rails stay powered off across deep sleep.
-#[allow(dead_code)]
 pub const SLEEP_PAD_SPECS: [PadHoldSpec; 3] = [
     PadHoldSpec::epd_reset(EPD_RST_PIN, false, HoldCapability::RetainedInDeepSleep),
     PadHoldSpec::rail_enable(

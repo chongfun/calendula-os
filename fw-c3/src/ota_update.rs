@@ -72,9 +72,10 @@ const OTA_COUNT: u32 = 2;
 
 const SECTOR: usize = 4096;
 
-// Variants (and their payloads) exist to be logged over serial on the failure
-// path; dead-code analysis ignores the derived Debug use, hence the allow.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Variants and payloads are logged via Debug on failure paths."
+)]
 #[derive(Debug)]
 pub enum UpdateError {
     /// No trigger file present — the normal case, not really an error.

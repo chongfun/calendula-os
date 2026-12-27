@@ -1356,7 +1356,7 @@ fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Media, framebuffer, request, store, fonts, scratch loan, image toggle, and hit map; fires in every S3 build.
 fn render_reader_from_card(
     media: &mut BoardMedia,
     fb: &mut Framebuffer,

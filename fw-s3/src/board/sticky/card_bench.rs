@@ -38,7 +38,7 @@ pub fn selected() -> bool {
     option_env!("BENCH_SCENARIO") == Some("storage-cache")
 }
 
-#[allow(dead_code)] // The fields are only read by the derived `Debug`.
+#[expect(dead_code, reason = "The fields are only read by the derived Debug.")]
 #[derive(Debug)]
 enum Failure {
     Session(SessionError),

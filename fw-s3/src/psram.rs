@@ -13,8 +13,6 @@
 //! crash, find no chip or fail their check, keep PSRAM off until the battery
 //! runs down. Callers must work without it.
 
-#![allow(unsafe_code)] // ROM flash calls and the mapped PSRAM region.
-
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
@@ -32,6 +30,7 @@ use portable_atomic::AtomicU32;
 /// [`COUNT_TAG`] plus the starts in a row that did not finish. Counted before
 /// PSRAM starts and cleared once it checks out, so it survives the reset a bad
 /// start ends in.
+#[allow(unsafe_code)] // #[ram] expands to the unsafe link_section attribute.
 #[ram(unstable(rtc_fast, persistent))]
 static UNFINISHED_STARTS: AtomicU32 = AtomicU32::new(0);
 
@@ -121,6 +120,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
         esp_println::println!("s3-psram: no chip answered, restarting");
         esp_hal::system::software_reset();
     }
+    #[allow(unsafe_code)] // Wraps the mapped PSRAM region returned by esp-hal.
     // SAFETY: esp-hal maps `bytes` at `base` once, for the life of the program,
     // and this function is the only one that hands it out. Any bytes are valid
     // `u8`s.
@@ -150,6 +150,7 @@ pub fn start(psram: PSRAM<'static>, timer: TIMG1<'static>) -> Option<&'static mu
 
 /// Two planes from the start of `memory` for the gray pixels of the frame being
 /// drawn and of the frame on the glass, and the memory after them.
+#[allow(unsafe_code)] // Aligns raw PSRAM slice to MaybeUninit<Framebuffer> slots.
 pub fn gray_planes(memory: &'static mut [u8]) -> Option<GrayPlanes> {
     const BYTES: usize = 2 * size_of::<Framebuffer>() + align_of::<Framebuffer>();
     let (planes, rest) = memory.split_at_mut_checked(BYTES)?;
@@ -163,6 +164,7 @@ pub fn gray_planes(memory: &'static mut [u8]) -> Option<GrayPlanes> {
 }
 
 /// The flash chip's JEDEC ID, or 0 when the driver does not know it.
+#[allow(unsafe_code)] // Steals FLASH peripheral once at boot to query JEDEC ID.
 fn flash_chip_id() -> u32 {
     // SAFETY: this runs at boot on the only started core, before anything else
     // holds a flash handle, and it only reads an ID the ROM cached.
@@ -170,6 +172,7 @@ fn flash_chip_id() -> u32 {
     Flash::new(flash, FlashConfig::default()).map_or(0, |flash| flash.chip_info().chip_id)
 }
 
+#[allow(unsafe_code)] // Calls RAM-resident read_flash_register with interrupts off.
 fn read_flash_status(quad: QuadEnable) -> Option<u32> {
     let mut status = 0;
     let result = critical_section::with(|_| {
@@ -184,6 +187,7 @@ fn read_flash_status(quad: QuadEnable) -> Option<u32> {
 ///
 /// # Safety
 /// Nothing may run from flash meanwhile, on either core.
+#[allow(unsafe_code)] // Suspends flash caches via ROM calls while reading status register.
 #[ram]
 unsafe fn read_flash_register(status: &mut u32, command: u8) -> i32 {
     unsafe extern "C" {
@@ -207,6 +211,7 @@ unsafe fn read_flash_register(status: &mut u32, command: u8) -> i32 {
 
 /// Write the data cache back and empty it, so the next reads come from the
 /// chips.
+#[allow(unsafe_code)] // Calls ROM cache writeback/invalidate functions from RAM.
 #[ram]
 fn empty_data_cache() {
     unsafe extern "C" {
@@ -222,6 +227,7 @@ fn empty_data_cache() {
 }
 
 /// Hash the largest built-in font, about 64 KB of flash.
+#[allow(unsafe_code)] // Reinterprets font bytes as u32 words for volatile reads.
 fn flash_hash() -> u32 {
     // SAFETY: every bit pattern is a valid `u32`.
     let (_, words, _) = unsafe { MERRIWEATHER_26_BOLD_BITMAP.align_to::<u32>() };
@@ -237,6 +243,7 @@ fn flash_hash() -> u32 {
 /// power of two, which a stuck address line would fold together, and
 /// [`CHECK_BYTES`] of mixed bits. Leaves the data cache without the flash that
 /// was in it before.
+#[allow(unsafe_code)] // Volatile pointer accesses to verify mapped PSRAM words.
 fn holds_data(memory: &mut [u8]) -> bool {
     let words = memory.len() / 4;
     let base = memory.as_mut_ptr().cast::<u32>();

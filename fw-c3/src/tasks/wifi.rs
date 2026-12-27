@@ -393,7 +393,6 @@ impl wifi_server::ExtraUploadRoutes for PowercutRoutes {
 /// (joined via the QR the Wireless screen renders from it), captive
 /// DHCP + DNS, and the credential form on port 80. Never returns; the
 /// session ends with the reset that `SyncCommand::Exit` triggers.
-#[allow(clippy::too_many_arguments)]
 async fn run_portal(
     spawner: Spawner,
     controller: &mut WifiController<'static>,
