@@ -583,6 +583,8 @@ impl TouchPollController {
         let hold_bounds = self.active_map.hold_target_at(mapped);
         self.recognizer
             .set_edge_slide_enabled(self.active_map.edge_slide_enabled);
+        self.recognizer
+            .set_light_tracks(self.active_map.light_tracks());
         let ev = self.recognizer.down(
             mapped,
             now_ms,
@@ -2872,6 +2874,154 @@ mod tests {
             ),
             TouchPollOutcome::NONE
         );
+    }
+
+    /// A hub map with a dismiss swipe, an outside tap and both light tracks.
+    /// Each rule runs from x 100 to x 379.
+    fn hub_light_map() -> HitMap {
+        use app_core::touch::{Rect, SwipePolicy, TouchModal};
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            DisplayOrientation::PortraitButtonsLeft,
+            AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        map.push_light_track(false, Rect::new(88, 600, 304, 64));
+        map.push_light_track(true, Rect::new(88, 664, 304, 64));
+        map.set_swipe(SwipePolicy::READING_HUB);
+        map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
+        map
+    }
+
+    #[test]
+    fn a_hub_track_contact_is_a_light_slide_and_never_an_action() {
+        use app_core::touch::EdgeSide;
+
+        let mut store = TouchFrameStore::new();
+        store.publish(&hub_light_map());
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        let sample = |ctrl: &mut TouchPollController,
+                      store: &TouchFrameStore,
+                      point: Option<(u16, u16)>,
+                      now_ms: u32,
+                      meta: PublishedFrameMeta| {
+            ctrl.on_sample(
+                point.map(|(x, y)| TouchPoint::new(x, y)),
+                now_ms,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+        };
+        let slide = |id: u32, side, total_dy, kind| {
+            Some(EdgeSlideEvent {
+                contact: ContactIdentity {
+                    id,
+                    frame_epoch: meta.epoch,
+                },
+                side,
+                total_dy,
+                kind,
+            })
+        };
+
+        // 1. A drag: the light follows from the first move past the tap
+        // drift, and no page turn or dismiss comes of the sideways motion.
+        let down = sample(&mut ctrl, &store, Some((170, 632)), 100, meta);
+        assert_eq!((down.action, down.edge_slide), (None, None));
+        let start = sample(&mut ctrl, &store, Some((240, 632)), 120, meta);
+        assert_eq!(
+            start.edge_slide,
+            slide(1, EdgeSide::BrightnessTrack, 502, EdgeSlideKind::Start)
+        );
+        assert_eq!(start.action, None);
+        let update = sample(&mut ctrl, &store, Some((310, 500)), 140, meta);
+        assert_eq!(
+            update.edge_slide,
+            slide(1, EdgeSide::BrightnessTrack, 753, EdgeSlideKind::Update)
+        );
+        let up = sample(&mut ctrl, &store, None, 160, meta);
+        assert_eq!(
+            up.edge_slide,
+            slide(
+                1,
+                EdgeSide::BrightnessTrack,
+                753,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released)
+            )
+        );
+        assert_eq!(up.action, None);
+        assert_eq!(up.activity_view, Some(AppView::Reading));
+
+        // 2. A tap is one released end at the tapped position.
+        let _ = sample(&mut ctrl, &store, Some((310, 696)), 200, meta);
+        let tap = sample(&mut ctrl, &store, None, 240, meta);
+        assert_eq!(
+            tap.edge_slide,
+            slide(
+                2,
+                EdgeSide::WarmthTrack,
+                753,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released)
+            )
+        );
+        assert_eq!(tap.action, None);
+
+        // 3. A straight pull down from a track is not the dismiss swipe.
+        let _ = sample(&mut ctrl, &store, Some((240, 632)), 300, meta);
+        let _ = sample(&mut ctrl, &store, Some((244, 780)), 320, meta);
+        let pulled = sample(&mut ctrl, &store, None, 340, meta);
+        assert_eq!((pulled.action, pulled.edge_slide), (None, None));
+
+        // 4. A frame change under the finger ends the drag as canceled, and
+        // the finger does nothing more until it lifts.
+        let _ = sample(&mut ctrl, &store, Some((170, 632)), 400, meta);
+        let _ = sample(&mut ctrl, &store, Some((240, 632)), 420, meta);
+        store.publish(&hub_light_map());
+        let redrawn = store.meta();
+        let fenced = sample(&mut ctrl, &store, Some((310, 632)), 440, redrawn);
+        assert_eq!(
+            fenced.edge_slide,
+            slide(
+                4,
+                EdgeSide::BrightnessTrack,
+                502,
+                EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled))
+            )
+        );
+        assert!(ctrl.is_stale());
+        let held = sample(&mut ctrl, &store, Some((370, 632)), 460, redrawn);
+        assert_eq!((held.action, held.edge_slide), (None, None));
+        let lifted = sample(&mut ctrl, &store, None, 480, redrawn);
+        assert_eq!((lifted.action, lifted.edge_slide), (None, None));
+
+        // 5. Power or Home during a drag ends it at the last position.
+        let _ = sample(&mut ctrl, &store, Some((170, 696)), 500, redrawn);
+        let _ = sample(&mut ctrl, &store, Some((240, 696)), 520, redrawn);
+        let canceled = ctrl.cancel_for_physical_input(true, 540);
+        assert!(matches!(
+            canceled,
+            Some(EdgeSlideEvent {
+                side: EdgeSide::WarmthTrack,
+                total_dy: 502,
+                kind: EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+                ..
+            })
+        ));
+
+        // 6. The same contact on a frame without tracks swipes as before.
+        let _ = sample(&mut ctrl, &store, None, 560, redrawn);
+        store.publish(&edge_slide_reading_map(
+            DisplayOrientation::PortraitButtonsLeft,
+        ));
+        let page = store.meta();
+        let _ = sample(&mut ctrl, &store, Some((170, 632)), 600, page);
+        let _ = sample(&mut ctrl, &store, Some((310, 632)), 620, page);
+        let swiped = sample(&mut ctrl, &store, None, 640, page);
+        assert_eq!(swiped.edge_slide, None);
+        assert!(matches!(swiped.action, Some((UiAction::PagePrev, _))));
     }
 
     #[test]

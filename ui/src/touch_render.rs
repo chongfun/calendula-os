@@ -3196,11 +3196,6 @@ fn paired_button_rects(layout: TouchLayout, y: i16) -> (Rect, Rect) {
 // 6. Reading Surface & Imprint Reader Hub
 // ------------------------------------------------------------------
 
-const LIGHT_HINT_FULL: &str =
-    "While reading, slide along the left edge for brightness or the right edge for warmth.";
-const LIGHT_HINT_LINE_1: &str = "While reading, slide along the left edge for brightness";
-const LIGHT_HINT_LINE_2: &str = "or the right edge for warmth.";
-
 const fn reading_page_supports_light_slides(
     request: RenderRequest,
     hub: &ReadingHubModel<'_>,
@@ -3210,6 +3205,54 @@ const fn reading_page_supports_light_slides(
         && request.frontlight_available
         && !hub.place_pending
         && request.touch_reading_hub.reading_surface_usable()
+}
+
+/// Whether the hub draws its brightness and warmth rows. The reducer's
+/// `touch_hub_light_eligible` is the same rule for the state.
+const fn hub_shows_light_rows(request: RenderRequest) -> bool {
+    matches!(request.input_model, app_core::UiInputModel::TouchFirst)
+        && matches!(request.view, AppView::Reading)
+        && request.frontlight_available
+}
+
+/// One light row of the hub: minus, a track to drag, and plus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HubLightRow {
+    band: Rect,
+    minus: Rect,
+    plus: Rect,
+    /// The touch bounds of the track. Its rule is drawn inside them.
+    track: Rect,
+}
+
+impl HubLightRow {
+    const fn in_band(band: Rect) -> Self {
+        let end_w = if band.w >= ReadingHubLayout::LIGHT_END_W * 3 {
+            ReadingHubLayout::LIGHT_END_W
+        } else {
+            band.w / 3
+        };
+        Self {
+            band,
+            minus: Rect::new(band.x, band.y, end_w, band.h),
+            plus: Rect::new(band.x + band.w - end_w, band.y, end_w, band.h),
+            track: Rect::new(band.x + end_w, band.y, band.w - end_w * 2, band.h),
+        }
+    }
+
+    /// The x of the rule's first pixel and its width, where the touch
+    /// recognizer reads positions from.
+    const fn rule(&self) -> (i16, i16) {
+        let inset = app_core::touch::LIGHT_TRACK_INSET_PX;
+        if self.track.w > inset * 2 {
+            (
+                (self.track.x + inset) as i16,
+                (self.track.w - inset * 2) as i16,
+            )
+        } else {
+            (self.track.x as i16, self.track.w as i16)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3222,7 +3265,8 @@ struct ReadingHubLayout {
     prev_chapter: Rect,
     next_chapter: Rect,
     actions: [Rect; 4],
-    hint_band: Option<Rect>,
+    /// The light section, then its brightness and warmth rows.
+    light: Option<(Rect, [HubLightRow; 2])>,
 }
 
 impl ReadingHubLayout {
@@ -3230,11 +3274,11 @@ impl ReadingHubLayout {
     const CHAPTER_H: u16 = 56;
     const ACTION_H_PORTRAIT: u16 = 60;
     const ACTION_H_LANDSCAPE: u16 = 56;
-    const HINT_H_PORTRAIT: u16 = 64;
-    const HINT_H_LANDSCAPE: u16 = 40;
+    const LIGHT_ROW_H: u16 = 56;
+    const LIGHT_END_W: u16 = 64;
     const CLOSE_W: u16 = 96;
 
-    const fn for_frame(fw: u16, fh: u16, show_light_hint: bool) -> Self {
+    const fn for_frame(fw: u16, fh: u16, show_light_rows: bool) -> Self {
         let portrait = fw < fh;
         let card_w = if portrait {
             let avail = fw.saturating_sub(32);
@@ -3259,16 +3303,15 @@ impl ReadingHubLayout {
             Self::ACTION_H_LANDSCAPE
         };
         let actions_h: u16 = if portrait { action_h * 2 } else { action_h };
-        let hint_h: u16 = if show_light_hint {
-            if portrait {
-                Self::HINT_H_PORTRAIT
-            } else {
-                Self::HINT_H_LANDSCAPE
-            }
-        } else {
+        // Portrait stacks the two rows, and landscape sets them side by side.
+        let light_h: u16 = if !show_light_rows {
             0
+        } else if portrait {
+            Self::LIGHT_ROW_H * 2
+        } else {
+            Self::LIGHT_ROW_H
         };
-        let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h + hint_h;
+        let card_h = Self::HEADER_H + progress_h + Self::CHAPTER_H + actions_h + light_h;
         let bottom_margin: u16 = if portrait { 28 } else { 16 };
         let top = fh.saturating_sub(bottom_margin + card_h);
 
@@ -3315,8 +3358,27 @@ impl ReadingHubLayout {
                 Rect::new(c3, actions_top, c4 - c3, action_h),
             ]
         };
-        let hint_band = if show_light_hint {
-            Some(Rect::new(x0, actions_top + actions_h, card_w, hint_h))
+        let light = if show_light_rows {
+            let light_top = actions_top + actions_h;
+            let section = Rect::new(x0, light_top, card_w, light_h);
+            let (brightness, warmth) = if portrait {
+                (
+                    Rect::new(x0, light_top, card_w, Self::LIGHT_ROW_H),
+                    Rect::new(x0, light_top + Self::LIGHT_ROW_H, card_w, Self::LIGHT_ROW_H),
+                )
+            } else {
+                (
+                    Rect::new(x0, light_top, half_w, Self::LIGHT_ROW_H),
+                    Rect::new(x0 + half_w, light_top, card_w - half_w, Self::LIGHT_ROW_H),
+                )
+            };
+            Some((
+                section,
+                [
+                    HubLightRow::in_band(brightness),
+                    HubLightRow::in_band(warmth),
+                ],
+            ))
         } else {
             None
         };
@@ -3330,9 +3392,88 @@ impl ReadingHubLayout {
             prev_chapter,
             next_chapter,
             actions,
-            hint_band,
+            light,
         }
     }
+}
+
+/// The height of the knob that marks a light track's value.
+const LIGHT_KNOB_H: i16 = 17;
+/// The width of that knob.
+const LIGHT_KNOB_W: i16 = 5;
+
+/// The length of each stroke of a hub light row's minus and plus.
+const LIGHT_SIGN_LEN: u16 = 15;
+
+/// Draw a minus or plus of a hub light row, dimmed at the end of its track.
+fn draw_hub_light_end(fb: &mut Framebuffer, rect: Rect, plus: bool, enabled: bool) {
+    let cx = rect.x + rect.w / 2;
+    let cy = rect.y + rect.h / 2;
+    let half = LIGHT_SIGN_LEN / 2;
+    let sign = Rect::new(
+        cx.saturating_sub(half),
+        cy.saturating_sub(half),
+        LIGHT_SIGN_LEN,
+        LIGHT_SIGN_LEN,
+    );
+    fill_rect(fb, Rect::new(sign.x, cy - 1, LIGHT_SIGN_LEN, 2), false);
+    if plus {
+        fill_rect(fb, Rect::new(cx - 1, sign.y, 2, LIGHT_SIGN_LEN), false);
+    }
+    if !enabled {
+        mute_rect(fb, sign);
+    }
+}
+
+/// Draw one light row: its name and value over a rule, with a knob at the
+/// value and a fill up to it.
+fn draw_hub_light_row(
+    fb: &mut Framebuffer,
+    row: &HubLightRow,
+    name: &str,
+    value_label: &str,
+    level: u8,
+) {
+    let small = literata_small(FontStyle::Regular);
+    let (rule_x, rule_w) = row.rule();
+    let top = row.band.y as i16;
+    let text_y = top + 23;
+    ls_caps(fb, small, name, rule_x, text_y, 2);
+    let value_w = measure_text(small, value_label) as i16;
+    draw_text(
+        fb,
+        small,
+        value_label,
+        rule_x + rule_w - value_w,
+        text_y,
+        false,
+    );
+
+    let rule_y = top + 40;
+    hline(fb, rule_x, rule_y, rule_w);
+    let permille = i32::from(app_core::touch::light_level_permille(level));
+    let knob_x = rule_x + ((i32::from(rule_w - 1) * permille) / 1000) as i16;
+    let fill_w = knob_x - rule_x;
+    if fill_w > 0 {
+        fill_rect(
+            fb,
+            Rect::new(rule_x as u16, (rule_y - 1) as u16, fill_w as u16, 3),
+            false,
+        );
+    }
+    fill_rect(
+        fb,
+        Rect::new(
+            (knob_x - LIGHT_KNOB_W / 2).max(row.track.x as i16) as u16,
+            (rule_y - LIGHT_KNOB_H / 2) as u16,
+            LIGHT_KNOB_W as u16,
+            LIGHT_KNOB_H as u16,
+        ),
+        false,
+    );
+
+    draw_hub_light_end(fb, row.minus, false, level > 0);
+    draw_hub_light_end(fb, row.plus, true, level < 100);
 }
 
 fn mute_rect(fb: &mut Framebuffer, rect: Rect) {
@@ -3441,11 +3582,10 @@ pub(crate) fn render_reading_hub(
     if !request.reading_overlay.is_touch_hub() {
         return;
     }
-    let show_light_hint = reading_page_supports_light_slides(request, hub);
     let layout = ReadingHubLayout::for_frame(
         fb.frame_width() as u16,
         fb.frame_height() as u16,
-        show_light_hint,
+        hub_shows_light_rows(request),
     );
     let card = layout.card;
     let x0 = card.x as i16;
@@ -3660,23 +3800,35 @@ pub(crate) fn render_reading_hub(
         }
     }
 
-    if let Some(hint_band) = layout.hint_band {
-        hline(fb, x0 + 16, hint_band.y as i16, w - 32);
-        let cx = x0 + w / 2;
-        let line1_y = hint_band.y as i16 + 25;
-        if measure_text(italic, LIGHT_HINT_FULL) as i16 <= inner_w {
-            draw_text_centered(fb, italic, LIGHT_HINT_FULL, cx, line1_y);
-        } else if measure_text(italic, LIGHT_HINT_LINE_1) as i16 <= inner_w
-            && measure_text(italic, LIGHT_HINT_LINE_2) as i16 <= inner_w
-        {
-            draw_text_centered(fb, italic, LIGHT_HINT_LINE_1, cx, line1_y);
-            draw_text_centered(fb, italic, LIGHT_HINT_LINE_2, cx, line1_y + 24);
+    // 5. Brightness and warmth: minus, a track to drag, and plus.
+    if let Some((section, [brightness, warmth])) = layout.light {
+        hline(fb, x0 + 16, section.y as i16, w - 32);
+        if layout.portrait {
+            hline(fb, x0 + 16, warmth.band.y as i16, w - 32);
         } else {
-            let (lines, count, _) = wrap_title_lines(italic, LIGHT_HINT_FULL, inner_w as u16, 2);
-            for (idx, line) in lines.iter().take(count).enumerate() {
-                draw_text_centered(fb, italic, line, cx, line1_y + (idx as i16) * 24);
-            }
+            fill_rect(
+                fb,
+                Rect::new(warmth.band.x, section.y + 12, 1, section.h - 24),
+                false,
+            );
         }
+        let mut buf = [0u8; 8];
+        let level = request.frontlight_brightness.min(100);
+        draw_hub_light_row(
+            fb,
+            &brightness,
+            "brightness",
+            frontlight_brightness_label(level, &mut buf),
+            level,
+        );
+        let level = request.frontlight_warmth.min(100);
+        draw_hub_light_row(
+            fb,
+            &warmth,
+            "warmth",
+            frontlight_warmth_label(level, &mut buf),
+            level,
+        );
     }
 }
 
@@ -4029,8 +4181,7 @@ pub(crate) fn populate_reading_hit_map(
     let fh = layout.frame_height as u16;
 
     if request.reading_overlay.is_touch_hub() {
-        let show_light_hint = reading_page_supports_light_slides(request, hub);
-        let hub_layout = ReadingHubLayout::for_frame(fw, fh, show_light_hint);
+        let hub_layout = ReadingHubLayout::for_frame(fw, fh, hub_shows_light_rows(request));
         hit_map.reset(
             request.orientation,
             AppView::Reading,
@@ -4069,8 +4220,24 @@ pub(crate) fn populate_reading_hit_map(
             HitTarget::swallow(hub_layout.actions[2])
         });
         hit_map.push(HitTarget::tap_only(hub_layout.actions[3], UiAction::Home));
-        if let Some(hint_band) = hub_layout.hint_band {
-            hit_map.push_inert(hint_band);
+        // The ends and the track of each row tile the light section, so no
+        // tap inside it falls through to the dismiss.
+        if let Some((_, rows)) = hub_layout.light {
+            let levels = [request.frontlight_brightness, request.frontlight_warmth];
+            for (idx, row) in rows.iter().enumerate() {
+                let warmth = idx == 1;
+                let level = levels[idx].min(100);
+                for (bounds, up, live) in
+                    [(row.minus, false, level > 0), (row.plus, true, level < 100)]
+                {
+                    hit_map.push(if live {
+                        HitTarget::tap_only(bounds, UiAction::StepFrontlight { warmth, up })
+                    } else {
+                        HitTarget::swallow(bounds)
+                    });
+                }
+                hit_map.push_light_track(warmth, row.track);
+            }
         }
 
         hit_map.set_outside_tap(Some(UiAction::DismissReadingOverlay));
@@ -5830,7 +5997,7 @@ mod tests {
             let hub_layout = ReadingHubLayout::for_frame(
                 map.frame_width,
                 map.frame_height,
-                super::reading_page_supports_light_slides(req_first, &first_hub),
+                super::hub_shows_light_rows(req_first),
             );
             let aa_pt = TouchPoint::new(
                 hub_layout.actions[2].x + hub_layout.actions[2].w / 2,
@@ -6590,8 +6757,10 @@ mod tests {
     }
 
     #[test]
-    fn touch_hub_frontlight_edge_hint_gating_layout_and_inertness() {
-        use app_core::touch::{ContactIdentity, GestureEvent, SwipeDirection};
+    fn touch_hub_light_rows_gating_layout_and_targets() {
+        use app_core::touch::{
+            ContactIdentity, EdgeSide, GestureEvent, LightTracks, SwipeDirection,
+        };
 
         let mut fb = Framebuffer::new();
         let mut fb_no_light = Framebuffer::new();
@@ -6607,7 +6776,8 @@ mod tests {
             for (long_titles, place_pending) in [(false, false), (true, false), (true, true)] {
                 let mut base = app_core::ReaderState::boot()
                     .with_input_model(UiInputModel::TouchFirst)
-                    .with_frontlight_available(true);
+                    .with_frontlight_available(true)
+                    .set_frontlight(25, 50);
                 base.book_id = app_core::FIRST_SD_BOOK_ID;
                 base.active_book_epoch = Some(base.catalog_epoch);
                 base.sd_page_count = 40;
@@ -6686,24 +6856,27 @@ mod tests {
                 assert_map_invariants(&map_no_light, "TouchHub light off");
                 assert_eq!(map_no_light.len(), 9);
                 assert!(!map_no_light.edge_slide_enabled);
+                assert_eq!(map_no_light.light_tracks(), LightTracks::NONE);
 
                 let layout_no_light =
                     ReadingHubLayout::for_frame(map.frame_width, map.frame_height, false);
-                assert!(layout_no_light.hint_band.is_none());
+                assert!(layout_no_light.light.is_none());
 
-                if place_pending {
-                    assert_eq!(map.len(), 9);
-                    assert_eq!(map.targets(), map_no_light.targets());
-                    continue;
-                }
-
-                // Light-capable settled page shows the hint as target 10.
-                assert_eq!(map.len(), 10);
+                // The light does not depend on the book, so a pending place
+                // keeps the rows: two ends and a track each.
+                assert_eq!(map.len(), 15);
                 let layout_light =
                     ReadingHubLayout::for_frame(map.frame_width, map.frame_height, true);
-                let hint_band = layout_light.hint_band.expect("hint band present");
+                let (section, rows) = layout_light.light.expect("light rows present");
+                assert_eq!(
+                    map.light_tracks(),
+                    LightTracks {
+                        brightness: rows[0].track,
+                        warmth: rows[1].track,
+                    }
+                );
 
-                // All 9 existing targets preserve exact widths & heights, and progress_band keeps its height.
+                // The nine targets above the rows keep their sizes.
                 assert_eq!(
                     layout_light.progress_band.h,
                     layout_no_light.progress_band.h
@@ -6719,77 +6892,102 @@ mod tests {
                     assert_eq!(a.bounds.h, b.bounds.h);
                 }
 
-                // Hint text draws ink cleanly inside hint_band without touching the top rule or bottom 2px border.
-                let rule_y = hint_band.y as usize;
+                // The rows draw inside the section and stay clear of the
+                // card's bottom border.
                 let border_y0 = (layout_light.card.y + layout_light.card.h - 2) as usize;
                 let x_min = (layout_light.card.x + 2) as usize;
                 let x_max = (layout_light.card.x + layout_light.card.w - 2) as usize;
-                let hint_ink = ((rule_y + 2)..(border_y0 - 1))
-                    .any(|y| (x_min..x_max).any(|x| !fb.pixel(x, y)));
-                assert!(
-                    hint_ink,
-                    "{orientation:?}: expected hint ink inside {hint_band:?}"
+                assert_eq!(
+                    section.y + section.h,
+                    layout_light.card.y + layout_light.card.h
                 );
-                // Clear margin above bottom card border (at least 2px white above the 2px black border).
+                // The ends and the track tile each row, and the rows tile the section.
+                let tiled: u32 = rows
+                    .iter()
+                    .flat_map(|row| [row.minus, row.track, row.plus])
+                    .map(|rect| u32::from(rect.w) * u32::from(rect.h))
+                    .sum();
+                assert_eq!(tiled, u32::from(section.w) * u32::from(section.h));
+                assert!(
+                    ((section.y as usize + 2)..(border_y0 - 1))
+                        .any(|y| (x_min..x_max).any(|x| !fb.pixel(x, y))),
+                    "{orientation:?}: expected light rows inside {section:?}"
+                );
                 assert!(
                     ((border_y0 - 2)..border_y0).all(|y| (x_min..x_max).all(|x| fb.pixel(x, y))),
-                    "{orientation:?}: hint ink came too close to bottom card border"
+                    "{orientation:?}: a light row came too close to the card border"
                 );
-                // Hint fits cleanly within inner_w on 1 line (landscape) or 2 lines (portrait).
-                let inner_w = layout_light.card.w as i16 - 40;
-                let italic = literata_small(FontStyle::Italic);
-                if layout_light.portrait {
-                    assert!(measure_text(italic, super::LIGHT_HINT_LINE_1) as i16 <= inner_w);
-                    assert!(measure_text(italic, super::LIGHT_HINT_LINE_2) as i16 <= inner_w);
-                } else {
-                    assert!(measure_text(italic, super::LIGHT_HINT_FULL) as i16 <= inner_w);
-                }
 
-                // Hint band is completely inert to taps, holds, and swipes in all 4 directions
-                // across left edge, center, and right edge.
-                for px in [
-                    hint_band.x + 12,
-                    hint_band.x + hint_band.w / 2,
-                    hint_band.x + hint_band.w - 12,
-                ] {
-                    let pt = TouchPoint::new(px, hint_band.y + hint_band.h / 2);
-                    assert!(map.swallows_swipe_at(pt));
-                    assert_eq!(
+                for (idx, row) in rows.iter().enumerate() {
+                    let warmth = idx == 1;
+                    // Every control is at least a 56 px target.
+                    for rect in [row.minus, row.plus, row.track] {
+                        assert!(rect.w >= 56 && rect.h >= 56, "{orientation:?}: {rect:?}");
+                    }
+                    let center =
+                        |rect: Rect| TouchPoint::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
+                    let tap = |pt: TouchPoint| {
                         map.route_gesture(GestureEvent::Tap {
                             contact,
                             start: pt,
                             end: pt,
-                        }),
-                        None
+                        })
+                    };
+                    // The state is at 25 and 50, so neither row is at an end.
+                    assert_eq!(
+                        tap(center(row.minus)),
+                        Some(UiAction::StepFrontlight { warmth, up: false })
                     );
                     assert_eq!(
-                        map.route_gesture(GestureEvent::LongPress {
-                            contact,
-                            start: pt,
-                            current: pt,
-                        }),
-                        None
+                        tap(center(row.plus)),
+                        Some(UiAction::StepFrontlight { warmth, up: true })
                     );
-                    for dir in [
-                        SwipeDirection::Up,
-                        SwipeDirection::Down,
-                        SwipeDirection::Left,
-                        SwipeDirection::Right,
+
+                    // The track gives no action of its own. The recognizer
+                    // reads a contact there as a slide, and no swipe starts.
+                    for px in [
+                        row.track.x,
+                        row.track.x + row.track.w / 2,
+                        row.track.x + row.track.w - 1,
                     ] {
+                        let pt = TouchPoint::new(px, row.track.y + row.track.h / 2);
+                        let expected = if warmth {
+                            EdgeSide::WarmthTrack
+                        } else {
+                            EdgeSide::BrightnessTrack
+                        };
+                        assert_eq!(map.light_tracks().at(pt), Some((expected, row.track)));
+                        assert!(map.swallows_swipe_at(pt));
+                        assert_eq!(tap(pt), None);
                         assert_eq!(
-                            map.route_gesture(GestureEvent::Swipe {
+                            map.route_gesture(GestureEvent::LongPress {
                                 contact,
-                                direction: dir,
                                 start: pt,
-                                end: pt,
+                                current: pt,
                             }),
                             None
                         );
+                        for dir in [
+                            SwipeDirection::Up,
+                            SwipeDirection::Down,
+                            SwipeDirection::Left,
+                            SwipeDirection::Right,
+                        ] {
+                            assert_eq!(
+                                map.route_gesture(GestureEvent::Swipe {
+                                    contact,
+                                    direction: dir,
+                                    start: pt,
+                                    end: pt,
+                                }),
+                                None
+                            );
+                        }
                     }
                 }
             }
 
-            // Unusable reading surface suppresses hint even when frontlight_available == true.
+            // A book that cannot be read still leaves the light to set.
             let mut unusable = app_core::ReaderState::boot()
                 .with_input_model(UiInputModel::TouchFirst)
                 .with_frontlight_available(true);
@@ -6824,7 +7022,7 @@ mod tests {
                 &usable_hub,
                 &mut map,
             );
-            assert_eq!(map.len(), 9);
+            assert_eq!(map.len(), 15);
             assert!(!map.edge_slide_enabled);
         }
     }
@@ -7373,11 +7571,10 @@ mod tests {
             let plain = hub_frame(request, &ticked_hub(ChapterTicks::NONE));
             let ticked = hub_frame(request, &ticked_hub(ticks));
 
-            let hub = ticked_hub(ticks);
             let layout = ReadingHubLayout::for_frame(
                 plain.frame_width() as u16,
                 plain.frame_height() as u16,
-                reading_page_supports_light_slides(request, &hub),
+                hub_shows_light_rows(request),
             );
             let x = layout.card.x as usize + 20;
             let w = layout.card.w as usize - 40;

@@ -681,16 +681,30 @@ fn gesture_name(gesture: Option<GestureEvent>) -> &'static str {
         Some(GestureEvent::EdgeSlideStart { side, .. }) => match side {
             EdgeSide::Left => "edge-slide-start-left",
             EdgeSide::Right => "edge-slide-start-right",
+            EdgeSide::BrightnessTrack => "track-slide-start-brightness",
+            EdgeSide::WarmthTrack => "track-slide-start-warmth",
         },
         Some(GestureEvent::EdgeSlideUpdate { side, .. }) => match side {
             EdgeSide::Left => "edge-slide-update-left",
             EdgeSide::Right => "edge-slide-update-right",
+            EdgeSide::BrightnessTrack => "track-slide-update-brightness",
+            EdgeSide::WarmthTrack => "track-slide-update-warmth",
         },
         Some(GestureEvent::EdgeSlideEnd { side, reason, .. }) => match (side, reason) {
             (EdgeSide::Left, EdgeSlideEndReason::Released) => "edge-slide-end-left",
             (EdgeSide::Right, EdgeSlideEndReason::Released) => "edge-slide-end-right",
             (EdgeSide::Left, EdgeSlideEndReason::Canceled(_)) => "edge-slide-canceled-left",
             (EdgeSide::Right, EdgeSlideEndReason::Canceled(_)) => "edge-slide-canceled-right",
+            (EdgeSide::BrightnessTrack, EdgeSlideEndReason::Released) => {
+                "track-slide-end-brightness"
+            }
+            (EdgeSide::WarmthTrack, EdgeSlideEndReason::Released) => "track-slide-end-warmth",
+            (EdgeSide::BrightnessTrack, EdgeSlideEndReason::Canceled(_)) => {
+                "track-slide-canceled-brightness"
+            }
+            (EdgeSide::WarmthTrack, EdgeSlideEndReason::Canceled(_)) => {
+                "track-slide-canceled-warmth"
+            }
         },
         Some(GestureEvent::Canceled { reason, .. }) => match reason {
             CancelReason::Canceled => "canceled",
@@ -708,6 +722,8 @@ fn touch_phase_name(phase: RecognizerPhase) -> &'static str {
         RecognizerPhase::Tracking => "tracking",
         RecognizerPhase::Sliding(EdgeSide::Left) => "sliding-left",
         RecognizerPhase::Sliding(EdgeSide::Right) => "sliding-right",
+        RecognizerPhase::Sliding(EdgeSide::BrightnessTrack) => "sliding-brightness-track",
+        RecognizerPhase::Sliding(EdgeSide::WarmthTrack) => "sliding-warmth-track",
         RecognizerPhase::Consumed => "consumed",
         RecognizerPhase::Stale => "stale",
     }

@@ -97,11 +97,85 @@ pub enum SwipeDirection {
     Down,
 }
 
-/// Outer vertical edge strip claimed by an edge slide.
+/// The control a light slide started on. `Left` and `Right` are the outer
+/// edge strips of a bare page. The two tracks are the reader hub's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeSide {
     Left,
     Right,
+    BrightnessTrack,
+    WarmthTrack,
+}
+
+impl EdgeSide {
+    /// Whether the slide is on a hub track. A track reports where the finger
+    /// is along it, and an edge strip reports how far the finger has moved.
+    pub const fn is_track(self) -> bool {
+        matches!(self, Self::BrightnessTrack | Self::WarmthTrack)
+    }
+
+    /// Whether the slide sets warmth. The other controls set brightness.
+    pub const fn drives_warmth(self) -> bool {
+        matches!(self, Self::Right | Self::WarmthTrack)
+    }
+}
+
+/// How far a light track's rule sits inside each end of its touch bounds.
+/// A finger anywhere in that margin is on the end value.
+pub const LIGHT_TRACK_INSET_PX: u16 = 12;
+
+/// The touch bounds of the hub's two light tracks, in frame coordinates.
+/// An empty rectangle means that track is not drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightTracks {
+    pub brightness: Rect,
+    pub warmth: Rect,
+}
+
+impl LightTracks {
+    pub const NONE: Self = Self {
+        brightness: Rect::new(0, 0, 0, 0),
+        warmth: Rect::new(0, 0, 0, 0),
+    };
+
+    /// The track under `point`, if one is drawn there.
+    pub fn at(&self, point: TouchPoint) -> Option<(EdgeSide, Rect)> {
+        if self.brightness.contains(point.x, point.y) {
+            Some((EdgeSide::BrightnessTrack, self.brightness))
+        } else if self.warmth.contains(point.x, point.y) {
+            Some((EdgeSide::WarmthTrack, self.warmth))
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for LightTracks {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// Where `x` falls along a track's rule, from 0 at its left end to 1000 at
+/// its right. A point past either end reads as that end.
+pub const fn light_track_permille(bounds: Rect, x: u16) -> u16 {
+    let inset = if bounds.w > LIGHT_TRACK_INSET_PX * 2 {
+        LIGHT_TRACK_INSET_PX
+    } else {
+        0
+    };
+    let left = bounds.x + inset;
+    let span = bounds.w - inset * 2;
+    if span <= 1 || x <= left {
+        return 0;
+    }
+    let along = (x - left) as u32;
+    let last = (span - 1) as u32;
+    if along >= last {
+        1000
+    } else {
+        ((along * 1000 + last / 2) / last) as u16
+    }
 }
 
 /// Why an active contact was canceled without completing a tap, hold, or swipe.
@@ -157,6 +231,8 @@ pub enum GestureEvent {
         start: TouchPoint,
         end: TouchPoint,
     },
+    /// A light slide has been claimed. `total_dy` is the vertical travel
+    /// on an edge strip, and the position in permille on a hub track.
     EdgeSlideStart {
         contact: ContactIdentity,
         side: EdgeSide,
@@ -225,6 +301,20 @@ struct ActiveContact {
     hold_armed: bool,
     exceeded_tap_drift: bool,
     edge_side: Option<EdgeSide>,
+    /// The hub track the contact landed on. Such a contact sets the light
+    /// and is not read as a swipe or a hold.
+    light_track: Option<(EdgeSide, Rect)>,
+}
+
+impl ActiveContact {
+    /// What a slide on `side` reports at `point`: the position along a
+    /// track, or the vertical travel from the touch-down on an edge strip.
+    fn slide_travel(&self, side: EdgeSide, point: TouchPoint) -> i16 {
+        match self.light_track {
+            Some((track, bounds)) if track == side => light_track_permille(bounds, point.x) as i16,
+            _ => clamp_i16(i32::from(point.y) - i32::from(self.start.y)),
+        }
+    }
 }
 
 /// Single-contact gesture recognizer with stationary hold ticking, edge-slide
@@ -232,6 +322,7 @@ struct ActiveContact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchRecognizer {
     config: GestureConfig,
+    light_tracks: LightTracks,
     phase: RecognizerPhase,
     contact: Option<ActiveContact>,
     next_contact_id: u32,
@@ -247,6 +338,7 @@ impl TouchRecognizer {
     pub const fn new() -> Self {
         Self {
             config: GestureConfig::DEFAULT,
+            light_tracks: LightTracks::NONE,
             phase: RecognizerPhase::Idle,
             contact: None,
             next_contact_id: 0,
@@ -259,6 +351,7 @@ impl TouchRecognizer {
         }
         Ok(Self {
             config,
+            light_tracks: LightTracks::NONE,
             phase: RecognizerPhase::Idle,
             contact: None,
             next_contact_id: 0,
@@ -279,6 +372,12 @@ impl TouchRecognizer {
     /// contacts while preserving all other thresholds.
     pub fn set_edge_slide_enabled(&mut self, enabled: bool) {
         self.config.edge_slide_enabled = enabled;
+    }
+
+    /// Sets the light tracks drawn on the current surface, for the contacts
+    /// that follow. A contact already down keeps the track it landed on.
+    pub fn set_light_tracks(&mut self, tracks: LightTracks) {
+        self.light_tracks = tracks;
     }
 
     /// Disarms any armed long-press on the active contact without canceling
@@ -363,7 +462,9 @@ impl TouchRecognizer {
                 }
                 self.next_contact_id = id;
                 let config = self.config;
-                let hold_target = target_bounds.filter(|rect| rect.contains(point.x, point.y));
+                let light_track = self.light_tracks.at(point);
+                let hold_target = target_bounds
+                    .filter(|rect| light_track.is_none() && rect.contains(point.x, point.y));
                 let hold_armed = hold_target.is_some();
                 let edge_side = if config.edge_slide_enabled && config.edge_strip_px > 0 {
                     if point.x < config.edge_strip_px {
@@ -387,6 +488,7 @@ impl TouchRecognizer {
                     hold_armed,
                     exceeded_tap_drift: false,
                     edge_side,
+                    light_track,
                 });
                 self.phase = RecognizerPhase::Tracking;
                 None
@@ -435,8 +537,8 @@ impl TouchRecognizer {
         }
 
         if let Some(side) = side {
-            let delta_y = clamp_i16(i32::from(point.y) - i32::from(c.last.y));
-            let total_dy = clamp_i16(i32::from(point.y) - i32::from(c.start.y));
+            let total_dy = c.slide_travel(side, point);
+            let delta_y = total_dy.saturating_sub(c.slide_travel(side, c.last));
             c.last = point;
             c.last_report_ms = now_ms;
             if delta_y != 0 {
@@ -469,6 +571,23 @@ impl TouchRecognizer {
                 || !c.hold_target.is_some_and(|r| r.contains(point.x, point.y)))
         {
             c.hold_armed = false;
+        }
+
+        if let Some((track, _)) = c.light_track {
+            // The light follows the finger once it has moved sideways
+            // farther than a tap may drift.
+            if adx <= drift_max {
+                return None;
+            }
+            let event = GestureEvent::EdgeSlideStart {
+                contact: c.contact,
+                side: track,
+                start: c.start,
+                current: point,
+                total_dy: c.slide_travel(track, point),
+            };
+            self.phase = RecognizerPhase::Sliding(track);
+            return Some(event);
         }
 
         if let Some(edge) = is_qualifying_edge_slide(c, adx, ady) {
@@ -563,7 +682,7 @@ impl TouchRecognizer {
                         side,
                         start: c.start,
                         end: c.last,
-                        total_dy: clamp_i16(i32::from(c.last.y) - i32::from(c.start.y)),
+                        total_dy: c.slide_travel(side, c.last),
                         reason: EdgeSlideEndReason::Canceled(CancelReason::StationaryTimeout),
                     });
                 }
@@ -572,7 +691,7 @@ impl TouchRecognizer {
                     side,
                     start: c.start,
                     end,
-                    total_dy: clamp_i16(i32::from(end.y) - i32::from(c.start.y)),
+                    total_dy: c.slide_travel(side, end),
                     reason: EdgeSlideEndReason::Released,
                 })
             }
@@ -605,6 +724,29 @@ impl TouchRecognizer {
                 let ady = dy.unsigned_abs();
                 let swipe_min = u32::from(c.config.swipe_min_px);
                 let drift_max = u32::from(c.config.tap_drift_max_px);
+
+                if let Some((track, _)) = c.light_track {
+                    // A tap sets the value under it. A lift that is the first
+                    // sample past the drift sets the value where it lifted.
+                    let at = if adx > drift_max {
+                        c.last
+                    } else if !c.exceeded_tap_drift {
+                        c.start
+                    } else {
+                        return Some(GestureEvent::Canceled {
+                            contact: c.contact,
+                            reason: CancelReason::UnrecognizedMotion,
+                        });
+                    };
+                    return Some(GestureEvent::EdgeSlideEnd {
+                        contact: c.contact,
+                        side: track,
+                        start: c.start,
+                        end: c.last,
+                        total_dy: c.slide_travel(track, at),
+                        reason: EdgeSlideEndReason::Released,
+                    });
+                }
 
                 if let Some(side) = is_qualifying_edge_slide(&c, adx, ady) {
                     return Some(GestureEvent::EdgeSlideEnd {
@@ -699,7 +841,7 @@ impl TouchRecognizer {
                     side,
                     start: c.start,
                     end: c.last,
-                    total_dy: clamp_i16(i32::from(c.last.y) - i32::from(c.start.y)),
+                    total_dy: c.slide_travel(side, c.last),
                     reason: EdgeSlideEndReason::Canceled(reason),
                 })
             }
@@ -983,6 +1125,7 @@ pub struct HitMap {
     swipe_swallow_mask: u64,
     len: u8,
     overflowed: bool,
+    light_tracks: LightTracks,
     pub edge_slide_enabled: bool,
     pub frame_width: u16,
     pub frame_height: u16,
@@ -1007,6 +1150,7 @@ impl HitMap {
         swipe_swallow_mask: 0,
         len: 0,
         overflowed: false,
+        light_tracks: LightTracks::NONE,
         edge_slide_enabled: false,
         frame_width: display::HEIGHT as u16,
         frame_height: display::WIDTH as u16,
@@ -1026,6 +1170,7 @@ impl HitMap {
             swipe_swallow_mask: 0,
             len: 0,
             overflowed: false,
+            light_tracks: LightTracks::NONE,
             edge_slide_enabled: false,
             frame_width,
             frame_height,
@@ -1048,6 +1193,7 @@ impl HitMap {
         self.swipe_swallow_mask = 0;
         self.len = 0;
         self.overflowed = false;
+        self.light_tracks = LightTracks::NONE;
         self.edge_slide_enabled = false;
         self.frame_width = frame_width;
         self.frame_height = frame_height;
@@ -1093,6 +1239,7 @@ impl HitMap {
             && self.modal == other.modal
             && self.overflowed == other.overflowed
             && self.swipe_swallow_mask == other.swipe_swallow_mask
+            && self.light_tracks == other.light_tracks
     }
 
     pub fn targets(&self) -> &[HitTarget] {
@@ -1125,6 +1272,35 @@ impl HitMap {
         if !self.overflowed {
             self.swipe_swallow_mask |= 1u64 << idx;
         }
+    }
+
+    /// Registers the touch bounds of a hub light track. The bounds swallow
+    /// taps and swipes, and the recognizer reads a contact there as a slide.
+    pub fn push_light_track(&mut self, warmth: bool, bounds: Rect) {
+        self.push_inert(bounds);
+        if self.overflowed || bounds.w == 0 || bounds.h == 0 {
+            return;
+        }
+        if warmth {
+            self.light_tracks.warmth = bounds;
+        } else {
+            self.light_tracks.brightness = bounds;
+        }
+    }
+
+    /// The light tracks drawn on this frame.
+    pub const fn light_tracks(&self) -> LightTracks {
+        self.light_tracks
+    }
+
+    /// Whether this frame drew the hub track that `side` names.
+    pub const fn has_light_track(&self, side: EdgeSide) -> bool {
+        let bounds = match side {
+            EdgeSide::BrightnessTrack => self.light_tracks.brightness,
+            EdgeSide::WarmthTrack => self.light_tracks.warmth,
+            EdgeSide::Left | EdgeSide::Right => return false,
+        };
+        !self.overflowed && bounds.w > 0 && bounds.h > 0
     }
 
     /// Returns `true` when `point` hits a target registered via [`HitMap::push_inert`].
@@ -1160,6 +1336,7 @@ impl HitMap {
 
     fn fail_closed(&mut self) {
         self.overflowed = true;
+        self.light_tracks = LightTracks::NONE;
         self.edge_slide_enabled = false;
         self.swipe_swallow_mask = 0;
         self.len = 0;
@@ -1286,9 +1463,37 @@ pub fn step_frontlight_value(start_value: u8, steps: i8, levels: &[u8]) -> u8 {
 #[cfg(feature = "touch-ui")]
 pub fn edge_slide_target(side: EdgeSide, start_value: u8, total_dy: i16) -> u8 {
     let steps = edge_slide_steps(total_dy);
-    match side {
-        EdgeSide::Left => step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_LEVELS),
-        EdgeSide::Right => step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_WARMTHS),
+    if side.drives_warmth() {
+        step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_WARMTHS)
+    } else {
+        step_frontlight_value(start_value, steps, &crate::FRONTLIGHT_LEVELS)
+    }
+}
+
+/// The light level at a position along a hub track, to the nearest
+/// [`crate::LIGHT_TRACK_STEP`].
+#[cfg(feature = "touch-ui")]
+pub const fn light_track_level(permille: u16) -> u8 {
+    let step = crate::LIGHT_TRACK_STEP as u32;
+    let permille = if permille > 1000 { 1000 } else { permille } as u32;
+    (((permille + step * 5) / (step * 10)) * step) as u8
+}
+
+/// Where a light level sits along a hub track, in permille.
+#[cfg(feature = "touch-ui")]
+pub const fn light_level_permille(level: u8) -> u16 {
+    let level = if level > 100 { 100 } else { level };
+    level as u16 * 10
+}
+
+/// The value a light slide asks for: a hub track gives the level under the
+/// finger, and an edge strip steps from where the slide began.
+#[cfg(feature = "touch-ui")]
+fn light_slide_target(side: EdgeSide, start_value: u8, travel: i16) -> u8 {
+    if side.is_track() {
+        light_track_level(travel.max(0) as u16)
+    } else {
+        edge_slide_target(side, start_value, travel)
     }
 }
 
@@ -1308,6 +1513,8 @@ pub enum EdgeSlideKind {
 pub struct EdgeSlideEvent {
     pub contact: ContactIdentity,
     pub side: EdgeSide,
+    /// Vertical travel on an edge strip, and the position in permille on a
+    /// hub track.
     pub total_dy: i16,
     pub kind: EdgeSlideKind,
 }
@@ -1438,6 +1645,27 @@ impl EdgeSlideSession {
         }
     }
 
+    /// Whether `state` still shows the control the active slide began on.
+    /// With no slide active there is nothing to outlast.
+    pub fn surface_holds(&self, state: &crate::ReaderState) -> bool {
+        self.active
+            .is_none_or(|slide| state.touch_light_slide_eligible(slide.side))
+    }
+
+    fn begin(&mut self, state: &crate::ReaderState, event: EdgeSlideEvent) {
+        self.active = Some(ActiveEdgeSlide {
+            contact: event.contact,
+            side: event.side,
+            start_value: if event.side.drives_warmth() {
+                state.frontlight_warmth
+            } else {
+                state.frontlight_brightness
+            },
+            start_remembered_brightness: state.frontlight_saved_brightness,
+            changed: false,
+        });
+    }
+
     /// Processes one [`EdgeSlideEvent`] against `state` and `frame_eligible`.
     ///
     /// Stale/ineligible `Start`/`Update` events are rejected without mutating
@@ -1452,7 +1680,7 @@ impl EdgeSlideSession {
         if self.last_finalized == Some(event.contact) {
             return EdgeSlideEffect::NONE;
         }
-        let eligible = frame_eligible && state.touch_edge_slide_eligible();
+        let eligible = frame_eligible && state.touch_light_slide_eligible(event.side);
 
         if let Some(active) = self.active {
             if active.contact != event.contact {
@@ -1471,17 +1699,7 @@ impl EdgeSlideSession {
                     return EdgeSlideEffect::NONE;
                 }
                 if self.active.is_none() {
-                    let start_value = match event.side {
-                        EdgeSide::Left => state.frontlight_brightness,
-                        EdgeSide::Right => state.frontlight_warmth,
-                    };
-                    self.active = Some(ActiveEdgeSlide {
-                        contact: event.contact,
-                        side: event.side,
-                        start_value,
-                        start_remembered_brightness: state.frontlight_saved_brightness,
-                        changed: false,
-                    });
+                    self.begin(state, event);
                 }
                 let pwm_changed = self.apply_motion(state, event.total_dy);
                 EdgeSlideEffect {
@@ -1518,17 +1736,7 @@ impl EdgeSlideSession {
                             ended: true,
                         };
                     }
-                    let start_value = match event.side {
-                        EdgeSide::Left => state.frontlight_brightness,
-                        EdgeSide::Right => state.frontlight_warmth,
-                    };
-                    self.active = Some(ActiveEdgeSlide {
-                        contact: event.contact,
-                        side: event.side,
-                        start_value,
-                        start_remembered_brightness: state.frontlight_saved_brightness,
-                        changed: false,
-                    });
+                    self.begin(state, event);
                 }
                 if eligible && matches!(reason, EdgeSlideEndReason::Released) {
                     pwm_changed = self.apply_motion(state, event.total_dy);
@@ -1632,26 +1840,32 @@ impl EdgeSlideSession {
 
     fn apply_motion(&mut self, state: &mut crate::ReaderState, total_dy: i16) -> Option<(u8, u8)> {
         let slide = self.active.as_mut()?;
-        let target = edge_slide_target(slide.side, slide.start_value, total_dy);
+        let warmth = slide.side.drives_warmth();
+        let target = light_slide_target(slide.side, slide.start_value, total_dy);
         let before = (state.frontlight_brightness, state.frontlight_warmth);
-        let mut updated = match slide.side {
-            EdgeSide::Left => state.set_frontlight_brightness(target),
-            EdgeSide::Right => state.set_frontlight_warmth(target),
+        let mut updated = if warmth {
+            state.set_frontlight_warmth(target)
+        } else {
+            state.set_frontlight_brightness(target)
         };
-        if slide.side == EdgeSide::Left
-            && slide.start_value == 0
-            && updated.frontlight_brightness == 0
-        {
-            updated.frontlight_saved_brightness = slide.start_remembered_brightness;
+        if !warmth && updated.frontlight_brightness == 0 {
+            if slide.start_value == 0 {
+                updated.frontlight_saved_brightness = slide.start_remembered_brightness;
+            } else if slide.side.is_track() {
+                // A track passes every level on its way down, so off keeps
+                // the level the drag began at and not the last one passed.
+                updated.frontlight_saved_brightness = slide.start_value;
+            }
         }
         let after = (updated.frontlight_brightness, updated.frontlight_warmth);
         if after == before {
             return None;
         }
         *state = updated;
-        let channel_after = match slide.side {
-            EdgeSide::Left => updated.frontlight_brightness,
-            EdgeSide::Right => updated.frontlight_warmth,
+        let channel_after = if warmth {
+            updated.frontlight_warmth
+        } else {
+            updated.frontlight_brightness
         };
         slide.changed = channel_after != slide.start_value;
         Some(after)
@@ -3215,5 +3429,653 @@ mod tests {
         map.push_inert(inert);
         assert!(map.overflowed());
         assert!(!map.swallows_swipe_at(inert_pt));
+    }
+
+    const BRIGHTNESS_TRACK: Rect = Rect::new(88, 600, 304, 64);
+    const WARMTH_TRACK: Rect = Rect::new(88, 664, 304, 64);
+
+    /// A recognizer on a frame with both hub tracks. Each rule runs from
+    /// x 100 to x 379, so x 170, 240 and 310 read 251, 502 and 753.
+    fn track_recognizer() -> TouchRecognizer {
+        let mut rec = TouchRecognizer::new();
+        rec.set_light_tracks(LightTracks {
+            brightness: BRIGHTNESS_TRACK,
+            warmth: WARMTH_TRACK,
+        });
+        rec
+    }
+
+    fn track_contact(id: u32) -> ContactIdentity {
+        ContactIdentity { id, frame_epoch: 9 }
+    }
+
+    #[test]
+    fn a_track_position_runs_from_one_end_of_the_rule_to_the_other() {
+        assert_eq!(light_track_permille(BRIGHTNESS_TRACK, 100), 0);
+        assert_eq!(light_track_permille(BRIGHTNESS_TRACK, 379), 1000);
+        assert_eq!(light_track_permille(BRIGHTNESS_TRACK, 240), 502);
+        // The margins at both ends, and anything past them, read as the end.
+        for x in [0, 88, 99] {
+            assert_eq!(light_track_permille(BRIGHTNESS_TRACK, x), 0, "x {x}");
+        }
+        for x in [380, 391, 479] {
+            assert_eq!(light_track_permille(BRIGHTNESS_TRACK, x), 1000, "x {x}");
+        }
+        // Positions never run backward as the finger moves right.
+        let mut last = 0;
+        for x in 88..392 {
+            let at = light_track_permille(BRIGHTNESS_TRACK, x);
+            assert!(at >= last, "x {x}");
+            last = at;
+        }
+        // A track too narrow for its margins uses its whole width.
+        let narrow = Rect::new(10, 0, 20, 64);
+        assert_eq!(light_track_permille(narrow, 10), 0);
+        assert_eq!(light_track_permille(narrow, 29), 1000);
+        assert_eq!(light_track_permille(Rect::new(10, 0, 0, 64), 10), 0);
+    }
+
+    #[test]
+    fn a_drag_on_a_light_track_follows_the_finger() {
+        let mut rec = track_recognizer();
+        assert_eq!(rec.down(pt(170, 632), 0, 9, 480, None), None);
+        // Up to the tap drift the contact can still be a tap.
+        assert_eq!(rec.move_to(pt(186, 640), 20), None);
+        assert_eq!(rec.phase(), RecognizerPhase::Tracking);
+
+        assert_eq!(
+            rec.move_to(pt(240, 640), 40),
+            Some(GestureEvent::EdgeSlideStart {
+                contact: track_contact(1),
+                side: EdgeSide::BrightnessTrack,
+                start: pt(170, 632),
+                current: pt(240, 640),
+                total_dy: 502,
+            })
+        );
+        assert_eq!(
+            rec.phase(),
+            RecognizerPhase::Sliding(EdgeSide::BrightnessTrack)
+        );
+        assert_eq!(
+            rec.move_to(pt(310, 650), 60),
+            Some(GestureEvent::EdgeSlideUpdate {
+                contact: track_contact(1),
+                side: EdgeSide::BrightnessTrack,
+                start: pt(170, 632),
+                current: pt(310, 650),
+                delta_y: 251,
+                total_dy: 753,
+            })
+        );
+        // Moving up or down alone changes nothing.
+        assert_eq!(rec.move_to(pt(310, 610), 80), None);
+        assert_eq!(
+            rec.up(None, 100),
+            Some(GestureEvent::EdgeSlideEnd {
+                contact: track_contact(1),
+                side: EdgeSide::BrightnessTrack,
+                start: pt(170, 632),
+                end: pt(310, 610),
+                total_dy: 753,
+                reason: EdgeSlideEndReason::Released,
+            })
+        );
+        assert!(rec.is_idle());
+    }
+
+    #[test]
+    fn a_drag_that_leaves_the_track_keeps_following_and_stops_at_the_ends() {
+        let mut rec = track_recognizer();
+        rec.down(pt(170, 696), 0, 9, 480, None);
+        assert!(matches!(
+            rec.move_to(pt(240, 696), 20),
+            Some(GestureEvent::EdgeSlideStart {
+                side: EdgeSide::WarmthTrack,
+                total_dy: 502,
+                ..
+            })
+        ));
+        // Far above the hub and past the right end of the rule.
+        assert!(matches!(
+            rec.move_to(pt(470, 120), 40),
+            Some(GestureEvent::EdgeSlideUpdate {
+                side: EdgeSide::WarmthTrack,
+                total_dy: 1000,
+                ..
+            })
+        ));
+        // Over the other track and past the left end.
+        assert!(matches!(
+            rec.move_to(pt(20, 632), 60),
+            Some(GestureEvent::EdgeSlideUpdate {
+                side: EdgeSide::WarmthTrack,
+                total_dy: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rec.up(None, 80),
+            Some(GestureEvent::EdgeSlideEnd {
+                side: EdgeSide::WarmthTrack,
+                total_dy: 0,
+                reason: EdgeSlideEndReason::Released,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_tap_on_a_light_track_sets_the_value_under_it() {
+        let mut rec = track_recognizer();
+        rec.down(pt(310, 632), 0, 9, 480, None);
+        assert_eq!(
+            rec.up(None, 60),
+            Some(GestureEvent::EdgeSlideEnd {
+                contact: track_contact(1),
+                side: EdgeSide::BrightnessTrack,
+                start: pt(310, 632),
+                end: pt(310, 632),
+                total_dy: 753,
+                reason: EdgeSlideEndReason::Released,
+            })
+        );
+
+        // A tap that drifts keeps the value it landed on.
+        rec.down(pt(310, 632), 100, 9, 480, None);
+        assert_eq!(rec.move_to(pt(322, 640), 120), None);
+        assert!(matches!(
+            rec.up(None, 140),
+            Some(GestureEvent::EdgeSlideEnd {
+                total_dy: 753,
+                reason: EdgeSlideEndReason::Released,
+                ..
+            })
+        ));
+
+        // A lift that is the first sample past the drift sets the value there.
+        rec.down(pt(170, 632), 200, 9, 480, None);
+        assert!(matches!(
+            rec.up(Some(pt(240, 632)), 240),
+            Some(GestureEvent::EdgeSlideEnd {
+                total_dy: 502,
+                reason: EdgeSlideEndReason::Released,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_contact_on_a_light_track_is_never_a_swipe_or_a_hold() {
+        // A hold target under the track does not arm a long press.
+        let mut rec = track_recognizer();
+        rec.down(pt(240, 632), 0, 9, 480, Some(BRIGHTNESS_TRACK));
+        assert_eq!(rec.tick(1_000), None);
+        assert_eq!(rec.phase(), RecognizerPhase::Tracking);
+        let _ = rec.up(None, 1_100);
+
+        // Straight down off the hub would be a dismiss swipe anywhere else.
+        rec.down(pt(240, 632), 2_000, 9, 480, None);
+        assert_eq!(rec.move_to(pt(244, 760), 2_040), None);
+        assert_eq!(
+            rec.up(None, 2_080),
+            Some(GestureEvent::Canceled {
+                contact: track_contact(2),
+                reason: CancelReason::UnrecognizedMotion,
+            })
+        );
+
+        // The same motion beside the tracks is still a swipe.
+        rec.down(pt(40, 500), 3_000, 9, 480, None);
+        assert_eq!(rec.move_to(pt(44, 628), 3_040), None);
+        assert!(matches!(
+            rec.up(None, 3_080),
+            Some(GestureEvent::Swipe {
+                direction: SwipeDirection::Down,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_canceled_track_drag_ends_at_the_last_position() {
+        let mut rec = track_recognizer();
+        rec.down(pt(170, 632), 0, 9, 480, None);
+        rec.move_to(pt(310, 632), 20);
+        assert_eq!(
+            rec.cancel(),
+            Some(GestureEvent::EdgeSlideEnd {
+                contact: track_contact(1),
+                side: EdgeSide::BrightnessTrack,
+                start: pt(170, 632),
+                end: pt(310, 632),
+                total_dy: 753,
+                reason: EdgeSlideEndReason::Canceled(CancelReason::Canceled),
+            })
+        );
+        assert!(rec.is_stale());
+
+        // A finger that stops for the stationary limit ends the drag too.
+        let mut rec = track_recognizer();
+        rec.down(pt(170, 632), 0, 9, 480, None);
+        rec.move_to(pt(240, 632), 20);
+        assert!(matches!(
+            rec.tick(20 + GestureConfig::DEFAULT.max_stationary_hold_ms),
+            Some(GestureEvent::EdgeSlideEnd {
+                total_dy: 502,
+                reason: EdgeSlideEndReason::Canceled(CancelReason::StationaryTimeout),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_frame_without_tracks_reads_the_same_contact_as_before() {
+        let mut rec = TouchRecognizer::new();
+        rec.down(pt(170, 632), 0, 9, 480, None);
+        rec.move_to(pt(310, 632), 20);
+        assert!(matches!(
+            rec.up(None, 40),
+            Some(GestureEvent::Swipe {
+                direction: SwipeDirection::Right,
+                ..
+            })
+        ));
+
+        // Tracks set for the next frame do not change a contact already down.
+        rec.down(pt(170, 632), 100, 9, 480, None);
+        rec.set_light_tracks(LightTracks {
+            brightness: BRIGHTNESS_TRACK,
+            warmth: WARMTH_TRACK,
+        });
+        rec.move_to(pt(310, 632), 120);
+        assert!(matches!(
+            rec.up(None, 140),
+            Some(GestureEvent::Swipe { .. })
+        ));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn hub_light_state(brightness: u8, warmth: u8) -> crate::ReaderState {
+        let mut state = crate::ReaderState::boot()
+            .with_input_model(crate::UiInputModel::TouchFirst)
+            .with_frontlight_available(true)
+            .set_frontlight(brightness, warmth);
+        state.view = crate::AppView::Reading;
+        state.reading_overlay = crate::ReadingOverlay::TouchHub;
+        state
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn track_event(id: u32, side: EdgeSide, permille: i16, kind: EdgeSlideKind) -> EdgeSlideEvent {
+        EdgeSlideEvent {
+            contact: track_contact(id),
+            side,
+            total_dy: permille,
+            kind,
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn track_levels_round_to_the_nearest_step_and_back() {
+        assert_eq!(light_track_level(0), 0);
+        assert_eq!(light_track_level(24), 0);
+        assert_eq!(light_track_level(25), 5);
+        assert_eq!(light_track_level(502), 50);
+        assert_eq!(light_track_level(974), 95);
+        assert_eq!(light_track_level(975), 100);
+        assert_eq!(light_track_level(1000), 100);
+        assert_eq!(light_track_level(u16::MAX), 100);
+        // Every level a track can show reads back as itself.
+        for level in (0..=100).step_by(usize::from(crate::LIGHT_TRACK_STEP)) {
+            assert_eq!(light_track_level(light_level_permille(level)), level);
+        }
+        assert_eq!(light_level_permille(200), 1000);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_track_drag_sets_the_level_under_the_finger_and_saves_once() {
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        let side = EdgeSide::BrightnessTrack;
+
+        // The drag starts on the level already set, so nothing changes yet.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(1, side, 502, EdgeSlideKind::Start),
+            true,
+        );
+        assert_eq!(eff, EdgeSlideEffect::NONE);
+        assert!(session.is_active());
+
+        let eff = session.apply_event(
+            &mut state,
+            track_event(1, side, 753, EdgeSlideKind::Update),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((75, 50)));
+        assert_eq!(eff.finalized_save, None);
+        // A move inside the same step sends nothing.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(1, side, 760, EdgeSlideKind::Update),
+            true,
+        );
+        assert_eq!(eff, EdgeSlideEffect::NONE);
+
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                1,
+                side,
+                1000,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((100, 50)));
+        assert_eq!(eff.finalized_save, Some((100, 50)));
+        assert_eq!(eff.finalized_side, Some(side));
+        assert!(eff.ended);
+        assert!(!session.is_active());
+        assert_eq!(state.frontlight_brightness, 100);
+        assert_eq!(state.frontlight_warmth, 50);
+
+        // A late event for the finished contact is ignored.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(1, side, 0, EdgeSlideKind::Update),
+            true,
+        );
+        assert_eq!(eff, EdgeSlideEffect::NONE);
+        assert_eq!(state.frontlight_brightness, 100);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_tap_on_a_track_and_a_coalesced_drag_each_save_once() {
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+
+        // A tap arrives as a release with no start before it.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                1,
+                EdgeSide::WarmthTrack,
+                251,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((50, 25)));
+        assert_eq!(eff.finalized_save, Some((50, 25)));
+        assert_eq!(eff.finalized_side, Some(EdgeSide::WarmthTrack));
+        assert!(eff.ended && !session.is_active());
+
+        // A tap on the level already set saves nothing.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                2,
+                EdgeSide::WarmthTrack,
+                251,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, None);
+        assert_eq!(eff.finalized_save, None);
+        assert!(eff.ended);
+
+        // A whole drag that the mailbox folded into one batch.
+        let eff = session.apply_batch(
+            &mut state,
+            EdgeSlideBatch {
+                contact: track_contact(3),
+                side: EdgeSide::BrightnessTrack,
+                saw_start: true,
+                latest_update_dy: Some(753),
+                end: Some((EdgeSlideEndReason::Released, 200)),
+            },
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((20, 25)));
+        assert_eq!(eff.finalized_save, Some((20, 25)));
+        assert_eq!(state.frontlight_brightness, 20);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn dragging_brightness_to_off_remembers_the_level_the_drag_began_at() {
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        let side = EdgeSide::BrightnessTrack;
+
+        session.apply_event(
+            &mut state,
+            track_event(1, side, 400, EdgeSlideKind::Start),
+            true,
+        );
+        assert_eq!(state.frontlight_brightness, 40);
+        session.apply_event(
+            &mut state,
+            track_event(1, side, 100, EdgeSlideKind::Update),
+            true,
+        );
+        assert_eq!(state.frontlight_saved_brightness, 10);
+        let eff = session.apply_event(
+            &mut state,
+            track_event(1, side, 0, EdgeSlideKind::End(EdgeSlideEndReason::Released)),
+            true,
+        );
+        assert_eq!(eff.finalized_save, Some((0, 50)));
+        assert_eq!(state.frontlight_brightness, 0);
+        assert_eq!(state.frontlight_saved_brightness, 50);
+
+        // From off, up and back to off keeps that level and saves nothing.
+        session.apply_event(
+            &mut state,
+            track_event(2, side, 200, EdgeSlideKind::Start),
+            true,
+        );
+        assert_eq!(state.frontlight_brightness, 20);
+        assert_eq!(state.frontlight_saved_brightness, 20);
+        let eff = session.apply_event(
+            &mut state,
+            track_event(2, side, 0, EdgeSlideKind::End(EdgeSlideEndReason::Released)),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, Some((0, 50)));
+        assert_eq!(eff.finalized_save, None);
+        assert_eq!(state.frontlight_saved_brightness, 50);
+
+        // The Home double tap brings the remembered level back.
+        let lit = state.apply_input(
+            crate::ReducerContext::new(1, 3),
+            crate::InputEvent::ToggleFrontlight {
+                battery_percent: 80,
+            },
+        );
+        assert_eq!(lit.frontlight_brightness, 50);
+
+        // Warmth has no off, and dragging it at brightness 0 leaves the light off.
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                3,
+                EdgeSide::WarmthTrack,
+                1000,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            true,
+        );
+        assert_eq!(eff.finalized_save, Some((0, 100)));
+        assert_eq!(state.frontlight_brightness, 0);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn an_interrupted_track_drag_keeps_the_last_accepted_value() {
+        let side = EdgeSide::BrightnessTrack;
+
+        // A canceled end carries a position, and that position is not applied.
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        session.apply_event(
+            &mut state,
+            track_event(1, side, 753, EdgeSlideKind::Start),
+            true,
+        );
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                1,
+                side,
+                0,
+                EdgeSlideKind::End(EdgeSlideEndReason::Canceled(CancelReason::Canceled)),
+            ),
+            true,
+        );
+        assert_eq!(eff.pwm_changed, None);
+        assert_eq!(eff.finalized_save, Some((75, 50)));
+        assert_eq!(state.frontlight_brightness, 75);
+
+        // The hub closing under the finger stops the drag where it was.
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        session.apply_event(
+            &mut state,
+            track_event(2, side, 753, EdgeSlideKind::Start),
+            true,
+        );
+        assert!(session.surface_holds(&state));
+        state.reading_overlay = crate::ReadingOverlay::None;
+        assert!(!session.surface_holds(&state));
+        let eff = session.apply_event(
+            &mut state,
+            track_event(2, side, 1000, EdgeSlideKind::Update),
+            true,
+        );
+        assert_eq!(eff, EdgeSlideEffect::NONE);
+        let eff = session.force_finalize(&state);
+        assert_eq!(eff.finalized_save, Some((75, 50)));
+        assert_eq!(eff.finalized_side, Some(side));
+        assert!(session.surface_holds(&state), "nothing is left to outlast");
+
+        // A frame that is no longer the one touched refuses the release.
+        let mut state = hub_light_state(50, 50);
+        let mut session = EdgeSlideSession::new();
+        session.apply_event(
+            &mut state,
+            track_event(3, side, 753, EdgeSlideKind::Start),
+            true,
+        );
+        let eff = session.apply_event(
+            &mut state,
+            track_event(
+                3,
+                side,
+                1000,
+                EdgeSlideKind::End(EdgeSlideEndReason::Released),
+            ),
+            false,
+        );
+        assert_eq!(eff.pwm_changed, None);
+        assert_eq!(eff.finalized_save, Some((75, 50)));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_track_drag_needs_the_hub_and_an_edge_slide_needs_a_bare_page() {
+        let hub = hub_light_state(50, 50);
+        let mut bare = hub;
+        bare.reading_overlay = crate::ReadingOverlay::None;
+        assert!(hub.touch_light_slide_eligible(EdgeSide::BrightnessTrack));
+        assert!(hub.touch_light_slide_eligible(EdgeSide::WarmthTrack));
+        assert!(!hub.touch_light_slide_eligible(EdgeSide::Left));
+        assert!(bare.touch_light_slide_eligible(EdgeSide::Left));
+        assert!(!bare.touch_light_slide_eligible(EdgeSide::WarmthTrack));
+        assert!(!hub
+            .with_frontlight_available(false)
+            .touch_light_slide_eligible(EdgeSide::BrightnessTrack));
+
+        // A track event against a bare page changes nothing.
+        let mut state = bare;
+        let mut session = EdgeSlideSession::new();
+        for kind in [
+            EdgeSlideKind::Start,
+            EdgeSlideKind::Update,
+            EdgeSlideKind::End(EdgeSlideEndReason::Released),
+        ] {
+            let eff = session.apply_event(
+                &mut state,
+                track_event(1, EdgeSide::BrightnessTrack, 1000, kind),
+                true,
+            );
+            assert_eq!(eff.pwm_changed, None);
+            assert_eq!(eff.finalized_save, None);
+        }
+        assert_eq!(state, bare);
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_hit_map_holds_its_light_tracks_until_reset_or_overflow() {
+        let mut map = HitMap::EMPTY;
+        map.reset(
+            crate::DisplayOrientation::PortraitButtonsLeft,
+            crate::AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        assert_eq!(map.light_tracks(), LightTracks::NONE);
+        assert!(!map.has_light_track(EdgeSide::BrightnessTrack));
+
+        map.push_light_track(false, BRIGHTNESS_TRACK);
+        map.push_light_track(true, WARMTH_TRACK);
+        map.push_light_track(true, Rect::new(0, 0, 0, 64));
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.light_tracks(),
+            LightTracks {
+                brightness: BRIGHTNESS_TRACK,
+                warmth: WARMTH_TRACK,
+            }
+        );
+        assert!(map.has_light_track(EdgeSide::BrightnessTrack));
+        assert!(map.has_light_track(EdgeSide::WarmthTrack));
+        assert!(!map.has_light_track(EdgeSide::Left));
+        assert_eq!(
+            map.light_tracks().at(pt(240, 700)),
+            Some((EdgeSide::WarmthTrack, WARMTH_TRACK))
+        );
+        assert_eq!(map.light_tracks().at(pt(40, 700)), None);
+        // The bounds swallow a tap and a swipe that starts on them.
+        assert!(map.swallows_swipe_at(pt(240, 632)));
+        assert_eq!(
+            map.hit_test(pt(240, 632)),
+            HitResult::Target(HitTarget::swallow(BRIGHTNESS_TRACK))
+        );
+
+        // A map with other tracks does not route like this one.
+        let mut other = map;
+        other.reset(
+            crate::DisplayOrientation::PortraitButtonsLeft,
+            crate::AppView::Reading,
+            TouchModal::ReadingSheet,
+        );
+        other.push_inert(BRIGHTNESS_TRACK);
+        other.push_inert(WARMTH_TRACK);
+        assert_eq!(other.light_tracks(), LightTracks::NONE);
+        assert!(!map.routes_like(&other));
+
+        for i in map.len()..=MAX_HIT_TARGETS {
+            map.push(HitTarget::swallow(Rect::new(0, i as u16, 10, 1)));
+        }
+        assert!(map.overflowed());
+        assert_eq!(map.light_tracks(), LightTracks::NONE);
+        assert!(!map.has_light_track(EdgeSide::BrightnessTrack));
     }
 }

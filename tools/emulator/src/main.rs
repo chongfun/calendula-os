@@ -11,7 +11,7 @@ mod scenario;
 
 use app_core::{
     touch::{
-        EdgeSlideEffect, EdgeSlideEvent, EdgeSlideSession, GestureConfig, GestureEvent,
+        EdgeSide, EdgeSlideEffect, EdgeSlideEvent, EdgeSlideSession, GestureConfig, GestureEvent,
         RecognizerPhase, TouchPoint, TouchRecognizer, UiAction,
     },
     AppView, Button, InputEvent, LibraryEvent, ReaderSource, RefreshPlanner, StorageCommand,
@@ -591,6 +591,11 @@ impl Emulator {
             self.last_frontlight_save = Some((brightness, warmth));
             self.last_storage = Some(StorageCommand::StoreFrontlight { brightness, warmth });
         }
+        // The hub drew the old value under the finger, so its repaint is due.
+        if eff.finalized_side.is_some_and(EdgeSide::is_track) {
+            self.step_repaint_at_ms = Some(self.touch_now_ms);
+            self.settle_step_repaint();
+        }
     }
 
     fn cancel_active_touch_for_conflict(&mut self) {
@@ -1033,7 +1038,7 @@ impl Emulator {
         if now_ms.wrapping_sub(at_ms) > u32::MAX / 2 {
             return;
         }
-        if self.touch.is_active() {
+        if !self.touch.is_idle() {
             self.step_repaint_at_ms =
                 Some(now_ms.wrapping_add(app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS));
         } else {
@@ -1049,13 +1054,14 @@ impl Emulator {
 
     /// Draw the light labels a step left out of date, if any are. Skip a
     /// sleeping panel, because the wake paints the screen with the labels.
-    /// With a finger down the repaint stays owed, as it does on the device.
+    /// With a finger down the repaint stays owed, as it does on the device,
+    /// and a contact that was canceled counts until it lifts.
     pub fn settle_step_repaint(&mut self) {
-        if self.touch.is_active() {
+        if !self.touch.is_idle() {
             return;
         }
         let owed = self.step_repaint_at_ms.take().is_some();
-        if owed && !self.sleeping && self.state.view == AppView::Settings {
+        if owed && !self.sleeping && self.state.touch_step_repaint_surface() {
             self.render(app_core::RenderKind::Page);
         }
     }
@@ -1083,6 +1089,7 @@ impl Emulator {
             self.touch_edge_slide_override
                 .unwrap_or(down_map.edge_slide_enabled),
         );
+        self.touch.set_light_tracks(down_map.light_tracks());
         let event = self
             .touch
             .down(pt, now_ms, self.frame_epoch, frame_width, effective_hold);
@@ -1173,6 +1180,9 @@ impl Emulator {
                 && !self.touch_open_pending()
                 && edge_ev.contact.frame_epoch == self.frame_epoch
                 && down_map.is_some_and(|map| {
+                    if edge_ev.side.is_track() {
+                        return map.has_light_track(edge_ev.side);
+                    }
                     !map.overflowed()
                         && self
                             .touch_edge_slide_override
@@ -5813,22 +5823,26 @@ mod tests {
             app_core::ReadingOverlay::TouchHub
         );
         assert_eq!(emu.refresh_count(), r0 + 1);
-        assert_eq!(emu.displayed_hit_map.len(), 10);
+        assert_eq!(emu.displayed_hit_map.len(), 15);
         assert_touch_hit_map_invariants(&emu, "Built-in TouchHub portrait");
 
-        // All inside-card swallow targets (header info, progress band, disabled ChapterPrev at ch 0,
-        // and the inert frontlight hint band) must produce 0 refreshes and keep TouchHub open.
+        // The swallow targets inside the card (header info, progress band,
+        // disabled ChapterPrev at chapter 0, and both minus signs with the
+        // light off and cool) take a tap with no refresh and keep the hub
+        // open. The two tracks answer a tap, so they are left out here.
+        let tracks = emu.displayed_hit_map.light_tracks();
         let swallow_points: Vec<(u16, u16)> = emu
             .displayed_hit_map
             .targets()
             .iter()
             .filter(|t| t.tap.is_none() && t.long_press.is_none())
+            .filter(|t| t.bounds != tracks.brightness && t.bounds != tracks.warmth)
             .map(|t| (t.bounds.x + t.bounds.w / 2, t.bounds.y + t.bounds.h / 2))
             .collect();
         assert_eq!(
             swallow_points.len(),
-            4,
-            "at chapter 0, header + progress + disabled Prev + inert light hint = 4 swallow targets"
+            5,
+            "header + progress + disabled Prev + two disabled minus signs"
         );
         let r_swallow = emu.refresh_count();
         for (x, y) in swallow_points {
@@ -9994,181 +10008,496 @@ mod tests {
         }
     }
 
-    #[test]
-    fn touch_hub_frontlight_hint_inert_slides_and_gating_across_orientations() {
-        use app_core::{
-            touch::{
-                GestureEvent,
-                SwipeDirection::{Down, Left, Right, Up},
-                TouchPoint, UiAction,
+    /// Open the hub over an SD book on a board with a light, in `orientation`.
+    fn open_light_hub(orientation: app_core::DisplayOrientation, clock: &mut u32) -> Emulator {
+        use app_core::ReadingOverlay;
+
+        let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+        emu.library_event(LibraryEvent::Scanned {
+            count: 1,
+            catalog_epoch: 1,
+        });
+        emu.state.orientation = orientation;
+        emu.render(app_core::RenderKind::Page);
+
+        let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
+        tap_center(&mut emu, lib, clock);
+        let row0 = find_target_rect(
+            &emu,
+            UiAction::ListRow {
+                view: AppView::Library,
+                row: 0,
+                toggle_expand: false,
             },
-            DisplayOrientation, ReadingOverlay,
-        };
+        );
+        tap_center(&mut emu, row0, clock);
+        let open_tag = emu.sd_open_pending.expect("pending sd open").1;
+        let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
+        ch_pages[1] = 6;
+        ch_pages[2] = 12;
+        emu.library_event(LibraryEvent::Loaded {
+            book_id: emu.state().book_id,
+            pages: 18,
+            complete: true,
+            chapters: 3,
+            current_chapter: 1,
+            chapter_pages: ch_pages,
+            chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
+            position: Some(9),
+            text_replaced: true,
+            request_tag: open_tag,
+            place_pending: false,
+            jump_landing: app_core::JumpLanding::Chosen,
+            layout_stamp: None,
+        });
+        assert_eq!(emu.state().view, AppView::Reading);
+        let hub_btn =
+            find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
+        tap_center(&mut emu, hub_btn, clock);
+        assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+        emu
+    }
 
-        let drag = |emu: &mut Emulator, clock: &mut u32, sx: u16, sy: u16, ex: u16, ey: u16| {
-            emu.touch_down(sx, sy, *clock, None);
-            *clock += 20;
-            emu.touch_move((sx + ex) / 2, (sy + ey) / 2, *clock);
-            *clock += 20;
-            let event = emu.touch_up(Some((ex, ey)), *clock);
-            *clock += 60;
-            event
-        };
+    /// The level a hub track shows for a finger at `x`.
+    fn track_level(track: display::Rect, x: u16) -> u8 {
+        use app_core::touch::{light_track_level, light_track_permille};
+        light_track_level(light_track_permille(track, x))
+    }
 
-        for orientation in [
-            DisplayOrientation::PortraitButtonsLeft,
-            DisplayOrientation::PortraitButtonsRight,
-            DisplayOrientation::LandscapeButtonsBottom,
-            DisplayOrientation::LandscapeButtonsTop,
-        ] {
-            let mut emu = Emulator::boot_with_options(None, UiInputModel::TouchFirst, true);
+    /// The refresh, light and save counts a hub light test compares.
+    fn light_counts(emu: &Emulator) -> (u64, u64, u64) {
+        (
+            emu.refresh_count(),
+            emu.frontlight_pwm_count(),
+            emu.frontlight_save_count(),
+        )
+    }
+
+    const ALL_ORIENTATIONS: [app_core::DisplayOrientation; 4] = [
+        app_core::DisplayOrientation::PortraitButtonsLeft,
+        app_core::DisplayOrientation::PortraitButtonsRight,
+        app_core::DisplayOrientation::LandscapeButtonsBottom,
+        app_core::DisplayOrientation::LandscapeButtonsTop,
+    ];
+
+    #[test]
+    fn a_hub_track_drag_moves_the_light_and_refreshes_once_on_the_lift() {
+        use app_core::{touch::EdgeSide, ReadingOverlay};
+
+        for orientation in ALL_ORIENTATIONS {
             let mut clock = 10u32;
-            emu.library_event(LibraryEvent::Scanned {
-                count: 1,
-                catalog_epoch: 1,
-            });
-            emu.state.orientation = orientation;
-            emu.render(app_core::RenderKind::Page);
+            let mut emu = open_light_hub(orientation, &mut clock);
+            assert_touch_hit_map_invariants(&emu, &format!("TouchHub light {orientation:?}"));
+            assert_eq!(emu.displayed_hit_map().len(), 15);
+            let tracks = emu.displayed_hit_map().light_tracks();
+            let page0 = emu.state().page;
+            let fw = emu.displayed_hit_map().frame_width;
 
-            let lib = find_target_rect(&emu, UiAction::OpenView(AppView::Library));
-            tap_center(&mut emu, lib, &mut clock);
-            let row0 = find_target_rect(
-                &emu,
-                UiAction::ListRow {
-                    view: AppView::Library,
-                    row: 0,
-                    toggle_expand: false,
-                },
+            // 1. A drag along the brightness track.
+            let track = tracks.brightness;
+            let cy = track.y + track.h / 2;
+            let (x0, x1, x2) = (
+                track.x + track.w / 4,
+                track.x + track.w / 2,
+                track.x + (track.w * 3) / 4,
             );
-            tap_center(&mut emu, row0, &mut clock);
-            let open_tag = emu.sd_open_pending.expect("pending sd open").1;
-            let mut ch_pages = [0u16; app_core::MAX_SD_CHAPTERS];
-            ch_pages[0] = 0;
-            ch_pages[1] = 6;
-            ch_pages[2] = 12;
-            emu.library_event(LibraryEvent::Loaded {
-                book_id: emu.state().book_id,
-                pages: 18,
-                complete: true,
-                chapters: 3,
-                current_chapter: 1,
-                chapter_pages: ch_pages,
-                chapter_subsections: [0; app_core::MAX_SD_CHAPTER_SUBSECTIONS / 8],
-                position: Some(9),
-                text_replaced: true,
-                request_tag: open_tag,
-                place_pending: false,
-                jump_landing: app_core::JumpLanding::Chosen,
-                layout_stamp: None,
-            });
+            let (r0, pwm0, save0) = light_counts(&emu);
+            emu.touch_down(x0, cy, clock, None);
+            assert_eq!(emu.touch_phase(), RecognizerPhase::Tracking);
+            assert_eq!(light_counts(&emu), (r0, pwm0, save0));
+            clock += 20;
+            emu.touch_move(x1, cy, clock);
+            assert_eq!(
+                emu.touch_phase(),
+                RecognizerPhase::Sliding(EdgeSide::BrightnessTrack)
+            );
+            assert_eq!(emu.state().frontlight_brightness, track_level(track, x1));
+            assert_eq!(light_counts(&emu), (r0, pwm0 + 1, save0));
+            clock += 20;
+            emu.touch_move(x2, cy, clock);
+            let level = track_level(track, x2);
+            assert!(level > track_level(track, x1), "{orientation:?}");
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(light_counts(&emu), (r0, pwm0 + 2, save0));
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(light_counts(&emu), (r0 + 1, pwm0 + 2, save0 + 1));
+            assert_eq!(emu.last_frontlight_save(), Some((level, 0)));
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(emu.state().page, page0);
+            // The frame the lift drew holds the tracks for the next touch.
+            assert_eq!(emu.displayed_hit_map().light_tracks(), tracks);
+
+            // 2. A warmth drag that leaves its track: over the page above the
+            // hub, past both ends, and back. The value follows the finger's
+            // place along the track and stops at the ends.
+            let track = tracks.warmth;
+            let cy = track.y + track.h / 2;
+            let (r0, pwm0, save0) = light_counts(&emu);
+            emu.touch_down(track.x + track.w / 4, cy, clock, None);
+            clock += 20;
+            emu.touch_move(track.x + track.w / 2, cy, clock);
+            assert_eq!(
+                emu.touch_phase(),
+                RecognizerPhase::Sliding(EdgeSide::WarmthTrack)
+            );
+            clock += 20;
+            emu.touch_move(fw - 1, 40, clock);
+            assert_eq!(emu.state().frontlight_warmth, 100);
+            clock += 20;
+            emu.touch_move(0, 40, clock);
+            assert_eq!(emu.state().frontlight_warmth, 0);
+            clock += 20;
+            let x_end = track.x + (track.w * 2) / 3;
+            emu.touch_move(x_end, 40, clock);
+            let warmth = track_level(track, x_end);
+            assert_eq!(emu.state().frontlight_warmth, warmth);
+            assert_eq!(
+                emu.refresh_count(),
+                r0,
+                "no refresh while the finger is down"
+            );
+            assert_eq!(emu.frontlight_save_count(), save0);
+            assert!(emu.frontlight_pwm_count() >= pwm0 + 4);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            assert_eq!(emu.last_frontlight_save(), Some((level, warmth)));
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            assert_eq!(emu.state().page, page0);
             assert_eq!(emu.state().view, AppView::Reading);
 
-            // Open TouchHub on light-capable settled page: 10 targets, last target is inert hint band.
-            let hub_btn =
-                find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
-            tap_center(&mut emu, hub_btn, &mut clock);
-            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
-            assert_touch_hit_map_invariants(&emu, &format!("TouchHub hint {orientation:?}"));
-            assert_eq!(emu.displayed_hit_map().len(), 10);
-            let hint_rect = emu.displayed_hit_map().targets()[9].bounds;
-            let hint_cy = hint_rect.y + hint_rect.h / 2;
-            assert!(emu
-                .displayed_hit_map()
-                .swallows_swipe_at(TouchPoint::new(hint_rect.x + hint_rect.w / 2, hint_cy)));
+            // 3. A drag that comes back to the value it began at changes the
+            // light on the way and owes no refresh and no save.
+            let track = tracks.brightness;
+            let cy = track.y + track.h / 2;
+            let (r0, _, save0) = light_counts(&emu);
+            emu.touch_down(x2, cy, clock, None);
+            clock += 20;
+            emu.touch_move(x0, cy, clock);
+            assert_eq!(emu.state().frontlight_brightness, track_level(track, x0));
+            clock += 20;
+            emu.touch_move(x2, cy, clock);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.refresh_count(), r0);
+            assert_eq!(emu.frontlight_save_count(), save0);
 
-            let r0 = emu.refresh_count();
-            let pwm0 = emu.frontlight_pwm_count();
-            let b0 = emu.state().frontlight_brightness;
-            let w0 = emu.state().frontlight_warmth;
-            let page0 = emu.state().page;
-
-            // Recognized taps and swipes starting inside the hint must be inert,
-            // including attempted vertical edge slides at both ends of the band.
-            let left_x = hint_rect.x + 12;
-            let mid_x = hint_rect.x + hint_rect.w / 2;
-            let right_x = hint_rect.x + hint_rect.w - 12;
-            // Start near the top of the hint: its center is less than one swipe
-            // threshold from the bottom of the frame, even in portrait.
-            let down_y = hint_rect.y + 4;
-            for (sx, sy, ex, ey, expected) in [
-                (mid_x, hint_cy, mid_x, hint_cy, None),
-                (left_x, hint_cy, left_x, hint_cy - 80, Some(Up)),
-                (left_x, down_y, left_x, down_y + 80, Some(Down)),
-                (right_x, hint_cy, right_x, hint_cy - 80, Some(Up)),
-                (right_x, down_y, right_x, down_y + 80, Some(Down)),
-                (mid_x + 40, hint_cy, mid_x - 50, hint_cy, Some(Left)),
-                (mid_x - 40, hint_cy, mid_x + 50, hint_cy, Some(Right)),
-                (mid_x, down_y, mid_x + 20, down_y + 80, Some(Down)),
-            ] {
-                // The landscape hint is too close to the bottom to recognize a
-                // downward swipe. HitMap unit tests cover that routing directly.
-                if expected == Some(Down) && !app_core::is_portrait(orientation) {
-                    continue;
-                }
-                assert!(ey < emu.displayed_hit_map().frame_height);
-                let event = drag(&mut emu, &mut clock, sx, sy, ex, ey);
-                match expected {
-                    Some(direction) => assert!(
-                        matches!(event, Some(GestureEvent::Swipe { direction: actual, .. })
-                            if actual == direction),
-                        "{orientation:?}: expected {direction:?} swipe, got {event:?}"
-                    ),
-                    None => assert!(
-                        matches!(event, Some(GestureEvent::Tap { .. })),
-                        "{orientation:?}: expected tap, got {event:?}"
-                    ),
-                }
-                assert_eq!(emu.refresh_count(), r0);
-                assert_eq!(emu.frontlight_pwm_count(), pwm0);
-                assert_eq!(emu.state().frontlight_brightness, b0);
-                assert_eq!(emu.state().frontlight_warmth, w0);
-                assert_eq!(emu.state().page, page0);
+            // 4. A pull straight down from a track is not the dismiss swipe.
+            // Portrait only: the landscape row is too near the bottom edge.
+            if app_core::is_portrait(orientation) {
+                let top = tracks.brightness.y + 4;
+                emu.touch_down(x1, top, clock, None);
+                clock += 20;
+                emu.touch_move(x1 + 4, top + 60, clock);
+                clock += 20;
+                emu.touch_up(Some((x1 + 4, top + 100)), clock);
                 assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+                assert_eq!(emu.refresh_count(), r0);
+                assert_eq!(emu.state().frontlight_brightness, level);
             }
+        }
+    }
 
-            // Downward swipe from Aa still dismisses the hub cleanly, and bare-page edge slides work.
-            let aa_rect = find_target_rect(
-                &emu,
-                UiAction::OpenReadingOverlay(ReadingOverlay::TouchTypeSheet),
+    #[test]
+    fn a_hub_track_tap_and_the_signs_set_the_light() {
+        use app_core::ReadingOverlay;
+
+        let step = |warmth, up| UiAction::StepFrontlight { warmth, up };
+        let has_target = |emu: &Emulator, action| {
+            emu.displayed_hit_map()
+                .targets()
+                .iter()
+                .any(|t| t.tap == Some(action))
+        };
+        for orientation in ALL_ORIENTATIONS {
+            let mut clock = 10u32;
+            let mut emu = open_light_hub(orientation, &mut clock);
+            let tracks = emu.displayed_hit_map().light_tracks();
+            let quiet = app_core::TOUCH_STEP_REPAINT_QUIET_MS;
+
+            // 1. A tap on a track sets the value under it with one refresh
+            // and one save. A second tap on the same spot owes nothing.
+            let track = tracks.warmth;
+            let (x, y) = (track.x + track.w / 3, track.y + track.h / 2);
+            let warmth = track_level(track, x);
+            let (r0, pwm0, save0) = light_counts(&emu);
+            emu.touch_down(x, y, clock, None);
+            clock += 40;
+            assert_eq!(light_counts(&emu), (r0, pwm0, save0));
+            emu.touch_up(Some((x, y)), clock);
+            clock += 60;
+            assert_eq!(emu.state().frontlight_warmth, warmth);
+            assert_eq!(light_counts(&emu), (r0 + 1, pwm0 + 1, save0 + 1));
+            assert_eq!(emu.last_frontlight_save(), Some((0, warmth)));
+            emu.touch_down(x, y, clock, None);
+            clock += 40;
+            emu.touch_up(Some((x, y)), clock);
+            clock += 60;
+            assert_eq!(light_counts(&emu), (r0 + 1, pwm0 + 1, save0 + 1));
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            // 2. With the light off, minus is spent and plus steps up. Three
+            // quick taps move three steps and share one refresh.
+            assert!(!has_target(&emu, step(false, false)));
+            let plus = find_target_rect(&emu, step(false, true));
+            let (r0, _, save0) = light_counts(&emu);
+            for _ in 0..3 {
+                tap_center(&mut emu, plus, &mut clock);
+            }
+            assert_eq!(emu.state().frontlight_brightness, 15);
+            assert_eq!(
+                emu.refresh_count(),
+                r0,
+                "the value waits for the taps to stop"
             );
-            let event = drag(
-                &mut emu,
-                &mut clock,
-                aa_rect.x + aa_rect.w / 2,
-                aa_rect.y + 8,
-                aa_rect.x + aa_rect.w / 2,
-                aa_rect.y + 100,
-            );
-            assert!(matches!(
-                event,
-                Some(GestureEvent::Swipe {
-                    direction: Down,
-                    ..
-                })
-            ));
+            assert_eq!(emu.frontlight_save_count(), save0 + 3);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            let minus = find_target_rect(&emu, step(false, false));
+            tap_center(&mut emu, minus, &mut clock);
+            assert_eq!(emu.state().frontlight_brightness, 10);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(emu.refresh_count(), r0 + 2);
+
+            // 3. A tap past the right end of the rule is full brightness,
+            // where plus is spent and a tap on it does nothing.
+            let track = tracks.brightness;
+            let cy = track.y + track.h / 2;
+            emu.touch_down(track.x + track.w - 2, cy, clock, None);
+            clock += 40;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.state().frontlight_brightness, 100);
+            assert!(!has_target(&emu, step(false, true)));
+            let (r0, pwm0, save0) = light_counts(&emu);
+            tap_center(&mut emu, plus, &mut clock);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(light_counts(&emu), (r0, pwm0, save0));
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+            tap_center(&mut emu, minus, &mut clock);
+            assert_eq!(emu.state().frontlight_brightness, 95);
+            clock += quiet;
+            emu.advance_clock(clock);
+
+            // 4. Brightness to off keeps the level it came from, minus is
+            // spent there, and plus brings the light back.
+            emu.touch_down(track.x + track.w / 2, cy, clock, None);
+            clock += 20;
+            emu.touch_move(track.x + 1, cy, clock);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.state().frontlight_brightness, 0);
+            assert_eq!(emu.state().frontlight_saved_brightness, 95);
+            assert_eq!(emu.last_frontlight_save(), Some((0, warmth)));
+            assert!(!has_target(&emu, step(false, false)));
+            let (r0, pwm0, save0) = light_counts(&emu);
+            tap_center(&mut emu, minus, &mut clock);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(light_counts(&emu), (r0, pwm0, save0));
+            tap_center(&mut emu, plus, &mut clock);
+            assert_eq!(emu.state().frontlight_brightness, 5);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+
+            // 5. Warmth steps the same way and stops at warm.
+            let warmer = find_target_rect(&emu, step(true, true));
+            tap_center(&mut emu, warmer, &mut clock);
+            assert_eq!(emu.state().frontlight_warmth, warmth + 5);
+            clock += quiet;
+            emu.advance_clock(clock);
+            let track = tracks.warmth;
+            emu.touch_down(track.x + track.w - 2, track.y + track.h / 2, clock, None);
+            clock += 40;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.state().frontlight_warmth, 100);
+            assert!(!has_target(&emu, step(true, true)));
+            assert!(has_target(&emu, step(true, false)));
+
+            // 6. Closing the hub inside a step's quiet window draws the page
+            // once, and the window owes nothing more.
+            let cooler = find_target_rect(&emu, step(true, false));
+            tap_center(&mut emu, cooler, &mut clock);
+            let r0 = emu.refresh_count();
+            let close = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close, &mut clock);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
-            assert_eq!(emu.state().page, page0);
-            assert!(emu.displayed_hit_map().edge_slide_enabled);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            clock += quiet;
+            emu.advance_clock(clock);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            assert_eq!(emu.state().frontlight_warmth, 95);
+        }
+    }
 
-            // Bare-page left edge slide changes brightness cleanly.
+    #[test]
+    fn an_interrupted_hub_track_drag_keeps_the_last_value() {
+        use app_core::{touch::EdgeSide, ReadingOverlay};
+
+        for orientation in ALL_ORIENTATIONS {
+            let mut clock = 10u32;
+            let mut emu = open_light_hub(orientation, &mut clock);
+            let tracks = emu.displayed_hit_map().light_tracks();
+            let track = tracks.brightness;
+            let cy = track.y + track.h / 2;
+            let (x0, x1, x2) = (
+                track.x + track.w / 4,
+                track.x + track.w / 2,
+                track.x + (track.w * 3) / 4,
+            );
+
+            // 1. Lost contact: the drag ends on the last value it reached,
+            // saved once, and the hub is redrawn after the finger is gone.
+            let (r0, _, save0) = light_counts(&emu);
+            emu.touch_down(x0, cy, clock, None);
+            clock += 20;
+            emu.touch_move(x1, cy, clock);
+            let level = track_level(track, x1);
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert!(emu.touch_error().is_some());
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            assert_eq!(emu.last_frontlight_save(), Some((level, 0)));
+            assert_eq!(emu.refresh_count(), r0, "the finger is still on the glass");
+            // The rest of that contact moves nothing.
+            clock += 20;
+            emu.touch_move(x2, cy, clock);
+            assert_eq!(emu.state().frontlight_brightness, level);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += app_core::TOUCH_STEP_REPAINT_CONTACT_RETRY_MS + 20;
+            emu.advance_clock(clock);
+            assert_eq!(emu.refresh_count(), r0 + 1);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            // 2. The Home key during a drag: the value reached is saved, and
+            // the key closes the hub as it always does.
+            let (_, _, save0) = light_counts(&emu);
+            emu.touch_down(x1, cy, clock, None);
+            clock += 20;
+            emu.touch_move(x2, cy, clock);
+            assert_eq!(
+                emu.touch_phase(),
+                RecognizerPhase::Sliding(EdgeSide::BrightnessTrack)
+            );
+            let level = track_level(track, x2);
+            let page0 = emu.state().page;
+            emu.home_tap();
+            assert_eq!(emu.state().view, AppView::Reading);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            assert_eq!(emu.last_frontlight_save(), Some((level, 0)));
+            // The finger left on the glass does nothing to the page under it.
+            let r_closed = emu.refresh_count();
+            clock += 20;
+            emu.touch_move(x0, cy, clock);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 400;
+            emu.advance_clock(clock);
+            assert_eq!(emu.state().page, page0);
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.refresh_count(), r_closed);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+
+            // 3. Sleep during a drag saves the value reached and draws nothing
+            // over the sleep screen.
+            let mut clock = 10u32;
+            let mut emu = open_light_hub(orientation, &mut clock);
+            let save0 = emu.frontlight_save_count();
+            emu.touch_down(x0, cy, clock, None);
+            clock += 20;
+            emu.touch_move(x1, cy, clock);
+            let level = track_level(track, x1);
+            emu.input(Button::Power);
+            assert!(emu.sleeping());
+            assert_eq!(emu.state().frontlight_brightness, level);
+            assert_eq!(emu.frontlight_save_count(), save0 + 1);
+            let r_sleep = emu.refresh_count();
+            emu.touch_up(None, clock + 20);
+            emu.advance_clock(clock + 420);
+            assert_eq!(emu.refresh_count(), r_sleep);
+        }
+    }
+
+    #[test]
+    fn the_hub_light_rows_follow_the_board_and_leave_edge_slides_to_the_page() {
+        use app_core::{
+            touch::{EdgeSide, LightTracks},
+            ReadingOverlay,
+        };
+
+        for orientation in ALL_ORIENTATIONS {
+            let mut clock = 10u32;
+            let mut emu = open_light_hub(orientation, &mut clock);
+            let tracks = emu.displayed_hit_map().light_tracks();
+            assert!(!emu.displayed_hit_map().edge_slide_enabled);
+
+            // An edge slide's motion over the open hub is not a light slide.
+            let pwm0 = emu.frontlight_pwm_count();
+            emu.touch_down(15, 140, clock, None);
+            clock += 20;
+            emu.touch_move(15, 100, clock);
+            assert_ne!(emu.touch_phase(), RecognizerPhase::Sliding(EdgeSide::Left));
+            clock += 20;
+            emu.touch_up(Some((15, 60)), clock);
+            clock += 60;
+            assert_eq!(emu.frontlight_pwm_count(), pwm0);
+            assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
+
+            // Closed, the page takes edge slides again and has no tracks, so
+            // a sideways drag where a track was turns the page.
+            let close = find_target_rect(&emu, UiAction::DismissReadingOverlay);
+            tap_center(&mut emu, close, &mut clock);
+            assert!(emu.displayed_hit_map().edge_slide_enabled);
+            assert_eq!(emu.displayed_hit_map().light_tracks(), LightTracks::NONE);
             emu.touch_down(15, 240, clock, None);
             emu.touch_move(15, 160, clock + 20);
             emu.touch_up(Some((15, 160)), clock + 40);
             clock += 100;
-            assert_ne!(emu.state().frontlight_brightness, b0);
+            assert_ne!(emu.state().frontlight_brightness, 0);
+            let page0 = emu.state().page;
+            let track = tracks.brightness;
+            let cy = track.y + track.h / 2;
+            let brightness = emu.state().frontlight_brightness;
+            emu.touch_down(track.x + track.w - 20, cy, clock, None);
+            clock += 20;
+            emu.touch_move(track.x + 20, cy, clock);
+            clock += 20;
+            emu.touch_up(None, clock);
+            clock += 60;
+            assert_eq!(emu.state().page, page0 + 1);
+            assert_eq!(emu.state().frontlight_brightness, brightness);
 
-            // Turning frontlight_available off removes the hint target from TouchHub (9 targets).
+            // A board with no light has no rows and no tracks.
             emu.set_frontlight_available(false);
             let hub_btn =
                 find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
             tap_center(&mut emu, hub_btn, &mut clock);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
             assert_eq!(emu.displayed_hit_map().len(), 9);
+            assert_eq!(emu.displayed_hit_map().light_tracks(), LightTracks::NONE);
             let close_btn = find_target_rect(&emu, UiAction::DismissReadingOverlay);
             tap_center(&mut emu, close_btn, &mut clock);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::None);
 
-            // Pending position also suppresses the hint even when frontlight_available == true.
+            // The light does not wait for the book, so a place still pending
+            // keeps the rows.
             emu.set_frontlight_available(true);
             emu.state.touch_place_pending = true;
             emu.render(app_core::RenderKind::Page);
@@ -10176,7 +10505,8 @@ mod tests {
                 find_target_rect(&emu, UiAction::OpenReadingOverlay(ReadingOverlay::TouchHub));
             tap_center(&mut emu, hub_btn, &mut clock);
             assert_eq!(emu.state().reading_overlay, ReadingOverlay::TouchHub);
-            assert_eq!(emu.displayed_hit_map().len(), 9);
+            assert_eq!(emu.displayed_hit_map().len(), 15);
+            assert_eq!(emu.displayed_hit_map().light_tracks(), tracks);
         }
     }
 

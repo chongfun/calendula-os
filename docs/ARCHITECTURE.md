@@ -1239,8 +1239,8 @@ the full-measure Imprint touch shell across `Home`, `Library`, `Chapters`,
 `Settings`, and `Wireless` with renderer-owned `HitMap` invariants (all interactive
 targets `>= 56x56`, return and close targets `>= 64x56`,
 pairwise non-overlapping, capped at `MAX_HIT_TARGETS = 56` with `TouchHub`
-emitting 9 card targets (or 10 when the underlying reading page supports
-frontlight edge slides) plus outside-tap dismiss, strict modal
+emitting 9 card targets (or 15 on a board with a light, for the two light
+rows) plus outside-tap dismiss, strict modal
 isolation, and no `LegacyButton` bindings), while bare Reading suppresses bezel
 key hints (`"BACK RETURNS HOME"`, debug `last_button`) and keeps tap
 and horizontal swipe page turns (five targets from `reading_tap_zones`: the
@@ -1251,11 +1251,8 @@ below the hub zone and the right quarter go forward) plus a bordered opaque whit
 `Close`, `ProgressBand` swallow, `ChapterPrev`/`ChapterNext` discrete
 document-order navigation, `Library`, `Contents`, `Aa` enabled only when
 `TouchReadingHubCaps::READING_SURFACE_USABLE` is set and swallowed otherwise, and
-`Home`, plus a 10th inert italic frontlight-gesture hint band registered via
-`HitMap::push_inert` / `swallows_swipe_at` only when `frontlight_available &&
-!place_pending && reading_surface_usable()` so taps, holds, swipes, and
-edge-slide attempts on the hint stay inert without adjusting light, turning a
-page, or dismissing the hub) rendered from `ReadingHubModel` in both portrait and landscape
+`Home`, plus the brightness and warmth rows described below when
+`frontlight_available`) rendered from `ReadingHubModel` in both portrait and landscape
 (dismissed cleanly by `Close`/outside taps, by a downward swipe via `SwipePolicy::READING_HUB`
 that preserves the current page, by horizontal swipes or physical page keys that also turn one page,
 and by capacitive `HomeTap` dismissing the hub before returning Home). Tapping enabled `Aa` opens `ReadingOverlay::TouchTypeSheet` over the live reading
@@ -1373,6 +1370,38 @@ whitespace taps, disabled/current controls, boundary swipes, and ignored
 physical keys owe zero refreshes when the current frame is usable and no
 command was dispatched.
 
+On a board with a light the hub ends with a brightness row and a warmth row,
+stacked in portrait and side by side in landscape, each 56 px tall. A row is a
+minus, a track and a plus that tile it, so no tap inside the rows reaches the
+outside-tap dismiss. The rows do not wait for the book, so a pending place or
+an unreadable book keeps them. A board with no light has no rows and its hub
+is the nine base targets. The renderer registers each track with
+`HitMap::push_light_track`, which swallows taps, holds and swipes on it and
+records its bounds in the map's `LightTracks`. `TouchPollController` and both
+emulators hand those bounds to the recognizer at touch-down with
+`TouchRecognizer::set_light_tracks`.
+
+A contact that lands on a track reuses the edge-slide path with
+`EdgeSide::BrightnessTrack` or `EdgeSide::WarmthTrack`. For a track the
+event's `total_dy` carries the finger's place along the rule in permille
+(`light_track_permille`, with the rule inset `LIGHT_TRACK_INSET_PX` from both
+ends of the bounds so each end value can be reached). The recognizer claims
+the contact as a slide once it moves sideways past the tap drift. From then on
+the value follows the finger's x wherever the finger goes, stops at both ends,
+and the contact cannot become a swipe or a hold. A tap is one released end
+event with no start, at the place tapped. `EdgeSlideSession` rounds the place
+to the nearest `LIGHT_TRACK_STEP` (5%), drives the light through the same PWM
+signal with no refresh while the finger is down, and saves once when the
+contact ends on a value other than the one it began at. A drag that ends at
+off keeps the level it began at as the remembered brightness. A canceled
+contact, a frame change, Home, Power, or the hub closing ends the slide on the
+last value it accepted. The app task takes a track slide only from a settled
+frame whose modal is the hub (`edge_slide_frame_eligible`) while the hub is
+still open (`ReaderState::touch_light_slide_eligible`), and the page's edge
+slides stay with the bare page. A finished track slide sets the step repaint
+deadline to now, so the hub redraws once with the new value, after the finger
+lifts.
+
 Multi-page Library, Contents, and Settings lists (`page_count > 1`) show the
 current page and total page count in the header and draw vertical dividers on
 both sides of the center footer region even on the first and last pages (hiding
@@ -1405,6 +1434,10 @@ value change on each step. The label repaints once:
 `TOUCH_STEP_REPAINT_CONTACT_RETRY_MS` more while a finger is down, because a
 refresh would drop the tap in progress. Any other render draws the current
 label and cancels the held one. Both emulators hold the repaint the same way.
+The hub's minus and plus send the same action. With the hub open it moves one
+`LIGHT_TRACK_STEP` (`light_track_neighbor`), and the hub holds the repaint as
+Settings does (`ReaderState::touch_step_repaint_surface`). A sign at the end of
+its range is drawn dimmed and swallows the tap.
 
 On a board with a clock, Settings ends with a `Clock` row showing the time,
 or `not set`, and a `Set` button (`UiAction::OpenClock`). It is not a

@@ -48,17 +48,17 @@ x = 240
 y = 400
 advance_ms = 40
 
-# Tap Contents inside TouchHub (actions[1]: [264..464] x [588..640] on both X4 and X3).
+# Tap Contents inside TouchHub (x=340, y=566 hits it on both X4 and X3).
 [[steps]]
 touch = "down"
 x = 340
-y = 614
+y = 566
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 340
-y = 614
+y = 566
 advance_ms = 40
 
 [expect]
