@@ -177,18 +177,37 @@ impl Shelf {
         if self.unusable.contains(&style.file) {
             return Err(Refused::Unusable);
         }
-        self.use_cut(style, px);
-        let Some(cut) = self.cuts.last() else {
-            return Ok(());
+        let (first, rest) = if self.pages.is_some() {
+            let page = self.page_cut(style, px);
+            let sample = self.cut(style, px);
+            let missing = |ch: &char| {
+                !sample.is_some_and(|cut| cut.letters.contains_key(ch))
+                    && !page.is_some_and(|cut| cut.letters.contains_key(ch))
+            };
+            let mut text = text.filter(missing);
+            let Some(first) = text.next() else {
+                return Ok(());
+            };
+            if !files.go_on() {
+                return Err(Refused::Stopped);
+            }
+            let rest = text.collect::<Vec<_>>();
+            self.use_cut(style, px);
+            (first, rest)
+        } else {
+            self.use_cut(style, px);
+            let Some(cut) = self.cuts.last() else {
+                return Ok(());
+            };
+            let mut text = text.skip_while(|ch| cut.letters.contains_key(ch));
+            let Some(first) = text.next() else {
+                return Ok(());
+            };
+            if !files.go_on() {
+                return Err(Refused::Stopped);
+            }
+            (first, text.collect::<Vec<_>>())
         };
-        let mut text = text.skip_while(|ch| cut.letters.contains_key(ch));
-        let Some(first) = text.next() else {
-            return Ok(());
-        };
-        if !files.go_on() {
-            return Err(Refused::Stopped);
-        }
-        let rest = text.collect::<Vec<_>>();
         self.load(style.file, files)?;
         let tones = self.tones;
         self.with_face(|_, face, cut| {
@@ -252,11 +271,16 @@ impl Shelf {
     }
 
     /// Keeps the letters made until [`Self::end_sample`] apart, so that a sample
-    /// takes no room from the pages. Only the last style stays. A style that
-    /// pages use is worked on in place, since it has most of its letters.
+    /// takes no room from the pages and leaves their cuts untouched. Only the
+    /// last sample style stays; letters already in a page cut are reused in place.
     pub fn begin_sample(&mut self, style: Style, px: u8) {
-        if self.pages.is_none() && !self.holds(style, px) {
-            let sample = self.sample.take().into_iter().collect();
+        if self.pages.is_none() {
+            let sample = self
+                .sample
+                .take()
+                .filter(|cut| cut.is(style, px))
+                .into_iter()
+                .collect();
             self.pages = Some(core::mem::replace(&mut self.cuts, sample));
         }
     }
@@ -274,30 +298,42 @@ impl Shelf {
 
     /// Whether it has letters of a style, other than those of a sample.
     pub fn holds(&self, style: Style, px: u8) -> bool {
-        self.cut(style, px).is_some()
+        self.cut(style, px).is_some() || self.page_cut(style, px).is_some()
     }
 
     /// A letter [`Self::prepare`] has drawn, for a page or a sample. `None` when
     /// the font lacks it, or when it is not drawn yet.
     pub fn letter(&self, style: Style, px: u8, ch: char) -> Option<&Letter> {
-        self.shown(style, px)?.letters.get(&ch)?.as_ref()
+        self.entry(style, px, ch)?.as_ref()
     }
 
     /// Whether [`Self::prepare`] has found that the font lacks a letter. False
     /// for a letter it has not drawn yet.
     pub fn lacks(&self, style: Style, px: u8, ch: char) -> bool {
-        self.shown(style, px)
-            .is_some_and(|cut| matches!(cut.letters.get(&ch), Some(None)))
+        matches!(self.entry(style, px, ch), Some(None))
     }
 
     fn cut(&self, style: Style, px: u8) -> Option<&Cut> {
         self.cuts.iter().find(|cut| cut.is(style, px))
     }
 
-    fn shown(&self, style: Style, px: u8) -> Option<&Cut> {
-        let sample = self.sample.as_ref();
+    fn page_cut(&self, style: Style, px: u8) -> Option<&Cut> {
+        self.pages.as_deref()?.iter().find(|cut| cut.is(style, px))
+    }
+
+    fn entry(&self, style: Style, px: u8, ch: char) -> Option<&Option<Letter>> {
         self.cut(style, px)
-            .or_else(|| sample.filter(|cut| cut.is(style, px)))
+            .and_then(|cut| cut.letters.get(&ch))
+            .or_else(|| {
+                self.page_cut(style, px)
+                    .and_then(|cut| cut.letters.get(&ch))
+            })
+            .or_else(|| {
+                self.sample
+                    .as_ref()
+                    .filter(|cut| cut.is(style, px))
+                    .and_then(|cut| cut.letters.get(&ch))
+            })
     }
 
     /// Whether a style has letters that a copy lacks. `copy` is below 8, for a

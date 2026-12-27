@@ -303,8 +303,21 @@ impl Family {
 
     /// The font that stands in for a style, out of those `shelf` can draw.
     fn closest(&self, shelf: &Shelf, want: Want) -> Option<(&FontOnCard, Style)> {
+        self.closest_without(shelf, &[], want)
+    }
+
+    /// As [`Self::closest`], also skipping candidate refusals not yet applied to `shelf`.
+    fn closest_without(
+        &self,
+        shelf: &Shelf,
+        refused: &[u64],
+        want: Want,
+    ) -> Option<(&FontOnCard, Style)> {
         let fonts = self.fonts.iter();
-        let mut usable = fonts.filter(|font| !shelf.is_unusable(font.header.identity));
+        let mut usable = fonts.filter(|font| {
+            let id = font.header.identity;
+            !shelf.is_unusable(id) && !refused.contains(&id)
+        });
         let headers = usable.clone().map(|font| font.header);
         let (at, weight) = closest(headers, want.weight(), want.italic())?;
         let font = usable.nth(at)?;
@@ -595,33 +608,35 @@ impl OutlineFonts {
         want: Want,
         text: &str,
     ) -> Result<(), Refused> {
-        let Some((_, drawn)) = self.stand_in(family, want) else {
-            return Err(Refused::Unusable);
-        };
-        (self.watch)(true);
-        self.shelf.begin_sample(drawn, want.px());
-        let ready = self.make_sample(card, family, want, text);
-        self.shelf.end_sample();
-        (self.watch)(false);
-        ready
-    }
-
-    fn make_sample(
-        &mut self,
-        card: &mut impl Card,
-        family: usize,
-        want: Want,
-        text: &str,
-    ) -> Result<(), Refused> {
         let layout = Layout {
             family: self.families.get(family).ok_or(Refused::Unusable)?.identity,
             size: want.size,
             weight: want.weight,
         };
+        (self.watch)(true);
         if self.held_tables(family, want).is_none() {
             self.load_measures(card, family, layout);
         }
-        let (_, drawn) = self.stand_in(family, want).ok_or(Refused::Unusable)?;
+        let Some((_, drawn)) = self.stand_in(family, want) else {
+            (self.watch)(false);
+            return Err(Refused::Unusable);
+        };
+        self.shelf.begin_sample(drawn, want.px());
+        let ready = self.make_sample_letters(card, family, layout, want, drawn, text);
+        self.shelf.end_sample();
+        (self.watch)(false);
+        ready
+    }
+
+    fn make_sample_letters(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        layout: Layout,
+        want: Want,
+        drawn: Style,
+        text: &str,
+    ) -> Result<(), Refused> {
         if !self.shelf.holds(drawn, want.px()) {
             self.load_letters(card, family, layout, Some(drawn));
         }
@@ -733,10 +748,22 @@ impl OutlineFonts {
     }
 
     fn restore_measures(&mut self, family: usize, layout: Layout, saved: &[u8]) -> Option<()> {
+        let target = self.families.get(family)?;
         let mut saved = Fields(saved);
-        for _ in 0..saved.u8()? {
+        let count = usize::from(saved.u8()?);
+        let mut refused = Vec::new();
+        for _ in 0..count {
             let file = saved.u64()?;
-            self.shelf.refuse(file);
+            if !target.fonts.iter().any(|font| font.header.identity == file) {
+                return None;
+            }
+            // Do not refuse a font already proven usable in this session.
+            if self.shelf.is_loaded(file)
+                || self.tables.iter().any(|tables| tables.drawn.file == file)
+            {
+                return None;
+            }
+            refused.push(file);
         }
         let places: [u8; 4] = saved.bytes(4)?.try_into().ok()?;
         let mut distinct = Vec::new();
@@ -747,7 +774,7 @@ impl OutlineFonts {
         let mut found = Vec::new();
         for (want, at) in layout.wants().into_iter().zip(places) {
             let tables: &Tables = distinct.get(usize::from(at))?;
-            let (_, drawn) = self.stand_in(family, want)?;
+            let (_, drawn) = target.closest_without(&self.shelf, &refused, want)?;
             if drawn != tables.drawn {
                 return None;
             }
@@ -755,6 +782,9 @@ impl OutlineFonts {
                 want,
                 ..tables.clone()
             });
+        }
+        for file in refused {
+            self.shelf.refuse(file);
         }
         found.into_iter().for_each(|tables| self.keep(tables));
         Some(())
