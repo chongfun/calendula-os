@@ -114,14 +114,20 @@ struct RawSample {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Alternate button-order variant selected by compile-time FRONT_LAYOUT."
+)]
 enum FrontLayout {
     BackConfirmLeftRight,
     BackConfirmRightLeft,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Alternate button-order variant selected by compile-time SIDE_LAYOUT."
+)]
 enum SideLayout {
     PrevNext,
     NextPrev,

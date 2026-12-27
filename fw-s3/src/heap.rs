@@ -5,8 +5,6 @@
 //! name. From the moment that one is lent, Rust code allocates there too, so
 //! nothing of the session's ends up in the slower memory.
 
-#![allow(unsafe_code)] // The allocator and the PSRAM it hands out.
-
 use core::alloc::{GlobalAlloc, Layout};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +22,8 @@ static ALLOCATOR: Heaps = Heaps;
 
 struct Heaps;
 
+// GlobalAlloc is an unsafe trait.
+#[allow(unsafe_code)]
 // SAFETY: each call goes to a heap that is itself a `GlobalAlloc`, and memory
 // goes back to the heap it came from, as only `READING` has any in `EXTERNAL`.
 unsafe impl GlobalAlloc for Heaps {
@@ -49,6 +49,7 @@ unsafe impl GlobalAlloc for Heaps {
 }
 
 /// Lets card fonts allocate from `psram`. Call once.
+#[allow(unsafe_code)] // Adds the statically owned PSRAM slice to the reading heap.
 pub fn start_reading(psram: &'static mut [u8]) {
     debug_assert!(EXTERNAL.contains(&psram.as_ptr().addr()));
     // SAFETY: the memory is handed over for good.

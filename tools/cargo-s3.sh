@@ -15,9 +15,6 @@ fi
 if ! grep -qx "commit-hash: $S3_RUST_COMMIT" <<<"$compiler"; then
   echo "S3 compiler does not match tools/s3-toolchain.env; run tools/setup-s3.sh." >&2; exit 1
 fi
-if [ ! -x "$(dirname "$CLANG_PATH")/llvm-objdump" ]; then
-  echo "Xtensa LLVM tools missing; rerun tools/setup-s3.sh (--extended-llvm)." >&2; exit 1
-fi
 if [ "${1:-}" = --version ]; then
   printf '%s\n' "$compiler"
   exit 0

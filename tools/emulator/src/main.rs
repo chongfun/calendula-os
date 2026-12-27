@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(not(feature = "device-x3"))]
 mod panel;
 #[cfg(feature = "device-x3")]
@@ -2371,7 +2373,7 @@ fn storage_command_for_transition(
 /// Maps a pointer position inside the displayed native panel rectangle onto
 /// logical drawing-frame coordinates by inverting `FbFrame::map_to_native`
 /// against `framebuffer_to_color_image`'s raw native buffer.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Pointer coordinates, displayed rect bounds, frame orientation, and clamp flag.
 pub fn gui_pointer_to_logical(
     pos_x: f32,
     pos_y: f32,
@@ -2589,7 +2591,7 @@ impl GuiTouchBridge {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Event batch, window focus/pointer state, panel rects, epoch, and timestamp.
     fn process_events(
         &mut self,
         emulator: &mut Emulator,

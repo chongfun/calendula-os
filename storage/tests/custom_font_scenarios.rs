@@ -693,6 +693,21 @@ fn a_press_cancels_cold_metric_and_kerning_loads_within_one_read() {
     }
 }
 
+/// How many reads opening the book in `pack` makes before the first one in
+/// `start..end` of the card. A refusal any earlier misses that range.
+fn first_read_of_the_build_in(pack: &[u8], start: usize, end: usize) -> u32 {
+    let card = card_with(Some(pack.to_vec()));
+    let mut device = Device::wake(&card);
+    device.app.font_family = FontFamily::Custom;
+    device.open_library();
+    device.point_at(BOOK);
+    card.disk.watch_reads_in(Some((start, end)));
+    device.press_only(Button::Confirm);
+    device.run_queued();
+    assert!(card.disk.watched_reads() > 0, "the build reads the range");
+    card.disk.reads_before_watched()
+}
+
 /// If a kerning-table read fails during pagination, the book still opens and
 /// stays readable, but `BOOK.BIN` is not certified complete (`partial=true`,
 /// `resume_spine != 0`), so reopening after the card recovers rebuilds the
@@ -717,11 +732,12 @@ fn degraded_kerning_build_is_not_certified_for_reuse() {
     let kerning_start = pack_start + regular.kerning_offset as usize;
     let kerning_end = kerning_start + kerning_len;
     drop(probe);
+    let first = first_read_of_the_build_in(&pack, kerning_start, kerning_end);
 
     let mut degraded_card = None;
     let mut degraded_writes = 0u64;
 
-    for fault_at in 0..256u32 {
+    for fault_at in first..256u32 {
         let card = card_with(Some(pack.clone()));
         let mut device = Device::wake(&card);
         device.app.font_family = FontFamily::Custom;
@@ -1078,10 +1094,11 @@ fn degraded_metric_read_during_build_is_not_certified_for_reuse() {
     let metrics_start = pack_start + regular.metrics_offset as usize;
     let metrics_end = metrics_start + 95 * proto::font_pack::FONT_PACK_METRIC_BYTES;
     drop(probe);
+    let first = first_read_of_the_build_in(&pack, metrics_start, metrics_end);
 
     let mut degraded_card = None;
     let mut degraded_writes = 0u64;
-    for fault_at in 0..256u32 {
+    for fault_at in first..256u32 {
         let card = card_with(Some(pack.clone()));
         let mut device = Device::wake(&card);
         device.app.font_family = FontFamily::Custom;

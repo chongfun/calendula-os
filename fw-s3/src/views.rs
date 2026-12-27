@@ -17,7 +17,7 @@ pub(crate) fn render_with_hit_map(
     storage::views::render_with_hit_map(fb, request, sd_library, hit_map);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Framebuffer, request, store, fonts, root, band buffer, custom flag, and hit map; fires in every S3 build.
 pub(crate) fn render_reader_from_root_with_hit_map<D: embedded_sdmmc::BlockDevice>(
     fb: &mut Framebuffer,
     request: RenderRequest,

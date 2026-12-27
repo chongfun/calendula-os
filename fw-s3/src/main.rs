@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
+#![deny(clippy::large_stack_arrays)]
+#![deny(clippy::large_types_passed_by_value)]
 
 extern crate alloc;
 

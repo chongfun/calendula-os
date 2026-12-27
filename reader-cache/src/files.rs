@@ -6600,7 +6600,7 @@ where
     /// its text the content inline token). The token head is staged
     /// separately from the alt, so no buffer holds the two together on
     /// this frame.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Image record fields and surrounding run state written directly to the stream.
     pub fn push_image_record(
         &mut self,
         spine_index: u16,
@@ -6664,7 +6664,7 @@ where
     // One captured block, written out field by field rather than as a
     // record struct: the caller is the sink's own push_block, whose
     // arguments these already are.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Block record fields written directly to the content stream.
     pub fn push_block_record(
         &mut self,
         spine_index: u16,

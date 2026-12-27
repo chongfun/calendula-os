@@ -18,7 +18,6 @@
 //! raises `_stack_start` over the freed bytes. The radio's loss is
 //! compensated at runtime by the trimmed buffer config in
 //! `tasks/wifi.rs`.
-#![allow(unsafe_code)]
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -34,6 +33,8 @@ pub struct RawRegion {
     pub len: usize,
 }
 
+// Raw pointers are not Send on their own.
+#[allow(unsafe_code)]
 // Safety: a RawRegion is a one-way transfer of exclusive ownership; the
 // loaning side never touches the memory again.
 unsafe impl Send for RawRegion {}
@@ -60,6 +61,8 @@ pub struct SyncLoan {
 
 struct PrevFbSlot(UnsafeCell<MaybeUninit<display::fb::Framebuffer>>);
 
+// UnsafeCell is not Sync on its own.
+#[allow(unsafe_code)]
 // Safety: access is gated by PREV_FB_TAKEN below.
 unsafe impl Sync for PrevFbSlot {}
 
@@ -68,11 +71,13 @@ unsafe impl Sync for PrevFbSlot {}
 /// can claim the rest of the segment (see `fw-c3/build.rs`, which places
 /// this section and asserts its size). NOLOAD, so the display task claims
 /// it through here, which writes a cleared framebuffer first.
+#[allow(unsafe_code)] // Linker script places this NOLOAD framebuffer in DRAM2.
 #[link_section = ".dram2_prev_fb"]
 static PREV_FB_SLOT: PrevFbSlot = PrevFbSlot(UnsafeCell::new(MaybeUninit::uninit()));
 static PREV_FB_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Hands out the dram2-resident previous-frame buffer, exactly once.
+#[allow(unsafe_code)] // Writes the NOLOAD slot through its UnsafeCell.
 pub fn take_prev_fb() -> Option<&'static mut display::fb::Framebuffer> {
     if PREV_FB_TAKEN.swap(true, Ordering::SeqCst) {
         return None;
@@ -89,6 +94,7 @@ static HEAP_DONATED: AtomicBool = AtomicBool::new(false);
 
 /// Donates the three loaned regions to the esp-alloc heap the radio blob
 /// allocates from. Callable once; esp-alloc supports up to three regions.
+#[allow(unsafe_code)] // Hands raw regions to the allocator.
 pub fn donate_heap(heap_a: RawRegion, heap_b: RawRegion, heap_c: RawRegion) {
     if HEAP_DONATED.swap(true, Ordering::SeqCst) {
         return;
@@ -123,6 +129,7 @@ pub fn donate_heap(heap_a: RawRegion, heap_b: RawRegion, heap_c: RawRegion) {
 /// (the inflate window is the bulk of it), so the scratch must never be used
 /// as a scratch again — only the session-ending software reset brings the
 /// reader pipeline back.
+#[allow(unsafe_code)] // Rebuilds slices from the scratch's raw parts.
 pub(crate) fn dismantle_scratch(
     scratch: &'static mut storage::book_build::ReaderCacheScratch<'static>,
 ) -> SyncLoan {

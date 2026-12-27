@@ -4,6 +4,8 @@
 //! book bodies in; it reads frames back as RGBA straight out of wasm memory.
 //! No wasm-bindgen — the surface is a handful of scalars and buffer pointers.
 
+#![deny(unsafe_code)]
+
 mod books;
 mod library;
 
@@ -21,6 +23,7 @@ use display::fb::{FbFrame, Framebuffer};
 use display::font::{draw_text, literata, measure_text, FontStyle, TypeSettings};
 use display::{HEIGHT, WIDTH};
 use library::Row;
+use std::sync::{Mutex, PoisonError};
 use ui::app_render::{
     render_request_with_hit_map as render_shared, render_sleep as render_shared_sleep,
     UiRenderModel,
@@ -252,7 +255,7 @@ impl WebEmulator {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn set_custom_font_available(&mut self, available: bool) {
         if self.state.custom_font_available != available {
             self.state.custom_font_available = available;
@@ -514,7 +517,7 @@ impl WebEmulator {
                     if !warm && !is_type_relayout {
                         self.load_status = LoadStatus::Loading;
                     }
-                    self.wanted_book = book_text(book_index).is_none().then_some(book_index);
+                    self.wanted_book = (!has_book_text(book_index)).then_some(book_index);
                     let delay = if is_type_relayout {
                         let layout_key = (
                             book_index,
@@ -562,7 +565,7 @@ impl WebEmulator {
                     if !warm {
                         self.load_status = LoadStatus::Loading;
                     }
-                    self.wanted_book = book_text(book_index).is_none().then_some(book_index);
+                    self.wanted_book = (!has_book_text(book_index)).then_some(book_index);
                     let delay = if warm { REOPEN_BOOK_MS } else { OPEN_BOOK_MS };
                     self.ops
                         .retain(|(_, op)| !matches!(op, Op::FinishOpen { .. }));
@@ -804,7 +807,7 @@ impl WebEmulator {
                     resume,
                     chapter,
                 } => {
-                    if book_text(book_index).is_none() {
+                    if !has_book_text(book_index) {
                         // Body still in flight from the page; keep the
                         // loading plate up and poll again shortly.
                         self.ops.push((now + 50.0, op));
@@ -984,14 +987,16 @@ impl WebEmulator {
             ));
             return true;
         }
-        let Some(text) = book_text(book_index) else {
+        let Some(store) = with_book_text(book_index, |text| {
+            BookStore::build(
+                text,
+                self.state.type_settings(),
+                app_core::is_portrait(self.state.orientation),
+            )
+        }) else {
             return false;
         };
-        self.store = Some(BookStore::build(
-            text,
-            self.state.type_settings(),
-            app_core::is_portrait(self.state.orientation),
-        ));
+        self.store = Some(store);
         self.store_book = Some(book_index);
         self.load_status = LoadStatus::Ready;
         self.migrate_legacy_place(book_index);
@@ -1711,20 +1716,23 @@ fn folder_listed(
 // ---------------------------------------------------------------------------
 // Runtime book delivery. Only the shelf metadata is compiled in; the page
 // fetches each body (`_site/books/*.txt`) on demand and hands it over through
-// `x4_book_alloc` + `x4_book_ready`. Same single-threaded static-cell rules
-// as EMULATOR below.
+// `x4_book_alloc` + `x4_book_ready`. Behind mutexes for the same reason as
+// EMULATOR below.
 
 const BOOK_NONE: Option<String> = None;
-static mut BOOK_TEXTS: [Option<String>; SHELF.len()] = [BOOK_NONE; SHELF.len()];
-static mut INCOMING_BOOK: Vec<u8> = Vec::new();
+static BOOK_TEXTS: Mutex<[Option<String>; SHELF.len()]> = Mutex::new([BOOK_NONE; SHELF.len()]);
+static INCOMING_BOOK: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Delivered body of a shelf entry. The reference is only sound until the
-/// page redelivers that index; callers use it transiently to build a store.
-fn book_text(book_index: u16) -> Option<&'static str> {
-    unsafe {
-        #[allow(static_mut_refs)]
-        BOOK_TEXTS[book_index as usize % SHELF.len()].as_deref()
-    }
+fn has_book_text(book_index: u16) -> bool {
+    let texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    texts[book_index as usize % SHELF.len()].is_some()
+}
+
+/// Runs `f` with the delivered body of a shelf entry while holding the lock.
+/// Lock order is strictly `EMULATOR` -> `BOOK_TEXTS`.
+fn with_book_text<R>(book_index: u16, f: impl FnOnce(&str) -> R) -> Option<R> {
+    let texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    texts[book_index as usize % SHELF.len()].as_deref().map(f)
 }
 
 fn draw_centered(
@@ -1807,7 +1815,7 @@ fn now_ms_u32(now: f64) -> u32 {
 /// CSS-transformed canvas rect) onto logical drawing-frame coordinates, matching
 /// `web/index.html`'s pointer mapper across `.device.portrait`, `.device.buttons-up`,
 /// and X4 `blit()` Y-flip.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn web_client_to_logical(
     u: f32,
     v: f32,
@@ -1816,8 +1824,9 @@ pub fn web_client_to_logical(
     web_client_to_logical_with_clamp(u, v, orientation, false)
 }
 
-/// Like [`web_client_to_logical`], optionally clamping out-of-range `(u, v)`
-/// coordinates into `[0, 1)` during active drag/release tracking.
+/// Maps normalized visual canvas coordinates `(u, v)` into logical frame
+/// coordinates, optionally clamping out-of-range coordinates into `[0, 1)`
+/// during active drag/release tracking.
 pub fn web_client_to_logical_with_clamp(
     u: f32,
     v: f32,
@@ -1858,41 +1867,49 @@ pub fn web_client_to_logical_with_clamp(
 }
 
 // ---------------------------------------------------------------------------
-// Raw wasm ABI. Single-threaded by construction; the browser calls in on one
-// thread and every export goes through the same static cell.
+// Raw wasm ABI. Single-threaded in the browser; Mutex keeps the statics safe
+// under `#![deny(unsafe_code)]` and coordinates unit tests. `Box` keeps
+// exported framebuffer/snapshot/places pointers at stable heap addresses.
 
-static mut EMULATOR: Option<WebEmulator> = None;
+static EMULATOR: Mutex<Option<Box<WebEmulator>>> = Mutex::new(None);
 
-fn emulator() -> &'static mut WebEmulator {
-    unsafe {
-        #[allow(static_mut_refs)]
-        EMULATOR.get_or_insert_with(WebEmulator::boot)
-    }
+fn with_emulator<R>(f: impl FnOnce(&mut WebEmulator) -> R) -> R {
+    let mut guard = EMULATOR.lock().unwrap_or_else(PoisonError::into_inner);
+    let emu = guard.get_or_insert_with(|| Box::new(WebEmulator::boot()));
+    f(emu)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_boot() {
-    emulator();
+    with_emulator(|_| {});
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_set_input_model(model: u32) {
     let model = match model {
         1 => app_core::UiInputModel::TouchFirst,
         _ => app_core::UiInputModel::BezelKeys,
     };
-    emulator().set_input_model(model);
+    with_emulator(|emu| emu.set_input_model(model));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_set_frontlight_available(available: u32) {
-    emulator().set_frontlight_available(available != 0);
+    with_emulator(|emu| emu.set_frontlight_available(available != 0));
 }
 
 /// Give the board a clock, as the X4 Pro has. `minute_of_day` past 1439
 /// means a clock with no time set; `second` places the page time `now_ms`
 /// within its minute, so the next minute turns over when the wall clock's
 /// does.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_set_clock(minute_of_day: u32, second: u32, now_ms: f64) {
     let clock = if minute_of_day < u32::from(app_core::MINUTES_PER_DAY) {
@@ -1901,39 +1918,53 @@ pub extern "C" fn x4_set_clock(minute_of_day: u32, second: u32, now_ms: f64) {
         app_core::WallClock::UNSET
     };
     let set_at = now_ms - f64::from(second.min(59)) * 1000.0;
-    emulator().set_wall_clock(clock, set_at);
+    with_emulator(|emu| emu.set_wall_clock(clock, set_at));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_toggle_frontlight() {
-    emulator().toggle_frontlight();
+    with_emulator(WebEmulator::toggle_frontlight);
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_brightness() -> u32 {
-    u32::from(emulator().state.frontlight_brightness)
+    with_emulator(|emu| u32::from(emu.state.frontlight_brightness))
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_warmth() -> u32 {
-    u32::from(emulator().state.frontlight_warmth)
+    with_emulator(|emu| u32::from(emu.state.frontlight_warmth))
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_pwm_count() -> u32 {
-    emulator().frontlight_pwm_count as u32
+    with_emulator(|emu| emu.frontlight_pwm_count as u32)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frontlight_save_count() -> u32 {
-    emulator().frontlight_save_count as u32
+    with_emulator(|emu| emu.frontlight_save_count as u32)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_home_tap(now_ms: f64) {
-    emulator().home_tap(now_ms);
+    with_emulator(|emu| emu.home_tap(now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_key(button: u32, now_ms: f64) {
     let button = match button {
@@ -1945,37 +1976,49 @@ pub extern "C" fn x4_key(button: u32, now_ms: f64) {
         5 => Button::PagePrevious,
         _ => Button::PageNext,
     };
-    emulator().input(button, now_ms);
+    with_emulator(|emu| emu.input(button, now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_tick(now_ms: f64) {
-    emulator().tick(now_ms);
+    with_emulator(|emu| emu.tick(now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_down(x: u32, y: u32, now_ms: f64) {
-    emulator().touch_down(x, y, now_ms);
+    with_emulator(|emu| emu.touch_down(x, y, now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_move(x: u32, y: u32, now_ms: f64) {
-    emulator().touch_move(x, y, now_ms);
+    with_emulator(|emu| emu.touch_move(x, y, now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_up(x: u32, y: u32, now_ms: f64) {
-    emulator().touch_up(x, y, now_ms);
+    with_emulator(|emu| emu.touch_up(x, y, now_ms));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_touch_cancel(now_ms: f64) {
-    emulator().touch_cancel(now_ms);
+    with_emulator(|emu| emu.touch_cancel(now_ms));
 }
 
 /// Maps normalized visual canvas coordinates `(u, v)` into packed logical
 /// frame coordinates `((x as u32) << 16) | (y as u32)`, or `u32::MAX` if invalid
 /// or out of bounds when `clamp == 0`.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_canvas_to_logical(u: f32, v: f32, orientation: u32, clamp: u32) -> u32 {
     let orientation = match orientation {
@@ -1991,62 +2034,84 @@ pub extern "C" fn x4_canvas_to_logical(u: f32, v: f32, orientation: u32, clamp: 
     }
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frame_ptr() -> *const u8 {
-    emulator().rgba.as_ptr()
+    with_emulator(|emu| emu.rgba.as_ptr())
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_frame_seq() -> u32 {
-    emulator().frame_seq
+    with_emulator(|emu| emu.frame_seq)
 }
 
 /// Refresh mode of the most recent panel write: 0 none, 1 full, 2 fast,
 /// 3 fast-clean (RefreshMode discriminant + 1).
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_last_refresh() -> u32 {
-    emulator().last_refresh
+    with_emulator(|emu| emu.last_refresh)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_sleeping() -> u32 {
-    emulator().sleeping as u32
+    with_emulator(|emu| emu.sleeping as u32)
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_snapshot_ptr() -> *const u32 {
-    let emu = emulator();
-    emu.refresh_snapshot();
-    emu.snapshot.as_ptr()
+    with_emulator(|emu| {
+        emu.refresh_snapshot();
+        emu.snapshot.as_ptr()
+    })
 }
 
 /// Every shelf book's reading place, for the page to save beside the
 /// snapshot: `x4_place_count` words, one per shelf index, each the first
 /// block of the page last read or u32::MAX for a book not read yet.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_places_ptr() -> *const u32 {
-    let emu = emulator();
-    emu.refresh_place_words();
-    emu.place_words.as_ptr()
+    with_emulator(|emu| {
+        emu.refresh_place_words();
+        emu.place_words.as_ptr()
+    })
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_place_count() -> u32 {
     SHELF.len() as u32
 }
 
 /// Restore one word of a saved `x4_places_ptr` (`-places-v2`).
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_restore_place(book_index: u32, anchor: u32) {
-    emulator().restore_place(book_index, anchor);
+    with_emulator(|emu| emu.restore_place(book_index, anchor));
 }
 
 /// Restore one word of a legacy v1 paragraph-index places array (`-places-v1`).
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_restore_legacy_place(book_index: u32, block_index: u32) {
-    emulator().restore_legacy_place(book_index, block_index);
+    with_emulator(|emu| emu.restore_legacy_place(book_index, block_index));
 }
 
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_restore(
     book_id: u32,
@@ -2061,70 +2126,69 @@ pub extern "C" fn x4_restore(
     front_buttons: u32,
     alignment: u32,
 ) {
-    emulator().restore([
-        book_id,
-        chapter,
-        page,
-        orientation,
-        policy,
-        size,
-        spacing,
-        weight,
-        family,
-        front_buttons,
-        alignment,
-    ]);
+    with_emulator(|emu| {
+        emu.restore([
+            book_id,
+            chapter,
+            page,
+            orientation,
+            policy,
+            size,
+            spacing,
+            weight,
+            family,
+            front_buttons,
+            alignment,
+        ]);
+    });
 }
 
 /// Shelf index of the book body the emulator is waiting on, or -1. The page
 /// polls this each frame and answers with `x4_book_alloc` + `x4_book_ready`.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_book_wanted() -> i32 {
-    match emulator().wanted_book {
+    with_emulator(|emu| match emu.wanted_book {
         Some(index) => i32::from(index),
         None => -1,
-    }
+    })
 }
 
 /// Stage an incoming book body: returns a `len`-byte buffer for the page to
 /// copy the fetched text into. Growing the buffer may move wasm memory, so
 /// the page must take its view of memory after this call.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_book_alloc(len: u32) -> *mut u8 {
-    unsafe {
-        #[allow(static_mut_refs)]
-        {
-            INCOMING_BOOK.clear();
-            INCOMING_BOOK.resize(len as usize, 0);
-            INCOMING_BOOK.as_mut_ptr()
-        }
-    }
+    let mut incoming = INCOMING_BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    incoming.clear();
+    incoming.resize(len as usize, 0);
+    incoming.as_mut_ptr()
 }
 
 /// Commit the staged buffer as shelf entry `index`'s body. Any open waiting
 /// on it (the loading plate, or boot's Continue metadata) resolves on the
 /// next `x4_tick` via the poll op the open left behind.
+// Exported wasm C ABI symbol.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn x4_book_ready(index: u32) {
     let index = index as usize % SHELF.len();
-    unsafe {
-        #[allow(static_mut_refs)]
-        {
-            let bytes = core::mem::take(&mut INCOMING_BOOK);
-            BOOK_TEXTS[index] = Some(String::from_utf8_lossy(&bytes).into_owned());
+    let bytes = {
+        let mut incoming = INCOMING_BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        core::mem::take(&mut *incoming)
+    };
+    {
+        let mut texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+        texts[index] = Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    with_emulator(|emu| {
+        if emu.wanted_book == Some(index as u16) {
+            emu.wanted_book = None;
         }
-    }
-    let emu = emulator();
-    if emu.wanted_book == Some(index as u16) {
-        emu.wanted_book = None;
-    }
-}
-
-// TypeSettings is compared in store_ready_for; keep the import used even in
-// builds where inference would otherwise drop it.
-#[allow(dead_code)]
-fn _settings_witness(settings: TypeSettings) -> TypeSettings {
-    settings
+    });
 }
 
 #[cfg(test)]
@@ -2151,14 +2215,8 @@ mod tests {
     /// for, the way `index.html`'s `deliverBook` does, then tick.
     fn pump(emu: &mut WebEmulator, now: f64) {
         if let Some(index) = emu.wanted_book.take() {
-            // SAFETY: the caller holds SERIAL, so no other test is reading or
-            // writing the book bodies.
-            unsafe {
-                #[allow(static_mut_refs)]
-                {
-                    BOOK_TEXTS[usize::from(index)] = Some(BODIES[usize::from(index)].to_string());
-                }
-            }
+            let mut texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+            texts[usize::from(index)] = Some(BODIES[usize::from(index)].to_string());
         }
         emu.tick(now);
     }
@@ -3349,12 +3407,9 @@ mod tests {
         let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         // Ensure shelf book 5 has no resident body yet so entering Contents
         // renders "no chapters found" with 0 drawn rows.
-        // SAFETY: SERIAL serializes access to BOOK_TEXTS across tests.
-        unsafe {
-            #[allow(static_mut_refs)]
-            {
-                BOOK_TEXTS[5] = None;
-            }
+        {
+            let mut texts = BOOK_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+            texts[5] = None;
         }
         let mut emu = WebEmulator::boot();
         emu.restore_active_book(app_core::ReaderSource::sd(5).book_id(), 0, 0);
@@ -3835,13 +3890,12 @@ mod tests {
         x4_boot();
         x4_set_input_model(1);
         x4_set_frontlight_available(1);
-        assert_eq!(
-            emulator().state.input_model,
-            app_core::UiInputModel::TouchFirst
-        );
-        assert!(emulator().state.frontlight_available);
+        with_emulator(|emu| {
+            assert_eq!(emu.state.input_model, app_core::UiInputModel::TouchFirst);
+            assert!(emu.state.frontlight_available);
+        });
         x4_home_tap(5_000.0);
-        assert_eq!(emulator().state.view, AppView::Home);
+        with_emulator(|emu| assert_eq!(emu.state.view, AppView::Home));
     }
 
     #[test]

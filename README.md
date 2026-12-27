@@ -189,7 +189,7 @@ tools/cargo-c3.sh run -p fw-c3 --release --features device-x3   # X3: build, fla
 tools/cargo-c3.sh run -p fw-c3 --release                  # X4: build, flash, serial monitor
 tools/check.sh fast                                       # fmt, clippy, host tests
 tools/check.sh s3                                         # X4 Pro firmware lint and stack check; add `sticky` for the Sticky
-tools/check.sh emulator                                   # X3 + X4 golden frames, web emulator
+tools/check.sh emulator                                   # X3 + X4 golden frames, web emulator, preview lint
 tools/check.sh all                                        # complete required Rust/firmware verification, before a pull request
 ```
 

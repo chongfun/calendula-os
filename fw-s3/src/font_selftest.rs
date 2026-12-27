@@ -1,8 +1,6 @@
 //! Loads every TTF and OTF family on the card at boot and logs what it took
 //! (`font-selftest` feature only). The reader starts as usual afterwards.
 
-#![allow(unsafe_code)] // Stack painting.
-
 use display::font::{FontSize, FontStyle, FontWeight};
 use display::gray::GrayGlyph;
 use esp_hal::time::Instant;
@@ -95,6 +93,7 @@ fn fold(seed: u32, glyph: GrayGlyph<'_>) -> u32 {
 }
 
 /// Runs `work` and returns the stack it used below this call.
+#[allow(unsafe_code)] // Stack painting and readback below this frame.
 #[inline(never)]
 fn stack_used<R>(work: impl FnOnce() -> R) -> (R, usize) {
     const PAINT: u32 = 0x5AFE_57AC;

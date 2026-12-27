@@ -1198,7 +1198,7 @@ impl<'a> LineWindow<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // DP relaxation state, candidate line metrics, measure callback, and line ending.
     fn relax(
         &mut self,
         start: usize,

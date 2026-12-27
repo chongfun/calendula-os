@@ -354,7 +354,7 @@ where
 /// cache-first, open-once-on-miss policy and the pair `previous` carries.
 // Over the limit: size, weight and style stay separate arguments so the
 // caller's cursor state is the only owner of layout context.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Root dir, store, metric cache, font face selection, text run, previous glyph, and visitor.
 pub fn for_each_metric<
     D,
     T,
@@ -408,7 +408,7 @@ where
 /// a join the line builder measures between words. It comes from RAM once
 /// the face's table is resident. Returns `None` when a nonresident table
 /// could not be opened or read.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Root dir, store, metric cache, font face selection, and glyph pair.
 pub fn kerning<D, T, const MAX_DIRS: usize, const MAX_FILES: usize, const MAX_VOLUMES: usize>(
     root: &Directory<'_, D, T, MAX_DIRS, MAX_FILES, MAX_VOLUMES>,
     source: &ReaderStore,
@@ -452,7 +452,7 @@ where
 /// to the press within one read.
 // Keep the pack's file state out of the deeper EPUB build stack.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Root dir, framebuffer, store, caches, page record, cancellation predicate, and image drawer.
 pub fn draw_reading_page_body<
     D,
     T,
@@ -639,7 +639,7 @@ pub enum CustomPreviewOutcome {
 /// the built-in face.
 // Keep the pack's file state out of the caller's stack frame.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)] // Root dir, framebuffer, store, caches, type settings, preview bounds, and sample text.
 pub fn draw_settings_preview<
     D,
     T,
@@ -825,7 +825,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
         face_of(self.file, self.source, size, weight, style)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, text run, font selection, and baseline coordinates.
     fn draw_styled_line(
         &mut self,
         fb: &mut Framebuffer,
@@ -865,7 +865,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
     /// Justified counterpart of `draw_styled_line`, spreading the leftover
     /// width over inter-word spaces exactly as `ui::reading` does for the
     /// built-in faces.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, text run, font selection, and justified baseline span.
     fn draw_justified_line(
         &mut self,
         fb: &mut Framebuffer,
@@ -966,7 +966,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
 
     /// `draw_justified_line` for a line holding inline images, an image
     /// counting as a word.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, images, text run, font selection, justified span, and image callback.
     fn draw_justified_inline_line(
         &mut self,
         fb: &mut Framebuffer,
@@ -1020,7 +1020,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
     /// Draw the same glyph advances that CustomInkCursor measures. Keep
     /// the subpixel pen through spaces, style changes and inline objects;
     /// rounding each word separately can exceed the page's hanging reserve.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, text run, font selection, baseline, slack distribution, and optional images.
     fn draw_fractional_justified_line(
         &mut self,
         fb: &mut Framebuffer,
@@ -1085,7 +1085,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
     /// `draw_styled_line` for a line holding inline images: the style
     /// carries on past each image, and each image goes to `draw_image`
     /// where it stands, its bottom row just above the baseline.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, images, text run, font selection, baseline coordinates, and image callback.
     fn draw_inline_styled_line(
         &mut self,
         fb: &mut Framebuffer,
@@ -1428,7 +1428,7 @@ impl<F: FaceFile> CustomFontFile<'_, F> {
         Some(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Framebuffer, preview line, face record, bounds, baseline, ink, and justification flag.
     fn draw_preview_line(
         &mut self,
         fb: &mut Framebuffer,

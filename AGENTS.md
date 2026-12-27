@@ -56,17 +56,20 @@ Use the repository verification entry points:
   rather than skipping when ruff is absent.
 - `tools/check.sh fast` for normal Rust changes.
 - `tools/check.sh emulator` for UI, layout, rendering, typography, reader-state, or golden-frame changes.
-  It includes `tools/check.sh web-emulator`, which checks the browser build on both boards.
+  It includes `tools/check.sh web-emulator`, which checks the browser build on both boards,
+  and `tools/check.sh preview`, which formats and lints `tools/preview`.
 - `tools/check.sh firmware` for firmware, HAL, board-specific, or release-sensitive changes.
 - `tools/check.sh all` before a pull request is considered ready.
 
 Changes affecting boards, rendering, or firmware must be checked for both X4 and X3.
 
-`tools/check.sh` covers the X4 and X3 device configurations, but not every
-optional feature. When changing feature-gated code, additionally compile or
-lint every affected valid feature combination. For example:
+`tools/check.sh` covers the X4 and X3 device configurations (including
+`ota-selftest` and `bench-selftest` under `clippy-firmware`), but not every
+optional feature (such as `builtin-custom-font` or `light-sleep-trial-*`).
+When changing feature-gated code, additionally compile or lint every affected
+valid feature combination. For example:
 
-    tools/cargo-c3.sh clippy -p fw-c3 --features ota-selftest -- -D warnings
+    tools/cargo-c3.sh clippy -p fw-c3 --features device-x3,light-sleep-trial-ck8m-pd -- -D warnings
 
 Do not use `--all-features` as a substitute for the repository's defined
 matrix. The `builtin-custom-font` case needs special handling: the checked-in
@@ -136,9 +139,10 @@ these is wrong:
   `builtin-custom-font` compiles in a generated typeface; `ota-selftest` is
   an on-device flash exerciser that must never reach a release.
   `--all-features` builds a nonsense hybrid and verifies nothing.
-  `tools/check.sh` covers both devices but does not enable
-  `builtin-custom-font` or `ota-selftest`; see the verification note above
-  for how to check those paths. Keep new features additive and document
+  `tools/check.sh` covers both devices (including `ota-selftest` and
+  `bench-selftest` under `clippy-firmware`) but does not enable
+  `builtin-custom-font` or `light-sleep-trial-*`; see the verification note
+  above for how to check those paths. Keep new features additive and document
   their interactions in Cargo.toml comments as the existing ones do.
 - Prefer crates already in the tree. A new dependency must support the
   firmware target as `no_std`, with default features trimmed, and be weighed

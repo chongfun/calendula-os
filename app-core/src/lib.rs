@@ -6636,7 +6636,7 @@ impl ReaderState {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)] // Loaded book metadata fields passed directly to avoid a single-use wrapper struct.
     fn apply_loaded_metadata(
         &mut self,
         book_id: u32,

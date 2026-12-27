@@ -1088,7 +1088,6 @@ fn fault_to_jpeg(fault: Fault) -> JpegError {
 /// (stored ZIP payload or inflated spool file), reconstructing multi-scan
 /// progressive (`SOF2`) AC coefficients when scratch holds the scan tables.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn decode_jpeg_reader<D, T, const ND: usize, const NF: usize, const NV: usize>(
     record: PackRecord,
     total_len: u32,

@@ -23,3 +23,9 @@ png = "0.17"
 proto = { path = "../../proto" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
