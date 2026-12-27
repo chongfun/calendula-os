@@ -18,6 +18,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # The check of the S3 image before it is packaged runs on this Python.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
       - name: Install Rust (rust-toolchain.toml)
         run: rustup toolchain install --profile minimal
 

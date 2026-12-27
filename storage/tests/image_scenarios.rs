@@ -1636,3 +1636,29 @@ fn a_page_with_images_is_not_drawn_ahead() {
     }
     assert!(with_images > 0 && text_only > 0);
 }
+
+/// While a book is laid out again, the page the reader left keeps its
+/// pictures, whichever typeface was chosen.
+#[cfg(feature = "touch-ui")]
+#[test]
+fn a_page_left_for_another_typeface_still_reads_its_pictures() {
+    let card = Card::blank();
+    card.put(&format!("BOOKS/{BOOK}"), &picture_book());
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.settle();
+    let left = device.frame().expect("a frame is up");
+    assert!(storage::views::reader_page_has_images(left, &device.store));
+    for font_pack in [0, 1] {
+        let plate = app_core::RenderRequest {
+            font_family: display::font::FontFamily::Custom,
+            font_pack,
+            ..left
+        };
+        assert_eq!(
+            storage::views::pending_type_plate_reads_card(plate, &device.store),
+            (false, true),
+            "pack {font_pack}"
+        );
+    }
+}

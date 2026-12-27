@@ -1,6 +1,6 @@
 use core::task::Waker;
 
-use crate::board::{BoardFrontlight, BoardMedia, BoardPanel};
+use crate::board::{BoardFrontlight, BoardMedia, BoardPanel, BoardProbe};
 use app_core::storage_loop::{
     loop_arm, owed_work, owed_work_delay_ms, Drained, LoopArm, OpenAction, OpenSequence, OwedWork,
     SleepAction, SleepRefusal, SleepSequence,
@@ -14,6 +14,7 @@ use display::epd::RefreshMode;
 use display::fb::Framebuffer;
 use embassy_futures::select::{select, select5, Either, Either5};
 use embassy_time::{Duration, Instant};
+use fw_common::board::FrontlightControl;
 pub(crate) use fw_common::send_display_event;
 use fw_common::{
     library_event_holder, own_waker, place_held_display_event, place_held_library_event,
@@ -77,7 +78,7 @@ pub async fn run(
     mut media: BoardMedia,
     mut frontlight: BoardFrontlight,
     mut woke_on_sleep_screen: Option<crate::sleep_marker::SleepScreen>,
-    probe_diag: crate::epd_probe::ProbeDiag,
+    probe_diag: BoardProbe,
     scratch: &'static mut ReaderCacheScratch<'static>,
     gray_planes: Option<[&'static mut Framebuffer; 2]>,
 ) {
@@ -88,6 +89,11 @@ pub async fn run(
     let prev_fb = crate::sync_mem::take_prev_fb().expect("prev_fb claimed once");
     // PSRAM holds both the planes and the card's TTF and OTF fonts.
     let has_psram = gray_planes.is_some();
+    #[cfg(all(feature = "sticky", feature = "bench-selftest"))]
+    let gray_planes: Option<[&'static mut Framebuffer; 2]> = {
+        media.lend_bench_frames(gray_planes);
+        None
+    };
     // Reading pages come out in gray only when the frames can hold it.
     if let Some([drawn, shown]) = gray_planes.filter(|_| media.can_show_gray()) {
         fb.attach_gray(drawn);
@@ -537,10 +543,11 @@ pub async fn run(
                         // A normal Reading render can draw the loading plate
                         // too, not just the storage-driven flush_plate path.
                         // Keep that fact until the real page replaces it.
+                        let counted = counted_mode(mode, effective_mode);
                         if shows_plate {
-                            refresh_planner.record_loading_plate(request, mode);
+                            refresh_planner.record_loading_plate(request, counted);
                         } else {
-                            refresh_planner.record_render_showing(request, mode, shows_pictures);
+                            refresh_planner.record_render_showing(request, counted, shows_pictures);
                         }
                         prev_fb.copy_from(fb);
                     }
@@ -906,17 +913,11 @@ pub async fn run(
                     )
                     .is_some_and(|open| !matches!(open.next(), OpenAction::Refuse { .. }));
                     if refresh_planner.screen_on() && will_stage {
-                        let relayout_dismissed = matches!(
-                            command,
-                            StorageCommand::OpenBook { request_id, .. }
-                                if fw_common::is_type_relayout_dismissed(request_id)
-                        );
                         match open_loading_plate_request_for_touch_display(
                             &command,
                             &mut media.card(),
                             sd_library,
                             &refresh_planner,
-                            relayout_dismissed,
                         ) {
                             OpenPlate::BookOpen(loading_request) => {
                                 crate::views::render_with_hit_map(
@@ -928,7 +929,7 @@ pub async fn run(
                                 let _ = shown_has_images;
                                 shown_has_images = false;
                                 flush_plate(
-                                    media.panel_mut(),
+                                    media.plate_panel(),
                                     fb,
                                     prev_fb,
                                     &mut refresh_planner,
@@ -938,10 +939,7 @@ pub async fn run(
                                 )
                                 .await;
                             }
-                            OpenPlate::TypeRelayout {
-                                request: loading_request,
-                                request_id,
-                            } => {
+                            OpenPlate::TypeRelayout(loading_request) => {
                                 let (_, shows_images) = crate::views::pending_type_plate_reads_card(
                                     loading_request,
                                     sd_library,
@@ -966,19 +964,17 @@ pub async fn run(
                                         hit_map,
                                     );
                                 }
-                                if !fw_common::is_type_relayout_dismissed(request_id) {
-                                    shown_has_images = shows_images;
-                                    flush_plate(
-                                        media.panel_mut(),
-                                        fb,
-                                        prev_fb,
-                                        &mut refresh_planner,
-                                        loading_request,
-                                        hit_map,
-                                        PlateMode::TypeRelayout(request_id),
-                                    )
-                                    .await;
-                                }
+                                shown_has_images = shows_images;
+                                flush_plate(
+                                    media.plate_panel(),
+                                    fb,
+                                    prev_fb,
+                                    &mut refresh_planner,
+                                    loading_request,
+                                    hit_map,
+                                    PlateMode::Standard,
+                                )
+                                .await;
                             }
                             OpenPlate::None => {}
                         }
@@ -1085,7 +1081,7 @@ pub async fn run(
                             }
                             crate::views::render_with_hit_map(fb, note, sd_library, hit_map);
                             flush_plate(
-                                media.panel_mut(),
+                                media.plate_panel(),
                                 fb,
                                 prev_fb,
                                 &mut refresh_planner,
@@ -1109,17 +1105,20 @@ enum PlateMode {
     BootIndexing,
     RescanStart(u32),
     RescanProgress(u32),
-    TypeRelayout(u32),
 }
 
 fn sanitize_held_restore_request(mut req: RenderRequest) -> RenderRequest {
-    if req.touch_reading_hub.relayout_pending() {
-        req.touch_reading_hub = req.touch_reading_hub.with_relayout_pending(false);
-        if req.reading_overlay.is_touch_type_sheet() {
-            req.reading_overlay = app_core::ReadingOverlay::None;
-        }
-    }
+    req.touch_reading_hub = req.touch_reading_hub.with_relayout_pending(false);
     req
+}
+
+/// The refresh the planner records after asking for `asked` and getting `ran`.
+const fn counted_mode(asked: RefreshMode, ran: RefreshMode) -> RefreshMode {
+    if crate::board::PLANNER_COUNTS_REFRESH_THAT_RAN {
+        ran
+    } else {
+        asked
+    }
 }
 
 async fn flush_plate(
@@ -1138,9 +1137,6 @@ async fn flush_plate(
         }
         PlateMode::RescanProgress(request_id) => {
             fw_common::publish_touch_frame_for_rescan_plate(map, request_id, true)
-        }
-        PlateMode::TypeRelayout(request_id) => {
-            fw_common::publish_touch_frame_for_type_relayout(map, request_id)
         }
     };
     let mode = refresh_planner.mode_for_frame(request, false);
@@ -1161,7 +1157,8 @@ async fn flush_plate(
     } else {
         fw_common::invalidate_touch_frame();
     }
-    if panel.flush(fb, prev_fb, mode, false, false).await.is_ok() {
+    if let Ok(ran) = panel.flush(fb, prev_fb, mode, false, false).await {
+        let mode = counted_mode(mode, ran);
         publish_plate(hit_map);
         if matches!(plate_mode, PlateMode::BootIndexing) {
             refresh_planner.record_boot_plate(request, mode);
@@ -1314,7 +1311,9 @@ fn card_fonts(has_psram: bool, shows_gray: bool) -> Option<OutlineFonts> {
     } else {
         Tones::BlackOnly
     };
-    (has_psram && !crashed)
+    // Card fonts have not run on a Sticky.
+    let supported = cfg!(feature = "x4-pro") && has_psram;
+    (supported && !crashed)
         .then(|| OutlineFonts::new(LOADED_BYTES, tones).watched_by(crate::font_guard::at_work))
 }
 
@@ -1333,16 +1332,12 @@ fn render_reader_from_card(
     if request.view != AppView::Reading || !ReaderSource::from_book_id(request.book_id).is_sd() {
         return false;
     }
-    let custom_family = if request.reading_overlay.is_touch_type_sheet()
-        && request.touch_reading_hub.relayout_pending()
-    {
-        sd_library.type_settings().family
+    // The page behind the repagination note is still set in the old type.
+    let custom = if request.touch_reading_hub.relayout_pending() {
+        crate::views::pending_type_plate_reads_card(request, sd_library).0
     } else {
-        request.font_family
-    };
-    let custom = custom_family == display::font::FontFamily::Custom
-        && !display::font::builtin_custom_available()
-        && sd_library.custom_font_available();
+        crate::views::custom_face_on_card(request, sd_library)
+    } && !display::font::builtin_custom_available();
     // A wireless session has the scratch, and the memory letters would go to.
     let may_draw_letters = custom && epub_scratch.is_some();
     let band = match epub_scratch.as_deref_mut().filter(|_| shows_images) {

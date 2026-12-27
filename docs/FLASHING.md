@@ -227,6 +227,51 @@ hold **Right + Power** (`GPIO7 + GPIO3`) at reset to recover to `app0`. Do not h
 strapping pin, and holding it low enters ROM download mode instead of starting
 Calendula's recovery check.
 
+## Seeed reTerminal Sticky
+
+Support is in progress. The panel and the card have been tested on a device.
+Updating from `FWUPDSTK.BIN` on the card has not.
+
+The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
+`otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
+Write only the app slots and `otadata`. The stock bootloader, partition table,
+`nvs`, `sys_storage` and `usr_storage` hold what the stock firmware needs, so
+`tools/build-release.sh sticky` makes no `full-flash` image.
+
+```sh
+tools/build-release.sh sticky      # firmware-sticky.bin and FWUPDSTK.BIN
+esptool --chip esp32s3 write-flash --flash-mode dio --flash-size 32MB 0x90000 target/release-images/firmware-sticky.bin
+esptool --chip esp32s3 erase-region 0x86000 0x2000
+```
+
+With `otadata` erased the bootloader starts `app0`. That replaces the stock
+firmware in `app0`. To keep it, write the image to `0x690000` and select `app1` in
+`otadata` instead. The stock bootloader rolls back to the other slot when an image
+resets before it marks itself valid.
+
+If boot cannot tell which panel controller the unit has, the screen keeps its old
+picture and the log says `s3-ota: slot not marked valid`. The firmware runs on, but
+nobody can see it. If a CalendulaOS card update installed the image, the next reset
+or power cycle starts the firmware in the other slot again. An image written over
+USB as above has no such way back, because an erased `otadata` holds no state to
+roll back from. Write another image over USB in that case.
+
+An update from `FWUPDSTK.BIN` on the card needs a CalendulaOS build that reads
+the card in `app0`. The updater writes `app1` and keeps `app0` as the copy to fall
+back to, so it refuses when `app0` holds other firmware. A unit that keeps the
+stock firmware in `app0` updates over USB.
+
+A CalendulaOS build from before the card worked calls itself
+`CalendulaOS Sticky u1`, and this one is `u2`. The updater refuses a `u1` image
+on the card. With a `u1` build in `app0` it refuses the update as well, and the
+log says `s3-ota: slot 0 holds another firmware identity`. Write this build to
+`app0` over USB first.
+
+The USB port is a UART bridge (115200 baud) whose DTR and RTS lines drive `GPIO0`
+and `EN`. A serial monitor that sets one of them without the other resets the
+board or leaves it in the bootloader. Hold **Down + OK** (`GPIO6 + GPIO4`) at
+reset, or while waking the board from sleep, to go back from `app1` to `app0`.
+
 ## Flashing an unlocked unit
 
 ```sh

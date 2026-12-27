@@ -6,6 +6,8 @@
 //! validation refuses `BounceToAnchor` cleanly with `NoUsableAnchor` so slot 0
 //! is never clobbered.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embedded_sdmmc::{BlockDevice, File, Mode, TimeSource};
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::Blocking;
@@ -469,6 +471,32 @@ pub fn recover_to_slot0() -> bool {
     true
 }
 
+/// Whether a deep-sleep wake is known to start this firmware again. Without that,
+/// the bootloader may roll back into the other slot, and stock firmware there
+/// cannot lift the pad holds that a Calendula sleep leaves behind.
+static WAKE_KEEPS_SLOT: AtomicBool = AtomicBool::new(false);
+
+/// See [`WAKE_KEEPS_SLOT`]. False until [`check_running_slot`] has read `otadata`,
+/// and false when it could not.
+pub fn wake_keeps_slot() -> bool {
+    WAKE_KEEPS_SLOT.load(Ordering::Relaxed)
+}
+
+/// Read whether the running slot is still on trial. [`mark_running_slot_valid`]
+/// ends a trial, and a boot that skips it leaves the answer from here in place.
+pub fn check_running_slot() {
+    let Some(mut flash) = flash_storage() else {
+        return;
+    };
+    let Ok(layout) = read_ota_layout(&mut flash) else {
+        return;
+    };
+    let Ok((s0, s1)) = read_otadata(&mut flash, layout.otadata.offset) else {
+        return;
+    };
+    WAKE_KEEPS_SLOT.store(ota::next_reset_keeps_slot(&s0, &s1), Ordering::Relaxed);
+}
+
 pub fn mark_running_slot_valid() {
     let mut flash = match flash_storage() {
         Some(f) => f,
@@ -508,6 +536,7 @@ pub fn mark_running_slot_valid() {
         esp_println::println!("s3-ota: mark-valid failed");
         return;
     }
+    WAKE_KEEPS_SLOT.store(true, Ordering::Relaxed);
     esp_println::println!(
         "s3-ota: marked slot {} valid (seq {})",
         (valid.entry.ota_seq - 1) % OTA_COUNT,

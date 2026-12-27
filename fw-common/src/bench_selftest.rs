@@ -37,7 +37,7 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, WithTimeout};
-use portable_atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use portable_atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::{
     note_button_press, note_power_activity, runtime_log, AppView, Button, DisplayOrientation,
@@ -115,12 +115,15 @@ static SELECTION: AtomicU16 = AtomicU16::new(u16::MAX);
 /// `invalid=` record naming it without threading the name through every call.
 static SCENARIO: AtomicU8 = AtomicU8::new(u8::MAX);
 
-const SCENARIOS: [&str; 5] = [
+const SCENARIOS: [&str; 8] = [
     "page-turn",
     "storage-cache",
     "folder-nav",
     "reader-soak",
     "sleep-sync",
+    "panel-refresh",
+    "deep-sleep",
+    "touch-report",
 ];
 
 fn set_scenario(name: &str) {
@@ -338,6 +341,55 @@ fn current_front_buttons() -> app_core::FrontButtons {
     } else {
         app_core::FrontButtons::PagesLeft
     }
+}
+
+/// Whether the board's own panel timing succeeded, for `panel-refresh`.
+static PANEL_TIMING: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+/// Called by a board that has timed its panel for `panel-refresh`.
+pub fn note_panel_timing(ok: bool) {
+    PANEL_TIMING.signal(ok);
+}
+
+/// Whether the board's touch controller came back from every cut of its rail, for
+/// `touch-report`.
+static TOUCH_RAIL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+/// Called by a board that has cycled its touch rail for `touch-report`.
+pub fn note_touch_rail(ok: bool) {
+    TOUCH_RAIL.signal(ok);
+}
+
+/// Called by a board that timed its own card for `storage-cache` and found it
+/// failing. The scenario still runs, and the record stops it being certified.
+pub fn report_card_timing_failed() {
+    report_invalid("storage-cache", "card-failed");
+}
+
+/// One boot of `deep-sleep`, as the board found it.
+#[derive(Clone, Copy)]
+pub struct SleepCycle {
+    /// Sleeps so far in this run.
+    pub number: u32,
+    /// Whether the run has all the sleeps it wants.
+    pub last: bool,
+    pub ok: bool,
+}
+
+static SLEEP_CYCLE: Signal<CriticalSectionRawMutex, SleepCycle> = Signal::new();
+
+/// Called by a board that has checked its own boot for `deep-sleep`.
+pub fn note_sleep_cycle(cycle: SleepCycle) {
+    SLEEP_CYCLE.signal(cycle);
+}
+
+/// Whether `deep-sleep` has ended. A device that went on to sleep after its idle
+/// timeout would wake on the timer again and again.
+static SLEEP_RUN_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Asked by the power task before an idle sleep.
+pub fn sleep_run_is_over() -> bool {
+    SLEEP_RUN_OVER.load(Ordering::Relaxed)
 }
 
 /// Called by the app task when a render settles.
@@ -1668,6 +1720,72 @@ fn scenario_name() -> &'static str {
     option_env!("BENCH_SCENARIO").unwrap_or("page-turn")
 }
 
+/// Wait for a board that times its own panel after the first frame settles.
+/// This times out on a board that does not.
+async fn scenario_panel_refresh() -> &'static str {
+    match PANEL_TIMING
+        .wait()
+        .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
+        .await
+    {
+        Ok(true) => "done",
+        Ok(false) => "panel-failed",
+        Err(_) => "panel-timeout",
+    }
+}
+
+/// `deep-sleep`: check the boot, sleep, wake on the timer and repeat. The board
+/// does the checks and keeps the run, since RAM does not last. The scenario
+/// times out on a board that does not call [`note_sleep_cycle`].
+async fn scenario_deep_sleep() -> Result_ {
+    let Ok(cycle) = SLEEP_CYCLE
+        .wait()
+        .with_timeout(Duration::from_millis(TURN_SETTLE_TIMEOUT_MS))
+        .await
+    else {
+        return "cycle-timeout";
+    };
+    if !cycle.ok {
+        return "cycle-failed";
+    }
+    if cycle.number > 0 {
+        report_completed("sleep_cycle", cycle.number);
+    }
+    if cycle.last {
+        return DONE;
+    }
+    request_sleep().await;
+    "sleep-refused"
+}
+
+/// How long `touch-report` keeps the reader awake for somebody to touch it.
+const TOUCH_REPORT_MS: u64 = 600_000;
+
+/// `touch-report`: the board cycles its touch rail and then logs every report,
+/// even once this has ended. This only keeps the reader awake, so every touch in
+/// the log is a real one.
+async fn scenario_touch_report() -> Result_ {
+    match TOUCH_RAIL
+        .wait()
+        .with_timeout(Duration::from_secs(60))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return "touch-rail-failed",
+        Err(_) => return "touch-rail-timeout",
+    }
+    runtime_log!(
+        "bench-selftest: logging every touch report, awake for {} ms",
+        TOUCH_REPORT_MS
+    );
+    let until = Instant::now() + Duration::from_millis(TOUCH_REPORT_MS);
+    while Instant::now() < until {
+        let _ = note_power_activity(current_view().unwrap_or(AppView::Home));
+        Timer::after_secs(30).await;
+    }
+    DONE
+}
+
 /// The scenario driver, configured with the board's default orientation and
 /// injected-input telemetry logger.
 ///
@@ -1713,13 +1831,20 @@ pub async fn run_with_config(
         "reader-soak" => scenario_reader_soak().await,
         "sleep-sync" => scenario_sleep_sync().await,
         "page-turn" => scenario_page_turn().await,
+        "panel-refresh" => scenario_panel_refresh().await,
+        "deep-sleep" => {
+            let result = scenario_deep_sleep().await;
+            SLEEP_RUN_OVER.store(true, Ordering::Relaxed);
+            result
+        }
+        "touch-report" => scenario_touch_report().await,
         other => {
             // Naming a scenario that does not exist should say so rather
             // than quietly running the default, which would report a
             // page-turn capture under whatever name was asked for.
             runtime_log!(
                 "bench-selftest: unknown scenario {}, doing nothing. \
-                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync",
+                 Valid: page-turn storage-cache folder-nav reader-soak sleep-sync panel-refresh deep-sleep touch-report",
                 other
             );
             "unknown-scenario"

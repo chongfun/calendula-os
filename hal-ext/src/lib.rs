@@ -8,6 +8,7 @@ pub mod bq27220;
 pub mod cw2017;
 pub mod flash_quad;
 pub mod gt911;
+pub mod sht40;
 pub mod spi_dma;
 
 #[cfg(test)]
@@ -55,12 +56,17 @@ pub(crate) mod test_support {
             write: Vec<u8>,
             read: Result<Vec<u8>, MockI2cError>,
         },
+        Read {
+            addr: u8,
+            read: Result<Vec<u8>, MockI2cError>,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum TimelineEvent {
         Write { addr: u8, data: Vec<u8> },
         WriteRead { addr: u8, write: Vec<u8> },
+        Read { addr: u8 },
         DelayMs(u32),
     }
 
@@ -205,6 +211,16 @@ pub(crate) mod test_support {
                         }
                         Err(err) => Err(err),
                     }
+                }
+                (I2cExpectation::Read { addr, read }, [Operation::Read(actual_read)]) => {
+                    assert_eq!(address, addr, "I2C read address mismatch");
+                    if let Some(tl) = &self.timeline {
+                        tl.push(TimelineEvent::Read { addr: address });
+                    }
+                    let bytes = read?;
+                    assert_eq!(actual_read.len(), bytes.len(), "I2C read length mismatch");
+                    actual_read.copy_from_slice(&bytes);
+                    Ok(())
                 }
                 (exp, ops) => panic!(
                     "mismatched I2C operation: expected {exp:?}, got {} op(s)",

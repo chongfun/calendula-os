@@ -73,16 +73,34 @@ pub fn render_request_with_hit_map(
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
     let mut model = demo_model(state, request, &rows, library_folder, &sd_toc);
+    // The firmware resolves a card book's chapter title from the card. A
+    // scenario that names its chapters stands in for that on the page.
+    if request.view == app_core::AppView::Reading
+        && app_core::ReaderSource::from_book_id(request.book_id).is_sd()
+    {
+        if let Some(title) = chapter_titles.get(usize::from(request.chapter)) {
+            model.chapter_title = title;
+        }
+    }
     // A scenario that names its font packs shows the selected one's name.
     if let Some(name) = font_packs.get(usize::from(request.font_pack)) {
         model.custom_font_name = name;
     }
     render_shared_request(fb, request, &model, hit_map);
-    if request.view == app_core::AppView::Reading
-        && request.reading_overlay.is_touch_type_sheet()
-        && request.touch_reading_hub.relayout_pending()
-    {
-        ui::app_render::draw_type_relayout_notice(fb, request.orientation);
+    if request.view == app_core::AppView::Reading {
+        if request.touch_reading_hub.type_sample() {
+            // The stand-in page is already under the sheet, so the sample is
+            // drawn over it, as the firmware draws a font pack's.
+            ui::render::clear_settings_preview_area(
+                fb,
+                ui::app_render::type_sample_bounds(request),
+            );
+            ui::app_render::draw_type_sample(fb, request);
+        } else if request.touch_reading_hub.relayout_pending() {
+            ui::app_render::draw_type_relayout_notice(fb);
+            // Nothing on the page can be tapped until its new type is ready.
+            *hit_map = HitMap::empty_plate(request.orientation, request.view);
+        }
     }
 }
 

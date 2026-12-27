@@ -31,6 +31,9 @@ use embassy_sync::signal::Signal;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchPollOutcome {
     pub action: Option<(UiAction, u32)>,
+    /// The gesture that the recognizer reported. Boards only log it, and the
+    /// firmware acts on `action`.
+    pub gesture: Option<GestureEvent>,
     pub edge_slide: Option<EdgeSlideEvent>,
     pub record_physical_activity: bool,
     pub activity_view: Option<AppView>,
@@ -39,6 +42,7 @@ pub struct TouchPollOutcome {
 impl TouchPollOutcome {
     pub const NONE: Self = Self {
         action: None,
+        gesture: None,
         edge_slide: None,
         record_physical_activity: false,
         activity_view: None,
@@ -283,6 +287,52 @@ enum RetryOrigin {
     Suppressed,
 }
 
+/// How long one contact may put off the idle sleep, even one that keeps moving.
+/// The touch-down restarted the idle timer, so after this the timer alone decides
+/// when the reader sleeps.
+const MAX_CONTACT_MS: u32 = 60_000;
+
+/// The time that a contact on the glass has left. A finger face down in a bag, or
+/// a contact that is not there, reports forever, so reports alone never add time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContactTimer {
+    down_ms: u32,
+    /// The raw point that the next move is measured from. A report of several
+    /// contacts has none and never counts as a move.
+    anchor: Option<TouchPoint>,
+    moved_ms: u32,
+}
+
+impl ContactTimer {
+    const fn new(anchor: Option<TouchPoint>, now_ms: u32) -> Self {
+        Self {
+            down_ms: now_ms,
+            anchor,
+            moved_ms: now_ms,
+        }
+    }
+
+    /// A point farther from the anchor than a tap may drift is a move.
+    fn note_point(&mut self, raw: TouchPoint, now_ms: u32) {
+        let anchor = *self.anchor.get_or_insert(raw);
+        let drift = raw.x.abs_diff(anchor.x).max(raw.y.abs_diff(anchor.y));
+        if drift > GestureConfig::DEFAULT.tap_drift_max_px {
+            self.anchor = Some(raw);
+            self.moved_ms = now_ms;
+        }
+    }
+
+    fn expired(&self, now_ms: u32) -> Option<CancelReason> {
+        if elapsed_ms(now_ms, self.moved_ms) >= GestureConfig::DEFAULT.max_stationary_hold_ms {
+            Some(CancelReason::StationaryTimeout)
+        } else if elapsed_ms(now_ms, self.down_ms) >= MAX_CONTACT_MS {
+            Some(CancelReason::Canceled)
+        } else {
+            None
+        }
+    }
+}
+
 /// Stateful per-contact touch controller driven by S3 I2C polls and frame fences.
 pub struct TouchPollController {
     recognizer: TouchRecognizer,
@@ -290,8 +340,10 @@ pub struct TouchPollController {
     active_epoch: Option<u32>,
     retry_origin: Option<RetryOrigin>,
     stale_until_lift: bool,
-    contact_veto: bool,
-    last_contact_report_ms: Option<u32>,
+    /// The contact that vetoes the idle sleep. `None` once it has lifted, run out
+    /// of time, or been canceled by Power or a bus error. Only a new contact after
+    /// a lift sets it again.
+    contact: Option<ContactTimer>,
 }
 
 impl TouchPollController {
@@ -302,13 +354,12 @@ impl TouchPollController {
             active_epoch: None,
             retry_origin: None,
             stale_until_lift: false,
-            contact_veto: false,
-            last_contact_report_ms: None,
+            contact: None,
         }
     }
 
     pub const fn contact_veto(&self) -> bool {
-        self.contact_veto
+        self.contact.is_some()
     }
 
     pub const fn is_stale(&self) -> bool {
@@ -333,13 +384,21 @@ impl TouchPollController {
         edge
     }
 
-    fn expire_contact_veto(&mut self, now_ms: u32) {
-        if let Some(since) = self.last_contact_report_ms {
-            if elapsed_ms(now_ms, since) >= GestureConfig::DEFAULT.max_stationary_hold_ms {
-                self.contact_veto = false;
-                self.last_contact_report_ms = None;
-            }
-        }
+    /// Ends a contact that has run out of time. The veto goes, and the finger
+    /// stays suppressed until it lifts, so that lift is never a tap.
+    fn expire_contact(&mut self, now_ms: u32) -> Option<TouchPollOutcome> {
+        let reason = self.contact?.expired(now_ms)?;
+        self.contact = None;
+        self.active_epoch = None;
+        self.stale_until_lift = true;
+        let gesture = self.recognizer.cancel_with(reason);
+        let edge_slide = gesture.and_then(EdgeSlideEvent::from_gesture);
+        Some(TouchPollOutcome {
+            gesture,
+            edge_slide,
+            activity_view: edge_slide.map(|_| self.active_map.view),
+            ..TouchPollOutcome::NONE
+        })
     }
 
     /// Processes a GT911 sample (`Some(raw)` while touching, `None` on release).
@@ -357,9 +416,15 @@ impl TouchPollController {
         M: FnOnce(DisplayOrientation, TouchPoint) -> TouchPoint,
     {
         let Some(raw) = raw_point else {
-            self.contact_veto = false;
-            self.last_contact_report_ms = None;
             self.retry_origin = None;
+            // The time can run out between the last report and the lift. This is
+            // then the clean lift, so nothing stays suppressed after it.
+            if let Some(outcome) = self.expire_contact(now_ms) {
+                self.stale_until_lift = false;
+                let _ = self.recognizer.up(None, now_ms);
+                return outcome;
+            }
+            self.contact = None;
             if self.stale_until_lift {
                 self.stale_until_lift = false;
                 let _ = self.recognizer.up(None, now_ms);
@@ -383,6 +448,7 @@ impl TouchPollController {
                     });
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -398,6 +464,7 @@ impl TouchPollController {
                 });
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -410,6 +477,7 @@ impl TouchPollController {
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                gesture: Some(ev),
                 edge_slide,
                 record_physical_activity: false,
                 activity_view: (action.is_some() || edge_slide.is_some())
@@ -418,11 +486,12 @@ impl TouchPollController {
         };
 
         // A contact can remain physically held after its gesture is consumed
-        // or invalidated. Only actual reports extend its no-report deadline.
-        // Once timed out or canceled by Power/error, do not re-arm until lift.
-        self.expire_contact_veto(now_ms);
-        if self.contact_veto {
-            self.last_contact_report_ms = Some(now_ms);
+        // or invalidated, so this comes before the stale check.
+        if let Some(outcome) = self.expire_contact(now_ms) {
+            return outcome;
+        }
+        if let Some(contact) = &mut self.contact {
+            contact.note_point(raw, now_ms);
         }
         if self.stale_until_lift {
             return TouchPollOutcome::NONE;
@@ -433,6 +502,7 @@ impl TouchPollController {
                 let edge_slide = self.enter_inactive_hold();
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
@@ -444,20 +514,6 @@ impl TouchPollController {
             if !self.recognizer.is_active() {
                 self.active_epoch = None;
                 self.stale_until_lift = true;
-                let stationary_timeout = matches!(
-                    ev,
-                    Some(GestureEvent::Canceled {
-                        reason: CancelReason::StationaryTimeout,
-                        ..
-                    }) | Some(GestureEvent::EdgeSlideEnd {
-                        reason: EdgeSlideEndReason::Canceled(CancelReason::StationaryTimeout),
-                        ..
-                    })
-                );
-                if stationary_timeout {
-                    self.contact_veto = false;
-                    self.last_contact_report_ms = None;
-                }
             }
             let filtered = ev.filter(|e| e.contact().frame_epoch == expected_epoch);
             let edge_slide = filtered.and_then(EdgeSlideEvent::from_gesture);
@@ -466,6 +522,7 @@ impl TouchPollController {
                 .map(|act| (act, post_meta.action_epoch));
             return TouchPollOutcome {
                 action,
+                gesture: filtered,
                 edge_slide,
                 record_physical_activity: false,
                 activity_view: (action.is_some() || edge_slide.is_some()).then_some(view),
@@ -484,8 +541,7 @@ impl TouchPollController {
                     && origin.epoch == post_meta.epoch
             }
         };
-        self.contact_veto = true;
-        self.last_contact_report_ms = Some(now_ms);
+        self.contact = Some(ContactTimer::new(Some(raw), now_ms));
         if !retry_ok
             || !pre_meta.active
             || !post_meta.active
@@ -495,6 +551,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -505,6 +562,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -514,6 +572,7 @@ impl TouchPollController {
             let edge_slide = self.enter_inactive_hold();
             return TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide,
                 record_physical_activity: true,
                 activity_view: None,
@@ -546,6 +605,7 @@ impl TouchPollController {
             .map(|act| (act, snap_meta.action_epoch));
         TouchPollOutcome {
             action,
+            gesture: ev,
             edge_slide,
             record_physical_activity: true,
             activity_view: self.recognizer.is_active().then_some(self.active_map.view),
@@ -554,15 +614,17 @@ impl TouchPollController {
 
     /// Processes a poll iteration where GT911 reported no new packet (`Ok(None)`).
     ///
-    /// Never refreshes `last_report_ms`, preserving stationary hold and 8s timeout.
+    /// Never counts as a move, preserving stationary hold and 8s timeout.
     pub fn on_no_report(
         &mut self,
         now_ms: u32,
         pre_meta: PublishedFrameMeta,
         post_meta: PublishedFrameMeta,
     ) -> TouchPollOutcome {
-        self.expire_contact_veto(now_ms);
         self.retry_origin = None;
+        if let Some(outcome) = self.expire_contact(now_ms) {
+            return outcome;
+        }
         if let Some(expected_epoch) = self.active_epoch {
             if !pre_meta.active
                 || !post_meta.active
@@ -573,56 +635,28 @@ impl TouchPollController {
                 let edge_slide = self.enter_inactive_hold();
                 return TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide,
                     record_physical_activity: false,
                     activity_view: None,
                 };
             }
-            if let Some(ev) = self.recognizer.tick(now_ms) {
-                match ev {
-                    GestureEvent::Canceled {
-                        reason: CancelReason::StationaryTimeout,
-                        ..
-                    }
-                    | GestureEvent::EdgeSlideEnd {
-                        reason: EdgeSlideEndReason::Canceled(CancelReason::StationaryTimeout),
-                        ..
-                    } => {
-                        self.contact_veto = false;
-                        self.last_contact_report_ms = None;
-                        self.active_epoch = None;
-                        self.stale_until_lift = true;
-                        let edge_slide = EdgeSlideEvent::from_gesture(ev);
-                        let action = self
-                            .active_map
-                            .route_gesture(ev)
-                            .map(|act| (act, post_meta.action_epoch));
-                        return TouchPollOutcome {
-                            action,
-                            edge_slide,
-                            record_physical_activity: false,
-                            activity_view: (action.is_some() || edge_slide.is_some())
-                                .then_some(self.active_map.view),
-                        };
-                    }
-                    GestureEvent::LongPress { .. } => {
-                        self.active_epoch = None;
-                        self.stale_until_lift = true;
-                        let action = self
-                            .active_map
-                            .route_gesture(ev)
-                            .map(|act| (act, post_meta.action_epoch));
-                        return TouchPollOutcome {
-                            action,
-                            edge_slide: None,
-                            record_physical_activity: false,
-                            activity_view: action.map(|_| self.active_map.view),
-                        };
-                    }
-                    _ => return TouchPollOutcome::NONE,
-                }
+            // The contact timer above runs out no later than the recognizer's
+            // own, so a hold is the only event left to come from here.
+            if let Some(ev @ GestureEvent::LongPress { .. }) = self.recognizer.tick(now_ms) {
+                self.active_epoch = None;
+                self.stale_until_lift = true;
+                let action = self
+                    .active_map
+                    .route_gesture(ev)
+                    .map(|act| (act, post_meta.action_epoch));
+                return TouchPollOutcome {
+                    action,
+                    gesture: Some(ev),
+                    activity_view: action.map(|_| self.active_map.view),
+                    ..TouchPollOutcome::NONE
+                };
             }
-            return TouchPollOutcome::NONE;
         }
 
         TouchPollOutcome::NONE
@@ -669,8 +703,7 @@ impl TouchPollController {
             });
             None
         };
-        self.contact_veto = false;
-        self.last_contact_report_ms = None;
+        self.contact = None;
         edge_slide
     }
 
@@ -683,40 +716,45 @@ impl TouchPollController {
         clear_veto: bool,
         now_ms: u32,
     ) -> Option<EdgeSlideEvent> {
-        self.expire_contact_veto(now_ms);
+        if let Some(outcome) = self.expire_contact(now_ms) {
+            return outcome.edge_slide;
+        }
         let was_active = self.active_epoch.take().is_some() || self.recognizer.is_active();
         let had_pending_retry = self.retry_origin.take().is_some();
         let edge_slide = self
             .recognizer
             .cancel()
             .and_then(EdgeSlideEvent::from_gesture);
-        if clear_veto {
-            if self.contact_veto || was_active || had_pending_retry {
-                self.stale_until_lift = true;
-            }
-            self.contact_veto = false;
-            self.last_contact_report_ms = None;
-        } else if self.contact_veto || was_active || had_pending_retry {
+        if self.contact.is_some() || was_active || had_pending_retry {
             self.stale_until_lift = true;
+        }
+        if clear_veto {
+            self.contact = None;
         }
         edge_slide
     }
 
     /// Cancels any active or pending gesture when GT911 reports multiple
-    /// simultaneous contacts, keeping physical-contact veto until lift without
-    /// synthesizing a release.
+    /// simultaneous contacts, without synthesizing a release. The contact keeps
+    /// the veto for the time it has left.
     pub fn on_multi_contact(&mut self, now_ms: u32) -> TouchPollOutcome {
-        self.expire_contact_veto(now_ms);
+        if let Some(outcome) = self.expire_contact(now_ms) {
+            return outcome;
+        }
         let was_idle =
             !self.stale_until_lift && self.active_epoch.is_none() && !self.recognizer.is_active();
-        if !self.stale_until_lift || self.contact_veto {
-            self.contact_veto = true;
-            self.last_contact_report_ms = Some(now_ms);
+        if !self.stale_until_lift {
+            self.contact.get_or_insert(ContactTimer::new(None, now_ms));
+        }
+        // The next single report can be of the other finger, so it sets a new anchor.
+        if let Some(contact) = &mut self.contact {
+            contact.anchor = None;
         }
         self.retry_origin = None;
         let edge_slide = self.enter_inactive_hold();
         TouchPollOutcome {
             action: None,
+            gesture: None,
             edge_slide,
             record_physical_activity: was_idle,
             activity_view: None,
@@ -754,6 +792,23 @@ mod tests {
         };
         map.push(target);
         map
+    }
+
+    /// A tap at the one point that these tests press.
+    fn tapped(id: u32, frame_epoch: u32) -> Option<GestureEvent> {
+        let point = TouchPoint::new(50, 50);
+        Some(GestureEvent::Tap {
+            contact: ContactIdentity { id, frame_epoch },
+            start: point,
+            end: point,
+        })
+    }
+
+    fn stationary_timeout(id: u32, frame_epoch: u32) -> Option<GestureEvent> {
+        Some(GestureEvent::Canceled {
+            contact: ContactIdentity { id, frame_epoch },
+            reason: CancelReason::StationaryTimeout,
+        })
     }
 
     fn identity_map(_ori: DisplayOrientation, raw: TouchPoint) -> TouchPoint {
@@ -876,6 +931,7 @@ mod tests {
             out,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: Some(AppView::Reading),
@@ -928,6 +984,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                gesture: tapped(2, meta2.epoch),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -968,10 +1025,17 @@ mod tests {
             },
         );
 
-        // 8s without fresh GT911 report clears contact_veto while suppressing release until lift.
-        assert_eq!(ctrl.on_no_report(9_099, meta, meta), TouchPollOutcome::NONE);
+        // 8s without a move clears contact_veto while suppressing release until lift.
+        // The report at 1_100 drifted less than a tap may, so it added no time.
+        assert_eq!(ctrl.on_no_report(8_999, meta, meta), TouchPollOutcome::NONE);
         assert!(ctrl.contact_veto());
-        assert_eq!(ctrl.on_no_report(9_100, meta, meta), TouchPollOutcome::NONE);
+        assert_eq!(
+            ctrl.on_no_report(9_000, meta, meta),
+            TouchPollOutcome {
+                gesture: stationary_timeout(1, meta.epoch),
+                ..TouchPollOutcome::NONE
+            }
+        );
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
@@ -1006,6 +1070,7 @@ mod tests {
             down,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1089,6 +1154,7 @@ mod tests {
                 down,
                 TouchPollOutcome {
                     action: None,
+                    gesture: None,
                     edge_slide: None,
                     record_physical_activity: true,
                     activity_view: None,
@@ -1124,6 +1190,7 @@ mod tests {
         let inactive = store.meta();
         let mut ctrl = TouchPollController::new();
         let point = Some(TouchPoint::new(50, 50));
+        let moved = Some(TouchPoint::new(50, 67));
         let sample = |ctrl: &mut TouchPollController, point, time| {
             ctrl.on_sample(
                 point,
@@ -1137,7 +1204,7 @@ mod tests {
 
         assert!(sample(&mut ctrl, point, u32::MAX - 4_000).record_physical_activity);
         assert_eq!(
-            sample(&mut ctrl, point, u32::MAX - 1_000),
+            sample(&mut ctrl, moved, u32::MAX - 1_000),
             TouchPollOutcome::NONE
         );
         assert_eq!(
@@ -1156,6 +1223,240 @@ mod tests {
         assert_eq!(sample(&mut ctrl, None, 7_040), TouchPollOutcome::NONE);
         assert!(sample(&mut ctrl, point, 7_060).record_physical_activity);
         assert!(ctrl.contact_veto());
+    }
+
+    /// The input task's poll period.
+    const POLL_MS: u32 = 15;
+    const HOUR_MS: u32 = 3_600_000;
+
+    /// Reports `raw_at` on every poll for an hour, then lifts. Returns when the
+    /// veto went and every outcome that was not empty.
+    fn hold_for_an_hour(
+        store: &TouchFrameStore,
+        ctrl: &mut TouchPollController,
+        raw_at: impl Fn(u32) -> TouchPoint,
+    ) -> (Option<u32>, std::vec::Vec<(u32, TouchPollOutcome)>) {
+        let meta = store.meta();
+        let mut veto_ended = None;
+        let mut outcomes = std::vec::Vec::new();
+        for now in (0..=HOUR_MS).step_by(POLL_MS as usize) {
+            let raw = (now < HOUR_MS).then(|| raw_at(now));
+            let out = ctrl.on_sample(
+                raw,
+                now,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
+            if out != TouchPollOutcome::NONE {
+                outcomes.push((now, out));
+            }
+            if ctrl.contact_veto() {
+                assert_eq!(veto_ended, None, "the veto came back at {now}");
+            } else {
+                veto_ended.get_or_insert(now);
+            }
+        }
+        (veto_ended, outcomes)
+    }
+
+    #[test]
+    fn a_contact_that_reports_one_point_for_an_hour_stops_vetoing_sleep() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let mut ctrl = TouchPollController::new();
+        // The point trembles by as much as a tap may drift.
+        let (veto_ended, outcomes) = hold_for_an_hour(&store, &mut ctrl, |now| {
+            TouchPoint::new(50 + (now / POLL_MS % 2) as u16 * 16, 50)
+        });
+        assert!(veto_ended.is_some_and(|ms| ms <= 8_000 + POLL_MS));
+        // Activity once, at the touch-down, and no action from the lift.
+        assert!(outcomes[0].1.record_physical_activity);
+        assert!(outcomes[1..]
+            .iter()
+            .all(|(_, out)| !out.record_physical_activity));
+        assert!(outcomes.iter().all(|(_, out)| out.action.is_none()));
+        assert!(!ctrl.is_stale());
+    }
+
+    /// Reports `raw_at` on every poll before `lift_ms`, lifts there, and then
+    /// taps. Returns the outcomes of the lift and of the tap.
+    fn hold_then_tap(
+        lift_ms: u32,
+        raw_at: impl Fn(u32) -> TouchPoint,
+    ) -> (TouchPollOutcome, TouchPollOutcome) {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        let mut sample = |raw, now| {
+            ctrl.on_sample(
+                raw,
+                now,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            )
+        };
+        for now in (0..lift_ms).step_by(POLL_MS as usize) {
+            assert_eq!(sample(Some(raw_at(now)), now).action, None, "at {now}");
+        }
+        let lift = sample(None, lift_ms);
+        sample(Some(TouchPoint::new(50, 50)), lift_ms + 100);
+        let tap = sample(None, lift_ms + 150);
+        assert!(!ctrl.contact_veto());
+        (lift, tap)
+    }
+
+    #[test]
+    fn a_lift_that_is_the_first_sample_after_the_limit_is_not_a_tap() {
+        let still = |_| TouchPoint::new(50, 50);
+        // The last report before each lift is under the limit. 7,999 is in time.
+        let (lift, _) = hold_then_tap(7_999, still);
+        assert!(lift.action.is_some());
+        for lift_ms in [8_000, 8_009] {
+            let (lift, tap) = hold_then_tap(lift_ms, still);
+            assert_eq!(lift.action, None, "at {lift_ms}");
+            assert_eq!(lift.gesture, stationary_timeout(1, 1));
+            assert!(tap.action.is_some(), "the next tap has to work");
+        }
+    }
+
+    #[test]
+    fn a_moving_contact_that_lifts_just_past_a_minute_does_nothing() {
+        // Out past the tap drift and back again, so that only the minute ends it.
+        let wander = |now| TouchPoint::new(50 + (now / 3_000 % 2) as u16 * 20, 50);
+        let (lift, tap) = hold_then_tap(60_000, wander);
+        assert_eq!(lift.action, None);
+        assert!(matches!(
+            lift.gesture,
+            Some(GestureEvent::Canceled {
+                reason: CancelReason::Canceled,
+                ..
+            })
+        ));
+        assert!(tap.action.is_some(), "the next tap has to work");
+    }
+
+    #[test]
+    fn several_contacts_that_report_for_an_hour_stop_vetoing_sleep() {
+        let store = TouchFrameStore::new();
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        assert!(ctrl.on_multi_contact(0).record_physical_activity);
+        for now in (POLL_MS..HOUR_MS).step_by(POLL_MS as usize) {
+            // Every 1.5 seconds the controller reports only one of the two contacts.
+            let out = if now % 1_500 == 0 {
+                let raw = Some(TouchPoint::new(50, 50));
+                ctrl.on_sample(
+                    raw,
+                    now,
+                    meta,
+                    meta,
+                    |dst| store.snapshot(dst),
+                    identity_map,
+                )
+            } else {
+                ctrl.on_multi_contact(now)
+            };
+            assert_eq!(out, TouchPollOutcome::NONE);
+            assert_eq!(ctrl.contact_veto(), now < 8_000, "at {now}");
+        }
+    }
+
+    #[test]
+    fn the_finger_that_stays_after_two_contacts_has_not_moved() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        for now in (0..12_000).step_by(POLL_MS as usize) {
+            // The second finger is far from the first, which lifts at 3 seconds.
+            let raw = match now {
+                0..2_000 => TouchPoint::new(50, 50),
+                2_000..3_000 => {
+                    ctrl.on_multi_contact(now);
+                    continue;
+                }
+                _ => TouchPoint::new(400, 700),
+            };
+            ctrl.on_sample(
+                Some(raw),
+                now,
+                meta,
+                meta,
+                |dst| store.snapshot(dst),
+                identity_map,
+            );
+            assert_eq!(ctrl.contact_veto(), now < 8_000, "at {now}");
+        }
+    }
+
+    /// A drag may hold off the sleep while it moves, for a minute at most.
+    #[test]
+    fn a_drag_that_never_stops_vetoes_sleep_for_a_minute() {
+        let mut store = TouchFrameStore::new();
+        store.publish(&sample_map(DisplayOrientation::PortraitButtonsLeft, false));
+        let mut ctrl = TouchPollController::new();
+        // 20 pixels a second, up and down the long side.
+        let (veto_ended, outcomes) = hold_for_an_hour(&store, &mut ctrl, |now| {
+            let along = now / 50 % 1_400;
+            TouchPoint::new(50, along.min(1_400 - along) as u16)
+        });
+        assert_eq!(veto_ended, Some(60_000));
+        assert_eq!(
+            outcomes[1..],
+            [(
+                60_000,
+                TouchPollOutcome {
+                    gesture: Some(GestureEvent::Canceled {
+                        contact: ContactIdentity {
+                            id: 1,
+                            frame_epoch: store.meta().epoch,
+                        },
+                        reason: CancelReason::Canceled,
+                    }),
+                    ..TouchPollOutcome::NONE
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_hold_and_a_swipe_still_work_when_every_poll_reports() {
+        let mut store = TouchFrameStore::new();
+        let mut map = sample_map(DisplayOrientation::PortraitButtonsLeft, true);
+        map.set_swipe(app_core::touch::SwipePolicy::READING_TOUCH);
+        store.publish(&map);
+        let meta = store.meta();
+        let mut ctrl = TouchPollController::new();
+        let mut contact = |start_ms: u32, points: &[TouchPoint]| {
+            let mut actions = std::vec::Vec::new();
+            for (poll, raw) in points.iter().copied().map(Some).chain([None]).enumerate() {
+                let now = start_ms + poll as u32 * POLL_MS;
+                let out = ctrl.on_sample(
+                    raw,
+                    now,
+                    meta,
+                    meta,
+                    |dst| store.snapshot(dst),
+                    identity_map,
+                );
+                actions.extend(out.action.map(|(action, _)| action));
+            }
+            actions
+        };
+        // Two seconds on a control that has a hold action.
+        assert_eq!(
+            contact(0, &[TouchPoint::new(50, 50); 134]),
+            [UiAction::LegacyButton(Button::Back)]
+        );
+        let swipe: std::vec::Vec<_> = (0..20)
+            .map(|step| TouchPoint::new(400 - step * 10, 400))
+            .collect();
+        assert_eq!(contact(10_000, &swipe), [UiAction::PageNext]);
     }
 
     #[test]
@@ -1252,7 +1553,13 @@ mod tests {
             |dst| store.snapshot(dst),
             identity_map,
         );
-        assert_eq!(timed_out, TouchPollOutcome::NONE);
+        assert_eq!(
+            timed_out,
+            TouchPollOutcome {
+                gesture: stationary_timeout(1, meta.epoch),
+                ..TouchPollOutcome::NONE
+            }
+        );
         assert!(!ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
@@ -1287,6 +1594,14 @@ mod tests {
             held,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Back), meta.epoch)),
+                gesture: Some(GestureEvent::LongPress {
+                    contact: ContactIdentity {
+                        id: 2,
+                        frame_epoch: meta.epoch,
+                    },
+                    start: TouchPoint::new(50, 50),
+                    current: TouchPoint::new(51, 50),
+                }),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -1295,14 +1610,14 @@ mod tests {
         assert!(ctrl.contact_veto());
         assert!(ctrl.is_stale());
 
-        // Reports keep the physical veto alive even after a consumed action
-        // changes the frame. Only eight seconds without reports expires it.
+        // Moves keep the physical veto alive even after a consumed action
+        // changes the frame. Eight seconds without one expires it.
         store.invalidate();
         let invalid = store.meta();
-        for now in [15_000, 19_000, 23_000] {
+        for (now, y) in [(15_000, 70), (19_000, 90), (23_000, 110)] {
             assert_eq!(
                 ctrl.on_sample(
-                    Some(TouchPoint::new(51, 50)),
+                    Some(TouchPoint::new(51, y)),
                     now,
                     invalid,
                     invalid,
@@ -1372,6 +1687,7 @@ mod tests {
             skewed,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1431,6 +1747,7 @@ mod tests {
             up2,
             TouchPollOutcome {
                 action: Some((UiAction::LegacyButton(Button::Previous), meta2.epoch)),
+                gesture: tapped(2, meta2.epoch),
                 edge_slide: None,
                 record_physical_activity: false,
                 activity_view: Some(AppView::Reading),
@@ -1532,6 +1849,7 @@ mod tests {
             down_stale,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
@@ -1957,6 +2275,7 @@ mod tests {
             sim_down,
             TouchPollOutcome {
                 action: None,
+                gesture: None,
                 edge_slide: None,
                 record_physical_activity: true,
                 activity_view: None,
