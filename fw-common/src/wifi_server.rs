@@ -1113,13 +1113,12 @@ pub async fn serve_captive_dhcp(
         }
     }
     let mut server = captive::DhcpServer::new(PORTAL_IP);
-    let mut packet = [0u8; 600];
     let mut reply = [0u8; captive::DHCP_REPLY_LEN];
     loop {
-        let Ok((len, _meta)) = socket.recv_from(&mut packet).await else {
-            continue;
-        };
-        if let Some(reply_len) = server.handle(&packet[..len], &mut reply) {
+        let reply_len = socket
+            .recv_from_with(|packet, _meta| server.handle(packet, &mut reply))
+            .await;
+        if let Some(reply_len) = reply_len {
             let _ = socket
                 .send_to(
                     &reply[..reply_len],
@@ -1150,13 +1149,14 @@ pub async fn serve_captive_dns(stack: Stack<'static>, udp_buffers: SyncUdpBuffer
             core::future::pending::<()>().await;
         }
     }
-    let mut query = [0u8; 300];
     let mut answer = [0u8; 360];
     loop {
-        let Ok((len, meta)) = socket.recv_from(&mut query).await else {
-            continue;
-        };
-        if let Some(answer_len) = captive::dns_answer(&query[..len], PORTAL_IP, &mut answer) {
+        let reply = socket
+            .recv_from_with(|query, meta| {
+                captive::dns_answer(query, PORTAL_IP, &mut answer).map(|len| (len, meta))
+            })
+            .await;
+        if let Some((answer_len, meta)) = reply {
             let _ = socket.send_to(&answer[..answer_len], meta).await;
         }
     }
