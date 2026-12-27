@@ -466,6 +466,16 @@ pub async fn run(
                     if !sync_session.active()
                         && crate::views::settings_custom_preview_on_card(request, sd_library)
                     {
+                        // A wireless session has the memory letters would go to.
+                        #[cfg(feature = "x4-pro")]
+                        if storage_task.epub_scratch.is_some() {
+                            storage::views::prepare_letters(
+                                &mut media.card(),
+                                request,
+                                sd_library,
+                                font_metrics,
+                            );
+                        }
                         render_settings_custom_preview_from_card(
                             &mut media,
                             fb,
