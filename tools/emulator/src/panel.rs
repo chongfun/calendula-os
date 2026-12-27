@@ -95,7 +95,6 @@ impl PanelModel {
         self.write_framebuffer(CMD_WRITE_RAM_BW, fb)
     }
 
-    #[allow(dead_code)]
     pub fn write_framebuffer_red(&mut self, fb: &Framebuffer) -> Result<(), String> {
         self.write_framebuffer(CMD_WRITE_RAM_RED, fb)
     }
