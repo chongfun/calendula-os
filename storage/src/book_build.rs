@@ -2523,12 +2523,14 @@ pub fn scan_font_packs(
         );
     }
     let mut packs = [FontPackEntry::default(); MAX_FONT_PACKS];
+    let listed = library.font_pack_count() > 0;
     let mut ask = || {
         card.with_root(|root| {
             #[allow(unused_mut)]
             let mut scan = files::scan_font_packs(root, &mut packs)?;
+            // When the old list is going to stay, so must the families in it.
             #[cfg(feature = "outline-fonts")]
-            if let Some(fonts) = fonts.outline_fonts() {
+            if let Some(fonts) = fonts.outline_fonts().filter(|_| !scan.unread || !listed) {
                 scan.unread |= fonts.scan(root).is_err();
                 scan.count = fonts.list_after(scan.count, &mut packs);
             }
@@ -2541,7 +2543,7 @@ pub fn scan_font_packs(
         _ => ask(),
     };
     let count = match scan {
-        Ok(scan) if !scan.unread || library.font_pack_count() == 0 => {
+        Ok(scan) if !scan.unread || !listed => {
             #[cfg(feature = "outline-fonts")]
             let left_out = fonts.outline_off();
             #[cfg(not(feature = "outline-fonts"))]

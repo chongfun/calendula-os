@@ -120,7 +120,6 @@ pub async fn run(
     static FONT_METRICS: ConstStaticCell<storage::custom_font::MetricCache> =
         ConstStaticCell::new(storage::custom_font::MetricCache::new());
     let font_metrics = FONT_METRICS.take();
-    font_metrics.use_outline_fonts(card_fonts(has_psram, fb.can_hold_gray()));
     // Glyph bitmaps read for one page are still held for the next.
     static FONT_GLYPHS: ConstStaticCell<storage::custom_font::GlyphCache> =
         ConstStaticCell::new(storage::custom_font::GlyphCache::new());
@@ -150,6 +149,9 @@ pub async fn run(
         embassy_time::Timer::after(Duration::from_millis(50)).await;
         esp_hal::system::software_reset();
     }
+
+    // This forgets a crash, so it comes after an update could have reset.
+    font_metrics.use_outline_fonts(card_fonts(has_psram, fb.can_hold_gray()));
 
     #[cfg(feature = "font-selftest")]
     if has_psram {
