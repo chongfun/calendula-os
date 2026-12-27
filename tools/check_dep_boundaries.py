@@ -64,6 +64,11 @@ C3_FORBIDDEN_FEATURES: frozenset[str] = frozenset({"esp32s3"})
 
 S3_TARGET = "xtensa-esp32s3-none-elf"
 S3_FORBIDDEN_EXACT: frozenset[str] = frozenset({"fw-c3", "esp32c3", "esp-riscv-rt"})
+S3_STICKY_FORBIDDEN_EXACT: frozenset[str] = S3_FORBIDDEN_EXACT | frozenset({"outline-font"})
+S3_BOARDS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("x4-pro", S3_FORBIDDEN_EXACT),
+    ("sticky", S3_STICKY_FORBIDDEN_EXACT),
+)
 S3_FORBIDDEN_FEATURES: frozenset[str] = frozenset({"esp32c3", "unsafe-assume-single-core"})
 # Cargo's `metadata` leaves inactive non-S3 target dependency specs unified on
 # resolved nodes (e.g. `esp-radio-rtos-driver` gating `unsafe-assume-single-core`
@@ -352,6 +357,7 @@ def check_s3_graph(
     scope: str,
     *,
     filtered_target: bool,
+    extra_forbidden: frozenset[str] = frozenset(),
 ) -> list[BoundaryViolation]:
     """Validate ``fw-s3`` dependencies and its reachable shared-crate subgraphs."""
     pkgs = {p["id"]: p for p in metadata["packages"]}
@@ -369,6 +375,7 @@ def check_s3_graph(
         exclude_riscv32_target_edges=not filtered_target,
     )
     violations: list[BoundaryViolation] = []
+    forbidden_exact = S3_FORBIDDEN_EXACT | extra_forbidden
 
     # True only when `unsafe-assume-single-core` on `portable-atomic` enters
     # solely from an inactive `cfg(not(target_has_atomic = "32"))` target table
@@ -390,7 +397,7 @@ def check_s3_graph(
 
     for nid, path in paths.items():
         name = pkgs[nid]["name"]
-        if name in S3_FORBIDDEN_EXACT:
+        if name in forbidden_exact:
             violations.append(BoundaryViolation(scope, f"forbidden package {name!r}", path))
         for feat in nodes[nid].get("features", []):
             if feat in S3_FORBIDDEN_FEATURES:
@@ -595,43 +602,57 @@ def run_repo_checks(*, root_only: bool, require_s3: bool) -> int:
             f"({EXPORT_ESP_PATH.relative_to(REPO_ROOT)} not found)."
         )
     else:
-        print(f"Checking fw-s3 on {S3_TARGET} via tools/cargo-s3.sh...")
-        s3_filtered_meta = _run_json(
-            [
-                "tools/cargo-s3.sh",
-                "metadata",
-                "--format-version",
-                "1",
-                "--locked",
-                "--filter-platform",
-                S3_TARGET,
-            ]
-        )
-        violations.extend(
-            check_s3_graph(s3_filtered_meta, f"fw-s3({S3_TARGET})", filtered_target=True)
-        )
-        # Double-check via `cargo tree`, which evaluates `cfg(target_has_atomic)`
-        # against the S3 target rather than unifying inactive target tables.
-        s3_pa_tree = _run_text(
-            [
-                "tools/cargo-s3.sh",
-                "tree",
-                "--locked",
-                "-e",
-                "features,no-dev",
-                "-i",
-                "portable-atomic",
-            ]
-        )
-        if "unsafe-assume-single-core" in s3_pa_tree:
-            violations.append(
-                BoundaryViolation(
-                    f"fw-s3({S3_TARGET})",
-                    "portable-atomic built with forbidden 'unsafe-assume-single-core' in S3 tree",
-                    ("fw-s3", "portable-atomic"),
+        for board, forbidden in S3_BOARDS:
+            features = f"{board},serial-log"
+            scope = f"fw-s3({S3_TARGET},{board})"
+            print(f"Checking fw-s3 ({board}) on {S3_TARGET} via tools/cargo-s3.sh...")
+            s3_filtered_meta = _run_json(
+                [
+                    "tools/cargo-s3.sh",
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--locked",
+                    "--no-default-features",
+                    "--features",
+                    features,
+                    "--filter-platform",
+                    S3_TARGET,
+                ]
+            )
+            violations.extend(
+                check_s3_graph(
+                    s3_filtered_meta,
+                    scope,
+                    filtered_target=True,
+                    extra_forbidden=forbidden - S3_FORBIDDEN_EXACT,
                 )
             )
-        print(f"S3 target-filtered check ({S3_TARGET}): ran.")
+            # Double-check via `cargo tree`, which evaluates `cfg(target_has_atomic)`
+            # against the S3 target rather than unifying inactive target tables.
+            s3_pa_tree = _run_text(
+                [
+                    "tools/cargo-s3.sh",
+                    "tree",
+                    "--locked",
+                    "--no-default-features",
+                    "--features",
+                    features,
+                    "-e",
+                    "features,no-dev",
+                    "-i",
+                    "portable-atomic",
+                ]
+            )
+            if "unsafe-assume-single-core" in s3_pa_tree:
+                violations.append(
+                    BoundaryViolation(
+                        scope,
+                        "portable-atomic built with forbidden 'unsafe-assume-single-core' in S3 tree",
+                        ("fw-s3", "portable-atomic"),
+                    )
+                )
+        print(f"S3 target-filtered check ({S3_TARGET}, x4-pro + sticky): ran.")
 
     if violations:
         print(f"Found {len(violations)} dependency boundary violation(s):", file=sys.stderr)
@@ -1025,6 +1046,43 @@ class DependencyBoundaryTests(unittest.TestCase):
         self.assertTrue(any("esp32c3" in v.message for v in s3_violations))
         self.assertTrue(any("esp-riscv-rt" in v.message for v in s3_violations))
 
+    def test_sticky_forbids_outline_font(self) -> None:
+        sticky_bad = _meta(
+            [_pkg("fw-s3"), _pkg("outline-font")],
+            [
+                _node("fw-s3", deps=[("outline-font", [{"kind": None, "target": None}])]),
+                _node("outline-font"),
+            ],
+            root="fw-s3",
+        )
+        self.assertEqual(check_s3_graph(sticky_bad, "x4-pro", filtered_target=True), [])
+        sticky_violations = check_s3_graph(
+            sticky_bad,
+            "sticky",
+            filtered_target=True,
+            extra_forbidden=S3_STICKY_FORBIDDEN_EXACT,
+        )
+        self.assertTrue(any("outline-font" in v.message for v in sticky_violations))
+
+    def test_sticky_passes_without_outline_font(self) -> None:
+        sticky_ok = _meta(
+            [_pkg("fw-s3"), _pkg("display")],
+            [
+                _node("fw-s3", deps=[("display", [{"kind": None, "target": None}])]),
+                _node("display"),
+            ],
+            root="fw-s3",
+        )
+        self.assertEqual(
+            check_s3_graph(
+                sticky_ok,
+                "sticky",
+                filtered_target=True,
+                extra_forbidden=S3_STICKY_FORBIDDEN_EXACT,
+            ),
+            [],
+        )
+
     def test_require_s3_fails_when_export_script_missing(self) -> None:
         missing = Path("/nonexistent/target/toolchains/export-esp.sh")
         stderr = io.StringIO()
@@ -1060,9 +1118,12 @@ class DependencyBoundaryTests(unittest.TestCase):
             self.assertEqual(run_repo_checks(root_only=False, require_s3=True), 0)
 
         tree_cmds = [c for c in cmds if "tree" in c]
+        self.assertTrue(any("x4-pro,serial-log" in c for c in tree_cmds))
+        self.assertTrue(any("sticky,serial-log" in c for c in tree_cmds))
         self.assertTrue(any("features,no-dev" in c for c in tree_cmds))
         meta_cmds = [c for c in cmds if "metadata" in c]
-        self.assertTrue(any(S3_TARGET in c for c in meta_cmds))
+        self.assertTrue(any(S3_TARGET in c and "x4-pro,serial-log" in c for c in meta_cmds))
+        self.assertTrue(any(S3_TARGET in c and "sticky,serial-log" in c for c in meta_cmds))
         self.assertFalse(any("fw-s3/Cargo.toml" in c for c in meta_cmds))
 
 
