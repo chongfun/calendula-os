@@ -14,7 +14,9 @@ use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
 use proto::book::BookId;
 use proto::epub::{EpubError, ZipError, ZipStream};
-use proto::image::cover::{no_cover_file, CoverFile, COVER_FILE, COVER_HEAD_BYTES};
+use proto::image::cover::{
+    no_cover_file, CoverFile, CoverSlot, COVER_FILE, COVER_HEAD_BYTES, COVER_NONE_BYTES,
+};
 use proto::image::pack::PackRecord;
 use reader_cache::files::read_exact_file;
 
@@ -44,12 +46,13 @@ where
         Err(_) => return Ok(None),
     };
     let len = file.length();
-    if (len as usize) < COVER_HEAD_BYTES {
+    if (len as usize) < COVER_NONE_BYTES {
         return Ok(None);
     }
     let mut head = [0u8; COVER_HEAD_BYTES];
-    read_exact_file(&file, &mut head).map_err(|_| CoverStop::Card)?;
-    Ok(CoverFile::read(&head, len, source))
+    let n = (len as usize).min(COVER_HEAD_BYTES);
+    read_exact_file(&file, &mut head[..n]).map_err(|_| CoverStop::Card)?;
+    Ok(CoverFile::read(&head[..n], len, source))
 }
 
 /// The path hash of the image the book's package names as its cover, as the
@@ -166,13 +169,14 @@ where
         .is_ok()
 }
 
-/// Runs `draw` with the cover thumbnail in `dir`, the cache directory of the
-/// book whose source hash and byte size are `source`, its file read just
-/// past the header. `None` when `dir` has no whole thumbnail that names the
-/// book.
+/// Runs `draw` with the cover thumbnail for `slot` in `dir`, the cache
+/// directory of the book whose source hash and byte size are `source`, its
+/// file positioned at the start of `slot`'s rows. `None` when `dir` has no
+/// whole v3 thumbnail that names the book.
 pub fn with_cover<D, T, R, const ND: usize, const NF: usize, const NV: usize>(
     dir: &Directory<'_, D, T, ND, NF, NV>,
     source: (u32, u32),
+    slot: CoverSlot,
     draw: impl FnOnce(&File<'_, D, T, ND, NF, NV>, PackRecord) -> R,
 ) -> Option<R>
 where
@@ -181,12 +185,17 @@ where
 {
     let file = dir.open_file_in_dir(COVER_FILE, Mode::ReadOnly).ok()?;
     let len = file.length();
-    let mut head = [0u8; COVER_HEAD_BYTES];
-    if (len as usize) < head.len() || read_exact_file(&file, &mut head).is_err() {
+    if (len as usize) < COVER_HEAD_BYTES {
         return None;
     }
+    let mut head = [0u8; COVER_HEAD_BYTES];
+    read_exact_file(&file, &mut head).ok()?;
     match CoverFile::read(&head, len, source)? {
-        CoverFile::Picture(record) => Some(draw(&file, record)),
+        CoverFile::Picture(set) => {
+            let (record, offset) = set.slot(slot);
+            file.seek_from_start(offset).ok()?;
+            Some(draw(&file, record))
+        }
         CoverFile::None => None,
     }
 }

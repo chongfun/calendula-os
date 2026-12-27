@@ -1,5 +1,5 @@
 # The sleep screen for a card book with a cover thumbnail, in landscape: the
-# cover and the title block side by side, centered together.
+# centered cover fills the screen alone in a hairline frame.
 cover = "fixtures/images/cover.png"
 book_title = "The Left Hand of Darkness"
 book_author = "Ursula K. Le Guin"

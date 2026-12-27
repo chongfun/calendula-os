@@ -65,7 +65,11 @@ fn cover_book(request: RenderRequest, sleep: bool, sd_library: &ReaderStore) -> 
     {
         return None;
     }
-    app_render::cover_rect(request, sleep, proto::image::cover::COVER_BOX)?;
+    let slot = proto::image::cover::CoverSlot::for_frame(
+        app_core::is_portrait(request.orientation),
+        sleep,
+    );
+    app_render::cover_rect(request, sleep, slot.box_size())?;
     let source = sd_library.persisted_identity(request.book_id);
     (source != (0, 0)).then_some(source)
 }
@@ -115,9 +119,9 @@ pub fn frame_may_show_cover(request: RenderRequest, sleep: bool, sd_library: &Re
     cover_book(request, sleep, sd_library).is_some()
 }
 
-/// The rows a cover streams through between the card and the frame: sixteen
-/// at the cover box's width, on the stack.
-const COVER_BAND_BYTES: usize = proto::image::cover::COVER_BOX.0.div_ceil(8) as usize * 16;
+/// The rows a cover streams through between the card and the frame: eight
+/// at the widest cover slot's width, on the stack.
+const COVER_BAND_BYTES: usize = proto::image::cover::COVER_MAX_WIDTH.div_ceil(8) as usize * 8;
 
 /// Draws `request`'s frame with the book's cover thumbnail from the card.
 /// False when the frame shows no cover, the card has no thumbnail, or a read
@@ -133,9 +137,13 @@ fn render_cover_frame(
     let Some(source) = cover_book(request, sleep, sd_library) else {
         return false;
     };
+    let slot = proto::image::cover::CoverSlot::for_frame(
+        app_core::is_portrait(request.orientation),
+        sleep,
+    );
     card.with_root(|root| {
         let dir = cover_dir(root, sd_library, request.book_id, source)?;
-        crate::cover::with_cover(&dir, source, |file, record| {
+        crate::cover::with_cover(&dir, source, slot, |file, record| {
             let size = (record.width, record.height);
             let Some(rect) = app_render::cover_rect(request, sleep, size) else {
                 return false;

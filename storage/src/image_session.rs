@@ -269,10 +269,10 @@ pub fn make_cover_while_idle(
                     let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                     Some(SdFileReadAt::new(file))
                 };
-                let (mut parts, _) = scratch.image_parts();
+                let (mut parts, mut cover_parts) = scratch.cover_parts();
                 let mut session =
                     ImageSession::new(&dir, images, open_archive, store.portrait(), now_ms);
-                Some(session.make_cover(cover, source, &mut parts, gives_way))
+                Some(session.make_cover(cover, source, &mut parts, &mut cover_parts, gives_way))
             })
             .ok()
             .flatten()

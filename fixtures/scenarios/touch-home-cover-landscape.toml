@@ -1,5 +1,6 @@
-# Touch Home in landscape for a card book with a cover thumbnail: the cover
-# at the left and one column beside it for the title, progress and Continue.
+# Touch Home in landscape for a card book with a cover thumbnail: a large
+# cover at the left with the progress rule, chapter/page line, and Continue
+# bar vertically centered beside it (no duplicated title or author).
 cover = "fixtures/images/cover.png"
 book_title = "The Left Hand of Darkness"
 book_author = "Ursula K. Le Guin"

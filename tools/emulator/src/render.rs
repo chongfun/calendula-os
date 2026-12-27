@@ -57,18 +57,28 @@ const DEMO_CHAPTERS: [UiTocItem<'static>; 4] = [
     },
 ];
 
-/// A scenario's stand-in for the cover thumbnail the firmware keeps on the
-/// card: 1 bpp rows, white as 1, as `proto::image::pack` stores them.
+/// A scenario's stand-in for the cover thumbnails the firmware keeps on the
+/// card: one 1 bpp bitmap per [`proto::image::cover::CoverSlot`], white as 1,
+/// built with the firmware's [`proto::image::cover::CoverScaler`] and
+/// [`Ditherer`].
 pub struct Cover {
+    slots: [CoverBitmap; proto::image::cover::COVER_SLOT_COUNT],
+}
+
+struct CoverBitmap {
     size: (u16, u16),
     stride: usize,
     bits: Vec<u8>,
 }
 
 impl Cover {
-    /// Reads an 8-bit gray PNG no larger than the cover box and dithers it
-    /// with the firmware's ditherer. Nothing is scaled.
+    /// Reads an 8-bit gray PNG up to the primary cover slot box and builds
+    /// all four pre-dithered slots using `CoverScaler` and `Ditherer`,
+    /// matching firmware output.
     pub fn load(path: &Path) -> Result<Self, String> {
+        use proto::image::cover::{
+            fit_cover_slots, CoverScaler, CoverSlot, COVER_MAX_WIDTH, COVER_MIN_SIDE,
+        };
         let file = std::fs::File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
         let mut reader = png::Decoder::new(std::io::BufReader::new(file))
             .read_info()
@@ -77,35 +87,78 @@ impl Cover {
         let info = reader
             .next_frame(&mut luma)
             .map_err(|err| format!("{}: {err}", path.display()))?;
-        let (box_w, box_h) = proto::image::cover::COVER_BOX;
+        let (box_w, box_h) = CoverSlot::PortraitSleep.box_size();
         if info.color_type != png::ColorType::Grayscale
             || info.bit_depth != png::BitDepth::Eight
-            || info.width == 0
-            || info.height == 0
+            || info.width < u32::from(COVER_MIN_SIDE)
+            || info.height < u32::from(COVER_MIN_SIDE)
             || info.width > u32::from(box_w)
             || info.height > u32::from(box_h)
         {
             return Err(format!(
-                "{}: a cover is an 8-bit gray PNG of at most {box_w}x{box_h}",
+                "{}: a cover is an 8-bit gray PNG between {COVER_MIN_SIDE}x{COVER_MIN_SIDE} and {box_w}x{box_h}",
                 path.display()
             ));
         }
-        let width = info.width as usize;
-        let stride = width.div_ceil(8);
-        let mut scratch = vec![0u8; Ditherer::scratch_bytes(info.width)];
-        let mut ditherer =
-            Ditherer::new(&mut scratch, info.width).map_err(|err| format!("{err:?}"))?;
-        let mut bits = vec![0u8; stride * info.height as usize];
-        for (row, packed) in luma.chunks_exact(width).zip(bits.chunks_exact_mut(stride)) {
-            ditherer
-                .row(row, packed)
-                .map_err(|err| format!("{err:?}"))?;
-        }
-        Ok(Self {
-            size: (info.width as u16, info.height as u16),
-            stride,
-            bits,
-        })
+        let src = (info.width as u16, info.height as u16);
+        let sizes = fit_cover_slots(src.0, src.1)
+            .ok_or_else(|| format!("{}: cover does not fit slot boxes", path.display()))?;
+        let mut row_h = vec![0u32; usize::from(COVER_MAX_WIDTH)];
+        let mut dither_one = |dst: (u16, u16)| -> Result<CoverBitmap, String> {
+            let (dw, dh) = dst;
+            let stride = usize::from(dw).div_ceil(8);
+            let mut dither_scratch = vec![0u8; Ditherer::scratch_bytes(u32::from(dw))];
+            let mut ditherer =
+                Ditherer::new(&mut dither_scratch, u32::from(dw)).map_err(|e| format!("{e:?}"))?;
+            let mut bits = vec![0u8; stride * usize::from(dh)];
+            if dst == src {
+                for (row, packed) in luma
+                    .chunks_exact(usize::from(src.0))
+                    .zip(bits.chunks_exact_mut(stride))
+                {
+                    ditherer.row(row, packed).map_err(|e| format!("{e:?}"))?;
+                }
+            } else {
+                let mut scaler_scratch = vec![0u8; CoverScaler::scratch_bytes(dw)];
+                let mut scaler = CoverScaler::new(&mut scaler_scratch, src, dst)
+                    .ok_or_else(|| format!("{}: scaler init failed", path.display()))?;
+                let mut out_luma = vec![0u8; usize::from(dw)];
+                let mut row_idx = 0usize;
+                for row in luma.chunks_exact(usize::from(src.0)) {
+                    scaler.push_row(
+                        row,
+                        &mut row_h[..usize::from(dw)],
+                        &mut out_luma,
+                        |scaled| {
+                            let packed = &mut bits[row_idx * stride..(row_idx + 1) * stride];
+                            ditherer.row(scaled, packed).map_err(|e| format!("{e:?}"))?;
+                            row_idx += 1;
+                            Ok::<(), String>(())
+                        },
+                    )?;
+                }
+            }
+            Ok(CoverBitmap {
+                size: dst,
+                stride,
+                bits,
+            })
+        };
+        let slots = [
+            dither_one(sizes[0])?,
+            dither_one(sizes[1])?,
+            dither_one(sizes[2])?,
+            dither_one(sizes[3])?,
+        ];
+        Ok(Self { slots })
+    }
+
+    fn slot_bitmap(&self, request: app_core::RenderRequest, sleep: bool) -> &CoverBitmap {
+        let slot = proto::image::cover::CoverSlot::for_frame(
+            app_core::is_portrait(request.orientation),
+            sleep,
+        );
+        &self.slots[slot.index()]
     }
 
     /// Where a card book's frame shows the cover, by the firmware's rule:
@@ -114,18 +167,19 @@ impl Cover {
         if request.image_mode != app_core::ImageMode::Display {
             return None;
         }
-        ui::app_render::cover_rect(request, sleep, self.size)
+        let bitmap = self.slot_bitmap(request, sleep);
+        ui::app_render::cover_rect(request, sleep, bitmap.size)
     }
 
-    fn draw(&self, fb: &mut Framebuffer, at: display::Rect) {
+    fn draw(&self, fb: &mut Framebuffer, bitmap: &CoverBitmap, at: display::Rect) {
         fb.blit(
             i32::from(at.x),
             i32::from(at.y),
             ImageRows {
-                width: usize::from(self.size.0),
-                stride: self.stride,
+                width: usize::from(bitmap.size.0),
+                stride: bitmap.stride,
                 first_row: 0,
-                bits: &self.bits,
+                bits: &bitmap.bits,
             },
         );
     }
@@ -148,7 +202,7 @@ impl CardBook {
         model: &mut UiRenderModel<'a>,
         request: app_core::RenderRequest,
         sleep: bool,
-    ) -> Option<(&'a Cover, display::Rect)> {
+    ) -> Option<(&'a Cover, &'a CoverBitmap, display::Rect)> {
         if !app_core::ReaderSource::from_book_id(request.book_id).is_sd() {
             return None;
         }
@@ -159,9 +213,10 @@ impl CardBook {
             model.active_book.author = author;
         }
         let cover = self.cover.as_ref()?;
+        let bitmap = cover.slot_bitmap(request, sleep);
         let at = cover.place(request, sleep)?;
-        model.active_book.cover = Some(cover.size);
-        Some((cover, at))
+        model.active_book.cover = Some(bitmap.size);
+        Some((cover, bitmap, at))
     }
 }
 
@@ -198,8 +253,8 @@ pub fn render_request_with_hit_map(
     }
     let cover = book.dress(&mut model, request, false);
     render_shared_request(fb, request, &model, hit_map);
-    if let Some((cover, at)) = cover {
-        cover.draw(fb, at);
+    if let Some((cover, bitmap, at)) = cover {
+        cover.draw(fb, bitmap, at);
     }
     if request.view == app_core::AppView::Reading {
         if request.touch_reading_hub.type_sample() {
@@ -250,8 +305,8 @@ pub fn render_sleep(
     let mut model = demo_model(state, request, &rows, library_folder, &None);
     let cover = book.dress(&mut model, request, true);
     render_shared_sleep(fb, request, &model);
-    if let Some((cover, at)) = cover {
-        cover.draw(fb, at);
+    if let Some((cover, bitmap, at)) = cover {
+        cover.draw(fb, bitmap, at);
     }
 }
 

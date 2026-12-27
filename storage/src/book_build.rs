@@ -363,6 +363,34 @@ impl<'a> ReaderCacheScratch<'a> {
         )
     }
 
+    /// Idle EPUB scratch borrowed by the single-pass cover generator:
+    /// `ImageScratch` for the primary slot and decoder, plus `CoverScratch`
+    /// for up to three secondary downscalers, ditherers, and write buffers.
+    pub fn cover_parts(
+        &mut self,
+    ) -> (
+        crate::image_decode::ImageScratch<'_>,
+        crate::image_decode::CoverScratch<'_>,
+    ) {
+        let (input, stage) = self.compressed.split_at_mut(READER_COMPRESSED_SCRATCH / 2);
+        let (stage2, stage3) = self.tail.split_at_mut(READER_TAIL_SCRATCH / 2);
+        (
+            crate::image_decode::ImageScratch {
+                input,
+                stage,
+                window: &mut self.xhtml[..],
+                name: &mut self.name[..],
+                inflate: &mut *self.zip_inflate,
+            },
+            crate::image_decode::CoverScratch {
+                work: &mut self.opf[..],
+                stage1: &mut self.container[..],
+                stage2,
+                stage3,
+            },
+        )
+    }
+
     /// The buffer a page's image rows stream through as the page draws: the
     /// XHTML window, idle while no spine is being laid out.
     pub fn image_band(&mut self) -> &mut [u8] {

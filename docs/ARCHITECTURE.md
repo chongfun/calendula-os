@@ -2966,23 +2966,37 @@ the goldens and `display/tests/glyph_tables.rs` in the same commit.
 
 ### Covers
 
-Home and the sleep screen show the book's cover beside or above its title, on
-every board. The cover is a thumbnail in the book's cache directory,
-`COVER.BIN` (`proto::image::cover`). The file opens with its book's identity,
-the source hash and the byte size, in 8 bytes. A cache directory's name is 28
-bits of the source hash, so two books can share one, and the identity refuses
-a file that a book with another hash left there. Two books can share the whole
-hash and the size too, since the hash covers a book's place and size and not
-its content. The directory's claim tells those apart, and both the cover pass
-and the frames that draw a cover check it. What follows the identity puts the
-file in one of three states. Exactly one pack record (the 16-byte `X4PK` header and 1 bpp rows, as
-in the image packs) is the thumbnail, fitted inside a 208x312 box and never
-enlarged. One size serves every board and hold, since `Framebuffer::blit`
-turns the rows. Exactly the 16-byte `NO_COVER` mark says the book has no cover
-to show: the package names none, the book has no such image, the decoders do
-not take it, or it is under 48 pixels on a side. Any other file, or none, means
-the cover has not been made. That includes another book's file and a file an
-older tool wrote, and the cover pass makes both again.
+Home and the sleep screen show the book's cover on every board. When a cover is
+shown, neither screen duplicates the book's title or author: the sleep screen
+shows the centered cover alone in a hairline frame, and Home pairs the cover
+with the progress rule, chapter/page line, and its Continue control (touch) or
+bezel rail. When a book has no cover, both screens fall back to the existing
+typographic bookplate.
+
+The thumbnails live in the book's cache directory as `COVER.BIN` v3
+(`proto::image::cover`). The file opens with its book's identity (the source
+hash and the byte size, 8 bytes), followed by an 8-byte format tag:
+
+- `X4CV\x03PIC` followed by four 16-byte `X4PK` pack record headers (80 bytes
+  total), then 1 bpp row payloads for the four slots:
+  - `PortraitSleep`: fitted inside `448x720` (2:3 -> `448x672`)
+  - `PortraitHome`: fitted inside `400x520` (2:3 -> `346x520`)
+  - `LandscapeSleep`: fitted inside `448x432` (2:3 -> `288x432`)
+  - `LandscapeHome`: fitted inside `256x336` (2:3 -> `224x336`)
+  Slots whose fitted dimensions match an earlier slot share its byte offset, so
+  no payload is stored twice.
+- `X4CV\x03NON` (16 bytes total) says the book has no cover to show: the
+  package names none, the book has no such image, the decoders do not take it,
+  or `PortraitSleep` would be under 48 pixels on a side.
+- Any other file or none — including another book's file, a zeroed header left
+  by an interrupted write, a v1 `X4CV\x01` sidecar, or a v2 `COVER.BIN` — means
+  the cover has not been made yet, and the cover pass remakes it.
+
+A cache directory's name is 28 bits of the source hash, so two books can share
+one, and the identity refuses a file that a book with another hash left there.
+Two books can share the whole hash and the size too, since the hash covers a
+book's place and size and not its content. The directory's claim tells those
+apart, and both the cover pass and the frames that draw a cover check it.
 
 The storage task makes the file once per book, in an idle image pass of its
 own (`image_session::make_cover_while_idle`, `IdleImageStep::Cover`): after
@@ -2995,44 +3009,49 @@ directory must, because the pass truncates or removes `COVER.BIN` and older
 firmware's cut carry can leave that file under two keys on one chain. It reads
 the container and the package through the EPUB scratch to learn which image
 the package names (`cover_href`: the `cover-image` item, else an image whose
-id or path says cover), finds it in the image index by path hash, and decodes
-it with the code the packs use (`image_decode::decode_entry`) straight into
-`COVER.BIN`. Because the pass needs only the index, it works for a book whose
-cache an earlier build made. It runs only while the Images setting shows
-pictures.
+id or path says cover), finds it in the image index by path hash, and runs a
+single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
+Inside that single pass, `CoverPackSink` dithers the primary slot directly and
+feeds every distinct secondary slot through a pure-integer exact area-averaging
+grayscale downscaler (`proto::image::cover::CoverScaler`) and its own ditherer,
+all carved from the idle EPUB scratch with zero extra static RAM and no extra
+temp files. The file is pre-extended with zeros first so bytes `0..80` stay
+invalid until all slot payloads are flushed and verified; only then is the v3
+header written at offset `0`. Because the pass needs only the index, it works
+for a book whose cache an earlier build made. It runs only while the Images
+setting shows pictures.
 
 A press cancels the pass, and it runs again in the next idle slice. A card
 fault stops it, and it waits for the next storage command, which clears
 `IdleImageWork::cover_stuck`. Both remove what they wrote. If the card refuses
-the removal too, a file cut short stays: it reads as not made, and the next
-pass writes over it. The pass writes the `NO_COVER` mark only on proof. An
-index search that a damaged entry cut short proves nothing, and neither does
-an image not probed yet, so the pass writes nothing then
-(`CoverOutcome::Unknown`) and asks again the next time the book is loaded. It
-does the same for a directory another book holds. The store's `cover_settled`
-flag keeps a settled book from opening the session again until another book
-loads, or a scan finds the open book moved (`ReaderStore::follow_move`, which
-also points the store's cache key at the directory the move carried the
-image index and packs to).
+the removal too, a file cut short or with a zeroed header stays: it reads as
+not made, and the next pass writes over it. The pass writes the `X4CV\x03NON`
+mark only on proof. An index search that a damaged entry cut short proves
+nothing, and neither does an image not probed yet, so the pass writes nothing
+then (`CoverOutcome::Unknown`) and asks again the next time the book is loaded.
+It does the same for a directory another book holds. The store's
+`cover_settled` flag keeps a settled book from opening the session again until
+another book loads, or a scan finds the open book moved
+(`ReaderStore::follow_move`, which also points the store's cache key at the
+directory the move carried the image index and packs to).
 
-Home and the sleep screen read the thumbnail from the card each time they are
-drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`): one
-SD session opens the cache directory only when its claim names the book
+Home and the sleep screen read the matching slot from the card each time they
+are drawn (`views::render_home_with_cover`, `views::render_sleep_from_card`):
+one SD session opens the cache directory only when its claim names the book
 (`views::cover_dir`), opens the file, checks its identity against the book and
-its header against the file's length, draws the frame with room for a cover of
-that size (`ui::app_render::cover_rect` is the one
-answer for where), and streams the rows through a 416-byte stack buffer into
-`Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM. The
-claim check needs the book's place. The store keeps it for the book the app
-holds, loaded or restored at boot (`ReaderStore::retained_reader_snapshot`),
+its header against the file's length, seeks to the slot's offset, draws the
+frame with room for a cover of that size (`ui::app_render::cover_rect` is the
+one answer for where), and streams the rows through a 448-byte stack buffer
+into `Framebuffer::blit`. Nothing is decoded and no cover pixels stay in RAM.
+The claim check needs the book's place. The store keeps it for the book the
+app holds, loaded or restored at boot (`ReaderStore::retained_reader_snapshot`),
 and follows that book when a scan moves its row. Any other book's comes from
-its catalog record, one more read. When there is no
-thumbnail, the directory is another book's, a read fails, the Images setting hides pictures, or a
+its catalog record, one more read. When there is no thumbnail, the directory is
+another book's, a read fails, the Images setting hides pictures, or a
 wireless session has the card, the firmware draws the frame from RAM without a
-cover. Beside or under a cover, an author too long for the title's column ends
-in an ellipsis. The wake path draws the sleep screen the same way before it
-compares the frame with the sleep marker's digest, so a sleep screen with a
-cover is still recognized.
+cover. The wake path draws the sleep screen the same way before it compares
+the frame with the sleep marker's digest, so a sleep screen with a cover is
+still recognized.
 
 A dithered cover is a picture to the refresh planner, as an image block on a
 page is (see Pictures). The frame that brings the cover onto the glass takes

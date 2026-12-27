@@ -1,5 +1,6 @@
-# Home for a card book with a cover thumbnail, in landscape: the cover
-# stands at the left of the content column and the title page beside it.
+# Home for a card book with a cover thumbnail, in landscape: a large cover at
+# the left of the content column with the progress rule and chapter colophon
+# beside it (no duplicated title or author).
 cover = "fixtures/images/cover.png"
 book_title = "The Left Hand of Darkness"
 book_author = "Ursula K. Le Guin"

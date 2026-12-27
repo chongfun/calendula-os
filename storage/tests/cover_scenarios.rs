@@ -7,8 +7,8 @@ mod support;
 use app_core::{AppView, Button, ImageMode, RenderRequest};
 use display::fb::Framebuffer;
 use proto::image::cover::{
-    cover_identity, fit_cover, no_cover_file, CoverFile, COVER_FILE, COVER_HEAD_BYTES,
-    COVER_IDENTITY_BYTES,
+    cover_identity, fit_cover_slots, no_cover_file, CoverFile, CoverSlot, COVER_FILE,
+    COVER_HEAD_BYTES, COVER_IDENTITY_BYTES, COVER_NONE_BYTES,
 };
 use proto::image::index::{IMAGE_ENTRIES_AT, IMAGE_ENTRY_BYTES, IMAGE_INDEX_FILE};
 use std::cell::Cell;
@@ -18,8 +18,10 @@ use support::{zip, Card, Device};
 
 const BOOK: &str = "Covered.epub";
 const HOME: &str = "BOOKS/Covered.epub";
-/// 213 x 300 grayscale, a little wider than the cover box.
+/// 213 x 300 grayscale, fits inside the primary slot and exercises scaling.
 const COVER_PNG: &[u8] = include_bytes!("../../fixtures/images/orientation-small.png");
+/// 448 x 672 grayscale, fills the primary 2:3 slot and exercises all four slots.
+const LARGE_COVER_PNG: &[u8] = include_bytes!("../../fixtures/images/cover.png");
 /// 17 x 12 grayscale: under the smallest cover worth showing.
 const MARK_PNG: &[u8] = include_bytes!("../../fixtures/images/inline-symbol.png");
 
@@ -168,8 +170,8 @@ fn stamped_for(file: &[u8], source: (u32, u32)) -> Vec<u8> {
 /// What a cover file's bytes hold for the book `source`, when they are its
 /// whole cover file.
 fn parse(bytes: &[u8], source: (u32, u32)) -> Option<CoverFile> {
-    let head: &[u8; COVER_HEAD_BYTES] = bytes.get(..COVER_HEAD_BYTES)?.try_into().ok()?;
-    CoverFile::read(head, bytes.len() as u32, source)
+    let n = bytes.len().min(COVER_HEAD_BYTES);
+    CoverFile::read(bytes.get(..n)?, bytes.len() as u32, source)
 }
 
 /// Leave the book for Home, and return Home's frame.
@@ -214,15 +216,24 @@ fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
     );
 
     let file = card.read(&cover_path(&card)).expect("the cover file");
-    let Some(CoverFile::Picture(record)) = parse(&file, source(&device)) else {
-        panic!("a whole thumbnail: {} bytes", file.len());
+    let Some(CoverFile::Picture(set)) = parse(&file, source(&device)) else {
+        panic!("a whole v3 thumbnail set: {} bytes", file.len());
     };
-    assert_eq!(
-        Some((record.width, record.height)),
-        fit_cover(213, 300),
-        "fitted inside the cover box"
+    let expected = fit_cover_slots(213, 300).expect("fits");
+    for slot in CoverSlot::ALL {
+        let (record, _) = set.slot(slot);
+        assert_eq!(
+            (record.width, record.height),
+            expected[slot.index()],
+            "{slot:?}"
+        );
+    }
+    let home_slot = CoverSlot::for_frame(
+        app_core::is_portrait(go_home(&mut device).orientation),
+        false,
     );
-    let rows = &file[COVER_HEAD_BYTES..];
+    let (record, offset) = set.slot(home_slot);
+    let rows = &file[offset as usize..offset as usize + record.rows_len() as usize];
     let stride = usize::from(record.stride);
 
     // Home reads the thumbnail from the card and draws it where the layout
@@ -506,18 +517,38 @@ fn a_file_that_is_not_a_whole_cover_is_made_again() {
     let path = cover_path(&card);
     let made = card.read(&path).expect("the cover file");
 
-    // The format before this one, a cut record, a mark with a tail, and the
+    // The formats before this one (v1, v2 pic, v2 none), a zeroed header
+    // (interrupted write), a cut record, a mark with a tail, and the
     // thumbnail and the mark of another book under the same name.
     let own = source(&device);
-    let mut old = b"X4CV\x01\0\0\0".to_vec();
-    old.resize(40, 0xA5);
+    let mut old_v1 = b"X4CV\x01\0\0\0".to_vec();
+    old_v1.resize(40, 0xA5);
+    let mut old_v2_pic = cover_identity(own).to_vec();
+    old_v2_pic.extend_from_slice(
+        &proto::image::pack::PackRecord::new(1, 208, 312)
+            .expect("ok")
+            .encode(),
+    );
+    old_v2_pic.resize(24 + 26 * 312, 0xFF);
+    let mut old_v2_none = cover_identity(own).to_vec();
+    old_v2_none.extend_from_slice(b"X4CV\x02none\0\0\0\0\0\0\0");
+    let zeroed = vec![0u8; made.len()];
     let cut = made[..made.len() - 1].to_vec();
     let mut long_mark = no_cover_file(own).to_vec();
     long_mark.push(0);
     let twin = twin_of(own);
     let theirs = stamped_for(&made, twin);
     let their_mark = no_cover_file(twin).to_vec();
-    for stale in [old, cut, long_mark, theirs, their_mark] {
+    for stale in [
+        old_v1,
+        old_v2_pic,
+        old_v2_none,
+        zeroed,
+        cut,
+        long_mark,
+        theirs,
+        their_mark,
+    ] {
         drop_cover(&card, &path);
         card.put_short(&path, &stale);
         assert_eq!(
@@ -775,4 +806,72 @@ fn a_moved_books_cover_is_made_again_under_its_new_name() {
         request,
         &device.store
     ));
+}
+
+#[test]
+fn large_cover_builds_all_four_distinct_slots_and_blits_each() {
+    let card = Card::blank();
+    card.put(HOME, &book(Some(LARGE_COVER_PNG)));
+    let mut device = read_until_idle(&card);
+    assert!(device.store.cover_settled(), "{:?}", device.log);
+
+    let file = card.read(&cover_path(&card)).expect("the cover file");
+    let Some(CoverFile::Picture(set)) = parse(&file, source(&device)) else {
+        panic!("expected valid v3 picture cover, got {} bytes", file.len());
+    };
+    let expected = [
+        (CoverSlot::PortraitSleep, (448, 672)),
+        (CoverSlot::PortraitHome, (346, 520)),
+        (CoverSlot::LandscapeSleep, (288, 432)),
+        (CoverSlot::LandscapeHome, (224, 336)),
+    ];
+    for (slot, size) in expected {
+        let (rec, _) = set.slot(slot);
+        assert_eq!((rec.width, rec.height), size, "{slot:?}");
+        assert!(set.is_primary(slot.index()), "{slot:?} should be distinct");
+    }
+
+    let base = go_home(&mut device);
+    for orientation in [
+        app_core::DisplayOrientation::PortraitButtonsLeft,
+        app_core::DisplayOrientation::LandscapeButtonsBottom,
+    ] {
+        let mut req = base;
+        req.orientation = orientation;
+        for sleep in [false, true] {
+            let slot = CoverSlot::for_frame(app_core::is_portrait(orientation), sleep);
+            let (rec, offset) = set.slot(slot);
+            let rows = &file[offset as usize..offset as usize + rec.rows_len() as usize];
+            let stride = usize::from(rec.stride);
+            let at = ui::app_render::cover_rect(req, sleep, (rec.width, rec.height))
+                .expect("slot fits frame");
+            let mut fb = Framebuffer::new();
+            if sleep {
+                storage::views::render_sleep_from_card(
+                    &mut card.for_storage(),
+                    &mut fb,
+                    req,
+                    &device.store,
+                );
+            } else {
+                assert!(storage::views::render_home_with_cover(
+                    &mut card.for_storage(),
+                    &mut fb,
+                    req,
+                    &device.store,
+                ));
+            }
+            for y in 0..usize::from(rec.height) {
+                for x in 0..usize::from(rec.width) {
+                    let white = rows[y * stride + x / 8] & (0x80 >> (x % 8)) != 0;
+                    assert_eq!(
+                        fb.pixel(usize::from(at.x) + x, usize::from(at.y) + y),
+                        white,
+                        "{orientation:?} sleep={sleep} pixel ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(COVER_NONE_BYTES, 16);
 }

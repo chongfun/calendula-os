@@ -1,5 +1,6 @@
-# Touch Home in portrait for a card book with a cover thumbnail: the cover
-# heads the column and is part of the Continue target.
+# Touch Home in portrait for a card book with a cover thumbnail: a large
+# centered cover above the progress rule, chapter/page line, and Continue bar
+# (no duplicated title or author).
 cover = "fixtures/images/cover.png"
 book_title = "The Left Hand of Darkness"
 book_author = "Ursula K. Le Guin"

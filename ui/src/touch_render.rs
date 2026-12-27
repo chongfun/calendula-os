@@ -429,18 +429,34 @@ fn format_home_progress(page: u32, page_count: u32, permille: u16, out: &mut [u8
 
 /// The top of Home's body, under the eyebrow line.
 const HOME_BODY_TOP: i16 = 64;
+/// Top of the cover slot in portrait touch Home (below the eyebrow/battery line).
+const TOUCH_COVER_PORTRAIT_TOP: i16 = 52;
+/// Top of the cover slot in landscape touch Home (tight below the eyebrow line).
+const TOUCH_COVER_LANDSCAPE_TOP: i16 = 52;
 const HOME_ACTION_H: i16 = 60;
 
-/// Where the touch Home draws a cover of `size`: at the head of the content
-/// column in portrait, at its left and mid body in landscape.
+/// Bottom edge of the portrait touch Home cover slot (above the progress rule).
+const fn touch_cover_portrait_bottom(frame_height: i16) -> i16 {
+    let dock_top = frame_height - DOCK_H;
+    let action_btn_y = dock_top - 20 - HOME_ACTION_H;
+    let rule_y = action_btn_y - 54;
+    rule_y - 22
+}
+
+/// Where the touch Home draws a cover of `size`: centered in the portrait
+/// slot above the progress rule, or left-aligned and vertically centered in
+/// the landscape body.
 pub(crate) fn home_cover_rect(layout: TouchLayout, (width, height): (u16, u16)) -> Rect {
-    let box_h = proto::image::cover::COVER_BOX.1;
-    let y = if layout.portrait {
-        crate::render::COVER_PORTRAIT_TOP
-    } else {
-        let body = layout.frame_height - DOCK_H - HOME_BODY_TOP;
-        (HOME_BODY_TOP + (body - box_h as i16) / 2) as u16 + box_h.saturating_sub(height) / 2
-    };
+    if layout.portrait {
+        let slot_bottom = touch_cover_portrait_bottom(layout.frame_height);
+        let slot_h = (slot_bottom - TOUCH_COVER_PORTRAIT_TOP).max(0) as u16;
+        let x = (layout.frame_width as u16).saturating_sub(width) / 2;
+        let y = TOUCH_COVER_PORTRAIT_TOP as u16 + slot_h.saturating_sub(height) / 2;
+        return Rect::new(x, y, width, height);
+    }
+    let dock_top = layout.frame_height - DOCK_H;
+    let body = dock_top - TOUCH_COVER_LANDSCAPE_TOP;
+    let y = (TOUCH_COVER_LANDSCAPE_TOP + (body - height as i16) / 2).max(0) as u16;
     Rect::new(layout.content_x as u16, y, width, height)
 }
 
@@ -452,8 +468,9 @@ pub(crate) const fn home_shows_book(home: TouchHomeContinue) -> bool {
     )
 }
 
-/// Landscape Home for a book with a cover: the cover at the left, and one
-/// column beside it for the title, the progress and the Continue bar.
+/// Landscape Home for a book with a cover: large cover at the left and the
+/// progress rule, chapter/page line, and Continue bar vertically centered
+/// beside it (no duplicated title or author).
 fn render_home_landscape_cover(
     fb: &mut Framebuffer,
     shell: &UiShell<'_>,
@@ -462,40 +479,28 @@ fn render_home_landscape_cover(
     hit_map: &mut Option<&mut HitMap>,
 ) {
     let small = literata_small(FontStyle::Regular);
-    let title_font = literata_display();
-    let (box_w, box_h) = proto::image::cover::COVER_BOX;
-    let slot_top = home_cover_rect(layout, (box_w, box_h)).y as i16;
-    let slot_bottom = slot_top + box_h as i16;
+    let (_, box_h) = proto::image::cover::CoverSlot::LandscapeHome.box_size();
+    let slot_top = home_cover_rect(layout, (1, box_h)).y as i16;
     crate::render::cover_frame(fb, cover);
 
     let x = (cover.x + cover.w) as i16 + crate::render::COVER_GUTTER;
     let w = (layout.content_right - x).max(80);
-    let (lines, count, overflow) =
-        wrap_title_lines(title_font, shell.active_book.title, w as u16, 2);
-    let title_y = slot_top + 44 + TITLE_LEADING * count.saturating_sub(1) as i16;
-    for (index, line) in lines[..count].iter().enumerate() {
-        let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
-        let end = draw_text(fb, title_font, line, x, y, false);
-        if overflow && index == count - 1 {
-            draw_text(fb, title_font, "...", end, y, false);
-        }
-    }
-    if !shell.active_book.author.is_empty() {
-        ls_caps_fitted(fb, small, shell.active_book.author, x, title_y + 38, w, 3);
-    }
+    let dock_top = layout.frame_height - DOCK_H;
+    let block_h = 122;
+    let block_y = (TOUCH_COVER_LANDSCAPE_TOP + dock_top - block_h) / 2;
     let permille = book_progress_permille(
         shell.page,
         shell.page_count,
         shell.active_book.progress_permille,
     );
-    progress_rule(fb, x, title_y + 78, w, permille);
+    progress_rule(fb, x, block_y, w, permille);
     let mut prog_buf = [0u8; 40];
     let prog_label = format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
     let prog_w = if prog_label.is_empty() {
         0
     } else {
         let label_w = measure_text(small, prog_label) as i16;
-        draw_text(fb, small, prog_label, x + w - label_w, title_y + 108, false);
+        draw_text(fb, small, prog_label, x + w - label_w, block_y + 34, false);
         label_w + 16
     };
     draw_chapter_colophon(
@@ -504,7 +509,7 @@ fn render_home_landscape_cover(
         shell.chapter,
         shell.chapter_title,
         x,
-        title_y + 108,
+        block_y + 34,
         (w - prog_w).max(40),
     );
     let btn_label = match shell.touch_home_continue {
@@ -515,7 +520,7 @@ fn render_home_landscape_cover(
         fb,
         Rect::new(
             x as u16,
-            (slot_bottom - HOME_ACTION_H) as u16,
+            (block_y + 62) as u16,
             w as u16,
             HOME_ACTION_H as u16,
         ),
@@ -524,7 +529,7 @@ fn render_home_landscape_cover(
         true,
         false,
     );
-    // The cover, the title and the bar are one target.
+    // The cover and the Continue column are one target.
     push_target(
         hit_map,
         HitTarget::tap_only(
@@ -609,115 +614,175 @@ fn render_home(
             | TouchHomeContinue::OpenGuide => {
                 if let Some(rect) = cover {
                     crate::render::cover_frame(fb, rect);
-                }
-                // Under a cover there is room for two lines of title above
-                // the Continue bar.
-                let (lines, count, overflow) = wrap_title_lines(
-                    title_font,
-                    shell.active_book.title,
-                    layout.content_width() as u16,
-                    if cover.is_some() { 2 } else { max_lines },
-                );
-                let title_y = match cover {
-                    Some(rect) => {
-                        (rect.y + rect.h) as i16
-                            + crate::render::COVER_TITLE_DROP
-                            + TITLE_LEADING * count.saturating_sub(1) as i16
-                    }
-                    None => title_y,
-                };
-                let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
-                block_top = match cover {
-                    Some(rect) => rect.y,
-                    None => (top_line_y - i16::from(title_font.baseline)).max(56) as u16,
-                };
-                for (index, line) in lines[..count].iter().enumerate() {
-                    let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
-                    let end = draw_text(fb, title_font, line, layout.content_x, y, false);
-                    if overflow && index == count - 1 {
-                        draw_text(fb, title_font, "...", end, y, false);
-                    }
-                }
-                if !shell.active_book.author.is_empty() {
-                    ls_caps_fitted(
+                    let action_btn_y = dock_top - 20 - action_btn_h;
+                    let rule_y = action_btn_y - 54;
+                    let meta_y = action_btn_y - 22;
+                    let permille = book_progress_permille(
+                        shell.page,
+                        shell.page_count,
+                        shell.active_book.progress_permille,
+                    );
+                    progress_rule(
                         fb,
-                        small,
-                        shell.active_book.author,
                         layout.content_x,
-                        title_y + 42,
+                        rule_y,
                         layout.content_width(),
-                        3,
+                        permille,
                     );
-                }
-                let permille = book_progress_permille(
-                    shell.page,
-                    shell.page_count,
-                    shell.active_book.progress_permille,
-                );
-                progress_rule(
-                    fb,
-                    layout.content_x,
-                    title_y + 90,
-                    layout.content_width(),
-                    permille,
-                );
-                let mut prog_buf = [0u8; 40];
-                let prog_label =
-                    format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
-                let prog_w = if prog_label.is_empty() {
-                    0
-                } else {
-                    let w = measure_text(small, prog_label) as i16;
-                    draw_text(
+                    let mut prog_buf = [0u8; 40];
+                    let prog_label =
+                        format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
+                    let prog_w = if prog_label.is_empty() {
+                        0
+                    } else {
+                        let w = measure_text(small, prog_label) as i16;
+                        draw_text(
+                            fb,
+                            small,
+                            prog_label,
+                            layout.content_right - w,
+                            meta_y,
+                            false,
+                        );
+                        w + 16
+                    };
+                    draw_chapter_colophon(
                         fb,
-                        small,
-                        prog_label,
-                        layout.content_right - w,
-                        title_y + 124,
-                        false,
+                        shell.chapters,
+                        shell.chapter,
+                        shell.chapter_title,
+                        layout.content_x,
+                        meta_y,
+                        (layout.content_width() - prog_w).max(40),
                     );
-                    w + 16
-                };
-                draw_chapter_colophon(
-                    fb,
-                    shell.chapters,
-                    shell.chapter,
-                    shell.chapter_title,
-                    layout.content_x,
-                    title_y + 124,
-                    (layout.content_width() - prog_w).max(40),
-                );
-                let btn_label = match shell.touch_home_continue {
-                    TouchHomeContinue::RetryBook => "RETRY \u{2192}",
-                    TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
-                    _ => "OPEN GUIDE \u{2192}",
-                };
-                draw_box_button(
-                    fb,
-                    Rect::new(
-                        layout.content_x as u16,
-                        action_btn_y as u16,
-                        action_btn_w,
-                        action_btn_h as u16,
-                    ),
-                    small,
-                    btn_label,
-                    true,
-                    false,
-                );
-                let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
-                push_target(
-                    hit_map,
-                    HitTarget::tap_only(
+                    let btn_label = match shell.touch_home_continue {
+                        TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+                        _ => "CONTINUE \u{2192}",
+                    };
+                    draw_box_button(
+                        fb,
                         Rect::new(
                             layout.content_x as u16,
-                            block_top,
-                            layout.content_width() as u16,
-                            total_h,
+                            action_btn_y as u16,
+                            action_btn_w,
+                            action_btn_h as u16,
                         ),
-                        UiAction::OpenView(AppView::Reading),
-                    ),
-                );
+                        small,
+                        btn_label,
+                        true,
+                        false,
+                    );
+                    let hit_top = rect.y.min(TOUCH_COVER_PORTRAIT_TOP as u16);
+                    let total_h = ((action_btn_y + action_btn_h) - hit_top as i16).max(56) as u16;
+                    push_target(
+                        hit_map,
+                        HitTarget::tap_only(
+                            Rect::new(
+                                layout.content_x as u16,
+                                hit_top,
+                                layout.content_width() as u16,
+                                total_h,
+                            ),
+                            UiAction::OpenView(AppView::Reading),
+                        ),
+                    );
+                } else {
+                    let (lines, count, overflow) = wrap_title_lines(
+                        title_font,
+                        shell.active_book.title,
+                        layout.content_width() as u16,
+                        max_lines,
+                    );
+                    let top_line_y = title_y - TITLE_LEADING * (count - 1) as i16;
+                    block_top = (top_line_y - i16::from(title_font.baseline)).max(56) as u16;
+                    for (index, line) in lines[..count].iter().enumerate() {
+                        let y = title_y - TITLE_LEADING * (count - 1 - index) as i16;
+                        let end = draw_text(fb, title_font, line, layout.content_x, y, false);
+                        if overflow && index == count - 1 {
+                            draw_text(fb, title_font, "...", end, y, false);
+                        }
+                    }
+                    if !shell.active_book.author.is_empty() {
+                        ls_caps_fitted(
+                            fb,
+                            small,
+                            shell.active_book.author,
+                            layout.content_x,
+                            title_y + 42,
+                            layout.content_width(),
+                            3,
+                        );
+                    }
+                    let permille = book_progress_permille(
+                        shell.page,
+                        shell.page_count,
+                        shell.active_book.progress_permille,
+                    );
+                    progress_rule(
+                        fb,
+                        layout.content_x,
+                        title_y + 90,
+                        layout.content_width(),
+                        permille,
+                    );
+                    let mut prog_buf = [0u8; 40];
+                    let prog_label =
+                        format_home_progress(shell.page, shell.page_count, permille, &mut prog_buf);
+                    let prog_w = if prog_label.is_empty() {
+                        0
+                    } else {
+                        let w = measure_text(small, prog_label) as i16;
+                        draw_text(
+                            fb,
+                            small,
+                            prog_label,
+                            layout.content_right - w,
+                            title_y + 124,
+                            false,
+                        );
+                        w + 16
+                    };
+                    draw_chapter_colophon(
+                        fb,
+                        shell.chapters,
+                        shell.chapter,
+                        shell.chapter_title,
+                        layout.content_x,
+                        title_y + 124,
+                        (layout.content_width() - prog_w).max(40),
+                    );
+                    let btn_label = match shell.touch_home_continue {
+                        TouchHomeContinue::RetryBook => "RETRY \u{2192}",
+                        TouchHomeContinue::ResumeBook => "CONTINUE \u{2192}",
+                        _ => "OPEN GUIDE \u{2192}",
+                    };
+                    draw_box_button(
+                        fb,
+                        Rect::new(
+                            layout.content_x as u16,
+                            action_btn_y as u16,
+                            action_btn_w,
+                            action_btn_h as u16,
+                        ),
+                        small,
+                        btn_label,
+                        true,
+                        false,
+                    );
+                    let total_h = ((action_btn_y + action_btn_h) - block_top as i16).max(56) as u16;
+                    push_target(
+                        hit_map,
+                        HitTarget::tap_only(
+                            Rect::new(
+                                layout.content_x as u16,
+                                block_top,
+                                layout.content_width() as u16,
+                                total_h,
+                            ),
+                            UiAction::OpenView(AppView::Reading),
+                        ),
+                    );
+                }
             }
             TouchHomeContinue::ChooseFromLibrary => {
                 let (lines, count, _) = wrap_title_lines(

@@ -645,7 +645,7 @@ fn write_cover(root: &Dir<'_>) {
             embedded_sdmmc::Mode::ReadWriteCreateOrTruncate,
         )
         .expect("create COVER.BIN");
-    let (width, height) = proto::image::cover::COVER_BOX;
+    let (width, height) = proto::image::cover::CoverSlot::PortraitSleep.box_size();
     let record = proto::image::pack::PackRecord::new(7, width, height).expect("a cover size");
     file.write(&record.encode()).expect("write cover header");
     file.write(&vec![0xA5u8; record.rows_len() as usize])
