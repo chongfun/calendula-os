@@ -3014,11 +3014,10 @@ the container and the package through the EPUB scratch to learn which image
 the package names: the `cover-image` item, else an image whose id or path
 says cover. A scan of its own finds it
 (`proto::epub::find_opf_cover_streamed`), in one pass that keeps nothing but
-the cover. The package parser keeps the spine in a 16 KB arena, and a package
-that fills the arena would lose the cover's path and read as a book with no
-cover. The scan and the parser share one rule for which item is the cover
-(`manifest_cover_item`). The pass finds the image in the image index by path
-hash, and runs a single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
+the cover. The package parser keeps the spine in a 16 KB arena, which a long
+package fills. The scan and the parser share one rule for which item is the
+cover (`manifest_cover_item`). The pass finds the image in the image index by
+path hash, and runs a single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
 Inside that single pass, `CoverPackSink` dithers the primary slot directly and
 feeds every distinct secondary slot through a pure-integer exact area-averaging
 grayscale downscaler (`proto::image::cover::CoverScaler`) and its own ditherer,

@@ -121,7 +121,7 @@ fn cover_in_package(
         return Ok(None);
     };
     // The cover-only scan keeps no spine, so the longest package still says
-    // whether it names a cover. A full arena would read as a book with none.
+    // whether it names a cover.
     let cover = {
         let zip = &mut zip;
         let compressed = &mut scratch.compressed[..];

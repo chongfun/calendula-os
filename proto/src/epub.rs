@@ -3327,7 +3327,7 @@ where
         }
         Ok::<(), EpubError>(())
     };
-    // The tokenizer's finish step only flushes text, which is not read here.
+    // The tokenizer's finish step only flushes text, which this scan skips.
     replay(&mut |chunk| tokenizer.feed(chunk, &mut handle))?;
     Ok(declared.or(named))
 }

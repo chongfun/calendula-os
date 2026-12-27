@@ -4532,8 +4532,8 @@ mod tests {
         assert_eq!(store.cache_key(), "EBADCAFE");
         assert!(!store.cover_settled());
 
-        // A directory another book holds is not followed into, and the
-        // cover is owed all the same.
+        // The store does not follow into a directory another book holds, and
+        // it still owes the cover.
         store.note_cover_settled();
         let loaded = store.loaded_book_snapshot().expect("loaded").identity;
         store.follow_move(

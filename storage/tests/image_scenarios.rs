@@ -280,9 +280,9 @@ fn twin_name(target: u32, size: u32) -> String {
 
 #[test]
 fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
-    // Two books of one size, and a name for the second that hashes as the
-    // first will once it has moved: the two then share the source hash and
-    // the byte size, which is all an index or a pack is checked by.
+    // The two books have one size, and the second's name hashes as the first
+    // will once it has moved. They then share the source hash and the byte
+    // size, which is all an index or a pack is checked by.
     let book = picture_book();
     let twin = picture_book_with_prefixes(
         PLATE_PNG,
@@ -331,8 +331,8 @@ fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
     card.rename(HOME, MOVED);
     device.send(StorageCommand::RefreshCatalog);
     device.run_queued();
-    // Still loaded, at its new place, and its pages are gone with the scan.
-    // Nothing may send it to the twin's index and packs for its pictures.
+    // The moved book is still loaded, at its new place, and the scan dropped
+    // its pages. Nothing may send it to the twin's index and packs.
     let loaded = device.store.loaded_book_snapshot().expect("still loaded");
     assert_eq!(loaded.path, "Art/Pictures.epub", "{:?}", device.log);
     assert_eq!(
