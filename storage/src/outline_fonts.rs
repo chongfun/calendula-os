@@ -11,6 +11,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::ops::ControlFlow;
 
 use display::font::{
@@ -276,9 +277,12 @@ impl ScannedFamilies {
                     == Some(*at)
             })
             .filter_map(|(_, family)| {
+                // Not on the heap, since this is not watched.
+                let mut folder = heapless::String::<12>::new();
+                write!(folder, "{}", family.folder).ok()?;
                 Some(FontPackEntry {
                     identity: family.identity,
-                    file: FontPackFile::new(&alloc::format!("{}", family.folder))?,
+                    file: FontPackFile::new(&folder)?,
                 })
             });
         let free = packs[count..].iter_mut();
@@ -305,8 +309,8 @@ impl OutlineFonts {
         }
     }
 
-    /// Calls `watch` with true before work on a file from the card and with
-    /// false after it, for a board that wants to know what it crashed in.
+    /// Calls `watch` with true before work on card fonts and with false after
+    /// it, for a board that wants to know what it crashed in.
     pub fn watched_by(mut self, watch: fn(bool)) -> Self {
         self.watch = watch;
         self
@@ -314,6 +318,20 @@ impl OutlineFonts {
 
     /// Reads the families without replacing the live list.
     pub(crate) fn scan_families<D, T, const ND: usize, const NF: usize, const NV: usize>(
+        &self,
+        root: &Directory<'_, D, T, ND, NF, NV>,
+    ) -> Result<ScannedFamilies, CardFault>
+    where
+        D: BlockDevice,
+        T: TimeSource,
+    {
+        (self.watch)(true);
+        let scanned = self.read_families(root);
+        (self.watch)(false);
+        scanned
+    }
+
+    fn read_families<D, T, const ND: usize, const NF: usize, const NV: usize>(
         &self,
         root: &Directory<'_, D, T, ND, NF, NV>,
     ) -> Result<ScannedFamilies, CardFault>
@@ -330,9 +348,7 @@ impl OutlineFonts {
         let mut families = family_folders(&folder)?;
         let mut unread = false;
         for family in &mut families {
-            (self.watch)(true);
             let fonts = family_fonts(&folder, &family.folder);
-            (self.watch)(false);
             family.fonts = fonts.unwrap_or_else(|_| {
                 unread = true;
                 Vec::new()
@@ -403,6 +419,19 @@ impl OutlineFonts {
         size: FontSize,
         weight: FontWeight,
     ) -> Result<[FontPackFaceRecord; 4], Refused> {
+        (self.watch)(true);
+        let faces = self.measure_styles(card, family, size, weight);
+        (self.watch)(false);
+        faces
+    }
+
+    fn measure_styles(
+        &mut self,
+        card: &mut impl Card,
+        family: usize,
+        size: FontSize,
+        weight: FontWeight,
+    ) -> Result<[FontPackFaceRecord; 4], Refused> {
         let styles = [
             FontStyle::Regular,
             FontStyle::Italic,
@@ -464,10 +493,7 @@ impl OutlineFonts {
         };
         let text = font_pack_codepoints()
             .map(|codepoint| char::from_u32(u32::from(codepoint)).unwrap_or('?'));
-        (self.watch)(true);
-        let measures = self.shelf.measure(drawn, want.px(), text, &mut source);
-        (self.watch)(false);
-        let measures = measures?;
+        let measures = self.shelf.measure(drawn, want.px(), text, &mut source)?;
         Ok(Tables::new(family.identity, want, drawn, &measures))
     }
 
