@@ -142,6 +142,8 @@ jobs:
       # workflow at all.
       - name: Test emulator (fmt, clippy, reading goldens, unit tests)
         run: tools/check.sh test-emulator
+      - name: Check preview tool (fmt, clippy)
+        run: tools/check.sh preview
 
   web-emulator:
     name: Check Web Emulator
@@ -150,10 +152,10 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - name: Install Rust (stable, wasm target, rustfmt, clippy)
+      - name: Install Rust (rust-toolchain.toml, wasm target)
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup target add wasm32-unknown-unknown --toolchain stable
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-unknown-unknown
       # Cache Rust dependencies; the action automatically keys by job and toolchain.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

@@ -15,10 +15,38 @@ use crate::mockup_fonts_generated as mf;
 const BLACK: bool = false;
 const WHITE: bool = true;
 
+type ScreenSpec<'a> = (&'a str, &'a str, fn(&mut Framebuffer));
+
+struct TextRect {
+    x: i16,
+    y: i16,
+    w: i16,
+    lh: i16,
+}
+
+impl TextRect {
+    fn new(x: i16, y: i16, w: i16, lh: i16) -> Self {
+        Self { x, y, w, lh }
+    }
+}
+
+struct CoverBox {
+    x: i16,
+    y: i16,
+    w: i16,
+    h: i16,
+}
+
+impl CoverBox {
+    fn new(x: i16, y: i16, w: i16, h: i16) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
 pub fn write_design_mockups(out: &Path) -> std::io::Result<()> {
     let dir = out.join("design");
     create_dir_all(&dir)?;
-    let screens: &[(&str, &str, fn(&mut Framebuffer))] = &[
+    let screens: &[ScreenSpec<'_>] = &[
         ("zen-1-home", "Home", zen_home),
         ("zen-2-library", "Library", zen_library),
         ("zen-3-reading", "Reading", zen_reading),
@@ -41,32 +69,100 @@ pub fn write_design_mockups(out: &Path) -> std::io::Result<()> {
         ("imprint-4-overlay", "In-book overlay", imprint_overlay),
         ("imprintdm-1-home", "Home", imprintdm_home),
         ("imprintdm-2-library", "Library", imprintdm_library),
-        ("imprintdm-3-reading", "Reading (full bleed)", imprintdm_reading),
-        ("imprintdm-4-overlay", "In-book overlay (summoned margin)", imprintdm_overlay),
+        (
+            "imprintdm-3-reading",
+            "Reading (full bleed)",
+            imprintdm_reading,
+        ),
+        (
+            "imprintdm-4-overlay",
+            "In-book overlay (summoned margin)",
+            imprintdm_overlay,
+        ),
         ("imprintdm-5-settings", "Settings", imprintdm_settings),
         ("imprintdm-6-sync", "Sync", imprintdm_sync),
-        ("imprintdm-7-sleep", "Sleep (persists on panel)", imprintdm_sleep),
+        (
+            "imprintdm-7-sleep",
+            "Sleep (persists on panel)",
+            imprintdm_sleep,
+        ),
         ("imprintdm-8-boot", "Boot", imprintdm_boot),
-        ("marginalia-1-thumb-tabs", "Thumb tabs", marginalia_thumb_tabs),
-        ("marginalia-2-registration", "Registration rule", marginalia_registration),
+        (
+            "marginalia-1-thumb-tabs",
+            "Thumb tabs",
+            marginalia_thumb_tabs,
+        ),
+        (
+            "marginalia-2-registration",
+            "Registration rule",
+            marginalia_registration,
+        ),
         ("marginalia-3-brackets", "Brackets", marginalia_brackets),
-        ("marginalia-4-ruled-column", "Ruled column", marginalia_ruled_column),
+        (
+            "marginalia-4-ruled-column",
+            "Ruled column",
+            marginalia_ruled_column,
+        ),
         ("marginalia-5-pilcrows", "Pilcrows", marginalia_pilcrows),
-        ("bracket-1-refined-drawn", "Drawn bracket, small caps", bracket_refined_drawn),
-        ("bracket-2-typeset-caps", "Typeset bracket, small caps", bracket_typeset_caps),
-        ("bracket-3-typeset-italic", "Typeset bracket, body italic", bracket_typeset_italic),
+        (
+            "bracket-1-refined-drawn",
+            "Drawn bracket, small caps",
+            bracket_refined_drawn,
+        ),
+        (
+            "bracket-2-typeset-caps",
+            "Typeset bracket, small caps",
+            bracket_typeset_caps,
+        ),
+        (
+            "bracket-3-typeset-italic",
+            "Typeset bracket, body italic",
+            bracket_typeset_italic,
+        ),
         ("bracket-4-emdash", "Em-dash, body italic", bracket_emdash),
         ("bracket-5-numerals", "Roman numerals", bracket_numerals),
-        ("altstudy-1-library-italic", "Library, em-dash + body italic", altstudy_library_italic),
-        ("altstudy-2-home-centered", "Home, centered title page", altstudy_home_centered),
+        (
+            "altstudy-1-library-italic",
+            "Library, em-dash + body italic",
+            altstudy_library_italic,
+        ),
+        (
+            "altstudy-2-home-centered",
+            "Home, centered title page",
+            altstudy_home_centered,
+        ),
         ("iter-1-baseline", "As flashed (baseline)", iter_baseline),
-        ("iter-2-caps-label", "Caps label, roman + pages", iter_caps_label),
+        (
+            "iter-2-caps-label",
+            "Caps label, roman + pages",
+            iter_caps_label,
+        ),
         ("iter-3-no-label", "No label, progress rule", iter_no_label),
-        ("iter-4-pages-only", "Italic label, pages only", iter_pages_only),
-        ("iter-5-author-caps", "Author in caps, progress rule", iter_author_caps),
-        ("iter-6-measure", "The measure: 142 ——— 380 (broken metaphor)", iter_measure),
-        ("iter-7-measure-fixed", "The measure, corrected: you-are-here", iter_measure_fixed),
-        ("iter-8-chapter-name", "Chosen: author caps + chapter name", iter_chapter_name),
+        (
+            "iter-4-pages-only",
+            "Italic label, pages only",
+            iter_pages_only,
+        ),
+        (
+            "iter-5-author-caps",
+            "Author in caps, progress rule",
+            iter_author_caps,
+        ),
+        (
+            "iter-6-measure",
+            "The measure: 142 ——— 380 (broken metaphor)",
+            iter_measure,
+        ),
+        (
+            "iter-7-measure-fixed",
+            "The measure, corrected: you-are-here",
+            iter_measure_fixed,
+        ),
+        (
+            "iter-8-chapter-name",
+            "Chosen: author caps + chapter name",
+            iter_chapter_name,
+        ),
     ];
     for (name, _, draw) in screens {
         let mut fb = Framebuffer::new();
@@ -76,7 +172,11 @@ pub fn write_design_mockups(out: &Path) -> std::io::Result<()> {
         crate::write_png(&dir.join(format!("{name}.png")), &fb)?;
     }
     write_gallery_html(&dir, screens)?;
-    println!("Wrote {} design mockups to {}", screens.len(), dir.display());
+    println!(
+        "Wrote {} design mockups to {}",
+        screens.len(),
+        dir.display()
+    );
     Ok(())
 }
 
@@ -201,10 +301,6 @@ fn text(fb: &mut Framebuffer, font: &BitmapFont, s: &str, x: i16, y: i16) -> i16
     draw_text(fb, font, s, x, y, BLACK)
 }
 
-fn text_white(fb: &mut Framebuffer, font: &BitmapFont, s: &str, x: i16, y: i16) -> i16 {
-    draw_text(fb, font, s, x, y, WHITE)
-}
-
 fn center(fb: &mut Framebuffer, font: &BitmapFont, s: &str, cx: i16, y: i16) {
     let x = cx - measure_text(font, s) as i16 / 2;
     text(fb, font, s, x, y);
@@ -221,7 +317,15 @@ fn ls_width(font: &BitmapFont, s: &str, extra: i16) -> i16 {
 }
 
 /// Letterspaced all-caps text, the small-caps stand-in for this bitmap setup.
-fn ls_caps(fb: &mut Framebuffer, font: &BitmapFont, s: &str, x: i16, y: i16, extra: i16, white: bool) -> i16 {
+fn ls_caps(
+    fb: &mut Framebuffer,
+    font: &BitmapFont,
+    s: &str,
+    x: i16,
+    y: i16,
+    extra: i16,
+    white: bool,
+) -> i16 {
     let upper = s.to_uppercase();
     let mut cx = x;
     for ch in upper.chars() {
@@ -243,8 +347,7 @@ fn flow_para(
     fb: &mut Framebuffer,
     font: &BitmapFont,
     content: &str,
-    start_y: i16,
-    lh: i16,
+    (start_y, lh): (i16, i16),
     line_x: impl Fn(usize) -> i16,
     line_w: impl Fn(usize) -> i16,
     justify: bool,
@@ -302,13 +405,18 @@ fn para(
     fb: &mut Framebuffer,
     font: &BitmapFont,
     content: &str,
-    x: i16,
-    y: i16,
-    w: i16,
-    lh: i16,
+    rect: TextRect,
     justify: bool,
 ) -> i16 {
-    flow_para(fb, font, content, y, lh, |_| x, |_| w, justify)
+    flow_para(
+        fb,
+        font,
+        content,
+        (rect.y, rect.lh),
+        |_| rect.x,
+        |_| rect.w,
+        justify,
+    )
 }
 
 fn dropcap_para(
@@ -316,25 +424,23 @@ fn dropcap_para(
     font: &BitmapFont,
     dc_font: &BitmapFont,
     content: &str,
-    x: i16,
-    y: i16,
-    w: i16,
-    lh: i16,
+    rect: TextRect,
 ) -> i16 {
     let mut chars = content.chars();
-    let Some(first) = chars.next() else { return y };
+    let Some(first) = chars.next() else {
+        return rect.y;
+    };
     let rest = chars.as_str().trim_start();
     let dc = first.to_string();
     let dc_adv = measure_text(dc_font, &dc) as i16 + 12;
-    draw_text(fb, dc_font, &dc, x, y + lh - 2, BLACK);
+    draw_text(fb, dc_font, &dc, rect.x, rect.y + rect.lh - 2, BLACK);
     flow_para(
         fb,
         font,
         rest,
-        y,
-        lh,
-        move |i| if i < 2 { x + dc_adv } else { x },
-        move |i| if i < 2 { w - dc_adv } else { w },
+        (rect.y, rect.lh),
+        move |i| if i < 2 { rect.x + dc_adv } else { rect.x },
+        move |i| if i < 2 { rect.w - dc_adv } else { rect.w },
         true,
     )
 }
@@ -376,7 +482,14 @@ fn big_ascii(fb: &mut Framebuffer, s: &str, x: i16, y: i16, scale: i16, white: b
         for (col, bits) in glyph.iter().enumerate() {
             for row in 0..7i16 {
                 if bits & (1 << (6 - row)) != 0 {
-                    rfill(fb, cx + col as i16 * scale, y + row * scale, scale, scale, white);
+                    rfill(
+                        fb,
+                        cx + col as i16 * scale,
+                        y + row * scale,
+                        scale,
+                        scale,
+                        white,
+                    );
                 }
             }
         }
@@ -395,7 +508,8 @@ fn big_ascii_center(fb: &mut Framebuffer, s: &str, cx: i16, y: i16, scale: i16, 
 
 // ------------------------------------------------------------- mock covers
 
-fn cover(fb: &mut Framebuffer, x: i16, y: i16, w: i16, h: i16, title_text: &str, author: &str, kind: u8) {
+fn cover(fb: &mut Framebuffer, box_: CoverBox, title_text: &str, author: &str, kind: u8) {
+    let CoverBox { x, y, w, h } = box_;
     rfill(fb, x, y, w, h, WHITE);
     stroke(fb, x, y, w, h, BLACK);
     if w >= 110 {
@@ -424,7 +538,14 @@ fn cover(fb: &mut Framebuffer, x: i16, y: i16, w: i16, h: i16, title_text: &str,
         2 => {
             dither(fb, x + 12, band_y, w - 24, band_h, 2);
             let sq = 26.min(band_h - 4);
-            rfill(fb, x + (w - sq) / 2, band_y + (band_h - sq) / 2, sq, sq, BLACK);
+            rfill(
+                fb,
+                x + (w - sq) / 2,
+                band_y + (band_h - sq) / 2,
+                sq,
+                sq,
+                BLACK,
+            );
         }
         3 => {
             for i in 0..3i16 {
@@ -568,9 +689,9 @@ fn zen_reading(fb: &mut Framebuffer) {
     let x = 110;
     let w = 580;
     let mut y = 78;
-    y = para(fb, body(), TTM_P1, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P1, TextRect::new(x, y, w, 30), true);
     y += 14;
-    para(fb, body(), TTM_P2, x, y, w, 30, true);
+    para(fb, body(), TTM_P2, TextRect::new(x, y, w, 30), true);
 }
 
 fn zen_overlay(fb: &mut Framebuffer) {
@@ -603,7 +724,13 @@ fn shelf_home(fb: &mut Framebuffer) {
     right(fb, small(), "14:32", 736, 38);
     battery_micro(fb, 748, 28, 82);
 
-    cover(fb, 64, 60, 232, 348, BOOK_TITLE, BOOK_AUTHOR, 0);
+    cover(
+        fb,
+        CoverBox::new(64, 60, 232, 348),
+        BOOK_TITLE,
+        BOOK_AUTHOR,
+        0,
+    );
 
     let x = 348;
     ls_caps(fb, small_bold(), "Continue Reading", x, 100, 2, BLACK);
@@ -621,7 +748,13 @@ fn shelf_home(fb: &mut Framebuffer) {
     let minis = [1usize, 2, 3];
     for (i, idx) in minis.iter().enumerate() {
         let mx = x + i as i16 * 112;
-        cover(fb, mx, 344, 88, 110, LIBRARY[*idx].0, "", (*idx % 6) as u8);
+        cover(
+            fb,
+            CoverBox::new(mx, 344, 88, 110),
+            LIBRARY[*idx].0,
+            "",
+            (*idx % 6) as u8,
+        );
         progress_hairline(fb, mx, 462, 88, LIBRARY[*idx].2);
     }
 }
@@ -636,10 +769,10 @@ fn shelf_library(fb: &mut Framebuffer) {
         let (t, a, p) = LIBRARY[i];
         if i == 0 {
             rfill(fb, x + 6, 110, 150, 225, BLACK); // soft shadow
-            cover(fb, *x, 104, 150, 225, t, "", (i % 6) as u8);
+            cover(fb, CoverBox::new(*x, 104, 150, 225), t, "", (i % 6) as u8);
             stroke_thick(fb, x - 3, 101, 156, 231, 2);
         } else {
-            cover(fb, *x, 104, 150, 225, t, "", (i % 6) as u8);
+            cover(fb, CoverBox::new(*x, 104, 150, 225), t, "", (i % 6) as u8);
         }
         // label block
         let cxm = x + 75;
@@ -667,9 +800,9 @@ fn shelf_reading(fb: &mut Framebuffer) {
     let x = 90;
     let w = 620;
     let mut y = 86;
-    y = para(fb, body(), TTM_P1, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P1, TextRect::new(x, y, w, 30), true);
     y += 12;
-    para(fb, body(), TTM_P2, x, y, w, 30, true);
+    para(fb, body(), TTM_P2, TextRect::new(x, y, w, 30), true);
 
     // footer: chapter-ticked progress rail
     let bar_y = 432;
@@ -749,7 +882,13 @@ fn folio_home(fb: &mut Framebuffer) {
         }
     }
 
-    center(fb, small(), "\u{00B7} 82% \u{00B7} 14:32 \u{00B7}", 400, 458);
+    center(
+        fb,
+        small(),
+        "\u{00B7} 82% \u{00B7} 14:32 \u{00B7}",
+        400,
+        458,
+    );
 }
 
 fn folio_library(fb: &mut Framebuffer) {
@@ -794,7 +933,13 @@ fn folio_reading(fb: &mut Framebuffer) {
     let x = 90;
     let w = 620;
     let y = 212;
-    dropcap_para(fb, body(), display_font(), TTM_P1, x, y, w, 30);
+    dropcap_para(
+        fb,
+        body(),
+        display_font(),
+        TTM_P1,
+        TextRect::new(x, y, w, 30),
+    );
 
     center(fb, small(), "\u{2013} 142 \u{2013}", 400, 456);
 }
@@ -805,9 +950,9 @@ fn folio_overlay(fb: &mut Framebuffer) {
     let x = 90;
     let w = 620;
     let mut y = 88;
-    y = para(fb, body(), TTM_P3, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P3, TextRect::new(x, y, w, 30), true);
     y += 10;
-    para(fb, body(), TTM_P4, x, y, w, 30, true);
+    para(fb, body(), TTM_P4, TextRect::new(x, y, w, 30), true);
 
     // footnote separator + apparatus
     hline(fb, 90, 366, 140);
@@ -850,7 +995,7 @@ fn cockpit_home(fb: &mut Framebuffer) {
     big_ascii(fb, "NOW READING", 20, 52, 2, BLACK);
     hline(fb, 20, 72, 132);
 
-    cover(fb, 20, 88, 96, 144, BOOK_TITLE, "", 0);
+    cover(fb, CoverBox::new(20, 88, 96, 144), BOOK_TITLE, "", 0);
     text(fb, body_bold(), BOOK_TITLE, 132, 116);
     text(fb, small(), BOOK_AUTHOR, 132, 142);
     let ch = format!("Chapter {CHAPTER_LABEL} of XVI");
@@ -911,7 +1056,9 @@ fn cockpit_library(fb: &mut Framebuffer) {
     big_ascii(fb, "SIZE", 700, 56, 2, BLACK);
     hline(fb, 16, 78, 768);
 
-    let sizes = ["0.2M", "0.5M", "0.8M", "0.1M", "1.4M", "0.6M", "0.4M", "0.3M"];
+    let sizes = [
+        "0.2M", "0.5M", "0.8M", "0.1M", "1.4M", "0.6M", "0.4M", "0.3M",
+    ];
     for (i, (t, a, p)) in LIBRARY.iter().enumerate() {
         let y = 94 + i as i16 * 38;
         let selected = i == 1;
@@ -955,11 +1102,11 @@ fn cockpit_reading(fb: &mut Framebuffer) {
     let x = 56;
     let w = 688;
     let mut y = 68;
-    y = para(fb, body(), TTM_P1, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P1, TextRect::new(x, y, w, 30), true);
     y += 10;
-    y = para(fb, body(), TTM_P2, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P2, TextRect::new(x, y, w, 30), true);
     y += 10;
-    para(fb, body(), TTM_P3, x, y, w, 30, true);
+    para(fb, body(), TTM_P3, TextRect::new(x, y, w, 30), true);
 
     rfill(fb, 0, 448, 800, 32, BLACK);
     stroke(fb, 12, 456, 220, 16, WHITE);
@@ -1022,7 +1169,13 @@ fn imprint_home(fb: &mut Framebuffer) {
         }
     }
 
-    center(fb, small(), "\u{00B7} 82% \u{00B7} 14:32 \u{00B7}", 400, 458);
+    center(
+        fb,
+        small(),
+        "\u{00B7} 82% \u{00B7} 14:32 \u{00B7}",
+        400,
+        458,
+    );
 }
 
 fn imprint_library(fb: &mut Framebuffer) {
@@ -1061,9 +1214,9 @@ fn imprint_reading(fb: &mut Framebuffer) {
     let x = 110;
     let w = 580;
     let mut y = 78;
-    y = para(fb, body(), TTM_P1, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P1, TextRect::new(x, y, w, 30), true);
     y += 14;
-    para(fb, body(), TTM_P2, x, y, w, 30, true);
+    para(fb, body(), TTM_P2, TextRect::new(x, y, w, 30), true);
 
     center(fb, small(), "\u{2013} 142 \u{2013}", 400, 458);
 }
@@ -1126,7 +1279,6 @@ fn dash_key(fb: &mut Framebuffer, slot: usize, lines: &[&str], primary: bool) {
         _ => {}
     }
 }
-
 
 /// Home, re-set on the rail's grid: everything left-aligned to the
 /// same column, apparatus bottom-right like every working screen.
@@ -1195,11 +1347,11 @@ fn dm_reading_page(fb: &mut Framebuffer) {
     let x = 8;
     let w = 784;
     let mut y = 28;
-    y = para(fb, body(), TTM_P1, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P1, TextRect::new(x, y, w, 30), true);
     y += 12;
-    y = para(fb, body(), TTM_P2, x, y, w, 30, true);
+    y = para(fb, body(), TTM_P2, TextRect::new(x, y, w, 30), true);
     y += 12;
-    para(fb, body(), TTM_P3, x, y, w, 30, true);
+    para(fb, body(), TTM_P3, TextRect::new(x, y, w, 30), true);
 }
 
 fn imprintdm_reading(fb: &mut Framebuffer) {
@@ -1285,7 +1437,13 @@ fn imprintdm_sync(fb: &mut Framebuffer) {
     hline(fb, cx - 160, 56, 320);
 
     index_row(fb, "Network", "HOME-NET", 118, false);
-    index_row(fb, "Last sync", "9 June \u{00B7} 14 books received", 182, false);
+    index_row(
+        fb,
+        "Last sync",
+        "9 June \u{00B7} 14 books received",
+        182,
+        false,
+    );
     index_row(fb, "On device", "41 books \u{00B7} 28.4 MB", 246, false);
 
     text(
@@ -1318,7 +1476,13 @@ fn imprintdm_boot(fb: &mut Framebuffer) {
     rfill(fb, 240, 232, 320, 2, BLACK);
     hline(fb, 240, 238, 320);
     center(fb, small_italic(), "opening the library\u{2026}", 400, 292);
-    center(fb, small(), "edition 0.4 \u{00B7} set in Literata", 400, 456);
+    center(
+        fb,
+        small(),
+        "edition 0.4 \u{00B7} set in Literata",
+        400,
+        456,
+    );
 }
 
 // =====================================================================
@@ -1352,9 +1516,20 @@ fn marginalia_thumb_tabs(fb: &mut Framebuffer) {
         rfill(fb, 0, y - tab_h / 2, tab_w, tab_h, BLACK);
         for step in 0..5i16 {
             rfill(fb, tab_w - 5 + step, y - tab_h / 2, 1, 5 - step, WHITE);
-            rfill(fb, tab_w - 5 + step, y + tab_h / 2 - (5 - step), 1, 5 - step, WHITE);
+            rfill(
+                fb,
+                tab_w - 5 + step,
+                y + tab_h / 2 - (5 - step),
+                1,
+                5 - step,
+                WHITE,
+            );
         }
-        let font = if slot == HOME_PRIMARY { small_bold() } else { small() };
+        let font = if slot == HOME_PRIMARY {
+            small_bold()
+        } else {
+            small()
+        };
         ls_caps(fb, font, label, 14, y + 6, 1, WHITE);
     }
 }
@@ -1367,7 +1542,11 @@ fn marginalia_registration(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         rfill(fb, 8, y - 1, 13, 2, BLACK);
-        let font = if slot == HOME_PRIMARY { small_bold() } else { small() };
+        let font = if slot == HOME_PRIMARY {
+            small_bold()
+        } else {
+            small()
+        };
         ls_caps(fb, font, label, 34, y + 6, 2, BLACK);
     }
 }
@@ -1381,7 +1560,11 @@ fn marginalia_brackets(fb: &mut Framebuffer) {
         vline(fb, 16, y - 14, 28);
         hline(fb, 16, y - 14, 7);
         hline(fb, 16, y + 13, 7);
-        let font = if slot == HOME_PRIMARY { small() } else { small_italic() };
+        let font = if slot == HOME_PRIMARY {
+            small()
+        } else {
+            small_italic()
+        };
         text(fb, font, label, 30, y + 6);
     }
 }
@@ -1394,7 +1577,11 @@ fn marginalia_ruled_column(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         rfill(fb, 145, y - 1, 11, 2, BLACK);
-        let font = if slot == HOME_PRIMARY { small() } else { small_italic() };
+        let font = if slot == HOME_PRIMARY {
+            small()
+        } else {
+            small_italic()
+        };
         let lx = 136 - measure_text(font, label) as i16;
         text(fb, font, label, lx, y + 6);
     }
@@ -1407,7 +1594,11 @@ fn marginalia_pilcrows(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         text(fb, small(), "\u{00B6}", 12, y + 6);
-        let font = if slot == HOME_PRIMARY { small_bold() } else { small() };
+        let font = if slot == HOME_PRIMARY {
+            small_bold()
+        } else {
+            small()
+        };
         ls_caps(fb, font, label, 34, y + 6, 1, BLACK);
     }
 }
@@ -1428,7 +1619,11 @@ fn bracket_refined_drawn(fb: &mut Framebuffer) {
         rfill(fb, 14, y - 18, 2, 36, BLACK);
         hline(fb, 16, y - 18, 9);
         hline(fb, 16, y + 17, 9);
-        let font = if slot == HOME_PRIMARY { small_bold() } else { small() };
+        let font = if slot == HOME_PRIMARY {
+            small_bold()
+        } else {
+            small()
+        };
         ls_caps(fb, font, label, 32, y + 6, 2, BLACK);
     }
 }
@@ -1440,7 +1635,11 @@ fn bracket_typeset_caps(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         text(fb, title(), "[", 12, y + 11);
-        let font = if slot == HOME_PRIMARY { small_bold() } else { small() };
+        let font = if slot == HOME_PRIMARY {
+            small_bold()
+        } else {
+            small()
+        };
         ls_caps(fb, font, label, 32, y + 6, 2, BLACK);
     }
 }
@@ -1452,7 +1651,11 @@ fn bracket_typeset_italic(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         text(fb, title(), "[", 12, y + 11);
-        let font = if slot == HOME_PRIMARY { body() } else { body_italic() };
+        let font = if slot == HOME_PRIMARY {
+            body()
+        } else {
+            body_italic()
+        };
         text(fb, font, label, 32, y + 8);
     }
 }
@@ -1464,7 +1667,11 @@ fn bracket_emdash(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         text(fb, body(), "\u{2014}", 10, y + 8);
-        let font = if slot == HOME_PRIMARY { body() } else { body_italic() };
+        let font = if slot == HOME_PRIMARY {
+            body()
+        } else {
+            body_italic()
+        };
         text(fb, font, label, 44, y + 8);
     }
 }
@@ -1477,7 +1684,11 @@ fn bracket_numerals(fb: &mut Framebuffer) {
     for (slot, label) in HOME_KEYS.iter().enumerate() {
         let y = KEY_YS[slot];
         right(fb, body(), numerals[slot], 38, y + 8);
-        let font = if slot == HOME_PRIMARY { body() } else { body_italic() };
+        let font = if slot == HOME_PRIMARY {
+            body()
+        } else {
+            body_italic()
+        };
         text(fb, font, label, 50, y + 8);
     }
 }
@@ -1646,10 +1857,7 @@ fn iter_measure(fb: &mut Framebuffer) {
 
 // ---------------------------------------------------------------- gallery
 
-fn write_gallery_html(
-    dir: &Path,
-    screens: &[(&str, &str, fn(&mut Framebuffer))],
-) -> std::io::Result<()> {
+fn write_gallery_html(dir: &Path, screens: &[ScreenSpec<'_>]) -> std::io::Result<()> {
     let mut file = BufWriter::new(File::create(dir.join("index.html"))?);
     writeln!(
         file,
@@ -1730,7 +1938,10 @@ fn write_gallery_html(
         ),
     ];
     for (prefix, heading, blurb) in sections {
-        writeln!(file, "<h2>{heading}</h2><p class=blurb>{blurb}</p><div class=row>")?;
+        writeln!(
+            file,
+            "<h2>{heading}</h2><p class=blurb>{blurb}</p><div class=row>"
+        )?;
         for (name, label, _) in screens.iter().filter(|(n, _, _)| n.starts_with(prefix)) {
             writeln!(
                 file,

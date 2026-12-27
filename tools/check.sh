@@ -154,6 +154,17 @@ case "$COMMAND" in
         echo "Running host clippy (touch-ui)..."
         cargo clippy -p app-core -p ui -p fw-common -p storage \
             --features touch-ui,storage/outline-fonts --target "$HOST_TARGET" --all-targets -- -D warnings
+        echo "Running host clippy (one-bit display)..."
+        cargo clippy -p display --features one-bit --target "$HOST_TARGET" --all-targets -- -D warnings
+        echo "Running host clippy (device-x3)..."
+        cargo clippy -p display -p ui -p storage -p reader-cache \
+            --features device-x3 --target "$HOST_TARGET" --all-targets -- -D warnings
+        echo "Running host clippy (bench-selftest, serial-log)..."
+        cargo clippy -p fw-common -p upload-store -p storage \
+            --features fw-common/bench-selftest,upload-store/bench-selftest,storage/bench-selftest,storage/serial-log \
+            --target "$HOST_TARGET" --all-targets -- -D warnings
+        echo "Running host clippy (powercut-selftest)..."
+        cargo clippy -p storage --features powercut-selftest --target "$HOST_TARGET" --all-targets -- -D warnings
         ;;
     clippy-firmware)
         # No argument keeps the local all-board gate; CI selects one board
@@ -175,8 +186,10 @@ case "$COMMAND" in
             tools/cargo-c3.sh clippy -p fw-c3 --no-default-features --features light-sleep -- -D warnings
             echo "Running firmware clippy for the powercut campaign for X4..."
             tools/cargo-c3.sh clippy -p fw-c3 --features powercut-selftest -- -D warnings
-            echo "Checking X4 bench-selftest feature build..."
-            tools/cargo-c3.sh check -p fw-c3 --features bench-selftest
+            echo "Running firmware clippy for X4 ota-selftest..."
+            tools/cargo-c3.sh clippy -p fw-c3 --features ota-selftest -- -D warnings
+            echo "Running firmware clippy for X4 bench-selftest..."
+            tools/cargo-c3.sh clippy -p fw-c3 --features bench-selftest -- -D warnings
         fi
         if [ "$DEVICE" != x4 ]; then
             echo "Running firmware clippy for X3 (light sleep enabled by default)..."
@@ -189,8 +202,10 @@ case "$COMMAND" in
             tools/cargo-c3.sh clippy -p fw-c3 --no-default-features --features device-x3,no-light-sleep -- -D warnings
             echo "Running firmware clippy for the powercut campaign for X3..."
             tools/cargo-c3.sh clippy -p fw-c3 --features device-x3,powercut-selftest -- -D warnings
-            echo "Checking X3 bench-selftest feature build..."
-            tools/cargo-c3.sh check -p fw-c3 --features device-x3,bench-selftest
+            echo "Running firmware clippy for X3 ota-selftest..."
+            tools/cargo-c3.sh clippy -p fw-c3 --features device-x3,ota-selftest -- -D warnings
+            echo "Running firmware clippy for X3 bench-selftest..."
+            tools/cargo-c3.sh clippy -p fw-c3 --features device-x3,bench-selftest -- -D warnings
         fi
         ;;
     test-host)
@@ -302,6 +317,19 @@ case "$COMMAND" in
         cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown -- -D warnings
         cargo clippy "${WEB_MANIFEST[@]}" --target wasm32-unknown-unknown \
             --features device-x3 -- -D warnings
+        ;;
+    preview)
+        PREVIEW_MANIFEST=(--manifest-path tools/preview/Cargo.toml)
+        echo "Checking preview formatting..."
+        cargo fmt "${PREVIEW_MANIFEST[@]}" -- --check
+        echo "Running preview clippy (default, device-x3, touch-ui, device-x3+touch-ui)..."
+        cargo clippy "${PREVIEW_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets -- -D warnings
+        cargo clippy "${PREVIEW_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets \
+            --features device-x3 -- -D warnings
+        cargo clippy "${PREVIEW_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets \
+            --features touch-ui -- -D warnings
+        cargo clippy "${PREVIEW_MANIFEST[@]}" --target "$HOST_TARGET" --all-targets \
+            --features device-x3,touch-ui -- -D warnings
         ;;
     build-firmware)
         echo "Building firmware for X4..."
@@ -455,7 +483,7 @@ case "$COMMAND" in
         run_parallel "${FAST_CHECKS[@]}"
         ;;
     emulator)
-        run_parallel golden-frames test-emulator web-emulator
+        run_parallel golden-frames test-emulator web-emulator preview
         ;;
     firmware)
         # stack-frames stays one check, since both boards build to one ELF path.
@@ -467,7 +495,7 @@ case "$COMMAND" in
         "$0" s3-stack-frames sticky
         ;;
     all)
-        ALL_CHECKS=("${FAST_CHECKS[@]}" golden-frames test-emulator web-emulator
+        ALL_CHECKS=("${FAST_CHECKS[@]}" golden-frames test-emulator web-emulator preview
             clippy-firmware stack-frames)
         if [ -f "target/toolchains/export-esp.sh" ]; then
             ALL_CHECKS+=("s3-lint x4-pro" "s3-lint sticky" s3-stack-frames-all)
@@ -477,7 +505,7 @@ case "$COMMAND" in
         run_parallel "${ALL_CHECKS[@]}"
         ;;
     *)
-        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3-sleep-entry|s3|ruff|golden-frames|test-emulator|web-emulator|build-firmware|stack-frames|fast|emulator|firmware|all}"
+        echo "Usage: $0 {fmt|clippy-host|clippy-firmware|test-host|test-host-x3|test-bench|test-tools|dep-boundaries|s3-lint|s3-stack-frames|s3-stack-frames-all|s3-sleep-entry|s3|ruff|golden-frames|test-emulator|web-emulator|preview|build-firmware|stack-frames|fast|emulator|firmware|all}"
         echo "  'all' runs all required C3/root checks, plus S3 when tools/setup-s3.sh is installed."
         exit 1
         ;;
