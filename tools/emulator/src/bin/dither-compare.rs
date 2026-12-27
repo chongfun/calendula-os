@@ -295,18 +295,46 @@ fn load_path(
     Ok(())
 }
 
-/// A path's file name without its extension, kept to characters that are
-/// safe in a file name.
+const MAX_FILE_NAME_BYTES: usize = 255;
+// Enough for `-{u32::MAX}` when numbering duplicate stems.
+const MAX_COPY_SUFFIX_BYTES: usize = 1 + 10;
+
+fn max_picture_name_bytes() -> usize {
+    let longest_slug = DitherPipeline::ALL
+        .into_iter()
+        .map(|pipeline| slug(pipeline).len())
+        .max()
+        .unwrap_or(0)
+        .max("sheet".len())
+        .max("gray".len());
+    MAX_FILE_NAME_BYTES - MAX_COPY_SUFFIX_BYTES - 1 - longest_slug - ".png".len()
+}
+
+fn bound_name(name: &mut String, limit: usize) {
+    if name.len() > limit {
+        let mut end = limit;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+}
+
 /// Give pictures that share a name a number each (`home`, `home-2`), so one
-/// does not write over another's files.
+/// does not write over another's files, and bound every name so the longest
+/// output file name fits within 255 bytes.
 fn name_apart(pictures: &mut [Picture]) {
+    let limit = max_picture_name_bytes();
+    for picture in pictures.iter_mut() {
+        bound_name(&mut picture.name, limit);
+    }
     for at in 1..pictures.len() {
         let (before, rest) = pictures.split_at_mut(at);
         let Some(picture) = rest.first_mut() else {
             return;
         };
         let stem = picture.name.clone();
-        let mut copy = 1;
+        let mut copy: u32 = 1;
         while before.iter().any(|other| other.name == picture.name) {
             copy += 1;
             picture.name = format!("{stem}-{copy}");
@@ -314,6 +342,8 @@ fn name_apart(pictures: &mut [Picture]) {
     }
 }
 
+/// A path's file name without its extension, kept to characters that are
+/// safe in a file name.
 fn file_stem(path: &str) -> String {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -671,7 +701,9 @@ fn write_gray(path: &Path, width: usize, pixels: &[u8]) -> Result<(), Box<dyn Er
     );
     encoder.set_color(::png::ColorType::Grayscale);
     encoder.set_depth(::png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(pixels)?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(pixels)?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -869,6 +901,30 @@ mod tests {
         name_apart(&mut pictures);
         let names: Vec<&str> = pictures.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["home", "home-2", "home-3", "plate", "home-4"]);
+
+        let long_standalone = "a".repeat(240);
+        let long_epub = format!("{}-01-{}", "b".repeat(180), "c".repeat(100));
+        let mut long_pictures = [
+            picture(&long_standalone),
+            picture(&long_standalone),
+            picture(&long_epub),
+        ];
+        name_apart(&mut long_pictures);
+        assert_ne!(long_pictures[0].name, long_pictures[1].name);
+        let longest_slug = DitherPipeline::ALL
+            .into_iter()
+            .map(slug)
+            .max_by_key(String::len)
+            .unwrap();
+        for p in &long_pictures {
+            let file_name = format!("{}-{longest_slug}.png", p.name);
+            assert!(
+                file_name.len() <= MAX_FILE_NAME_BYTES,
+                "{} is {} bytes",
+                file_name,
+                file_name.len()
+            );
+        }
     }
 
     #[test]

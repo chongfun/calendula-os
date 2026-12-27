@@ -2536,6 +2536,15 @@ mod tests {
             decode_content_header(&bad_book_version),
             Err(CacheError::BadVersion)
         );
+        // Only the pipeline tag in the high byte differs from the current
+        // version, which must still be refused independently of the low byte.
+        assert_eq!(decode_content_header(&bytes).map(|h| h.source_hash), Ok(1));
+        let mut other_pipeline = bytes;
+        other_pipeline[19] ^= 0x01;
+        assert_eq!(
+            decode_content_header(&other_pipeline),
+            Err(CacheError::BadVersion)
+        );
         assert_eq!(
             decode_content_header(&bytes[..CONTENT_HEADER_BYTES - 1]),
             Err(CacheError::BufferTooSmall)

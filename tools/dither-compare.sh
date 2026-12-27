@@ -6,7 +6,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST_TARGET="${HOST_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+PINNED="$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*["'"'"']([^"'"'"']+)["'"'"'].*$/\1/p' "$ROOT/rust-toolchain.toml" | head -n 1)"
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ -z "$PINNED" ]; then
+    echo "error: no channel found in $ROOT/rust-toolchain.toml; set RUSTUP_TOOLCHAIN to override." >&2
+    exit 1
+fi
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$PINNED}"
+HOST_TARGET="${HOST_TARGET:-$(rustup run "$TOOLCHAIN" rustc -vV | sed -n 's/^host: //p')}"
 DEVICE="${DEVICE:-x3}"
 
 case "$DEVICE" in
@@ -17,6 +23,6 @@ esac
 
 # Release, since the timings mean nothing in a debug build. Each board keeps
 # its own build directory, as tools/check.sh does.
-exec cargo run --release --manifest-path "$ROOT/tools/emulator/Cargo.toml" \
+exec "$ROOT/tools/cargo.sh" run --release --manifest-path "$ROOT/tools/emulator/Cargo.toml" \
     --target "$HOST_TARGET" --target-dir "$ROOT/tools/emulator/target/$DEVICE" \
     --no-default-features ${FEATURES[@]+"${FEATURES[@]}"} --bin dither-compare -- "$@"
