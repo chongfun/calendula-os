@@ -57,13 +57,13 @@ sync = "NetworkSaved"
 [[steps]]
 touch = "down"
 x = 400
-y = 386
+y = 320
 advance_ms = 60
 
 [[steps]]
 touch = "up"
 x = 400
-y = 386
+y = 320
 advance_ms = 40
 
 [[steps]]

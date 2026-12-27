@@ -2998,6 +2998,15 @@ fn render_wireless(
     let note_y = if layout.portrait { 260 } else { 188 };
     let hint_y = note_y + 38;
     let btn_y = if layout.portrait { 380 } else { 286 };
+    // The idle and setup screens stack a second button and its hint below
+    // the primary row, which pushes the hint onto the footer in 480 px
+    // landscape unless the whole block starts higher.
+    let (offer_note_y, offer_btn_y) = if layout.portrait {
+        (note_y, btn_y)
+    } else {
+        (136, 220)
+    };
+    let offer_hint_y = offer_note_y + 38;
     let body = literata(FontStyle::Italic);
     let small_italic = literata_small(FontStyle::Italic);
     let btn_font = literata_small(FontStyle::Regular);
@@ -3009,20 +3018,20 @@ fn render_wireless(
                 body,
                 "no wi-fi network saved yet",
                 layout.heading_cx,
-                note_y,
+                offer_note_y,
             );
             draw_centered_wrapped(
                 fb,
                 small_italic,
                 "set up opens a hotspot your phone can configure",
                 layout,
-                hint_y,
+                offer_hint_y,
                 26,
             );
-            let rect = centered_button_rect(layout, btn_y, 200);
+            let rect = centered_button_rect(layout, offer_btn_y, 200);
             draw_box_button(fb, rect, btn_font, "Set up", true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
-            draw_hotspot_offer(fb, layout, btn_y + 72, hit_map);
+            draw_hotspot_offer(fb, layout, offer_btn_y + 72, hit_map);
         }
         UiSyncStatus::Idle => {
             let mut buf = [0u8; 48];
@@ -3030,21 +3039,27 @@ fn render_wireless(
             push_str(&mut buf, &mut cursor, "network \u{201C}");
             push_str(&mut buf, &mut cursor, shell.wifi_ssid);
             push_str(&mut buf, &mut cursor, "\u{201D}");
-            draw_text_centered(fb, body, text_in(&buf, cursor), layout.heading_cx, note_y);
+            draw_text_centered(
+                fb,
+                body,
+                text_in(&buf, cursor),
+                layout.heading_cx,
+                offer_note_y,
+            );
             draw_centered_wrapped(
                 fb,
                 small_italic,
                 "connect to add and manage books from your browser",
                 layout,
-                hint_y,
+                offer_hint_y,
                 26,
             );
-            let (left, right) = paired_button_rects(layout, btn_y);
+            let (left, right) = paired_button_rects(layout, offer_btn_y);
             draw_box_button(fb, left, btn_font, "Connect", true, false);
             draw_box_button(fb, right, btn_font, "Forget", false, false);
             push_target(hit_map, HitTarget::tap_only(left, UiAction::StartPortal));
             push_target(hit_map, HitTarget::tap_only(right, UiAction::ForgetWifi));
-            draw_hotspot_offer(fb, layout, btn_y + 72, hit_map);
+            draw_hotspot_offer(fb, layout, offer_btn_y + 72, hit_map);
         }
         UiSyncStatus::ForgetPending => {
             let mut buf = [0u8; 48];
