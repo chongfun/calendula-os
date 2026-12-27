@@ -250,6 +250,40 @@ fn a_size_change_saves_the_letters_of_the_last_size() {
     assert_eq!(saved_files(&card).len(), 3, "{:?}", saved_files(&card));
 }
 
+/// With one file in the family, both weights are drawn from the same letters.
+#[test]
+fn a_weight_drawn_from_the_same_font_is_saved_too() {
+    let card = one_family();
+    let mut device = reading(&card);
+    glass(&mut device);
+    device.sleep();
+
+    let mut device = Device::wake(&card);
+    open_book(&mut device);
+    device.app.font_weight = FontWeight::Heavy;
+    adopt(&mut device, FontSize::Medium, FontWeight::Heavy);
+    device.metrics.save_letters(&mut device.card);
+    assert_eq!(saved_files(&card).len(), 4, "{:?}", saved_files(&card));
+
+    // Both are on the card now, so going back and forth writes nothing.
+    let writes = card.disk.writes();
+    for weight in [FontWeight::Normal, FontWeight::Heavy] {
+        adopt(&mut device, FontSize::Medium, weight);
+        device.metrics.save_letters(&mut device.card);
+    }
+    assert_eq!(card.disk.writes(), writes);
+    drop(device);
+
+    watch_loads(&card, FONT);
+    for weight in [FontWeight::Normal, FontWeight::Heavy] {
+        let mut woken = Device::wake(&card);
+        woken.app.font_weight = weight;
+        open_book(&mut woken);
+        glass(&mut woken);
+        assert_eq!(card.disk.watched_reads(), 0, "{weight:?}");
+    }
+}
+
 /// Each damaged copy has to give the same page as a card with nothing saved.
 #[test]
 fn damaged_files_are_passed_over() {

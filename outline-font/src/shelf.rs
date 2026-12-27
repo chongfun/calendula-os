@@ -94,8 +94,9 @@ struct Cut {
     /// `None` for a character the font cannot draw.
     letters: BTreeMap<char, Option<Letter>>,
     bytes: usize,
-    /// Whether there are letters since the last [`Shelf::mark_saved`].
-    unsaved: bool,
+    /// A bit for each copy that has all the letters here, as told to
+    /// [`Shelf::mark_saved`].
+    saved: u8,
 }
 
 impl Cut {
@@ -172,7 +173,7 @@ impl Shelf {
                     .then(|| face.letter(ch, tones, &mut work))
                     .flatten();
                 cut.insert(ch, letter);
-                cut.unsaved = true;
+                cut.saved = 0;
             }
             Ok(())
         })?
@@ -236,15 +237,17 @@ impl Shelf {
         cuts.find(|cut| cut.style == style && cut.px == px)
     }
 
-    /// Whether a style has letters that were not in the last save.
-    pub fn has_unsaved(&self, style: Style, px: u8) -> bool {
-        self.cut(style, px).is_some_and(|cut| cut.unsaved)
+    /// Whether a style has letters that a copy lacks. `copy` is below 8, for a
+    /// caller that saves the same letters in more than one place.
+    pub fn has_unsaved(&self, style: Style, px: u8, copy: u8) -> bool {
+        self.cut(style, px)
+            .is_some_and(|cut| !cut.letters.is_empty() && cut.saved & 1 << copy == 0)
     }
 
-    pub fn mark_saved(&mut self, style: Style, px: u8) {
+    pub fn mark_saved(&mut self, style: Style, px: u8, copy: u8) {
         let mut cuts = self.cuts.iter_mut();
         if let Some(cut) = cuts.find(|cut| cut.style == style && cut.px == px) {
-            cut.unsaved = false;
+            cut.saved |= 1 << copy;
         }
     }
 
@@ -276,13 +279,14 @@ impl Shelf {
         }
     }
 
-    /// Takes back what [`Self::save`] wrote, beside the letters already here.
-    /// False when `saved` ends in the middle of a letter.
-    pub fn restore(&mut self, style: Style, px: u8, mut saved: &[u8]) -> bool {
+    /// Takes back what [`Self::save`] wrote to `copy`, beside the letters
+    /// already here. False when `saved` ends in the middle of a letter.
+    pub fn restore(&mut self, style: Style, px: u8, copy: u8, mut saved: &[u8]) -> bool {
         self.use_cut(style, px);
         let Some(cut) = self.cuts.last_mut() else {
             return false;
         };
+        let mut only_here = cut.letters.len();
         while !saved.is_empty() {
             let Some((head, rest)) = saved.split_first_chunk::<SAVED_LETTER_BYTES>() else {
                 return false;
@@ -299,6 +303,7 @@ impl Shelf {
             };
             saved = rest;
             if cut.letters.contains_key(&ch) {
+                only_here = only_here.saturating_sub(1);
                 continue;
             }
             let letter = Letter {
@@ -310,6 +315,11 @@ impl Shelf {
                 bits: bits.to_vec(),
             };
             cut.insert(ch, (!lacked).then_some(letter));
+            // The other copies may lack this one.
+            cut.saved = 0;
+        }
+        if only_here == 0 {
+            cut.saved |= 1 << copy;
         }
         true
     }
@@ -363,7 +373,7 @@ impl Shelf {
                     hints: None,
                     letters: BTreeMap::new(),
                     bytes: 0,
-                    unsaved: false,
+                    saved: 0,
                 }
             }
         };

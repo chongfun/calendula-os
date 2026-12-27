@@ -265,7 +265,8 @@ impl Tables {
 }
 
 fn width_record(width: Width) -> MetricRecord {
-    let [low, high] = width.advance_fp.to_le_bytes();
+    // Only a broken font has a letter wide enough to be taken for `NO_RECORD`.
+    let [low, high] = width.advance_fp.min(NO_RECORD - 1).to_le_bytes();
     // The length is not zero, which would say the character is missing.
     let x_offset = width.x_offset as u8;
     [0, 0, 0, 0, 1, 0, width.width, 1, x_offset, 0, low, high]
@@ -314,6 +315,12 @@ struct Layout {
 }
 
 impl Layout {
+    /// Which file has the letters of a size. Each weight has its own, though
+    /// both can be drawn from the same letters.
+    fn copy(self) -> u8 {
+        self.weight as u8
+    }
+
     fn wants(self) -> [Want; 4] {
         STYLES.map(|style| Want {
             size: self.size,
@@ -454,18 +461,19 @@ impl OutlineFonts {
             size,
             weight,
         };
+        let mut unsaved = false;
         if self.layout != Some(layout) {
             // The letters of the last one make room for this one's.
             self.save_letters(card);
             self.layout = None;
             self.drawn_ahead = 0;
-            self.restore(card, family, layout);
+            // Another weight can have the same tables, and a file of its own.
+            unsaved = !self.restore(card, family, layout);
         }
         let mut faces = [FontPackFaceRecord::EMPTY; 4];
-        let mut measured = false;
         for (face, want) in faces.iter_mut().zip(layout.wants()) {
             let tables = loop {
-                measured |= self.held_tables(family, want).is_none();
+                unsaved |= self.held_tables(family, want).is_none();
                 match self.tables_for(card, family, want) {
                     // The shelf knows the file now, so another one is next.
                     Err(Refused::Unusable) if self.stand_in(family, want).is_some() => {}
@@ -476,7 +484,7 @@ impl OutlineFonts {
             self.keep(tables);
         }
         self.layout = Some(layout);
-        if measured {
+        if unsaved {
             self.save_measures(card, family, layout);
         }
         Ok(faces)
@@ -500,13 +508,16 @@ impl OutlineFonts {
         }
     }
 
-    /// Takes what is saved for a layout, as far as it can be used.
+    /// Takes what is saved for a layout, as far as it can be used. Returns
+    /// whether that includes the measures.
     #[inline(never)]
-    fn restore(&mut self, card: &mut impl Card, family: usize, layout: Layout) {
+    fn restore(&mut self, card: &mut impl Card, family: usize, layout: Layout) -> bool {
         let key = self.key(layout);
+        let mut has_measures = false;
         (self.watch)(true);
         if let Some(saved) = saved_fonts::load(card, key, Kind::Measures) {
-            if self.restore_measures(family, layout, &saved).is_none() {
+            has_measures = self.restore_measures(family, layout, &saved).is_some();
+            if !has_measures {
                 slog!("font: saved measures do not fit");
             }
         }
@@ -516,6 +527,7 @@ impl OutlineFonts {
             }
         }
         (self.watch)(false);
+        has_measures
     }
 
     /// The files that turned out not to be fonts, then for each style the place
@@ -594,7 +606,7 @@ impl OutlineFonts {
         let (px, styles) = self.drawn_styles(family, layout);
         if !styles
             .iter()
-            .any(|style| self.shelf.has_unsaved(*style, px))
+            .any(|style| self.shelf.has_unsaved(*style, px, layout.copy()))
         {
             return;
         }
@@ -613,7 +625,7 @@ impl OutlineFonts {
             return;
         }
         for style in styles {
-            self.shelf.mark_saved(style, px);
+            self.shelf.mark_saved(style, px, layout.copy());
         }
     }
 
@@ -628,7 +640,7 @@ impl OutlineFonts {
             let length = usize::try_from(saved.u32()?).ok()?;
             let letters = saved.bytes(length)?;
             // A file that turned out not to be a font can have changed this.
-            if styles.contains(&style) && !self.shelf.restore(style, px, letters) {
+            if styles.contains(&style) && !self.shelf.restore(style, px, layout.copy(), letters) {
                 return None;
             }
         }

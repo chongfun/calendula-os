@@ -241,20 +241,20 @@ fn saved_letters_are_the_ones_drawn() {
     let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
     let text = "Saved, and taken back? \u{4e00}";
     prepare(&mut shelf, 0, text, &mut card).unwrap();
-    assert!(shelf.has_unsaved(style(0), PX));
+    assert!(shelf.has_unsaved(style(0), PX, 0));
     let mut saved = Vec::new();
     shelf.save(style(0), PX, &mut saved);
-    shelf.mark_saved(style(0), PX);
-    assert!(!shelf.has_unsaved(style(0), PX));
+    shelf.mark_saved(style(0), PX, 0);
+    assert!(!shelf.has_unsaved(style(0), PX, 0));
     prepare(&mut shelf, 0, text, &mut card).unwrap();
-    assert!(!shelf.has_unsaved(style(0), PX), "nothing new");
+    assert!(!shelf.has_unsaved(style(0), PX, 0), "nothing new");
 
     let mut woken = Shelf::new(1 << 20, Tones::WithGray);
-    assert!(woken.restore(style(0), PX, &saved));
+    assert!(woken.restore(style(0), PX, 0, &saved));
     let mut empty = Card::new(&[JUNK]);
     prepare(&mut woken, 0, text, &mut empty).unwrap();
     assert_eq!(empty.reads, [0]);
-    assert!(!woken.has_unsaved(style(0), PX));
+    assert!(!woken.has_unsaved(style(0), PX, 0));
     for ch in text.chars() {
         let (was, is) = (&shelf, &woken);
         assert_eq!(was.letter(style(0), PX, ch), is.letter(style(0), PX, ch));
@@ -269,13 +269,47 @@ fn saved_letters_are_the_ones_drawn() {
         shelf.letter(style(0), PX, 'g'),
         woken.letter(style(0), PX, 'g')
     );
-    assert!(woken.has_unsaved(style(0), PX));
+    assert!(woken.has_unsaved(style(0), PX, 0));
 
     for end in 0..saved.len() {
         let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
-        shelf.restore(style(0), PX, &saved[..end]);
+        shelf.restore(style(0), PX, 0, &saved[..end]);
     }
-    assert!(!Shelf::new(1, Tones::WithGray).restore(style(0), PX, &saved[..saved.len() - 1]));
+    assert!(!Shelf::new(1, Tones::WithGray).restore(style(0), PX, 0, &saved[..saved.len() - 1]));
+}
+
+#[test]
+fn each_copy_of_saved_letters_is_tracked() {
+    let mut card = Card::new(&[TTF]);
+    let mut shelf = Shelf::new(1 << 20, Tones::WithGray);
+    let unsaved = |shelf: &Shelf| [0, 1].map(|copy| shelf.has_unsaved(style(0), PX, copy));
+    let saved = |shelf: &Shelf| {
+        let mut saved = Vec::new();
+        shelf.save(style(0), PX, &mut saved);
+        saved
+    };
+    prepare(&mut shelf, 0, "ab", &mut card).unwrap();
+    assert_eq!(unsaved(&shelf), [true, true]);
+    let two = saved(&shelf);
+    shelf.mark_saved(style(0), PX, 0);
+    assert_eq!(unsaved(&shelf), [false, true]);
+    shelf.mark_saved(style(0), PX, 1);
+    prepare(&mut shelf, 0, "c", &mut card).unwrap();
+    assert_eq!(unsaved(&shelf), [true, true]);
+
+    // A copy without one of the letters here is not up to date.
+    assert!(shelf.restore(style(0), PX, 0, &two));
+    assert_eq!(unsaved(&shelf), [true, true]);
+    let three = saved(&shelf);
+    assert!(shelf.restore(style(0), PX, 0, &three));
+    assert_eq!(unsaved(&shelf), [false, true]);
+
+    // What one copy adds, the other one lacks.
+    let mut woken = Shelf::new(1 << 20, Tones::WithGray);
+    assert!(woken.restore(style(0), PX, 1, &two));
+    assert_eq!(unsaved(&woken), [true, false]);
+    assert!(woken.restore(style(0), PX, 0, &three));
+    assert_eq!(unsaved(&woken), [false, true]);
 }
 
 #[test]
