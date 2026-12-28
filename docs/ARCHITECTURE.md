@@ -2954,7 +2954,8 @@ lines the same way. A frame that shows a picture, an image block, takes the
 full refresh (`RefreshPlanner::mode_for_frame`): a halftone is a field of
 isolated pixels, and the one-flicker clean left the text it replaced
 ghosted over it on the X3. The frame after it takes the clean, which is
-enough to keep the halftone's ghost out of the text. Images inside lines
+enough to keep the halftone's ghost out of the text. A gray page on the X4 Pro
+is the exception and takes a normal turn (see Gray faces). Images inside lines
 (symbols set as images, initials) are too small to ghost and keep the
 ordinary refresh, though not the X4's shortened quick turn.
 
@@ -3137,6 +3138,11 @@ Without PSRAM or with another panel, no plane is attached and text is 1-bit.
 Gray turns leave a light residue, so after eight fast turns one cleans under every
 refresh policy (`RefreshPlanner::mode_for_gray`). The gray tables are in
 `display/src/epd/uc8279_text.rs`.
+
+A gray page after a picture page takes a normal turn
+(`RefreshPlanner::mode_for_gray_frame`), where a 1-bit page takes the clean.
+The gray clean inverts the whole page for 812 ms against 453 ms for a normal
+turn, and the normal turn showed no ghost of the picture on the X4 Pro.
 
 ### Outline fonts
 

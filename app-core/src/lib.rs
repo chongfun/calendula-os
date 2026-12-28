@@ -750,6 +750,18 @@ impl RefreshPlanner {
         }
     }
 
+    /// Returns the mode for a frame with gray text. A gray page after a picture page takes a
+    /// normal turn, where [`Self::mode_for_frame`] asks for the clean. The gray clean inverts
+    /// the whole page, and on the X4 Pro the normal turn left no ghost of the picture.
+    pub fn mode_for_gray_frame(&self, request: RenderRequest, shows_picture: bool) -> RefreshMode {
+        let mode = if shows_picture {
+            self.mode_for_frame(request, true)
+        } else {
+            self.mode_for(request)
+        };
+        self.mode_for_gray(mode)
+    }
+
     /// Whether the frame last recorded shows a picture.
     pub fn last_showed_picture(&self) -> bool {
         self.last_showed_picture
@@ -16145,6 +16157,46 @@ mod tests {
         assert_eq!(planner.mode_for(request), RefreshMode::FastClean);
         planner.record_render(request, RefreshMode::FastClean);
         assert_eq!(planner.mode_for(request), RefreshMode::Fast);
+    }
+
+    #[test]
+    fn a_gray_page_after_a_picture_page_takes_a_normal_turn() {
+        let mut planner = RefreshPlanner::new();
+        let mut state = ReaderState::boot();
+        state.view = AppView::Reading;
+        let text = state.render_request(RenderKind::Page);
+        planner.record_render_showing(text, RefreshMode::Full, false);
+
+        // The picture page takes the full refresh, gray text or not.
+        state.page = 1;
+        let picture = state.render_request(RenderKind::Page);
+        assert_eq!(
+            planner.mode_for_gray_frame(picture, true),
+            RefreshMode::Full
+        );
+        planner.record_render_showing(picture, RefreshMode::Full, true);
+
+        // A 1-bit page after it cleans. A gray page turns as any other does.
+        state.page = 2;
+        let after = state.render_request(RenderKind::Page);
+        assert_eq!(planner.mode_for_frame(after, false), RefreshMode::FastClean);
+        assert_eq!(planner.mode_for_gray_frame(after, false), RefreshMode::Fast);
+        planner.record_render_showing(after, RefreshMode::Fast, false);
+
+        // Leaving the reader still cleans, and so does every eighth turn.
+        state.view = AppView::Home;
+        let home = state.render_request(RenderKind::Page);
+        assert_eq!(
+            planner.mode_for_gray_frame(home, false),
+            RefreshMode::FastClean
+        );
+        for _ in 0..DEFAULT_FULL_REFRESH_INTERVAL {
+            planner.record_render_showing(after, RefreshMode::Fast, false);
+        }
+        assert_eq!(
+            planner.mode_for_gray_frame(after, false),
+            RefreshMode::FastClean
+        );
     }
 
     #[test]
