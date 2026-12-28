@@ -527,9 +527,10 @@ const LEAVE_ANSWER_MS: u64 = 30_000;
 /// costs a press rather than the capture.
 const VIEW_SETTLE_MS: u64 = 3_000;
 
-/// Presses spent trying to reach Reading before the scenario gives up. Each
-/// one is a Confirm, and a card whose first row is a folder costs one per
-/// level, so this bounds folder depth rather than retries.
+/// Presses spent trying to reach Reading before the scenario gives up. Two
+/// take Library to Home and continue the book. For a reader with no book each
+/// further one is a Confirm, and a card whose first row is a folder costs one
+/// per level, so this bounds folder depth rather than retries.
 const NAV_ATTEMPTS: u32 = 12;
 
 /// Page turns the scenario performs. The suite default is 50, which is what
@@ -1168,9 +1169,27 @@ async fn place_at_start_chapter() -> bool {
 /// decides the meaning of. Both are answered by looking at where the press
 /// actually landed.
 async fn reach_reading() -> bool {
+    // Library goes to Home before it picks a row, because Home's Confirm
+    // continues the reader's own book and a pick replaces it with the
+    // cursor's. The pick is for a reader with no book.
+    let mut asked_home = false;
     for attempt in 0..NAV_ATTEMPTS {
         match current_view() {
             Some(AppView::Reading) => return true,
+            Some(AppView::Library) if !asked_home => {
+                // Back at the root is Home. Inside a folder it leaves one
+                // level, so climb out first.
+                if !leave_to_depth(0).await
+                    || !press_and_settle(Button::Back, NAV_SETTLE_TIMEOUT_MS).await
+                    || !wait_for_view(AppView::Home, VIEW_SETTLE_MS).await
+                {
+                    runtime_log!(
+                        "bench-selftest: nav timed out leaving library for home attempt={}",
+                        attempt
+                    );
+                    return false;
+                }
+            }
             Some(AppView::Library) => match pick_row(None).await {
                 Some(AppView::Reading) => return true,
                 // A folder: the walk is one level deeper and the next pick
@@ -1185,6 +1204,7 @@ async fn reach_reading() -> bool {
                 }
             },
             Some(AppView::Home) => {
+                asked_home = true;
                 if !press_and_settle(Button::Confirm, OPEN_SETTLE_TIMEOUT_MS).await {
                     runtime_log!("bench-selftest: nav timed out at home attempt={}", attempt);
                     return false;
@@ -1423,8 +1443,8 @@ async fn scenario_page_turn() -> Result_ {
 /// `storage-cache`: cold and warm opens, section extends, progress writes.
 ///
 /// The shape puts both modes in one capture. The first open
-/// is whatever the card offers, cold if its cache has to be built. Backing
-/// out to Library and opening again is served from the built cache or the
+/// is the reader's own book, cold if its cache has to be built. Backing
+/// out to Library and continuing it is served from the built cache or the
 /// RAM window, which is the warm evidence `--warm` checks for. Page turns
 /// in between produce the progress writes and, at a section boundary, the
 /// extends.
