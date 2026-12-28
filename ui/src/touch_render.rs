@@ -3360,6 +3360,40 @@ fn draw_indeterminate_track(fb: &mut Framebuffer, x: i16, y: i16, w: i16) {
     }
 }
 
+/// How far a chapter tick reaches above and below the progress rule. The
+/// fill is 3 px tall, so a tick shows 2 px clear of it on both sides.
+const CHAPTER_TICK_REACH: i16 = 3;
+/// The least distance in pixels between two ticks, and between a tick and
+/// either end of the rule. A closer tick is left out.
+const CHAPTER_TICK_MIN_GAP: i16 = 4;
+
+/// Mark chapter breaks on a progress rule drawn at `(x, y)` over `w` pixels.
+/// `ticks` is ascending permille, placed with [`progress_rule`]'s rounding.
+fn draw_chapter_ticks(fb: &mut Framebuffer, x: i16, y: i16, w: i16, ticks: &[u16]) {
+    if w <= 0 {
+        return;
+    }
+    let end = x + w;
+    let mut last = x;
+    for &permille in ticks {
+        let at = x + ((w as i32 * i32::from(permille.min(1000))) / 1000) as i16;
+        if at - last < CHAPTER_TICK_MIN_GAP || end - at < CHAPTER_TICK_MIN_GAP {
+            continue;
+        }
+        fill_rect(
+            fb,
+            Rect::new(
+                at as u16,
+                (y - CHAPTER_TICK_REACH).max(0) as u16,
+                1,
+                (CHAPTER_TICK_REACH * 2 + 1) as u16,
+            ),
+            false,
+        );
+        last = at;
+    }
+}
+
 fn draw_centered_small_caps_control(
     fb: &mut Framebuffer,
     rect: Rect,
@@ -3526,6 +3560,15 @@ pub(crate) fn render_reading_hub(
             if tot > 0 {
                 let permille = ((cur.min(tot) as u64 * 1000) / tot as u64).min(1000) as u16;
                 progress_rule(fb, x0 + pad_x, track_y, inner_w, permille);
+                // Ticks mark pages, so the chapter-count rule and the
+                // indeterminate track below get none.
+                draw_chapter_ticks(
+                    fb,
+                    x0 + pad_x,
+                    track_y,
+                    inner_w,
+                    hub.chapter_ticks.as_slice(),
+                );
             } else {
                 draw_indeterminate_track(fb, x0 + pad_x, track_y, inner_w);
             }
@@ -4832,6 +4875,7 @@ mod tests {
             can_next_chapter: true,
             place_pending: false,
             build_percent: None,
+            chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
         };
         for orientation in ALL_ORIENTATIONS {
             let mut state =
@@ -5375,6 +5419,7 @@ mod tests {
                 can_next_chapter: true,
                 place_pending: false,
                 build_percent: None,
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             fb.set_frame(crate::app_render::fb_frame(req_hub.orientation));
             crate::app_render::render_reading_overlay_with_model_and_hit_map(
@@ -5750,6 +5795,7 @@ mod tests {
                 can_next_chapter: true,
                 place_pending: false,
                 build_percent: Some(35),
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             fb.set_frame(crate::app_render::fb_frame(req_first.orientation));
             fb.clear(true);
@@ -5839,6 +5885,7 @@ mod tests {
                 can_next_chapter: false,
                 place_pending: true,
                 build_percent: None,
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             fb.clear(true);
             crate::app_render::render_reading_overlay_with_model_and_hit_map(
@@ -5978,6 +6025,7 @@ mod tests {
             can_next_chapter: false,
             place_pending: false,
             build_percent: Some(40),
+            chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
         };
         assert_eq!(
             super::format_reading_hub_progress(&known_pages_unknown_chapters, &mut buf),
@@ -5996,6 +6044,7 @@ mod tests {
 
         let unknown_all = ReadingHubModel {
             build_percent: None,
+            chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             ..indexing_only
         };
         assert_eq!(
@@ -6141,6 +6190,7 @@ mod tests {
                 can_next_chapter: false,
                 place_pending: false,
                 build_percent: None,
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             super::populate_reading_hit_map(req_unusable, &model, &mut map);
             assert!(!map.edge_slide_enabled);
@@ -6241,6 +6291,7 @@ mod tests {
                 can_next_chapter: true,
                 place_pending: false,
                 build_percent: None,
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             let req = state.render_request(app_core::RenderKind::Page);
             fb.set_frame(crate::app_render::fb_frame(req.orientation));
@@ -6588,6 +6639,7 @@ mod tests {
                     can_next_chapter: !place_pending,
                     place_pending,
                     build_percent: if place_pending { Some(42) } else { None },
+                    chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
                 };
 
                 // 1. Bare page keeps edge_slide_enabled == !place_pending and draws no hint.
@@ -6762,6 +6814,7 @@ mod tests {
                 can_next_chapter: false,
                 place_pending: false,
                 build_percent: None,
+                chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
             };
             fb.set_frame(crate::app_render::fb_frame(req_unusable.orientation));
             fb.clear(true);
@@ -7264,5 +7317,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hub on page 4 of a 12-page book in four chapters, marking `ticks`.
+    #[cfg(feature = "touch-ui")]
+    fn ticked_hub(ticks: crate::chapter_ticks::ChapterTicks) -> ReadingHubModel<'static> {
+        ReadingHubModel {
+            book_title: "Book",
+            chapter_title: "Two",
+            custom_font_name: "",
+            chapter_index: 1,
+            chapter_count: Some(4),
+            page_current: Some(4),
+            page_total: Some(12),
+            can_prev_chapter: true,
+            can_next_chapter: true,
+            place_pending: false,
+            build_percent: None,
+            chapter_ticks: ticks,
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn hub_frame(request: RenderRequest, hub: &ReadingHubModel<'_>) -> Framebuffer {
+        let mut fb = Framebuffer::new();
+        fb.set_frame(crate::app_render::fb_frame(request.orientation));
+        fb.clear(true);
+        crate::app_render::render_reading_overlay_with_model(&mut fb, request, hub);
+        fb
+    }
+
+    #[cfg(feature = "touch-ui")]
+    fn hub_request(orientation: UiOrientation) -> RenderRequest {
+        let mut state = app_core::ReaderState::boot().with_input_model(UiInputModel::TouchFirst);
+        state.book_id = app_core::FIRST_SD_BOOK_ID;
+        state.active_book_epoch = Some(state.catalog_epoch);
+        state.sd_page_count = 12;
+        state.sd_total_pages = 12;
+        state.sd_chapter_count = 4;
+        state.chapter = 1;
+        state.page = 3;
+        state.orientation = app_orientation(orientation);
+        state.view = AppView::Reading;
+        state.reading_overlay = ReadingOverlay::TouchHub;
+        state.render_request(app_core::RenderKind::Page)
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_hub_marks_each_chapter_break_on_the_page_rule_and_nowhere_else() {
+        use crate::chapter_ticks::ChapterTicks;
+        let ticks = ChapterTicks::from_start_pages([0, 3, 6, 9], 12);
+        for orientation in ALL_ORIENTATIONS {
+            let request = hub_request(orientation);
+            let plain = hub_frame(request, &ticked_hub(ChapterTicks::NONE));
+            let ticked = hub_frame(request, &ticked_hub(ticks));
+
+            let hub = ticked_hub(ticks);
+            let layout = ReadingHubLayout::for_frame(
+                plain.frame_width() as u16,
+                plain.frame_height() as u16,
+                reading_page_supports_light_slides(request, &hub),
+            );
+            let x = layout.card.x as usize + 20;
+            let w = layout.card.w as usize - 40;
+            let expected: Vec<usize> = [250usize, 500, 750]
+                .iter()
+                .map(|permille| x + w * permille / 1000)
+                .collect();
+
+            let mut changed: Vec<(usize, usize)> = Vec::new();
+            for y in 0..plain.frame_height() {
+                for px in 0..plain.frame_width() {
+                    if plain.pixel(px, y) != ticked.pixel(px, y) {
+                        changed.push((px, y));
+                    }
+                }
+            }
+            let mut columns: Vec<usize> = changed.iter().map(|&(px, _)| px).collect();
+            columns.dedup();
+            columns.sort_unstable();
+            columns.dedup();
+            assert_eq!(columns, expected, "tick columns for {orientation:?}");
+
+            // Page 4 of 12 fills a third of the rule: past the first break
+            // and short of the second.
+            let fill_end = x + w * 333 / 1000;
+            assert!(expected[0] < fill_end && fill_end < expected[1]);
+            let rows = |column: usize| changed.iter().filter(|&&(px, _)| px == column).count();
+            // A 7 px tick shows 4 new pixels over the 3 px fill and 6 over
+            // the 1 px rule.
+            assert_eq!(rows(expected[0]), 4, "tick on the fill for {orientation:?}");
+            assert_eq!(rows(expected[1]), 6, "tick on the rule for {orientation:?}");
+            assert_eq!(rows(expected[2]), 6, "tick on the rule for {orientation:?}");
+            let (top, bottom) = changed
+                .iter()
+                .fold((usize::MAX, 0), |(top, bottom), &(_, y)| {
+                    (top.min(y), bottom.max(y))
+                });
+            assert_eq!(bottom - top, 6, "ticks span 7 rows for {orientation:?}");
+        }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_hub_draws_no_ticks_without_a_page_total_or_with_the_place_pending() {
+        use crate::chapter_ticks::ChapterTicks;
+        let ticks = ChapterTicks::from_start_pages([0, 3, 6, 9], 12);
+        let request = hub_request(UiOrientation::PortraitButtonsLeft);
+
+        // The rule filled by chapter count is not measured in pages.
+        let by_chapter = |ticks| ReadingHubModel {
+            page_current: None,
+            page_total: None,
+            ..ticked_hub(ticks)
+        };
+        assert_eq!(
+            hub_frame(request, &by_chapter(ticks)).bytes(),
+            hub_frame(request, &by_chapter(ChapterTicks::NONE)).bytes()
+        );
+
+        let pending = |ticks| ReadingHubModel {
+            place_pending: true,
+            ..ticked_hub(ticks)
+        };
+        assert_eq!(
+            hub_frame(request, &pending(ticks)).bytes(),
+            hub_frame(request, &pending(ChapterTicks::NONE)).bytes()
+        );
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn a_tick_meets_the_fill_on_the_last_page_of_a_chapter() {
+        let (x, y, w) = (20i16, 40i16, 344i16);
+        let ticks = crate::chapter_ticks::ChapterTicks::from_start_pages([0, 7], 13);
+        // Page 7 of 13 is the last page before the break at page index 7.
+        let permille = (7u32 * 1000 / 13) as u16;
+        let mut fb = Framebuffer::new();
+        fb.set_frame(display::fb::FbFrame::Portrait);
+        fb.clear(true);
+        progress_rule(&mut fb, x, y, w, permille);
+        super::draw_chapter_ticks(&mut fb, x, y, w, ticks.as_slice());
+
+        let fill_end = (x + (w as i32 * i32::from(permille) / 1000) as i16) as usize;
+        let above = (y - 2) as usize;
+        assert!(
+            !fb.pixel(fill_end - 1, (y - 1) as usize),
+            "the fill's last column"
+        );
+        assert!(fb.pixel(fill_end - 1, above), "no tick inside the fill");
+        assert!(
+            !fb.pixel(fill_end, above),
+            "the tick stands against the fill"
+        );
+        assert!(fb.pixel(fill_end + 1, above));
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn crowded_ticks_and_ticks_at_the_ends_are_left_out() {
+        // 400 px wide, so a permille is 0.4 px.
+        let (x, y, w) = (0i16, 10i16, 400i16);
+        let draw = |ticks: &[u16]| {
+            let mut fb = Framebuffer::new();
+            fb.set_frame(display::fb::FbFrame::Portrait);
+            fb.clear(true);
+            super::draw_chapter_ticks(&mut fb, x, y, w, ticks);
+            (0..fb.frame_width())
+                .filter(|&px| !fb.pixel(px, (y - 3) as usize))
+                .collect::<Vec<usize>>()
+        };
+
+        // 3 px after a tick is dropped and 4 px is drawn, each measured from
+        // the last tick drawn.
+        assert_eq!(draw(&[500, 508, 510, 518, 520]), vec![200, 204, 208]);
+
+        // Either end of the rule keeps the same clearance.
+        assert_eq!(draw(&[0, 9, 10, 500, 990, 991, 1000]), vec![4, 200, 396]);
     }
 }

@@ -53,6 +53,9 @@ pub struct ReadingHubModel<'a> {
     pub can_next_chapter: bool,
     pub place_pending: bool,
     pub build_percent: Option<u8>,
+    /// Chapter breaks to mark on the progress rule. Filled only for a book
+    /// whose whole index is built, and drawn only beside a page total.
+    pub chapter_ticks: crate::chapter_ticks::ChapterTicks,
 }
 
 /// The drawing frame for an orientation: where `set_pixel` coordinates put
@@ -191,6 +194,7 @@ fn fallback_reading_hub_model(request: RenderRequest) -> ReadingHubModel<'static
         can_next_chapter: !place_pending && caps.can_next_chapter(),
         place_pending,
         build_percent: request.footer_percent,
+        chapter_ticks: crate::chapter_ticks::ChapterTicks::NONE,
     }
 }
 
@@ -232,7 +236,28 @@ fn reading_hub_model_from_ui_model<'a>(
         can_next_chapter,
         place_pending,
         build_percent: request.footer_percent,
+        chapter_ticks: chapter_ticks_from_ui_model(model, page_total),
     }
+}
+
+/// Chapter breaks for a hub drawn from the shared model, as the emulators
+/// draw a card book. The model holds a window of the contents, so ticks need
+/// the whole list resident and every row's page known.
+#[cfg(feature = "touch-ui")]
+fn chapter_ticks_from_ui_model(
+    model: &UiRenderModel<'_>,
+    page_total: Option<u32>,
+) -> crate::chapter_ticks::ChapterTicks {
+    use crate::chapter_ticks::ChapterTicks;
+    let Some(total) = page_total else {
+        return ChapterTicks::NONE;
+    };
+    let whole_list = model.chapters_window_start == 0
+        && model.chapters.len() == usize::from(model.chapters_total);
+    if !whole_list || model.chapters.iter().any(|item| item.page == 0) {
+        return ChapterTicks::NONE;
+    }
+    ChapterTicks::from_start_pages(model.chapters.iter().map(|item| item.page - 1), total)
 }
 
 #[cfg(feature = "touch-ui")]
@@ -1278,5 +1303,67 @@ mod tests {
             }
             assert_eq!(dots, 3, "{title:?} rendered with {dots} dots, expected 3");
         }
+    }
+
+    #[cfg(feature = "touch-ui")]
+    #[test]
+    fn the_shared_model_gives_ticks_only_from_a_whole_contents_list_with_known_pages() {
+        use crate::chapter_ticks::ChapterTicks;
+        let row = |chapter: u16, page: u32| UiTocItem {
+            title: "",
+            level: 1,
+            page,
+            has_subsections: false,
+            expanded: false,
+            is_subsection: false,
+            chapter,
+        };
+        // Rows carry pages counted from 1.
+        let rows = [row(0, 1), row(1, 4), row(2, 7), row(3, 10)];
+        let model = |chapters, window_start, total| UiRenderModel {
+            active_book: UiBook {
+                title: "",
+                author: "",
+                progress_permille: 0,
+                cover: None,
+            },
+            library_status: UiLibraryStatus::Ready,
+            library_entries: &[],
+            library_folder: "",
+            library_window_start: 0,
+            chapters,
+            chapters_window_start: window_start,
+            chapters_total: total,
+            chapter_subsections: &[],
+            chapter_title: "",
+            custom_font_name: "",
+        };
+        let whole = model(&rows, 0, 4);
+        assert_eq!(
+            chapter_ticks_from_ui_model(&whole, Some(12)).as_slice(),
+            &[250, 500, 750]
+        );
+        assert_eq!(
+            chapter_ticks_from_ui_model(&whole, None),
+            ChapterTicks::NONE
+        );
+
+        // A window of a longer list, from its start or from further in.
+        let head = model(&rows, 0, 9);
+        assert_eq!(
+            chapter_ticks_from_ui_model(&head, Some(12)),
+            ChapterTicks::NONE
+        );
+        let later = model(&rows, 5, 9);
+        assert_eq!(
+            chapter_ticks_from_ui_model(&later, Some(12)),
+            ChapterTicks::NONE
+        );
+
+        let unknown = [row(0, 1), row(1, 0), row(2, 7), row(3, 10)];
+        assert_eq!(
+            chapter_ticks_from_ui_model(&model(&unknown, 0, 4), Some(12)),
+            ChapterTicks::NONE
+        );
     }
 }

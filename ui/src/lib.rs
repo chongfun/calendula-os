@@ -7,6 +7,8 @@ pub use app_core::{ClockFormat, UiInputModel, WallClock};
 use app_core::{PortalPsk, PortalSsid, ShelfAddress};
 
 pub mod app_render;
+#[cfg(feature = "touch-ui")]
+pub mod chapter_ticks;
 pub mod custom_font;
 #[cfg(feature = "touch-ui")]
 pub mod hit_map {

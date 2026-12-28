@@ -236,7 +236,10 @@ pub fn render_request_with_hit_map(
     hit_map: &mut HitMap,
 ) -> bool {
     let rows = library_rows(library_entries, open_row);
-    let sd_toc = (request.view == app_core::AppView::Chapters)
+    // The touch hub marks chapter breaks from the same rows Contents lists.
+    let wants_chapters = request.view == app_core::AppView::Chapters
+        || (request.view == app_core::AppView::Reading && request.reading_overlay.is_touch_hub());
+    let sd_toc = wants_chapters
         .then(|| sd_chapter_storage(state, request, chapter_titles))
         .flatten();
     let mut model = demo_model(state, request, &rows, library_folder, &sd_toc);

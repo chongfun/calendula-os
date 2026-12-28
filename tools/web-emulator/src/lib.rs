@@ -1287,6 +1287,22 @@ impl WebEmulator {
             } else {
                 (None, None)
             };
+        // The browser build lays the whole book out at once, so a store in
+        // the request's layout whose page count matches holds every chapter's
+        // page.
+        let chapter_ticks = match (store, page_total) {
+            (Some(store), Some(total))
+                if store.page_count() == total
+                    && store.type_settings() == request.type_settings()
+                    && store.portrait() == app_core::is_portrait(request.orientation) =>
+            {
+                ui::chapter_ticks::ChapterTicks::from_start_pages(
+                    store.chapters.iter().map(|c| u32::from(c.start_page)),
+                    total,
+                )
+            }
+            _ => ui::chapter_ticks::ChapterTicks::NONE,
+        };
         ui::app_render::ReadingHubModel {
             book_title: source.title,
             chapter_title,
@@ -1303,6 +1319,7 @@ impl WebEmulator {
             can_next_chapter: !place_pending && caps.can_next_chapter(),
             place_pending,
             build_percent: request.footer_percent,
+            chapter_ticks,
         }
     }
 
@@ -4431,5 +4448,48 @@ mod tests {
         emu.restore_legacy_place(SHELF.len() as u32, 5);
         assert_eq!(emu.places, initial_places);
         assert_eq!(emu.legacy_places, [None; SHELF.len()]);
+    }
+
+    #[test]
+    fn web_hub_chapter_ticks_require_matching_store_layout() {
+        use display::font::FontSize;
+        use ui::chapter_ticks::ChapterTicks;
+
+        let _turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut emu = booted();
+        emu.set_input_model(app_core::UiInputModel::TouchFirst);
+        let mut now = 3000.0;
+        tap_target(&mut emu, &mut now, UiAction::OpenView(AppView::Reading));
+        let _ = settle(&mut emu, now);
+        assert_eq!(emu.state.view, AppView::Reading);
+
+        let store = emu.store.as_ref().expect("book store loaded");
+        let base_request = emu.state.render_request(RenderKind::Page);
+        assert_eq!(base_request.page_count, store.page_count());
+        let matched = WebEmulator::sd_reading_hub_model(&emu.state, Some(store), base_request);
+        assert!(!matched.chapter_ticks.is_empty());
+
+        let mut other_type = base_request;
+        other_type.font_size = if base_request.font_size == FontSize::Large {
+            FontSize::Medium
+        } else {
+            FontSize::Large
+        };
+        assert_eq!(
+            WebEmulator::sd_reading_hub_model(&emu.state, Some(store), other_type).chapter_ticks,
+            ChapterTicks::NONE
+        );
+
+        let mut other_orientation = base_request;
+        other_orientation.orientation = if app_core::is_portrait(base_request.orientation) {
+            DisplayOrientation::LandscapeButtonsBottom
+        } else {
+            DisplayOrientation::PortraitButtonsLeft
+        };
+        assert_eq!(
+            WebEmulator::sd_reading_hub_model(&emu.state, Some(store), other_orientation)
+                .chapter_ticks,
+            ChapterTicks::NONE
+        );
     }
 }
