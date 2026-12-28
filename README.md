@@ -146,13 +146,13 @@ click away.
 | **X4 Pro** | ESP32-S3, `fw-s3` | 800 × 480 | Touch, two side keys, Home pad, frontlight | Reference. Developed and bench-measured on hardware |
 | **X3** | ESP32-C3, `fw-c3` with `device-x3` | 792 × 528 | Front and side keys | Supported. Tested on hardware |
 | **X4** | ESP32-C3, `fw-c3` | 800 × 480 | Front and side keys | Supported. Host-verified only |
-| **reTerminal Sticky** | ESP32-S3, `fw-s3` with `sticky` | 800 × 480 | Three keys, touch | In progress. Boots, refreshes its panel, opens books from an SD card and restores the page after deep sleep on hardware. Taps and swipes checked by hand in portrait. Landscape touch is host-verified only, and nothing has been tested on battery yet |
+| **reTerminal Sticky** | ESP32-S3, `fw-s3` with `sticky` | 800 × 480 | Three keys, touch | Supported. Tested on hardware with the SSD1677 panel. Some units have an SSD2677 panel, which is host-verified only |
 
 The **X4 Pro is the reference board**. It is the maintainer's daily reader,
 developed and bench-measured on hardware, and the emulator opens with it. The
 X3 is still tested on hardware. The maintainer has no X4, so X4 changes are
-host-verified. All three stay supported. The Seeed reTerminal
-Sticky port is not ready to use. `tools/check.sh all` covers the X4
+host-verified. The Seeed reTerminal Sticky is tested on one unit, over USB and on
+battery. All four are supported. `tools/check.sh all` covers the X4
 and X3, plus the X4 Pro and Sticky once `tools/setup-s3.sh` has installed their
 toolchain.
 

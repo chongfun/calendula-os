@@ -933,8 +933,8 @@ and from this board's own write direction. The owner checked it by hand on a
 release build of b674ec26, in `PortraitButtonsLeft` on USB power. The four corners,
 the edge midpoints, four swipes, the footer, Back, a list row, page turns by tap
 and swipe, and a center tap all did the right thing, without an error or a contact
-that nobody made. Both landscape holds rest on host tests, and nobody has tried
-touch on battery.
+that nobody made. On a release build of 6d0fde76 the owner turned pages in portrait
+and in both landscape holds, and each of the 44 logged swipes turned one page.
 
 A `serial-log` build writes `s3-touch:` lines after it has sent the action, since
 a print blocks. A contact gets one line when it starts and one for its gesture
@@ -1008,9 +1008,10 @@ lifts them. The check of the running slot above ensures that. A reset through EN
 Holding Down and OK during a boot or a wake selects slot 0. By the time the keys
 are read, `reconcile` has already run, so stock firmware starts with nothing held.
 
-The timer wake and one wake with the key were tested on USB power, before the
-release wait, the slot check and the card detect change. Sleeping on battery has
-not been tested.
+The `deep-sleep` bench scenario passed ten timer wakes on USB power. The OK key has
+woken the reader from an idle and a requested sleep, and the reader has slept on
+battery for a day. With the motion sensor off, sleep draws about 0.40 mA by the
+gauge's charge counter. #584 tracks what is left of that.
 
 ### The Sticky's panel and the bus it shares
 
@@ -1034,10 +1035,9 @@ it and the SD driver against a model of the card
 
 On a Sticky, an earlier build of this code identified two cards, read raw blocks,
 refreshed the panel four times inside one session, and wrote and read back a
-file. Later builds scanned a library and turned pages. The wait limit, the
-refusal and the switch handling below have not run on one yet. Pulling a card
-while idle or during a scan, an upload over Wi-Fi, and an update from the card
-have not been tested either.
+file. Later builds scanned a library, turned pages and took a book over Wi-Fi. A
+card that does not answer, a card pulled while idle or during a scan, and an
+update from the card have not been tested.
 
 - The card identifies at 400 kHz and moves data at 20 MHz. Every way out of a
   session deselects the card and puts the panel's 10 MHz back.

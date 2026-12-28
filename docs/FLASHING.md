@@ -229,8 +229,9 @@ Calendula's recovery check.
 
 ## Seeed reTerminal Sticky
 
-Support is in progress. The panel and the card have been tested on a device.
-Updating from `FWUPDSTK.BIN` on the card has not.
+The Sticky has been flashed and used on a device with the SSD1677 panel. Updating
+from `FWUPDSTK.BIN` on the card has not been tested, and neither has a unit with
+the SSD2677 panel.
 
 The Sticky has 32 MB of flash and a different layout (`partitions-sticky.csv`):
 `otadata` at `0x86000`, `app0` at `0x90000` and `app1` at `0x690000`, 6 MB each.
