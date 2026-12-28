@@ -3288,20 +3288,35 @@ fn manifest_cover_item(
     }
 }
 
+/// Outcome of scanning an OPF package for its cover image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpfCover<T> {
+    /// The package names this cover item.
+    Found(T),
+    /// The whole manifest was scanned without an overflow and names no cover item.
+    None,
+    /// A `manifest` or `item` tag overflowed the tokenizer buffer before a
+    /// `cover-image` item was found, so the scan cannot prove the book has no cover.
+    Unknown,
+}
+
 /// Finds the package's cover image, the one [`parse_opf_streamed`] reports,
 /// in one pass that keeps nothing else. `keep` is handed the href of each
 /// item that may be the cover, and what it returns for the cover comes back.
-/// With no arena to fill, a package of any length gives a whole answer.
+/// With no arena to fill, a package of any length gives a whole answer unless
+/// a `manifest` or `item` tag overflows the tokenizer buffer before a declared
+/// `cover-image` item is found, in which case it returns [`OpfCover::Unknown`].
 #[inline(never)]
 pub fn find_opf_cover_streamed<R, T>(
     mut replay: R,
     mut keep: impl FnMut(&str) -> T,
-) -> Result<Option<T>, EpubError>
+) -> Result<OpfCover<T>, EpubError>
 where
     R: FnMut(&mut dyn FnMut(&[u8]) -> Result<(), EpubError>) -> Result<(), EpubError>,
 {
     let mut tokenizer = StreamingXmlTokenizer::new();
     let mut in_manifest = false;
+    let mut overflow = false;
     let mut declared = None;
     let mut named = None;
     let mut handle = |event: TokEvent<'_>| {
@@ -3323,13 +3338,30 @@ where
                     }
                 }
             }
+            TokEvent::TagOverflow { tag, is_end, .. } => {
+                if tag_name_is(tag, "manifest") {
+                    if is_end {
+                        in_manifest = false;
+                    } else if declared.is_none() {
+                        overflow = true;
+                    }
+                } else if in_manifest && !is_end && tag_name_is(tag, "item") && declared.is_none() {
+                    overflow = true;
+                }
+            }
             _ => {}
         }
         Ok::<(), EpubError>(())
     };
     // The tokenizer's finish step only flushes text, which this scan skips.
     replay(&mut |chunk| tokenizer.feed(chunk, &mut handle))?;
-    Ok(declared.or(named))
+    Ok(if overflow {
+        OpfCover::Unknown
+    } else if let Some(cover) = declared.or(named) {
+        OpfCover::Found(cover)
+    } else {
+        OpfCover::None
+    })
 }
 
 /// Compatibility helper for callers that only need the historical title.
@@ -15760,7 +15792,7 @@ mod tests {
         )
     }
 
-    fn scan_cover_in_chunks(opf: &str, chunk: usize) -> Option<std::string::String> {
+    fn scan_cover_in_chunks(opf: &str, chunk: usize) -> OpfCover<std::string::String> {
         find_opf_cover_streamed(
             |feed| {
                 for piece in opf.as_bytes().chunks(chunk) {
@@ -15804,13 +15836,61 @@ mod tests {
             let mut arena = [0u8; 4096];
             let package = parse_streamed_in_chunks(&opf, 64, &mut arena).expect("opf parses");
             assert_eq!(package.cover_href, cover, "{opf}");
+            let expected = match cover {
+                Some(href) => OpfCover::Found(std::string::String::from(href)),
+                None => OpfCover::None,
+            };
             for chunk in [1, 7, opf.len()] {
-                assert_eq!(scan_cover_in_chunks(&opf, chunk).as_deref(), cover, "{opf}");
+                assert_eq!(scan_cover_in_chunks(&opf, chunk), expected, "{opf}");
             }
         }
         // An item outside the manifest is no cover to either.
         let outside = std::format!("<package>{declared}<manifest>{chapter}</manifest></package>");
-        assert_eq!(scan_cover_in_chunks(&outside, 16), None);
+        assert_eq!(scan_cover_in_chunks(&outside, 16), OpfCover::None);
+    }
+
+    #[test]
+    fn the_cover_scan_reports_unknown_on_manifest_or_item_overflow() {
+        let padding = "x".repeat(1200);
+        let declared = r#"<item id="front" href="art/front.png" media-type="image/png" properties="cover-image"/>"#;
+        let named = r#"<item id="cover" href="art/named.jpg" media-type="image/jpeg"/>"#;
+        let huge_item = std::format!(
+            r#"<item id="front" data-pad="{padding}" href="art/huge.jpg" media-type="image/jpeg" properties="cover-image"/>"#
+        );
+
+        // Overflowed item carrying cover-image (alone and with a later named cover).
+        let opf_item = std::format!("<package><manifest>{huge_item}</manifest></package>");
+        assert_eq!(scan_cover_in_chunks(&opf_item, 128), OpfCover::Unknown);
+        let opf_item_named =
+            std::format!("<package><manifest>{huge_item}{named}</manifest></package>");
+        assert_eq!(
+            scan_cover_in_chunks(&opf_item_named, 128),
+            OpfCover::Unknown
+        );
+
+        // Overflowed manifest start tag hides all items inside it.
+        let opf_manifest = std::format!(
+            "<package><manifest data-pad=\"{padding}\">{declared}</manifest></package>"
+        );
+        assert_eq!(scan_cover_in_chunks(&opf_manifest, 128), OpfCover::Unknown);
+
+        // An overflowed item after an already-declared cover-image keeps the found cover.
+        let opf_after_declared =
+            std::format!("<package><manifest>{declared}{huge_item}</manifest></package>");
+        assert_eq!(
+            scan_cover_in_chunks(&opf_after_declared, 128),
+            OpfCover::Found(std::string::String::from("art/front.png"))
+        );
+
+        // An overflowed tag outside manifest/item does not affect the result.
+        let opf_meta = std::format!(
+            "<package><metadata><meta data-pad=\"{padding}\" name=\"n\" content=\"c\"/></metadata>\
+             <manifest>{declared}</manifest></package>"
+        );
+        assert_eq!(
+            scan_cover_in_chunks(&opf_meta, 128),
+            OpfCover::Found(std::string::String::from("art/front.png"))
+        );
     }
 
     #[test]
@@ -15842,7 +15922,7 @@ mod tests {
         assert_eq!(package.cover_href, None, "the arena had no room for it");
         assert!(package.spine_truncated);
 
-        assert_eq!(scan_cover_in_chunks(&opf, 512), Some(cover));
+        assert_eq!(scan_cover_in_chunks(&opf, 512), OpfCover::Found(cover));
     }
 
     #[test]

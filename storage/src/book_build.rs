@@ -2088,7 +2088,12 @@ impl CatalogReadingSection {
                 )
             })
             .unwrap_or(false);
-        if !restored {
+        if restored {
+            // `load_v2_section_by_global_page` verified the directory's claim
+            // for `owner`, so adopt `key` even when `follow_move` cleared it
+            // after a transient claim-lookup fault during a move carry.
+            library.set_cache_key(key.as_str());
+        } else {
             library.clear_lines();
             slog!("storage: catalog refresh could not restore the resident reading section");
         }

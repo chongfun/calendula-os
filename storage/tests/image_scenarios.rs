@@ -332,13 +332,14 @@ fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
     device.send(StorageCommand::RefreshCatalog);
     device.run_queued();
     // The moved book is still loaded, at its new place, and the scan dropped
-    // its pages. Nothing may send it to the twin's index and packs.
+    // its pages. Nothing may send it to the twin's index and packs, or back
+    // to its departed directory.
     let loaded = device.store.loaded_book_snapshot().expect("still loaded");
     assert_eq!(loaded.path, "Art/Pictures.epub", "{:?}", device.log);
     assert_eq!(
         device.store.cache_key(),
-        own_key,
-        "the reader followed its book into the twin's directory"
+        "",
+        "the reader kept an unverified cache key after a twin blocked the move"
     );
     device.settle();
 
@@ -351,6 +352,74 @@ fn a_loaded_book_moved_onto_its_twins_cache_stays_out_of_it() {
             "the twin's {name}"
         );
     }
+}
+
+#[test]
+fn a_moved_picture_book_adopts_its_cache_key_after_a_claim_check_fault() {
+    let base = Card::blank();
+    base.put(HOME, &picture_book());
+    let mut setup = Device::wake(&base);
+    open_book(&mut setup);
+    setup.settle();
+    assert!(setup.store.book_images_settled());
+    let expected_hash = proto::cache::source_hash_at(
+        proto::library_path::BookRoot::Library,
+        "Art/Pictures.epub",
+        picture_book().len() as u32,
+    );
+    let expected_key = proto::cache::cache_key_from(expected_hash);
+    let old_key = setup.store.cache_key().to_string();
+    assert_ne!(old_key, expected_key.as_str());
+    setup.sleep();
+
+    // Sweep read refusals during RefreshCatalog to hit the read where the
+    // carry finishes, the follow-up claim lookup faults (so follow_move clears
+    // cache_key), and the owner-checked section restore still succeeds and
+    // adopts the verified new key.
+    let mut hit_case = false;
+    let mut finished = false;
+    for refusal in 0..2000u32 {
+        let trial = base.duplicate();
+        let mut device = Device::wake(&trial);
+        open_book(&mut device);
+        device.settle();
+        assert_eq!(device.store.cache_key(), old_key);
+
+        trial.rename(HOME, MOVED);
+        trial.disk.refuse_read_in(Some(refusal));
+        device.send(StorageCommand::RefreshCatalog);
+        device.run_queued();
+        let fired = !trial.disk.read_refusal_armed();
+        trial.disk.refuse_read_in(None);
+        if !fired {
+            finished = true;
+            break;
+        }
+        if device
+            .store
+            .loaded_book_snapshot()
+            .is_some_and(|b| b.path == "Art/Pictures.epub")
+            && device.store.page_count() > 0
+            && trial
+                .read(&format!("READER/CACHE2/{expected_key}/IMAGES.BIN"))
+                .is_some()
+        {
+            assert_eq!(
+                device.store.cache_key(),
+                expected_key.as_str(),
+                "refusal {refusal}: restored reading section must adopt verified cache key"
+            );
+            hit_case = true;
+        }
+    }
+    assert!(
+        finished,
+        "the sweep ran out before covering every read in RefreshCatalog"
+    );
+    assert!(
+        hit_case,
+        "sweep did not hit a post-carry claim-lookup fault that restored"
+    );
 }
 
 #[test]

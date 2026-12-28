@@ -2354,9 +2354,13 @@ impl ReaderStore {
             // The move carries the image index and packs to the directory
             // named after the new identity, and not the cover. Another book
             // can share the name and the identity, so the reader follows
-            // only into a directory its own book holds.
+            // only into a directory its own book holds; otherwise it clears
+            // the key so image reads stop until an owner-checked restore
+            // verifies the new directory.
             if holds_new_cache {
                 self.cache_key = proto::cache::cache_key_from(now.0);
+            } else {
+                self.cache_key.clear();
             }
             self.cover_settled = false;
         }
@@ -4532,8 +4536,8 @@ mod tests {
         assert_eq!(store.cache_key(), "EBADCAFE");
         assert!(!store.cover_settled());
 
-        // The store does not follow into a directory another book holds, and
-        // it still owes the cover.
+        // The store does not follow into a directory another book holds,
+        // clears the departed image directory key, and still owes the cover.
         store.note_cover_settled();
         let loaded = store.loaded_book_snapshot().expect("loaded").identity;
         store.follow_move(
@@ -4546,7 +4550,7 @@ mod tests {
         let snapshot = store.loaded_book_snapshot().expect("still loaded");
         assert_eq!(snapshot.identity, (0x0fee_d123, loaded.1));
         assert_eq!(snapshot.path, "Attic/Dune.epub");
-        assert_eq!(store.cache_key(), "EBADCAFE");
+        assert_eq!(store.cache_key(), "");
         assert!(!store.cover_settled());
     }
 

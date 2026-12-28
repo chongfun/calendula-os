@@ -261,7 +261,9 @@ pub fn make_cover_while_idle(
             upload_store::library::with_book_at(root, at, &path, |book_dir, alias| {
                 let file = book_dir.open_file_in_dir(alias, Mode::ReadOnly).ok()?;
                 let cover = match package_cover(file, scratch, gives_way) {
-                    Ok(cover) => cover,
+                    Ok(proto::epub::OpfCover::Found(hash)) => Some(hash),
+                    Ok(proto::epub::OpfCover::None) => None,
+                    Ok(proto::epub::OpfCover::Unknown) => return Some(CoverOutcome::Unknown),
                     Err(CoverStop::Pressed) => return Some(CoverOutcome::Cancelled),
                     Err(CoverStop::Card) => return Some(CoverOutcome::Retry),
                 };

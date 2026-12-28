@@ -3016,7 +3016,9 @@ says cover. A scan of its own finds it
 (`proto::epub::find_opf_cover_streamed`), in one pass that keeps nothing but
 the cover. The package parser keeps the spine in a 16 KB arena, which a long
 package fills. The scan and the parser share one rule for which item is the
-cover (`manifest_cover_item`). The pass finds the image in the image index by
+cover (`manifest_cover_item`). If a `manifest` or `item` tag overflows the
+tokenizer buffer before a declared `cover-image` item is found, the scan
+returns `OpfCover::Unknown` and the pass leaves no mark. The pass finds the image in the image index by
 path hash, and runs a single decode pass at `PortraitSleep`'s size (`image_decode::ImageSession::make_cover`).
 Inside that single pass, `CoverPackSink` dithers the primary slot directly and
 feeds every distinct secondary slot through a pure-integer exact area-averaging
@@ -3041,7 +3043,9 @@ It does the same for a directory another book holds. The store's
 another book loads, or a scan finds the open book moved
 (`ReaderStore::follow_move`). That call also points the store's cache key at
 the directory the move carried the image index and packs to, when the
-directory's claim names the book there. The index and the packs are checked
+directory's claim names the book there; otherwise it clears the key so image
+reads stop until an owner-checked restore (`CatalogReadingSection::restore`)
+verifies the new directory and adopts its key. The index and the packs are checked
 by source hash and byte size alone, which another book can share, so the
 reader does not follow its book into a directory that book holds.
 

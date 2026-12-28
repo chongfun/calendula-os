@@ -12,7 +12,7 @@ use core::cell::Cell;
 use display::fb::{Framebuffer, ImageRows};
 use embedded_sdmmc::{Directory, File, Mode, TimeSource};
 use heapless::String;
-use proto::epub::{EpubError, ZipError, ZipStream};
+use proto::epub::{EpubError, OpfCover, ZipError, ZipStream};
 use proto::image::cover::{
     no_cover_file, CoverFile, CoverSlot, COVER_FILE, COVER_HEAD_BYTES, COVER_NONE_BYTES,
 };
@@ -55,15 +55,17 @@ where
 }
 
 /// The path hash of the image the book's package names as its cover, as the
-/// image index files it. `Ok(None)` when the package names none, or the
-/// archive is too damaged to say. Reads the container and the package
-/// through the EPUB scratch, idle while no spine is being laid out.
+/// image index files it. `Ok(OpfCover::None)` when the package names none or
+/// the archive is too damaged to say; `Ok(OpfCover::Unknown)` when a
+/// `manifest` or `item` tag overflowed before a `cover-image` item was found.
+/// Reads the container and the package through the EPUB scratch, idle while
+/// no spine is being laid out.
 #[inline(never)]
 pub(crate) fn package_cover<D, T, const ND: usize, const NF: usize, const NV: usize>(
     file: File<'_, D, T, ND, NF, NV>,
     scratch: &mut ReaderCacheScratch<'_>,
     gives_way: &dyn Fn() -> bool,
-) -> Result<Option<u64>, CoverStop>
+) -> Result<OpfCover<u64>, CoverStop>
 where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
@@ -89,7 +91,7 @@ where
 fn cover_in_package(
     archive: impl proto::epub::ReadAt<Error = ()>,
     scratch: &mut ReaderCacheScratch<'_>,
-) -> Result<Option<u64>, CoverStop> {
+) -> Result<OpfCover<u64>, CoverStop> {
     // A failed read is a card fault. Any other error comes from the book.
     fn sort<V>(result: Result<V, EpubError>) -> Result<Option<V>, CoverStop> {
         match result {
@@ -101,7 +103,7 @@ fn cover_in_package(
     let Some(mut zip) =
         sort(ZipStream::new(archive, &mut scratch.tail[..]).map_err(EpubError::from))?
     else {
-        return Ok(None);
+        return Ok(OpfCover::None);
     };
     let mut opf_path = String::<256>::new();
     let found = proto::epub::load_container_xml_and_find_opf_path(
@@ -114,11 +116,11 @@ fn cover_in_package(
         &mut opf_path,
     );
     if sort(found)?.is_none() {
-        return Ok(None);
+        return Ok(OpfCover::None);
     }
     let entry = zip.find_entry(opf_path.as_str(), scratch.header, &mut scratch.name[..]);
     let Some(entry) = sort(entry.map_err(EpubError::from))? else {
-        return Ok(None);
+        return Ok(OpfCover::None);
     };
     // The cover-only scan keeps no spine, so the longest package still says
     // whether it names a cover.
@@ -142,7 +144,11 @@ fn cover_in_package(
             },
         )
     };
-    Ok(sort(cover)?.flatten().flatten())
+    Ok(match sort(cover)? {
+        Some(OpfCover::Found(Some(hash))) => OpfCover::Found(hash),
+        Some(OpfCover::Unknown) => OpfCover::Unknown,
+        Some(OpfCover::Found(None)) | Some(OpfCover::None) | None => OpfCover::None,
+    })
 }
 
 /// Writes the whole cover file of a book with no cover to show in `dir`,

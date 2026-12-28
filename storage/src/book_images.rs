@@ -495,6 +495,9 @@ where
     D: embedded_sdmmc::BlockDevice,
     T: TimeSource,
 {
+    if key.is_empty() {
+        return None;
+    }
     let mut dir = root.open_dir(proto::cache::CACHE_ROOT_DIR).ok()?;
     dir.change_dir(proto::cache::CACHE_V2_DIR).ok()?;
     dir.change_dir(key).ok()?;

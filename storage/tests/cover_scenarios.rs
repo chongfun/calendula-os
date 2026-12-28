@@ -287,6 +287,124 @@ fn a_cover_the_package_names_after_520_chapters_is_made() {
 }
 
 #[test]
+fn an_overflowed_manifest_or_item_tag_leaves_no_mark() {
+    let pad = "x".repeat(1200);
+    let make_book = |manifest_open: &str, cover_item: &str| {
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:test:overflow</dc:identifier><dc:title>Overflow</dc:title><dc:language>en</dc:language>
+  </metadata>
+  {manifest_open}
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    {cover_item}
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#
+        );
+        let nav = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Overflow</title></head>
+<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">One</a></li></ol></nav></body></html>"#;
+        let ch1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>1</title></head>
+<body><p><img src="images/front.png" alt="cover"/> Body text.</p></body></html>"#;
+        let mark_item =
+            r#"<item id="mark" href="images/mark.png" media-type="image/png"/>"#.to_string();
+        let ch2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>2</title></head>
+<body><p><img src="images/mark.png" alt="*"/> Body text.</p></body></html>"#;
+        // Pad the chapter text so the book exceeds one page and builds an image index.
+        let ch1 = ch1.replace(
+            "Body text.",
+            &"Body text with enough words to fill a page. ".repeat(40),
+        );
+        let opf = opf.replace(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+            &format!(
+                r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    {mark_item}"#
+            ),
+        );
+        let opf = opf.replace(
+            r#"<spine><itemref idref="ch1"/></spine>"#,
+            r#"<spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>"#,
+        );
+        zip(&[
+            ("mimetype", b"application/epub+zip".to_vec()),
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#
+                    .to_vec(),
+            ),
+            ("OEBPS/content.opf", opf.into_bytes()),
+            ("OEBPS/nav.xhtml", nav.as_bytes().to_vec()),
+            ("OEBPS/ch1.xhtml", ch1.into_bytes()),
+            ("OEBPS/ch2.xhtml", ch2.as_bytes().to_vec()),
+            ("OEBPS/images/front.png", COVER_PNG.to_vec()),
+            ("OEBPS/images/mark.png", MARK_PNG.to_vec()),
+        ])
+    };
+    let cases = [
+        (
+            "overflowed item",
+            "<manifest>".to_string(),
+            format!(
+                r#"<item id="front" data-pad="{pad}" href="images/front.png" media-type="image/png" properties="cover-image"/>"#
+            ),
+        ),
+        (
+            "overflowed manifest",
+            format!(r#"<manifest data-pad="{pad}">"#),
+            r#"<item id="front" href="images/front.png" media-type="image/png" properties="cover-image"/>"#.to_string(),
+        ),
+    ];
+    // Test 1: overflowed <item> carrying cover-image opens normally, runs the
+    // idle cover pass, returns CoverOutcome::Unknown (so the session settles
+    // in memory without looping this open), and writes no COVER.BIN mark.
+    let (name, manifest_open, cover_item) = &cases[0];
+    let card = Card::blank();
+    card.put(HOME, &make_book(manifest_open, cover_item));
+    let mut device = read_until_idle(&card);
+    assert!(
+        device.store.book_has_images(),
+        "{name}: test book must have images so cover pass scans OPF"
+    );
+    assert!(device.store.cover_settled(), "{name}");
+    assert_eq!(
+        card.read(&cover_path(&card)),
+        None,
+        "{name}: no mark written"
+    );
+    let outcome = cover_pass(&mut device, &|| false);
+    assert_eq!(outcome, Some(CoverOutcome::Unknown), "{name}");
+    assert_eq!(card.read(&cover_path(&card)), None, "{name}: still no mark");
+
+    // Test 2: an overflowed <manifest> start tag is rejected by the OPF parser
+    // at open time and leaves no cover mark; `proto::epub::tests::
+    // the_cover_scan_reports_unknown_on_manifest_or_item_overflow` exercises
+    // the scanner directly.
+    let (name, manifest_open, cover_item) = &cases[1];
+    let card = Card::blank();
+    card.put(HOME, &make_book(manifest_open, cover_item));
+    let device = read_until_idle(&card);
+    assert!(
+        device.store.loaded_reader_row(device.app.book_id).is_none(),
+        "{name}: overflowed <manifest> is rejected at open time"
+    );
+    assert_eq!(
+        card.read(&cover_path(&card)),
+        None,
+        "{name}: no mark written"
+    );
+}
+
+#[test]
 fn the_idle_pass_makes_the_cover_and_home_and_sleep_draw_it() {
     let card = Card::blank();
     card.put(HOME, &book(Some(COVER_PNG)));
