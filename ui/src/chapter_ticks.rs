@@ -27,40 +27,40 @@ impl ChapterTicks {
 
     /// The breaks of a book of `page_total` pages. `starts` holds each
     /// chapter's first page, counted from 0, in any order. More than
-    /// [`MAX_CHAPTER_TICKS`] distinct breaks give [`Self::NONE`].
+    /// [`MAX_CHAPTER_TICKS`] distinct page breaks give [`Self::NONE`].
     pub fn from_start_pages(starts: impl IntoIterator<Item = u32>, page_total: u32) -> Self {
         let mut ticks = Self::NONE;
         if page_total == 0 {
             return ticks;
         }
+        let mut distinct_starts = [0u32; MAX_CHAPTER_TICKS];
+        let mut distinct_len = 0usize;
         for start in starts {
             if start == 0 || start >= page_total {
                 continue;
             }
+            let at = distinct_starts[..distinct_len].partition_point(|&held| held < start);
+            if at < distinct_len && distinct_starts[at] == start {
+                continue;
+            }
+            if distinct_len == MAX_CHAPTER_TICKS {
+                return Self::NONE;
+            }
+            distinct_starts.copy_within(at..distinct_len, at + 1);
+            distinct_starts[at] = start;
+            distinct_len += 1;
+        }
+        for &start in &distinct_starts[..distinct_len] {
             // Round as the fill does, so a tick and the fill on the page
             // before the break end on the same pixel.
             let permille = ((u64::from(start) * 1000) / u64::from(page_total)) as u16;
-            if !ticks.insert(permille) {
-                return Self::NONE;
+            let len = usize::from(ticks.len);
+            if len == 0 || ticks.permille[len - 1] != permille {
+                ticks.permille[len] = permille;
+                ticks.len += 1;
             }
         }
         ticks
-    }
-
-    /// Add `permille` in order. False when it is new and the list is full.
-    fn insert(&mut self, permille: u16) -> bool {
-        let len = usize::from(self.len);
-        let at = self.permille[..len].partition_point(|&held| held < permille);
-        if at < len && self.permille[at] == permille {
-            return true;
-        }
-        if len == MAX_CHAPTER_TICKS {
-            return false;
-        }
-        self.permille.copy_within(at..len, at + 1);
-        self.permille[at] = permille;
-        self.len += 1;
-        true
     }
 
     /// The breaks in permille of the book, ascending and distinct.
@@ -147,5 +147,18 @@ mod tests {
             .chain([100, 6_400]);
         let ticks = ChapterTicks::from_start_pages(starts, total);
         assert_eq!(ticks.as_slice().len(), MAX_CHAPTER_TICKS);
+    }
+
+    #[test]
+    fn breaks_sharing_a_permille_still_count_against_the_cap() {
+        let total = 5_000u32;
+        // 3,200 and 3,201 both round to 640 permille, making 65 distinct breaks.
+        let starts = (1..=MAX_CHAPTER_TICKS as u32)
+            .map(|n| n * 50)
+            .chain([3_201]);
+        assert_eq!(
+            ChapterTicks::from_start_pages(starts, total),
+            ChapterTicks::NONE
+        );
     }
 }
