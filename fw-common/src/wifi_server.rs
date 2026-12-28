@@ -537,6 +537,30 @@ pub async fn serve_hotspot(
     unreachable!()
 }
 
+/// Pick the HTTP response for a tokenless request and, if this response is the
+/// hotspot note for a probed Apple sign-in sheet, return the client address to
+/// mark once writing and flushing succeed.
+fn plan_stranger_response(
+    sign_in: &mut captive::SignInCheck,
+    strangers: Strangers,
+    peer: Option<[u8; 4]>,
+    head: &[u8],
+) -> (&'static str, &'static str, Option<[u8; 4]>) {
+    match strangers {
+        Strangers::Refuse => ("404 Not Found", REFUSED_PAGE, None),
+        Strangers::Direct => {
+            let Some(ip) = peer else {
+                return ("200 OK", JOINED_PAGE, None);
+            };
+            match sign_in.classify(ip, head) {
+                captive::SignInResponse::Online => ("200 OK", captive::APPLE_ONLINE_PAGE, None),
+                captive::SignInResponse::Note => ("200 OK", JOINED_PAGE, None),
+                captive::SignInResponse::SheetNote => ("200 OK", JOINED_PAGE, Some(ip)),
+            }
+        }
+    }
+}
+
 /// Serve the browser book-shelf HTTP server on port 80, allowing optional
 /// build-specific routes to run ahead of the built-in shelf routes. Every
 /// route, those included, answers only under `/<token>`.
@@ -568,6 +592,10 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
         if socket.accept(80).await.is_err() {
             continue;
         }
+        let peer = socket.remote_endpoint().map(|endpoint| {
+            let IpAddress::Ipv4(ip) = endpoint.addr;
+            ip.octets()
+        });
         // Left by a writer that closed before this connection opened. The
         // wait for headers below would take it for this request's own.
         if UPLOAD_INTERRUPTS.try_take().is_some() {
@@ -634,19 +662,22 @@ pub async fn serve_uploads_with_routes<R: ExtraUploadRoutes>(
             .get(full_path_at..full_path_at + path_len)
             .and_then(|path| token.strip_path_prefix(path))
         else {
-            let (status, page) = match strangers {
-                Strangers::Refuse => ("404 Not Found", REFUSED_PAGE),
-                Strangers::Direct if sign_in.passes(&request_buf[..body_start]) => {
-                    ("200 OK", captive::APPLE_ONLINE_PAGE)
-                }
-                Strangers::Direct => ("200 OK", JOINED_PAGE),
-            };
-            let _ = write_http_response(&mut socket, status, page).await;
+            let (status, page, record_sheet_for) =
+                plan_stranger_response(&mut sign_in, strangers, peer, &request_buf[..body_start]);
+            let wrote = write_http_response(&mut socket, status, page).await.is_ok();
             let unread = content_length.saturating_sub(filled - body_start);
             let read = async |buf: &mut [u8]| socket.read(buf).await.unwrap_or(0);
             let _ = with_timeout(REFUSED_BODY_LIMIT, discard_body(read, request_buf, unread)).await;
             socket.close();
-            let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
+            let flushed = matches!(
+                with_timeout(Duration::from_secs(2), socket.flush()).await,
+                Ok(Ok(()))
+            );
+            if wrote && flushed {
+                if let Some(ip) = record_sheet_for {
+                    sign_in.record_note_delivered(ip);
+                }
+            }
             continue;
         };
         let path_at = full_path_at + prefix;
@@ -1570,5 +1601,61 @@ mod tests {
             let route = std::format!("base+'{route}");
             assert!(UPLOAD_PAGE.contains(&route), "{route}");
         }
+    }
+
+    #[test]
+    fn stranger_responses_isolate_clients_and_wait_for_delivery() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let phone_a = [192, 168, 4, 2];
+        let phone_b = [192, 168, 4, 3];
+        let mut sign_in = captive::SignInCheck::new();
+
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Refuse, Some(phone_a), check),
+            ("404 Not Found", REFUSED_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, None, check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), sheet),
+            ("200 OK", JOINED_PAGE, Some(phone_a))
+        );
+        // Simulate failed write/flush: caller does not call record_note_delivered.
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+
+        // Retry succeeds: phone A now receives online success, phone B does not.
+        let (_, _, pending) =
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), sheet);
+        assert_eq!(pending, Some(phone_a));
+        sign_in.record_note_delivered(phone_a);
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_a), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), check),
+            ("200 OK", JOINED_PAGE, None)
+        );
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), sheet),
+            ("200 OK", JOINED_PAGE, Some(phone_b))
+        );
+        sign_in.record_note_delivered(phone_b);
+        assert_eq!(
+            plan_stranger_response(&mut sign_in, Strangers::Direct, Some(phone_b), check),
+            ("200 OK", captive::APPLE_ONLINE_PAGE, None)
+        );
     }
 }

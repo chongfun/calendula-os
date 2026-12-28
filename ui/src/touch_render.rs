@@ -2982,7 +2982,7 @@ fn render_wireless(
         | UiSyncStatus::HotspotUp(_, _)
         | UiSyncStatus::PortalUp(_, _) => "cancel",
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => "done",
-        UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error(_) => "home",
+        UiSyncStatus::NotConfigured | UiSyncStatus::Idle | UiSyncStatus::Error { .. } => "home",
     };
     draw_list_navigation(
         fb,
@@ -3187,15 +3187,17 @@ fn render_wireless(
             draw_box_button(fb, rect, btn_font, "Done", true, false);
             push_target(hit_map, HitTarget::tap_only(rect, UiAction::Back));
         }
-        UiSyncStatus::Error(reason) => {
+        UiSyncStatus::Error { reason, retryable } => {
             let mut buf = [0u8; 64];
             let mut cursor = 0;
             push_str(&mut buf, &mut cursor, "could not connect \u{00B7} ");
             push_str(&mut buf, &mut cursor, reason);
             draw_text_centered(fb, body, text_in(&buf, cursor), layout.heading_cx, note_y);
-            let rect = centered_button_rect(layout, btn_y, 200);
-            draw_box_button(fb, rect, btn_font, "Retry", true, false);
-            push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
+            if retryable {
+                let rect = centered_button_rect(layout, btn_y, 200);
+                draw_box_button(fb, rect, btn_font, "Retry", true, false);
+                push_target(hit_map, HitTarget::tap_only(rect, UiAction::StartPortal));
+            }
         }
     }
 }
@@ -5329,7 +5331,10 @@ mod tests {
                 UiSyncStatus::ForgetPending,
                 UiSyncStatus::Starting,
                 UiSyncStatus::CredentialsSaved,
-                UiSyncStatus::Error("timeout"),
+                UiSyncStatus::Error {
+                    reason: "timeout",
+                    retryable: true,
+                },
             ] {
                 let mut wifi = base_touch_shell(orientation);
                 wifi.view = UiView::Wireless;
@@ -5600,13 +5605,27 @@ mod tests {
                 UiSyncStatus::HotspotUp(psk, ssid),
                 UiSyncStatus::Serving(app_core::ShelfAddress::demo([255; 4])),
                 UiSyncStatus::CredentialsSaved,
-                UiSyncStatus::Error("radio failed"),
+                UiSyncStatus::Error {
+                    reason: "wi-fi join failed",
+                    retryable: true,
+                },
+                UiSyncStatus::Error {
+                    reason: "radio failed",
+                    retryable: false,
+                },
             ] {
                 let mut wifi = base_touch_shell(orientation);
                 wifi.view = UiView::Wireless;
                 wifi.sync_status = status;
                 crate::render::render_shell_with_hit_map(&mut fb, &wifi, &mut map);
                 assert_map_invariants(&map, "Wireless");
+                if let UiSyncStatus::Error { retryable, .. } = status {
+                    let has_retry = map
+                        .targets()
+                        .iter()
+                        .any(|t| t.tap == Some(UiAction::StartPortal));
+                    assert_eq!(has_retry, retryable);
+                }
                 max_targets = max_targets.max(map.len());
             }
 

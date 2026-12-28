@@ -77,7 +77,10 @@ pub enum UiSyncStatus {
     HotspotUp(PortalPsk, PortalSsid),
     Serving(ShelfAddress),
     CredentialsSaved,
-    Error(&'static str),
+    Error {
+        reason: &'static str,
+        retryable: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

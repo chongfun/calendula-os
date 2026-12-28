@@ -229,38 +229,118 @@ pub fn dns_answer(query: &[u8], portal_ip: [u8; 4], out: &mut [u8]) -> Option<us
 pub const APPLE_ONLINE_PAGE: &str =
     "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
 
+/// How the book hotspot answers a request that does not carry the session's
+/// shelf token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInResponse {
+    /// Answer with [`APPLE_ONLINE_PAGE`]: this client's sheet has already
+    /// received the reader's note.
+    Online,
+    /// Answer with the reader's note. Does not advance this client's
+    /// Apple sign-in check on its own.
+    Note,
+    /// Answer with the reader's note for this client's Apple sign-in sheet.
+    /// Call [`SignInCheck::record_note_delivered`] only after writing and
+    /// flushing the response succeed.
+    SheetNote,
+}
+
+#[derive(Clone, Copy)]
+struct ClientSignIn {
+    peer: [u8; 4],
+    note_shown: bool,
+}
+
 /// Answers a phone's check for a sign-in page on the book hotspot. An iPhone
 /// leaves the network if the sheet closes before the check succeeds, so the
-/// check passes once the sheet has loaded the reader's note.
-#[derive(Default)]
+/// check passes once that phone's sheet has received the reader's note.
 pub struct SignInCheck {
-    probed: bool,
-    note_shown: bool,
+    clients: [Option<ClientSignIn>; MAX_LEASES],
+    next_evict: u8,
+}
+
+impl Default for SignInCheck {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SignInCheck {
     pub const fn new() -> Self {
         Self {
-            probed: false,
-            note_shown: false,
+            clients: [None; MAX_LEASES],
+            next_evict: 0,
         }
     }
 
-    /// Whether to answer this request with [`APPLE_ONLINE_PAGE`] rather than
-    /// the note. `head` is the raw request line and headers.
-    pub fn passes(&mut self, head: &[u8]) -> bool {
+    /// Classify how to answer this tokenless request for `peer`. `head` is the
+    /// raw request line and headers. Does not record sheet delivery; call
+    /// [`Self::record_note_delivered`] after writing and flushing succeed.
+    pub fn classify(&mut self, peer: [u8; 4], head: &[u8]) -> SignInResponse {
         const APPLE_CHECK: &[u8] = b"CaptiveNetworkSupport";
         if head
             .windows(APPLE_CHECK.len())
             .any(|window| window == APPLE_CHECK)
         {
-            self.probed = true;
-            return self.note_shown;
+            let client = self.slot_for(peer);
+            return if client.note_shown {
+                SignInResponse::Online
+            } else {
+                SignInResponse::Note
+            };
         }
-        if self.probed && is_apple_captive_request(head) {
-            self.note_shown = true;
+        if is_apple_captive_request(head)
+            && self.find(peer).is_some_and(|client| !client.note_shown)
+        {
+            return SignInResponse::SheetNote;
         }
-        false
+        SignInResponse::Note
+    }
+
+    /// Record that `peer`'s sign-in sheet actually received the reader's note.
+    pub fn record_note_delivered(&mut self, peer: [u8; 4]) {
+        if let Some(client) = self.find_mut(peer) {
+            client.note_shown = true;
+        }
+    }
+
+    fn find(&self, peer: [u8; 4]) -> Option<&ClientSignIn> {
+        self.clients
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .find(|client| client.peer == peer)
+    }
+
+    fn find_mut(&mut self, peer: [u8; 4]) -> Option<&mut ClientSignIn> {
+        self.clients
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut())
+            .find(|client| client.peer == peer)
+    }
+
+    fn slot_for(&mut self, peer: [u8; 4]) -> &mut ClientSignIn {
+        if let Some(index) = self
+            .clients
+            .iter()
+            .position(|slot| slot.is_some_and(|client| client.peer == peer))
+        {
+            return self.clients[index]
+                .as_mut()
+                .expect("matched sign-in slot is occupied");
+        }
+        let index = self
+            .clients
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                let evicted = usize::from(self.next_evict) % MAX_LEASES;
+                self.next_evict = self.next_evict.wrapping_add(1) % (MAX_LEASES as u8);
+                evicted
+            });
+        self.clients[index].insert(ClientSignIn {
+            peer,
+            note_shown: false,
+        })
     }
 }
 
@@ -426,19 +506,80 @@ mod tests {
 
     #[test]
     fn an_iphones_check_passes_only_after_its_sheet_has_the_note() {
+        let phone = [192, 168, 4, 2];
         let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
         let sheet =
             b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
         let mut sign_in = SignInCheck::new();
-        assert!(!sign_in.passes(check));
-        assert!(!sign_in.passes(check), "asked again before the sheet opens");
-        assert!(!sign_in.passes(sheet));
-        assert!(sign_in.passes(check));
-        assert!(!sign_in.passes(sheet), "the note stays readable");
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
+        assert_eq!(
+            sign_in.classify(phone, check),
+            SignInResponse::Note,
+            "asked again before the sheet opens"
+        );
+        assert_eq!(sign_in.classify(phone, sheet), SignInResponse::SheetNote);
+        assert_eq!(
+            sign_in.classify(phone, check),
+            SignInResponse::Note,
+            "delivery was not yet recorded"
+        );
+        assert_eq!(sign_in.classify(phone, sheet), SignInResponse::SheetNote);
+        sign_in.record_note_delivered(phone);
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
+        assert_eq!(
+            sign_in.classify(phone, sheet),
+            SignInResponse::Note,
+            "the note stays readable"
+        );
+    }
+
+    #[test]
+    fn sign_in_checks_are_isolated_per_client_and_evict_round_robin() {
+        let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
+        let sheet =
+            b"GET /hotspot-detect.html HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n";
+        let bg = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let phone_a = [192, 168, 4, 2];
+        let phone_b = [192, 168, 4, 3];
+
+        let mut sign_in = SignInCheck::new();
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_a, sheet), SignInResponse::SheetNote);
+        sign_in.record_note_delivered(phone_a);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+
+        // Phone B has not received the instructions yet.
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_b, sheet), SignInResponse::SheetNote);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+        sign_in.record_note_delivered(phone_b);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+
+        // Background HTTP from unrelated addresses must not evict probed phones.
+        for octet in 10..20 {
+            assert_eq!(
+                sign_in.classify([192, 168, 4, octet], bg),
+                SignInResponse::Note
+            );
+        }
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Online);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+
+        // Fill remaining slots and verify the next probed client evicts slot 0.
+        let phone_c = [192, 168, 4, 4];
+        let phone_d = [192, 168, 4, 5];
+        let phone_e = [192, 168, 4, 6];
+        assert_eq!(sign_in.classify(phone_c, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_d, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_e, check), SignInResponse::Note);
+        assert_eq!(sign_in.classify(phone_b, check), SignInResponse::Online);
+        assert_eq!(sign_in.classify(phone_a, check), SignInResponse::Note);
     }
 
     #[test]
     fn background_http_traffic_does_not_pass_the_iphone_check() {
+        let phone = [192, 168, 4, 2];
         let check = b"GET /hotspot-detect.html HTTP/1.0\r\nUser-Agent: CaptiveNetworkSupport-481 wispr\r\n\r\n";
         let example = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let ocsp = b"GET / HTTP/1.1\r\nHost: ocsp.apple.com\r\n\r\n";
@@ -452,20 +593,28 @@ mod tests {
 
         let mut sign_in = SignInCheck::new();
         for req in [example.as_slice(), ocsp, android, early_sheet] {
-            assert!(!sign_in.passes(req));
+            assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
         }
-        assert!(!sign_in.passes(check));
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
         for req in [example.as_slice(), ocsp, android] {
-            assert!(!sign_in.passes(req));
-            assert!(!sign_in.passes(check));
+            assert_eq!(sign_in.classify(phone, req), SignInResponse::Note);
+            assert_eq!(sign_in.classify(phone, check), SignInResponse::Note);
         }
-        assert!(!sign_in.passes(legacy_sheet));
-        assert!(sign_in.passes(check));
+        assert_eq!(
+            sign_in.classify(phone, legacy_sheet),
+            SignInResponse::SheetNote
+        );
+        sign_in.record_note_delivered(phone);
+        assert_eq!(sign_in.classify(phone, check), SignInResponse::Online);
 
         let mut by_host = SignInCheck::new();
-        assert!(!by_host.passes(check));
-        assert!(!by_host.passes(host_sheet));
-        assert!(by_host.passes(check));
+        assert_eq!(by_host.classify(phone, check), SignInResponse::Note);
+        assert_eq!(
+            by_host.classify(phone, host_sheet),
+            SignInResponse::SheetNote
+        );
+        by_host.record_note_delivered(phone);
+        assert_eq!(by_host.classify(phone, check), SignInResponse::Online);
     }
 
     #[test]

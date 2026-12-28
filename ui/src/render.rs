@@ -2810,7 +2810,9 @@ fn render_wireless(
         UiSyncStatus::Idle => dash_key(fb, layout, 1, "connect", true, hit_map),
         UiSyncStatus::NotConfigured => dash_key(fb, layout, 1, "set up", true, hit_map),
         UiSyncStatus::ForgetPending => dash_key(fb, layout, 1, "forget", true, hit_map),
-        UiSyncStatus::Error(_) => dash_key(fb, layout, 1, "again", true, hit_map),
+        UiSyncStatus::Error {
+            retryable: true, ..
+        } => dash_key(fb, layout, 1, "again", true, hit_map),
         UiSyncStatus::CredentialsSaved | UiSyncStatus::Serving(..) => {
             dash_key(fb, layout, 1, "done", true, hit_map)
         }
@@ -2955,7 +2957,7 @@ fn render_wireless(
                 hint_y,
             );
         }
-        UiSyncStatus::Error(reason) => {
+        UiSyncStatus::Error { reason, .. } => {
             let mut buf = [0u8; 64];
             let mut cursor = 0;
             push_str(&mut buf, &mut cursor, "could not connect \u{00B7} ");

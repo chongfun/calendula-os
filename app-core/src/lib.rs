@@ -4526,6 +4526,15 @@ pub enum SyncError {
     Storage,
 }
 
+impl SyncError {
+    /// Whether Confirm / Retry on the Wireless error screen can re-arm the
+    /// session. `RadioInit` parks the wifi task until `SyncCommand::Exit`
+    /// resets the reader, so only leaving the screen recovers from it.
+    pub const fn is_retryable(self) -> bool {
+        !matches!(self, Self::RadioInit)
+    }
+}
+
 /// wifi task -> app task progress reports for the Wireless screen. The
 /// display task also sends `NetworkSaved` once at boot, after reading
 /// /READER/WIFI.BIN, so the screen can name the saved network before any
@@ -6815,7 +6824,7 @@ impl ReaderState {
                     self.sync_hotspot = false;
                     self.sync_status = SyncStatus::Starting;
                 }
-                SyncStatus::Error(_) => {
+                SyncStatus::Error(error) if error.is_retryable() => {
                     self.sync_status = if self.sync_hotspot {
                         SyncStatus::StartingHotspot
                     } else {
@@ -9587,6 +9596,65 @@ mod tests {
             station.sync_start_since(&reentered),
             Some(SyncCommand::Start)
         );
+    }
+
+    #[test]
+    fn radio_init_error_is_exit_only_for_hotspot_and_station() {
+        let press = |button| InputEvent::Sample {
+            button: Some(button),
+            battery_percent: 77,
+        };
+        let ctx = ReducerContext::new(1, 3);
+        let mut idle = ReaderState::boot();
+        idle.view = AppView::Wireless;
+        idle.wifi_ssid_len = 4;
+        idle.sync_status = SyncStatus::Idle;
+
+        for (start_button, expected_cmd) in [
+            (Button::Next, SyncCommand::StartHotspot),
+            (Button::Confirm, SyncCommand::Start),
+        ] {
+            let started = idle.apply_input(ctx, press(start_button));
+            assert_eq!(started.sync_start_since(&idle), Some(expected_cmd));
+
+            let failed = started.apply_sync_event(SyncEvent::Failed(SyncError::RadioInit));
+            assert_eq!(failed.sync_status, SyncStatus::Error(SyncError::RadioInit));
+            assert!(!SyncError::RadioInit.is_retryable());
+
+            let ignored = failed.apply_input(ctx, press(Button::Confirm));
+            assert_eq!(ignored.sync_status, SyncStatus::Error(SyncError::RadioInit));
+            assert_eq!(ignored.sync_start_since(&failed), None);
+
+            #[cfg(feature = "touch-ui")]
+            {
+                let touch_ignored = failed.apply_input(
+                    ctx,
+                    InputEvent::Touch {
+                        action: touch::UiAction::StartPortal,
+                        frame_epoch: 1,
+                    },
+                );
+                assert_eq!(
+                    touch_ignored.sync_status,
+                    SyncStatus::Error(SyncError::RadioInit)
+                );
+                assert_eq!(touch_ignored.sync_start_since(&failed), None);
+            }
+
+            let home = failed.apply_input(ctx, press(Button::Back));
+            assert_eq!(home.view, AppView::Home);
+            assert!(!home.sync_hotspot);
+        }
+
+        // Dhcp and Join remain retryable on station sessions.
+        for error in [SyncError::Join, SyncError::Dhcp] {
+            assert!(error.is_retryable());
+            let started = idle.apply_input(ctx, press(Button::Confirm));
+            let failed = started.apply_sync_event(SyncEvent::Failed(error));
+            let retried = failed.apply_input(ctx, press(Button::Confirm));
+            assert_eq!(retried.sync_status, SyncStatus::Starting);
+            assert_eq!(retried.sync_start_since(&failed), Some(SyncCommand::Start));
+        }
     }
 
     #[test]

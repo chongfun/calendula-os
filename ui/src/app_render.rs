@@ -564,7 +564,10 @@ fn ui_sync_status(status: SyncStatus) -> UiSyncStatus {
         SyncStatus::HotspotUp(psk, ssid) => UiSyncStatus::HotspotUp(psk, ssid),
         SyncStatus::Serving(address) => UiSyncStatus::Serving(address),
         SyncStatus::CredentialsSaved => UiSyncStatus::CredentialsSaved,
-        SyncStatus::Error(error) => UiSyncStatus::Error(sync_error_label(error)),
+        SyncStatus::Error(error) => UiSyncStatus::Error {
+            reason: sync_error_label(error),
+            retryable: error.is_retryable(),
+        },
     }
 }
 
